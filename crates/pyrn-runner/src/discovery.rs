@@ -1382,9 +1382,11 @@ fn apply_toml_pytest_table(
     }
     if let Some(addopts_val) = table.get("addopts") {
         let raw_args = pyrn_core::config::extract_toml_addopts_args(addopts_val);
-        let (ign, ign_globs) = pyrn_core::config::extract_ignores_from_args(&raw_args);
+        let (ign, ign_globs, addopts_roots) =
+            pyrn_core::config::extract_addopts_ignore_rules(&raw_args);
         cfg.pytest_ignore = ign;
         cfg.pytest_ignore_globs = ign_globs;
+        cfg.pytest_addopts_roots = addopts_roots;
     }
     let tokens = extract_toml_addopts_tokens(table.get("addopts"));
     if !tokens.is_empty() {
@@ -1436,9 +1438,11 @@ fn apply_ini_pytest_entries(
     }
     if let Some(raw) = entries.get("addopts") {
         let raw_args = pyrn_core::config::split_addopts_args(raw);
-        let (ign, ign_globs) = pyrn_core::config::extract_ignores_from_args(&raw_args);
+        let (ign, ign_globs, addopts_roots) =
+            pyrn_core::config::extract_addopts_ignore_rules(&raw_args);
         cfg.pytest_ignore = ign;
         cfg.pytest_ignore_globs = ign_globs;
+        cfg.pytest_addopts_roots = addopts_roots;
         *config_addopts_tokens = split_shell_tokens(raw);
     }
     extra_opts.apply_from_ini_entries(entries);
@@ -1470,6 +1474,7 @@ fn load_explicit_pytest_config_file(
     cfg.norecursedirs = defaults.norecursedirs;
     cfg.pytest_ignore.clear();
     cfg.pytest_ignore_globs.clear();
+    cfg.pytest_addopts_roots.clear();
     *explicit_testpaths = false;
     config_addopts_tokens.clear();
     extra_pythonpath.clear();
@@ -1511,6 +1516,7 @@ fn load_explicit_pytest_config_file(
                         config_addopts_tokens.clear();
                         cfg.pytest_ignore.clear();
                         cfg.pytest_ignore_globs.clear();
+                        cfg.pytest_addopts_roots.clear();
                     }
                 }
                 if native_has_keys {
@@ -1682,6 +1688,7 @@ fn inspect_project_pytest_configs(
                         config_addopts_tokens.clear();
                         cfg.pytest_ignore.clear();
                         cfg.pytest_ignore_globs.clear();
+                        cfg.pytest_addopts_roots.clear();
                     }
                 } else {
                     if extract_toml_str_list(tbl.get("testpaths")).is_some() {
@@ -2073,9 +2080,11 @@ fn resolve_effective_discovery_config_with_env(
     if let Some((_, last_addopts)) = cli_overrides.iter().rev().find(|(k, _)| k == "addopts") {
         config_addopts_tokens = split_shell_tokens(last_addopts);
         let raw_args = pyrn_core::config::split_addopts_args(last_addopts);
-        let (ign, ign_globs) = pyrn_core::config::extract_ignores_from_args(&raw_args);
+        let (ign, ign_globs, addopts_roots) =
+            pyrn_core::config::extract_addopts_ignore_rules(&raw_args);
         cfg.pytest_ignore = ign;
         cfg.pytest_ignore_globs = ign_globs;
+        cfg.pytest_addopts_roots = addopts_roots;
     }
     let mut addopts_doctest_globs = Vec::new();
     apply_addopts_ini_overrides(
@@ -14022,7 +14031,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
             if !target_rel.is_empty()
                 && (cfg.is_ignored(&target_rel)
                     || (!is_initial_collection_dir
-                        && cfg.is_pytest_ignored_below(&target_rel, None))
+                        && cfg.is_pytest_dir_ignored_below(&target_rel, None))
                     || (!is_explicit_dir
                         && gitignore
                             .as_ref()
@@ -14103,7 +14112,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                                 (None, _) => false,
                             };
                             if cfg.is_ignored(&rel)
-                                || cfg.is_pytest_ignored_below(&rel, pytest_ignore_root)
+                                || cfg.is_pytest_dir_ignored_below(&rel, pytest_ignore_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
                                 || gi_blocked
                             {
@@ -14144,7 +14153,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                                 name,
                                 sym_depth.max(1),
                             ) || cfg.is_ignored(&rel)
-                                || cfg.is_pytest_ignored_below(&rel, pytest_ignore_root)
+                                || cfg.is_pytest_dir_ignored_below(&rel, pytest_ignore_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
                             {
                                 continue;

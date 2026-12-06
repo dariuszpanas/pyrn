@@ -878,11 +878,21 @@ impl DependencyGraph {
             if config.project.ignore_globs.is_empty() {
                 config.project.ignore_globs = detected_proj.ignore_globs;
             }
+            let mut inherited_pytest_ignore = false;
             if config.project.pytest_ignore.is_empty() {
+                inherited_pytest_ignore |= !detected_proj.pytest_ignore.is_empty();
                 config.project.pytest_ignore = detected_proj.pytest_ignore;
             }
             if config.project.pytest_ignore_globs.is_empty() {
+                inherited_pytest_ignore |= !detected_proj.pytest_ignore_globs.is_empty();
                 config.project.pytest_ignore_globs = detected_proj.pytest_ignore_globs;
+            }
+            if inherited_pytest_ignore {
+                for root in detected_proj.pytest_addopts_roots {
+                    if !config.project.pytest_addopts_roots.contains(&root) {
+                        config.project.pytest_addopts_roots.push(root);
+                    }
+                }
             }
             if config.project.exempt_dynamic_imports.is_empty() {
                 config.project.exempt_dynamic_imports = detected_proj.exempt_dynamic_imports;

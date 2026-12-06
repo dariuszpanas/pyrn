@@ -3,6 +3,7 @@
 //! `tox.ini`, `setup.cfg`) across `PyrnConfig`, `DependencyGraph`, and `plan_python_tests` (#195).
 
 use pyrn_core::config::{
+    extract_addopts_ignore_rules, extract_addopts_ignore_rules_for_platform,
     extract_ignores_from_args, extract_ignores_from_args_for_platform, extract_toml_addopts_args,
     split_addopts_args,
 };
@@ -978,4 +979,191 @@ addopts = ['--ignore=tests\generated', '--ignore-glob=tests/test_[!A-Z]*.py']
             ]
         );
     }
+}
+
+#[test]
+fn addopts_positional_collection_targets_exempt_from_pytest_ignores() {
+    // `PRRT_kwDOV9gUg87AZjbI`: `addopts = --ignore=tests tests` (and `--ignore=tests/sub`,
+    // `::nodeid`, `-- <target>`, `-- -dash`, `--pyargs mod.sub`) treats positional targets as
+    // initial collection roots bypassing `--ignore` and root-matching `--ignore-glob`.
+    let mut base = InMemoryTree::default();
+    base.insert(
+        "pytest.ini",
+        b"[pytest]\naddopts = --ignore=tests --ignore=tests/sub tests\n".to_vec(),
+    );
+    base.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+    base.insert("tests/test_del.py", b"def test_d(): pass\n".to_vec());
+    base.insert("tests/sub/test_sub.py", b"def test_s(): pass\n".to_vec());
+
+    let cfg = PyrnConfig::from_tree(&base);
+    assert_eq!(cfg.pytest_ignore, vec!["tests", "tests/sub"]);
+    assert_eq!(cfg.pytest_addopts_roots, vec!["tests"]);
+    assert!(!cfg.is_collection_ignored("tests/test_ok.py"));
+    assert!(cfg.is_collection_ignored("tests/sub/test_sub.py"));
+    assert!(!cfg.is_pytest_dir_ignored_below("tests", None));
+    assert!(cfg.is_pytest_dir_ignored_below("tests/sub", None));
+
+    let plan = plan_python_tests(None, &base, None, &PlanOptions::default());
+    assert_eq!(
+        plan.selected_files,
+        vec![
+            "tests/test_del.py".to_owned(),
+            "tests/test_ok.py".to_owned(),
+        ]
+    );
+    // `GraphConfig::default()` merges `pytest_addopts_roots` alongside `pytest_ignore`.
+    let graph = DependencyGraph::build(&base, None, GraphConfig::default());
+    assert_eq!(
+        graph.tests_by_file.keys().collect::<Vec<_>>(),
+        vec!["tests/test_del.py", "tests/test_ok.py"]
+    );
+    // Deleting a test inside an `addopts` positional root is treated as deleting a collected test.
+    let mut del_cand = base.clone();
+    del_cand.remove("tests/test_del.py");
+    let del_plan = plan_python_tests(Some(&base), &del_cand, None, &PlanOptions::default());
+    assert_eq!(
+        del_plan.impact.effective_tier,
+        ConfidenceTier::StrictImpacted
+    );
+    assert!(del_plan.selected_files.is_empty());
+
+    // Positional target before `--ignore`, `--` separator (including `-dash`), `::nodeid`,
+    // nested file under `--ignore-glob=*`, and `--pyargs` dotted module targets.
+    for (addopts, exp_ign, exp_glob, exp_roots) in [
+        ("tests --ignore=tests", vec!["tests"], vec![], vec!["tests"]),
+        ("--ignore tests tests", vec!["tests"], vec![], vec!["tests"]),
+        (
+            "--ignore=tests -k tests -m tests",
+            vec!["tests"],
+            vec![],
+            vec![],
+        ),
+        ("--ignore=tests .", vec!["tests"], vec![], vec![]),
+        (
+            "--ignore=tests tests/test_ok.py::TestCls::test_o",
+            vec!["tests"],
+            vec![],
+            vec!["tests/test_ok.py"],
+        ),
+        (
+            "--ignore=tests -- tests/test_ok.py",
+            vec!["tests"],
+            vec![],
+            vec!["tests/test_ok.py"],
+        ),
+        (
+            "--ignore=-dash -- -dash",
+            vec!["-dash"],
+            vec![],
+            vec!["-dash"],
+        ),
+        (
+            "--pyargs --ignore=tests tests.test_ok::test_o",
+            vec!["tests"],
+            vec![],
+            vec!["tests.test_ok", "tests/test_ok", "tests/test_ok.py"],
+        ),
+        (
+            "--ignore=tests --custom-opt tests",
+            vec!["tests"],
+            vec![],
+            vec!["tests"],
+        ),
+        (
+            "--ignore-glob=* tests/test_ok.py",
+            vec![],
+            vec!["*"],
+            vec!["tests/test_ok.py"],
+        ),
+    ] {
+        let toks = split_addopts_args(addopts);
+        let (ign, globs, roots) = extract_addopts_ignore_rules(&toks);
+        assert_eq!(ign, exp_ign, "addopts={addopts}");
+        assert_eq!(globs, exp_glob, "addopts={addopts}");
+        assert_eq!(roots, exp_roots, "addopts={addopts}");
+    }
+
+    // `is_pytest_dir_ignored_below` preserves ancestors of nested positional roots (`with_parents`)
+    // while keeping sibling files/dirs ignored, including case-insensitively on Windows.
+    let nested_cfg = PyrnConfig {
+        pytest_ignore: vec!["tests".to_owned(), "tests/sub/deep".to_owned()],
+        pytest_addopts_roots: vec!["TESTS/SUB/test_sub.py".to_owned()],
+        ..PyrnConfig::default()
+    };
+    assert!(!nested_cfg.is_pytest_dir_ignored_below_for_platform("tests", None, true));
+    assert!(!nested_cfg.is_pytest_dir_ignored_below_for_platform("tests/sub", None, true));
+    assert!(nested_cfg.is_pytest_dir_ignored_below_for_platform("tests/other", None, true));
+    assert!(nested_cfg.is_pytest_ignored_below_for_platform("tests/test_ok.py", None, true));
+    assert!(!nested_cfg.is_pytest_ignored_below_for_platform("tests/sub/test_sub.py", None, true));
+    assert!(nested_cfg.is_pytest_dir_ignored_below_for_platform("tests", None, false));
+
+    // `--ignore-glob=tests` / `*s` exempt root `tests`, while `--ignore-glob=tests*` excludes files.
+    for (addopts, expect_ok) in [
+        ("--ignore-glob=tests tests", true),
+        ("--ignore-glob=*s tests", true),
+        ("--ignore-glob=tests* tests", false),
+        ("--ignore-glob=* tests/test_ok.py", true),
+        ("--ignore=tests .", false),
+        ("--ignore=tests -k tests", false),
+        ("--ignore=tests -n auto", false),
+    ] {
+        let mut t = InMemoryTree::default();
+        t.insert(
+            "pytest.ini",
+            format!("[pytest]\naddopts = {addopts}\n").into_bytes(),
+        );
+        t.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+        let selected = plan_python_tests(None, &t, None, &PlanOptions::default()).selected_files;
+        assert_eq!(
+            selected.contains(&"tests/test_ok.py".to_owned()),
+            expect_ok,
+            "addopts={addopts}"
+        );
+    }
+
+    // Single-component `--pyargs` module (`--pyargs --ignore=test_top.py test_top`) adds
+    // `test_top.py` so top-level module targets are collected (verified against pytest 9.2.0).
+    let mut single_pyargs = InMemoryTree::default();
+    single_pyargs.insert(
+        "pytest.ini",
+        b"[pytest]\naddopts = --pyargs --ignore=test_top.py test_top\n".to_vec(),
+    );
+    single_pyargs.insert("test_top.py", b"def test_t(): pass\n".to_vec());
+    let single_cfg = PyrnConfig::from_tree(&single_pyargs);
+    assert_eq!(
+        single_cfg.pytest_addopts_roots,
+        vec!["test_top", "test_top.py"]
+    );
+    assert_eq!(
+        plan_python_tests(None, &single_pyargs, None, &PlanOptions::default()).selected_files,
+        vec!["test_top.py".to_owned()]
+    );
+
+    // Dual-platform `--pyargs` extraction never treats backslash-containing names as modules.
+    let pyargs_toks = vec!["--pyargs".to_owned(), r"pkg\sub.mod".to_owned()];
+    let (_, _, posix_pyargs) = extract_addopts_ignore_rules_for_platform(&pyargs_toks, false);
+    assert_eq!(posix_pyargs, vec![r"pkg\sub.mod"]);
+    assert!(!posix_pyargs.contains(&r"pkg\sub/mod".to_owned()));
+    assert!(!posix_pyargs.contains(&r"pkg\sub/mod.py".to_owned()));
+    assert!(!posix_pyargs.contains(&"pkg/sub/mod.py".to_owned()));
+    let (_, _, win_pyargs) = extract_addopts_ignore_rules_for_platform(&pyargs_toks, true);
+    assert_eq!(win_pyargs, vec!["pkg/sub.mod"]);
+
+    // Partial `GraphConfig` (`project_resolved == false`) with caller-set `pytest_ignore` still
+    // inherits `detected_proj.pytest_addopts_roots` when inheriting `detected_proj.pytest_ignore_globs`.
+    let mut partial_tree = InMemoryTree::default();
+    partial_tree.insert(
+        "pytest.ini",
+        b"[pytest]\naddopts = --ignore-glob=* tests/test_ok.py\n".to_vec(),
+    );
+    partial_tree.insert("other/test_other.py", b"def test_o(): pass\n".to_vec());
+    partial_tree.insert("tests/test_ok.py", b"def test_ok(): pass\n".to_vec());
+    partial_tree.insert("tests/test_skip.py", b"def test_s(): pass\n".to_vec());
+    let mut partial_cfg = GraphConfig::default();
+    partial_cfg.project.pytest_ignore = vec!["other".to_owned()];
+    let partial_graph = DependencyGraph::build(&partial_tree, None, partial_cfg);
+    assert_eq!(
+        partial_graph.tests_by_file.keys().collect::<Vec<_>>(),
+        vec!["tests/test_ok.py"]
+    );
 }

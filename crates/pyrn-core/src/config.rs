@@ -100,6 +100,13 @@ pub struct PyrnConfig {
     /// Excluded from test collection/discovery only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pytest_ignore_globs: Vec<String>,
+    /// Positional collection target paths extracted from pytest config `addopts` (e.g.
+    /// `addopts = --ignore=tests tests`, `tests/test_ok.py::test_fn`, `-- -dash`, or `--pyargs`
+    /// dotted module targets). Treated strictly as additional initial-path exemptions when
+    /// evaluating `pytest_ignore` / `pytest_ignore_globs` (matching pytest's `isinitpath`),
+    /// without replacing `testpaths` so unknown plugin option values stay fail-safe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_addopts_roots: Vec<String>,
     /// Repository-relative paths or glob patterns excluded from TIA impact triggering
     /// (edits or deletions matching these patterns never trigger tests or fail-closed fallbacks).
     #[serde(default)]
@@ -163,6 +170,7 @@ impl Default for PyrnConfig {
             ignore_globs: Vec::new(),
             pytest_ignore: Vec::new(),
             pytest_ignore_globs: Vec::new(),
+            pytest_addopts_roots: Vec::new(),
             tia_exclude: Vec::new(),
             exempt_dynamic_imports: Vec::new(),
             max_workers: None,
@@ -538,9 +546,10 @@ impl PyrnConfig {
         if let Some(dsm) = extract_django_settings_from_args(args) {
             self.django_settings_module = Some(dsm);
         }
-        let (ignores, ignore_globs) = extract_ignores_from_args(args);
+        let (ignores, ignore_globs, addopts_roots) = extract_addopts_ignore_rules(args);
         self.pytest_ignore = ignores;
         self.pytest_ignore_globs = ignore_globs;
+        self.pytest_addopts_roots = addopts_roots;
     }
 
     fn apply_pytest_toml_table(&mut self, tbl: &toml::Value, apply_addopts: bool) -> bool {
@@ -1078,6 +1087,10 @@ impl PyrnConfig {
     }
 
     /// Deterministic platform-parameterized variant of [`Self::is_pytest_ignored_below`].
+    ///
+    /// Considers both `explicit_root` and any positional initial collection targets recorded in
+    /// `self.pytest_addopts_roots` (returning `false` if any matching root reaches `rel_path`
+    /// without hitting an ignored prefix).
     #[must_use]
     pub fn is_pytest_ignored_below_for_platform(
         &self,
@@ -1094,12 +1107,87 @@ impl PyrnConfig {
             return false;
         };
         let segments: Vec<&str> = norm.split('/').collect();
-        match explicit_root {
+        let primary_ignored = match explicit_root {
             Some(root) => self
                 .is_pytest_ignored_for_root(&norm, &segments, root, windows_paths)
                 .unwrap_or_else(|| self.is_pytest_ignored_from_depth(&segments, 0, windows_paths)),
             None => self.is_pytest_ignored_from_depth(&segments, 0, windows_paths),
+        };
+        if !primary_ignored {
+            return false;
         }
+        for addopts_root in &self.pytest_addopts_roots {
+            if self.is_pytest_ignored_for_root(&norm, &segments, addopts_root, windows_paths)
+                == Some(false)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Return `true` if directory `rel_dir` can be safely pruned during recursive collection below
+    /// `explicit_root` under `pytest_ignore` / `pytest_ignore_globs`.
+    ///
+    /// Mirrors pytest's `Dir.collect` (`if not session.isinitpath(path, with_parents=True)`):
+    /// directories equal to or strict ancestors of any `self.pytest_addopts_roots` target are never
+    /// pruned so traversal can still reach the exempt nested target while sibling files outside
+    /// that target remain ignored by [`Self::is_pytest_ignored_below`].
+    #[must_use]
+    pub fn is_pytest_dir_ignored_below(&self, rel_dir: &str, explicit_root: Option<&str>) -> bool {
+        self.is_pytest_dir_ignored_below_for_platform(rel_dir, explicit_root, cfg!(windows))
+    }
+
+    /// Deterministic platform-parameterized variant of [`Self::is_pytest_dir_ignored_below`].
+    #[must_use]
+    pub fn is_pytest_dir_ignored_below_for_platform(
+        &self,
+        rel_dir: &str,
+        explicit_root: Option<&str>,
+        windows_paths: bool,
+    ) -> bool {
+        if self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty() {
+            return false;
+        }
+        let NormalizedPytestPath::Relative(dir_norm) =
+            classify_pytest_rel_path(rel_dir, windows_paths)
+        else {
+            return false;
+        };
+        if self.is_addopts_root_or_ancestor(&dir_norm, windows_paths) {
+            return false;
+        }
+        self.is_pytest_ignored_below_for_platform(rel_dir, explicit_root, windows_paths)
+    }
+
+    fn is_addopts_root_or_ancestor(&self, dir_norm: &str, windows_paths: bool) -> bool {
+        if self.pytest_addopts_roots.is_empty() {
+            return false;
+        }
+        let dir_lc = windows_paths.then(|| dir_norm.to_lowercase());
+        for raw_root in &self.pytest_addopts_roots {
+            let NormalizedPytestPath::Relative(root_norm) =
+                classify_pytest_rel_path(raw_root, windows_paths)
+            else {
+                continue;
+            };
+            let hit = match dir_lc.as_deref() {
+                Some(dlc) => {
+                    let rlc = root_norm.to_lowercase();
+                    rlc == dlc || rlc.strip_prefix(dlc).is_some_and(|r| r.starts_with('/'))
+                }
+                None => {
+                    root_norm == dir_norm
+                        || root_norm
+                            .strip_prefix(dir_norm)
+                            .is_some_and(|r| r.starts_with('/'))
+                }
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
     }
 
     fn is_pytest_ignored_below_roots(
@@ -1117,11 +1205,25 @@ impl PyrnConfig {
             return false;
         };
         let segments: Vec<&str> = norm.split('/').collect();
-        if collection_roots.is_empty() {
-            return self.is_pytest_ignored_from_depth(&segments, 0, windows_paths);
-        }
         let mut matched_any_root = false;
-        for raw_root in collection_roots {
+        if collection_roots.is_empty() {
+            matched_any_root = true;
+            if !self.is_pytest_ignored_from_depth(&segments, 0, windows_paths) {
+                return false;
+            }
+        } else {
+            for raw_root in collection_roots {
+                if let Some(ignored) =
+                    self.is_pytest_ignored_for_root(&norm, &segments, raw_root, windows_paths)
+                {
+                    matched_any_root = true;
+                    if !ignored {
+                        return false;
+                    }
+                }
+            }
+        }
+        for raw_root in &self.pytest_addopts_roots {
             if let Some(ignored) =
                 self.is_pytest_ignored_for_root(&norm, &segments, raw_root, windows_paths)
             {
@@ -1948,6 +2050,33 @@ fn push_normalized_ignore(dst: &mut Vec<String>, raw: &str, windows_paths: bool)
     }
 }
 
+fn push_normalized_addopts_root(
+    dst: &mut Vec<String>,
+    raw: &str,
+    pyargs: bool,
+    windows_paths: bool,
+) {
+    let base = raw.split_once("::").map_or(raw, |(path_part, _)| path_part);
+    push_normalized_ignore(dst, base, windows_paths);
+    if pyargs
+        && !base.is_empty()
+        && !base.starts_with('.')
+        && !base.contains('/')
+        && !base.contains('\\')
+        && !base.ends_with(".py")
+        && base.split('.').all(|seg| !seg.is_empty())
+    {
+        let as_path = if base.contains('.') {
+            let p = base.replace('.', "/");
+            push_normalized_ignore(dst, &p, windows_paths);
+            p
+        } else {
+            base.to_owned()
+        };
+        push_normalized_ignore(dst, &format!("{as_path}.py"), windows_paths);
+    }
+}
+
 /// Extract normalized, deduplicated `(--ignore, --ignore-glob)` values from pytest CLI / `addopts`
 /// arguments (`--ignore=<path>`, `--ignore <path>`, `--ignore-glob=<glob>`, `--ignore-glob <glob>`).
 ///
@@ -1966,19 +2095,52 @@ pub fn extract_ignores_from_args_for_platform(
     args: &[String],
     windows_paths: bool,
 ) -> (Vec<String>, Vec<String>) {
+    let (ignores, ignore_globs, _) = extract_addopts_ignore_rules_for_platform(args, windows_paths);
+    (ignores, ignore_globs)
+}
+
+/// Extract normalized, deduplicated `(--ignore, --ignore-glob, positional_roots)` from pytest
+/// `addopts` arguments using the host platform's path-separator and case-dedup rules.
+///
+/// Positional targets include non-`-` tokens outside known core pytest option-value slots, all
+/// tokens after `--` (including `-`-prefixed paths such as `-dash`), nodeids stripped at `::`,
+/// and dotted module/package paths when `--pyargs` is present. Values following unknown plugin
+/// options are conservatively included as potential initial roots so ignore filtering fails safe
+/// (never drops eligible tests). Repo-root `.` targets are excluded because `.` does not exempt
+/// child directories in pytest.
+#[must_use]
+pub fn extract_addopts_ignore_rules(args: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    extract_addopts_ignore_rules_for_platform(args, cfg!(windows))
+}
+
+/// Deterministic platform-parameterized variant of [`extract_addopts_ignore_rules`].
+#[must_use]
+pub fn extract_addopts_ignore_rules_for_platform(
+    args: &[String],
+    windows_paths: bool,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut ignores = Vec::new();
     let mut ignore_globs = Vec::new();
+    let mut raw_roots: Vec<&str> = Vec::new();
+    let mut pyargs = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--" {
+            raw_roots.extend(args[i + 1..].iter().map(String::as_str));
             break;
+        }
+        if arg == "--pyargs" {
+            pyargs = true;
+            i += 1;
+            continue;
         }
         if (arg == "--ignore" || arg == "--ignore-glob")
             && let Some(raw) = args.get(i + 1)
         {
             let next = raw.as_str();
             if next == "--" {
+                raw_roots.extend(args[i + 2..].iter().map(String::as_str));
                 break;
             }
             if !next.starts_with('-') {
@@ -1998,14 +2160,21 @@ pub fn extract_ignores_from_args_for_platform(
             && let Some(next) = args.get(i + 1)
         {
             if next == "--" {
+                raw_roots.extend(args[i + 2..].iter().map(String::as_str));
                 break;
             }
             i += 2;
             continue;
+        } else if !arg.is_empty() && !arg.starts_with('-') {
+            raw_roots.push(arg);
         }
         i += 1;
     }
-    (ignores, ignore_globs)
+    let mut roots = Vec::new();
+    for raw in raw_roots {
+        push_normalized_addopts_root(&mut roots, raw, pyargs, windows_paths);
+    }
+    (ignores, ignore_globs, roots)
 }
 
 fn matches_ignore_lists(rel_path: &str, ignore: &[String], ignore_globs: &[String]) -> bool {
