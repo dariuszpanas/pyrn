@@ -1619,22 +1619,24 @@ async fn execute_cold_run_inner(
                 let quote_ini_items = |items: &[String]| -> String {
                     items
                         .iter()
-                        .map(|s| {
-                            if s.chars().any(char::is_whitespace) {
-                                format!("\"{s}\"")
-                            } else {
-                                s.clone()
-                            }
-                        })
+                        .map(|s| crate::discovery::shlex_quote_ini_token(s))
                         .collect::<Vec<_>>()
                         .join(" ")
                 };
+                let addopts_overrides_pythonpath =
+                    crate::discovery::detect_pytest_supports_addopts_pythonpath_override(
+                        &cfg.project_root,
+                        Some(effective_python_exe.as_str()),
+                        env_pythonpath.as_deref(),
+                        Some(&merged_env),
+                    );
                 let effective_worker = crate::discovery::resolve_effective_discovery_for_root(
                     base_dir,
                     &pyrn_cfg,
                     cfg.config_file.as_deref(),
                     &cfg.extra_pytest_args,
                     env_addopts.as_deref(),
+                    addopts_overrides_pythonpath,
                 );
                 worker_extra_args.push("-o".to_owned());
                 worker_extra_args.push(format!(

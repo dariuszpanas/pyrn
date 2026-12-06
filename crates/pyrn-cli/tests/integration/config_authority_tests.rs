@@ -1680,4 +1680,149 @@ fn base_symlinked_config_and_empty_python_functions_pattern_preserved_under_tia_
         Some(1),
         "expected test_comma_pp to import from `src,extra` and pass: {comma_json}"
     );
+
+    // 7. Checkout directory containing an apostrophe (`project_O'Brien`) with base `pythonpath = src`
+    //    must shell-escape the rebased path so pytest's `shlex.split` never raises `No closing quotation`.
+    let quote_parent = tempfile::tempdir().unwrap();
+    let quote_repo = quote_parent.path().join("project_O'Brien");
+    fs::create_dir_all(quote_repo.join("src")).unwrap();
+    fs::create_dir_all(quote_repo.join("tests")).unwrap();
+    git_ok(&quote_repo, &["init"]);
+    git_ok(&quote_repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&quote_repo, &["config", "user.name", "Test"]);
+    fs::write(
+        quote_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\npythonpath = src\n",
+    )
+    .unwrap();
+    fs::write(quote_repo.join("src/ob_mod.py"), "OB_VAL = 1\n").unwrap();
+    fs::write(
+        quote_repo.join("tests/test_ob.py"),
+        "from ob_mod import OB_VAL\n\ndef test_ob():\n    assert OB_VAL == 2\n",
+    )
+    .unwrap();
+    git_ok(&quote_repo, &["add", "."]);
+    git_ok(&quote_repo, &["commit", "-m", "base in O'Brien dir"]);
+    git_ok(&quote_repo, &["branch", "base-ob"]);
+
+    fs::write(quote_repo.join("src/ob_mod.py"), "OB_VAL = 2\n").unwrap();
+    let ob_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            quote_repo.to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "--tia",
+            "--base",
+            "base-ob",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ob_run.status.code(),
+        Some(0),
+        "expected checkout path containing apostrophe to shell-escape pythonpath cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&ob_run.stdout),
+        String::from_utf8_lossy(&ob_run.stderr)
+    );
+    let ob_json: serde_json::Value = serde_json::from_slice(&ob_run.stdout).unwrap();
+    assert_eq!(
+        ob_json["receipt"]["tests_passed"].as_u64(),
+        Some(1),
+        "expected test_ob in project_O'Brien to pass: {ob_json}"
+    );
+
+    // 8. `pythonpath = old_pkg` + `addopts = -o pythonpath=new_pkg` (without CLI `-o addopts=`)
+    //    must match the active pytest interpreter's exact resolution order (pytest <= 9.0 imports
+    //    `old_pkg`; pytest >= 9.1 / #14442 imports `new_pkg`).
+    let probe = Command::new(&python)
+        .args([
+            "-c",
+            "import inspect, _pytest.config; print('new' if 'parse_override_ini(self.known_args_namespace.override_ini)' in inspect.getsource(_pytest.config.Config.parse) else 'old')",
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let expected_pkg = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+    let ver_repo = tempfile::tempdir().unwrap();
+    git_ok(ver_repo.path(), &["init"]);
+    git_ok(
+        ver_repo.path(),
+        &["config", "user.email", "test@example.com"],
+    );
+    git_ok(ver_repo.path(), &["config", "user.name", "Test"]);
+    fs::create_dir_all(ver_repo.path().join("old_pkg")).unwrap();
+    fs::create_dir_all(ver_repo.path().join("new_pkg")).unwrap();
+    fs::create_dir_all(ver_repo.path().join("tests")).unwrap();
+    fs::write(
+        ver_repo.path().join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\npythonpath = old_pkg\naddopts = -o pythonpath=new_pkg\n",
+    )
+    .unwrap();
+    fs::write(ver_repo.path().join("old_pkg/mod_v.py"), "TAG = 'old_1'\n").unwrap();
+    fs::write(ver_repo.path().join("new_pkg/mod_v.py"), "TAG = 'new_1'\n").unwrap();
+    let expected_val = format!("{expected_pkg}_2");
+    fs::write(
+        ver_repo.path().join("tests/test_ver_parity.py"),
+        format!(
+            "from mod_v import TAG\n\ndef test_ver_parity():\n    assert TAG == '{expected_val}'\n"
+        ),
+    )
+    .unwrap();
+    git_ok(ver_repo.path(), &["add", "."]);
+    git_ok(
+        ver_repo.path(),
+        &["commit", "-m", "base for pytest addopts parity"],
+    );
+    git_ok(ver_repo.path(), &["branch", "base-ver-parity"]);
+
+    // Edit ONLY the active pytest version's winning package directory and verify both TIA
+    // selection and worker execution agree with `python -m pytest`.
+    let winning_file = if expected_pkg == "new" {
+        "new_pkg/mod_v.py"
+    } else {
+        "old_pkg/mod_v.py"
+    };
+    fs::write(
+        ver_repo.path().join(winning_file),
+        format!("TAG = '{expected_val}'\n"),
+    )
+    .unwrap();
+    let ver_run = Command::new(pyrn_bin())
+        .args([
+            "run",
+            "--repo",
+            ver_repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "--tia",
+            "--base",
+            "base-ver-parity",
+            "-w",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ver_run.status.code(),
+        Some(0),
+        "expected pyrn to match active pytest ({expected_pkg}) on addopts -o pythonpath: stdout={} stderr={}",
+        String::from_utf8_lossy(&ver_run.stdout),
+        String::from_utf8_lossy(&ver_run.stderr)
+    );
+    let ver_json: serde_json::Value = serde_json::from_slice(&ver_run.stdout).unwrap();
+    assert_eq!(
+        ver_json["receipt"]["tests_passed"].as_u64(),
+        Some(1),
+        "expected test_ver_parity to select and pass against {winning_file}: {ver_json}"
+    );
 }
