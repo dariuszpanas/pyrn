@@ -1,4 +1,4 @@
-//! Deterministic 64-hex BLAKE3 content-addressed cache-key engine (`pyrn.test-key.v2`).
+//! Deterministic 64-hex BLAKE3 content-addressed cache-key engine (`pyrn.test-key.v3`).
 //!
 //! Pure in-memory (zero filesystem/SQLite coupling):
 //! - Zero absolute paths in any cache key -> portable across commits, branches, and git worktrees.
@@ -145,7 +145,7 @@ impl DependencyGraph {
         self.compute_cache_keys_internal(None, env_values, tier)
     }
 
-    /// Compute deterministic 64-hex BLAKE3 content-addressed cache keys (`pyrn.test-key.v2`)
+    /// Compute deterministic 64-hex BLAKE3 content-addressed cache keys (`pyrn.test-key.v3`)
     /// strictly for test nodes belonging to `selected_files`, avoiding full-suite closure sweeps
     /// during incremental `--tia --cache` runs while producing bit-for-bit identical keys.
     #[must_use]
@@ -409,7 +409,7 @@ impl DependencyGraph {
         }
     }
 
-    /// Compute deterministic 64-hex BLAKE3 empty-collection cache keys (`pyrn.collection-key.v2`)
+    /// Compute deterministic 64-hex BLAKE3 empty-collection cache keys (`pyrn.collection-key.v3`)
     /// for every discovered test file, pairing each key with its fail-closed static collection
     /// surface proof over the file's transitive top-level import & `PackageInit` closure.
     #[must_use]

@@ -28,7 +28,7 @@
 | `wall_ms` | `u64` | Total wall-clock duration in milliseconds. |
 | `tests_total` | `usize` | Total tests (`total_collected + tests_cached` for `run`; total repo test nodes for `plan`). |
 | `tests_selected` | `usize` | Tests selected after TIA/target filtering. |
-| `tests_cached` | `usize` | Tests served from `CasTestCache` (or skipped as unchanged in `plan`). |
+| `tests_cached` | `usize` | Tests served from `CasTestCache` (or skipped as unchanged in `plan`), counted per static AST base nodeid (a parametrized test function counts as `1` hit rather than `N` expanded pytest items). |
 | `tests_tainted` | `usize` | Selected tests classified as `CacheSafety::TaintedAlwaysRun`. |
 | `tests_passed` | `usize` | Executed tests with outcome `passed`. |
 | `tests_failed` | `usize` | Sum of `failed + errors + timed_out + crashed` in `run` (`0` in `plan`). |
@@ -212,7 +212,7 @@ Every key in exact emission order:
 | --- | --- | --- | --- |
 | `tests_total` | `i64` | `total_collected + tests_cached` | Total discovered test nodes in repo |
 | `tests_selected` | `i64` | Tests selected for this run | Impacted test nodes selected by TIA |
-| `tests_cached` | `i64` | Verified CAS hits skipped | Unchanged test nodes (`total - selected`) |
+| `tests_cached` | `i64` | Verified CAS hits skipped (per static AST base nodeid; parametrized test function = `1`) | Unchanged test nodes (`total - selected`) |
 | `tests_tainted` | `i64` | Selected tests marked `TaintedAlwaysRun` | Impacted tests marked `TaintedAlwaysRun` |
 | `tests_passed` | `i64` | Executed tests with outcome `passed` | `0` |
 | `tests_failed` | `i64` | `failed + errors + timed_out + crashed` | `0` |

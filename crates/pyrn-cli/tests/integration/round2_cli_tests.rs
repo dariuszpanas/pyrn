@@ -375,6 +375,19 @@ fn r2_32_and_r2_46_corrupt_cas_recovery_cache_aliases_config_init_and_doctor() {
         stats_txt.contains("Empty-collect"),
         "expected empty-collection row in cache status:\n{stats_txt}"
     );
+    assert!(
+        stats_txt.contains("not tracked (read-only lock-free CAS lookups)"),
+        "expected honest untracked cache-hits label in cache status:\n{stats_txt}"
+    );
+    assert!(
+        stats_txt.contains("per static AST nodeid"),
+        "expected static AST nodeid accounting note in cache status:\n{stats_txt}"
+    );
+    assert!(
+        !stats_txt.contains("Cache hits     0 cumulative hits")
+            && !stats_txt.contains("0 cumulative hits across"),
+        "cache status must not display misleading zero cumulative hits label:\n{stats_txt}"
+    );
 
     // Corrupt every `cas_cache.sqlite3` in the cache dir.
     let mut cas_dbs = Vec::new();
@@ -1705,5 +1718,151 @@ fn r2_40_plugin_collection_modifyitems_deselect_explicit_nodeid_exits_5_cold_and
             .as_array()
             .is_some_and(Vec::is_empty),
         "plugin-deselected explicit nodeid (daemon) must not emit ERROR: not found: {rep_daemon}"
+    );
+}
+
+#[test]
+fn cache_status_clarifies_untracked_and_recorded_hits_without_breaking_json() {
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+
+    // Initialize the cache DB and locate its exact path via `--json`.
+    let init = Command::new(pyrn_bin())
+        .args([
+            "cache",
+            "status",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+    let init_json: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
+    let db_path = PathBuf::from(init_json["cas_db_path"].as_str().unwrap());
+
+    // Seed a passing entry and perform a read-only hit lookup (`record_hits = true` is ignored).
+    let mut cas = pyrn_core::CasTestCache::open(&db_path).unwrap();
+    cas.put_passing_batch(&[pyrn_core::CachedTestEntry {
+        cache_key: "a".repeat(64),
+        role: pyrn_core::SlotRole::Agent,
+        project_fp: "proj-fp-1".to_owned(),
+        env_fingerprint: "env-fp-1".to_owned(),
+        nodeid: "tests/test_param.py::test_cases".to_owned(),
+        outcome: "passed".to_owned(),
+        duration_ms: 1.5,
+        commit_sha: "abc1234".to_owned(),
+        witness_128b: "w".repeat(32),
+        confidence_tier: "strict_impacted".to_owned(),
+        created_at_epoch_s: 1_700_000_000,
+        hit_count: 0,
+    }])
+    .unwrap();
+    let hits = cas
+        .lookup_passing_hits(
+            pyrn_core::SlotRole::Agent,
+            "proj-fp-1",
+            "env-fp-1",
+            &["a".repeat(64)],
+            true,
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    drop(cas);
+
+    // Human output must explain hit counting honestly and note static AST nodeid units.
+    let plain_out = Command::new(pyrn_bin())
+        .args([
+            "--plain",
+            "cache",
+            "status",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(plain_out.status.code(), Some(0));
+    let plain_txt = String::from_utf8_lossy(&plain_out.stdout);
+    assert!(
+        plain_txt.contains("per static AST nodeid"),
+        "expected static AST nodeid label:\n{plain_txt}"
+    );
+    assert!(
+        plain_txt.contains("1 distinct project(s)"),
+        "expected distinct project count row:\n{plain_txt}"
+    );
+    assert!(
+        plain_txt.contains("not tracked (read-only lock-free CAS lookups)"),
+        "expected untracked hit-counter explanation:\n{plain_txt}"
+    );
+    assert!(
+        !plain_txt.contains("0 cumulative hits across"),
+        "must not print misleading zero cumulative hits:\n{plain_txt}"
+    );
+
+    // JSON schema preserves `stats.total_hits` and `stats.distinct_projects`.
+    let json_out = Command::new(pyrn_bin())
+        .args([
+            "cache",
+            "status",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0));
+    let json_val: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json_val["command"].as_str(), Some("cache.status"));
+    assert_eq!(json_val["stats"]["total_entries"].as_i64(), Some(1));
+    assert_eq!(json_val["stats"]["total_hits"].as_i64(), Some(0));
+    assert_eq!(json_val["stats"]["distinct_projects"].as_i64(), Some(1));
+
+    // Pre-existing non-zero `hit_count` rows are still surfaced with a clear caveat.
+    let mut cas = pyrn_core::CasTestCache::open(&db_path).unwrap();
+    cas.put_passing_batch(&[pyrn_core::CachedTestEntry {
+        cache_key: "b".repeat(64),
+        role: pyrn_core::SlotRole::Agent,
+        project_fp: "proj-fp-2".to_owned(),
+        env_fingerprint: "env-fp-1".to_owned(),
+        nodeid: "tests/test_other.py::test_ok".to_owned(),
+        outcome: "passed".to_owned(),
+        duration_ms: 2.0,
+        commit_sha: "def5678".to_owned(),
+        witness_128b: "w".repeat(32),
+        confidence_tier: "strict_impacted".to_owned(),
+        created_at_epoch_s: 1_700_000_000,
+        hit_count: 7,
+    }])
+    .unwrap();
+    drop(cas);
+
+    let recorded_out = Command::new(pyrn_bin())
+        .args([
+            "--plain",
+            "cache",
+            "status",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(recorded_out.status.code(), Some(0));
+    let recorded_txt = String::from_utf8_lossy(&recorded_out.stdout);
+    assert!(
+        recorded_txt.contains("2 distinct project(s)"),
+        "expected updated project count:\n{recorded_txt}"
+    );
+    assert!(
+        recorded_txt.contains("7 recorded (not incremented on read-only CAS lookups)"),
+        "expected recorded-hits caveat:\n{recorded_txt}"
     );
 }
