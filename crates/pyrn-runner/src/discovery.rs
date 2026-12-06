@@ -739,6 +739,59 @@ pub fn merge_explicit_allowlists(
     }
 }
 
+fn resolve_target_preserving_repo_symlinks(
+    root_canon: &Path,
+    project_root: &Path,
+    raw_path: &str,
+) -> Result<(PathBuf, PathBuf, bool, String)> {
+    let p = PathBuf::from(raw_path);
+    let full = if p.is_absolute() {
+        p.clone()
+    } else {
+        project_root.join(&p)
+    };
+    if fs::metadata(&full).is_err() {
+        bail!("target path does not exist: '{raw_path}'");
+    }
+    let deref_canon = clean_canonical_path(
+        fs::canonicalize(&full).with_context(|| format!("resolve target path '{raw_path}'"))?,
+    );
+
+    if !p.is_absolute() {
+        let cand = lexically_normalize_path(&root_canon.join(&p));
+        if cand == root_canon {
+            return Ok((cand, deref_canon, true, String::new()));
+        }
+        if let Some(rel) = strip_repo_root_posix(root_canon, &cand)
+            && fs::metadata(&cand).is_ok()
+        {
+            return Ok((cand, deref_canon, true, rel));
+        }
+    } else {
+        let cleaned = lexically_normalize_path(&clean_canonical_path(p));
+        if cleaned == root_canon {
+            return Ok((cleaned, deref_canon, true, String::new()));
+        }
+        if let Some(rel) = strip_repo_root_posix(root_canon, &cleaned)
+            && fs::metadata(&cleaned).is_ok()
+        {
+            return Ok((cleaned, deref_canon, true, rel));
+        }
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink())
+            && let (Some(parent), Some(name)) = (full.parent(), full.file_name())
+            && let Ok(parent_canon) = fs::canonicalize(parent)
+        {
+            let joined = clean_canonical_path(parent_canon).join(name);
+            if let Some(rel) = strip_repo_root_posix(root_canon, &joined) {
+                return Ok((joined, deref_canon, true, rel));
+            }
+        }
+    }
+
+    let is_inside_root = deref_canon == root_canon || deref_canon.strip_prefix(root_canon).is_ok();
+    let rel = to_rel_posix(root_canon, &deref_canon);
+    Ok((deref_canon.clone(), deref_canon, is_inside_root, rel))
+}
 /// Parse and validate explicit target arguments (`file`, `dir`, or `file::nodeid`) against
 /// `project_root`.
 ///
@@ -781,23 +834,10 @@ pub fn resolve_targets(project_root: &Path, targets: &[String]) -> Result<Resolv
             }
         }
 
-        let p = PathBuf::from(raw_path);
-        let full = if p.is_absolute() {
-            p
-        } else {
-            project_root.join(&p)
-        };
-        if !full.exists() {
-            bail!("target path does not exist: '{raw_path}'");
-        }
+        let (lexical_path, deref_canon, is_inside_root, rel) =
+            resolve_target_preserving_repo_symlinks(&root_canon, project_root, raw_path)?;
 
-        let canon = clean_canonical_path(
-            fs::canonicalize(&full).with_context(|| format!("resolve target path '{raw_path}'"))?,
-        );
-        let is_inside_root = canon.strip_prefix(&root_canon).is_ok();
-        let rel = to_rel_posix(&root_canon, &canon);
-
-        if canon.is_dir() {
+        if deref_canon.is_dir() {
             if selector_opt.is_some() {
                 bail!(
                     "invalid nodeid target '{raw}': '{raw_path}' is a directory, expected a Python test file"
@@ -812,15 +852,23 @@ pub fn resolve_targets(project_root: &Path, targets: &[String]) -> Result<Resolv
             if seen_file_targets.insert(target_str.clone()) {
                 file_targets.push(target_str);
             }
-        } else if canon.is_file() {
+        } else if deref_canon.is_file() {
             if let Some(selector) = selector_opt {
                 if !is_inside_root {
                     bail!(
                         "invalid nodeid target '{raw}': target file must be inside the repository root"
                     );
                 }
-                let is_py = canon.extension().and_then(|e| e.to_str()) == Some("py");
-                if !is_py && !has_ancestor_custom_collector(&root_canon, &canon) {
+                let ext_lower = lexical_path
+                    .extension()
+                    .or_else(|| deref_canon.extension())
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                let is_py_or_doctest = matches!(ext_lower.as_deref(), Some("py" | "txt" | "rst"));
+                if !is_py_or_doctest
+                    && !has_ancestor_custom_collector(&root_canon, &lexical_path)
+                    && !has_ancestor_custom_collector(&root_canon, &deref_canon)
+                {
                     bail!("invalid nodeid target '{raw}': '{raw_path}' is not a Python (.py) file");
                 }
                 let canonical_nodeid = format!("{rel}::{selector}");
@@ -893,6 +941,7 @@ pub(crate) struct DiscoveryEnv<'a> {
 pub(crate) struct EffectiveDiscoveryConfig {
     pub(crate) config: PyrnConfig,
     pub(crate) doctest_modules: bool,
+    pub(crate) doctest_globs: Vec<String>,
     pub(crate) explicit_testpaths: bool,
     pub(crate) active_plugins: Vec<String>,
     pub(crate) disabled_plugins: BTreeSet<String>,
@@ -1147,6 +1196,7 @@ fn extend_unique_strings(dst: &mut Vec<String>, items: Vec<String>) {
 #[derive(Clone, Debug, Default)]
 struct ExtraPytestDiscoveryOpts {
     usefixtures: Vec<String>,
+    doctest_glob: Option<Vec<String>>,
     asyncio_fixture_loop_scope: Option<String>,
     asyncio_test_loop_scope: Option<String>,
     log_file: Option<PathBuf>,
@@ -1171,6 +1221,7 @@ fn is_stateful_asyncio_loop_scope(raw: &str) -> bool {
 impl ExtraPytestDiscoveryOpts {
     fn clear(&mut self) {
         self.usefixtures.clear();
+        self.doctest_glob = None;
         self.asyncio_fixture_loop_scope = None;
         self.asyncio_test_loop_scope = None;
         self.log_file = None;
@@ -1180,6 +1231,9 @@ impl ExtraPytestDiscoveryOpts {
     fn apply_from_toml_table(&mut self, table: &toml::Value) {
         if let Some(v) = extract_toml_str_list(table.get("usefixtures")) {
             extend_unique_strings(&mut self.usefixtures, v);
+        }
+        if let Some(v) = extract_toml_str_list(table.get("doctest_glob")) {
+            self.doctest_glob = Some(v);
         }
         if let Some(s) = table
             .get("asyncio_default_fixture_loop_scope")
@@ -1204,6 +1258,12 @@ impl ExtraPytestDiscoveryOpts {
     fn apply_from_ini_entries(&mut self, entries: &BTreeMap<String, String>) {
         if let Some(raw) = entries.get("usefixtures") {
             extend_unique_strings(&mut self.usefixtures, split_ini_values(raw));
+        }
+        if let Some(raw) = entries.get("doctest_glob") {
+            let v = split_ini_values(raw);
+            if !v.is_empty() {
+                self.doctest_glob = Some(v);
+            }
         }
         if let Some(raw) = entries.get("asyncio_default_fixture_loop_scope") {
             self.asyncio_fixture_loop_scope = Some(raw.trim().to_owned());
@@ -1631,12 +1691,33 @@ fn parse_pytest_override_args(
     out_config_file: &mut Option<PathBuf>,
     out_overrides: &mut Vec<(String, String)>,
     out_doctest_modules: &mut bool,
+    out_doctest_globs: &mut Vec<String>,
 ) {
     let mut i = 0usize;
     while i < args.len() {
         let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
         if tok == "--doctest-modules" {
             *out_doctest_modules = true;
+            i += 1;
+            continue;
+        }
+        if tok == "--doctest-glob" {
+            if let Some(val) = args.get(i + 1) {
+                let clean = val.trim();
+                if !clean.is_empty() {
+                    out_doctest_globs.push(clean.to_owned());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok.strip_prefix("--doctest-glob=") {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                out_doctest_globs.push(clean.to_owned());
+            }
             i += 1;
             continue;
         }
@@ -1795,6 +1876,7 @@ fn resolve_effective_discovery_config_with_env(
     let mut cli_config_file: Option<PathBuf> = None;
     let mut cli_overrides = Vec::new();
     let mut cli_doctest_modules = options.doctest_modules;
+    let mut cli_doctest_globs = Vec::new();
     let env_tokens: Vec<String> = env_addopts.map(split_shell_tokens).unwrap_or_default();
 
     // Apply `PYTEST_ADDOPTS` before explicit CLI `-c` / passthrough args (matching pytest).
@@ -1804,6 +1886,7 @@ fn resolve_effective_discovery_config_with_env(
             &mut cli_config_file,
             &mut cli_overrides,
             &mut cli_doctest_modules,
+            &mut cli_doctest_globs,
         );
     }
 
@@ -1816,6 +1899,7 @@ fn resolve_effective_discovery_config_with_env(
         &mut cli_config_file,
         &mut cli_overrides,
         &mut cli_doctest_modules,
+        &mut cli_doctest_globs,
     );
 
     if let Some(ref cfg_file) = cli_config_file {
@@ -1852,7 +1936,9 @@ fn resolve_effective_discovery_config_with_env(
         |tokens: &[String],
          source_roots: &mut Vec<String>,
          extra_pythonpath: &mut Vec<String>,
-         extra_opts: &mut ExtraPytestDiscoveryOpts| {
+         extra_opts: &mut ExtraPytestDiscoveryOpts,
+         out_addopts_doctest_globs: &mut Vec<String>| {
+            out_addopts_doctest_globs.clear();
             if tokens.is_empty() {
                 return;
             }
@@ -1864,6 +1950,7 @@ fn resolve_effective_discovery_config_with_env(
                 &mut addopts_cfg,
                 &mut addopts_overrides,
                 &mut addopts_doc,
+                out_addopts_doctest_globs,
             );
             for (key, val) in addopts_overrides {
                 match key.as_str() {
@@ -1878,6 +1965,9 @@ fn resolve_effective_discovery_config_with_env(
                     }
                     "usefixtures" => {
                         extra_opts.usefixtures = split_ini_values(&val);
+                    }
+                    "doctest_glob" => {
+                        extra_opts.doctest_glob = Some(split_ini_values(&val));
                     }
                     "asyncio_default_fixture_loop_scope" => {
                         extra_opts.asyncio_fixture_loop_scope = Some(val.trim().to_owned());
@@ -1904,11 +1994,13 @@ fn resolve_effective_discovery_config_with_env(
     if let Some((_, last_addopts)) = cli_overrides.iter().rev().find(|(k, _)| k == "addopts") {
         config_addopts_tokens = split_shell_tokens(last_addopts);
     }
+    let mut addopts_doctest_globs = Vec::new();
     apply_addopts_ini_overrides(
         &config_addopts_tokens,
         &mut cfg.source_roots,
         &mut extra_pythonpath,
         &mut extra_opts,
+        &mut addopts_doctest_globs,
     );
 
     let addopts_doctest = config_addopts_tokens
@@ -1946,6 +2038,9 @@ fn resolve_effective_discovery_config_with_env(
             "usefixtures" => {
                 extra_opts.usefixtures = split_ini_values(&val);
             }
+            "doctest_glob" => {
+                extra_opts.doctest_glob = Some(split_ini_values(&val));
+            }
             "asyncio_default_fixture_loop_scope" => {
                 extra_opts.asyncio_fixture_loop_scope = Some(val.trim().to_owned());
             }
@@ -1980,6 +2075,21 @@ fn resolve_effective_discovery_config_with_env(
     );
     active_plugins.retain(|p| !disabled_plugins.contains(p));
 
+    let doctest_plugin_disabled =
+        disabled_plugins.contains("doctest") || disabled_plugins.contains("_pytest.doctest");
+    let doctest_globs = if doctest_plugin_disabled {
+        Vec::new()
+    } else if !addopts_doctest_globs.is_empty() || !cli_doctest_globs.is_empty() {
+        let mut combined = Vec::new();
+        extend_unique_strings(&mut combined, addopts_doctest_globs);
+        extend_unique_strings(&mut combined, cli_doctest_globs);
+        combined
+    } else if let Some(ini_globs) = extra_opts.doctest_glob.take() {
+        ini_globs
+    } else {
+        vec!["test*.txt".to_owned()]
+    };
+
     let mut configured_report_outputs = Vec::new();
     if let Some(ref p) = extra_opts.log_file {
         push_unique_report_path(&mut configured_report_outputs, p.clone());
@@ -1995,6 +2105,7 @@ fn resolve_effective_discovery_config_with_env(
     EffectiveDiscoveryConfig {
         config: cfg,
         doctest_modules: cli_doctest_modules || addopts_doctest,
+        doctest_globs,
         explicit_testpaths,
         active_plugins,
         disabled_plugins,
@@ -2441,12 +2552,19 @@ pub(crate) fn effective_worker_pytest_args_with_env(
     extra_pytest_args: &[String],
     env_addopts: Option<&str>,
 ) -> Vec<String> {
-    let (_eff_cfg, doctest_modules) = apply_pytest_cli_overrides_with_env_addopts(
-        project_root,
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let eff = resolve_effective_discovery_config_with_env(
+        &root_canon,
         base,
-        config_file,
-        extra_pytest_args,
+        &DiscoveryOptions {
+            config_file,
+            extra_pytest_args,
+            doctest_modules: false,
+        },
         env_addopts,
+        None,
     );
     let mut out = Vec::new();
     if let Some(raw_env) = env_addopts {
@@ -2455,8 +2573,17 @@ pub(crate) fn effective_worker_pytest_args_with_env(
         out.extend(sanitize_pytest_addopts_tokens(&env_tokens, strip_cfg));
     }
     out.extend(extra_pytest_args.iter().cloned());
-    if doctest_modules && !out.iter().any(|arg| arg == "--doctest-modules") {
+    if eff.doctest_modules && !out.iter().any(|arg| arg == "--doctest-modules") {
         out.push("--doctest-modules".to_owned());
+    }
+    let has_cli_doctest_glob = out
+        .iter()
+        .any(|arg| arg == "--doctest-glob" || arg.starts_with("--doctest-glob="));
+    if !has_cli_doctest_glob && !eff.doctest_globs.is_empty() && eff.doctest_globs != ["test*.txt"]
+    {
+        for pat in &eff.doctest_globs {
+            out.push(format!("--doctest-glob={pat}"));
+        }
     }
     out
 }
@@ -3009,6 +3136,83 @@ impl GitIgnoreMatcher {
         }
         self.is_single_path_ignored(&rel, is_dir)
     }
+
+    fn is_ignored_below_explicit_dir(
+        &self,
+        abs_path: &Path,
+        explicit_dir_abs: &Path,
+        is_dir: bool,
+    ) -> bool {
+        let Ok(base_os) = explicit_dir_abs.strip_prefix(&self.git_root) else {
+            return false;
+        };
+        let base_rel = normalize_rel_path(&base_os.to_string_lossy())
+            .trim_end_matches('/')
+            .to_owned();
+        if base_rel.is_empty() {
+            return self.is_ignored(abs_path, is_dir);
+        }
+        let Ok(rel_os) = abs_path.strip_prefix(&self.git_root) else {
+            return false;
+        };
+        let rel = normalize_rel_path(&rel_os.to_string_lossy());
+        if rel.is_empty() || rel == base_rel {
+            return false;
+        }
+        let key = tracked_lookup_key(&rel);
+        if is_dir {
+            if self.tracked_dirs.contains(&key) || self.tracked_files.contains(&key) {
+                return false;
+            }
+        } else if self.tracked_files.contains(&key) {
+            return false;
+        }
+
+        let eval_nested = |target_rel: &str, target_is_dir: bool| -> bool {
+            let Some(sub_under_base) = target_rel
+                .strip_prefix(&base_rel)
+                .and_then(|s| s.strip_prefix('/'))
+            else {
+                return false;
+            };
+            let mut ignored = false;
+            self.ensure_dir_loaded(&base_rel);
+            if let Some(rules) = self.dir_rules.borrow().get(&base_rel) {
+                Self::eval_rules(rules, sub_under_base, target_is_dir, &mut ignored);
+            }
+            let mut search_from = 0usize;
+            while let Some(slash_offset) = sub_under_base[search_from..].find('/') {
+                let sub_dir_end = search_from + slash_offset;
+                let dir_rel = format!("{base_rel}/{}", &sub_under_base[..sub_dir_end]);
+                let sub_rel = &sub_under_base[sub_dir_end + 1..];
+                if !sub_rel.is_empty() {
+                    self.ensure_dir_loaded(&dir_rel);
+                    if let Some(rules) = self.dir_rules.borrow().get(&dir_rel) {
+                        Self::eval_rules(rules, sub_rel, target_is_dir, &mut ignored);
+                    }
+                }
+                search_from = sub_dir_end + 1;
+            }
+            ignored
+        };
+
+        let prefix_len = base_rel.len() + 1;
+        if rel.len() > prefix_len
+            && rel.starts_with(&base_rel)
+            && rel.as_bytes()[base_rel.len()] == b'/'
+        {
+            let mut search_from = prefix_len;
+            while let Some(slash_offset) = rel[search_from..].find('/') {
+                let dir_end = search_from + slash_offset;
+                let ancestor_rel = &rel[..dir_end];
+                if eval_nested(ancestor_rel, true) {
+                    return true;
+                }
+                search_from = dir_end + 1;
+            }
+        }
+        eval_nested(&rel, is_dir)
+    }
 }
 
 /// Discover test files under `targets` (files, directories, or `file::nodeid` targets) honoring
@@ -3392,6 +3596,23 @@ fn parse_string_sequence_literal(raw: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+fn find_unescaped_triple_quote(s: &str, tq: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let tq_bytes = tq.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\' {
+            idx += 2;
+            continue;
+        }
+        if bytes[idx..].starts_with(tq_bytes) {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
 fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -3400,43 +3621,36 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
     let mut triple_quote: Option<&'static str> = None;
 
     for raw_line in content.lines() {
-        if let Some(tq) = triple_quote {
-            if let Some(pos) = raw_line.find(tq) {
-                let after = &raw_line[pos + 3..];
-                triple_quote = None;
-                if !after.trim().is_empty() {
-                    cur.push(' ');
-                    cur.push_str(after.trim());
-                }
+        let (scan_str, indent) = if let Some(tq) = triple_quote {
+            let Some(pos) = find_unescaped_triple_quote(raw_line, tq) else {
+                continue;
+            };
+            triple_quote = None;
+            cur_indent.get_or_insert(0);
+            cur.push_str(tq);
+            (&raw_line[pos + 3..], cur_indent.unwrap_or(0))
+        } else {
+            let trimmed_start = raw_line.trim_start();
+            if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+                continue;
             }
-            if triple_quote.is_none() && bracket_depth == 0 && !cur.trim().is_empty() {
-                out.push((cur_indent.unwrap_or(0), cur.trim().to_owned()));
-                cur.clear();
-                cur_indent = None;
-            }
-            continue;
-        }
+            let ind = raw_line[..raw_line.len() - trimmed_start.len()]
+                .chars()
+                .map(|c| if c == '\t' { 4 } else { 1 })
+                .sum::<usize>();
+            (trimmed_start, ind)
+        };
 
-        let trimmed_start = raw_line.trim_start();
-        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
-            continue;
-        }
-
-        let indent = raw_line[..raw_line.len() - trimmed_start.len()]
-            .chars()
-            .map(|c| if c == '\t' { 4 } else { 1 })
-            .sum::<usize>();
-
-        // Strip trailing comment and track brackets/triple quotes on this physical line.
+        // Strip trailing comment and track brackets/triple quotes on the remaining physical line.
         let mut piece = String::new();
-        let bytes = trimmed_start.as_bytes();
+        let bytes = scan_str.as_bytes();
         let mut i = 0usize;
         let mut quote: Option<u8> = None;
         let mut escape = false;
         while i < bytes.len() {
             let b = bytes[i];
             if let Some(q) = quote {
-                let ch = trimmed_start[i..].chars().next().unwrap_or(' ');
+                let ch = scan_str[i..].chars().next().unwrap_or(' ');
                 piece.push(ch);
                 if escape {
                     escape = false;
@@ -3454,14 +3668,14 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
                 && bytes[i + 2] == b
             {
                 let tq = if b == b'"' { "\"\"\"" } else { "'''" };
-                if let Some(rel_end) = trimmed_start[i + 3..].find(tq) {
+                if let Some(rel_end) = find_unescaped_triple_quote(&scan_str[i + 3..], tq) {
                     let end = i + 3 + rel_end + 3;
-                    piece.push_str(&trimmed_start[i..end]);
+                    piece.push_str(&scan_str[i..end]);
                     i = end;
                     continue;
                 }
                 triple_quote = Some(tq);
-                piece.push_str(&trimmed_start[i..]);
+                piece.push_str(&scan_str[i..]);
                 break;
             }
             match b {
@@ -3479,7 +3693,7 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
                     piece.push(b as char);
                 }
                 _ => {
-                    let ch = trimmed_start[i..].chars().next().unwrap_or(' ');
+                    let ch = scan_str[i..].chars().next().unwrap_or(' ');
                     piece.push(ch);
                     i += ch.len_utf8();
                     continue;
@@ -3489,7 +3703,7 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
         }
 
         let trimmed_piece = piece.trim_end();
-        if trimmed_piece.is_empty() {
+        if trimmed_piece.is_empty() && cur.is_empty() {
             continue;
         }
         let line_cont = trimmed_piece.ends_with('\\');
@@ -3499,12 +3713,14 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
             trimmed_piece
         };
 
-        if cur_indent.is_none() {
-            cur_indent = Some(indent);
-        } else if !cur.is_empty() {
-            cur.push(' ');
+        if !clean_piece.is_empty() {
+            if cur_indent.is_none() {
+                cur_indent = Some(indent);
+            } else if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(clean_piece);
         }
-        cur.push_str(clean_piece);
 
         if triple_quote.is_none() && bracket_depth == 0 && !line_cont {
             let final_stmt = cur.trim();
@@ -3925,6 +4141,11 @@ fn parse_collector_block(
                 elifs,
                 else_body,
             });
+            continue;
+        }
+        if s.starts_with("import ") || s.starts_with("from ") {
+            out.push(CollectorStmt::Pass);
+            *idx += 1;
             continue;
         }
         if let Some((name, expr)) = find_top_level_assign(s) {
@@ -4711,7 +4932,7 @@ impl CustomCollectorHook {
         env.insert(self.path_param.clone(), EvalVal::PathObj);
         matches!(
             eval_collector_block(&self.body, self, cand, &mut env, 0),
-            BlockOutcome::ReturnsCollector
+            BlockOutcome::ReturnsCollector | BlockOutcome::Unknown
         )
     }
 }
@@ -5480,17 +5701,60 @@ fn classify_parsed_fixture_scopes(content: &str) -> ParsedFileFixtureScopes {
     out
 }
 
+fn parse_ident_and_optional_pep695(raw: &str) -> Option<(&str, &str)> {
+    let s = raw.trim_start();
+    let ident_len = s
+        .char_indices()
+        .take_while(|&(_, ch)| is_py_ident_char(ch))
+        .last()
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+    if ident_len == 0 {
+        return None;
+    }
+    let ident = &s[..ident_len];
+    if ident.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let after_ident = s[ident_len..].trim_start();
+    if !after_ident.starts_with('[') {
+        return Some((ident, after_ident));
+    }
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for (idx, ch) in after_ident.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((ident, after_ident[idx + 1..].trim_start()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_def_name_and_params(sig: &str) -> Option<(String, Vec<String>)> {
     let rest = sig
         .trim_start()
         .strip_prefix("async def ")
         .or_else(|| sig.trim_start().strip_prefix("def "))?;
-    let open = rest.find('(')?;
-    let fn_name = rest[..open].trim();
-    if fn_name.is_empty() || !fn_name.chars().all(is_py_ident_char) {
-        return None;
-    }
-    let after_open = &rest[open + 1..];
+    let (fn_name, after_ident) = parse_ident_and_optional_pep695(rest)?;
+    let after_open = after_ident.strip_prefix('(')?;
     let mut depth = 1usize;
     let mut quote: Option<char> = None;
     let mut escape = false;
@@ -9668,16 +9932,9 @@ fn parse_class_header(stmt: &str) -> Option<(String, Vec<String>)> {
     let rest = stmt.strip_prefix("class ")?.trim_start();
     let colon_pos = find_top_level_colon(rest)?;
     let header = rest[..colon_pos].trim();
-    if let Some(open_pos) = header.find('(') {
-        let cls_name = header[..open_pos].trim();
-        if cls_name.is_empty() || !cls_name.chars().all(is_py_ident_char) {
-            return None;
-        }
-        let close_pos = header.rfind(')')?;
-        if close_pos < open_pos {
-            return None;
-        }
-        let bases_raw = header[open_pos + 1..close_pos].trim();
+    let (cls_name, after_ident) = parse_ident_and_optional_pep695(header)?;
+    if let Some(after_open) = after_ident.strip_prefix('(') {
+        let bases_raw = after_open.trim_end().strip_suffix(')')?.trim();
         let mut bases = Vec::new();
         for raw_arg in split_top_level_args(bases_raw) {
             let arg = raw_arg.trim();
@@ -9703,11 +9960,10 @@ fn parse_class_header(stmt: &str) -> Option<(String, Vec<String>)> {
             }
         }
         Some((cls_name.to_owned(), bases))
+    } else if after_ident.is_empty() {
+        Some((cls_name.to_owned(), Vec::new()))
     } else {
-        if header.is_empty() || !header.chars().all(is_py_ident_char) {
-            return None;
-        }
-        Some((header.to_owned(), Vec::new()))
+        None
     }
 }
 
@@ -13541,6 +13797,16 @@ fn resolve_effective_conftest_module_scope<'a>(
         .expect("effective conftest cache populated")
 }
 
+fn matches_doctest_globs(rel_posix: &str, file_name: &str, globs: &[String]) -> bool {
+    if globs.is_empty() || file_name.is_empty() || file_name.starts_with('.') {
+        return false;
+    }
+    globs.iter().any(|pat| {
+        py_path_match(rel_posix, file_name, pat)
+            || (pat.contains('/') && py_fnmatch(rel_posix, pat))
+    })
+}
+
 pub(crate) fn collect_matching_test_paths(
     root_canon: &Path,
     resolved: &ResolvedTargets,
@@ -13548,6 +13814,7 @@ pub(crate) fn collect_matching_test_paths(
 ) -> BTreeMap<String, PathBuf> {
     let cfg = &effective.config;
     let doctest_modules = effective.doctest_modules;
+    let doctest_globs = &effective.doctest_globs;
     let gitignore = GitIgnoreMatcher::for_repo(root_canon);
 
     let mut seen = BTreeMap::<String, PathBuf>::new();
@@ -13566,9 +13833,18 @@ pub(crate) fn collect_matching_test_paths(
                     .entry(d.to_path_buf())
                     .or_insert_with(|| {
                         let cf = d.join("conftest.py");
-                        cf.is_file()
-                            .then(|| parse_custom_collector_hook(&cf))
-                            .flatten()
+                        if !cf.is_file() {
+                            return None;
+                        }
+                        parse_custom_collector_hook(&cf).or_else(|| {
+                            conftest_defines_custom_collector(&cf).then(|| CustomCollectorHook {
+                                path_param: "__unknown__".to_owned(),
+                                str_consts: HashMap::new(),
+                                seq_consts: HashMap::new(),
+                                bool_helpers: HashMap::new(),
+                                body: vec![CollectorStmt::Unknown],
+                            })
+                        })
                     })
                     .is_some();
                 if has_hook {
@@ -13594,112 +13870,190 @@ pub(crate) fn collect_matching_test_paths(
         };
 
     for raw in &effective_targets {
-        let p = PathBuf::from(raw);
-        let full = if p.is_absolute() {
-            p
-        } else {
-            root_canon.join(&p)
+        let Ok((lexical_path, deref_canon, _, target_rel)) =
+            resolve_target_preserving_repo_symlinks(root_canon, root_canon, raw)
+        else {
+            continue;
         };
-        if full.is_file() {
-            let canon = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
-            let rel = to_rel_posix(root_canon, &canon);
-            if !cfg.is_ignored(&rel) {
-                seen.insert(rel, canon);
+        if deref_canon.is_file() {
+            if !cfg.is_ignored(&target_rel) {
+                seen.insert(target_rel, lexical_path);
             }
             continue;
         }
-        if full.is_dir() {
-            let full = clean_canonical_path(fs::canonicalize(&full).unwrap_or(full));
-            let dir_rel = to_rel_posix(root_canon, &full);
-            if !dir_rel.is_empty()
-                && (cfg.is_ignored(&dir_rel)
-                    || gitignore
-                        .as_ref()
-                        .is_some_and(|gi| gi.is_ignored(&full, true)))
+        if deref_canon.is_dir() {
+            let is_explicit_dir = !resolved.is_empty()
+                && (resolved.whole_dirs.contains(&target_rel)
+                    || (target_rel.is_empty() && resolved.whole_dirs.contains(".")));
+            if !target_rel.is_empty()
+                && (cfg.is_ignored(&target_rel)
+                    || (!is_explicit_dir
+                        && gitignore
+                            .as_ref()
+                            .is_some_and(|gi| gi.is_ignored(&lexical_path, true))))
             {
                 continue;
             }
             let is_configured_testpath = effective.explicit_testpaths
-                && !dir_rel.is_empty()
+                && !target_rel.is_empty()
                 && cfg.testpaths.iter().any(|tp| {
                     let norm_tp = pyrn_core::normalize_rel_path(tp);
                     let norm_tp = norm_tp.trim_end_matches('/');
                     !norm_tp.is_empty()
                         && norm_tp != "."
-                        && (dir_rel == norm_tp || dir_rel.starts_with(&format!("{norm_tp}/")))
+                        && (target_rel == norm_tp || target_rel.starts_with(&format!("{norm_tp}/")))
                 });
-            let full_depth = dir_rel
-                .split('/')
-                .filter(|seg| !seg.is_empty() && *seg != ".")
-                .count();
-            for entry in WalkDir::new(&full)
-                .into_iter()
-                .filter_entry(|e| {
-                    if is_configured_testpath {
+            let mut visited_canon_dirs: HashSet<PathBuf> = HashSet::new();
+            visited_canon_dirs.insert(deref_canon);
+            let explicit_root_abs = is_explicit_dir.then(|| lexical_path.clone());
+            let initial_root_abs = lexical_path.clone();
+            let mut dir_queue: Vec<(PathBuf, String)> = vec![(lexical_path, target_rel.clone())];
+
+            while let Some((walk_root, rel_prefix)) = dir_queue.pop() {
+                let allow_collection_root =
+                    (is_configured_testpath || is_explicit_dir) && walk_root == initial_root_abs;
+                for entry in WalkDir::new(&walk_root)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_entry(|e| {
+                        if e.depth() == 0 {
+                            if allow_collection_root {
+                                return e.file_name().to_str() != Some(".git");
+                            }
+                            return !should_skip_walk_dir(root_canon, e);
+                        }
                         if e.file_type().is_dir() {
-                            if e.depth() == 0 {
-                                if e.file_name().to_str() == Some(".git") {
-                                    return false;
+                            let walk_base_depth = if rel_prefix.is_empty() || rel_prefix == "." {
+                                0
+                            } else {
+                                rel_prefix.split('/').filter(|s| !s.is_empty()).count()
+                            };
+                            if should_skip_walk_dir_with_base_depth(&walk_root, walk_base_depth, e)
+                            {
+                                return false;
+                            }
+                            let name = e.file_name().to_str().unwrap_or("");
+                            let sub = to_rel_posix(&walk_root, e.path());
+                            let rel = if rel_prefix.is_empty() || rel_prefix == "." {
+                                sub
+                            } else if sub.is_empty() {
+                                rel_prefix.clone()
+                            } else {
+                                format!("{rel_prefix}/{sub}")
+                            };
+                            let gi_blocked = match (&gitignore, &explicit_root_abs) {
+                                (Some(gi), Some(exp_abs)) => {
+                                    gi.is_ignored_below_explicit_dir(e.path(), exp_abs, true)
                                 }
-                            } else if let Ok(sub_rel) = e.path().strip_prefix(&full) {
-                                let mut cur = full.clone();
-                                let mut depth = full_depth;
-                                for comp in sub_rel.components() {
-                                    if let std::path::Component::Normal(seg) = comp {
-                                        cur.push(seg);
-                                        depth += 1;
-                                        let seg_name = seg.to_str().unwrap_or("");
-                                        if pyrn_core::tree::should_skip_repo_dir(
-                                            &cur, seg_name, depth,
-                                        ) {
-                                            return false;
-                                        }
-                                    }
-                                }
+                                (Some(gi), None) => gi.is_ignored(e.path(), true),
+                                (None, _) => false,
+                            };
+                            if cfg.is_ignored(&rel)
+                                || cfg.is_norecursedir(name, Some(&rel))
+                                || gi_blocked
+                            {
+                                return false;
                             }
                         }
-                    } else if should_skip_walk_dir(root_canon, e) {
-                        return false;
+                        true
+                    })
+                    .flatten()
+                {
+                    if entry.depth() == 0 {
+                        continue;
                     }
-                    let name = e.file_name().to_str().unwrap_or("");
-                    if e.depth() > 0 && e.file_type().is_dir() {
-                        let rel = to_rel_posix(root_canon, e.path());
-                        if cfg.is_ignored(&rel)
-                            || cfg.is_norecursedir(name, Some(&rel))
-                            || gitignore
-                                .as_ref()
-                                .is_some_and(|gi| gi.is_ignored(e.path(), true))
-                        {
-                            return false;
-                        }
+                    let sub = to_rel_posix(&walk_root, entry.path());
+                    let rel = if rel_prefix.is_empty() || rel_prefix == "." {
+                        sub
+                    } else if sub.is_empty() {
+                        rel_prefix.clone()
+                    } else {
+                        format!("{rel_prefix}/{sub}")
+                    };
+                    if rel.is_empty() {
+                        continue;
                     }
-                    true
-                })
-                .flatten()
-            {
-                if entry.file_type().is_file() {
-                    let rel = to_rel_posix(root_canon, entry.path());
-                    let matches_py = cfg.matches_test_filename(&rel)
-                        || (doctest_modules && rel.ends_with(".py"));
-                    let matches_custom = !matches_py
-                        && !rel.ends_with(".py")
-                        && entry.path().parent().is_some_and(|parent| {
-                            dir_custom_collector_accepts(
-                                parent,
+
+                    let ftype = entry.file_type();
+                    let is_candidate_file = if ftype.is_file() {
+                        true
+                    } else if ftype.is_symlink() {
+                        let Ok(meta) = fs::metadata(entry.path()) else {
+                            continue;
+                        };
+                        if meta.is_dir() {
+                            let name = entry.file_name().to_str().unwrap_or("");
+                            let sym_depth = rel.split('/').filter(|s| !s.is_empty()).count();
+                            if pyrn_core::tree::should_skip_repo_dir(
                                 entry.path(),
-                                &mut conftest_collector_cache,
-                            )
-                        })
-                        && is_candidate_custom_collector_file(entry.path(), &rel);
-                    if (matches_py || matches_custom)
-                        && !cfg.is_ignored(&rel)
-                        && !cfg
-                            .has_norecursedir_ancestor_below(&rel, std::slice::from_ref(&dir_rel))
-                        && !gitignore
-                            .as_ref()
-                            .is_some_and(|gi| gi.is_ignored(entry.path(), false))
-                    {
-                        seen.insert(rel, entry.path().to_path_buf());
+                                name,
+                                sym_depth.max(1),
+                            ) || cfg.is_ignored(&rel)
+                                || cfg.is_norecursedir(name, Some(&rel))
+                            {
+                                continue;
+                            }
+                            let gi_blocked = match (&gitignore, &explicit_root_abs) {
+                                (Some(gi), Some(exp_abs)) => {
+                                    gi.is_ignored_below_explicit_dir(entry.path(), exp_abs, true)
+                                }
+                                (Some(gi), None) => gi.is_ignored(e.path(), true),
+                                (None, _) => false,
+                            };
+                            if gi_blocked {
+                                continue;
+                            }
+                            let target_canon = clean_canonical_path(
+                                fs::canonicalize(entry.path())
+                                    .unwrap_or_else(|_| entry.path().to_path_buf()),
+                            );
+                            if visited_canon_dirs.insert(target_canon) {
+                                dir_queue.push((entry.path().to_path_buf(), rel));
+                            }
+                            continue;
+                        }
+                        meta.is_file()
+                    } else {
+                        false
+                    };
+
+                    if is_candidate_file {
+                        let file_name = entry.file_name().to_str().unwrap_or("");
+                        let matches_py = cfg.matches_test_filename(&rel)
+                            || (doctest_modules && rel.ends_with(".py"));
+                        let matches_doctest = !matches_py
+                            && !rel.ends_with(".py")
+                            && matches_doctest_globs(&rel, file_name, doctest_globs);
+                        let matches_custom = !matches_py
+                            && !matches_doctest
+                            && !rel.ends_with(".py")
+                            && entry.path().parent().is_some_and(|parent| {
+                                dir_custom_collector_accepts(
+                                    parent,
+                                    entry.path(),
+                                    &mut conftest_collector_cache,
+                                )
+                            })
+                            && is_candidate_custom_collector_file(entry.path(), &rel);
+                        if matches_py || matches_doctest || matches_custom {
+                            let gi_file_blocked = match (&gitignore, &explicit_root_abs) {
+                                (Some(gi), Some(exp_abs)) => {
+                                    gi.is_ignored_below_explicit_dir(entry.path(), exp_abs, false)
+                                }
+                                (Some(gi), None) => gi.is_ignored(entry.path(), false),
+                                (None, _) => false,
+                            };
+                            if !cfg.is_ignored(&rel)
+                                && !cfg.has_norecursedir_ancestor_below(
+                                    &rel,
+                                    std::slice::from_ref(&target_rel),
+                                )
+                                && !gi_file_blocked
+                            {
+                                seen.entry(rel)
+                                    .or_insert_with(|| entry.path().to_path_buf());
+                            }
+                        }
                     }
                 }
             }
@@ -14105,7 +14459,8 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
                 && cfg.serial_markers.iter().any(|marker| {
                     let m = marker.trim();
                     !m.is_empty()
-                        && marker_used_in_source(&content, m)
+                        && (marker_used_in_source(&content, m)
+                            || ancestor_conftest_uses_serial_pytestmark(&root_canon, parent_dir, m))
                         && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
                 }));
         let has_db = is_py && has_django_db_indicator(&content, project_uses_django);
@@ -14231,7 +14586,7 @@ const MAX_MARKER_CNF_CLAUSES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MarkerToken {
-    Ident(String),
+    Ident { name: String, has_kwargs: bool },
     And,
     Or,
     Not,
@@ -14241,7 +14596,7 @@ enum MarkerToken {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MarkerExpr {
-    Atom(String),
+    Atom { name: String, has_kwargs: bool },
     Not(Box<MarkerExpr>),
     And(Box<MarkerExpr>, Box<MarkerExpr>),
     Or(Box<MarkerExpr>, Box<MarkerExpr>),
@@ -14314,10 +14669,16 @@ fn tokenize_marker_expr(input: &str) -> Option<Vec<MarkerToken>> {
                     while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
                         j += 1;
                     }
-                    if j < len && bytes[j] == b'(' {
+                    let has_kwargs = if j < len && bytes[j] == b'(' {
                         i = validate_marker_kwargs(input, j)?;
-                    }
-                    out.push(MarkerToken::Ident(word.to_owned()));
+                        true
+                    } else {
+                        false
+                    };
+                    out.push(MarkerToken::Ident {
+                        name: word.to_owned(),
+                        has_kwargs,
+                    });
                 }
             }
             continue;
@@ -14451,10 +14812,11 @@ fn parse_marker_not(tokens: &[MarkerToken], pos: &mut usize) -> Option<MarkerExp
             *pos += 1;
             Some(inner)
         }
-        MarkerToken::Ident(name) => {
+        MarkerToken::Ident { name, has_kwargs } => {
             let name = name.clone();
+            let has_kwargs = *has_kwargs;
             *pos += 1;
-            Some(MarkerExpr::Atom(name))
+            Some(MarkerExpr::Atom { name, has_kwargs })
         }
         _ => None,
     }
@@ -14462,9 +14824,9 @@ fn parse_marker_not(tokens: &[MarkerToken], pos: &mut usize) -> Option<MarkerExp
 
 fn marker_expr_to_positive_cnf(expr: &MarkerExpr) -> Vec<BTreeSet<String>> {
     match expr {
-        MarkerExpr::Atom(m) => {
+        MarkerExpr::Atom { name, .. } => {
             let mut c = BTreeSet::new();
-            c.insert(m.clone());
+            c.insert(name.clone());
             vec![c]
         }
         MarkerExpr::Not(_) => Vec::new(),
@@ -14496,13 +14858,16 @@ fn marker_expr_to_positive_cnf(expr: &MarkerExpr) -> Vec<BTreeSet<String>> {
     }
 }
 
-fn marker_used_in_source(content: &str, marker: &str) -> bool {
-    let needle = format!("pytest.mark.{marker}");
-    let mut start = 0;
-    while let Some(pos) = content[start..].find(&needle) {
-        let end = start + pos + needle.len();
+fn match_standalone_needle(content: &str, needle: &str, allow_leading_dot: bool) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = content[start..].find(needle) {
+        let abs_start = start + pos;
+        let end = abs_start + needle.len();
+        let prev_char = content[..abs_start].chars().next_back();
+        let prev_invalid =
+            prev_char.is_some_and(|ch| is_py_ident_char(ch) || (!allow_leading_dot && ch == '.'));
         let next_is_ident = content[end..].chars().next().is_some_and(is_py_ident_char);
-        if !next_is_ident {
+        if !prev_invalid && !next_is_ident {
             return true;
         }
         start = end;
@@ -14510,29 +14875,250 @@ fn marker_used_in_source(content: &str, marker: &str) -> bool {
     false
 }
 
-fn marker_excluded_by_expr(expr: &str, marker: &str) -> bool {
-    let bytes = expr.as_bytes();
-    let needle = format!("not {marker}");
-    let mut start = 0;
-    while let Some(pos) = expr[start..].find(&needle) {
-        let abs_start = start + pos;
-        let abs_end = abs_start + needle.len();
-        let prev_is_ident = abs_start > 0
-            && expr[..abs_start]
-                .chars()
-                .next_back()
-                .is_some_and(is_py_ident_char);
-        let next_is_ident =
-            abs_end < bytes.len() && expr[abs_end..].chars().next().is_some_and(is_py_ident_char);
-        if !prev_is_ident && !next_is_ident {
+fn marker_used_in_source(content: &str, marker: &str) -> bool {
+    if !identifier_in_source(content, marker) {
+        return false;
+    }
+    let std_needle = format!("pytest.mark.{marker}");
+    if match_standalone_needle(content, &std_needle, false) {
+        return true;
+    }
+
+    let mut pytest_aliases = Vec::<String>::new();
+    let mut mark_aliases = Vec::<String>::new();
+    let mut direct_marker_aliases = Vec::<String>::new();
+
+    for (_, stmt) in split_python_logical_lines(content) {
+        if let Some(rest) = stmt.strip_prefix("import ") {
+            for clause in rest.split(',') {
+                let c = clause.trim();
+                if let Some((mod_name, alias)) = c.split_once(" as ")
+                    && mod_name.trim() == "pytest"
+                {
+                    let a = alias.trim();
+                    if !a.is_empty() && a.chars().all(is_py_ident_char) {
+                        pytest_aliases.push(a.to_owned());
+                    }
+                }
+            }
+        } else if let Some(rest) = stmt.strip_prefix("from ")
+            && let Some((mod_part, names_part)) = rest.split_once(" import ")
+        {
+            let mod_clean = mod_part.trim();
+            let clean_names = names_part
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')');
+            if mod_clean == "pytest" {
+                for item in clean_names.split(',') {
+                    let it = item.trim();
+                    if it == "mark" {
+                        mark_aliases.push("mark".to_owned());
+                    } else if let Some((orig, alias)) = it.split_once(" as ")
+                        && orig.trim() == "mark"
+                    {
+                        let a = alias.trim();
+                        if !a.is_empty() && a.chars().all(is_py_ident_char) {
+                            mark_aliases.push(a.to_owned());
+                        }
+                    }
+                }
+            } else if mod_clean == "pytest.mark" {
+                for item in clean_names.split(',') {
+                    let it = item.trim();
+                    if it == marker {
+                        direct_marker_aliases.push(marker.to_owned());
+                    } else if let Some((orig, alias)) = it.split_once(" as ")
+                        && orig.trim() == marker
+                    {
+                        let a = alias.trim();
+                        if !a.is_empty() && a.chars().all(is_py_ident_char) {
+                            direct_marker_aliases.push(a.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for pt in &pytest_aliases {
+        let needle = format!("{pt}.mark.{marker}");
+        if match_standalone_needle(content, &needle, false) {
             return true;
         }
-        start = abs_end;
+    }
+    for ma in &mark_aliases {
+        let needle = format!("{ma}.{marker}");
+        if match_standalone_needle(content, &needle, false) {
+            return true;
+        }
+    }
+    for da in &direct_marker_aliases {
+        let dec = format!("@{da}");
+        if match_standalone_needle(content, &dec, true)
+            || (identifier_in_source(content, "pytestmark")
+                && match_standalone_needle(content, da, false))
+        {
+            return true;
+        }
     }
     false
 }
 
+fn ancestor_conftest_uses_serial_pytestmark(
+    root_canon: &Path,
+    start_dir: &Path,
+    marker: &str,
+) -> bool {
+    let mut cur = Some(start_dir);
+    while let Some(d) = cur {
+        let cf = d.join("conftest.py");
+        if cf.is_file()
+            && let Some(text) = read_text_lossy(&cf)
+            && identifier_in_source(&text, "pytestmark")
+            && marker_used_in_source(&text, marker)
+        {
+            return true;
+        }
+        if d == root_canon {
+            break;
+        }
+        cur = d.parent();
+    }
+    false
+}
+
+#[derive(Clone, Debug)]
+enum SimplifiedMarkerExpr {
+    Const(bool),
+    Var(usize),
+    Not(Box<SimplifiedMarkerExpr>),
+    And(Box<SimplifiedMarkerExpr>, Box<SimplifiedMarkerExpr>),
+    Or(Box<SimplifiedMarkerExpr>, Box<SimplifiedMarkerExpr>),
+}
+
+fn simplify_marker_expr_assuming_true(
+    expr: &MarkerExpr,
+    target_marker: &str,
+    var_ids: &mut HashMap<String, usize>,
+    kwarg_counter: &mut usize,
+) -> SimplifiedMarkerExpr {
+    match expr {
+        MarkerExpr::Atom { name, has_kwargs } => {
+            if !*has_kwargs && name == target_marker {
+                SimplifiedMarkerExpr::Const(true)
+            } else {
+                let key = if *has_kwargs {
+                    let id = *kwarg_counter;
+                    *kwarg_counter += 1;
+                    format!("{name}#kw{id}")
+                } else {
+                    name.clone()
+                };
+                let next_idx = var_ids.len();
+                let idx = *var_ids.entry(key).or_insert(next_idx);
+                SimplifiedMarkerExpr::Var(idx)
+            }
+        }
+        MarkerExpr::Not(inner) => {
+            match simplify_marker_expr_assuming_true(inner, target_marker, var_ids, kwarg_counter) {
+                SimplifiedMarkerExpr::Const(b) => SimplifiedMarkerExpr::Const(!b),
+                other => SimplifiedMarkerExpr::Not(Box::new(other)),
+            }
+        }
+        MarkerExpr::And(lhs, rhs) => {
+            let l = simplify_marker_expr_assuming_true(lhs, target_marker, var_ids, kwarg_counter);
+            if matches!(l, SimplifiedMarkerExpr::Const(false)) {
+                return SimplifiedMarkerExpr::Const(false);
+            }
+            let r = simplify_marker_expr_assuming_true(rhs, target_marker, var_ids, kwarg_counter);
+            match (l, r) {
+                (_, SimplifiedMarkerExpr::Const(false)) => SimplifiedMarkerExpr::Const(false),
+                (SimplifiedMarkerExpr::Const(true), x) | (x, SimplifiedMarkerExpr::Const(true)) => {
+                    x
+                }
+                (a, b) => SimplifiedMarkerExpr::And(Box::new(a), Box::new(b)),
+            }
+        }
+        MarkerExpr::Or(lhs, rhs) => {
+            let l = simplify_marker_expr_assuming_true(lhs, target_marker, var_ids, kwarg_counter);
+            if matches!(l, SimplifiedMarkerExpr::Const(true)) {
+                return SimplifiedMarkerExpr::Const(true);
+            }
+            let r = simplify_marker_expr_assuming_true(rhs, target_marker, var_ids, kwarg_counter);
+            match (l, r) {
+                (_, SimplifiedMarkerExpr::Const(true)) => SimplifiedMarkerExpr::Const(true),
+                (SimplifiedMarkerExpr::Const(false), x)
+                | (x, SimplifiedMarkerExpr::Const(false)) => x,
+                (a, b) => SimplifiedMarkerExpr::Or(Box::new(a), Box::new(b)),
+            }
+        }
+    }
+}
+
+fn eval_simplified_marker_expr(expr: &SimplifiedMarkerExpr, mask: u32) -> bool {
+    match expr {
+        SimplifiedMarkerExpr::Const(b) => *b,
+        SimplifiedMarkerExpr::Var(idx) => ((mask >> idx) & 1) == 1,
+        SimplifiedMarkerExpr::Not(inner) => !eval_simplified_marker_expr(inner, mask),
+        SimplifiedMarkerExpr::And(l, r) => {
+            eval_simplified_marker_expr(l, mask) && eval_simplified_marker_expr(r, mask)
+        }
+        SimplifiedMarkerExpr::Or(l, r) => {
+            eval_simplified_marker_expr(l, mask) || eval_simplified_marker_expr(r, mask)
+        }
+    }
+}
+
+/// Return `true` iff `-m <expr>` is provably unsatisfiable whenever `marker` is `true`
+/// (meaning pytest's `-m` filter deselects every test carrying `@pytest.mark.<marker>`).
+/// Unparsable or large expressions fail closed (`false`) so `serial_markers` are never
+/// unsoundly demoted to concurrent workers.
+fn marker_excluded_by_expr(expr: &str, marker: &str) -> bool {
+    let Some(tokens) = tokenize_marker_expr(expr) else {
+        return false;
+    };
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let Some(ast) = parse_marker_or(&tokens, &mut pos) else {
+        return false;
+    };
+    if pos != tokens.len() {
+        return false;
+    }
+    let mut var_ids = HashMap::new();
+    let mut kwarg_counter = 0usize;
+    let simplified =
+        simplify_marker_expr_assuming_true(&ast, marker, &mut var_ids, &mut kwarg_counter);
+    match simplified {
+        SimplifiedMarkerExpr::Const(b) => !b,
+        other => {
+            let num_vars = var_ids.len();
+            if num_vars > 12 {
+                return false;
+            }
+            let total = 1u32 << num_vars;
+            for mask in 0..total {
+                if eval_simplified_marker_expr(&other, mask) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
 fn should_skip_walk_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
+    should_skip_walk_dir_with_base_depth(root, 0, entry)
+}
+
+fn should_skip_walk_dir_with_base_depth(
+    root: &Path,
+    base_depth: usize,
+    entry: &walkdir::DirEntry,
+) -> bool {
     if !entry.file_type().is_dir() {
         return false;
     }
@@ -14540,7 +15126,7 @@ fn should_skip_walk_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
         return false;
     };
     let mut cur = root.to_path_buf();
-    let mut depth = 0usize;
+    let mut depth = base_depth;
     for comp in rel.components() {
         if let std::path::Component::Normal(seg) = comp {
             cur.push(seg);

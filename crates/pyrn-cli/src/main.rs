@@ -1478,18 +1478,21 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         .collect();
     let mut authoritative_config: Option<PyrnConfig> = None;
     let mut trusted_is_django_project = false;
+    let plan_cwd = std::env::current_dir().ok();
     let explicit_changed: Option<Vec<ChangedFileSpec>> = if !changed_files.is_empty() {
         let specs: Vec<ChangedFileSpec> = changed_files
             .iter()
             .map(|p| {
-                let norm = pyrn_core::normalize_rel_path(p);
-                if tree.raw_blob_hash(&norm).is_none() {
-                    ChangedFileSpec::deleted(&norm)
-                } else {
-                    ChangedFileSpec::all(&norm)
-                }
+                pyrn_core::resolve_changed_file_spec_for_repo(
+                    &project_root,
+                    plan_cwd.as_deref(),
+                    p,
+                    &tree,
+                )
             })
+            .filter(|s| !s.path.is_empty())
             .collect();
+        let norm_changed_paths: Vec<String> = specs.iter().map(|s| s.path.clone()).collect();
         let has_django_semantic_change = specs
             .iter()
             .any(|s| is_django_synthetic_path_for_tree(&s.path, tree.paths()));
@@ -1504,7 +1507,12 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
                     cand_cfg.clone()
                 }
             };
-            match git_paths_indicated_django_at_base(&project_root, base, &changed_files, &eff_cfg)
+            match git_paths_indicated_django_at_base(
+                &project_root,
+                base,
+                &norm_changed_paths,
+                &eff_cfg,
+            )
             {
                 Ok(true) => trusted_is_django_project = true,
                 Ok(false) => {}

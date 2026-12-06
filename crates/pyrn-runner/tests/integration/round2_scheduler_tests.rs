@@ -1042,9 +1042,9 @@ fn pr89_custom_collector_predicate_extraction_handles_idioms_and_fails_closed() 
         );
     }
 
-    // 3. Unprovable content-reading collector fails closed on directory scan (never schedules
-    //    unrelated files into explicit `perform_collect(args=...)`), while explicit CLI targeting
-    //    still works.
+    // 3. Unprovable content-reading collector fails closed on matching extension guard:
+    //    unrelated extensions (`README.md`) remain pruned via `TriBool::False`, while `.json`
+    //    candidates enter `BlockOutcome::Unknown` and are forwarded to pytest collection.
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
@@ -1071,7 +1071,7 @@ fn pr89_custom_collector_predicate_extraction_handles_idioms_and_fails_closed() 
 
         let dir_files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
         let dir_rels: Vec<&str> = dir_files.iter().map(|f| f.rel_path.as_str()).collect();
-        assert_eq!(dir_rels, vec!["tests/test_py.py"]);
+        assert_eq!(dir_rels, vec!["tests/fixture.json", "tests/test_py.py"]);
 
         // Explicit CLI target still resolves cleanly.
         let explicit_files =

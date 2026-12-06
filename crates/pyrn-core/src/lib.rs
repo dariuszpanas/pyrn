@@ -58,7 +58,7 @@ pub use tree::{
 };
 
 #[cfg(feature = "fs")]
-pub use tree::FsTreeSource;
+pub use tree::{FsTreeSource, normalize_changed_path_for_repo, resolve_changed_file_spec_for_repo};
 
 #[cfg(feature = "cache")]
 pub use cache::{CacheStats, CachedEmptyCollectionEntry, CachedTestEntry, CasTestCache};

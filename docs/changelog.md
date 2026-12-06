@@ -55,6 +55,17 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Resume bracket, quote, and `#`-comment scanning after closing multiline triple-quoted strings in
+  `split_python_logical_lines` and strip PEP 695 `[...]` type parameters in `parse_class_header` and
+  `parse_def_name_and_params`; evaluate `MarkerExpr` boolean unsatisfiability in
+  `marker_excluded_by_expr` while recognizing `from pytest import mark`, `import pytest as ...`, and
+  ancestor `conftest.py` `pytestmark` in `serial_markers` classification; fail closed on
+  `BlockOutcome::Unknown` custom `pytest_collect_file` hooks, support built-in `doctest_glob`
+  (`test*.txt`, `-p no:doctest`, `--doctest-glob`), follow cycle-safe symlinks in discovery and
+  target resolution, and honor explicit CLI gitignored directory targets; and normalize `--changed`
+  paths (collapsing `//`, `/./`, repository-root/CWD prefixes, and case-insensitive on-disk casing,
+  checking `symlink_metadata` before `Deleted`) while excluding `.git` gitlink files in
+  `should_index_file` (`#157`).
 - Fail closed with exit code `2` (`ConfigError`) on malformed `.pyrn.toml`, `pyrn.toml`, or
   `pyproject.toml` `[tool.pyrn]` across CLI and runner entrypoints (`run`, `plan`, `config show`,
   `config init`, `doctor`, `daemon start`, and `replay-git`) while escalating pure in-memory

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod action_reports_tests;
+mod changed_paths_157_tests;
 mod cli_hardening_159_tests;
 mod cli_targets_tests;
 mod config_authority_tests;
