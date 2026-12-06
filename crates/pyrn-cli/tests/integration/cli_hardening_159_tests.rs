@@ -508,6 +508,43 @@ fn main() -> ExitCode {
         marker_text.contains("launcher="),
         "expected PYRN_LAUNCHER_BINARY stripped, got:\n{marker_text}"
     );
+
+    // Executing the exact `self status --json` `update_hint` inside a parent PowerShell session
+    // must NOT prematurely expand `$tmp` or `$LASTEXITCODE` in the caller shell!
+    let status_out = Command::new(&standalone_exe)
+        .args(["self", "status", "--json"])
+        .output()
+        .expect("self status --json");
+    assert!(status_out.status.success());
+    let status_val: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let hint = status_val["status"]["update_hint"]
+        .as_str()
+        .expect("update_hint string");
+    assert!(
+        hint.contains("$env:PYRN_INSTALL_DIR="),
+        "non-default standalone dir must prefix $env:PYRN_INSTALL_DIR in update_hint: {hint}"
+    );
+    let _ = fs::remove_file(&marker);
+    let hint_ok = Command::new("powershell")
+        .env_remove("PSModulePath")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", hint])
+        .env("PATH", &test_path)
+        .env("TEMP", &isolated_temp)
+        .env("TMP", &isolated_temp)
+        .env("FAKE_CURL_MODE", "success_control")
+        .env("TEST_MARKER", &marker)
+        .output()
+        .expect("execute windows update_hint in outer PowerShell");
+    assert!(
+        hint_ok.status.success(),
+        "pasting windows update_hint into PowerShell failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&hint_ok.stdout),
+        String::from_utf8_lossy(&hint_ok.stderr)
+    );
+    assert!(
+        marker.is_file(),
+        "windows update_hint must execute downloaded script"
+    );
 }
 
 #[cfg(windows)]
@@ -794,6 +831,7 @@ try {
     assert!(seed_st.success());
 
     // 1. Install with PATH modification enabled against the isolated registry key.
+    let broadcast_marker = stage_dir.path().join("broadcast.txt");
     let first = Command::new("powershell")
         .env_remove("PSModulePath")
         .args([
@@ -806,6 +844,7 @@ try {
         .env("PYRN_RELEASE_BASE_URL", &base_url)
         .env("PYRN_INSTALL_DIR", install_dir.path())
         .env("PYRN_TEST_USER_ENV_REG_SUBKEY", &reg_subkey)
+        .env("PYRN_TEST_BROADCAST_MARKER", &broadcast_marker)
         .env_remove("PYRN_NO_MODIFY_PATH")
         .env_remove("PYRN_VERSION")
         .output()
@@ -816,8 +855,15 @@ try {
         String::from_utf8_lossy(&first.stdout),
         String::from_utf8_lossy(&first.stderr)
     );
+    assert_eq!(
+        fs::read_to_string(&broadcast_marker).unwrap_or_default(),
+        "WM_SETTINGCHANGE",
+        "install.ps1 must broadcast WM_SETTINGCHANGE when user PATH changes"
+    );
 
-    // 2. Seed a trailing-slash variant of install_dir and re-run to ensure zero duplicate entries.
+    // 2. Seed a trailing-slash (and potentially 8.3 short-path) variant of install_dir and re-run
+    //    to ensure zero duplicate entries and zero unnecessary WM_SETTINGCHANGE broadcasts.
+    let _ = fs::remove_file(&broadcast_marker);
     let with_trailing_slash = format!(
         "{}\\;%SystemRoot%\\System32",
         install_dir.path().to_str().unwrap().trim_end_matches('\\')
@@ -851,11 +897,16 @@ try {
         .env("PYRN_RELEASE_BASE_URL", &base_url)
         .env("PYRN_INSTALL_DIR", install_dir.path())
         .env("PYRN_TEST_USER_ENV_REG_SUBKEY", &reg_subkey)
+        .env("PYRN_TEST_BROADCAST_MARKER", &broadcast_marker)
         .env_remove("PYRN_NO_MODIFY_PATH")
         .env_remove("PYRN_VERSION")
         .output()
         .expect("re-run install.ps1");
     assert!(second.status.success());
+    assert!(
+        !broadcast_marker.exists(),
+        "unchanged PATH must not re-broadcast WM_SETTINGCHANGE"
+    );
 
     let inspect_out = Command::new("powershell")
         .env_remove("PSModulePath")
@@ -1038,14 +1089,42 @@ fn action_yml_skips_exit_9009_python_stubs_discovers_venv_and_parses_python_free
     }
     let python_free_path = format!("{}:{}", to_bash_path(&stub_bin), to_bash_path(&no_py_tools));
 
+    // Seed an untrusted `<repo>/.venv` and `<repo>/venv` executable before running `command: plan`
+    // to verify `plan` NEVER probes or executes repository-resident virtualenvs (`SECURITY.md`).
+    let poison_marker = tmp.path().join("poison_repo_venv_executed.txt");
+    let poison_body = format!(
+        "#!/bin/sh\nprintf 'EXECUTED' > '{}'\nexit 0\n",
+        to_bash_path(&poison_marker)
+    );
+    for rel_dir in [
+        repo.join(".venv").join("bin"),
+        repo.join(".venv").join("Scripts"),
+        repo.join("venv").join("bin"),
+        repo.join("venv").join("Scripts"),
+    ] {
+        fs::create_dir_all(&rel_dir).unwrap();
+        for exe_leaf in ["python", "python3", "python.exe"] {
+            let p = rel_dir.join(exe_leaf);
+            fs::write(&p, &poison_body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
     let plan_out = Command::new(&bash)
         .arg(&script_path)
         .env("PATH", &python_free_path)
-        .env("VIRTUAL_ENV", "")
+        .env(
+            "VIRTUAL_ENV",
+            repo.join(".venv").to_string_lossy().replace('\\', "/"),
+        )
         .env("PYRN_BIN", env!("CARGO_BIN_EXE_pyrn").replace('\\', "/"))
         .env("PYRN_INPUT_COMMAND", "plan")
         .env("PYRN_INPUT_REPO", repo.to_string_lossy().replace('\\', "/"))
-        .env("PYRN_INPUT_PYTHON", "")
+        .env("PYRN_INPUT_PYTHON", ".venv/bin/python")
         .env("PYRN_INPUT_CHANGED", "mod_a.py\ndocs/notes.md")
         .env("PYRN_INPUT_TIA_EXCLUDE", "docs/**")
         .env("PYRN_INPUT_EXEMPT_DYNAMIC_IMPORT", "mod_b")
@@ -1085,6 +1164,12 @@ fn action_yml_skips_exit_9009_python_stubs_discovers_venv_and_parses_python_free
         plan_summary.contains("| `pass` |"),
         "step summary table must render under awk fallback:\n{plan_summary}"
     );
+    assert!(
+        !poison_marker.exists(),
+        "SECURITY: command: plan must NEVER probe or execute repository-resident .venv/venv binaries"
+    );
+    let _ = fs::remove_dir_all(repo.join(".venv"));
+    let _ = fs::remove_dir_all(repo.join("venv"));
 
     // Subtest B: `.venv` discovery + `deselect` when PATH only has exit-9009 Python stubs!
     // Create `<repo>/.venv` via `python -m venv --system-site-packages` (or symlink/shim to `python`).

@@ -122,10 +122,49 @@
     function Normalize-PathEntry([string]$entry) {
         if ([string]::IsNullOrWhiteSpace($entry)) { return '' }
         $expanded = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+        try {
+            if ([IO.Path]::IsPathRooted($expanded)) {
+                $expanded = [IO.Path]::GetFullPath($expanded)
+            }
+        } catch { }
         if ($expanded -match '\A[A-Za-z]:[/\\]\z') {
             return ($expanded.Substring(0, 2) + '\').ToLowerInvariant()
         }
         return $expanded.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+    }
+
+    function Send-EnvironmentChangeBroadcast {
+        if ($env:PYRN_TEST_BROADCAST_MARKER) {
+            [IO.File]::WriteAllText($env:PYRN_TEST_BROADCAST_MARKER, 'WM_SETTINGCHANGE')
+        }
+        if ($env:PYRN_TEST_USER_ENV_REG_SUBKEY) {
+            return
+        }
+        try {
+            if (-not ('Win32.PyrnEnvironmentNotifier' -as [type])) {
+                Add-Type -Namespace Win32 -Name PyrnEnvironmentNotifier -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(
+    IntPtr windowHandle,
+    uint message,
+    UIntPtr wordParam,
+    string textParam,
+    uint flags,
+    uint timeoutMs,
+    out UIntPtr result);
+'@ -ErrorAction SilentlyContinue
+            }
+            $notifyResult = [UIntPtr]::Zero
+            [void][Win32.PyrnEnvironmentNotifier]::SendMessageTimeout(
+                [IntPtr]0xffff,
+                0x001A,
+                [UIntPtr]::Zero,
+                'Environment',
+                2,
+                1500,
+                [ref]$notifyResult
+            )
+        } catch { }
     }
 
     function Remove-StaleInstallDirs([string]$installDir, [string]$currentTmp) {
@@ -321,6 +360,7 @@
                         $trimmedExisting = $rawUserPath.TrimEnd(';')
                         $updatedPath = if ([string]::IsNullOrEmpty($trimmedExisting)) { $dir } else { "$dir;$trimmedExisting" }
                         $envKey.SetValue('Path', $updatedPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                        Send-EnvironmentChangeBroadcast
                         Write-Output 'Open a new terminal to use pyrn.'
                     }
                 } finally {
