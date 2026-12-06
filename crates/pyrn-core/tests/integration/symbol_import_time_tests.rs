@@ -379,6 +379,26 @@ fn unbounded_bigint_formatting_float_coercion_and_nested_class_scope_leaks_inval
             format!("TEXT = f'{{{bad_hex}}}'\ndef other():\n    return 2\n"),
         ),
         (
+            "left-shift value overflow beyond i64 in divisor",
+            "TEXT = f'{1 / (((4 << 62) >> 62) - 3)}'\ndef other():\n    return 1\n".to_owned(),
+            "TEXT = f'{1 / (((4 << 62) >> 62) - 4)}'\ndef other():\n    return 2\n".to_owned(),
+        ),
+        (
+            "chained sequence repetition overflow",
+            "BLOB = 'x' * 64\ndef other():\n    return 1\n".to_owned(),
+            "BLOB = 'x' * 10_000 * 10_000\ndef other():\n    return 2\n".to_owned(),
+        ),
+        (
+            "f-string bytes conversion warning under -bb / -W error",
+            "TEXT = 'ok'\ndef other():\n    return 1\n".to_owned(),
+            "TEXT = f\"{b'raw'}\"\ndef other():\n    return 2\n".to_owned(),
+        ),
+        (
+            "bitwise invert on bool deprecation warning under -W error",
+            "MASK = ~1\ndef other():\n    return 1\n".to_owned(),
+            "MASK = ~True\ndef other():\n    return 2\n".to_owned(),
+        ),
+        (
             "bigint + float OverflowError",
             "VAL = 10 + 1.0\ndef other():\n    return 1\n".to_owned(),
             format!("VAL = {huge_int} + 1.0\ndef other():\n    return 2\n"),

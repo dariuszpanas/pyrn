@@ -1128,55 +1128,67 @@ fn is_pure_stdlib_module(mod_name: &str) -> bool {
     PURE_STDLIB_ROOTS.contains(&root)
 }
 
+const MAX_PURE_SEQ_LEN: usize = 65_536;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PureValue {
     /// Exact integer value when representable in `i64` (`None` for oversized bigint literals or
     /// computed integers outside `i64`).
-    Int(Option<i64>),
+    Int {
+        exact: Option<i64>,
+        is_bool: bool,
+    },
     /// Exact finite float when known from a literal/unary sign (`None` for computed floats).
     Float(Option<f64>),
     /// Exact complex literal/unary sign (`None` for computed complex values).
     Complex(Option<(f64, f64)>),
-    Str,
-    Bytes,
+    Str(Option<usize>),
+    Bytes(Option<usize>),
     /// `None`, `Ellipsis` (`...`), or an unshadowed builtin type object.
     UnitHashable,
-    /// Tuple with flag indicating whether every element is provably hashable.
+    /// Tuple with hashability flag and optional bounded element count.
     Tuple {
         hashable: bool,
+        len: Option<usize>,
     },
-    List,
+    List(Option<usize>),
     Set,
     Frozenset,
     Dict,
 }
 
 impl PureValue {
+    const fn int(exact: Option<i64>) -> Self {
+        Self::Int {
+            exact,
+            is_bool: false,
+        }
+    }
+
     fn is_hashable(self) -> bool {
         match self {
-            Self::Int(_)
+            Self::Int { .. }
             | Self::Float(_)
             | Self::Complex(_)
-            | Self::Str
-            | Self::Bytes
+            | Self::Str(_)
+            | Self::Bytes(_)
             | Self::UnitHashable
             | Self::Frozenset => true,
-            Self::Tuple { hashable } => hashable,
-            Self::List | Self::Set | Self::Dict => false,
+            Self::Tuple { hashable, .. } => hashable,
+            Self::List(_) | Self::Set | Self::Dict => false,
         }
     }
 
     fn is_scalar_format_safe(self) -> bool {
         matches!(
             self,
-            // Require bounded `Int(Some(_))` (`i64`, <= 19 decimal digits) because Python's
-            // int-to-str conversion limit (`sys.set_int_max_str_digits`, default 4300) raises
-            // `ValueError` at import time when formatting huge `Int(None)` literals in f-strings.
-            Self::Int(Some(_))
+            // Require bounded `Int { exact: Some(_), .. }` (`i64`, <= 19 decimal digits) so huge
+            // `Int` values cannot exceed Python's `int_max_str_digits` limit, and exclude `Bytes`
+            // because `f"{b'...'}"` emits `BytesWarning` (raising under `-bb` / `-W error`).
+            Self::Int { exact: Some(_), .. }
                 | Self::Float(_)
                 | Self::Complex(_)
-                | Self::Str
-                | Self::Bytes
+                | Self::Str(Some(_))
                 | Self::UnitHashable
         )
     }
@@ -1242,14 +1254,21 @@ fn is_unshadowed_pure_builtin_type(
 fn eval_pure_constant_literal(c: &Constant) -> Option<PureValue> {
     match c {
         Constant::None | Constant::Ellipsis => Some(PureValue::UnitHashable),
-        Constant::Bool(b) => Some(PureValue::Int(Some(i64::from(*b)))),
-        Constant::Int(v) => Some(PureValue::Int(v.to_string().parse::<i64>().ok())),
+        Constant::Bool(b) => Some(PureValue::Int {
+            exact: Some(i64::from(*b)),
+            is_bool: true,
+        }),
+        Constant::Int(v) => Some(PureValue::int(v.to_string().parse::<i64>().ok())),
         Constant::Float(f) => Some(PureValue::Float(f.is_finite().then_some(*f))),
         Constant::Complex { real, imag } => Some(PureValue::Complex(
             (real.is_finite() && imag.is_finite()).then_some((*real, *imag)),
         )),
-        Constant::Str(_) => Some(PureValue::Str),
-        Constant::Bytes(_) => Some(PureValue::Bytes),
+        Constant::Str(s) => Some(PureValue::Str(
+            (s.len() <= MAX_PURE_SEQ_LEN).then_some(s.len()),
+        )),
+        Constant::Bytes(b) => Some(PureValue::Bytes(
+            (b.len() <= MAX_PURE_SEQ_LEN).then_some(b.len()),
+        )),
         Constant::Tuple(elts) => {
             let mut all_hashable = true;
             for elt in elts {
@@ -1258,25 +1277,46 @@ fn eval_pure_constant_literal(c: &Constant) -> Option<PureValue> {
             }
             Some(PureValue::Tuple {
                 hashable: all_hashable,
+                len: (elts.len() <= MAX_PURE_SEQ_LEN).then_some(elts.len()),
             })
         }
     }
 }
 
+fn eval_bounded_repeat_len(seq_len: Option<usize>, count: i64) -> Option<usize> {
+    let base = seq_len?;
+    if count <= 0 {
+        return Some(0);
+    }
+    let factor = usize::try_from(count).ok()?;
+    base.checked_mul(factor).filter(|&n| n <= MAX_PURE_SEQ_LEN)
+}
+
+fn eval_bounded_concat_len(lhs: Option<usize>, rhs: Option<usize>) -> Option<usize> {
+    lhs.zip(rhs)
+        .and_then(|(a, b)| a.checked_add(b))
+        .filter(|&n| n <= MAX_PURE_SEQ_LEN)
+}
+
 fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<PureValue> {
     // Mixing `int` with `float` or `complex` converts the integer via `PyLong_AsDouble`, raising
-    // `OverflowError` when `Int(None)` exceeds `f64::MAX` (~1.8e308). Require `Int(Some(_))`
-    // whenever coercing to `float` or `complex`, while keeping `int`-only arithmetic allowed.
+    // `OverflowError` when `Int { exact: None, .. }` exceeds `f64::MAX` (~1.8e308). Require
+    // `exact: Some(_)` whenever coercing to `float` or `complex`, while keeping `int`-only
+    // arithmetic allowed.
     let is_float_coercible_numeric = |v: PureValue| {
         matches!(
             v,
-            PureValue::Int(Some(_)) | PureValue::Float(_) | PureValue::Complex(_)
+            PureValue::Int { exact: Some(_), .. } | PureValue::Float(_) | PureValue::Complex(_)
         )
     };
-    let is_float_coercible_real =
-        |v: PureValue| matches!(v, PureValue::Int(Some(_)) | PureValue::Float(_));
+    let is_float_coercible_real = |v: PureValue| {
+        matches!(
+            v,
+            PureValue::Int { exact: Some(_), .. } | PureValue::Float(_)
+        )
+    };
     let is_nonzero_divisor = |v: PureValue| match v {
-        PureValue::Int(Some(n)) => n != 0,
+        PureValue::Int { exact: Some(n), .. } => n != 0,
         PureValue::Float(Some(f)) => f != 0.0,
         PureValue::Complex(Some((r, i))) => r != 0.0 || i != 0.0,
         _ => false,
@@ -1284,8 +1324,8 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
 
     match op {
         Operator::Add => match (left, right) {
-            (PureValue::Int(a), PureValue::Int(b)) => {
-                Some(PureValue::Int(a.zip(b).and_then(|(x, y)| x.checked_add(y))))
+            (PureValue::Int { exact: a, .. }, PureValue::Int { exact: b, .. }) => {
+                Some(PureValue::int(a.zip(b).and_then(|(x, y)| x.checked_add(y))))
             }
             (l, r) if is_float_coercible_real(l) && is_float_coercible_real(r) => {
                 Some(PureValue::Float(None))
@@ -1293,17 +1333,33 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             (l, r) if is_float_coercible_numeric(l) && is_float_coercible_numeric(r) => {
                 Some(PureValue::Complex(None))
             }
-            (PureValue::Str, PureValue::Str) => Some(PureValue::Str),
-            (PureValue::Bytes, PureValue::Bytes) => Some(PureValue::Bytes),
-            (PureValue::Tuple { hashable: h1 }, PureValue::Tuple { hashable: h2 }) => {
-                Some(PureValue::Tuple { hashable: h1 && h2 })
+            (PureValue::Str(l1), PureValue::Str(l2)) => {
+                Some(PureValue::Str(Some(eval_bounded_concat_len(l1, l2)?)))
             }
-            (PureValue::List, PureValue::List) => Some(PureValue::List),
+            (PureValue::Bytes(l1), PureValue::Bytes(l2)) => {
+                Some(PureValue::Bytes(Some(eval_bounded_concat_len(l1, l2)?)))
+            }
+            (
+                PureValue::Tuple {
+                    hashable: h1,
+                    len: l1,
+                },
+                PureValue::Tuple {
+                    hashable: h2,
+                    len: l2,
+                },
+            ) => Some(PureValue::Tuple {
+                hashable: h1 && h2,
+                len: Some(eval_bounded_concat_len(l1, l2)?),
+            }),
+            (PureValue::List(l1), PureValue::List(l2)) => {
+                Some(PureValue::List(Some(eval_bounded_concat_len(l1, l2)?)))
+            }
             _ => None,
         },
         Operator::Sub => match (left, right) {
-            (PureValue::Int(a), PureValue::Int(b)) => {
-                Some(PureValue::Int(a.zip(b).and_then(|(x, y)| x.checked_sub(y))))
+            (PureValue::Int { exact: a, .. }, PureValue::Int { exact: b, .. }) => {
+                Some(PureValue::int(a.zip(b).and_then(|(x, y)| x.checked_sub(y))))
             }
             (l, r) if is_float_coercible_real(l) && is_float_coercible_real(r) => {
                 Some(PureValue::Float(None))
@@ -1319,8 +1375,8 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             _ => None,
         },
         Operator::Mult => match (left, right) {
-            (PureValue::Int(a), PureValue::Int(b)) => {
-                Some(PureValue::Int(a.zip(b).and_then(|(x, y)| x.checked_mul(y))))
+            (PureValue::Int { exact: a, .. }, PureValue::Int { exact: b, .. }) => {
+                Some(PureValue::int(a.zip(b).and_then(|(x, y)| x.checked_mul(y))))
             }
             (l, r) if is_float_coercible_real(l) && is_float_coercible_real(r) => {
                 Some(PureValue::Float(None))
@@ -1328,29 +1384,24 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             (l, r) if is_float_coercible_numeric(l) && is_float_coercible_numeric(r) => {
                 Some(PureValue::Complex(None))
             }
-            (PureValue::Str, PureValue::Int(Some(n)))
-            | (PureValue::Int(Some(n)), PureValue::Str)
-                if (-10_000..=10_000).contains(&n) =>
-            {
-                Some(PureValue::Str)
+            (PureValue::Str(len), PureValue::Int { exact: Some(n), .. })
+            | (PureValue::Int { exact: Some(n), .. }, PureValue::Str(len)) => {
+                Some(PureValue::Str(Some(eval_bounded_repeat_len(len, n)?)))
             }
-            (PureValue::Bytes, PureValue::Int(Some(n)))
-            | (PureValue::Int(Some(n)), PureValue::Bytes)
-                if (-10_000..=10_000).contains(&n) =>
-            {
-                Some(PureValue::Bytes)
+            (PureValue::Bytes(len), PureValue::Int { exact: Some(n), .. })
+            | (PureValue::Int { exact: Some(n), .. }, PureValue::Bytes(len)) => {
+                Some(PureValue::Bytes(Some(eval_bounded_repeat_len(len, n)?)))
             }
-            (PureValue::Tuple { hashable }, PureValue::Int(Some(n)))
-            | (PureValue::Int(Some(n)), PureValue::Tuple { hashable })
-                if (-10_000..=10_000).contains(&n) =>
-            {
-                Some(PureValue::Tuple { hashable })
+            (PureValue::Tuple { hashable, len }, PureValue::Int { exact: Some(n), .. })
+            | (PureValue::Int { exact: Some(n), .. }, PureValue::Tuple { hashable, len }) => {
+                Some(PureValue::Tuple {
+                    hashable,
+                    len: Some(eval_bounded_repeat_len(len, n)?),
+                })
             }
-            (PureValue::List, PureValue::Int(Some(n)))
-            | (PureValue::Int(Some(n)), PureValue::List)
-                if (-10_000..=10_000).contains(&n) =>
-            {
-                Some(PureValue::List)
+            (PureValue::List(len), PureValue::Int { exact: Some(n), .. })
+            | (PureValue::Int { exact: Some(n), .. }, PureValue::List(len)) => {
+                Some(PureValue::List(Some(eval_bounded_repeat_len(len, n)?)))
             }
             _ => None,
         },
@@ -1369,7 +1420,7 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
                 return None;
             }
             match (left, right) {
-                (PureValue::Int(_), PureValue::Int(_)) => Some(PureValue::Int(None)),
+                (PureValue::Int { .. }, PureValue::Int { .. }) => Some(PureValue::int(None)),
                 (l, r) if is_float_coercible_real(l) && is_float_coercible_real(r) => {
                     Some(PureValue::Float(None))
                 }
@@ -1377,17 +1428,22 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             }
         }
         Operator::Pow => match (left, right) {
-            (PureValue::Int(Some(base)), PureValue::Int(Some(exp)))
-                if (0..=62).contains(&exp) && (-1_000_000..=1_000_000).contains(&base) =>
-            {
+            (
+                PureValue::Int {
+                    exact: Some(base), ..
+                },
+                PureValue::Int {
+                    exact: Some(exp), ..
+                },
+            ) if (0..=62).contains(&exp) && (-1_000_000..=1_000_000).contains(&base) => {
                 let exact = u32::try_from(exp).ok().and_then(|e| base.checked_pow(e));
-                Some(PureValue::Int(exact))
+                Some(PureValue::int(exact))
             }
             _ => None,
         },
         Operator::BitOr => match (left, right) {
-            (PureValue::Int(a), PureValue::Int(b)) => {
-                Some(PureValue::Int(a.zip(b).map(|(x, y)| x | y)))
+            (PureValue::Int { exact: a, .. }, PureValue::Int { exact: b, .. }) => {
+                Some(PureValue::int(a.zip(b).map(|(x, y)| x | y)))
             }
             (PureValue::Set, PureValue::Set | PureValue::Frozenset) => Some(PureValue::Set),
             (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
@@ -1397,8 +1453,8 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             _ => None,
         },
         Operator::BitAnd => match (left, right) {
-            (PureValue::Int(a), PureValue::Int(b)) => {
-                Some(PureValue::Int(a.zip(b).map(|(x, y)| x & y)))
+            (PureValue::Int { exact: a, .. }, PureValue::Int { exact: b, .. }) => {
+                Some(PureValue::int(a.zip(b).map(|(x, y)| x & y)))
             }
             (PureValue::Set, PureValue::Set | PureValue::Frozenset) => Some(PureValue::Set),
             (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
@@ -1407,8 +1463,8 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             _ => None,
         },
         Operator::BitXor => match (left, right) {
-            (PureValue::Int(a), PureValue::Int(b)) => {
-                Some(PureValue::Int(a.zip(b).map(|(x, y)| x ^ y)))
+            (PureValue::Int { exact: a, .. }, PureValue::Int { exact: b, .. }) => {
+                Some(PureValue::int(a.zip(b).map(|(x, y)| x ^ y)))
             }
             (PureValue::Set, PureValue::Set | PureValue::Frozenset) => Some(PureValue::Set),
             (PureValue::Frozenset, PureValue::Frozenset | PureValue::Set) => {
@@ -1417,20 +1473,34 @@ fn eval_pure_binop(op: Operator, left: PureValue, right: PureValue) -> Option<Pu
             _ => None,
         },
         Operator::LShift => match (left, right) {
-            (PureValue::Int(a), PureValue::Int(Some(shift))) if (0..=62).contains(&shift) => {
+            (
+                PureValue::Int { exact: a, .. },
+                PureValue::Int {
+                    exact: Some(shift), ..
+                },
+            ) if (0..=62).contains(&shift) => {
+                // `i64::checked_shl` only bounds the shift count and truncates high bits
+                // (`4_i64.checked_shl(62) == Some(0)` vs Python's `2**64`). Shift in `i128`
+                // (`|x| * 2^62 <= 2^125 < i128::MAX`) and convert via `i64::try_from` so value
+                // overflows become `exact: None`.
                 let exact = a
                     .zip(u32::try_from(shift).ok())
-                    .and_then(|(x, s)| x.checked_shl(s));
-                Some(PureValue::Int(exact))
+                    .and_then(|(x, s)| i64::try_from(i128::from(x) << s).ok());
+                Some(PureValue::int(exact))
             }
             _ => None,
         },
         Operator::RShift => match (left, right) {
-            (PureValue::Int(a), PureValue::Int(Some(shift))) if (0..=62).contains(&shift) => {
+            (
+                PureValue::Int { exact: a, .. },
+                PureValue::Int {
+                    exact: Some(shift), ..
+                },
+            ) if (0..=62).contains(&shift) => {
                 let exact = a
                     .zip(u32::try_from(shift).ok())
                     .and_then(|(x, s)| x.checked_shr(s));
-                Some(PureValue::Int(exact))
+                Some(PureValue::int(exact))
             }
             _ => None,
         },
@@ -1470,22 +1540,32 @@ fn eval_pure_constant_expr(
             };
             let out = match u.op {
                 ast::UnaryOp::UAdd => match pv {
-                    PureValue::Int(ex) => PureValue::Int(ex),
+                    PureValue::Int { exact, .. } => PureValue::int(exact),
                     PureValue::Float(ex) => PureValue::Float(ex),
                     PureValue::Complex(ex) => PureValue::Complex(ex),
                     _ => return None,
                 },
                 ast::UnaryOp::USub => match pv {
-                    PureValue::Int(ex) => PureValue::Int(ex.and_then(i64::checked_neg)),
+                    PureValue::Int { exact, .. } => {
+                        PureValue::int(exact.and_then(i64::checked_neg))
+                    }
                     PureValue::Float(ex) => PureValue::Float(ex.map(|x| -x)),
                     PureValue::Complex(ex) => PureValue::Complex(ex.map(|(r, i)| (-r, -i))),
                     _ => return None,
                 },
                 ast::UnaryOp::Invert => match pv {
-                    PureValue::Int(ex) => PureValue::Int(ex.map(|x| !x)),
+                    // Reject `~bool` because Python 3.12+ emits `DeprecationWarning` (raising
+                    // under `-W error`).
+                    PureValue::Int {
+                        exact,
+                        is_bool: false,
+                    } => PureValue::int(exact.map(|x| !x)),
                     _ => return None,
                 },
-                ast::UnaryOp::Not => PureValue::Int(None),
+                ast::UnaryOp::Not => PureValue::Int {
+                    exact: None,
+                    is_bool: true,
+                },
             };
             Some(BoundSymbolValue::Pure(out))
         }
@@ -1515,6 +1595,7 @@ fn eval_pure_constant_expr(
             }
             Some(BoundSymbolValue::Pure(PureValue::Tuple {
                 hashable: all_hashable,
+                len: (t.elts.len() <= MAX_PURE_SEQ_LEN).then_some(t.elts.len()),
             }))
         }
         Expr::List(l) => {
@@ -1525,7 +1606,9 @@ fn eval_pure_constant_expr(
                     return None;
                 }
             }
-            Some(BoundSymbolValue::Pure(PureValue::List))
+            Some(BoundSymbolValue::Pure(PureValue::List(
+                (l.elts.len() <= MAX_PURE_SEQ_LEN).then_some(l.elts.len()),
+            )))
         }
         Expr::Set(s) => {
             for elt in &s.elts {
@@ -1560,9 +1643,15 @@ fn eval_pure_constant_expr(
             Some(BoundSymbolValue::Pure(PureValue::Dict))
         }
         Expr::JoinedStr(j) => {
+            let mut total_len = 0usize;
             for seg in &j.values {
                 match seg {
-                    Expr::Constant(c) if matches!(c.value, Constant::Str(_)) => {}
+                    Expr::Constant(c) => {
+                        let Constant::Str(ref s) = c.value else {
+                            return None;
+                        };
+                        total_len = total_len.checked_add(s.len())?;
+                    }
                     Expr::FormattedValue(fv) if fv.format_spec.is_none() => {
                         let BoundSymbolValue::Pure(pv) =
                             eval_pure_constant_expr(&fv.value, provenance, preceding, rebindings)?
@@ -1572,11 +1661,19 @@ fn eval_pure_constant_expr(
                         if !pv.is_scalar_format_safe() {
                             return None;
                         }
+                        let seg_bound = match pv {
+                            PureValue::Str(len) => len?.saturating_mul(4).saturating_add(4),
+                            _ => 64,
+                        };
+                        total_len = total_len.checked_add(seg_bound)?;
                     }
                     _ => return None,
                 }
+                if total_len > MAX_PURE_SEQ_LEN {
+                    return None;
+                }
             }
-            Some(BoundSymbolValue::Pure(PureValue::Str))
+            Some(BoundSymbolValue::Pure(PureValue::Str(Some(total_len))))
         }
         Expr::Call(call) => {
             if rebindings.contains("*") {
@@ -1599,31 +1696,29 @@ fn eval_pure_constant_expr(
                     if !call.keywords.is_empty() || call.args.len() > 1 {
                         return None;
                     }
-                    let elem_hashable = if let Some(arg) = call.args.first() {
+                    let (elem_hashable, seq_len) = if let Some(arg) = call.args.first() {
                         let BoundSymbolValue::Pure(pv) =
                             eval_pure_constant_expr(arg, provenance, preceding, rebindings)?
                         else {
                             return None;
                         };
                         match pv {
-                            PureValue::Tuple { hashable } => hashable,
-                            PureValue::Str
-                            | PureValue::Bytes
-                            | PureValue::Set
-                            | PureValue::Frozenset
-                            | PureValue::Dict => true,
-                            PureValue::List => false,
+                            PureValue::Tuple { hashable, len } => (hashable, len),
+                            PureValue::Str(len) | PureValue::Bytes(len) => (true, len),
+                            PureValue::Set | PureValue::Frozenset | PureValue::Dict => (true, None),
+                            PureValue::List(len) => (false, len),
                             _ => return None,
                         }
                     } else {
-                        true
+                        (true, Some(0))
                     };
                     if id == "tuple" {
                         Some(BoundSymbolValue::Pure(PureValue::Tuple {
                             hashable: elem_hashable,
+                            len: seq_len,
                         }))
                     } else {
-                        Some(BoundSymbolValue::Pure(PureValue::List))
+                        Some(BoundSymbolValue::Pure(PureValue::List(seq_len)))
                     }
                 }
                 "set" | "frozenset" => {
@@ -1644,11 +1739,11 @@ fn eval_pure_constant_expr(
                             other => matches!(
                                 eval_pure_constant_expr(other, provenance, preceding, rebindings),
                                 Some(BoundSymbolValue::Pure(
-                                    PureValue::Tuple { hashable: true }
+                                    PureValue::Tuple { hashable: true, .. }
                                         | PureValue::Set
                                         | PureValue::Frozenset
-                                        | PureValue::Str
-                                        | PureValue::Bytes
+                                        | PureValue::Str(_)
+                                        | PureValue::Bytes(_)
                                         | PureValue::Dict
                                 ))
                             ),
