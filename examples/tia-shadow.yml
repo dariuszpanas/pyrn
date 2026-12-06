@@ -32,7 +32,7 @@ jobs:
             pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-
 
       - name: Preview impacted tests (pure in-memory TIA)
-        uses: dariuszpanas/pyrn@2fcaa3619972e5da254a66ce2aaf8f3e880e5ec5 # v0.2.3
+        uses: dariuszpanas/pyrn@b9f8b35688362b7faed5b84f1637f1dd6deb5a94 # v0.4.0
         with:
           command: plan
           base: origin/${{ github.base_ref }}
@@ -40,7 +40,7 @@ jobs:
           tier: strict
 
       - name: Run impacted tests with SQLite WAL CAS cache
-        uses: dariuszpanas/pyrn@2fcaa3619972e5da254a66ce2aaf8f3e880e5ec5 # v0.2.3
+        uses: dariuszpanas/pyrn@b9f8b35688362b7faed5b84f1637f1dd6deb5a94 # v0.4.0
         with:
           command: run
           tia: "true"

@@ -14,8 +14,8 @@ codebase** (`279` test files, `11,946` passed, `0` failed, `55` skipped) running
   threads.
 - **Read-only historical TIA replay:** Git history recall and speedup were measured with
   `pyrn replay-git --limit 30 --tier strict` over 30 consecutive non-merge commits, feeding only
-  non-test source diffs into TIA and measuring whether existing co-changed test files were
-  predicted.
+  non-test source diffs into TIA and measuring whether test files co-edited in the same commit were
+  selected.
 
 ## Full-suite execution (12,001 tests)
 
@@ -69,7 +69,7 @@ Combining symbol-level TIA with the role-segregated BLAKE3 SQLite WAL cache (`Ca
 | --- | ---: | ---: | ---: | --- |
 | Narrow module edit (`--tia --cache`) | `6.16 s` | **`1.51 s`** | **`226×`** | `90%` cache hit rate, `473 B` receipt, `0` cross-role bleed on `--role verify` |
 | Wide settings edit (`--tia --cache --daemon`) | `28.71 s` | **`11.02 s`** | **`31.1×`** | `92%` cache hit rate (`4,796` hits) |
-| 100% cache hit (`DJANGO_SETTINGS_MODULE` keyed) | — | **`0.24 s`** | — | `0` worker processes spawned |
+| 100% cache hit (`DJANGO_SETTINGS_MODULE` keyed) | — | **`0.24 s`** | — | `0` worker processes spawned (pure-static test files with 100% CAS hits) |
 
 ## Resilience and coverage benchmarks
 
@@ -99,5 +99,5 @@ pyrn run --repo . -w auto --metrics-kv
 - Linux cgroup v2/v1 CPU quota, cpuset, and memory OOM guard parsers are verified by unit tests
   against synthetic cgroup fixtures; verify your target container pod directly with
   `pyrn doctor --repo .`.
-- PostgreSQL `WITH TEMPLATE` cloning, Linux zygote `fork()` workers, and Win32 Job Object process
-  containment are planned post-`v0.1.0` items.
+- PostgreSQL `WITH TEMPLATE` cloning, Linux zygote `fork()` workers, Win32 Job Object process
+  containment, and multi-machine execution are outside current scope (future roadmap candidates).

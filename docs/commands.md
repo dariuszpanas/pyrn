@@ -1,6 +1,6 @@
 # Command reference
 
-`pyrn` exposes nine subcommand groups covering test execution, pure in-memory Test Impact Analysis, warm worker pool lifecycle, content-addressed cache maintenance, configuration inspection/scaffolding, environment diagnostics, read-only Git history replay, self-management, and shell completions.
+`pyrn` exposes ten subcommand groups covering test execution, pure in-memory Test Impact Analysis, pre-push revision validation, warm worker pool lifecycle, content-addressed cache maintenance, configuration inspection/scaffolding, environment diagnostics, read-only Git history replay, self-management, and shell completions.
 
 Run `pyrn <command> --help` (or `pyrn <group> <subcommand> --help`) to inspect the exact options supported by your installed binary.
 
@@ -8,13 +8,13 @@ Run `pyrn <command> --help` (or `pyrn <group> <subcommand> --help`) to inspect t
 
 | Command | Purpose | Executes tests | Reads Git |
 | --- | --- | --- | --- |
-| [`pyrn run`](#pyrn-run) | Execute tests in isolated cold or warm-daemon workers with optional `--tia` and `--cache`. | Yes (unless 100% CAS hit) | Only with `--tia`/`--base` (without `--changed`) |
-| [`pyrn plan`](#pyrn-plan) | Pure in-memory symbol-level TIA and cache-key planning. | No | Only with `--base` (without `--changed`) |
+| [`pyrn run`](#pyrn-run) | Execute tests in isolated cold or warm-daemon workers with optional `--tia` and `--cache`. | Yes (unless 100% CAS hit) | With `--tia`/`--cache` (`git ls-files` when `.git` exists; `git cat-file` symbol diff with `--base`) |
+| [`pyrn plan`](#pyrn-plan) | Pure in-memory symbol-level TIA and cache-key planning. | No | Read-only (`git ls-files` when `.git` exists; `git cat-file` symbol diff with `--base`) |
 | [`pyrn pre-push`](#pyrn-pre-push) | Validate the outgoing revision range supplied by pre-commit or Git. | Yes (unless no impact/CAS hit) | Yes (read-only) |
 | [`pyrn daemon start`](#pyrn-daemon-start) | Run a persistent warm Python worker pool in the foreground. | Serves `pyrn run --daemon` | No |
 | [`pyrn daemon status`](#pyrn-daemon-status) | Query liveness, worker split, and code/migration epoch of the active daemon. | No | No |
 | [`pyrn daemon stop`](#pyrn-daemon-stop) | Gracefully shut down the active warm daemon and its worker processes. | No | No |
-| [`pyrn cache status`](#pyrn-cache-status) | Show SQLite WAL CAS cache entry counts (including `Empty-collect`), cumulative hits, and disk footprint (alias: `pyrn cache stats`). | No | No |
+| [`pyrn cache status`](#pyrn-cache-status) | Show SQLite WAL CAS cache entry counts (including `Empty-collect` and its hit counter), distinct projects, and disk footprint (alias: `pyrn cache stats`). | No | No |
 | [`pyrn cache prune`](#pyrn-cache-prune) | Remove stale CAS cache entries older than `--max-age-days`. | No | No |
 | [`pyrn cache clear`](#pyrn-cache-clear) | Remove the SQLite CAS database (and WAL/SHM sidecars), recovering even corrupt databases. | No | No |
 | [`pyrn config show`](#pyrn-config) | Display effective merged configuration from pytest configs, `pyproject.toml`, and `.pyrn.toml`. | No | No |
@@ -36,7 +36,7 @@ Global flags accepted on every command:
 ## `pyrn pre-push`
 
 The `pyrn-tia` hook in `.pre-commit-hooks.yaml` invokes `pyrn pre-push`. It reads
-`PRE_COMMIT_FROM_REF` and `PRE_COMMIT_TO_REF`, verifies that the outgoing candidate is the
+`PRE_COMMIT_FROM_REF`, `PRE_COMMIT_TO_REF`, and optional `PRE_COMMIT_LOCAL_BRANCH`, verifies that the outgoing candidate is the
 checked-out `HEAD`, and runs TIA against the supplied base with the agent CAS cache. It includes
 the complete outgoing range, even when the last commit changes only documentation. It never
 substitutes `HEAD` or `HEAD~1` for the supplied base.
@@ -95,7 +95,7 @@ Every subcommand follows one deterministic exit code contract:
 Stream conventions:
 
 - **`stdout`**: human-readable summaries, `--json` envelopes, `--ndjson` `StreamEvent` streams, and `--metrics-kv` lines.
-- **`stderr`**: operational errors prefixed with `pyrn error: ...`, diagnostic warnings (`pyrn warning: ...`), plus the readiness banner printed by `pyrn daemon start`.
+- **`stderr`**: Clap CLI argument errors rendered in a Rich `Error` panel, operational errors prefixed with `pyrn error: ...`, diagnostic warnings (`pyrn warning: ...`), plus the readiness banner printed by `pyrn daemon start`.
 - **Output mode interactions in `pyrn run`**:
   - `--json` prints a single JSON envelope to `stdout` (which includes `metrics_kv`) and suppresses both the human summary and standalone `--metrics-kv` output.
   - `--ndjson` suppresses both the human summary and standalone `--metrics-kv` stdout lines so `stdout` remains strictly valid JSONL.
@@ -140,7 +140,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable used by workers. |
 | `--tia` | — | — | `false` | Enable symbol-level TIA (`pyrn-core`) to select only impacted test files. |
 | `--base <BASE>` | — | — | unset (`HEAD` if `--tia` without `--changed`) | Git base ref for read-only symbol diffing (e.g., `HEAD`, `main`, `origin/main`). Implies `--tia`. |
-| `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Implies `--tia` and takes precedence over `--base`. |
+| `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Implies `--tia`, marks present paths `ChangedSymbols::All` and absent paths `ChangedSymbols::Deleted`, and still consults `--base` when supplied for base-tree policy/Django authority. |
 | `--cache` | — | — | `false` | Enable role-segregated SQLite WAL content-addressed test caching (`CasTestCache`). Auto-enables `--trace` on executed files. |
 | `--daemon` | — | — | `false` | Route test execution through a running warm daemon for `(role, repo, python)`. |
 | `--role <ROLE>` | — | — | `agent` | Cache and daemon isolation role: `agent` or `verify`. |
@@ -192,7 +192,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--trace-granularity <MODE>` | — | — | `file` | Dynamic `sys.monitoring` restart granularity: `file` restarts once per test file (low overhead); `test` restarts per test item; `symbol` restarts per test item and automatically enables `--trace-symbols`. |
 | `--trace-symbols` | — | — | `false` | Also capture per-code-object `rel_path::qualname` symbols during `--trace` (implied by `--trace-granularity symbol`). |
 | `--commit-sha <SHA>` | — | — | `"working-tree"` | Commit SHA metadata recorded when seeding CAS cache rows. |
-| `--no-fast-path` | — | — | `false` | Disable hybrid direct fast-path execution and run every test through full `pytest_runtest_protocol`. |
+| `--no-fast-path` | — | — | `false` | Disable hybrid direct fast-path execution and run every test through full `pytest_runtest_protocol` (note pytest 8+'s default `threadexception` and `unraisableexception` plugins already use full protocol unless `-- -p no:threadexception -p no:unraisableexception` is passed). |
 | `--no-shard-heavy` | — | — | `false` | Disable deterministic sub-file sharding for heavy-tail files. |
 | `--no-sqlite-template` | — | — | `false` | Disable SQLite `:memory:` and file-backed migration template cloning. |
 | `--top-slow <N>` | `--durations` | — | `5` (`0` under `-q`) | Number of slowest tests and files shown in human diagnostics (`0` disables slow diagnostics). |
@@ -231,7 +231,7 @@ If neither `--base` nor `--changed` is provided, `pyrn plan` conservatively sele
 | --- | --- | --- | --- | --- |
 | `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
 | `--base <BASE>` | — | — | unset | Git base ref to diff the working tree against (read-only symbol-level AST diff). |
-| `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Takes precedence over `--base` and marks each path `ChangedSymbols::All`. |
+| `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Marks present paths `ChangedSymbols::All` and absent paths `ChangedSymbols::Deleted` (while consulting `--base` when supplied for base-tree policy/Django authority). |
 | `--tier <TIER>` | — | — | `strict` | Confidence tier: `strict`, `transitive`, or `full`. |
 | `--role <ROLE>` | — | — | `agent` | Slot role recorded in the plan receipt (`agent` or `verify`). |
 | `--trace-in <PATH>` | — | — | unset | Optional `DynamicTraceFile` JSON to merge runtime Python, asset, directory, and env edges. |
@@ -305,7 +305,7 @@ Inspect or prune the multi-process SQLite WAL content-addressed test cache (`cas
 
 ### `pyrn cache status`
 
-Print cache DB path, file size in KiB, entry counts by role and outcome (including the `Empty-collect` row), cumulative hit count, and distinct project count. Alias: `pyrn cache stats`. Automatically quarantines and recreates a corrupt SQLite cache database with a `stderr` warning.
+Print cache DB path, file size in KiB, entry counts by role and outcome (including the `Empty-collect` row and its hit counter), and distinct project count (note lock-free `lookup_passing_hits` reads avoid write-locking `test_cache.hit_count`, so per-test `hit_count` remains `0`). Alias: `pyrn cache stats`. Automatically quarantines and recreates a corrupt SQLite cache database with a `stderr` warning.
 
 ```sh
 pyrn cache status [OPTIONS]
@@ -402,7 +402,13 @@ pyrn config init --repo . [--force] [--json]
 ```
 
 - `config show` merges the active pytest config (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest]` / `[tool.pytest.ini_options]`, `tox.ini`, or `setup.cfg`), `pyproject.toml` (`[tool.hatch]`, `[tool.setuptools]`, `[tool.poetry]`, `[tool.pyrn]`), and `.pyrn.toml` / `pyrn.toml` and prints the active settings.
-- `config init` writes a commented `.pyrn.toml` preserving detected `testpaths` and `python_files`; fails with exit `2` if `.pyrn.toml` already exists unless `--force` is passed.
+- `config init` writes a commented `.pyrn.toml` preserving detected `testpaths` (`["."]` when no pytest config sets `testpaths`) and `python_files`; fails with exit `2` if `.pyrn.toml` already exists unless `--force` is passed.
+
+| Subcommand | Flag | Alias | Default | Description |
+| --- | --- | --- | --- | --- |
+| `show`, `init` | `--repo <REPO>` | `--project` | `.` | Target repository root directory. |
+| `init` | `--force` | — | `false` | Overwrite an existing `.pyrn.toml` file. |
+| `show`, `init` | `--json` | — | `false` | Emit structured `pyrn.v1` JSON (`config.show` or `config.init`) to `stdout`. |
 
 ---
 
@@ -415,6 +421,12 @@ pyrn self status [--json]
 pyrn self update [--dry-run] [--version <VERSION>] [--json]
 ```
 
+| Subcommand | Flag | Default | Description |
+| --- | --- | --- | --- |
+| `status`, `update` | `--json` | `false` | Emit structured `pyrn.v1` JSON (`self.status` or `self.update`) to `stdout`. |
+| `update` | `--dry-run` | `false` | Print the planned update command without modifying the installation. |
+| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.4.0` or `v0.4.0`). |
+
 ---
 
 ## `pyrn completion`
@@ -424,6 +436,10 @@ Generate shell completion scripts to `stdout`:
 ```sh
 pyrn completion bash       # or zsh, fish, powershell, elvish
 ```
+
+| Argument | Values | Description |
+| --- | --- | --- |
+| `<SHELL>` | `bash`, `zsh`, `fish`, `powershell`, `elvish` | Target shell syntax written to `stdout`. |
 
 ---
 

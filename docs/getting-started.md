@@ -7,9 +7,9 @@ and exit codes.
 
 ## Prerequisites
 
-- **Target repository environment:** Python 3.11+ with `pytest` installed (Python 3.12+ recommended
-  for PEP 669 `sys.monitoring` dynamic tracing and `--cov-sysmon` coverage, plus the `coverage`
-  package when using `--cov-sysmon`).
+- **Target repository environment:** Python 3.11+ with `pytest >= 8.0` installed (Python 3.12+
+  recommended for PEP 669 `sys.monitoring` dynamic-traced `--cache` and `--cov-sysmon` coverage,
+  plus the `coverage` package when using `--cov` / `--cov-sysmon`).
 - **Building from source:** Rust stable toolchain (edition 2024) and `uv` if building the Python
   wheel.
 
@@ -109,9 +109,9 @@ pyrn doctor --repo .
 - **Python environment:** auto-detected interpreter (`.venv` / `venv` / `VIRTUAL_ENV` or explicit
   `--python` / `PYRN_PYTHON`), Python version, `pytest` version, `coverage` version, and whether
   `sys.monitoring` is available.
-- **Discovery and cache layout:** effective `testpaths`, `python_files`, opt-in
-  `pure_autouse_guards`, cache directory, SQLite CAS database path, SQLite template status, and
-  warm daemon state.
+- **Discovery and cache layout:** active pytest config source, effective `testpaths`,
+  `python_files`, opt-in `pure_autouse_guards`, cache directory (`cas_db_path` is included under
+  `--json` and in `pyrn cache status`), SQLite template status, and warm daemon state.
 - **Historical slow files:** top slowest files once timing history exists (controlled with
   `--top-slow`).
 

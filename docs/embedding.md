@@ -12,9 +12,9 @@ All AST parsing, symbol-level diffing, dependency graph construction, BLAKE3 cac
 
 | Feature | Cargo definition | Extra dependencies | Unlocked APIs |
 | --- | --- | --- | --- |
-| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `rustpython-parser`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `PyrnConfig::from_tree`, `PyrnConfig::try_from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph` (`compute_all_cache_keys`, `compute_cache_keys_for_files`), `plan_python_tests`, `DynamicTraceIndex::from_json_str`, `TestCacheKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `RunFinishedDetailed`, `DOMAIN_*`, `blake3_domain_hex` |
-| `fs` | `["dep:ignore"]` | `ignore` | `InMemoryTree::load_from_fs`, `FsTreeSource` alias, `PyrnConfig::load_from_dir`, `PyrnConfig::try_load_from_dir`, `DynamicTraceIndex::load_json` |
-| `cache` | `["dep:rusqlite"]` | `rusqlite` (bundled SQLite) | `cache` module: `CasTestCache`, `CachedTestEntry`, `CacheStats` |
+| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `rustpython-parser`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `PyrnConfig::from_tree`, `PyrnConfig::try_from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph` (`compute_all_cache_keys`, `compute_cache_keys_for_files`), `DynamicImportSource`, `PlanOptions`, `TestPlan`, `plan_python_tests`, `DynamicTraceFile`, `DynamicTraceIndex::from_json_str`, `SharedFileTrace`, `TRACE_SCHEMA_VERSION_V2`, `TestCacheKeyRecord`, `FileCollectionKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `RunFinishedDetailed`, `DOMAIN_*`, `blake3_domain_hex` |
+| `fs` | `["dep:ignore"]` | `ignore` | `InMemoryTree::load_from_fs` (queries `git ls-files --cached -z` read-only when `.git` exists to retain force-tracked files), `FsTreeSource` alias, `PyrnConfig::load_from_dir`, `PyrnConfig::try_load_from_dir`, `DynamicTraceIndex::load_json` |
+| `cache` | `["dep:rusqlite"]` | `rusqlite` (bundled SQLite) | `cache` module: `CasTestCache`, `CachedTestEntry`, `CachedEmptyCollectionEntry`, `CacheStats` |
 | `process` | `[]` | None (`std::process::Command`) | `git_replay` module: `git_changed_specs_against_base`, `replay_git_history`, `git_common_dir`, `CommitReplayRow`, `ReplaySummary` |
 | `full` | `["fs", "cache", "process"]` | All of the above | Full host feature set used by `pyrn-cli` |
 
@@ -108,7 +108,7 @@ For quick integration, testing, or small-to-medium snapshots, `pyrn-core` ships 
 | `insert_streamed_hash` | `(&mut self, impl Into<String>, String)` | Records a precomputed `DOMAIN_RAW_BLOB` digest for an oversized or binary non-Python asset without retaining its bytes in RAM. |
 | `remove` | `(&mut self, &str) -> Option<Vec<u8>>` | Removes a file blob or streamed hash and updates `paths`. |
 | `len` / `is_empty` | `(&self) -> usize` / `bool` | Number of indexed files. |
-| `InMemoryTree::load_from_fs` | `(&Path) -> anyhow::Result<Self>` (`fs` feature) | Parallel `.gitignore`-aware repository loader indexing Python, config, and non-ignored data files (keeping nested `target`/`build`/`dist` packages and stream-hashing `> 4 MiB` and native/binary/archive assets via 64 KiB BLAKE3 without loading raw binary bytes into RAM) while skipping `.git`, `.venv`, `node_modules`, caches, `.pyc`/`.pyo`, and OS metadata. |
+| `InMemoryTree::load_from_fs` | `(&Path) -> anyhow::Result<Self>` (`fs` feature) | Parallel `.gitignore`-aware repository loader indexing Python, config, and non-ignored data files (querying `git ls-files --cached -z` read-only when `.git` exists to retain `git add -f` force-tracked files, keeping nested `target`/`build`/`dist` packages, and stream-hashing `> 4 MiB` and native/binary/archive assets via 64 KiB BLAKE3 without loading raw binary bytes into RAM) while skipping `.git`, `.venv`, `node_modules`, caches, `.pyc`/`.pyo`, and OS metadata. |
 
 ## Authoritative `base` vs `candidate` trees
 

@@ -14,7 +14,7 @@ conftest_policy = "smart_fixture_scoped"
 # Fail closed to full-suite execution when unmapped files change
 unknown_path_policy = "full"
 # Environment variable prefixes hashed into BLAKE3 cache keys
-env_allowlist_prefixes = ["DJANGO_", "RAY_"]
+env_allowlist_prefixes = ["DJANGO_"]
 # Optional extra repository paths that always trigger a full run
 extra_full_triggers = []
 

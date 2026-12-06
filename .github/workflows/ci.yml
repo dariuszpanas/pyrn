@@ -115,7 +115,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Build documentation and check links
-        run: uvx --from "zensical>=0.0.20" zensical build --strict --clean && python scripts/check_docs.py
+        run: |
+          uvx --from "zensical>=0.0.20" zensical build --strict --clean
+          python -B scripts/check_docs.py
+          python -B -m unittest scripts/check_docs_selftest.py
 
   test-and-wheel:
     name: Test & Wheel (${{ matrix.os }})
@@ -164,6 +167,17 @@ jobs:
       - name: Run workspace test suite
         shell: bash
         run: cargo test --workspace --locked
+
+      - name: Verify Python 3.11 and 3.13 worker compatibility
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for pyver in 3.11 3.13; do
+            uv venv ".ci-venv-${pyver}" --python "${pyver}"
+            uv pip install --python ".ci-venv-${pyver}" pytest coverage
+            PYRN_TEST_PYTHON="$(pwd)/.ci-venv-${pyver}/bin/python" \
+              cargo test -p pyrn-runner --test integration daemon_lf_reruns_py311_tests --locked
+          done
 
       - name: Run Django SQLite template regressions
         shell: bash

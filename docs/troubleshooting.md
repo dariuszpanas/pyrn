@@ -173,9 +173,12 @@ pyrn run --repo . --no-shard-heavy path/to/test_file.py
 ```
 
 The hybrid direct fast-path only accelerates provably pure zero-fixture functions (plus opt-in
-`pure_autouse_guards` listed in `.pyrn.toml`). If a custom pytest plugin hook or autouse fixture
-behaves unexpectedly on a test, re-run with `--no-fast-path` and remove any non-pure fixture from
-`pure_autouse_guards`.
+`pure_autouse_guards` listed in `.pyrn.toml`), and on standard pytest 8+ environments its built-in
+`threadexception` and `unraisableexception` plugins already route tests through the full pytest
+protocol (`fast_path_tests = 0`) unless explicitly disabled via
+`-- -p no:threadexception -p no:unraisableexception`. If a custom pytest plugin hook or autouse
+fixture behaves unexpectedly when fast-path is opted into, re-run with `--no-fast-path` and remove
+any non-pure fixture from `pure_autouse_guards`.
 
 ## Unexpected full-suite TIA fallbacks
 

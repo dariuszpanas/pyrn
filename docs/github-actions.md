@@ -31,11 +31,19 @@ Pin to a full commit SHA (recommended for supply-chain hygiene) or a release tag
 !!! tip "Worker sizing on hosted 4-vCPU runners"
     Standard hosted `ubuntu-latest` runners expose 2 physical / 4 logical cores (`physical=2, logical=4`). Passing `workers: "4"` utilizes all 4 vCPUs on hosted CI runners, while leaving `workers: auto` uses the physical-core anti-SMT + cgroup budget ideal for bare-metal workstations and Kubernetes pods.
 
+!!! note "`pytest-cov` flags in `addopts` are stripped automatically"
+    `pyrn` boots workers with `-p no:cov` and strips `--cov*` flags from `pyproject.toml`, `pytest.toml`, `pytest.ini`, and `PYTEST_ADDOPTS`. Always enable coverage explicitly via `cov-sysmon: "true"` or one of the `cov-*` action inputs (`cov-out`, `cov-source`, `cov-report`, `cov-fail-under`).
+
 ## TIA + CAS cache workflow
 
-Combine `actions/cache@v4` with `tia: "true"` and `cache: "true"` to skip unaffected tests and serve unchanged passing test closures in milliseconds:
+Combine `actions/checkout@v4` (`fetch-depth: 0`) and `actions/cache@v4` with `tia: "true"` and `cache: "true"` to skip unaffected tests and serve unchanged passing test closures in milliseconds:
 
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+    persist-credentials: false
+
 - name: Restore pyrn CAS cache
   uses: actions/cache@v4
   with:
@@ -57,11 +65,19 @@ Combine `actions/cache@v4` with `tia: "true"` and `cache: "true"` to skip unaffe
     tier: strict
 ```
 
+!!! warning "Shallow checkouts (`fetch-depth: 1`) force full uncached fallbacks"
+    `actions/checkout` defaults to `fetch-depth: 1`, which omits `origin/${{ github.base_ref }}` locally. Without `fetch-depth: 0`, `git merge-base` fails closed: `pyrn` escalates `effective_tier` to `full_verified` and sets `bypass_cas_reads = true` (skipping all CAS cache reads for that run).
+
 ## Dynamic tracing workflow (`trace-out` and `trace-in`)
 
 To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.environ` reads once and reuse them across PR planning and incremental runs, pass `trace-out` (which automatically enables `--trace`) and optionally feed a restored trace file back via `trace-in`:
 
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+    persist-credentials: false
+
 - name: Restore pyrn dynamic trace
   id: trace-cache
   uses: actions/cache@v4
@@ -136,7 +152,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `cov-report` | `""` | Newline-separated post-merge coverage report specs (`--cov-report`; e.g., `none`, `term-missing`, `xml:coverage.xml`, `json:coverage.json`, `html:htmlcov`; implies `--cov-sysmon`). |
 | `cov-fail-under` | `""` | Minimum coverage percentage required to pass (`--cov-fail-under`; exits `1` when below threshold; implies `--cov-sysmon`). |
 | `allow-partial-cov` | `"false"` | Explicitly allow combining `cache: "true"` or `tia: "true"` with coverage capture (`--allow-partial-cov`). |
-| `no-cov` | `"false"` | Disable coverage capture even when `cov-*` inputs are also specified (`--no-cov`). |
+| `no-cov` | `"false"` | Override and disable coverage capture enabled by CLI/action `cov-*` inputs (`--no-cov`; note `pytest-cov` flags in `addopts` / `PYTEST_ADDOPTS` are already stripped automatically). |
 | `tia` | `"false"` | Enable symbol-level Test Impact Analysis for `run`. |
 | `base` | `""` | Git base ref for TIA symbol diffing (e.g., `origin/main`). |
 | `changed` | `""` | Comma- or newline-separated explicit changed repository-relative paths. |
@@ -173,7 +189,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `pythonwarnings` | `""` | Newline-separated Python warning filters forwarded as `-W SPEC`. |
 | `top-slow` | `""` | Number of slowest tests/files shown in diagnostics (`--top-slow` / `--durations`; `0` disables). |
 | `show-failures` | `""` | Maximum failures/flakes displayed in human diagnostics (`--show-failures`). |
-| `no-fast-path` | `"false"` | Disable direct fast-path execution (`--no-fast-path`). |
+| `no-fast-path` | `"false"` | Disable direct fast-path execution (`--no-fast-path`; note pytest 8+'s built-in `threadexception` and `unraisableexception` plugins already use full protocol unless disabled via `extra-args`). |
 | `no-shard-heavy` | `"false"` | Disable heavy-file sharding in the affinity LPT scheduler (`--no-shard-heavy`). |
 | `no-sqlite-template` | `"false"` | Disable SQLite migration template cloning (`--no-sqlite-template`). |
 | `all-files` | `"false"` | List every selected file in `plan` output (`--all-files`). |
@@ -192,14 +208,14 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `cached` | Number of tests served from CAS cache. |
 | `skipped` | Number of skipped tests. |
 | `wall-ms` | End-to-end wall-clock runtime in milliseconds. |
-| `fast-path-pct` | Percentage of executed tests handled by the direct fast-path. |
+| `fast-path-pct` | Percentage of executed tests handled by the direct fast-path (`0.0` on standard pytest 8+ runs unless `-p no:threadexception -p no:unraisableexception` is passed in `extra-args`). |
 | `receipt-path` | Persisted `CompactReceipt` path when `receipt-out` is set and written by the current invocation. |
 | `coverage-path` | Merged coverage path when `command: run`, `cov-out` (or `COVERAGE_FILE` with coverage enabled) is set, and written by the current invocation. |
 | `junitxml-path` | Written JUnit XML report path when `command: run`, `junitxml` is set, and written by the current invocation. |
 | `trace-path` | Written dynamic trace JSON path when `command: run`, `trace-out` is set, and written by the current invocation. |
 
-> [!NOTE]
-> All report files (`receipt-out`, `cov-out`, `junitxml`, `trace-out`, and `json-out`) are staged in a fresh per-invocation temporary directory and moved to their configured destinations only when produced by the current invocation. Early startup, target, configuration, or interrupted failures leave artifact outputs and verdict counts empty instead of republishing stale reports from an earlier invocation, while deterministic test failures and collection errors continue publishing current reports. When `cov-append: "true"` or when `trace-out` aliases `trace-in`, pre-existing input files are preserved on disk if the invocation fails early without publishing them as newly produced outputs.
+!!! note "Per-invocation report staging"
+    All report files (`receipt-out`, `cov-out`, `junitxml`, `trace-out`, and `json-out`) are staged in a fresh per-invocation temporary directory and moved to their configured destinations only when produced by the current invocation. Early startup, target, configuration, or interrupted failures leave artifact outputs and verdict counts empty instead of republishing stale reports from an earlier invocation, while deterministic test failures and collection errors continue publishing current reports. When `cov-append: "true"` or when `trace-out` aliases `trace-in`, pre-existing input files are preserved on disk if the invocation fails early without publishing them as newly produced outputs.
 
 ## Repository review automation
 

@@ -8,7 +8,7 @@
 
 Startup-only pytest wrappers barely move the needle on large Python suites, while `pytest-xdist` wastes tens of seconds on redundant worker collection, oversubscribes SMT/container CPU and memory limits, leaks shared temp paths and ports, and aborts entire runs when a worker crashes.
 
-`pyrn` solves **every** stage of the pytest lifecycle in one cohesive Rust workspace:
+`pyrn` accelerates test selection, content-addressed caching, and isolated parallel execution in one cohesive Rust workspace:
 
 1. **[Zero-Checkout Symbol-Level Python TIA](https://dariuszpanas.github.io/pyrn/tia.html) (`crates/pyrn-core`)**:
    - Pure-Rust Python AST parsing (`rustpython-parser` + `rayon`) with symbol-level diffs (`def`/`class` granularity), fixture-scoped `conftest.py` resolution, Django settings/migration/template rules, and fail-closed `FullVerified` fallback (`UnknownPathPolicy::Full`).
@@ -29,7 +29,7 @@ Measured on an anonymized 12,001-test Django + Ray codebase (16-physical-core wo
 - **Full-suite parallel execution (`-w auto`)**: `342.19 s` serial vs `77.87 s` `pytest-xdist -n 16` vs **`38.27 s`** cold (`8.94×`) and **`29.50 s`** steady-state warm `--daemon` (**`11.60×`** faster than serial, **`2.64×`** faster than `xdist -n 16`, `99.1%` worker efficiency).
 - **SQLite migration template cloning**: reduces a migration-heavy 83-test unit suite from `32.45 s` serial to **`1.65 s`** (**`19.7×`** faster) with zero migration regressions.
 - **Pure-Rust symbol-level TIA**: parses and graphs the entire repository in **~130 ms** with **100% co-change recall** (`56/56`) across 30 real Git commits while pruning hub-module fanout at `def`/`class` granularity.
-- **Unified `--tia --cache`**: serves unchanged passing test closures in **`0.24 s`–`1.51 s`** (up to **`226×`** faster than full serial runs) with **zero worker spawns** on 100% cache hits, while strictly re-running tainted, failed, or env-invalidated tests.
+- **Unified `--tia --cache`**: serves unchanged passing test closures in **`0.24 s`–`1.51 s`** (up to **`226×`** faster than full serial runs) with **zero worker spawns** when 100% of selected static test files hit CAS, while strictly re-running tainted, failed, or env-invalidated tests.
 - **Built-in `--cov-sysmon`**: leverages Python 3.12+ `COVERAGE_CORE=sysmon` with isolated per-worker coverage shards merged cleanly outside the repo tree (typically **2.4×–3.1× faster** than C-trace coverage).
 
 ## Documentation
