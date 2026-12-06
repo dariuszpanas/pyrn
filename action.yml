@@ -577,61 +577,87 @@ runs:
           return 0
         }
 
+        path_is_within_repo() {
+          local cand_shell="$1"
+          local repo_abs="$2"
+          [[ -n "$repo_abs" ]] || return 1
+          local cand_dir cand_abs
+          cand_dir="$(dirname "$cand_shell")"
+          cand_abs="$(cd "$cand_dir" 2>/dev/null && pwd -P || true)"
+          [[ -n "$cand_abs" ]] || return 1
+          [[ "$cand_abs" == "$repo_abs" || "$cand_abs" == "${repo_abs%/}/"* ]]
+        }
+
         resolve_action_python() {
           local explicit="$1"
           local repo_raw="$2"
-          local repo_shell
+          local cmd_name="${3:-run}"
+          local repo_shell repo_abs
           repo_shell="$(to_shell_path "$repo_raw")"
           repo_shell="${repo_shell%/}"
           [[ -z "$repo_shell" ]] && repo_shell="."
+          repo_abs="$(cd "$repo_shell" 2>/dev/null && pwd -P || true)"
 
-          if [[ -n "$explicit" ]]; then
-            if [[ "$explicit" == */* || "$explicit" == *\\* ]]; then
-              if ! is_abs_path "$explicit" && [[ "$repo_shell" != "." ]]; then
-                if probe_python_file "${repo_shell}/$(to_shell_path "$explicit")"; then
+          local rel
+          # SECURITY.md: only `run` executes repository-resident Python. Never probe `<repo>/.venv`,
+          # `<repo>/venv`, or relative `python` inputs under `plan`, `config`, or `doctor` so an
+          # untrusted PR checkout cannot trigger code execution via a committed `.venv` binary.
+          if [[ "$cmd_name" == "run" ]]; then
+            if [[ -n "$explicit" ]]; then
+              if [[ "$explicit" == */* || "$explicit" == *\\* ]]; then
+                if ! is_abs_path "$explicit" && [[ "$repo_shell" != "." ]]; then
+                  if probe_python_file "${repo_shell}/$(to_shell_path "$explicit")"; then
+                    return 0
+                  fi
+                fi
+                if probe_python_file "$(to_shell_path "$explicit")"; then
+                  return 0
+                fi
+              else
+                local explicit_cmd
+                explicit_cmd="$(command -v "$explicit" 2>/dev/null || true)"
+                if [[ -n "$explicit_cmd" ]] && probe_python_file "$explicit_cmd"; then
                   return 0
                 fi
               fi
-              if probe_python_file "$(to_shell_path "$explicit")"; then
-                return 0
-              fi
-            else
-              local explicit_cmd
-              explicit_cmd="$(command -v "$explicit" 2>/dev/null || true)"
-              if [[ -n "$explicit_cmd" ]] && probe_python_file "$explicit_cmd"; then
-                return 0
-              fi
             fi
-          fi
 
-          local rel
-          for rel in \
-            ".venv/Scripts/python.exe" \
-            ".venv/bin/python" \
-            ".venv/bin/python3" \
-            "venv/Scripts/python.exe" \
-            "venv/bin/python" \
-            "venv/bin/python3"; do
-            if probe_python_file "${repo_shell}/${rel}"; then
-              return 0
-            fi
-          done
+            for rel in \
+              ".venv/Scripts/python.exe" \
+              ".venv/bin/python" \
+              ".venv/bin/python3" \
+              "venv/Scripts/python.exe" \
+              "venv/bin/python" \
+              "venv/bin/python3"; do
+              if probe_python_file "${repo_shell}/${rel}"; then
+                return 0
+              fi
+            done
+          fi
 
           if [[ -n "${VIRTUAL_ENV:-}" ]]; then
             local venv_shell
             venv_shell="$(to_shell_path "$VIRTUAL_ENV")"
             venv_shell="${venv_shell%/}"
-            for rel in "Scripts/python.exe" "bin/python" "bin/python3"; do
-              if probe_python_file "${venv_shell}/${rel}"; then
-                return 0
-              fi
-            done
+            if [[ "$cmd_name" == "run" ]] || (is_abs_path "$VIRTUAL_ENV" && ! path_is_within_repo "${venv_shell}/x" "$repo_abs"); then
+              for rel in "Scripts/python.exe" "bin/python" "bin/python3"; do
+                if probe_python_file "${venv_shell}/${rel}"; then
+                  return 0
+                fi
+              done
+            fi
           fi
 
           local IFS=':'
           local dir name
           for dir in ${PATH:-}; do
             [[ -z "$dir" ]] && continue
+            if [[ "$cmd_name" != "run" ]]; then
+              is_abs_path "$dir" || continue
+              if path_is_within_repo "${dir%/}/x" "$repo_abs"; then
+                continue
+              fi
+            fi
             for name in python3 python3.exe python python.exe; do
               if probe_python_file "${dir%/}/${name}"; then
                 return 0
@@ -646,7 +672,7 @@ runs:
         PYRN_INPUT_COMMAND="$(strip_cr "${PYRN_INPUT_COMMAND:-run}")"
         PYRN_INPUT_REPO="$(strip_cr "${PYRN_INPUT_REPO:-.}")"
         PYRN_INPUT_PYTHON="$(strip_cr "${PYRN_INPUT_PYTHON:-}")"
-        PY_EXE="$(resolve_action_python "$PYRN_INPUT_PYTHON" "$PYRN_INPUT_REPO")"
+        PY_EXE="$(resolve_action_python "$PYRN_INPUT_PYTHON" "$PYRN_INPUT_REPO" "$PYRN_INPUT_COMMAND")"
         PYRN_INPUT_WORKERS="$(strip_cr "${PYRN_INPUT_WORKERS:-auto}")"
         PYRN_INPUT_ROLE="$(strip_cr "${PYRN_INPUT_ROLE:-verify}")"
         PYRN_INPUT_TIER="$(strip_cr "${PYRN_INPUT_TIER:-strict}")"

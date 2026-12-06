@@ -1815,7 +1815,7 @@ fn unix_standalone_update_hint(url: &str) -> String {
 
 fn windows_standalone_update_hint(url: &str) -> String {
     format!(
-        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$tmp = Join-Path ([IO.Path]::GetTempPath()) ('pyrn-install.' + [Guid]::NewGuid() + '.ps1'); try {{ curl.exe -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 -o $tmp {url}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; if ((Get-Item -LiteralPath $tmp).Length -le 0) {{ exit 1 }}; & $tmp }} finally {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }}\""
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command '$tmp = Join-Path ([IO.Path]::GetTempPath()) (''pyrn-install.'' + [Guid]::NewGuid() + ''.ps1''); try {{ curl.exe -fsSL --proto ''=https'' --proto-redir ''=https'' --connect-timeout 15 --max-time 120 -o $tmp {url}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; if ((Get-Item -LiteralPath $tmp).Length -le 0) {{ exit 1 }}; & $tmp }} finally {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }}'"
     )
 }
 
