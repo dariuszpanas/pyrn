@@ -439,9 +439,11 @@ impl TreeSource for InMemoryTree {
 /// path segments (`./`, `/./`, trailing `/.`) while preserving `..` segments fail-closed.
 #[must_use]
 pub fn normalize_rel_path(path: &str) -> String {
+    if path == "." {
+        return ".".to_string();
+    }
     if !path.contains('\\')
         && !path.contains("//")
-        && path != "."
         && !path.starts_with("./")
         && !path.contains("/./")
         && !path.ends_with("/.")
@@ -683,6 +685,9 @@ fn strip_repo_root_rel(
         let clean = normalize_rel_path(&rel.to_string_lossy())
             .trim_end_matches('/')
             .to_string();
+        if clean == "." {
+            return None;
+        }
         return (!clean.is_empty()).then_some(clean);
     }
     // Handle case-insensitive root prefixes on Windows/macOS/case-insensitive mounts when the
@@ -836,6 +841,9 @@ pub fn normalize_changed_path_for_repo(
         }
     };
 
+    if norm == "." {
+        return String::new();
+    }
     if !norm.is_empty() && tree.raw_blob_hash(&norm).is_none() {
         norm = resolve_exact_on_disk_casing(&root_canon, &norm);
     }
