@@ -4591,8 +4591,8 @@ def _may_have_conflicting_addopts(
     else:
         seen_dirs: set[str] = set()
         start_dirs: list[Path] = []
-        if seed_args:
-            sd = Path(seed_args[0])
+        for raw_sd in seed_args:
+            sd = Path(raw_sd)
             start_dirs.append(sd if sd.is_dir() else sd.parent)
         start_dirs.append(project_root)
         for base in start_dirs:
@@ -4828,6 +4828,17 @@ def main() -> int:
             conftest_seed_dir = str(p_seed.resolve()) if p_seed.exists() else raw_conftest_seed_dir
         except OSError:
             conftest_seed_dir = raw_conftest_seed_dir
+    extra_conftest_seeds: list[str] = []
+    for raw_extra_seed in cfg.get("extra_conftest_seeds") or ():
+        if not isinstance(raw_extra_seed, str) or not raw_extra_seed:
+            continue
+        try:
+            p_extra = Path(raw_extra_seed)
+            resolved_extra = str(p_extra.resolve()) if p_extra.exists() else raw_extra_seed
+        except OSError:
+            resolved_extra = raw_extra_seed
+        if resolved_extra not in extra_conftest_seeds:
+            extra_conftest_seeds.append(resolved_extra)
     initial_markers: str | None = cfg.get("markers")
     sqlite_template_path: str = cfg.get("sqlite_template_path") or ""
     extra_pytest_args: list[str] = list(cfg.get("extra_pytest_args") or [])
@@ -4974,6 +4985,9 @@ def main() -> int:
     seed_args: list[str] = []
     if conftest_seed_dir and Path(conftest_seed_dir).exists():
         seed_args.append(str(conftest_seed_dir))
+    for extra_seed in extra_conftest_seeds:
+        if extra_seed not in seed_args and Path(extra_seed).exists():
+            seed_args.append(extra_seed)
 
     if "sanitized_addopts" in cfg:
         sanitized_addopts: str | None = cfg.get("sanitized_addopts")
@@ -5019,9 +5033,10 @@ def main() -> int:
             py_config._do_configure()
             session = Session.from_config(py_config)
             py_config.hook.pytest_sessionstart(session=session)
-            if conftest_seed_dir and Path(conftest_seed_dir).exists():
-                with contextlib.suppress(Exception):
-                    py_config.pluginmanager._getconftestmodules(Path(conftest_seed_dir))
+            for seed_path in seed_args:
+                if Path(seed_path).exists():
+                    with contextlib.suppress(Exception):
+                        py_config.pluginmanager._getconftestmodules(Path(seed_path))
     finally:
         tracer.end_boot_capture()
         if restored_env_addopts:
@@ -5457,7 +5472,10 @@ def main() -> int:
                             _checkpoint_coverage_fast(active_cov)
                 worker_had_collect_errors = True
                 worker_prior_non_static_files = True
-                err_text = collect_error or "\n".join(worker_plugin.collection_errors)
+                if worker_plugin.collection_errors and collect_error:
+                    err_text = "\n".join(worker_plugin.collection_errors) + "\n" + collect_error
+                else:
+                    err_text = collect_error or "\n".join(worker_plugin.collection_errors)
                 err_payload: dict[str, Any] = {
                     "event": "unit_collect_error",
                     "unit_id": unit_id,

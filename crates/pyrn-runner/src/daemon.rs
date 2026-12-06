@@ -13,20 +13,21 @@
 
 use crate::compute_runtime_env_fingerprint;
 use crate::discovery::{
-    DiscoveryEnv, DiscoveryOptions, RepoFingerprint,
+    DiscoveredFile, DiscoveryEnv, DiscoveryOptions, RepoFingerprint,
     collect_configured_report_output_paths_with_env, collect_file_conftest_scopes,
     compute_migrations_hash, detect_pytest_supports_isolated_subdir_conftests,
     diff_changed_test_files, discover_test_files_with_options_and_env, merge_explicit_allowlists,
-    normalize_ignore_entries, resolve_targets, scan_repo_fingerprint_excluding,
+    normalize_ignore_entries, resolve_effective_discovery_for_root, resolve_targets,
+    scan_repo_fingerprint_excluding, to_rel_posix,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
     CacheLayout, clean_canonical_path, extract_config_file_from_addopts,
     extract_config_file_from_args, generate_auth_token, has_non_empty_cov_filters,
     invalidate_pycache_for_dirs, invalidate_pycache_for_rel_paths,
-    merge_and_report_coverage_shards_with_env, prepare_pycache_prefix, prepare_short_sandbox_root,
-    resolve_cov_config, short_sandbox_root, validate_cov_fail_under, validate_cov_filters,
-    validate_cov_report_specs, write_private_file_atomic,
+    merge_and_report_coverage_shards_with_env, path_is_within, prepare_pycache_prefix,
+    prepare_short_sandbox_root, resolve_cov_config, short_sandbox_root, validate_cov_fail_under,
+    validate_cov_filters, validate_cov_report_specs, write_private_file_atomic,
 };
 use crate::progress::DaemonProgressGuard;
 use crate::protocol::{
@@ -46,7 +47,7 @@ use crate::supervisor::{
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -231,11 +232,336 @@ struct DaemonRuntime {
     active_config_file: Option<PathBuf>,
     active_extra_pytest_args: Vec<String>,
     active_passthrough_stdout: bool,
+    /// Subdirectory `conftest.py` anchors seeded at boot (`_prepareconfig`) on `pool` because they
+    /// declare `pytest_plugins` or early startup hooks (e.g. `pytest_addoption`).
+    active_initial_conftests: Vec<PathBuf>,
     /// Explicitly configured report/coverage output paths excluded from repository fingerprinting.
     excluded_report_outputs: BTreeSet<PathBuf>,
     /// True once at least one run executed on the current warm pool (so subsequent `--cov` runs
     /// recycle fresh workers to measure module import-time definitions accurately).
     pool_has_executed_runs: bool,
+}
+
+const INITIAL_BOOT_CONFTEST_HOOKS: &[&str] = &[
+    "pytest_addoption",
+    "pytest_load_initial_conftests",
+    "pytest_cmdline_parse",
+    "pytest_cmdline_main",
+];
+
+fn mentions_initial_boot_symbol(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.contains("pytest_plugins")
+        || INITIAL_BOOT_CONFTEST_HOOKS
+            .iter()
+            .any(|hook| text.contains(hook))
+}
+
+fn conftest_requires_initial_boot_seed(conftest_path: &Path) -> bool {
+    let Ok(bytes) = fs::read(conftest_path) else {
+        return false;
+    };
+    let parsed =
+        pyrn_core::parser::parse_python_file("conftest.py", &bytes, "", &PyrnConfig::default());
+    if parsed.parse_fallback {
+        return false;
+    }
+    !parsed.pytest_plugins.is_empty()
+        || parsed.module_bound_names.contains("pytest_plugins")
+        || parsed
+            .top_level_runtime_bound_names
+            .contains("pytest_plugins")
+        || parsed
+            .hook_symbols
+            .iter()
+            .any(|h| INITIAL_BOOT_CONFTEST_HOOKS.contains(&h.as_str()))
+        || INITIAL_BOOT_CONFTEST_HOOKS
+            .iter()
+            .any(|h| parsed.module_bound_names.contains(*h))
+        || parsed
+            .imports
+            .iter()
+            .any(|imp| !imp.is_local && imp.is_wildcard)
+        || parsed.defines_module_getattr
+        || (parsed.uses_unresolved_namespace && mentions_initial_boot_symbol(&bytes))
+}
+
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_test_subdir_name(name: &std::ffi::OsStr) -> bool {
+    let s = name.to_string_lossy();
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase().starts_with("test")
+    }
+    #[cfg(not(windows))]
+    {
+        s.starts_with("test")
+    }
+}
+
+fn is_dir_ignored_for_seed(
+    canon_root: &Path,
+    dir: &Path,
+    norm_ignores: &[String],
+    ignore_globs: &[String],
+) -> bool {
+    if norm_ignores.is_empty() && ignore_globs.is_empty() {
+        return false;
+    }
+    let canon_dir =
+        clean_canonical_path(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let rel = to_rel_posix(canon_root, &canon_dir);
+    let rel = rel.trim_end_matches('/');
+    if rel.is_empty() || rel == "." {
+        return false;
+    }
+    if norm_ignores.iter().any(|raw| {
+        let ig = raw.trim_end_matches('/');
+        !ig.is_empty()
+            && (rel == ig
+                || (rel.len() > ig.len()
+                    && rel.starts_with(ig)
+                    && rel.as_bytes()[ig.len()] == b'/'))
+    }) {
+        return true;
+    }
+    ignore_globs
+        .iter()
+        .any(|pat| pyrn_core::config::simple_glob_match(pat, rel))
+}
+
+fn push_anchor_and_test_children(
+    anchor: PathBuf,
+    canon_root: &Path,
+    norm_ignores: &[String],
+    ignore_globs: &[String],
+    anchors: &mut Vec<PathBuf>,
+) {
+    if !anchor.exists() {
+        return;
+    }
+    let is_dir = anchor.is_dir();
+    anchors.push(anchor.clone());
+    if !is_dir {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&anchor) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let p = entry.path();
+            (is_test_subdir_name(&entry.file_name())
+                && p.is_dir()
+                && !is_dir_ignored_for_seed(canon_root, &p, norm_ignores, ignore_globs))
+            .then_some(p)
+        })
+        .collect();
+    children.sort();
+    anchors.extend(children);
+}
+
+fn has_noconftest_arg(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--noconftest" {
+            return true;
+        }
+    }
+    false
+}
+
+struct InitialConftestQuery<'a> {
+    project_root: &'a Path,
+    canon_root: &'a Path,
+    raw_targets: &'a [String],
+    effective_pyrn_cfg: &'a PyrnConfig,
+    effective_config_file: Option<&'a Path>,
+    effective_raw_extra_args: &'a [String],
+    effective_env_addopts: Option<&'a str>,
+    effective_worker_args: &'a [String],
+    norm_ignores: &'a [String],
+    ignore_globs: &'a [String],
+    discovered_files: &'a [DiscoveredFile],
+}
+
+/// Mirror pytest's `_set_initial_conftests` anchor rules to collect every subdirectory
+/// `conftest.py` that MUST be seeded during `_prepareconfig` (before `pm._configured = True`),
+/// specifically those declaring `pytest_plugins` or pre-collection startup hooks such as
+/// `pytest_addoption`. Root `conftest.py` is already handled by `find_daemon_root_seed_anchor`.
+fn collect_required_initial_conftests(query: &InitialConftestQuery<'_>) -> Vec<PathBuf> {
+    if has_noconftest_arg(query.effective_worker_args) {
+        return Vec::new();
+    }
+
+    let lexical_root = if query.project_root.is_absolute() {
+        clean_lexical_path(query.project_root)
+    } else {
+        clean_lexical_path(&absolutize_runtime_path(query.project_root))
+    };
+    let mut anchors: Vec<PathBuf> = Vec::new();
+
+    if !query.raw_targets.is_empty() {
+        for raw in query.raw_targets {
+            let path_part = raw.split_once("::").map_or(raw.as_str(), |(p, _)| p);
+            if path_part.is_empty() {
+                continue;
+            }
+            let p = Path::new(path_part);
+            let joined = if p.is_absolute() {
+                clean_lexical_path(p)
+            } else {
+                clean_lexical_path(&lexical_root.join(p))
+            };
+            push_anchor_and_test_children(
+                joined,
+                query.canon_root,
+                query.norm_ignores,
+                query.ignore_globs,
+                &mut anchors,
+            );
+        }
+    } else {
+        let effective = resolve_effective_discovery_for_root(
+            query.project_root,
+            query.effective_pyrn_cfg,
+            query.effective_config_file,
+            query.effective_raw_extra_args,
+            query.effective_env_addopts,
+            false,
+        );
+        if effective.explicit_testpaths && !effective.config.testpaths.is_empty() {
+            let mut matched_glob_rels: BTreeSet<String> = BTreeSet::new();
+            for tp in &effective.config.testpaths {
+                let norm_tp = pyrn_core::normalize_rel_path(tp);
+                let norm_tp = norm_tp.trim_end_matches('/');
+                if norm_tp.is_empty() {
+                    continue;
+                }
+                if norm_tp.contains(['*', '?', '[']) {
+                    for f in query.discovered_files {
+                        let rel = f.rel_path.trim_end_matches('/');
+                        let mut cur = Some(rel);
+                        while let Some(cand) = cur {
+                            if !cand.is_empty()
+                                && pyrn_core::config::simple_glob_match(norm_tp, cand)
+                            {
+                                matched_glob_rels.insert(cand.to_owned());
+                            }
+                            cur = cand.rsplit_once('/').map(|(parent, _)| parent);
+                        }
+                    }
+                } else {
+                    let p = Path::new(tp);
+                    let joined = if p.is_absolute() {
+                        clean_lexical_path(p)
+                    } else {
+                        clean_lexical_path(&lexical_root.join(p))
+                    };
+                    push_anchor_and_test_children(
+                        joined,
+                        query.canon_root,
+                        query.norm_ignores,
+                        query.ignore_globs,
+                        &mut anchors,
+                    );
+                }
+            }
+            for rel in matched_glob_rels {
+                push_anchor_and_test_children(
+                    clean_lexical_path(&lexical_root.join(rel)),
+                    query.canon_root,
+                    query.norm_ignores,
+                    query.ignore_globs,
+                    &mut anchors,
+                );
+            }
+        }
+        if anchors.is_empty() {
+            push_anchor_and_test_children(
+                lexical_root.clone(),
+                query.canon_root,
+                query.norm_ignores,
+                query.ignore_globs,
+                &mut anchors,
+            );
+        }
+    }
+
+    let mut cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut raw_seeds: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut inspect_ancestors = |start: &Path, stop_root: &Path| {
+        let mut cur = if start.is_dir() {
+            Some(start)
+        } else {
+            start.parent()
+        };
+        while let Some(dir) = cur {
+            if dir == stop_root || !path_is_within(dir, stop_root) {
+                break;
+            }
+            let cf = dir.join("conftest.py");
+            if cf.is_file() {
+                let canon_cf = clean_canonical_path(fs::canonicalize(&cf).unwrap_or(cf));
+                if canon_cf.parent() != Some(query.canon_root)
+                    && path_is_within(&canon_cf, query.canon_root)
+                {
+                    let needed = *cache
+                        .entry(canon_cf.clone())
+                        .or_insert_with(|| conftest_requires_initial_boot_seed(&canon_cf));
+                    if needed {
+                        raw_seeds.insert(canon_cf);
+                    }
+                }
+            }
+            cur = dir.parent();
+        }
+    };
+
+    for anchor in &anchors {
+        let canon_anchor =
+            clean_canonical_path(fs::canonicalize(anchor).unwrap_or_else(|_| anchor.clone()));
+        inspect_ancestors(&canon_anchor, query.canon_root);
+        if *anchor != canon_anchor {
+            inspect_ancestors(anchor, &lexical_root);
+        }
+    }
+
+    // Pytest walks upward from each concrete seed file to `rootpath`, so any seed whose parent
+    // directory is a proper ancestor of a deeper seed is redundant.
+    let all_seeds: Vec<PathBuf> = raw_seeds.into_iter().collect();
+    all_seeds
+        .iter()
+        .filter(|cand| {
+            let Some(cand_dir) = cand.parent() else {
+                return true;
+            };
+            !all_seeds.iter().any(|other| {
+                other != *cand
+                    && other.parent().is_some_and(|other_dir| {
+                        other_dir != cand_dir && path_is_within(other_dir, cand_dir)
+                    })
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn is_volatile_daemon_env_key(key: &str) -> bool {
@@ -619,6 +945,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         worker_script: cache.worker_script.clone(),
         config_file: config_file.clone(),
         conftest_seed_dir,
+        extra_conftest_seeds: Vec::new(),
         markers: None,
         sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
@@ -722,6 +1049,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         active_config_file: config_file,
         active_extra_pytest_args,
         active_passthrough_stdout: false,
+        active_initial_conftests: Vec::new(),
         excluded_report_outputs,
         pool_has_executed_runs: false,
     };
@@ -1078,6 +1406,7 @@ async fn handle_daemon_connection(
                                 );
                                 rt.pool.clear();
                                 rt.pool_has_executed_runs = false;
+                                rt.active_initial_conftests.clear();
                             }
                         }
                         update_snapshot(&status_snapshot, &rt);
@@ -1086,6 +1415,7 @@ async fn handle_daemon_connection(
                 Err(err) => {
                     if rt.pool.is_empty() {
                         rt.pool_has_executed_runs = false;
+                        rt.active_initial_conftests.clear();
                     }
                     update_snapshot(&status_snapshot, &rt);
                     let _ = write_daemon_resp(
@@ -1438,12 +1768,34 @@ async fn execute_daemon_run_locked(
         effective_pythonpath,
         Some(&effective_env_normalized),
     );
-    let file_conftest_scopes = collect_file_conftest_scopes(
+    let mut file_conftest_scopes = collect_file_conftest_scopes(
         &rt.canon_root,
         &files,
         pytest_supports_isolated_conftests,
         &conftest_pythonpath,
     );
+
+    let effective_worker_args = crate::discovery::effective_worker_pytest_args_with_env(
+        &rt.cfg.project_root,
+        &rt.pyrn_cfg,
+        effective_config_file.as_deref(),
+        &effective_raw_extra_args,
+        effective_env_addopts,
+    );
+    let required_initial_conftests = collect_required_initial_conftests(&InitialConftestQuery {
+        project_root: &rt.cfg.project_root,
+        canon_root: &rt.canon_root,
+        raw_targets: &params.paths,
+        effective_pyrn_cfg: &effective_pyrn_cfg,
+        effective_config_file: effective_config_file.as_deref(),
+        effective_raw_extra_args: &effective_raw_extra_args,
+        effective_env_addopts,
+        effective_worker_args: &effective_worker_args,
+        norm_ignores: &norm_ignores,
+        ignore_globs: &ignore_globs,
+        discovered_files: &files,
+    });
+    let initial_conftests_changed = required_initial_conftests != rt.active_initial_conftests;
 
     let base_parallel_count = rt
         .pool
@@ -1461,6 +1813,7 @@ async fn execute_daemon_run_locked(
         || runtime_env_changed
         || env_changed
         || flags_changed
+        || initial_conftests_changed
         || cov_needs_fresh_imports
         || base_parallel_count < rt.base_lanes.len();
 
@@ -1468,6 +1821,7 @@ async fn execute_daemon_run_locked(
         let t_rec = Instant::now();
         shutdown_pool_parallel(&mut rt.pool).await;
         rt.pool_has_executed_runs = false;
+        rt.active_initial_conftests.clear();
 
         if let Some((ref interp_fp, _)) = new_runtime_env {
             rt.spawn_spec.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
@@ -1482,15 +1836,15 @@ async fn execute_daemon_run_locked(
         rt.spawn_spec.pure_collection_hooks = rt.pyrn_cfg.pure_collection_hooks.clone();
         rt.spawn_spec.tainted_markers = rt.pyrn_cfg.tainted_markers.clone();
         rt.spawn_spec.tainted_fixtures = rt.pyrn_cfg.tainted_fixtures.clone();
-        rt.spawn_spec.conftest_seed_dir = find_daemon_root_seed_anchor(&rt.cfg.project_root);
+        if let Some((first_seed, rest_seeds)) = required_initial_conftests.split_first() {
+            rt.spawn_spec.conftest_seed_dir = Some(first_seed.clone());
+            rt.spawn_spec.extra_conftest_seeds = rest_seeds.to_vec();
+        } else {
+            rt.spawn_spec.conftest_seed_dir = find_daemon_root_seed_anchor(&rt.cfg.project_root);
+            rt.spawn_spec.extra_conftest_seeds.clear();
+        }
         rt.spawn_spec.config_file = effective_config_file.clone();
-        rt.spawn_spec.extra_pytest_args = crate::discovery::effective_worker_pytest_args_with_env(
-            &rt.cfg.project_root,
-            &rt.pyrn_cfg,
-            effective_config_file.as_deref(),
-            &effective_raw_extra_args,
-            effective_env_addopts,
-        );
+        rt.spawn_spec.extra_pytest_args = effective_worker_args;
         rt.spawn_spec.env_addopts_forwarded = true;
         rt.spawn_spec.cov_branch = cov_branch;
         rt.spawn_spec.passthrough_stdout = params.passthrough_stdout;
@@ -1534,6 +1888,7 @@ async fn execute_daemon_run_locked(
         rt.active_config_file = effective_config_file.clone();
         rt.active_extra_pytest_args = effective_raw_extra_args.clone();
         rt.active_passthrough_stdout = params.passthrough_stdout;
+        rt.active_initial_conftests = required_initial_conftests;
         pool_ready_ms = t_rec.elapsed().as_millis() as u64;
     } else {
         changed_tests = diff_changed_test_files(&rt.repo_fp, &new_fp);
@@ -1548,6 +1903,32 @@ async fn execute_daemon_run_locked(
             )
             .await?;
             changed_tests.clear();
+        }
+    }
+
+    // Subdirectory `conftest.py` files already seeded at boot live in every worker spawned from
+    // `rt.spawn_spec` (and trigger a full-pool recycle via `active_initial_conftests` when a later
+    // run drops them), so exclude their ancestor dirs from per-worker mid-run isolation scopes.
+    if !rt.active_initial_conftests.is_empty() {
+        let mut seeded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for seed_cf in &rt.active_initial_conftests {
+            let mut cur = seed_cf.parent();
+            while let Some(dir) = cur {
+                if dir == rt.canon_root || !path_is_within(dir, &rt.canon_root) {
+                    break;
+                }
+                if !seeded_dirs.insert(dir.to_path_buf()) {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+        if !seeded_dirs.is_empty() {
+            for scope in file_conftest_scopes.values_mut() {
+                scope
+                    .non_isolated_conftests
+                    .retain(|d| !seeded_dirs.contains(d));
+            }
         }
     }
 
@@ -1728,6 +2109,7 @@ async fn execute_daemon_run_locked(
     if report.session_finalization_required == Some(true) {
         finalize_worker_sessions(std::mem::take(&mut surviving), &mut report, &run_cfg).await;
         rt.pool_has_executed_runs = false;
+        rt.active_initial_conftests.clear();
     }
 
     if let Some(ref shard_dir) = cov_shard_dir {

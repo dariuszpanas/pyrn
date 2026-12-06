@@ -1,0 +1,541 @@
+//! Regression tests for warm-daemon initial `conftest.py` seeding (#190):
+//! - Subdirectory `conftest.py` files declaring `pytest_plugins` or pre-collection startup hooks
+//!   (such as `pytest_addoption`) must be seeded during `_prepareconfig` (before
+//!   `pluginmanager._configured` becomes `True`), matching regular `pytest` anchor rules.
+//! - Multi-branch targets seed all required `conftest.py` files deterministically via
+//!   `extra_conftest_seeds`.
+//! - Genuine non-top-level `pytest_plugins` violations remain rejected and preserve the underlying
+//!   pytest `CollectReport` error instead of hiding it behind `UsageError: found no collectors`.
+//! - Switching to an unrelated sibling target recycles back to the root anchor with no plugin leak,
+//!   and broken subdirectory `conftest.py` files never block `daemon start` or unrelated runs.
+
+use pyrn_runner::daemon::{
+    DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon, serve_daemon,
+};
+use pyrn_runner::protocol::{DaemonResponse, SlotRole};
+use pyrn_runner::supervisor::RunConfig;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+fn test_python() -> Option<String> {
+    if let Ok(python) = std::env::var("PYRN_TEST_PYTHON")
+        && !python.trim().is_empty()
+    {
+        return Some(python);
+    }
+    ["python", "python3"]
+        .into_iter()
+        .find(|python| {
+            std::process::Command::new(python)
+                .args(["-c", "import pytest"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .map(str::to_owned)
+}
+
+fn write_rel(root: &Path, rel: &str, content: &str) {
+    let p = root.join(rel);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(p, content).expect("write test fixture file");
+}
+
+async fn start_daemon(
+    repo: &Path,
+    cache: &Path,
+    python: &str,
+    workers: usize,
+) -> tokio::task::JoinHandle<()> {
+    let cfg = DaemonServeConfig {
+        project_root: repo.to_path_buf(),
+        python_exe: python.to_owned(),
+        config_file: None,
+        markers: None,
+        workers: Some(workers),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.to_path_buf()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let handle = tokio::spawn(async move {
+        serve_daemon(cfg).await.expect("serve daemon");
+    });
+    for _ in 0..120 {
+        if let Ok(DaemonResponse::Status { workers_total, .. }) =
+            daemon_status(repo, python, SlotRole::Agent, Some(cache)).await
+            && workers_total > 0
+        {
+            return handle;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("daemon did not become ready within 12s");
+}
+
+async fn stop_daemon(repo: &Path, cache: &Path, python: &str, handle: tokio::task::JoinHandle<()>) {
+    daemon_stop(repo, python, SlotRole::Agent, Some(cache))
+        .await
+        .expect("stop daemon");
+    tokio::time::timeout(Duration::from_secs(20), handle)
+        .await
+        .expect("daemon join timeout")
+        .expect("daemon task panicked");
+}
+
+fn read_pid_set(dir: &Path) -> BTreeSet<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
+    for entry in entries.flatten() {
+        if let Ok(raw) = fs::read_to_string(entry.path()) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_owned());
+            }
+        }
+        let _ = fs::remove_file(entry.path());
+    }
+    out
+}
+
+#[tokio::test]
+async fn warm_daemon_seeds_subdir_conftest_with_pytest_plugins_and_addoption() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let pid_dir = tmp.path().join("pids");
+    fs::create_dir_all(&pid_dir).expect("pid dir");
+
+    write_rel(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_rel(&repo, "scripts/__init__.py", "");
+    write_rel(
+        &repo,
+        "scripts/local_plug.py",
+        r#"def pytest_addoption(parser):
+    parser.addoption("--demo-flag", action="store_true", default=False)
+
+def pytest_configure(config):
+    # Must succeed: pytest_addoption had to run during _prepareconfig.
+    config._demo_flag_value = bool(config.getoption("demo_flag"))
+"#,
+    );
+    write_rel(&repo, "tests/__init__.py", "");
+    write_rel(&repo, "tests/unit/__init__.py", "");
+    write_rel(
+        &repo,
+        "tests/conftest.py",
+        r#"import sys
+from pathlib import Path
+import pytest
+
+ROOT = Path(__file__).parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+pytest_plugins = ("scripts.local_plug",)
+
+@pytest.fixture(scope="package", autouse=True)
+def _pkg_guard():
+    return "shared-pkg"
+"#,
+    );
+    let pid_dir_lit = pid_dir.to_string_lossy().replace('\\', "\\\\");
+    write_rel(
+        &repo,
+        "tests/unit/test_first.py",
+        &format!(
+            r#"import os
+from pathlib import Path
+
+def test_first_sees_plugin(request):
+    assert hasattr(request.config, "_demo_flag_value")
+    assert request.config.pluginmanager.has_plugin("scripts.local_plug")
+    Path("{pid_dir_lit}").joinpath("first.pid").write_text(str(os.getpid()), encoding="utf-8")
+"#
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/unit/test_second.py",
+        r#"def test_second_sees_plugin(request):
+    assert hasattr(request.config, "_demo_flag_value")
+    assert request.config.pluginmanager.has_plugin("scripts.local_plug")
+"#,
+    );
+    write_rel(
+        &repo,
+        "tests/unit/test_flag.py",
+        r#"def test_flag_enabled(request):
+    assert request.config._demo_flag_value is True
+"#,
+    );
+    write_rel(
+        &repo,
+        "other/test_other.py",
+        r#"def test_other_isolated(request):
+    assert not request.config.pluginmanager.has_plugin("scripts.local_plug")
+"#,
+    );
+
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+
+    // 1. Two explicit files inside a package grouped into a single WorkUnit.
+    let rep1 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec![
+            "tests/unit/test_first.py".to_owned(),
+            "tests/unit/test_second.py".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run 1");
+    assert_eq!(rep1.exit_code, 0, "{rep1:?}");
+    assert_eq!(rep1.passed, 2, "{rep1:?}");
+    assert!(rep1.collection_errors.is_empty(), "{rep1:?}");
+    let pids1 = read_pid_set(&pid_dir);
+    assert_eq!(pids1.len(), 1);
+
+    // 2. Subsequent run under the same seeded `tests/conftest.py` stays warm (no pool recycle).
+    let rep2 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/unit/test_first.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run 2");
+    assert_eq!(rep2.exit_code, 0, "{rep2:?}");
+    assert_eq!(rep2.pool_ready_ms, 0, "expected warm pool reuse: {rep2:?}");
+    assert_eq!(read_pid_set(&pid_dir), pids1, "worker PID must stay warm");
+
+    // 3. Default discovery (`targets = []`, `testpaths = ["tests"]`) also reuses the warm seed.
+    let rep3 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: Vec::new(),
+        keyword: Some("test_first_sees_plugin or test_second_sees_plugin".to_owned()),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run 3");
+    assert_eq!(rep3.exit_code, 0, "{rep3:?}");
+    assert_eq!(rep3.passed, 2, "{rep3:?}");
+    assert_eq!(rep3.pool_ready_ms, 0, "expected warm pool reuse: {rep3:?}");
+    assert_eq!(read_pid_set(&pid_dir), pids1, "worker PID must stay warm");
+
+    // 4. Custom CLI flag registered by `scripts.local_plug.pytest_addoption` works via `--daemon`.
+    let rep4 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/unit/test_flag.py".to_owned()],
+        extra_pytest_args: vec!["--demo-flag".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run 4");
+    assert_eq!(rep4.exit_code, 0, "{rep4:?}");
+    assert_eq!(rep4.passed, 1, "{rep4:?}");
+
+    // 5. Mixed targets (`tests/` + `other/`) on a single worker succeed without recycle loops.
+    write_rel(
+        &repo,
+        "other/test_mixed.py",
+        "def test_mixed_ok():\n    assert True\n",
+    );
+    let rep5 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec![
+            "tests/unit/test_first.py".to_owned(),
+            "other/test_mixed.py".to_owned(),
+        ],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run 5");
+    assert_eq!(rep5.exit_code, 0, "{rep5:?}");
+    assert_eq!(rep5.passed, 2, "{rep5:?}");
+    assert_eq!(rep5.worker_restarts, 0, "{rep5:?}");
+
+    // 6. Switching exclusively to `other/test_other.py` recycles back to root anchor (no leak).
+    let rep6 = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["other/test_other.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("run 6");
+    assert_eq!(rep6.exit_code, 0, "{rep6:?}");
+    assert_eq!(rep6.passed, 1, "{rep6:?}");
+
+    stop_daemon(&repo, &cache, &python, handle).await;
+}
+
+#[tokio::test]
+async fn warm_daemon_seeds_multi_branch_pytest_plugins_and_preserves_non_top_level_error() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+
+    write_rel(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_rel(&repo, "plugs/__init__.py", "");
+    write_rel(
+        &repo,
+        "plugs/plug_a.py",
+        r#"def pytest_addoption(parser):
+    parser.addoption("--opt-a", default="va")
+
+def pytest_configure(config):
+    config._opt_a = config.getoption("opt_a")
+"#,
+    );
+    write_rel(
+        &repo,
+        "plugs/plug_b.py",
+        r#"def pytest_addoption(parser):
+    parser.addoption("--opt-b", default="vb")
+
+def pytest_configure(config):
+    config._opt_b = config.getoption("opt_b")
+"#,
+    );
+    write_rel(
+        &repo,
+        "pkg_a/conftest.py",
+        r#"import sys
+from pathlib import Path
+ROOT = Path(__file__).parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+pytest_plugins = ("plugs.plug_a",)
+"#,
+    );
+    write_rel(
+        &repo,
+        "pkg_a/test_a.py",
+        "def test_a(request):\n    assert request.config._opt_a == 'va'\n",
+    );
+    write_rel(
+        &repo,
+        "pkg_b/conftest.py",
+        r#"import sys
+from pathlib import Path
+ROOT = Path(__file__).parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+pytest_plugins = ("plugs.plug_b",)
+"#,
+    );
+    write_rel(
+        &repo,
+        "pkg_b/test_b.py",
+        "def test_b(request):\n    assert request.config._opt_b == 'vb'\n",
+    );
+    // `sub` does NOT start with `test*`, so pytest itself rejects `pytest_plugins` when running
+    // `pytest tests`, while allowing explicit `pytest tests/sub/test_s.py`.
+    write_rel(
+        &repo,
+        "tests/sub/conftest.py",
+        r#"import sys
+from pathlib import Path
+ROOT = Path(__file__).parent.parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+pytest_plugins = ("plugs.plug_a",)
+"#,
+    );
+    write_rel(
+        &repo,
+        "tests/sub/test_s.py",
+        "def test_s(request):\n    assert request.config._opt_a == 'va'\n",
+    );
+    write_rel(
+        &repo,
+        "tests/sub/test_plain.py",
+        "def test_plain():\n    assert True\n",
+    );
+
+    let handle = start_daemon(&repo, &cache, &python, 2).await;
+
+    // 1. Multi-branch explicit targets seed both `pkg_a/conftest.py` and `pkg_b/conftest.py`.
+    let rep_multi = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["pkg_a/test_a.py".to_owned(), "pkg_b/test_b.py".to_owned()],
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("multi-branch run");
+    assert_eq!(rep_multi.exit_code, 0, "{rep_multi:?}");
+    assert_eq!(rep_multi.passed, 2, "{rep_multi:?}");
+
+    // 2. Reversing target order produces the identical sorted seed set -> warm reuse.
+    let rep_rev = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["pkg_b/test_b.py".to_owned(), "pkg_a/test_a.py".to_owned()],
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("reversed multi-branch run");
+    assert_eq!(rep_rev.exit_code, 0, "{rep_rev:?}");
+    assert_eq!(rep_rev.pool_ready_ms, 0, "{rep_rev:?}");
+
+    // 3. Targeting `tests` directory still rejects non-top-level `tests/sub/conftest.py`
+    //    AND surfaces the real pytest error message rather than only `found no collectors`.
+    let rep_bad = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests".to_owned()],
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("non-top-level run");
+    assert_ne!(rep_bad.exit_code, 0, "{rep_bad:?}");
+    let joined_errs = rep_bad.collection_errors.join("\n");
+    assert!(
+        joined_errs.contains("non-top-level conftest"),
+        "expected underlying pytest_plugins error in collection_errors, got: {joined_errs}"
+    );
+
+    // 4. Targeting `tests/sub/test_s.py` explicitly seeds `tests/sub/conftest.py` and passes.
+    let rep_explicit = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/sub/test_s.py".to_owned()],
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("explicit sub target run");
+    assert_eq!(rep_explicit.exit_code, 0, "{rep_explicit:?}");
+    assert_eq!(rep_explicit.passed, 1, "{rep_explicit:?}");
+
+    // 5. `--noconftest` bypasses initial conftest seeding cleanly.
+    let rep_no_cf = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/sub/test_plain.py".to_owned()],
+        extra_pytest_args: vec!["--noconftest".to_owned()],
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("noconftest run");
+    assert_eq!(rep_no_cf.exit_code, 0, "{rep_no_cf:?}");
+    assert_eq!(rep_no_cf.passed, 1, "{rep_no_cf:?}");
+
+    stop_daemon(&repo, &cache, &python, handle).await;
+}
+
+#[tokio::test]
+async fn warm_daemon_boots_when_broken_subdir_conftest_declares_pytest_plugins() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+
+    write_rel(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_rel(
+        &repo,
+        "tests/conftest.py",
+        "pytest_plugins = ('missing_plugin_must_not_load_at_boot',)\nraise RuntimeError('broken')\n",
+    );
+    write_rel(
+        &repo,
+        "other/test_ok.py",
+        "def test_ok():\n    assert True\n",
+    );
+
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+
+    let rep = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["other/test_ok.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("unrelated run");
+    assert_eq!(rep.exit_code, 0, "{rep:?}");
+    assert_eq!(rep.passed, 1, "{rep:?}");
+    assert_eq!(rep.pool_ready_ms, 0, "{rep:?}");
+
+    stop_daemon(&repo, &cache, &python, handle).await;
+}
