@@ -3279,91 +3279,26 @@ async fn run_worker_loop(
                 u
             }
             PopDecision::RecycleWorker => {
-                let slot = worker.slot_index;
-                let lane = worker.lane;
-                let wid = worker.worker_id.clone();
-                let wid_tag = if worker.generation == 0 {
-                    wid.clone()
-                } else {
-                    format!("{wid}-g{}", worker.generation)
-                };
-                let prev_restarts = worker.restarts;
-                let next_gen = worker.generation.saturating_add(1);
-                let shut_errs = worker
-                    .graceful_shutdown_collect_errors_async_cleanup()
-                    .await;
-                if !shut_errs.is_empty() {
-                    let mut guard = results.lock().await;
-                    for (idx, msg) in shut_errs.into_iter().enumerate() {
-                        let nodeid = if idx == 0 {
-                            format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid_tag}>")
-                        } else {
-                            format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid_tag}#{idx}>")
-                        };
-                        if ndjson {
-                            ndjson_emitted.lock().await.insert(nodeid.clone());
-                            emit_stream(&StreamEvent::TestFinished {
-                                nodeid: nodeid.clone(),
-                                outcome: TestOutcome::Error,
-                                duration_ms: 0.0,
-                                worker_id: wid.clone(),
-                                fast_path: false,
-                            });
-                        }
-                        guard.push(TestRecord {
-                            nodeid,
-                            outcome: TestOutcome::Error,
-                            setup_ms: 0.0,
-                            call_ms: 0.0,
-                            teardown_ms: 0.0,
-                            total_ms: 0.0,
-                            worker_id: wid.clone(),
-                            lane,
-                            fast_path: false,
-                            attempts: 1,
-                            longrepr: Some(msg),
-                        });
-                        let _ =
-                            record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1);
-                    }
-                }
-                let (rspec, rlst) = match TcpListener::bind("127.0.0.1:0").await {
-                    Ok(l) => match l.local_addr() {
-                        Ok(addr) => {
-                            let mut s = spawn_spec.clone();
-                            s.port = addr.port();
-                            (s, Arc::new(Mutex::new(l)))
-                        }
-                        Err(_) => (spawn_spec.clone(), Arc::clone(&listener)),
-                    },
-                    Err(_) => (spawn_spec.clone(), Arc::clone(&listener)),
-                };
-                match spawn_worker_with_generation(
-                    &rspec,
-                    &rlst,
-                    slot,
-                    lane,
-                    prev_restarts,
-                    next_gen,
+                let Some(fresh_w) = recycle_slot_worker(
+                    worker,
+                    &spawn_spec,
+                    &listener,
+                    &queue,
+                    &results,
+                    &collect_errors,
+                    &failure_count,
+                    maxfail,
+                    &maxfail_notify,
+                    ndjson,
+                    &ndjson_emitted,
                 )
                 .await
-                {
-                    Ok(new_w) => {
-                        worker = new_w;
-                        pending_changed_paths.clear();
-                        continue;
-                    }
-                    Err(err) => {
-                        queue.lock().await.unregister_worker_slot(slot);
-                        collect_errors
-                            .lock()
-                            .await
-                            .push(format!("worker {wid} recycle failed: {err}"));
-                        let _ =
-                            record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1);
-                        return (None, stats);
-                    }
-                }
+                else {
+                    return (None, stats);
+                };
+                worker = fresh_w;
+                pending_changed_paths.clear();
+                continue;
             }
             PopDecision::Done => break,
         };
@@ -3417,8 +3352,15 @@ async fn run_worker_loop(
             .await
             {
                 worker_alive = false;
+                queue.lock().await.unregister_worker_slot(worker.slot_index);
                 break;
             }
+            queue.lock().await.register_worker_slot(
+                worker.slot_index,
+                worker.lane,
+                BTreeSet::new(),
+                false,
+            );
             continue;
         }
 
@@ -3850,6 +3792,12 @@ async fn run_worker_loop(
                 }
                 break;
             }
+            queue.lock().await.register_worker_slot(
+                worker.slot_index,
+                worker.lane,
+                BTreeSet::new(),
+                false,
+            );
         }
 
         // When both `--maxfail` and `--reruns` are active, verify this unit's failing tests
@@ -3884,6 +3832,52 @@ async fn run_worker_loop(
                             retry_attempt: attempt,
                             priority: true,
                         };
+                        let (is_compat, adopted_conftests) = {
+                            let q = queue.lock().await;
+                            let compat = worker_compatible_with_paths(
+                                &worker.loaded_subdir_conftests,
+                                worker.tainted_dynamic_plugin,
+                                &rerun_unit.paths,
+                                q.file_conftest_scopes(),
+                            );
+                            let adopted = q.non_isolated_conftests_for_paths(&rerun_unit.paths);
+                            (compat, adopted)
+                        };
+                        if !is_compat {
+                            let Some(fresh_w) = recycle_slot_worker(
+                                worker,
+                                &spawn_spec,
+                                &listener,
+                                &queue,
+                                &results,
+                                &collect_errors,
+                                &failure_count,
+                                maxfail,
+                                &maxfail_notify,
+                                ndjson,
+                                &ndjson_emitted,
+                            )
+                            .await
+                            else {
+                                record_failure_and_notify(
+                                    &failure_count,
+                                    maxfail,
+                                    &maxfail_notify,
+                                    remaining.len(),
+                                );
+                                return (None, stats);
+                            };
+                            worker = fresh_w;
+                        }
+                        if !adopted_conftests.is_empty() {
+                            worker.loaded_subdir_conftests.extend(adopted_conftests);
+                            queue.lock().await.register_worker_slot(
+                                worker.slot_index,
+                                worker.lane,
+                                worker.loaded_subdir_conftests.clone(),
+                                worker.tainted_dynamic_plugin,
+                            );
+                        }
                         let rerun_cov_file =
                             resolve_worker_unit_cov_file(&worker, run_cov_shard_dir.as_deref());
                         let rerun = run_single_unit_for_flake(
@@ -3902,6 +3896,13 @@ async fn run_worker_loop(
                         .await;
                         if rerun.dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
+                            worker.tainted_dynamic_plugin = true;
+                            queue.lock().await.register_worker_slot(
+                                worker.slot_index,
+                                worker.lane,
+                                worker.loaded_subdir_conftests.clone(),
+                                true,
+                            );
                         }
                         if rerun.session_finalization_required {
                             session_finalization_flag.store(true, Ordering::Release);
@@ -3971,10 +3972,20 @@ async fn run_worker_loop(
                             .await
                             {
                                 worker_alive = false;
+                                queue.lock().await.unregister_worker_slot(worker.slot_index);
                                 break;
                             }
+                            queue.lock().await.register_worker_slot(
+                                worker.slot_index,
+                                worker.lane,
+                                BTreeSet::new(),
+                                false,
+                            );
                             attempt_remaining.retain(|nid| !handled.contains(nid));
                         } else {
+                            for p in &rerun_unit.paths {
+                                worker.warm_files.insert(p.clone());
+                            }
                             break;
                         }
                     }
@@ -4018,6 +4029,98 @@ async fn run_worker_loop(
     stats.exec_ms = round3(stats.exec_ms);
 
     (worker_alive.then_some(worker), stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recycle_slot_worker(
+    worker: LiveWorker,
+    spawn_spec: &WorkerSpawnSpec,
+    fallback_listener: &Arc<Mutex<TcpListener>>,
+    queue: &Arc<Mutex<AffinityWorkQueue>>,
+    results: &Arc<Mutex<Vec<TestRecord>>>,
+    collect_errors: &Arc<Mutex<Vec<String>>>,
+    failure_count: &Arc<AtomicUsize>,
+    maxfail: Option<usize>,
+    maxfail_notify: &Arc<Notify>,
+    ndjson: bool,
+    ndjson_emitted: &Arc<Mutex<HashSet<String>>>,
+) -> Option<LiveWorker> {
+    let slot = worker.slot_index;
+    let lane = worker.lane;
+    let wid = worker.worker_id.clone();
+    let wid_tag = if worker.generation == 0 {
+        wid.clone()
+    } else {
+        format!("{wid}-g{}", worker.generation)
+    };
+    let prev_restarts = worker.restarts;
+    let next_gen = worker.generation.saturating_add(1);
+    let shut_errs = worker
+        .graceful_shutdown_collect_errors_async_cleanup()
+        .await;
+    if !shut_errs.is_empty() {
+        let mut guard = results.lock().await;
+        for (idx, msg) in shut_errs.into_iter().enumerate() {
+            let nodeid = if idx == 0 {
+                format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid_tag}>")
+            } else {
+                format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid_tag}#{idx}>")
+            };
+            if ndjson {
+                ndjson_emitted.lock().await.insert(nodeid.clone());
+                emit_stream(&StreamEvent::TestFinished {
+                    nodeid: nodeid.clone(),
+                    outcome: TestOutcome::Error,
+                    duration_ms: 0.0,
+                    worker_id: wid.clone(),
+                    fast_path: false,
+                });
+            }
+            guard.push(TestRecord {
+                nodeid,
+                outcome: TestOutcome::Error,
+                setup_ms: 0.0,
+                call_ms: 0.0,
+                teardown_ms: 0.0,
+                total_ms: 0.0,
+                worker_id: wid.clone(),
+                lane,
+                fast_path: false,
+                attempts: 1,
+                longrepr: Some(msg),
+            });
+            let _ = record_failure_and_notify(failure_count, maxfail, maxfail_notify, 1);
+        }
+    }
+    let (rspec, rlst) = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => match l.local_addr() {
+            Ok(addr) => {
+                let mut s = spawn_spec.clone();
+                s.port = addr.port();
+                (s, Arc::new(Mutex::new(l)))
+            }
+            Err(_) => (spawn_spec.clone(), Arc::clone(fallback_listener)),
+        },
+        Err(_) => (spawn_spec.clone(), Arc::clone(fallback_listener)),
+    };
+    match spawn_worker_with_generation(&rspec, &rlst, slot, lane, prev_restarts, next_gen).await {
+        Ok(new_w) => {
+            queue
+                .lock()
+                .await
+                .register_worker_slot(slot, lane, BTreeSet::new(), false);
+            Some(new_w)
+        }
+        Err(err) => {
+            queue.lock().await.unregister_worker_slot(slot);
+            collect_errors
+                .lock()
+                .await
+                .push(format!("worker {wid} recycle failed: {err}"));
+            let _ = record_failure_and_notify(failure_count, maxfail, maxfail_notify, 1);
+            None
+        }
+    }
 }
 
 async fn try_respawn(

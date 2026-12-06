@@ -1623,3 +1623,132 @@ def broken_session_teardown():
         report.results
     );
 }
+
+#[tokio::test]
+async fn daemon_inline_maxfail_reruns_tracks_conftest_scopes_after_respawn() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let crash_1 = tmp.path().join("crash_attempt_1.txt");
+    let crash_2 = tmp.path().join("crash_attempt_2.txt");
+    let pid_dir = tmp.path().join("pids_dir");
+    fs::create_dir_all(&pid_dir).unwrap();
+    let crash_1_json = serde_json::to_string(&crash_1.to_string_lossy().into_owned()).unwrap();
+    let crash_2_json = serde_json::to_string(&crash_2.to_string_lossy().into_owned()).unwrap();
+    let pid_dir_json = serde_json::to_string(&pid_dir.to_string_lossy().into_owned()).unwrap();
+
+    fs::create_dir_all(repo.join("tests/sub_a")).unwrap();
+    fs::create_dir_all(repo.join("tests/sub_b")).unwrap();
+
+    // `tests/sub_a/conftest.py` defines a hook (`pytest_configure`) and sets a process-global
+    // environment marker when imported so reusing that worker in `tests/sub_b` without recycling
+    // would leak `SUB_A_INLINE_RERUN_LEAK` into `tests/sub_b`.
+    fs::write(
+        repo.join("tests/sub_a/conftest.py"),
+        r#"import os
+
+os.environ["SUB_A_INLINE_RERUN_LEAK"] = "1"
+
+def pytest_configure(config):
+    pass
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/sub_a/test_crash_twice.py"),
+        format!(
+            r#"from pathlib import Path
+import os
+import uuid
+
+CRASH_1 = Path({crash_1_json})
+CRASH_2 = Path({crash_2_json})
+PID_DIR = Path({pid_dir_json})
+
+def test_crash_twice_then_pass():
+    if not CRASH_1.exists():
+        CRASH_1.write_text("1", encoding="utf-8")
+        os._exit(42)
+    if not CRASH_2.exists():
+        CRASH_2.write_text("1", encoding="utf-8")
+        os._exit(43)
+    (PID_DIR / f"{{uuid.uuid4().hex}}.pid").write_text(f"sub_a:{{os.getpid()}}\n", encoding="utf-8")
+    assert os.environ.get("SUB_A_INLINE_RERUN_LEAK") == "1"
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/sub_b/test_clean.py"),
+        format!(
+            r#"from pathlib import Path
+import os
+import uuid
+
+PID_DIR = Path({pid_dir_json})
+
+def test_sub_b_has_no_sub_a_leak():
+    (PID_DIR / f"{{uuid.uuid4().hex}}.pid").write_text(f"sub_b:{{os.getpid()}}\n", encoding="utf-8")
+    assert "SUB_A_INLINE_RERUN_LEAK" not in os.environ
+"#
+        ),
+    )
+    .unwrap();
+
+    let daemon_handle = start_test_daemon(&repo, &cache, &python, 1).await;
+
+    // 1. Run `tests/sub_a` with `--maxfail 1 --reruns 2`: crashes on attempt 1 (respawn before
+    //    inline rerun) and crashes again on inline retry 1 (respawn inside inline rerun loop),
+    //    then succeeds on inline retry 2.
+    let rep_a = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/sub_a/test_crash_twice.py".to_owned()],
+        workers: Some(1),
+        maxfail: Some(1),
+        reruns: 2,
+        role: SlotRole::Verify,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run sub_a with maxfail + reruns");
+    assert_eq!((rep_a.exit_code, rep_a.flaky), (0, 1), "{rep_a:?}");
+    let pids_a: BTreeSet<u32> = drain_pid_dir(&pid_dir)
+        .into_iter()
+        .filter_map(|(tag, pid)| (tag == "sub_a").then_some(pid))
+        .collect();
+    assert_eq!(pids_a.len(), 1, "{pids_a:?}");
+
+    // 2. Subsequent daemon request targeting sibling `tests/sub_b` MUST see that the surviving
+    //    respawned worker loaded `tests/sub_a/conftest.py` during inline retry 2, recycle it, and
+    //    execute `tests/sub_b` in a clean worker without `SUB_A_INLINE_RERUN_LEAK`!
+    let rep_b = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["tests/sub_b/test_clean.py".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run sub_b after inline rerun respawn");
+    assert_eq!((rep_b.exit_code, rep_b.passed), (0, 1), "{rep_b:?}");
+    let pids_b: BTreeSet<u32> = drain_pid_dir(&pid_dir)
+        .into_iter()
+        .filter_map(|(tag, pid)| (tag == "sub_b").then_some(pid))
+        .collect();
+    assert_eq!(pids_b.len(), 1, "{pids_b:?}");
+    assert!(
+        pids_a.is_disjoint(&pids_b),
+        "daemon must recycle worker that loaded sub_a/conftest.py during inline retry: sub_a={pids_a:?}, sub_b={pids_b:?}"
+    );
+
+    stop_test_daemon(&repo, &cache, &python, daemon_handle).await;
+}
