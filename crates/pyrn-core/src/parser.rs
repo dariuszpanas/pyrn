@@ -61,6 +61,9 @@ pub struct SymbolDef {
     pub ast_hash: String,
     /// All unqualified identifier (`Expr::Name`) references inside this symbol's definition.
     pub referenced_names: BTreeSet<String>,
+    /// Static impurity / taint reasons observed inside this symbol's lazy body (`call:...`, `network:...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taint_reasons: Vec<String>,
 }
 
 /// Result of comparing two versions of a Python module at the symbol level.
@@ -88,9 +91,31 @@ pub struct FixtureDef {
     pub scope: String,
     pub autouse: bool,
     pub params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taint_reasons: Vec<String>,
     pub is_db_conditional: bool,
     pub is_cache_reset_only: bool,
     pub local_import_targets: Vec<String>,
+}
+
+/// Top-level class inheritance, marker, and candidate-method metadata for cross-file
+/// `TestCase` / Django trait propagation in `DependencyGraph::build`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClassHierarchyInfo {
+    pub name: String,
+    pub bases: Vec<String>,
+    pub direct_is_unittest: bool,
+    pub direct_is_django_testcase: bool,
+    pub enables_django_databases: bool,
+    pub is_bare_simple_testcase: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usefixtures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_tests: Vec<TestNode>,
 }
 
 /// Discovered pytest test item (function or class method).
@@ -127,6 +152,8 @@ pub struct ParsedPyFile {
     pub pytest_plugins: Vec<String>,
     pub fixtures: Vec<FixtureDef>,
     pub tests: Vec<TestNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<ClassHierarchyInfo>,
     pub string_module_refs: Vec<String>,
     /// Module/symbol references extracted from explicit dynamic import, patch, or config call sites
     /// (`importlib.import_module`, `unittest.mock.patch`, `monkeypatch.setattr`,
@@ -340,7 +367,7 @@ pub fn diff_python_symbols(before: &ParsedPyFile, after: &ParsedPyFile) -> Chang
     }
 }
 
-const DB_FIXTURES: &[&str] = &[
+pub(crate) const DB_FIXTURES: &[&str] = &[
     "db",
     "transactional_db",
     "django_db_reset_sequences",
@@ -501,7 +528,7 @@ pub fn parse_python_file(
     for stmt in &suite {
         collect_stmt_bound_names_shallow(stmt, &mut module_bound_names);
     }
-    let (module_preamble_hash, symbols, preamble_referenced_names) =
+    let (module_preamble_hash, mut symbols, preamble_referenced_names) =
         extract_symbol_table(&suite, &provenance, &nested_rebindings);
     let pure_surface = compute_pure_static_surface(&suite, config);
 
@@ -517,6 +544,7 @@ pub fn parse_python_file(
         pytest_plugins: Vec::new(),
         fixtures: Vec::new(),
         tests: Vec::new(),
+        classes: Vec::new(),
         string_module_refs: BTreeSet::new(),
         explicit_module_refs: BTreeSet::new(),
         pkgutil_package_refs: BTreeSet::new(),
@@ -528,6 +556,7 @@ pub fn parse_python_file(
         module_markers: BTreeSet::new(),
         module_usefixtures: Vec::new(),
         module_taint_reasons: BTreeSet::new(),
+        symbol_taint_reasons: BTreeMap::new(),
         imports_django: false,
         unittest_testcase_aliases: BTreeSet::new(),
         django_call_command_aliases: BTreeSet::new(),
@@ -554,9 +583,20 @@ pub fn parse_python_file(
         ctx.visit_top_stmt(stmt);
     }
 
+    for (sym_name, tset) in &ctx.symbol_taint_reasons {
+        if let Some(sym_def) = symbols.get_mut(sym_name) {
+            for r in tset {
+                if !sym_def.taint_reasons.contains(r) {
+                    sym_def.taint_reasons.push(r.clone());
+                }
+            }
+            sym_def.taint_reasons.sort();
+        }
+    }
+
     let mod_uses_db = ctx.module_markers.contains("django_db") || ctx.uses_migration_executor;
     let mod_taints: Vec<String> = ctx.module_taint_reasons.iter().cloned().collect();
-    for t in &mut ctx.tests {
+    let finalize_test_node = |t: &mut TestNode| {
         for m in &ctx.module_markers {
             if !t.markers.contains(m) {
                 t.markers.push(m.clone());
@@ -594,8 +634,34 @@ pub fn parse_python_file(
                 t.taint_reasons.push(r.clone());
             }
         }
+        // Propagate intra-file helper/class (`setUp`/helper function) taints reachable from this test.
+        let root_sym = t.class_name.as_deref().unwrap_or(&t.symbol_name);
+        let mut seen_syms = BTreeSet::from([root_sym.to_owned()]);
+        let mut sym_queue = VecDeque::from([root_sym.to_owned()]);
+        while let Some(curr) = sym_queue.pop_front() {
+            if let Some(sdef) = symbols.get(&curr) {
+                for r in &sdef.taint_reasons {
+                    if !t.taint_reasons.contains(r) {
+                        t.taint_reasons.push(r.clone());
+                    }
+                }
+                for next in &sdef.referenced_names {
+                    if symbols.contains_key(next) && seen_syms.insert(next.clone()) {
+                        sym_queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
         t.markers.sort();
         t.taint_reasons.sort();
+    };
+    for t in &mut ctx.tests {
+        finalize_test_node(t);
+    }
+    for cls in &mut ctx.classes {
+        for t in &mut cls.candidate_tests {
+            finalize_test_node(t);
+        }
     }
 
     ParsedPyFile {
@@ -610,6 +676,7 @@ pub fn parse_python_file(
         pytest_plugins: ctx.pytest_plugins,
         fixtures: ctx.fixtures,
         tests: ctx.tests,
+        classes: ctx.classes,
         string_module_refs: ctx.string_module_refs.into_iter().collect(),
         explicit_module_refs: ctx.explicit_module_refs.into_iter().collect(),
         pkgutil_package_refs: ctx.pkgutil_package_refs.into_iter().collect(),
@@ -1124,6 +1191,7 @@ fn insert_or_merge_symbol(
                 kind,
                 ast_hash,
                 referenced_names: refs,
+                taint_reasons: Vec::new(),
             },
         );
     }
@@ -4021,6 +4089,7 @@ fn fallback_parsed(
         pytest_plugins: Vec::new(),
         fixtures: Vec::new(),
         tests,
+        classes: Vec::new(),
         string_module_refs: Vec::new(),
         explicit_module_refs: Vec::new(),
         pkgutil_package_refs: Vec::new(),
@@ -4068,6 +4137,7 @@ struct ExtractCtx<'a> {
     pytest_plugins: Vec<String>,
     fixtures: Vec<FixtureDef>,
     tests: Vec<TestNode>,
+    classes: Vec<ClassHierarchyInfo>,
     string_module_refs: BTreeSet<String>,
     explicit_module_refs: BTreeSet<(String, Option<String>)>,
     pkgutil_package_refs: BTreeSet<String>,
@@ -4079,6 +4149,7 @@ struct ExtractCtx<'a> {
     module_markers: BTreeSet<String>,
     module_usefixtures: Vec<String>,
     module_taint_reasons: BTreeSet<String>,
+    symbol_taint_reasons: BTreeMap<String, BTreeSet<String>>,
     imports_django: bool,
     unittest_testcase_aliases: BTreeSet<String>,
     django_call_command_aliases: BTreeSet<String>,
@@ -4358,10 +4429,11 @@ impl ExtractCtx<'_> {
                             }
                             "pytestmark" => {
                                 let mut marks = Vec::new();
-                                extract_markers_from_expr(&a.value, &mut marks);
+                                extract_markers_from_expr(&a.value, self.provenance, &mut marks);
                                 self.module_markers.extend(marks);
                                 extract_usefixtures_from_expr(
                                     &a.value,
+                                    self.provenance,
                                     &mut self.module_usefixtures,
                                 );
                             }
@@ -4383,9 +4455,13 @@ impl ExtractCtx<'_> {
                         }
                         "pytestmark" => {
                             let mut marks = Vec::new();
-                            extract_markers_from_expr(val, &mut marks);
+                            extract_markers_from_expr(val, self.provenance, &mut marks);
                             self.module_markers.extend(marks);
-                            extract_usefixtures_from_expr(val, &mut self.module_usefixtures);
+                            extract_usefixtures_from_expr(
+                                val,
+                                self.provenance,
+                                &mut self.module_usefixtures,
+                            );
                         }
                         _ => {}
                     }
@@ -4498,6 +4574,7 @@ impl ExtractCtx<'_> {
                     false,
                     &[],
                     &[],
+                    None,
                 );
             }
             Stmt::AsyncFunctionDef(f) => {
@@ -4512,58 +4589,99 @@ impl ExtractCtx<'_> {
                     false,
                     &[],
                     &[],
+                    None,
                 );
             }
             Stmt::ClassDef(c) => {
                 self.visit_class(c);
             }
             _ => {
-                self.visit_stmt_deep(stmt, false, false, false, None, None, &mut Vec::new());
+                let mut top_taints = Vec::new();
+                self.visit_stmt_deep(stmt, false, false, false, None, None, &mut top_taints);
+                self.module_taint_reasons.extend(top_taints);
             }
         }
     }
 
     fn visit_class(&mut self, c: &ast::StmtClassDef) {
-        self.visit_type_params(&c.type_params, &mut Vec::new());
+        let mut class_eager_taints = Vec::new();
+        self.visit_type_params(&c.type_params, &mut class_eager_taints);
         for keyword in &c.keywords {
-            self.visit_expr(&keyword.value, &mut Vec::new());
+            self.visit_expr(&keyword.value, &mut class_eager_taints);
         }
         let mut class_markers = Vec::new();
         let mut class_usefixtures = Vec::new();
         for dec in &c.decorator_list {
-            extract_markers_from_expr(dec, &mut class_markers);
-            extract_usefixtures_from_expr(dec, &mut class_usefixtures);
-            self.visit_expr(dec, &mut Vec::new());
+            extract_markers_from_expr(dec, self.provenance, &mut class_markers);
+            extract_usefixtures_from_expr(dec, self.provenance, &mut class_usefixtures);
+            self.visit_expr(dec, &mut class_eager_taints);
         }
 
         let mut is_unittest_subclass = false;
         let mut is_django_testcase = false;
+        let mut has_bare_simple_testcase = false;
         let enables_django_databases = class_enables_django_databases(&c.body);
+        let mut base_names = Vec::new();
         for base in &c.bases {
-            self.visit_expr(base, &mut Vec::new());
-            let base_name = dotted_expr_name(base).unwrap_or_default();
-            if base_name.ends_with("TestCase")
-                || base_name.ends_with("TransactionTestCase")
-                || base_name.ends_with("SimpleTestCase")
-                || base_name.ends_with("LiveServerTestCase")
+            self.visit_expr(base, &mut class_eager_taints);
+            let raw_base = dotted_expr_name(base).unwrap_or_default();
+            let resolved_base = self
+                .provenance
+                .resolve_verified_qualname(base, None)
+                .map(|(m, a)| format!("{m}.{a}"));
+            let effective_base = resolved_base.as_deref().unwrap_or(raw_base.as_str());
+            if !raw_base.is_empty() && !base_names.contains(&raw_base) {
+                base_names.push(raw_base.clone());
+            }
+            if let Some(ref rb) = resolved_base
+                && !rb.is_empty()
+                && !base_names.contains(rb)
+            {
+                base_names.push(rb.clone());
+            }
+            if effective_base.ends_with("TestCase")
+                || effective_base.ends_with("TransactionTestCase")
+                || effective_base.ends_with("SimpleTestCase")
+                || effective_base.ends_with("LiveServerTestCase")
             {
                 is_unittest_subclass = true;
-                let is_explicit_unittest = base_name.starts_with("unittest.")
-                    || (!self.imports_django
-                        && self.unittest_testcase_aliases.contains(&base_name));
-                let is_explicit_django = base_name.ends_with("TransactionTestCase")
-                    || base_name.ends_with("LiveServerTestCase")
-                    || base_name.ends_with("StaticLiveServerTestCase")
-                    || base_name.ends_with("APITestCase")
-                    || base_name.ends_with("APITransactionTestCase")
-                    || base_name.starts_with("django.")
-                    || base_name.starts_with("rest_framework.");
-                let is_bare_simple_testcase = base_name == "SimpleTestCase";
+                let is_explicit_unittest = effective_base.starts_with("unittest.")
+                    || (!self.imports_django && self.unittest_testcase_aliases.contains(&raw_base));
+                let is_simple_testcase = effective_base == "SimpleTestCase"
+                    || effective_base.ends_with(".SimpleTestCase");
+                if is_simple_testcase {
+                    has_bare_simple_testcase = true;
+                }
+                let is_explicit_django = !is_simple_testcase
+                    && (effective_base.ends_with("TransactionTestCase")
+                        || effective_base.ends_with("LiveServerTestCase")
+                        || effective_base.ends_with("StaticLiveServerTestCase")
+                        || effective_base.ends_with("APITestCase")
+                        || effective_base.ends_with("APITransactionTestCase")
+                        || effective_base.starts_with("django.")
+                        || effective_base.starts_with("rest_framework."));
                 if is_explicit_django
-                    || (!is_bare_simple_testcase && !is_explicit_unittest)
-                    || (is_bare_simple_testcase && enables_django_databases)
+                    || (!is_simple_testcase && !is_explicit_unittest)
+                    || (is_simple_testcase && enables_django_databases)
                 {
                     is_django_testcase = true;
+                }
+            } else if let Some(local_base) =
+                self.classes.iter().rev().find(|cls| cls.name == raw_base)
+            {
+                is_unittest_subclass |= local_base.direct_is_unittest;
+                has_bare_simple_testcase |= local_base.is_bare_simple_testcase;
+                is_django_testcase |= local_base.direct_is_django_testcase
+                    || (local_base.is_bare_simple_testcase && enables_django_databases);
+                for m in &local_base.markers {
+                    if !class_markers.contains(m) {
+                        class_markers.push(m.clone());
+                    }
+                }
+                for uf in &local_base.usefixtures {
+                    if !class_usefixtures.contains(uf) {
+                        class_usefixtures.push(uf.clone());
+                    }
                 }
             }
         }
@@ -4572,6 +4690,10 @@ impl ExtractCtx<'_> {
         }
 
         let is_test_class = self.config.matches_test_class(c.name.as_str()) || is_unittest_subclass;
+        let collect_candidates = !is_test_class
+            && !base_names.is_empty()
+            && self.config.matches_test_filename(&self.rel_path);
+        let mut candidate_tests = Vec::new();
 
         // Class-level statements, method decorators, and method headers execute eagerly when the
         // module is imported (`is_local = false`, `current_enclosing_symbol = None`). Only method
@@ -4581,7 +4703,7 @@ impl ExtractCtx<'_> {
         let prev_fn_aliases = self.loader_fn_aliases.clone();
         for body_stmt in &c.body {
             match body_stmt {
-                Stmt::FunctionDef(m) if is_test_class => {
+                Stmt::FunctionDef(m) if is_test_class || collect_candidates => {
                     self.visit_function(
                         &m.name,
                         &m.args,
@@ -4593,9 +4715,10 @@ impl ExtractCtx<'_> {
                         is_django_testcase,
                         &class_markers,
                         &class_usefixtures,
+                        collect_candidates.then_some(&mut candidate_tests),
                     );
                 }
-                Stmt::AsyncFunctionDef(m) if is_test_class => {
+                Stmt::AsyncFunctionDef(m) if is_test_class || collect_candidates => {
                     self.visit_function(
                         &m.name,
                         &m.args,
@@ -4607,6 +4730,7 @@ impl ExtractCtx<'_> {
                         is_django_testcase,
                         &class_markers,
                         &class_usefixtures,
+                        collect_candidates.then_some(&mut candidate_tests),
                     );
                 }
                 _ => {
@@ -4617,7 +4741,7 @@ impl ExtractCtx<'_> {
                         false,
                         None,
                         Some(c.name.as_str()),
-                        &mut Vec::new(),
+                        &mut class_eager_taints,
                     );
                 }
             }
@@ -4625,6 +4749,18 @@ impl ExtractCtx<'_> {
         self.loader_module_aliases = prev_mod_aliases;
         self.loader_fn_aliases = prev_fn_aliases;
         self.in_class_body = prev_in_class_body;
+        self.module_taint_reasons.extend(class_eager_taints);
+        self.classes.push(ClassHierarchyInfo {
+            name: c.name.to_string(),
+            bases: base_names,
+            direct_is_unittest: is_unittest_subclass,
+            direct_is_django_testcase: is_django_testcase,
+            enables_django_databases,
+            is_bare_simple_testcase: has_bare_simple_testcase,
+            markers: class_markers,
+            usefixtures: class_usefixtures,
+            candidate_tests,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4640,19 +4776,20 @@ impl ExtractCtx<'_> {
         is_django_testcase: bool,
         inherited_markers: &[String],
         inherited_usefixtures: &[String],
+        candidate_out: Option<&mut Vec<TestNode>>,
     ) {
         let mut markers: Vec<String> = inherited_markers.to_vec();
         let mut usefixtures: Vec<String> = inherited_usefixtures.to_vec();
         let mut fixture_meta: Option<(String, bool, Option<String>)> = None;
-        let mut dec_taints = Vec::new();
+        let mut header_taints = Vec::new();
 
         for dec in decorators {
-            extract_markers_from_expr(dec, &mut markers);
-            extract_usefixtures_from_expr(dec, &mut usefixtures);
-            if let Some(meta) = extract_fixture_decorator(dec) {
+            extract_markers_from_expr(dec, self.provenance, &mut markers);
+            extract_usefixtures_from_expr(dec, self.provenance, &mut usefixtures);
+            if let Some(meta) = extract_fixture_decorator(dec, self.provenance) {
                 fixture_meta = Some(meta);
             }
-            self.visit_expr(dec, &mut dec_taints);
+            self.visit_expr(dec, &mut header_taints);
         }
 
         let mut params = extract_param_names(args);
@@ -4685,22 +4822,26 @@ impl ExtractCtx<'_> {
         // Function/method headers (default arguments, annotations, type_params) execute eagerly
         // at definition/import time with `current_enclosing_symbol = None`; only the body runs
         // lazily under `Some(enclosing_sym)`.
-        let mut fn_taints = dec_taints;
         match full_stmt {
             Stmt::FunctionDef(f) => self.visit_function_header(
                 &f.args,
                 f.returns.as_deref(),
                 &f.type_params,
-                &mut fn_taints,
+                &mut header_taints,
             ),
             Stmt::AsyncFunctionDef(f) => self.visit_function_header(
                 &f.args,
                 f.returns.as_deref(),
                 &f.type_params,
-                &mut fn_taints,
+                &mut header_taints,
             ),
             _ => {}
         }
+        self.module_taint_reasons
+            .extend(header_taints.iter().cloned());
+
+        let mut fn_taints = header_taints;
+        let mut body_taints = Vec::new();
         let enclosing_sym = class_name.unwrap_or(name.as_str());
         let prev_enclosing = self
             .current_enclosing_symbol
@@ -4721,12 +4862,17 @@ impl ExtractCtx<'_> {
                 filter_conftest_local_imports,
                 Some(enclosing_sym),
                 Some(enclosing_sym),
-                &mut fn_taints,
+                &mut body_taints,
             );
         }
         self.loader_module_aliases = prev_mod_aliases;
         self.loader_fn_aliases = prev_fn_aliases;
         self.current_enclosing_symbol = prev_enclosing;
+        for r in &body_taints {
+            if !fn_taints.contains(r) {
+                fn_taints.push(r.clone());
+            }
+        }
 
         let mut local_import_targets = Vec::new();
         for imp in &self.imports[prev_import_len..] {
@@ -4754,11 +4900,17 @@ impl ExtractCtx<'_> {
         }
 
         if let Some((scope, autouse, explicit_name)) = fixture_meta {
+            markers.sort();
+            markers.dedup();
+            fn_taints.sort();
+            fn_taints.dedup();
             self.fixtures.push(FixtureDef {
                 name: explicit_name.unwrap_or_else(|| name.to_string()),
                 scope,
                 autouse,
                 params,
+                markers,
+                taint_reasons: fn_taints,
                 is_db_conditional,
                 is_cache_reset_only,
                 local_import_targets,
@@ -4787,13 +4939,12 @@ impl ExtractCtx<'_> {
                 .any(|p| matches!(p.as_str(), "admin_client" | "admin_user"))
                 || self.uses_django_admin;
 
-            if uses_django_db {
+            if uses_django_db && candidate_out.is_none() {
                 self.uses_django_db_module = true;
             }
 
             let sym_hash = compute_stmt_ast_hash(full_stmt);
-
-            self.tests.push(TestNode {
+            let test_node = TestNode {
                 nodeid,
                 file_path: self.rel_path.clone(),
                 symbol_name: name.to_string(),
@@ -4806,7 +4957,17 @@ impl ExtractCtx<'_> {
                 uses_django_admin,
                 ast_hash: sym_hash,
                 taint_reasons: fn_taints,
-            });
+            };
+            if let Some(cands) = candidate_out {
+                cands.push(test_node);
+            } else {
+                self.tests.push(test_node);
+            }
+        } else if !body_taints.is_empty() {
+            self.symbol_taint_reasons
+                .entry(enclosing_sym.to_owned())
+                .or_default()
+                .extend(body_taints);
         }
     }
 
@@ -4900,16 +5061,38 @@ impl ExtractCtx<'_> {
                 self.current_enclosing_symbol = body_enclosing.map(ToOwned::to_owned);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
-                for s in &f.body {
-                    self.visit_stmt_deep(
-                        s,
-                        true,
-                        is_cache_reset_only,
-                        in_fixture_scope_filtered,
-                        body_enclosing,
-                        body_enclosing,
-                        taints,
-                    );
+                if is_local {
+                    for s in &f.body {
+                        self.visit_stmt_deep(
+                            s,
+                            true,
+                            is_cache_reset_only,
+                            in_fixture_scope_filtered,
+                            body_enclosing,
+                            body_enclosing,
+                            taints,
+                        );
+                    }
+                } else {
+                    let mut lazy_taints = Vec::new();
+                    for s in &f.body {
+                        self.visit_stmt_deep(
+                            s,
+                            true,
+                            is_cache_reset_only,
+                            in_fixture_scope_filtered,
+                            body_enclosing,
+                            body_enclosing,
+                            &mut lazy_taints,
+                        );
+                    }
+                    if !lazy_taints.is_empty() {
+                        let sym = body_enclosing.unwrap_or(f.name.as_str());
+                        self.symbol_taint_reasons
+                            .entry(sym.to_owned())
+                            .or_default()
+                            .extend(lazy_taints);
+                    }
                 }
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
@@ -4929,16 +5112,38 @@ impl ExtractCtx<'_> {
                 self.current_enclosing_symbol = body_enclosing.map(ToOwned::to_owned);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
-                for s in &f.body {
-                    self.visit_stmt_deep(
-                        s,
-                        true,
-                        is_cache_reset_only,
-                        in_fixture_scope_filtered,
-                        body_enclosing,
-                        body_enclosing,
-                        taints,
-                    );
+                if is_local {
+                    for s in &f.body {
+                        self.visit_stmt_deep(
+                            s,
+                            true,
+                            is_cache_reset_only,
+                            in_fixture_scope_filtered,
+                            body_enclosing,
+                            body_enclosing,
+                            taints,
+                        );
+                    }
+                } else {
+                    let mut lazy_taints = Vec::new();
+                    for s in &f.body {
+                        self.visit_stmt_deep(
+                            s,
+                            true,
+                            is_cache_reset_only,
+                            in_fixture_scope_filtered,
+                            body_enclosing,
+                            body_enclosing,
+                            &mut lazy_taints,
+                        );
+                    }
+                    if !lazy_taints.is_empty() {
+                        let sym = body_enclosing.unwrap_or(f.name.as_str());
+                        self.symbol_taint_reasons
+                            .entry(sym.to_owned())
+                            .or_default()
+                            .extend(lazy_taints);
+                    }
                 }
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
@@ -5110,8 +5315,25 @@ impl ExtractCtx<'_> {
                         self.provenance,
                         self.nested_rebindings,
                     );
+                let is_dunder_main = !is_local
+                    && !self.in_class_body
+                    && is_verified_dunder_main_guard(&i.test, self.provenance)
+                    && !self.nested_rebindings.contains("__name__");
                 if is_type_checking {
                     collect_type_checking_imports(&i.body, &mut self.type_checking_imports);
+                } else if is_dunder_main {
+                    let mut ignored_main_taints = Vec::new();
+                    for s in &i.body {
+                        self.visit_stmt_deep(
+                            s,
+                            is_local,
+                            is_cache_reset_only,
+                            in_fixture_scope_filtered,
+                            enclosing_symbol,
+                            body_target_symbol,
+                            &mut ignored_main_taints,
+                        );
+                    }
                 } else {
                     for s in &i.body {
                         self.visit_stmt_deep(
@@ -5538,6 +5760,24 @@ impl ExtractCtx<'_> {
                     || callee.starts_with("os.exec")
                     || callee.starts_with("os.spawn")
                     || callee == "pty.spawn"
+                    || callee == "create_subprocess_exec"
+                    || callee.ends_with(".create_subprocess_exec")
+                    || callee == "create_subprocess_shell"
+                    || callee.ends_with(".create_subprocess_shell")
+                {
+                    let tag = format!("call:{callee}");
+                    if !taints.contains(&tag) {
+                        taints.push(tag);
+                    }
+                }
+                if callee == "subprocess.call"
+                    || callee == "Popen"
+                    || callee.ends_with(".Popen")
+                    || callee == "os.system"
+                    || callee == "os.popen"
+                    || callee.starts_with("os.exec")
+                    || callee.starts_with("os.spawn")
+                    || callee == "pty.spawn"
                     || callee == "run_path"
                     || callee.ends_with(".run_path")
                     || callee == "run_module"
@@ -5566,6 +5806,12 @@ impl ExtractCtx<'_> {
                     || callee == "urllib.request.urlopen"
                     || callee == "requests.get"
                     || callee == "requests.post"
+                    || callee == "requests.put"
+                    || callee == "requests.delete"
+                    || callee == "requests.patch"
+                    || callee == "requests.request"
+                    || callee == "httpx.get"
+                    || callee == "httpx.post"
                 {
                     let tag = format!("network:{callee}");
                     if !taints.contains(&tag) {
@@ -6949,32 +7195,57 @@ fn extract_param_names(args: &Arguments) -> Vec<String> {
     out
 }
 
-fn extract_markers_from_expr(expr: &Expr, out: &mut Vec<String>) {
+fn resolve_pytest_marker_name(target: &Expr, prov: &TopLevelProvenance) -> Option<String> {
+    if let Some((mod_name, attr)) = prov.resolve_verified_qualname(target, None) {
+        if mod_name == "pytest.mark" && !attr.is_empty() && !attr.starts_with("__") {
+            return Some(attr.split('.').next().unwrap_or(&attr).to_owned());
+        }
+        if let Some(rest) = mod_name.strip_prefix("pytest.mark.")
+            && let Some(first) = rest.split('.').next()
+            && !first.is_empty()
+        {
+            return Some(first.to_owned());
+        }
+        return None;
+    }
+    let name = dotted_expr_name(target)?;
+    let head = name.split('.').next().unwrap_or(&name);
+    // Reject locally defined non-imported shadows (`class mark: ...`), while keeping unbound or
+    // conditionally imported `pytest.mark.*` / `mark.*` spellings recognized.
+    if prov.binding_counts.contains_key(head) && !prov.imports.contains_key(head) {
+        return None;
+    }
+    let mark = name
+        .strip_prefix("pytest.mark.")
+        .or_else(|| name.strip_prefix("mark."))?;
+    let first = mark.split('.').next()?;
+    (!first.is_empty() && !first.starts_with("__")).then(|| first.to_owned())
+}
+
+fn extract_markers_from_expr(expr: &Expr, prov: &TopLevelProvenance, out: &mut Vec<String>) {
     match expr {
         Expr::Call(c) => {
-            if let Some(name) = dotted_expr_name(&c.func)
-                && let Some(mark) = name.strip_prefix("pytest.mark.")
-                && let Some(first) = mark.split('.').next()
+            if let Some(mark) = resolve_pytest_marker_name(&c.func, prov)
+                && !out.contains(&mark)
             {
-                out.push(first.to_string());
+                out.push(mark);
             }
         }
-        Expr::Attribute(_) => {
-            if let Some(name) = dotted_expr_name(expr)
-                && let Some(mark) = name.strip_prefix("pytest.mark.")
-                && let Some(first) = mark.split('.').next()
+        Expr::Attribute(_) | Expr::Name(_) => {
+            if let Some(mark) = resolve_pytest_marker_name(expr, prov)
+                && !out.contains(&mark)
             {
-                out.push(first.to_string());
+                out.push(mark);
             }
         }
         Expr::List(l) => {
             for e in &l.elts {
-                extract_markers_from_expr(e, out);
+                extract_markers_from_expr(e, prov, out);
             }
         }
         Expr::Tuple(t) => {
             for e in &t.elts {
-                extract_markers_from_expr(e, out);
+                extract_markers_from_expr(e, prov, out);
             }
         }
         _ => {}
@@ -7058,14 +7329,17 @@ fn collect_type_checking_imports(stmts: &[Stmt], out: &mut Vec<ImportRef>) {
     }
 }
 
-fn extract_usefixtures_from_expr(expr: &Expr, out: &mut Vec<String>) {
+fn extract_usefixtures_from_expr(expr: &Expr, prov: &TopLevelProvenance, out: &mut Vec<String>) {
     match expr {
         Expr::Call(c) => {
-            if let Some(name) = dotted_expr_name(&c.func)
-                && (name == "pytest.mark.usefixtures"
-                    || name == "mark.usefixtures"
-                    || name == "usefixtures")
-            {
+            let is_usefixtures = resolve_pytest_marker_name(&c.func, prov)
+                .is_some_and(|m| m == "usefixtures")
+                || dotted_expr_name(&c.func).is_some_and(|name| {
+                    name == "pytest.mark.usefixtures"
+                        || name == "mark.usefixtures"
+                        || name == "usefixtures"
+                });
+            if is_usefixtures {
                 for arg in &c.args {
                     if let Expr::Constant(k) = arg
                         && let Constant::Str(ref s) = k.value
@@ -7079,56 +7353,98 @@ fn extract_usefixtures_from_expr(expr: &Expr, out: &mut Vec<String>) {
         }
         Expr::List(l) => {
             for e in &l.elts {
-                extract_usefixtures_from_expr(e, out);
+                extract_usefixtures_from_expr(e, prov, out);
             }
         }
         Expr::Tuple(t) => {
             for e in &t.elts {
-                extract_usefixtures_from_expr(e, out);
+                extract_usefixtures_from_expr(e, prov, out);
             }
         }
         _ => {}
     }
 }
 
-fn extract_fixture_decorator(expr: &Expr) -> Option<(String, bool, Option<String>)> {
+fn is_fixture_decorator_target(target: &Expr, prov: &TopLevelProvenance) -> bool {
+    if let Some((mod_name, attr)) = prov.resolve_verified_qualname(target, None) {
+        return attr == "fixture"
+            && (mod_name == "pytest"
+                || mod_name == "pytest_asyncio"
+                || mod_name == "pytest_trio"
+                || mod_name.starts_with("pytest_")
+                || mod_name.ends_with("_pytest")
+                || prov.imports.contains_key(
+                    dotted_expr_name(target)
+                        .unwrap_or_default()
+                        .split('.')
+                        .next()
+                        .unwrap_or(""),
+                ));
+    }
+    let Some(name) = dotted_expr_name(target) else {
+        return false;
+    };
+    let head = name.split('.').next().unwrap_or(&name);
+    if prov.binding_counts.contains_key(head) && !prov.imports.contains_key(head) {
+        return false;
+    }
+    name == "pytest.fixture"
+        || name == "pytest_asyncio.fixture"
+        || name == "fixture"
+        || name.ends_with(".fixture")
+}
+
+fn extract_fixture_decorator(
+    expr: &Expr,
+    prov: &TopLevelProvenance,
+) -> Option<(String, bool, Option<String>)> {
     match expr {
         Expr::Attribute(_) | Expr::Name(_) => {
-            let name = dotted_expr_name(expr)?;
-            if name == "pytest.fixture" || name == "fixture" {
+            if is_fixture_decorator_target(expr, prov) {
                 return Some(("function".to_string(), false, None));
             }
             None
         }
         Expr::Call(c) => {
-            let name = dotted_expr_name(&c.func)?;
-            if name != "pytest.fixture" && name != "fixture" {
+            if !is_fixture_decorator_target(&c.func, prov) {
                 return None;
             }
             let mut scope = "function".to_string();
-            let mut autouse = false;
+            // Fail closed (`autouse = true`) when `*args` unpacking, `**kwargs` unpacking, or a
+            // non-`Constant::Bool(false)` `autouse=...` expression is supplied so `SmartFixtureScoped`
+            // never strips local imports from a dynamically enabled autouse fixture.
+            let mut autouse = c.args.iter().any(|a| matches!(a, Expr::Starred(_)));
             let mut explicit_name = None;
+            if let Some(Expr::Constant(val)) = c.args.first()
+                && let Constant::Str(ref s) = val.value
+            {
+                scope = s.clone();
+            }
             for kw in &c.keywords {
-                if let Some(ref arg) = kw.arg {
-                    if arg.as_str() == "scope" {
-                        if let Expr::Constant(val) = &kw.value
-                            && let Constant::Str(ref s) = val.value
-                        {
-                            scope = s.clone();
-                        }
-                    } else if arg.as_str() == "autouse" {
-                        if let Expr::Constant(val) = &kw.value
-                            && let Constant::Bool(b) = val.value
-                        {
-                            autouse = b;
-                        }
-                    } else if arg.as_str() == "name"
-                        && let Expr::Constant(val) = &kw.value
+                let Some(ref arg) = kw.arg else {
+                    autouse = true;
+                    continue;
+                };
+                if arg.as_str() == "scope" {
+                    if let Expr::Constant(val) = &kw.value
                         && let Constant::Str(ref s) = val.value
-                        && !s.is_empty()
                     {
-                        explicit_name = Some(s.clone());
+                        scope = s.clone();
                     }
+                } else if arg.as_str() == "autouse" {
+                    match &kw.value {
+                        Expr::Constant(val) => match val.value {
+                            Constant::Bool(b) => autouse |= b,
+                            _ => autouse = true,
+                        },
+                        _ => autouse = true,
+                    }
+                } else if arg.as_str() == "name"
+                    && let Expr::Constant(val) = &kw.value
+                    && let Constant::Str(ref s) = val.value
+                    && !s.is_empty()
+                {
+                    explicit_name = Some(s.clone());
                 }
             }
             Some((scope, autouse, explicit_name))
@@ -7197,32 +7513,189 @@ fn is_cache_reset_fixture_body(body: &[Stmt]) -> bool {
     saw_try
 }
 
-fn is_db_conditional_fixture_body(body: &[Stmt]) -> bool {
-    let mut has_db_guard = false;
-    let mut has_early_return = false;
-    for stmt in body {
-        if let Stmt::Assign(a) = stmt {
-            let mut literals = Vec::new();
-            collect_string_literals(&a.value, &mut literals);
-            if let Expr::Set(s) = a.value.as_ref() {
-                for e in &s.elts {
-                    collect_string_literals(e, &mut literals);
+fn expr_contains_db_guard_literal(expr: &Expr) -> bool {
+    let mut literals = Vec::new();
+    collect_db_guard_literals_deep(expr, &mut literals);
+    literals
+        .iter()
+        .any(|s| s == "django_db" || s == "transactional_db")
+}
+
+fn collect_db_guard_literals_deep(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Constant(c) => {
+            if let Constant::Str(ref s) = c.value {
+                out.push(s.clone());
+            }
+        }
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                collect_db_guard_literals_deep(e, out);
+            }
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                collect_db_guard_literals_deep(e, out);
+            }
+        }
+        Expr::Set(s) => {
+            for e in &s.elts {
+                collect_db_guard_literals_deep(e, out);
+            }
+        }
+        Expr::UnaryOp(u) => collect_db_guard_literals_deep(&u.operand, out),
+        Expr::BoolOp(b) => {
+            for v in &b.values {
+                collect_db_guard_literals_deep(v, out);
+            }
+        }
+        Expr::Compare(c) => {
+            collect_db_guard_literals_deep(&c.left, out);
+            for comp in &c.comparators {
+                collect_db_guard_literals_deep(comp, out);
+            }
+        }
+        Expr::Call(c) => {
+            collect_db_guard_literals_deep(&c.func, out);
+            for a in &c.args {
+                collect_db_guard_literals_deep(a, out);
+            }
+            for kw in &c.keywords {
+                collect_db_guard_literals_deep(&kw.value, out);
+            }
+        }
+        Expr::GeneratorExp(g) => {
+            collect_db_guard_literals_deep(&g.elt, out);
+            for comp in &g.generators {
+                collect_db_guard_literals_deep(&comp.iter, out);
+                for if_expr in &comp.ifs {
+                    collect_db_guard_literals_deep(if_expr, out);
                 }
             }
-            if literals
-                .iter()
-                .any(|s| s == "django_db" || s == "transactional_db")
-            {
-                has_db_guard = true;
-            }
         }
-        if let Stmt::If(i) = stmt
-            && i.body.iter().any(|s| matches!(s, Stmt::Return(_)))
-        {
-            has_early_return = true;
+        _ => {}
+    }
+}
+
+fn expr_contains_dynamic_loader_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(c) => {
+            if let Some(name) = dotted_expr_name(&c.func)
+                && (name == "__import__"
+                    || name == "import_module"
+                    || name.ends_with(".import_module")
+                    || name == "import_string"
+                    || name.ends_with(".import_string")
+                    || name.ends_with(".from_object")
+                    || name == "run_path"
+                    || name.ends_with(".run_path")
+                    || name == "run_module"
+                    || name.ends_with(".run_module"))
+            {
+                return true;
+            }
+            expr_contains_dynamic_loader_call(&c.func)
+                || c.args.iter().any(expr_contains_dynamic_loader_call)
+                || c.keywords
+                    .iter()
+                    .any(|kw| expr_contains_dynamic_loader_call(&kw.value))
+        }
+        Expr::UnaryOp(u) => expr_contains_dynamic_loader_call(&u.operand),
+        Expr::BinOp(b) => {
+            expr_contains_dynamic_loader_call(&b.left)
+                || expr_contains_dynamic_loader_call(&b.right)
+        }
+        Expr::BoolOp(b) => b.values.iter().any(expr_contains_dynamic_loader_call),
+        Expr::Compare(c) => {
+            expr_contains_dynamic_loader_call(&c.left)
+                || c.comparators.iter().any(expr_contains_dynamic_loader_call)
+        }
+        Expr::Attribute(a) => expr_contains_dynamic_loader_call(&a.value),
+        Expr::Subscript(s) => {
+            expr_contains_dynamic_loader_call(&s.value)
+                || expr_contains_dynamic_loader_call(&s.slice)
+        }
+        Expr::Tuple(t) => t.elts.iter().any(expr_contains_dynamic_loader_call),
+        Expr::List(l) => l.elts.iter().any(expr_contains_dynamic_loader_call),
+        Expr::Set(s) => s.elts.iter().any(expr_contains_dynamic_loader_call),
+        Expr::Dict(d) => {
+            d.keys
+                .iter()
+                .flatten()
+                .any(expr_contains_dynamic_loader_call)
+                || d.values.iter().any(expr_contains_dynamic_loader_call)
+        }
+        Expr::NamedExpr(n) => expr_contains_dynamic_loader_call(&n.value),
+        Expr::IfExp(i) => {
+            expr_contains_dynamic_loader_call(&i.test)
+                || expr_contains_dynamic_loader_call(&i.body)
+                || expr_contains_dynamic_loader_call(&i.orelse)
+        }
+        _ => false,
+    }
+}
+
+/// True ONLY when a fixture checks for `django_db` / `transactional_db` and executes an early
+/// `return` BEFORE any `import` / `from ... import` or dynamic module loader can run.
+fn is_db_conditional_fixture_body(body: &[Stmt]) -> bool {
+    let mut has_db_guard = false;
+    for stmt in body {
+        match stmt {
+            Stmt::Pass(_) => {}
+            Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::Constant(_)) => {}
+            Stmt::Assign(a) => {
+                if expr_contains_dynamic_loader_call(&a.value) {
+                    return false;
+                }
+                if expr_contains_db_guard_literal(&a.value) {
+                    has_db_guard = true;
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                if expr_contains_dynamic_loader_call(&a.annotation)
+                    || a.value
+                        .as_deref()
+                        .is_some_and(expr_contains_dynamic_loader_call)
+                {
+                    return false;
+                }
+                if a.value
+                    .as_deref()
+                    .is_some_and(expr_contains_db_guard_literal)
+                {
+                    has_db_guard = true;
+                }
+            }
+            Stmt::If(i) => {
+                if !i.orelse.is_empty() || expr_contains_dynamic_loader_call(&i.test) {
+                    return false;
+                }
+                if expr_contains_db_guard_literal(&i.test) {
+                    has_db_guard = true;
+                }
+                for branch_stmt in &i.body {
+                    match branch_stmt {
+                        Stmt::Pass(_) => {}
+                        Stmt::Return(r) => {
+                            if r.value
+                                .as_deref()
+                                .is_some_and(expr_contains_dynamic_loader_call)
+                            {
+                                return false;
+                            }
+                            return has_db_guard;
+                        }
+                        _ => return false,
+                    }
+                }
+                return false;
+            }
+            // Any `Import`, `ImportFrom`, call statement, loop, or `with`/`try` preceding the
+            // early-return guard executes unconditionally for non-DB tests too -> NOT DB-conditional!
+            _ => return false,
         }
     }
-    has_db_guard && has_early_return
+    false
 }
 
 // ============================================================================

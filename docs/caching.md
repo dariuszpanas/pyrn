@@ -87,7 +87,9 @@ unproven reflection fail closed. This includes builtin `getattr`, `eval`, and `e
 attribute access through `__getattribute__`, `operator.attrgetter` or `operator.methodcaller`,
 frame namespace access, and annotation inspectors such as `typing.get_type_hints`. Tests with such an
 execution-reachable dependency receive `unresolved_namespace:<path>` safety reasons, use full
-AST dependency closures, and run whenever repository content changes. They are never served
+AST dependency closures, and run whenever Python or referenced repository content changes (while
+unreferenced non-Python safe-doc, ignored, and `ChangedSymbols::NonGlobalAssetOnly` linter-config
+edits do not trigger `unresolved_namespace` selection). They are never served
 from or seeded into the passing-result cache. Historical traces cannot remove this uncertainty.
 Namespace access inside a Python file read solely as data does not activate this policy.
 Importing a namespace container or inspector under an alias has the same effect as reading its
@@ -183,10 +185,10 @@ Every discovered test node is classified into one of three `CacheSafety` states:
 
 A test is marked `tainted_always_run` if **any** of the following apply:
 
-- **Configured markers (`marker:<name>`)**: any marker listed in `tainted_markers` in `.pyrn.toml` or `[tool.pyrn]` (default `[]`).
-- **Configured fixtures (`fixture:<name>`)**: any fixture listed in `tainted_fixtures` in `.pyrn.toml` or `[tool.pyrn]` (default `["live_server"]`).
-- **Static calls (`call:<callee>`)**: `subprocess.run`, `subprocess.Popen`, `subprocess.check_output`, `subprocess.check_call`, `ray.init`, `init_local_ray`.
-- **Static network calls (`network:<callee>`)**: `socket.create_connection`, `urllib.request.urlopen`, `requests.get`, `requests.post`.
+- **Configured markers (`marker:<name>`)**: any marker listed in `tainted_markers` in `.pyrn.toml` or `[tool.pyrn]` (default `[]`), whether applied directly, via aliased `from pytest import mark`, inherited from a base `TestCase` class, attached to a transitive fixture, or observed in dynamic traces.
+- **Configured fixtures (`fixture:<name>`)**: any fixture listed in `tainted_fixtures` in `.pyrn.toml` or `[tool.pyrn]` (default `["live_server"]`), whether requested directly, transitively through intermediate fixtures, via `autouse=True`, or via dynamic `request.getfixturevalue(...)` traces.
+- **Static calls (`call:<callee>`)**: `subprocess.run`, `subprocess.Popen`, `subprocess.call`, `subprocess.check_output`, `subprocess.check_call`, `os.system`, `os.popen`, `os.exec*`, `os.spawn*`, `pty.spawn`, `create_subprocess_exec`, `create_subprocess_shell` (propagated across module-level preambles, fixture bodies, `TestCase` methods, and symbol-scoped helper closures).
+- **Static network calls (`network:<callee>`)**: `socket.create_connection`, `urllib.request.urlopen`, `requests.get`, `requests.post`, `requests.put`, `requests.delete`, `requests.patch`, `requests.request`, `httpx.get`, `httpx.post` (propagated across module-level preambles, fixture bodies, and symbol-scoped helper closures).
 - **Parse fallback (`parse_fallback`)**: AST parsing failed for the test file.
 - **Unresolved namespace (`unresolved_namespace:<path>`)**: an execution-reachable dependency
   performs reflective access whose runtime targets cannot be proved from a constant namespace lookup.
