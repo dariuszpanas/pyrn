@@ -1113,3 +1113,231 @@ fn d1_depth_cutoff_cycle_intersection_matches_unshared_parity() {
         );
     }
 }
+
+/// Regression test for #214: dense mutually-recursive package graphs with repeated single-symbol
+/// relative imports (`from .m0 import sym_i`) and `depth >= 8` cutoffs must reuse `LocalFixtureMemo`
+/// and `SharedDiscoveryCache` entries instead of hanging at 100% CPU, while keeping fail-closed
+/// invariants intact for cyclic packages and `has_conftest_plugin_registration` helpers.
+#[test]
+fn dense_cyclic_package_with_repeated_imports_completes_fast_and_fails_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("lib/dense_pkg")).unwrap();
+    fs::create_dir_all(repo.join("lib/tiny_clean")).unwrap();
+    fs::create_dir_all(repo.join("lib/tiny_mut")).unwrap();
+    fs::create_dir_all(repo.join("tests/plain")).unwrap();
+    fs::create_dir_all(repo.join("tests/pkg_cyc")).unwrap();
+    fs::create_dir_all(repo.join("tests/pkg_mut_named")).unwrap();
+    fs::create_dir_all(repo.join("tests/pkg_mut_star")).unwrap();
+    fs::create_dir_all(repo.join("tests/pkg_mut_attr")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\"lib\"]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+
+    // 1. Dense 12-module mutually-recursive package with 30 repeated single-symbol imports in
+    //    `__init__.py` (matching the `sqlalchemy.testing` / `sqlalchemy` layout).
+    let mut init_src = String::new();
+    for i in 0..30 {
+        init_src.push_str(&format!("from .m0 import sym_{i}\n"));
+    }
+    for j in 1..12 {
+        init_src.push_str(&format!("from .m{j} import sym_0 as m{j}_sym\n"));
+    }
+    fs::write(repo.join("lib/dense_pkg/__init__.py"), init_src).unwrap();
+    for i in 0..12 {
+        let mut src = String::from("from __future__ import annotations\n");
+        src.push_str("from . import m0\n");
+        for off in 1..=6 {
+            let tgt = (i + off) % 12;
+            if tgt != i {
+                src.push_str(&format!("from .m{tgt} import sym_0 as ref_{off}\n"));
+            }
+        }
+        src.push_str("import dense_pkg\n");
+        for k in 0..30 {
+            src.push_str(&format!("sym_{k} = {k}\n"));
+        }
+        src.push_str("def helper():\n");
+        src.push_str(&format!("    from .m{} import sym_1\n", (i + 7) % 12));
+        src.push_str("    return sym_1\n");
+        fs::write(repo.join(format!("lib/dense_pkg/m{i}.py")), src).unwrap();
+    }
+
+    // 2. Clean 2-node cycle with 25 repeated single-symbol imports: must memoize cleanly without
+    //    tripping the dense-cycle cutoff or falsely flagging `has_module_fixture`.
+    fs::write(repo.join("lib/tiny_clean/__init__.py"), "").unwrap();
+    let mut clean_a = String::new();
+    for i in 0..25 {
+        clean_a.push_str(&format!("from .b import val_{i}\n"));
+    }
+    clean_a.push_str("ANCHOR = 1\n");
+    let mut clean_b = String::from("from .a import ANCHOR\n");
+    for i in 0..25 {
+        clean_b.push_str(&format!("val_{i} = {i}\n"));
+    }
+    fs::write(repo.join("lib/tiny_clean/a.py"), clean_a).unwrap();
+    fs::write(repo.join("lib/tiny_clean/b.py"), clean_b).unwrap();
+
+    // 3. Helper module whose module-level execution already sets `has_conftest_plugin_registration`:
+    //    skipping Step 2 must still fail closed for named, wildcard, and attribute-binding callers
+    //    invoked from a pre-collection hook (`pytest_collect_file`).
+    fs::write(repo.join("lib/tiny_mut/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("lib/tiny_mut/mod_reg.py"),
+        concat!(
+            "def _side_effect():\n",
+            "    globals()['x'] = 1\n",
+            "_side_effect()\n",
+            "def helper():\n",
+            "    return None\n",
+        ),
+    )
+    .unwrap();
+
+    // Test files outside package conftests.
+    fs::write(
+        repo.join("tests/plain/test_dense_init.py"),
+        "from dense_pkg import sym_0\nfrom dense_pkg.m3 import sym_1\ndef test_dense(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/plain/test_dense_sub.py"),
+        "from dense_pkg.m5 import sym_2\nfrom dense_pkg.m9 import sym_3\ndef test_sub(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/plain/test_tiny_clean.py"),
+        "from tiny_clean.a import ANCHOR\ndef test_clean(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/plain/test_isolated.py"),
+        "def test_iso(): pass\n",
+    )
+    .unwrap();
+
+    // Package conftest importing the dense cycle: must promote `tests/pkg_cyc`.
+    fs::write(repo.join("tests/pkg_cyc/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("tests/pkg_cyc/conftest.py"),
+        "from dense_pkg import sym_0\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pkg_cyc/test_in_pkg.py"),
+        "def test_pkg(): pass\n",
+    )
+    .unwrap();
+
+    // Package conftests consuming `tiny_mut.mod_reg` via named, wildcard, and attribute bindings
+    // inside a pre-collection hook.
+    for (dir, import_line, call_expr) in [
+        (
+            "tests/pkg_mut_named",
+            "from tiny_mut.mod_reg import helper",
+            "helper()",
+        ),
+        (
+            "tests/pkg_mut_star",
+            "from tiny_mut.mod_reg import *",
+            "helper()",
+        ),
+        (
+            "tests/pkg_mut_attr",
+            "import tiny_mut.mod_reg as mr\nh = mr.helper",
+            "h()",
+        ),
+    ] {
+        fs::write(repo.join(dir).join("__init__.py"), "").unwrap();
+        fs::write(
+            repo.join(dir).join("conftest.py"),
+            format!("{import_line}\ndef pytest_collect_file(file_path, parent):\n    return {call_expr}\n"),
+        )
+        .unwrap();
+        fs::write(repo.join(dir).join("test_hook.py"), "def test_h(): pass\n").unwrap();
+    }
+
+    let cfg = PyrnConfig::load_from_dir(repo);
+    let run = |disable_shared: bool| {
+        let start = std::time::Instant::now();
+        let report = discover_test_files_with_cache_report(
+            repo,
+            &[],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &ExplicitDiscoveryEnv {
+                disable_plugin_autoload: true,
+                disable_plugin_cache: true,
+                disable_shared_discovery_cache: disable_shared,
+                ..ExplicitDiscoveryEnv::default()
+            },
+        )
+        .expect("discover dense cyclic package");
+        (report.files, start.elapsed())
+    };
+
+    let (shared_files, shared_elapsed) = run(false);
+    let (unshared_files, unshared_elapsed) = run(true);
+    assert!(
+        shared_elapsed < std::time::Duration::from_secs(5),
+        "shared dense-cycle discovery took too long: {shared_elapsed:?}"
+    );
+    assert!(
+        unshared_elapsed < std::time::Duration::from_secs(5),
+        "unshared dense-cycle discovery took too long: {unshared_elapsed:?}"
+    );
+
+    for (mode, files) in [("shared", &shared_files), ("unshared", &unshared_files)] {
+        let by_rel = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("{mode}: missing {rel}"))
+        };
+        assert!(
+            by_rel("tests/plain/test_dense_init.py").has_module_fixture,
+            "{mode}: dense cyclic import must fail closed"
+        );
+        assert!(
+            by_rel("tests/plain/test_dense_sub.py").has_module_fixture,
+            "{mode}: dense cyclic submodule import must fail closed"
+        );
+        assert!(
+            !by_rel("tests/plain/test_tiny_clean.py").has_module_fixture,
+            "{mode}: clean 2-node repeated cycle must remain parallel-safe"
+        );
+        assert!(
+            !by_rel("tests/plain/test_isolated.py").has_module_fixture,
+            "{mode}: unrelated sibling must remain parallel-safe"
+        );
+        assert_eq!(
+            by_rel("tests/pkg_cyc/test_in_pkg.py").package_fixture_roots,
+            vec!["tests/pkg_cyc".to_owned()],
+            "{mode}: package conftest importing dense cycle must fail closed on package root"
+        );
+        for pkg in [
+            "tests/pkg_mut_named",
+            "tests/pkg_mut_star",
+            "tests/pkg_mut_attr",
+        ] {
+            let f = by_rel(&format!("{pkg}/test_hook.py"));
+            assert_eq!(
+                f.package_fixture_roots,
+                vec![pkg.to_owned()],
+                "{mode}: {pkg} must preserve fail-closed package root"
+            );
+            assert!(
+                f.has_module_fixture,
+                "{mode}: {pkg} pre-collection hook calling mod_reg helper must fail closed"
+            );
+        }
+    }
+    assert_eq!(
+        snapshot_files(&shared_files),
+        snapshot_files(&unshared_files),
+        "shared vs unshared discovery snapshots must match"
+    );
+}
