@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ConftestPolicy, PyrnConfig, UnknownPathPolicy};
 use crate::dynamic::{DynamicTraceIndex, base_nodeid};
 use crate::parser::{
-    ChangedSymbols, DB_FIXTURES, ParsedPyFile, SymbolKind, TestNode, parse_python_file,
+    ChangedSymbols, DB_FIXTURES, ParsedPyFile, SymbolKind, TestNode, is_reflect_taint_reason,
+    parse_python_file,
 };
 use crate::receipt::ConfidenceTier;
 use crate::tree::{
@@ -308,8 +309,8 @@ enum ActiveSyms<'a> {
     AllDefined(&'a BTreeMap<String, crate::parser::SymbolDef>),
     /// Empty symbol set (`PreambleOnly` with zero eager references into `p.symbols`).
     Empty,
-    /// Exact intra-file symbol closure.
-    Subset(BTreeSet<String>),
+    /// Exact intra-file symbol closure (borrowed slices into `ParsedPyFile::symbols`).
+    Subset(std::collections::HashSet<&'a str>),
 }
 
 impl ActiveSyms<'_> {
@@ -329,7 +330,7 @@ impl ActiveSyms<'_> {
             ActiveSyms::Unrestricted => false,
             ActiveSyms::AllDefined(map) => !caller_syms.iter().any(|s| map.contains_key(s)),
             ActiveSyms::Empty => true,
-            ActiveSyms::Subset(set) => caller_syms.is_disjoint(set),
+            ActiveSyms::Subset(set) => !caller_syms.iter().any(|s| set.contains(s.as_str())),
         }
     }
 
@@ -1097,6 +1098,12 @@ impl DependencyGraph {
                 }
             }
         }
+
+        propagate_cross_module_reflective_returning(
+            &mut py_files,
+            &module_to_all_paths,
+            &path_to_module,
+        );
 
         // 4. Identify Helm chart roots (preferring trusted base roots when supplied) and, only
         //    for Django projects, Django semantic groups.
@@ -2735,96 +2742,125 @@ impl DependencyGraph {
             .collect();
 
         let is_windows_env = is_windows_platform_tag(&config.platform_tag);
-        let (test_safety, verified_trace_flags): (Vec<CacheSafety>, Vec<bool>) = tests
-            .par_iter()
-            .map(|t| {
-                let base = base_nodeid(&t.nodeid);
-                let has_verified_trace =
-                    dynamic.is_some_and(|dyn_idx| dyn_idx.has_verified_base_trace(&base));
-                let dyn_entry = dynamic.and_then(|dyn_idx| {
-                    dyn_idx
-                        .by_base_nodeid
-                        .get(&base)
-                        .or_else(|| dyn_idx.by_test_file.get(&t.file_path))
-                });
-                let Some(d) = dyn_entry else {
-                    if !t.taint_reasons.is_empty() {
+        let (test_safety, verified_trace_flags): (Vec<CacheSafety>, Vec<(bool, bool, bool)>) =
+            tests
+                .par_iter()
+                .map(|t| {
+                    let base = base_nodeid(&t.nodeid);
+                    let has_verified_trace =
+                        dynamic.is_some_and(|dyn_idx| dyn_idx.has_verified_base_trace(&base));
+                    let has_verified_symbols = dynamic
+                        .is_some_and(|dyn_idx| dyn_idx.has_verified_symbols_base_trace(&base));
+                    let has_verified_reflect_lines = dynamic.is_some_and(|dyn_idx| {
+                        dyn_idx.has_verified_reflect_lines_base_trace(&base)
+                    });
+                    let trace_flags = (
+                        has_verified_trace,
+                        has_verified_symbols,
+                        has_verified_reflect_lines,
+                    );
+                    let dyn_entry = dynamic.and_then(|dyn_idx| {
+                        dyn_idx
+                            .by_base_nodeid
+                            .get(&base)
+                            .or_else(|| dyn_idx.by_test_file.get(&t.file_path))
+                    });
+                    let Some(d) = dyn_entry else {
+                        if !t.taint_reasons.is_empty() {
+                            return (
+                                CacheSafety::TaintedAlwaysRun {
+                                    reasons: t.taint_reasons.clone(),
+                                },
+                                (false, false, false),
+                            );
+                        }
+                        if let Some(env_vec) = file_transitive_env_vecs.get(&t.file_path) {
+                            return (
+                                CacheSafety::EnvDependentCacheable {
+                                    env_keys: env_vec.clone(),
+                                },
+                                (false, false, false),
+                            );
+                        }
+                        return (CacheSafety::DeterministicCacheable, (false, false, false));
+                    };
+
+                    let self_top_sym = t.class_name.as_deref().unwrap_or(&t.symbol_name);
+                    let self_py = py_files.get(&t.file_path);
+                    let self_covered_by_reflect_lines = has_verified_reflect_lines
+                        && self_py
+                            .is_some_and(|p| p.symbol_reflect_lines.contains_key(self_top_sym));
+                    let mut taint_reasons: BTreeSet<String> = t
+                        .taint_reasons
+                        .iter()
+                        .filter(|r| {
+                            if has_verified_trace && is_pep578_audited_static_taint(r) {
+                                return false;
+                            }
+                            if self_covered_by_reflect_lines
+                                && is_reflect_taint_reason(r)
+                                && self_py.is_some_and(|p| {
+                                    !p.module_taint_reasons.iter().any(|mr| mr == *r)
+                                })
+                            {
+                                return false;
+                            }
+                            true
+                        })
+                        .cloned()
+                        .collect();
+                    for r in &d.taint_reasons {
+                        taint_reasons.insert(r.clone());
+                    }
+                    for py_dep in &d.executed_py_files {
+                        let norm_py = normalize_rel_path(py_dep);
+                        if !norm_py.is_empty()
+                            && !py_files.contains_key(&norm_py)
+                            && !raw_hashes.contains_key(&norm_py)
+                        {
+                            taint_reasons.insert(format!("unindexed_executed_py_file:{norm_py}"));
+                        }
+                    }
+                    for asset_dep in &d.read_assets {
+                        let norm_asset = normalize_rel_path(asset_dep);
+                        if !norm_asset.is_empty() && !raw_hashes.contains_key(&norm_asset) {
+                            taint_reasons.insert(format!("unindexed_read_asset:{norm_asset}"));
+                        }
+                    }
+                    if !taint_reasons.is_empty() {
                         return (
                             CacheSafety::TaintedAlwaysRun {
-                                reasons: t.taint_reasons.clone(),
+                                reasons: taint_reasons.into_iter().collect(),
                             },
-                            false,
+                            trace_flags,
                         );
                     }
-                    if let Some(env_vec) = file_transitive_env_vecs.get(&t.file_path) {
-                        return (
-                            CacheSafety::EnvDependentCacheable {
-                                env_keys: env_vec.clone(),
-                            },
-                            false,
-                        );
-                    }
-                    return (CacheSafety::DeterministicCacheable, false);
-                };
 
-                let mut taint_reasons: BTreeSet<String> = t
-                    .taint_reasons
-                    .iter()
-                    .filter(|r| !(has_verified_trace && is_pep578_audited_static_taint(r)))
-                    .cloned()
-                    .collect();
-                for r in &d.taint_reasons {
-                    taint_reasons.insert(r.clone());
-                }
-                for py_dep in &d.executed_py_files {
-                    let norm_py = normalize_rel_path(py_dep);
-                    if !norm_py.is_empty()
-                        && !py_files.contains_key(&norm_py)
-                        && !raw_hashes.contains_key(&norm_py)
-                    {
-                        taint_reasons.insert(format!("unindexed_executed_py_file:{norm_py}"));
+                    let mut env_keys: BTreeSet<String> = file_transitive_env_vecs
+                        .get(&t.file_path)
+                        .map(|v| v.iter().cloned().collect())
+                        .unwrap_or_default();
+                    for k in &d.env_vars_read {
+                        if is_sandbox_managed_env_key_for_platform(k, is_windows_env) {
+                            continue;
+                        }
+                        let norm_k = if is_windows_env {
+                            k.to_ascii_uppercase()
+                        } else {
+                            k.clone()
+                        };
+                        env_keys.insert(norm_k);
                     }
-                }
-                for asset_dep in &d.read_assets {
-                    let norm_asset = normalize_rel_path(asset_dep);
-                    if !norm_asset.is_empty() && !raw_hashes.contains_key(&norm_asset) {
-                        taint_reasons.insert(format!("unindexed_read_asset:{norm_asset}"));
-                    }
-                }
-                if !taint_reasons.is_empty() {
-                    return (
-                        CacheSafety::TaintedAlwaysRun {
-                            reasons: taint_reasons.into_iter().collect(),
-                        },
-                        has_verified_trace,
-                    );
-                }
-
-                let mut env_keys: BTreeSet<String> = file_transitive_env_vecs
-                    .get(&t.file_path)
-                    .map(|v| v.iter().cloned().collect())
-                    .unwrap_or_default();
-                for k in &d.env_vars_read {
-                    if is_sandbox_managed_env_key_for_platform(k, is_windows_env) {
-                        continue;
-                    }
-                    let norm_k = if is_windows_env {
-                        k.to_ascii_uppercase()
+                    let safety = if !env_keys.is_empty() {
+                        CacheSafety::EnvDependentCacheable {
+                            env_keys: env_keys.into_iter().collect(),
+                        }
                     } else {
-                        k.clone()
+                        CacheSafety::DeterministicCacheable
                     };
-                    env_keys.insert(norm_k);
-                }
-                let safety = if !env_keys.is_empty() {
-                    CacheSafety::EnvDependentCacheable {
-                        env_keys: env_keys.into_iter().collect(),
-                    }
-                } else {
-                    CacheSafety::DeterministicCacheable
-                };
-                (safety, has_verified_trace)
-            })
-            .unzip();
+                    (safety, trace_flags)
+                })
+                .unzip();
 
         // Modules referenced strictly inside `if TYPE_CHECKING:` with zero runtime dependents.
         let type_checking_only_files: BTreeSet<String> = type_checking_targets
@@ -2889,6 +2925,73 @@ impl DependencyGraph {
         // Narrow separate candidate test cones for (a) `unresolved_namespace` / `parse_fallback`
         // and (b) transitive static `module_taint_reasons` & `SymbolDef.taint_reasons` via
         // multi-source reverse BFS over dense integer adjacency.
+        let test_has_untraced_non_fn_fixture: Vec<bool> = tests
+            .par_iter()
+            .enumerate()
+            .map(|(idx, test)| {
+                if !verified_trace_flags[idx].1 {
+                    return false;
+                }
+                let base = base_nodeid(&test.nodeid);
+                let Some(d) = dynamic.and_then(|dyn_idx| dyn_idx.by_base_nodeid.get(&base)) else {
+                    return true;
+                };
+                let active = &per_test_active_fixtures[idx];
+                if active.is_empty() {
+                    return false;
+                }
+                for prov in per_test_provider_files[idx]
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::once(test.file_path.as_str()))
+                {
+                    let Some(p) = py_files.get(prov) else {
+                        continue;
+                    };
+                    for fx in &p.fixtures {
+                        if fx.scope == "function" || !active.contains(&fx.name) {
+                            continue;
+                        }
+                        if fx.class_name.is_some()
+                            && fx.class_name.as_deref() != test.class_name.as_deref()
+                        {
+                            continue;
+                        }
+                        let traced = d.executed_symbols.iter().any(|entry| {
+                            let Some((raw_rel, qn)) = entry.split_once("::") else {
+                                return false;
+                            };
+                            if normalize_rel_path(raw_rel) != prov {
+                                return false;
+                            }
+                            if let Some(ref cls) = fx.class_name {
+                                let method = if fx.method_name.is_empty() {
+                                    fx.name.as_str()
+                                } else {
+                                    fx.method_name.as_str()
+                                };
+                                let prefix = format!("{cls}.{method}");
+                                qn == prefix
+                                    || qn
+                                        .strip_prefix(&prefix)
+                                        .is_some_and(|rest| rest.starts_with('.'))
+                            } else {
+                                qn.split('.').next() == Some(fx.def_symbol_name())
+                            }
+                        });
+                        if !traced {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .collect();
+        let skip_reflect_in_static_bfs = !tests.is_empty()
+            && verified_trace_flags
+                .iter()
+                .enumerate()
+                .all(|(idx, &(_, has_sym, _))| has_sym && !test_has_untraced_non_fn_fixture[idx]);
         let mut seen_ns_fb = vec![false; num_nodes];
         let mut candidate_ns_fb_test_ids: Vec<u32> = Vec::new();
         let mut ns_node_ids: Vec<u32> = Vec::new();
@@ -2896,9 +2999,41 @@ impl DependencyGraph {
         let mut seen_static_taint = vec![false; num_nodes];
         let mut candidate_static_taint_test_flags = vec![false; num_nodes];
         let mut any_static_code_taint = false;
+        let any_lazy_default_escape = py_files.values().any(|p| p.has_lazy_default_escape);
+        let mut file_reaches_lazy_default_escape = if any_lazy_default_escape {
+            vec![false; num_nodes]
+        } else {
+            Vec::new()
+        };
+        let mut file_reaches_sig_introspection = if any_lazy_default_escape {
+            vec![false; num_nodes]
+        } else {
+            Vec::new()
+        };
+        let any_bare_os_escape = py_files.values().any(|p| p.has_bare_os_escape);
+        let mut file_reaches_bare_os_escape = if any_bare_os_escape {
+            vec![false; num_nodes]
+        } else {
+            Vec::new()
+        };
+        let mut file_reaches_mod_bare_os_escape = if any_bare_os_escape {
+            vec![false; num_nodes]
+        } else {
+            Vec::new()
+        };
+        let mut file_reaches_escaped_dyn_reflect = if any_bare_os_escape {
+            vec![false; num_nodes]
+        } else {
+            Vec::new()
+        };
         {
             let mut q_ns_fb: VecDeque<u32> = VecDeque::new();
             let mut q_st: VecDeque<u32> = VecDeque::new();
+            let mut q_lazy_def: VecDeque<u32> = VecDeque::new();
+            let mut q_sig_intro: VecDeque<u32> = VecDeque::new();
+            let mut q_bare_os: VecDeque<u32> = VecDeque::new();
+            let mut q_mod_bare_os: VecDeque<u32> = VecDeque::new();
+            let mut q_esc_dyn: VecDeque<u32> = VecDeque::new();
             for (idx, meta) in node_meta.iter().enumerate() {
                 if !meta.is_hub && (meta.uses_unresolved_namespace || meta.parse_fallback) {
                     if meta.uses_unresolved_namespace {
@@ -2910,16 +3045,48 @@ impl DependencyGraph {
                     seen_ns_fb[idx] = true;
                     q_ns_fb.push_back(idx as u32);
                 }
-                let has_static_mod_or_sym_taint = !meta.is_hub
-                    && meta.is_py
-                    && py_files.get(&node_names[idx]).is_some_and(|p| {
-                        !p.module_taint_reasons.is_empty()
-                            || p.symbols.values().any(|s| !s.taint_reasons.is_empty())
-                    });
+                let py_opt = (!meta.is_hub && meta.is_py)
+                    .then(|| py_files.get(&node_names[idx]))
+                    .flatten();
+                let has_static_mod_or_sym_taint = py_opt.is_some_and(|p| {
+                    let keep =
+                        |r: &String| !(skip_reflect_in_static_bfs && is_reflect_taint_reason(r));
+                    p.module_taint_reasons.iter().any(keep)
+                        || p.symbols.values().any(|s| s.taint_reasons.iter().any(keep))
+                        || p.conditional_symbol_taint_reasons
+                            .values()
+                            .any(|rs| rs.iter().any(keep))
+                });
                 if has_static_mod_or_sym_taint {
                     any_static_code_taint = true;
                     seen_static_taint[idx] = true;
                     q_st.push_back(idx as u32);
+                }
+                if any_lazy_default_escape && let Some(p) = py_opt {
+                    if p.has_lazy_default_escape {
+                        file_reaches_lazy_default_escape[idx] = true;
+                        q_lazy_def.push_back(idx as u32);
+                    }
+                    if p.module_calls_signature_introspection
+                        || !p.symbol_signature_introspection.is_empty()
+                    {
+                        file_reaches_sig_introspection[idx] = true;
+                        q_sig_intro.push_back(idx as u32);
+                    }
+                }
+                if any_bare_os_escape && let Some(p) = py_opt {
+                    if p.has_bare_os_escape {
+                        file_reaches_bare_os_escape[idx] = true;
+                        q_bare_os.push_back(idx as u32);
+                    }
+                    if p.module_bare_os_escape {
+                        file_reaches_mod_bare_os_escape[idx] = true;
+                        q_mod_bare_os.push_back(idx as u32);
+                    }
+                    if p.module_escaped_dyn_reflect || !p.symbol_escaped_dyn_reflect.is_empty() {
+                        file_reaches_escaped_dyn_reflect[idx] = true;
+                        q_esc_dyn.push_back(idx as u32);
+                    }
                 }
             }
             while let Some(curr_id) = q_ns_fb.pop_front() {
@@ -2945,6 +3112,62 @@ impl DependencyGraph {
                     if !non_trans_asset && !seen_static_taint[caller_id as usize] {
                         seen_static_taint[caller_id as usize] = true;
                         q_st.push_back(caller_id);
+                    }
+                }
+            }
+            while let Some(curr_id) = q_lazy_def.pop_front() {
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !non_trans_asset && !file_reaches_lazy_default_escape[caller_id as usize] {
+                        file_reaches_lazy_default_escape[caller_id as usize] = true;
+                        q_lazy_def.push_back(caller_id);
+                    }
+                }
+            }
+            while let Some(curr_id) = q_sig_intro.pop_front() {
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !non_trans_asset && !file_reaches_sig_introspection[caller_id as usize] {
+                        file_reaches_sig_introspection[caller_id as usize] = true;
+                        q_sig_intro.push_back(caller_id);
+                    }
+                }
+            }
+            while let Some(curr_id) = q_bare_os.pop_front() {
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !non_trans_asset && !file_reaches_bare_os_escape[caller_id as usize] {
+                        file_reaches_bare_os_escape[caller_id as usize] = true;
+                        q_bare_os.push_back(caller_id);
+                    }
+                }
+            }
+            while let Some(curr_id) = q_mod_bare_os.pop_front() {
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !non_trans_asset && !file_reaches_mod_bare_os_escape[caller_id as usize] {
+                        file_reaches_mod_bare_os_escape[caller_id as usize] = true;
+                        q_mod_bare_os.push_back(caller_id);
+                    }
+                }
+            }
+            while let Some(curr_id) = q_esc_dyn.pop_front() {
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !non_trans_asset && !file_reaches_escaped_dyn_reflect[caller_id as usize] {
+                        file_reaches_escaped_dyn_reflect[caller_id as usize] = true;
+                        q_esc_dyn.push_back(caller_id);
+                    }
+                }
+            }
+            if any_bare_os_escape {
+                for idx in 0..num_nodes {
+                    if is_test_node[idx]
+                        && file_reaches_bare_os_escape[idx]
+                        && file_reaches_escaped_dyn_reflect[idx]
+                        && let Some(p) = py_files.get_mut(&node_names[idx])
+                        && !p.uses_unresolvable_asset_io
+                    {
+                        p.uses_unresolvable_asset_io = true;
+                        let r = "reflected_io:bare_os_with_escaped_dyn_attr".to_owned();
+                        if !p.dynamic_import_reasons.contains(&r) {
+                            p.dynamic_import_reasons.push(r);
+                        }
                     }
                 }
             }
@@ -3059,7 +3282,8 @@ impl DependencyGraph {
         graph.dynamic_asset_exec_analysis = exec_analysis;
         graph.unresolved_namespace_test_files = ns_test_files;
 
-        let any_verified_trace = verified_trace_flags.iter().any(|&v| v);
+        let any_verified_trace = verified_trace_flags.iter().any(|&(v, _, _)| v);
+        let any_verified_symbols = verified_trace_flags.iter().any(|&(_, s, _)| s);
         // When an exact per-test (`by_base_nodeid`) verified PEP 669 + PEP 578 trace exists,
         // `unresolved_namespace:*` static taint is cleared (while `key.rs` still hashes full
         // `SymbolFilter::All` module ASTs across the static + dynamic closure). Without a
@@ -3114,17 +3338,29 @@ impl DependencyGraph {
         } else {
             Vec::new()
         };
+        let taint_vocab_reflect: Vec<bool> = if any_verified_symbols {
+            taint_vocab
+                .iter()
+                .map(|r| is_reflect_taint_reason(r))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let has_any_dep_taints = !per_test_dep_taints.is_empty();
         let node_index_ref = &graph.node_index;
         let tests_ref = &graph.tests;
+        let py_files_ref = &graph.py_files;
         graph
             .test_safety
             .par_iter_mut()
             .enumerate()
             .for_each(|(idx, slot)| {
                 let test = &tests_ref[idx];
-                let has_verified_trace = verified_trace_flags[idx];
+                let (has_verified_trace, has_verified_symbols, has_verified_reflect_lines) =
+                    verified_trace_flags[idx];
+                let prune_static_reflect =
+                    has_verified_symbols && !test_has_untraced_non_fn_fixture[idx];
                 let tf_base = node_index_ref.get(&test.file_path).and_then(|&nid| {
                     if has_verified_trace {
                         file_traced_fb_reasons[nid as usize].as_ref()
@@ -3135,10 +3371,221 @@ impl DependencyGraph {
                 let dep_bits = has_any_dep_taints
                     .then(|| per_test_dep_taints[idx].as_ref())
                     .flatten();
-                if tf_base.is_none() && dep_bits.is_none() {
+                let mut exec_reflect_reasons: Vec<String> = Vec::new();
+                let dyn_base =
+                    dynamic.and_then(|di| di.by_base_nodeid.get(&base_nodeid(&test.nodeid)));
+                if prune_static_reflect && let Some(d) = dyn_base {
+                    let mut checked_mod_files: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    let mut push_mod_reflect = |rel: &str, out: &mut Vec<String>| {
+                        if !checked_mod_files.insert(rel.to_owned()) {
+                            return;
+                        }
+                        if let Some(p) = py_files_ref.get(rel) {
+                            for r in &p.module_taint_reasons {
+                                if is_reflect_taint_reason(r) {
+                                    out.push(r.clone());
+                                }
+                            }
+                        }
+                    };
+                    push_mod_reflect(&test.file_path, &mut exec_reflect_reasons);
+                    for py_dep in &d.executed_py_files {
+                        let norm = normalize_rel_path(py_dep);
+                        push_mod_reflect(&norm, &mut exec_reflect_reasons);
+                    }
+                    for sym_entry in &d.executed_symbols {
+                        let Some((raw_rel, qualname)) = sym_entry.split_once("::") else {
+                            continue;
+                        };
+                        let norm = normalize_rel_path(raw_rel);
+                        let top_sym = qualname.split('.').next().unwrap_or("");
+                        if top_sym.is_empty() || top_sym == "<module>" || top_sym.starts_with('<') {
+                            push_mod_reflect(&norm, &mut exec_reflect_reasons);
+                            continue;
+                        }
+                        let Some(p) = py_files_ref.get(&norm) else {
+                            continue;
+                        };
+                        let covered_by_lines = has_verified_reflect_lines
+                            && p.symbol_reflect_lines.contains_key(top_sym);
+                        if covered_by_lines {
+                            continue;
+                        }
+                        if let Some(sdef) = p.symbols.get(top_sym) {
+                            for r in &sdef.taint_reasons {
+                                if is_reflect_taint_reason(r) {
+                                    exec_reflect_reasons.push(r.clone());
+                                }
+                            }
+                        }
+                        if let Some(cond_rs) = p.conditional_symbol_taint_reasons.get(top_sym) {
+                            for r in cond_rs {
+                                if is_reflect_taint_reason(r) {
+                                    exec_reflect_reasons.push(r.clone());
+                                }
+                            }
+                        }
+                        for fx in &p.fixtures {
+                            if fx.def_name == top_sym {
+                                for r in &fx.taint_reasons {
+                                    if is_reflect_taint_reason(r) {
+                                        exec_reflect_reasons.push(r.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if any_lazy_default_escape {
+                    let reaches_lazy_def = node_index_ref
+                        .get(&test.file_path)
+                        .is_some_and(|&nid| file_reaches_lazy_default_escape[nid as usize])
+                        || per_test_provider_files[idx].iter().any(|prov| {
+                            node_index_ref
+                                .get(prov)
+                                .is_some_and(|&nid| file_reaches_lazy_default_escape[nid as usize])
+                        })
+                        || dyn_base.is_some_and(|d| {
+                            d.executed_py_files.iter().any(|py_dep| {
+                                py_files_ref
+                                    .get(&normalize_rel_path(py_dep))
+                                    .is_some_and(|p| p.has_lazy_default_escape)
+                            })
+                        });
+                    if reaches_lazy_def {
+                        let sig_hit = if prune_static_reflect && let Some(d) = dyn_base {
+                            py_files_ref
+                                .get(&test.file_path)
+                                .is_some_and(|p| p.module_calls_signature_introspection)
+                                || d.executed_py_files.iter().any(|py_dep| {
+                                    py_files_ref
+                                        .get(&normalize_rel_path(py_dep))
+                                        .is_some_and(|p| p.module_calls_signature_introspection)
+                                })
+                                || d.executed_symbols.iter().any(|sym_entry| {
+                                    let Some((raw_rel, qualname)) = sym_entry.split_once("::")
+                                    else {
+                                        return false;
+                                    };
+                                    let top_sym = qualname.split('.').next().unwrap_or("");
+                                    let norm = normalize_rel_path(raw_rel);
+                                    py_files_ref.get(&norm).is_some_and(|p| {
+                                        if top_sym.is_empty()
+                                            || top_sym == "<module>"
+                                            || top_sym.starts_with('<')
+                                        {
+                                            p.module_calls_signature_introspection
+                                        } else {
+                                            p.symbol_signature_introspection.contains(top_sym)
+                                        }
+                                    })
+                                })
+                        } else {
+                            node_index_ref
+                                .get(&test.file_path)
+                                .is_some_and(|&nid| file_reaches_sig_introspection[nid as usize])
+                                || per_test_provider_files[idx].iter().any(|prov| {
+                                    node_index_ref.get(prov).is_some_and(|&nid| {
+                                        file_reaches_sig_introspection[nid as usize]
+                                    })
+                                })
+                        };
+                        if sig_hit {
+                            exec_reflect_reasons.push("call:reflect.defaults.inspect".to_owned());
+                        }
+                    }
+                }
+                if any_bare_os_escape {
+                    let reaches_bare_os = if prune_static_reflect && let Some(d) = dyn_base {
+                        node_index_ref
+                            .get(&test.file_path)
+                            .is_some_and(|&nid| file_reaches_mod_bare_os_escape[nid as usize])
+                            || per_test_provider_files[idx].iter().any(|prov| {
+                                node_index_ref.get(prov).is_some_and(|&nid| {
+                                    file_reaches_mod_bare_os_escape[nid as usize]
+                                })
+                            })
+                            || d.executed_py_files.iter().any(|py_dep| {
+                                py_files_ref
+                                    .get(&normalize_rel_path(py_dep))
+                                    .is_some_and(|p| p.module_bare_os_escape)
+                            })
+                            || d.executed_symbols.iter().any(|sym_entry| {
+                                let Some((raw_rel, qualname)) = sym_entry.split_once("::") else {
+                                    return false;
+                                };
+                                let top_sym = qualname.split('.').next().unwrap_or("");
+                                let norm = normalize_rel_path(raw_rel);
+                                py_files_ref.get(&norm).is_some_and(|p| {
+                                    if top_sym.is_empty()
+                                        || top_sym == "<module>"
+                                        || top_sym.starts_with('<')
+                                    {
+                                        p.module_bare_os_escape
+                                    } else {
+                                        p.symbol_bare_os_escape.contains(top_sym)
+                                    }
+                                })
+                            })
+                    } else {
+                        node_index_ref
+                            .get(&test.file_path)
+                            .is_some_and(|&nid| file_reaches_bare_os_escape[nid as usize])
+                            || per_test_provider_files[idx].iter().any(|prov| {
+                                node_index_ref
+                                    .get(prov)
+                                    .is_some_and(|&nid| file_reaches_bare_os_escape[nid as usize])
+                            })
+                    };
+                    if reaches_bare_os {
+                        let esc_hit = if prune_static_reflect && let Some(d) = dyn_base {
+                            py_files_ref
+                                .get(&test.file_path)
+                                .is_some_and(|p| p.module_escaped_dyn_reflect)
+                                || d.executed_py_files.iter().any(|py_dep| {
+                                    py_files_ref
+                                        .get(&normalize_rel_path(py_dep))
+                                        .is_some_and(|p| p.module_escaped_dyn_reflect)
+                                })
+                                || d.executed_symbols.iter().any(|sym_entry| {
+                                    let Some((raw_rel, qualname)) = sym_entry.split_once("::")
+                                    else {
+                                        return false;
+                                    };
+                                    let top_sym = qualname.split('.').next().unwrap_or("");
+                                    let norm = normalize_rel_path(raw_rel);
+                                    py_files_ref.get(&norm).is_some_and(|p| {
+                                        if top_sym.is_empty()
+                                            || top_sym == "<module>"
+                                            || top_sym.starts_with('<')
+                                        {
+                                            p.module_escaped_dyn_reflect
+                                        } else {
+                                            p.symbol_escaped_dyn_reflect.contains(top_sym)
+                                        }
+                                    })
+                                })
+                        } else {
+                            node_index_ref
+                                .get(&test.file_path)
+                                .is_some_and(|&nid| file_reaches_escaped_dyn_reflect[nid as usize])
+                                || per_test_provider_files[idx].iter().any(|prov| {
+                                    node_index_ref.get(prov).is_some_and(|&nid| {
+                                        file_reaches_escaped_dyn_reflect[nid as usize]
+                                    })
+                                })
+                        };
+                        if esc_hit {
+                            exec_reflect_reasons.push("call:reflect.dynamic_call".to_owned());
+                        }
+                    }
+                }
+                if tf_base.is_none() && dep_bits.is_none() && exec_reflect_reasons.is_empty() {
                     return;
                 }
                 if dep_bits.is_none()
+                    && exec_reflect_reasons.is_empty()
                     && !matches!(slot, CacheSafety::TaintedAlwaysRun { .. })
                     && let Some(base_reasons) = tf_base
                 {
@@ -3148,18 +3595,25 @@ impl DependencyGraph {
                     return;
                 }
                 let mut reasons: Vec<String> = Vec::with_capacity(
-                    tf_base.map_or(0, Vec::len) + dep_bits.map_or(0, |b| b.words.len() * 2) + 2,
+                    tf_base.map_or(0, Vec::len)
+                        + dep_bits.map_or(0, |b| b.words.len() * 2)
+                        + exec_reflect_reasons.len()
+                        + 2,
                 );
                 if let Some(base_reasons) = tf_base {
                     reasons.extend(base_reasons.iter().cloned());
                 }
                 if let Some(bits) = dep_bits {
                     for bit in bits.iter_ones() {
-                        if !(has_verified_trace && taint_vocab_audited[bit]) {
-                            reasons.push(taint_vocab[bit].clone());
+                        if (has_verified_trace && taint_vocab_audited[bit])
+                            || (prune_static_reflect && taint_vocab_reflect[bit])
+                        {
+                            continue;
                         }
+                        reasons.push(taint_vocab[bit].clone());
                     }
                 }
+                reasons.extend(exec_reflect_reasons);
                 if reasons.is_empty() {
                     return;
                 }
@@ -3173,6 +3627,22 @@ impl DependencyGraph {
         graph.timings.graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
         graph.timings.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         graph
+    }
+
+    /// Collect merged 1-based inclusive `(start_line, end_line)` spans for every repository
+    /// `rel_path::top_sym` whose static `:reflect.` taints have exact statement-line coverage,
+    /// forwarded to PEP 669 tracers for targeted local `LINE` instrumentation.
+    #[must_use]
+    pub fn collect_reflect_symbol_lines(&self) -> BTreeMap<String, Vec<(u32, u32)>> {
+        let mut out = BTreeMap::new();
+        for (rel, py) in &self.py_files {
+            for (sym, spans) in &py.symbol_reflect_lines {
+                if !spans.is_empty() {
+                    out.insert(format!("{rel}::{sym}"), spans.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Compute the full transitive forward closure for any file (returning each reachable file
@@ -3984,6 +4454,11 @@ impl DependencyGraph {
                     intern(r);
                 }
             }
+            for rs in p.conditional_symbol_taint_reasons.values() {
+                for r in rs {
+                    intern(r);
+                }
+            }
         }
         let num_bits = vocab.len();
         if num_bits == 0 {
@@ -4002,7 +4477,10 @@ impl DependencyGraph {
                 continue;
             };
             let has_mod = !p.module_taint_reasons.is_empty();
-            let has_sym = p.symbols.values().any(|s| !s.taint_reasons.is_empty());
+            let has_sym = p.symbols.values().any(|s| !s.taint_reasons.is_empty())
+                || p.conditional_symbol_taint_reasons
+                    .values()
+                    .any(|rs| !rs.is_empty());
             if !has_mod && !has_sym {
                 continue;
             }
@@ -4024,25 +4502,39 @@ impl DependencyGraph {
                 }
                 sym_map.insert(sym_name.as_str(), sb);
             }
-            let pre_bits = if p.parse_fallback || p.defines_module_getattr {
-                all_bits.clone()
-            } else {
-                let mut pb = mod_bits.clone();
-                if !sym_map.is_empty() {
-                    let seeds: BTreeSet<String> = p
-                        .eager_taint_referenced_names
-                        .iter()
-                        .filter(|pref| p.symbols.contains_key(*pref))
-                        .cloned()
-                        .collect();
-                    for sym in p.intra_taint_symbol_deps(&seeds) {
-                        if let Some(sb) = sym_map.get(sym.as_str()) {
-                            pb.or_assign(sb);
+            for (sym_name, rs) in &p.conditional_symbol_taint_reasons {
+                if rs.is_empty() {
+                    continue;
+                }
+                let sb = sym_map
+                    .entry(sym_name.as_str())
+                    .or_insert_with(|| DenseBitSet::new(num_bits));
+                for r in rs {
+                    let id = vocab_index[r];
+                    sb.set(id);
+                    all_bits.set(id);
+                }
+            }
+            let pre_bits =
+                if p.parse_fallback || p.defines_module_getattr || p.uses_unresolved_namespace {
+                    all_bits.clone()
+                } else {
+                    let mut pb = mod_bits.clone();
+                    if !sym_map.is_empty() {
+                        let seeds: BTreeSet<String> = p
+                            .eager_taint_referenced_names
+                            .iter()
+                            .filter(|pref| p.symbols.contains_key(*pref))
+                            .cloned()
+                            .collect();
+                        for sym in p.intra_taint_symbol_deps(&seeds) {
+                            if let Some(sb) = sym_map.get(sym.as_str()) {
+                                pb.or_assign(sb);
+                            }
                         }
                     }
-                }
-                pb
-            };
+                    pb
+                };
             if !mod_bits.is_empty() {
                 node_mod_taints[nid] = Some(mod_bits);
             }
@@ -4289,12 +4781,25 @@ impl DependencyGraph {
         };
 
         // 5. Deduplicate tests with identical taint inputs within each candidate test file,
-        //    evaluate unique signatures in parallel with reusable scratch state, and scatter back.
+        //    collapsing distinct `root_sym` names whose exact 1-hop local taints and filtered
+        //    outgoing edges into taint-capable nodes are identical (exact because intra-file
+        //    reachability distributes over set union even across cycles), evaluate unique
+        //    signatures in parallel with reusable scratch state, and scatter back.
+        #[derive(Hash, PartialEq, Eq)]
+        enum RootSig<'a> {
+            Collapsed,
+            Projected {
+                local_words: Vec<u64>,
+                out_edges: Vec<(u32, SymbolFilter)>,
+            },
+            Named(&'a str),
+        }
+
         #[derive(Hash, PartialEq, Eq)]
         struct TestTaintSig<'a> {
             file_id: u32,
             class_name: Option<&'a str>,
-            root_sym: &'a str,
+            root: RootSig<'a>,
             active_fx: &'a BTreeSet<String>,
             prov_files: &'a BTreeSet<String>,
             fx_targets: &'a [(String, SymbolFilter)],
@@ -4310,18 +4815,91 @@ impl DependencyGraph {
             if !candidate_test_flags[file_id as usize] {
                 continue;
             }
-            let collapse_root = memo.node_py[file_id as usize].is_none_or(|p| {
+            let fid = file_id as usize;
+            let collapse_root = memo.node_py[fid].is_none_or(|p| {
                 p.parse_fallback || p.defines_module_getattr || p.uses_unresolved_namespace
             });
-            let root_sym = if collapse_root {
-                ""
+            let root = if collapse_root {
+                RootSig::Collapsed
+            } else if let Some(tf_p) = memo.node_py[fid] {
+                let rsym = test.class_name.as_deref().unwrap_or(&test.symbol_name);
+                if tf_p.symbols.contains_key(rsym) {
+                    let reach = tf_p.intra_taint_symbol_deps_borrowed(std::iter::once(rsym));
+                    let mut local_bits = DenseBitSet::new(memo.num_bits);
+                    if let Some(ref sym_map) = memo.node_sym_taints[fid] {
+                        for &sym in &reach {
+                            if let Some(sb) = sym_map.get(sym) {
+                                local_bits.or_assign(sb);
+                            }
+                        }
+                    }
+                    let mut out_edges: Vec<(u32, SymbolFilter)> = Vec::new();
+                    for edge in &self.fwd_adj[fid] {
+                        let nid = edge.next_id as usize;
+                        if !memo.can_affect_taint[nid] {
+                            continue;
+                        }
+                        let Some(ref imp_symbols) = edge.non_fixture_symbols else {
+                            continue;
+                        };
+                        if let Some(ref caller_syms) = edge.non_fixture_caller_symbols
+                            && !caller_syms.is_empty()
+                            && !caller_syms.iter().any(|s| reach.contains(s.as_str()))
+                        {
+                            continue;
+                        }
+                        let next_meta = &self.node_meta[nid];
+                        let nf = if let SymbolFilter::Named(imported_names) = imp_symbols
+                            && edge.non_fixture_caller_symbols.is_none()
+                            && !imported_names.is_empty()
+                            && edge.taint_pure_import_kinds
+                            && next_meta.is_py
+                            && !next_meta.parse_fallback
+                            && let Some(next_p) = memo.node_py[nid]
+                            && imported_names
+                                .iter()
+                                .all(|nm| next_p.symbols.contains_key(nm))
+                            && imported_names.iter().all(|nm| {
+                                edge.local_names_for(nm).iter().all(|ln| {
+                                    matches!(
+                                        tf_p.symbols.get(*ln).map(|d| d.kind),
+                                        Some(SymbolKind::ImportedName)
+                                    )
+                                })
+                            }) {
+                            let used: BTreeSet<String> = imported_names
+                                .iter()
+                                .filter(|nm| {
+                                    edge.local_names_for(nm)
+                                        .iter()
+                                        .any(|ln| reach.contains(*ln))
+                                })
+                                .cloned()
+                                .collect();
+                            if used.is_empty() {
+                                SymbolFilter::PreambleOnly
+                            } else {
+                                SymbolFilter::Named(used)
+                            }
+                        } else {
+                            imp_symbols.clone()
+                        };
+                        out_edges.push((edge.next_id, nf));
+                    }
+                    RootSig::Projected {
+                        local_words: local_bits.words,
+                        out_edges,
+                    }
+                } else {
+                    RootSig::Named(rsym)
+                }
             } else {
-                test.class_name.as_deref().unwrap_or(&test.symbol_name)
+                RootSig::Collapsed
             };
             let sig = TestTaintSig {
                 file_id,
                 class_name: test.class_name.as_deref(),
-                root_sym,
+                root,
                 active_fx: &per_test_active_fixtures[idx],
                 prov_files: &per_test_provider_files[idx],
                 fx_targets: &per_test_fixture_targets[idx],
@@ -4383,6 +4961,7 @@ impl DependencyGraph {
         &self,
         nid: usize,
         sym_filter: &SymbolFilter,
+        active_syms: &ActiveSyms<'_>,
         memo: &StaticTaintMemo<'_>,
         out: &mut DenseBitSet,
     ) {
@@ -4402,34 +4981,26 @@ impl DependencyGraph {
                     out.or_assign(pre);
                 }
             }
-            SymbolFilter::Named(names) => {
-                let Some(p) = memo.node_py[nid] else {
-                    return;
-                };
-                if p.parse_fallback
-                    || p.defines_module_getattr
-                    || !names.iter().all(|nm| p.symbols.contains_key(nm))
-                {
-                    out.or_assign(all_bits);
-                } else {
+            SymbolFilter::Named(_) => match active_syms {
+                ActiveSyms::Unrestricted | ActiveSyms::AllDefined(_) => out.or_assign(all_bits),
+                ActiveSyms::Empty => {
+                    if let Some(ref mod_bits) = memo.node_mod_taints[nid] {
+                        out.or_assign(mod_bits);
+                    }
+                }
+                ActiveSyms::Subset(reach) => {
                     if let Some(ref mod_bits) = memo.node_mod_taints[nid] {
                         out.or_assign(mod_bits);
                     }
                     if let Some(ref sym_map) = memo.node_sym_taints[nid] {
-                        let mut seeds = names.clone();
-                        for pref in &p.eager_taint_referenced_names {
-                            if p.symbols.contains_key(pref) {
-                                seeds.insert(pref.clone());
-                            }
-                        }
-                        for sym in p.intra_taint_symbol_deps(&seeds) {
-                            if let Some(sb) = sym_map.get(sym.as_str()) {
+                        for &sym in reach {
+                            if let Some(sb) = sym_map.get(sym) {
                                 out.or_assign(sb);
                             }
                         }
                     }
                 }
-            }
+            },
         }
     }
 
@@ -4497,12 +5068,16 @@ impl DependencyGraph {
             SymbolFilter::All => resolve_slot(&memo.exact_all[state], false, out),
             SymbolFilter::PreambleOnly => resolve_slot(&memo.exact_preamble[state], true, out),
             SymbolFilter::Named(names) => {
-                if let Some(p) = memo.node_py[i]
-                    && (p.parse_fallback
+                if let Some(p) = memo.node_py[i] {
+                    if p.parse_fallback
                         || p.defines_module_getattr
-                        || !names.iter().all(|nm| p.symbols.contains_key(nm)))
-                {
-                    return resolve_slot(&memo.exact_all[state], false, out);
+                        || !names.iter().all(|nm| p.symbols.contains_key(nm))
+                    {
+                        return resolve_slot(&memo.exact_all[state], false, out);
+                    }
+                    if p.uses_unresolved_namespace {
+                        return resolve_slot(&memo.exact_preamble[state], true, out);
+                    }
                 }
                 if let Some(all_bits) = memo.exact_all[state].get() {
                     if all_bits.is_subset_of(out) {
@@ -4736,20 +5311,19 @@ impl DependencyGraph {
             if memo.upper_bits[(cid << 1) | usize::from(eff_restricted)].is_subset_of(out) {
                 continue;
             }
-            self.add_node_filter_taints(cid, &curr_filter, memo, out);
-            if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
-                break;
-            }
             let meta = &self.node_meta[cid];
             let edges = &self.fwd_adj[cid];
-            if edges.is_empty() {
-                continue;
-            }
             let curr_parsed = if !meta.is_hub && meta.is_py {
                 memo.node_py[cid]
             } else {
                 None
             };
+            let need_taints = memo.node_all_sym_taints[cid]
+                .as_ref()
+                .is_some_and(|all_bits| !all_bits.is_subset_of(out));
+            if !need_taints && edges.is_empty() {
+                continue;
+            }
             let active_caller_syms: ActiveSyms<'_> = match (&curr_filter, curr_parsed) {
                 (SymbolFilter::Named(s), Some(p))
                     if !p.parse_fallback && !p.defines_module_getattr =>
@@ -4757,18 +5331,19 @@ impl DependencyGraph {
                     if s.iter().all(|name| p.symbols.contains_key(name)) {
                         if p.uses_unresolved_namespace {
                             ActiveSyms::AllDefined(&p.symbols)
+                        } else if s.is_empty()
+                            && !p
+                                .eager_taint_referenced_names
+                                .iter()
+                                .any(|pref| p.symbols.contains_key(pref))
+                        {
+                            ActiveSyms::Empty
                         } else {
-                            let mut seeds = s.clone();
-                            for pref in &p.eager_taint_referenced_names {
-                                if p.symbols.contains_key(pref) {
-                                    seeds.insert(pref.clone());
-                                }
-                            }
-                            if seeds.is_empty() {
-                                ActiveSyms::Empty
-                            } else {
-                                ActiveSyms::Subset(p.intra_taint_symbol_deps(&seeds))
-                            }
+                            ActiveSyms::Subset(p.intra_taint_symbol_deps_borrowed(
+                                s.iter().map(String::as_str).chain(
+                                    p.eager_taint_referenced_names.iter().map(String::as_str),
+                                ),
+                            ))
                         }
                     } else {
                         ActiveSyms::Unrestricted
@@ -4779,22 +5354,29 @@ impl DependencyGraph {
                 {
                     if p.uses_unresolved_namespace {
                         ActiveSyms::AllDefined(&p.symbols)
-                    } else {
-                        let seeds: BTreeSet<String> = p
-                            .eager_taint_referenced_names
+                    } else if !edges.is_empty()
+                        && p.eager_taint_referenced_names
                             .iter()
-                            .filter(|pref| p.symbols.contains_key(*pref))
-                            .cloned()
-                            .collect();
-                        if seeds.is_empty() {
-                            ActiveSyms::Empty
-                        } else {
-                            ActiveSyms::Subset(p.intra_taint_symbol_deps(&seeds))
-                        }
+                            .any(|pref| p.symbols.contains_key(pref))
+                    {
+                        ActiveSyms::Subset(p.intra_taint_symbol_deps_borrowed(
+                            p.eager_taint_referenced_names.iter().map(String::as_str),
+                        ))
+                    } else {
+                        ActiveSyms::Empty
                     }
                 }
                 _ => ActiveSyms::Unrestricted,
             };
+            if need_taints {
+                self.add_node_filter_taints(cid, &curr_filter, &active_caller_syms, memo, out);
+                if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
+                    break;
+                }
+            }
+            if edges.is_empty() {
+                continue;
+            }
 
             for edge in edges {
                 if restricted && !meta.is_hub && !edge.allows_restricted {
@@ -5820,11 +6402,14 @@ impl DependencyGraph {
                             }
                         }
                         if self.py_files.contains_key(changed)
-                            && !self.potential_source_introspection_test_files.is_empty()
+                            && (!self.potential_source_introspection_test_files.is_empty()
+                                || !self.unresolved_namespace_test_files.is_empty())
                             && !dyn_info.test_to_importers.is_empty()
                         {
                             for (tf, importers) in &dyn_info.test_to_importers {
-                                if self.potential_source_introspection_test_files.contains(tf) {
+                                if self.potential_source_introspection_test_files.contains(tf)
+                                    || self.unresolved_namespace_test_files.contains_key(tf)
+                                {
                                     dynamic_source_mods.extend(importers.iter().cloned());
                                     impacted_map.entry(tf.clone()).or_default().insert(
                                         format_dynamic_import_reason(
@@ -7539,6 +8124,406 @@ fn resolve_sibling_bare_module(
 }
 
 /// Resolve an import into `(target_file, SymbolFilter)` pairs across all candidate paths
+/// Propagate exported `reflective_returning_symbols` (e.g. `def get_reader(m, k): return getattr(m, k)`)
+/// across cross-module imports, re-exports, and forwarding helpers, marking callers that invoke or
+/// escape the returned attribute lookup with `uses_unresolvable_asset_io` and `call:reflect.dynamic_call`
+/// (with exact per-symbol line spans for PEP 669 targeted `LINE` tracing).
+fn propagate_cross_module_reflective_returning(
+    py_files: &mut BTreeMap<String, ParsedPyFile>,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
+    path_to_module: &BTreeMap<String, String>,
+) {
+    if !py_files
+        .values()
+        .any(|p| !p.reflective_returning_symbols.is_empty())
+    {
+        return;
+    }
+
+    let mut refl_exports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (rel, p) in py_files.iter() {
+        if !p.reflective_returning_symbols.is_empty() {
+            refl_exports.insert(rel.clone(), p.reflective_returning_symbols.clone());
+        }
+    }
+
+    let resolve_mod_paths = |caller_rel: &str,
+                             level: usize,
+                             mod_name: &str,
+                             files: &BTreeMap<String, ParsedPyFile>|
+     -> Vec<String> {
+        if let Some(paths) = module_to_all_paths.get(mod_name) {
+            return paths.clone();
+        }
+        if level == 0
+            && let Some(sib) = resolve_sibling_bare_module(caller_rel, mod_name, files)
+        {
+            return vec![sib];
+        }
+        Vec::new()
+    };
+
+    let resolve_callee_step = |cur_rel: &str,
+                               callee: &str,
+                               allow_local: bool,
+                               files: &BTreeMap<String, ParsedPyFile>,
+                               out: &mut Vec<(String, String)>| {
+        let Some(p) = files.get(cur_rel) else {
+            return;
+        };
+        let current_mod = path_to_module
+            .get(cur_rel)
+            .map(String::as_str)
+            .unwrap_or("");
+        let is_pkg_init = cur_rel.ends_with("/__init__.py") || cur_rel == "__init__.py";
+        let (head, tail) = match callee.split_once('.') {
+            Some((h, t)) => (h, Some(t)),
+            None => (callee, None),
+        };
+
+        // Direct dotted module prefix (`helpers.get_reader`, `pkg.helpers.Cls.get_reader`)
+        // on the originating caller expression.
+        if allow_local {
+            let parts: Vec<&str> = callee.split('.').collect();
+            for split in (1..parts.len()).rev() {
+                let mod_cand = parts[..split].join(".");
+                let sym_cand = parts[split..].join(".");
+                for path in resolve_mod_paths(cur_rel, 0, &mod_cand, files) {
+                    out.push((path, sym_cand.clone()));
+                }
+            }
+        }
+
+        // Import bindings (whole-module imports with/without alias, `from ... import`,
+        // relative imports, and wildcard imports).
+        for imp in &p.imports {
+            if !allow_local && imp.is_local {
+                continue;
+            }
+            if imp.is_whole_module {
+                for mod_name in &imp.names {
+                    let bound_names: Vec<&str> = match imp.aliases.get(mod_name) {
+                        Some(alias_list) if !alias_list.is_empty() => {
+                            alias_list.iter().map(String::as_str).collect()
+                        }
+                        _ => vec![mod_name.as_str()],
+                    };
+                    for bound in bound_names {
+                        if let Some(rest) =
+                            callee.strip_prefix(bound).and_then(|s| s.strip_prefix('.'))
+                        {
+                            for path in resolve_mod_paths(cur_rel, 0, mod_name, files) {
+                                out.push((path, rest.to_owned()));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let base_mod = if imp.level > 0 {
+                resolve_relative_module(current_mod, is_pkg_init, imp.level, imp.module.as_deref())
+            } else {
+                imp.module.clone()
+            };
+            if let Some(ref base) = base_mod {
+                for orig in &imp.names {
+                    if orig == "*" {
+                        for path in resolve_mod_paths(cur_rel, imp.level, base, files) {
+                            out.push((path, callee.to_owned()));
+                        }
+                        continue;
+                    }
+                    let matched_alias = imp
+                        .aliases
+                        .get(orig)
+                        .map(|alias_list| alias_list.iter().any(|a| a == head))
+                        .unwrap_or(orig == head);
+                    if !matched_alias {
+                        continue;
+                    }
+                    let sub_mod = format!("{base}.{orig}");
+                    let sub_paths = resolve_mod_paths(cur_rel, imp.level, &sub_mod, files);
+                    if !sub_paths.is_empty()
+                        && let Some(t) = tail
+                    {
+                        for path in sub_paths {
+                            out.push((path, t.to_owned()));
+                        }
+                    }
+                    let sym_name = match tail {
+                        Some(t) => format!("{orig}.{t}"),
+                        None => orig.clone(),
+                    };
+                    for path in resolve_mod_paths(cur_rel, imp.level, base, files) {
+                        out.push((path, sym_name.clone()));
+                    }
+                }
+            }
+        }
+    };
+
+    let resolve_callee_targets = |caller_rel: &str,
+                                  callee: &str,
+                                  files: &BTreeMap<String, ParsedPyFile>|
+     -> Vec<(String, String)> {
+        let mut initial = Vec::new();
+        resolve_callee_step(caller_rel, callee, true, files, &mut initial);
+        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut worklist: Vec<(String, String)> = Vec::new();
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for item in initial {
+            if visited.insert(item.clone()) {
+                worklist.push(item);
+            }
+        }
+        let mut hop_buf = Vec::new();
+        while let Some((cur_rel, cur_sym)) = worklist.pop() {
+            hop_buf.clear();
+            resolve_callee_step(&cur_rel, &cur_sym, false, files, &mut hop_buf);
+            for next in hop_buf.drain(..) {
+                if visited.insert(next.clone()) {
+                    worklist.push(next);
+                }
+            }
+            targets.push((cur_rel, cur_sym));
+        }
+        targets
+    };
+
+    // Fixed-point over direct re-exports (`from helpers import get_reader [as gr]`) and
+    // forwarding helpers (`def wrap(m, k): return get_reader(m, k)`).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut additions: Vec<(String, String)> = Vec::new();
+        for (rel, p) in py_files.iter() {
+            let current_mod = path_to_module.get(rel).map(String::as_str).unwrap_or("");
+            let is_pkg_init = rel.ends_with("/__init__.py") || rel == "__init__.py";
+            for imp in &p.imports {
+                if imp.is_local {
+                    continue;
+                }
+                let base_mod = if imp.level > 0 {
+                    resolve_relative_module(
+                        current_mod,
+                        is_pkg_init,
+                        imp.level,
+                        imp.module.as_deref(),
+                    )
+                } else {
+                    imp.module.clone()
+                };
+                let Some(ref base) = base_mod else {
+                    continue;
+                };
+                for path in resolve_mod_paths(rel, imp.level, base, py_files) {
+                    let Some(tgt_syms) = refl_exports.get(&path) else {
+                        continue;
+                    };
+                    for orig in &imp.names {
+                        if orig == "*" {
+                            for s in tgt_syms {
+                                if !refl_exports.get(rel).is_some_and(|e| e.contains(s)) {
+                                    additions.push((rel.clone(), s.clone()));
+                                }
+                            }
+                            continue;
+                        }
+                        let bound_names: Vec<&str> = match imp.aliases.get(orig) {
+                            Some(alias_list) if !alias_list.is_empty() => {
+                                alias_list.iter().map(String::as_str).collect()
+                            }
+                            _ => vec![orig.as_str()],
+                        };
+                        let orig_prefix = format!("{orig}.");
+                        for s in tgt_syms {
+                            let rem = if s == orig {
+                                Some("")
+                            } else {
+                                s.strip_prefix(&orig_prefix)
+                            };
+                            if let Some(rest) = rem {
+                                for b in &bound_names {
+                                    let exported = if rest.is_empty() {
+                                        (*b).to_owned()
+                                    } else {
+                                        format!("{b}.{rest}")
+                                    };
+                                    if !refl_exports.get(rel).is_some_and(|e| e.contains(&exported))
+                                    {
+                                        additions.push((rel.clone(), exported));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (sym, fwds) in &p.forwarded_return_callees {
+                if refl_exports.get(rel).is_some_and(|e| e.contains(sym)) {
+                    continue;
+                }
+                let hits = fwds.iter().any(|callee| {
+                    resolve_callee_targets(rel, callee, py_files)
+                        .iter()
+                        .any(|(tp, ts)| refl_exports.get(tp).is_some_and(|e| e.contains(ts)))
+                });
+                if hits {
+                    additions.push((rel.clone(), sym.clone()));
+                }
+            }
+        }
+        for (rel, sym) in additions {
+            if refl_exports.entry(rel).or_default().insert(sym) {
+                changed = true;
+            }
+        }
+    }
+
+    let any_bare_os_in_repo = py_files.values().any(|p| p.has_bare_os_escape);
+    type CallerHit = (String, Option<String>, u32, u32);
+    let mut caller_hits: Vec<(String, Vec<CallerHit>)> = Vec::new();
+    let mut gated_hits: Vec<(String, Vec<Option<String>>)> = Vec::new();
+    for (rel, p) in py_files.iter() {
+        if p.invoked_return_callees.is_empty() {
+            continue;
+        }
+        let mut hits = Vec::new();
+        let mut ghits = Vec::new();
+        for (callee, sym, sline, eline, requires_bare_os) in &p.invoked_return_callees {
+            if *requires_bare_os && !any_bare_os_in_repo {
+                continue;
+            }
+            let matched = resolve_callee_targets(rel, callee, py_files)
+                .iter()
+                .any(|(tp, ts)| refl_exports.get(tp).is_some_and(|e| e.contains(ts)));
+            if matched {
+                if *requires_bare_os && !p.has_bare_os_escape {
+                    ghits.push(sym.clone());
+                } else {
+                    hits.push((callee.clone(), sym.clone(), *sline, *eline));
+                }
+            }
+        }
+        if !hits.is_empty() {
+            caller_hits.push((rel.clone(), hits));
+        }
+        if !ghits.is_empty() {
+            gated_hits.push((rel.clone(), ghits));
+        }
+    }
+    for (rel, syms) in gated_hits {
+        if let Some(p) = py_files.get_mut(&rel) {
+            for sym_opt in syms {
+                if let Some(sym) = sym_opt {
+                    p.symbol_escaped_dyn_reflect.insert(sym);
+                } else {
+                    p.module_escaped_dyn_reflect = true;
+                }
+            }
+        }
+    }
+
+    let dyn_tag = "call:reflect.dynamic_call";
+    for (rel, hits) in caller_hits {
+        let Some(p) = py_files.get_mut(&rel) else {
+            continue;
+        };
+        p.uses_unresolvable_asset_io = true;
+        let mut mod_tainted = false;
+        let mut tainted_syms: BTreeSet<String> = BTreeSet::new();
+        for (callee, sym_opt, sline, eline) in hits {
+            let reason = format!("reflected_io:cross_module_helper({callee})");
+            if !p.dynamic_import_reasons.contains(&reason) {
+                p.dynamic_import_reasons.push(reason);
+            }
+            if let Some(sym) = sym_opt {
+                tainted_syms.insert(sym.clone());
+                if let Some(sdef) = p.symbols.get_mut(&sym) {
+                    if !sdef.taint_reasons.iter().any(|r| r == dyn_tag) {
+                        sdef.taint_reasons.push(dyn_tag.to_owned());
+                        sdef.taint_reasons.sort();
+                    }
+                } else {
+                    let entry = p
+                        .conditional_symbol_taint_reasons
+                        .entry(sym.clone())
+                        .or_default();
+                    if !entry.iter().any(|r| r == dyn_tag) {
+                        entry.push(dyn_tag.to_owned());
+                        entry.sort();
+                    }
+                }
+                if !p.symbol_reflect_lines_incomplete.contains(&sym) {
+                    let spans = p.symbol_reflect_lines.entry(sym).or_default();
+                    spans.push((sline, eline));
+                    let merged = crate::parser::merge_line_spans(std::mem::take(spans));
+                    *spans = merged;
+                }
+            } else {
+                mod_tainted = true;
+                if !p.module_taint_reasons.iter().any(|r| r == dyn_tag) {
+                    p.module_taint_reasons.push(dyn_tag.to_owned());
+                    p.module_taint_reasons.sort();
+                }
+            }
+        }
+        p.dynamic_import_reasons.sort();
+        // Propagate into TestNodes & FixtureDefs in the same file matching the tainted symbols
+        // (or all of them when tainted at module top level).
+        let reaches_tainted = |seeds: &BTreeSet<String>,
+                               p_syms: &BTreeMap<String, crate::parser::SymbolDef>|
+         -> bool {
+            let mut seen = seeds.clone();
+            let mut q: VecDeque<String> = seeds.iter().cloned().collect();
+            while let Some(cur) = q.pop_front() {
+                if tainted_syms.contains(&cur) {
+                    return true;
+                }
+                if let Some(sd) = p_syms.get(&cur) {
+                    for next in &sd.taint_referenced_names {
+                        if seen.insert(next.clone()) {
+                            q.push_back(next.clone());
+                        }
+                    }
+                }
+            }
+            false
+        };
+        let syms_snap = &p.symbols;
+        for t in &mut p.tests {
+            let root = t.class_name.as_deref().unwrap_or(&t.symbol_name).to_owned();
+            if (mod_tainted || reaches_tainted(&BTreeSet::from([root]), syms_snap))
+                && !t.taint_reasons.iter().any(|r| r == dyn_tag)
+            {
+                t.taint_reasons.push(dyn_tag.to_owned());
+                t.taint_reasons.sort();
+            }
+        }
+        for cls in &mut p.classes {
+            for t in &mut cls.candidate_tests {
+                let root = t.class_name.as_deref().unwrap_or(&t.symbol_name).to_owned();
+                if (mod_tainted || reaches_tainted(&BTreeSet::from([root]), syms_snap))
+                    && !t.taint_reasons.iter().any(|r| r == dyn_tag)
+                {
+                    t.taint_reasons.push(dyn_tag.to_owned());
+                    t.taint_reasons.sort();
+                }
+            }
+        }
+        for fx in &mut p.fixtures {
+            let mut seeds = fx.referenced_names.clone();
+            seeds.insert(fx.def_symbol_name().to_owned());
+            if (mod_tainted || reaches_tainted(&seeds, syms_snap))
+                && !fx.taint_reasons.iter().any(|r| r == dyn_tag)
+            {
+                fx.taint_reasons.push(dyn_tag.to_owned());
+                fx.taint_reasons.sort();
+            }
+        }
+    }
+}
+
 /// (preserving primary source-root resolution while wiring colliding shadowed paths fail-closed).
 fn resolve_import_targets_with_symbols(
     imp: &crate::parser::ImportRef,
@@ -7819,21 +8804,44 @@ fn resolve_explicit_module_ref(
             .unwrap_or_default();
     }
 
-    // Colon syntax: `pkg.mod:attr` or `pkg.mod:Cls.meth`
+    // Colon syntax: `pkg.mod:attr` or `pkg.mod:Cls.meth` (also resolves nested submodules
+    // such as `sys.modules["pkg"].submod.calc()` -> `pkg:submod.calc` -> `pkg/submod.py`).
     if let Some((mod_part, attr_part)) = s.split_once(':') {
         let mod_trimmed = mod_part.trim();
-        let top_attr = attr_part.trim().split('.').next().unwrap_or("");
+        let attr_trimmed = attr_part.trim();
+        let segs: Vec<&str> = attr_trimmed
+            .split('.')
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        let top_attr = segs.first().copied().unwrap_or("");
+        let mut out = Vec::new();
         if let Some(paths) = module_to_all_paths.get(mod_trimmed) {
-            return paths
-                .iter()
-                .map(|p| (p.clone(), filter_for_attr(p, top_attr)))
-                .collect();
-        }
-        if let Some(sib) = resolve_sibling_bare_module(rel, mod_trimmed, py_files) {
+            out.extend(
+                paths
+                    .iter()
+                    .map(|p| (p.clone(), filter_for_attr(p, top_attr))),
+            );
+        } else if let Some(sib) = resolve_sibling_bare_module(rel, mod_trimmed, py_files) {
             let f = filter_for_attr(&sib, top_attr);
-            return vec![(sib, f)];
+            out.push((sib, f));
         }
-        return Vec::new();
+        let mut sub_mod = mod_trimmed.to_owned();
+        for (idx, seg) in segs.iter().enumerate() {
+            sub_mod.push('.');
+            sub_mod.push_str(seg);
+            if let Some(sub_paths) = module_to_all_paths.get(&sub_mod) {
+                let next_attr = segs.get(idx + 1).copied().unwrap_or("");
+                for p in sub_paths {
+                    let filter = if next_attr.is_empty() {
+                        SymbolFilter::All
+                    } else {
+                        filter_for_attr(p, next_attr)
+                    };
+                    out.push((p.clone(), filter));
+                }
+            }
+        }
+        return out;
     }
 
     // Exact full module match (handles 1-segment `"wsgi"` and dotted `"app.ext"`).

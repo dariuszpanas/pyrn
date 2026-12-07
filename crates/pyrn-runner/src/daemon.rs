@@ -964,6 +964,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         extra_pytest_args: initial_worker_args,
         env_addopts_forwarded: true,
         capture_boot_trace: true,
+        reflect_symbol_lines: None,
         env_overrides: BTreeMap::new(),
         passthrough_stdout: false,
         host: "127.0.0.1".to_owned(),
@@ -1335,6 +1336,7 @@ async fn handle_daemon_connection(
                 report_outputs,
                 speculative_custom_files,
                 explicit_init_paths,
+                reflect_symbol_lines,
             } = *run_overrides;
 
             let mut rt = runtime.lock().await;
@@ -1390,6 +1392,7 @@ async fn handle_daemon_connection(
                 report_outputs,
                 speculative_custom_files,
                 explicit_init_paths,
+                reflect_symbol_lines,
             };
 
             match Box::pin(execute_daemon_run_locked(&mut rt, run_params)).await {
@@ -1537,6 +1540,7 @@ struct DaemonRunParams {
     report_outputs: Vec<String>,
     speculative_custom_files: Option<BTreeSet<String>>,
     explicit_init_paths: Option<BTreeSet<String>>,
+    reflect_symbol_lines: Option<BTreeMap<String, Vec<(u32, u32)>>>,
 }
 
 fn record_generated_coverage_outputs(
@@ -1933,6 +1937,7 @@ async fn execute_daemon_run_locked(
         rt.spawn_spec.cov_branch = cov_branch;
         rt.spawn_spec.passthrough_stdout = params.passthrough_stdout;
         rt.spawn_spec.env_overrides = req_env_overrides.clone();
+        rt.spawn_spec.reflect_symbol_lines = params.reflect_symbol_lines.clone();
 
         let needs_sqlite_template = rt.cfg.sqlite_template
             && crate::discovery::project_needs_django_sqlite_template(
@@ -2147,6 +2152,7 @@ async fn execute_daemon_run_locked(
         trace: params.trace,
         trace_granularity: params.trace_granularity,
         trace_symbols: params.trace_symbols,
+        reflect_symbol_lines: params.reflect_symbol_lines,
         cov_sysmon: effective_cov_sysmon,
         cov_branch,
         cov_append,
@@ -2169,6 +2175,7 @@ async fn execute_daemon_run_locked(
         })),
     };
 
+    rt.spawn_spec.reflect_symbol_lines = run_cfg.reflect_symbol_lines.clone();
     for w in &mut rt.pool {
         w.restarts = 0;
     }
@@ -2685,6 +2692,7 @@ async fn execute_via_daemon_inner(
                 .collect(),
             speculative_custom_files: cfg.speculative_custom_files.clone(),
             explicit_init_paths: cfg.explicit_init_paths.clone(),
+            reflect_symbol_lines: cfg.reflect_symbol_lines.clone(),
         }),
     })
     .await?;

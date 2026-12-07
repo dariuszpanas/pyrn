@@ -818,6 +818,7 @@ async fn graceful_shutdown_collects_worker_error_and_nonzero_exit() {
         extra_pytest_args: Vec::new(),
         env_addopts_forwarded: false,
         capture_boot_trace: false,
+        reflect_symbol_lines: None,
         env_overrides: BTreeMap::new(),
         passthrough_stdout: false,
         host: "127.0.0.1".to_owned(),

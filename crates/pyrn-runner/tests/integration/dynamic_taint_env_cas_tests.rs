@@ -782,8 +782,10 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
             "class _Box:\n",
             "    def get_value(self):\n",
             "        return 42\n",
-            "def test_benign_computed_getattr_caches():\n",
+            "def test_benign_computed_getattr_stays_uncached():\n",
             "    assert invoke(_Box(), 'get_' + 'value') == 42\n",
+            "def test_benign_literal_and_unexecuted_import_caches():\n",
+            "    assert getattr(_Box(), 'get_value')() == 42\n",
         ),
     );
 
@@ -808,10 +810,10 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
         .await
         .expect("cold run 1");
     assert_eq!(out1.report.exit_code, 0);
-    assert_eq!(out1.report.passed, 8);
+    assert_eq!(out1.report.passed, 9);
     assert_eq!(
         out1.cache_seeded, 2,
-        "only the benign computed getattr and plain ctypes import tests should be seeded into CAS, got {}",
+        "only the literal/unexecuted-import getattr and plain ctypes import tests should be seeded into CAS, got {}",
         out1.cache_seeded
     );
 
@@ -880,6 +882,7 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
         "::test_opaque_socket_getaddrinfo",
         "::test_user_socket_bind",
         "::test_ctypes_dlopen_tainted",
+        "::test_benign_computed_getattr_stays_uncached",
     ] {
         assert_eq!(
             outcome_of(uncached),
@@ -887,8 +890,16 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
             "{uncached} must remain uncached on warm run 2"
         );
     }
+    assert!(
+        trace_of("::test_benign_computed_getattr_stays_uncached")
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:reflect_line:pkg/dispatch.py::invoke"),
+        "executing computed getattr helper must emit dynamic:reflect_line taint, got {:?}",
+        trace_of("::test_benign_computed_getattr_stays_uncached").taint_reasons
+    );
     assert_eq!(
-        outcome_of("::test_benign_computed_getattr_caches"),
+        outcome_of("::test_benign_literal_and_unexecuted_import_caches"),
         TestOutcome::Cached
     );
     assert_eq!(
@@ -940,8 +951,25 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
     let benign_tr = parsed_trace
         .tests
         .iter()
-        .find(|t| t.nodeid.ends_with("::test_benign_computed_getattr_caches"))
+        .find(|t| {
+            t.nodeid
+                .ends_with("::test_benign_computed_getattr_stays_uncached")
+        })
         .expect("standalone benign trace");
+    assert!(
+        pyrn_core::is_verified_symbol_backend(&parsed_trace.monitoring_backend)
+            && !pyrn_core::is_verified_reflect_lines_backend(&parsed_trace.monitoring_backend),
+        "standalone trace without --pyrn-reflect-lines must emit +symbols only, got {:?}",
+        parsed_trace.monitoring_backend
+    );
+    assert!(
+        benign_tr
+            .executed_symbols
+            .iter()
+            .any(|s| s == "pkg/dispatch.py::invoke"),
+        "standalone trace must capture executed pkg/dispatch.py::invoke, got {:?}",
+        benign_tr.executed_symbols
+    );
     assert!(
         benign_tr.taint_reasons.is_empty(),
         "standalone tracer must keep benign getattr untainted, got {:?}",
@@ -1060,4 +1088,891 @@ async fn reflected_os_stat_on_parameter_receiver_never_serves_stale_cas_on_asset
         outcome(&out3, "::test_stat_escaped_stays_uncached"),
         TestOutcome::Failed
     );
+}
+
+#[tokio::test]
+async fn b2_targeted_reflect_lines_import_time_and_session_fixture_cas_soundness() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_text(&repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    write_text(&repo.join("VERSION"), "12");
+    write_text(&repo.join("pkg/__init__.py"), "");
+    write_text(
+        &repo.join("pkg/probe.py"),
+        concat!(
+            "import functools, os\n",
+            "def probe(fs, method):\n",
+            "    return getattr(fs, method)('VERSION').st_size\n",
+            "def via_partial():\n",
+            "    return functools.partial(os.stat, 'VERSION')().st_size\n",
+            "def via_map():\n",
+            "    return list(map(os.stat, ['VERSION']))[0].st_size\n",
+            "def branched(take, normpath_fn=None):\n",
+            "    if take:\n",
+            "        fn = normpath_fn or os.path.realpath\n",
+            "        return os.stat(fn('VERSION')).st_size\n",
+            "    return 2\n",
+            "class Helper:\n",
+            "    def safe(self):\n",
+            "        return 2\n",
+            "    def unsafe(self, fs, method):\n",
+            "        return getattr(fs, method)('VERSION').st_size\n",
+        ),
+    );
+    write_text(
+        &repo.join("pkg/eager_boot.py"),
+        "import os\nfrom pkg.probe import probe\nBOOT_SIZE = probe(os, 'stat')\n",
+    );
+    write_text(
+        &repo.join("tests/conftest.py"),
+        concat!(
+            "import os, pytest\n",
+            "from pkg.probe import probe\n",
+            "@pytest.fixture(scope='session')\n",
+            "def session_stat_size():\n",
+            "    return probe(os, 'stat')\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_probe_and_branches.py"),
+        concat!(
+            "import os\n",
+            "from pkg.probe import Helper, branched, probe, via_map, via_partial\n",
+            "def test_probe_computed_stat():\n",
+            "    assert probe(os, 'stat') == 2\n",
+            "def test_partial_stat():\n",
+            "    assert via_partial() == 2\n",
+            "def test_map_stat():\n",
+            "    assert via_map() == 2\n",
+            "def test_branch_untaken_caches():\n",
+            "    assert branched(False) == 2\n",
+            "def test_branch_taken_uncached():\n",
+            "    assert branched(True) == 2\n",
+            "def test_class_safe_method_caches():\n",
+            "    assert Helper().safe() == 2\n",
+            "def test_class_unsafe_method_uncached():\n",
+            "    assert Helper().unsafe(os, 'stat') == 2\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_sess_a.py"),
+        "def test_sess_first(session_stat_size):\n    assert session_stat_size == 2\n",
+    );
+    write_text(
+        &repo.join("tests/test_sess_b.py"),
+        "def test_sess_second_file(session_stat_size):\n    assert session_stat_size == 2\n",
+    );
+
+    let make_opts = || UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache.clone()),
+            trace_granularity: "test".to_owned(),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let outcome = |out: &pyrn_runner::UnifiedRunOutcome, suffix: &str| {
+        out.report
+            .results
+            .iter()
+            .find(|r| r.nodeid.ends_with(suffix))
+            .map(|r| r.outcome)
+            .unwrap_or_else(|| panic!("missing result for {suffix}"))
+    };
+
+    // Run 1: all 9 pass; ONLY the 2 untaken-line/safe-method tests are seeded into CAS.
+    let out1 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run1");
+    assert_eq!(out1.report.exit_code, 0, "{:?}", out1.report.results);
+    assert_eq!(out1.report.passed, 9);
+    assert_eq!(
+        out1.cache_seeded, 2,
+        "only untaken branch and safe class method should seed CAS, got {}",
+        out1.cache_seeded
+    );
+
+    // Run 2 (unchanged VERSION): untaken branch & safe method HIT CAS; all 7 reflective tests re-run.
+    let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run2");
+    assert_eq!(out2.report.exit_code, 0, "{:?}", out2.report.results);
+    assert_eq!(
+        outcome(&out2, "::test_branch_untaken_caches"),
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome(&out2, "::test_class_safe_method_caches"),
+        TestOutcome::Cached
+    );
+    for uncached in [
+        "::test_probe_computed_stat",
+        "::test_partial_stat",
+        "::test_map_stat",
+        "::test_branch_taken_uncached",
+        "::test_class_unsafe_method_uncached",
+        "::test_sess_first",
+        "::test_sess_second_file",
+    ] {
+        assert_eq!(
+            outcome(&out2, uncached),
+            TestOutcome::Passed,
+            "{uncached} must remain uncached on Run 2"
+        );
+    }
+
+    // Run 3 (VERSION edited from 2 bytes to 5 bytes): all 7 reflective tests must FAIL (zero stale hits!).
+    write_text(&repo.join("VERSION"), "12345");
+    let out3 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run3");
+    assert_ne!(out3.report.exit_code, 0);
+    for should_fail in [
+        "::test_probe_computed_stat",
+        "::test_partial_stat",
+        "::test_map_stat",
+        "::test_branch_taken_uncached",
+        "::test_class_unsafe_method_uncached",
+        "::test_sess_first",
+        "::test_sess_second_file",
+    ] {
+        assert_eq!(
+            outcome(&out3, should_fail),
+            TestOutcome::Failed,
+            "{should_fail} must re-run and fail when VERSION changes"
+        );
+    }
+    assert_eq!(
+        outcome(&out3, "::test_branch_untaken_caches"),
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome(&out3, "::test_class_safe_method_caches"),
+        TestOutcome::Cached
+    );
+
+    // Boot/import-time reflective call in a shared non-test module persists across worker units
+    // (even when `pkg.eager_boot` is already in `sys.modules` for `test_boot_b.py`).
+    let boot_repo = tmp.path().join("boot_repo");
+    let boot_cache = tmp.path().join("boot_cache");
+    write_text(&boot_repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    write_text(&boot_repo.join("VERSION"), "12");
+    write_text(&boot_repo.join("pkg/__init__.py"), "");
+    write_text(
+        &boot_repo.join("pkg/probe.py"),
+        "def probe(fs, method):\n    return getattr(fs, method)('VERSION').st_size\n",
+    );
+    write_text(
+        &boot_repo.join("pkg/eager_boot.py"),
+        "import os\nfrom pkg.probe import probe\nBOOT_SIZE = probe(os, 'stat')\n",
+    );
+    write_text(
+        &boot_repo.join("tests/test_boot_a.py"),
+        "import pkg.eager_boot\ndef test_boot_first():\n    assert pkg.eager_boot.BOOT_SIZE == 2\n",
+    );
+    write_text(
+        &boot_repo.join("tests/test_boot_b.py"),
+        "import pkg.eager_boot\ndef test_boot_second():\n    assert pkg.eager_boot.BOOT_SIZE == 2\n",
+    );
+    let make_boot_opts = || UnifiedRunOptions {
+        run: RunConfig {
+            project_root: boot_repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(boot_cache.clone()),
+            trace_granularity: "test".to_owned(),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let b1 = execute_unified_run_with_env(&make_boot_opts(), Some(&clean_env()))
+        .await
+        .expect("boot run1");
+    assert_eq!(b1.report.exit_code, 0);
+    assert_eq!(b1.cache_seeded, 0);
+    write_text(&boot_repo.join("VERSION"), "12345");
+    let b2 = execute_unified_run_with_env(&make_boot_opts(), Some(&clean_env()))
+        .await
+        .expect("boot run2");
+    assert_ne!(b2.report.exit_code, 0);
+    assert_eq!(outcome(&b2, "::test_boot_first"), TestOutcome::Failed);
+    assert_eq!(outcome(&b2, "::test_boot_second"), TestOutcome::Failed);
+}
+
+#[tokio::test]
+async fn pep578_sqlite3_connect_and_glob_glob2_track_assets_and_taint_external_paths() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let ext_db = tmp.path().join("external.sqlite");
+    write_text(&repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    write_text(&repo.join("VERSION"), "v1\n");
+
+    let init_db = |path: &Path, val: &str| {
+        let st = Command::new(&python)
+            .args([
+                "-c",
+                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE IF NOT EXISTS kv (v TEXT)'); c.execute('DELETE FROM kv'); c.execute('INSERT INTO kv VALUES (?)', (sys.argv[2],)); c.commit(); c.close()",
+                path.to_str().expect("utf8 db path"),
+                val,
+            ])
+            .status()
+            .expect("init sqlite db");
+        assert!(st.success());
+    };
+    let repo_db = repo.join("data.sqlite");
+    fs::create_dir_all(&repo).expect("create repo");
+    init_db(&repo_db, "alpha");
+    init_db(&ext_db, "ext1");
+
+    let ext_db_lit = ext_db.to_string_lossy().replace('\\', "\\\\");
+    write_text(
+        &repo.join("tests/test_sqlite_mem.py"),
+        concat!(
+            "import sqlite3\n",
+            "def test_memory_and_uri_cache():\n",
+            "    c1 = sqlite3.connect(':memory:')\n",
+            "    c2 = sqlite3.connect('file:pyrn_mem?mode=memory&cache=shared', uri=True)\n",
+            "    assert c1.execute('SELECT 1').fetchone() == (1,)\n",
+            "    assert c2.execute('SELECT 2').fetchone() == (2,)\n",
+            "    c1.close(); c2.close()\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_sqlite_repo.py"),
+        concat!(
+            "import sqlite3\n",
+            "def open_db(name):\n",
+            "    return sqlite3.connect(name)\n",
+            "def test_repo_db_caches_and_invalidates():\n",
+            "    c = open_db('data.sqlite')\n",
+            "    assert c.execute('SELECT v FROM kv').fetchone() == ('alpha',)\n",
+            "    c.close()\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_sqlite_ext.py"),
+        &format!(
+            "import sqlite3\ndef test_ext_db_stays_uncached():\n    c = sqlite3.connect('{ext_db_lit}')\n    assert c.execute('SELECT v FROM kv').fetchone() == ('ext1',)\n    c.close()\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_glob_repo.py"),
+        concat!(
+            "import glob\n",
+            "def find_it(pat):\n",
+            "    return glob.glob(pat)\n",
+            "def test_glob_non_wildcard_tracks_version():\n",
+            "    assert find_it('VERSION') == ['VERSION']\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_glob_tmp.py"),
+        concat!(
+            "import glob\n",
+            "def test_glob_tmp_root_dir_caches(tmp_path):\n",
+            "    (tmp_path / 'a.txt').write_text('ok', encoding='utf-8')\n",
+            "    assert glob.glob('*.txt', root_dir=tmp_path) == ['a.txt']\n",
+        ),
+    );
+
+    let make_opts = || UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache.clone()),
+            trace_granularity: "test".to_owned(),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let outcome = |out: &pyrn_runner::UnifiedRunOutcome, suffix: &str| {
+        out.report
+            .results
+            .iter()
+            .find(|r| r.nodeid.ends_with(suffix))
+            .map(|r| r.outcome)
+            .unwrap_or_else(|| panic!("missing result for {suffix}"))
+    };
+    fn trace_of<'a>(
+        out: &'a pyrn_runner::UnifiedRunOutcome,
+        suffix: &str,
+    ) -> &'a pyrn_core::DynamicTestTrace {
+        out.report
+            .traces
+            .iter()
+            .find(|t| t.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing trace for {suffix}"))
+    }
+
+    // Run 1: all 5 pass; 4 cacheable (:memory:, repo_db, glob non-wildcard, glob tmp root_dir),
+    // external sqlite DB emits dynamic:external_file_read and is NOT seeded.
+    let out1 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run1");
+    assert_eq!(out1.report.exit_code, 0, "{:?}", out1.report.results);
+    assert_eq!(out1.report.passed, 5);
+    assert!(
+        trace_of(&out1, "::test_repo_db_caches_and_invalidates")
+            .read_assets
+            .iter()
+            .any(|a| a == "data.sqlite"),
+        "sqlite3.connect must record data.sqlite in read_assets"
+    );
+    assert!(
+        trace_of(&out1, "::test_ext_db_stays_uncached")
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:external_file_read"),
+        "external sqlite3.connect must emit dynamic:external_file_read"
+    );
+    assert!(
+        trace_of(&out1, "::test_glob_non_wildcard_tracks_version")
+            .read_assets
+            .iter()
+            .any(|a| a == "VERSION"),
+        "glob.glob non-wildcard must record VERSION in read_assets"
+    );
+    assert!(
+        trace_of(&out1, "::test_glob_tmp_root_dir_caches")
+            .listed_dirs
+            .is_empty(),
+        "glob.glob with root_dir=tmp_path must not record repo-root listed_dirs"
+    );
+    assert_eq!(out1.cache_seeded, 4);
+
+    // Run 2 (unchanged): all 4 cacheable tests HIT CAS; external DB re-runs.
+    let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run2");
+    assert_eq!(out2.report.exit_code, 0);
+    for cached in [
+        "::test_memory_and_uri_cache",
+        "::test_repo_db_caches_and_invalidates",
+        "::test_glob_non_wildcard_tracks_version",
+        "::test_glob_tmp_root_dir_caches",
+    ] {
+        assert_eq!(outcome(&out2, cached), TestOutcome::Cached, "{cached}");
+    }
+    assert_eq!(
+        outcome(&out2, "::test_ext_db_stays_uncached"),
+        TestOutcome::Passed
+    );
+
+    // Run 3: mutate repo DB, external DB, and delete VERSION -> affected tests invalidate & fail.
+    init_db(&repo_db, "beta");
+    init_db(&ext_db, "ext2");
+    fs::remove_file(repo.join("VERSION")).expect("remove VERSION");
+    let out3 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run3");
+    assert_ne!(out3.report.exit_code, 0);
+    assert_eq!(
+        outcome(&out3, "::test_memory_and_uri_cache"),
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome(&out3, "::test_glob_tmp_root_dir_caches"),
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome(&out3, "::test_repo_db_caches_and_invalidates"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&out3, "::test_ext_db_stays_uncached"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&out3, "::test_glob_non_wildcard_tracks_version"),
+        TestOutcome::Failed
+    );
+
+    // Restore VERSION & repo_db and verify standalone pytest_pyrn_trace.py parity.
+    write_text(&repo.join("VERSION"), "v1\n");
+    init_db(&repo_db, "alpha");
+    let trace_out = tmp.path().join("standalone.json");
+    let py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    let st = Command::new(&python)
+        .current_dir(&repo)
+        .env("PYTHONPATH", &py_dir)
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            trace_out.to_str().expect("utf8 trace path"),
+            "tests/test_sqlite_repo.py",
+            "tests/test_glob_repo.py",
+        ])
+        .status()
+        .expect("standalone pytest");
+    assert!(st.success());
+    let parsed = serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+        &fs::read_to_string(&trace_out).expect("read standalone trace"),
+    )
+    .expect("parse standalone trace")
+    .into_expanded();
+    assert!(pyrn_core::is_verified_symbol_backend(
+        &parsed.monitoring_backend
+    ));
+    assert!(!pyrn_core::is_verified_reflect_lines_backend(
+        &parsed.monitoring_backend
+    ));
+    assert!(
+        parsed
+            .tests
+            .iter()
+            .find(|t| t.nodeid.ends_with("::test_repo_db_caches_and_invalidates"))
+            .expect("sqlite trace")
+            .read_assets
+            .iter()
+            .any(|a| a == "data.sqlite")
+    );
+    assert!(
+        parsed
+            .tests
+            .iter()
+            .find(|t| t
+                .nodeid
+                .ends_with("::test_glob_non_wildcard_tracks_version"))
+            .expect("glob trace")
+            .read_assets
+            .iter()
+            .any(|a| a == "VERSION")
+    );
+}
+
+#[tokio::test]
+async fn review_373_374_sqlite_uri_shared_fixtures_backend_sibling_and_cross_module_cas() {
+    let Some(python) = test_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache_dir = tmp.path().join("cas");
+    fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+    write_text(&repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    write_text(&repo.join("VERSION"), "v1\n");
+
+    let init_db = |db_path: &Path, val: &str| {
+        let status = Command::new(&python)
+            .args([
+                "-c",
+                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('create table if not exists t (v text)'); c.execute('delete from t'); c.execute('insert into t values (?)', (sys.argv[2],)); c.commit(); c.close()",
+                db_path.to_str().expect("utf8 db path"),
+                val,
+            ])
+            .status()
+            .expect("init sqlite db");
+        assert!(status.success());
+    };
+    let repo_db = repo.join("uri.sqlite");
+    init_db(&repo_db, "alpha");
+
+    // 1. SQLite URI edge cases (#373 #4): multi-mode=, percent-encoded query, #fragment.
+    let repo_db_uri = {
+        let p = repo_db.to_string_lossy().replace('\\', "/");
+        if p.starts_with('/') {
+            format!("file:{p}")
+        } else {
+            format!("file:/{p}")
+        }
+    };
+    write_text(
+        &repo.join("tests/test_uri_mem.py"),
+        &format!(
+            "import sqlite3\ndef test_last_mode_memory_caches():\n    con = sqlite3.connect(\"{repo_db_uri}?mode=ro&mode=memory\", uri=True)\n    con.execute('create table m(x int)')\n    con.execute('insert into m values (9)')\n    assert con.execute('select x from m').fetchone()[0] == 9\n    con.close()\n"
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_uri.py"),
+        r#"import pathlib, sqlite3
+
+def _read_uri(uri):
+    con = sqlite3.connect(uri, uri=True)
+    try:
+        return con.execute("select v from t").fetchone()[0]
+    finally:
+        con.close()
+
+def _db_uri_base():
+    p = pathlib.Path("uri.sqlite").resolve().as_posix()
+    return f"file:/{p}" if not p.startswith("/") else f"file:{p}"
+
+def test_multi_mode_ro():
+    assert _read_uri(f"{_db_uri_base()}?mode=memory&mode=ro") == "alpha"
+
+def test_multi_mode_rwc():
+    assert _read_uri(f"{_db_uri_base()}?mode=memory&mode=rwc") == "alpha"
+
+def test_pct_encoded_value():
+    assert _read_uri(f"{_db_uri_base()}?mode=memory&mode=r%6f") == "alpha"
+
+def test_pct_encoded_key():
+    assert _read_uri(f"{_db_uri_base()}?mode=memory&m%6fde=ro") == "alpha"
+
+def test_fragment_stripped():
+    assert _read_uri(f"{_db_uri_base()}#frag") == "alpha"
+
+def test_upper_mode_key():
+    assert _read_uri(f"{_db_uri_base()}?MODE=memory") == "alpha"
+
+def test_mixed_mode_key():
+    assert _read_uri(f"{_db_uri_base()}?Mode=memory") == "alpha"
+
+def test_ro_then_upper_mode_key():
+    assert _read_uri(f"{_db_uri_base()}?mode=ro&MODE=memory") == "alpha"
+
+def test_pct_upper_mode_key():
+    assert _read_uri(f"{_db_uri_base()}?m%4fde=memory") == "alpha"
+"#,
+    );
+
+    // 2. Shared session fixtures both reading VERSION and SHARED_FX_ENV (#373 #5):
+    //    test_2(fx2) must retain BOTH VERSION and SHARED_FX_ENV (and shared taint for fx_t2).
+    write_text(
+        &repo.join("tests/test_shared_fx.py"),
+        r#"import os, pytest
+
+@pytest.fixture(scope="session")
+def fx1():
+    _ = os.environ.get("SHARED_FX_ENV", "a")
+    return open("VERSION", "r", encoding="utf-8").read().strip()
+
+@pytest.fixture(scope="session")
+def fx2():
+    _ = os.environ.get("SHARED_FX_ENV", "a")
+    return open("VERSION", "r", encoding="utf-8").read().strip()
+
+def test_1_both(fx1, fx2):
+    assert fx1 == "v1" and fx2 == "v1"
+
+def test_2_second_only(fx2):
+    assert fx2 == "v1"
+"#,
+    );
+
+    // 3. Cross-module reflective helper & conditional top-level class (#374 #1, #2).
+    write_text(
+        &repo.join("helpers.py"),
+        "def get_reader(m, k):\n    return getattr(m, k)\n",
+    );
+    write_text(
+        &repo.join("cond_cls.py"),
+        "if True:\n    class Helper:\n        def unsafe(self, fs, m):\n            return getattr(fs, m)('VERSION').st_size\n        def safe(self):\n            return 1\n",
+    );
+    write_text(
+        &repo.join("tests/test_cross.py"),
+        "import os\nfrom helpers import get_reader\nfrom cond_cls import Helper\n\ndef test_cross_reflect():\n    fn = get_reader(os, 'stat')\n    assert fn('VERSION').st_size == 3\n\ndef test_cond_cls_unsafe():\n    assert Helper().unsafe(os, 'stat') == 3\n\ndef test_cond_cls_safe():\n    assert Helper().safe() == 1\n",
+    );
+
+    let run_cas = |trace_out: Option<PathBuf>| {
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(cache_dir.clone()),
+                trace: true,
+                trace_granularity: "test".to_owned(),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            trace_out,
+            ..UnifiedRunOptions::default()
+        };
+        async move {
+            execute_unified_run_with_env(&opts, Some(&clean_env()))
+                .await
+                .expect("execute_unified_run_with_env")
+        }
+    };
+    let outcome = |out: &pyrn_runner::UnifiedRunOutcome, suffix: &str| {
+        out.report
+            .results
+            .iter()
+            .find(|r| r.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing result {suffix}"))
+            .outcome
+    };
+
+    let out1 = run_cas(None).await;
+    assert_eq!(out1.report.exit_code, 0);
+    assert!(out1.report.trace_symbols_verified);
+    assert!(out1.report.trace_reflect_lines_verified);
+    for suffix in [
+        "::test_multi_mode_ro",
+        "::test_multi_mode_rwc",
+        "::test_pct_encoded_value",
+        "::test_pct_encoded_key",
+        "::test_fragment_stripped",
+        "::test_upper_mode_key",
+        "::test_mixed_mode_key",
+        "::test_ro_then_upper_mode_key",
+        "::test_pct_upper_mode_key",
+    ] {
+        let tr = out1
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing trace {suffix}"));
+        assert!(
+            tr.read_assets.iter().any(|a| a == "uri.sqlite"),
+            "{suffix} must record uri.sqlite, got {:?}",
+            tr.read_assets
+        );
+    }
+    let tr_mem = out1
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_last_mode_memory_caches"))
+        .expect("trace for test_last_mode_memory_caches");
+    assert!(
+        tr_mem.read_assets.is_empty(),
+        "mode=ro&mode=memory must not record uri.sqlite: {:?}",
+        tr_mem.read_assets
+    );
+    let tr_fx2 = out1
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_2_second_only"))
+        .expect("trace for test_2_second_only");
+    assert!(
+        tr_fx2.read_assets.iter().any(|a| a == "VERSION"),
+        "shared session fixture fx2 must retain VERSION: {:?}",
+        tr_fx2.read_assets
+    );
+    assert!(
+        tr_fx2
+            .env_vars_read
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case("SHARED_FX_ENV")),
+        "shared session fixture fx2 must retain SHARED_FX_ENV: {:?}",
+        tr_fx2.env_vars_read
+    );
+
+    // Run 2 (warm): pure/tracked tests cache, reflective ones re-run.
+    let out2 = run_cas(None).await;
+    assert_eq!(out2.report.exit_code, 0);
+    assert_eq!(outcome(&out2, "::test_multi_mode_ro"), TestOutcome::Cached);
+    assert_eq!(
+        outcome(&out2, "::test_last_mode_memory_caches"),
+        TestOutcome::Cached
+    );
+    assert_eq!(outcome(&out2, "::test_2_second_only"), TestOutcome::Cached);
+    assert_eq!(outcome(&out2, "::test_cond_cls_safe"), TestOutcome::Cached);
+    assert_eq!(outcome(&out2, "::test_cross_reflect"), TestOutcome::Passed);
+    assert_eq!(
+        outcome(&out2, "::test_cond_cls_unsafe"),
+        TestOutcome::Passed
+    );
+
+    // Run 3: mutate uri.sqlite and VERSION -> every URI reader, fx2, cross_reflect, and unsafe FAIL;
+    // mode=ro&mode=memory and cond_cls_safe stay CACHED.
+    init_db(&repo_db, "beta");
+    write_text(&repo.join("VERSION"), "v222\n");
+    let out3 = run_cas(None).await;
+    for suffix in [
+        "::test_multi_mode_ro",
+        "::test_multi_mode_rwc",
+        "::test_pct_encoded_value",
+        "::test_pct_encoded_key",
+        "::test_fragment_stripped",
+        "::test_upper_mode_key",
+        "::test_mixed_mode_key",
+        "::test_ro_then_upper_mode_key",
+        "::test_pct_upper_mode_key",
+        "::test_2_second_only",
+        "::test_cross_reflect",
+        "::test_cond_cls_unsafe",
+    ] {
+        assert_eq!(
+            outcome(&out3, suffix),
+            TestOutcome::Failed,
+            "{suffix} must re-run and fail after data mutation"
+        );
+    }
+    assert_eq!(
+        outcome(&out3, "::test_last_mode_memory_caches"),
+        TestOutcome::Cached
+    );
+    assert_eq!(outcome(&out3, "::test_cond_cls_safe"), TestOutcome::Cached);
+
+    // 4. Standalone pytest_pyrn_trace.py parity on SQLite URI bypasses & shared session fixtures.
+    init_db(&repo_db, "alpha");
+    write_text(&repo.join("VERSION"), "v1\n");
+    let st_trace = tmp.path().join("standalone_373.json");
+    let py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    let st = Command::new(&python)
+        .current_dir(&repo)
+        .env("PYTHONPATH", &py_dir)
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            st_trace.to_str().expect("utf8 path"),
+            "tests/test_uri.py",
+            "tests/test_shared_fx.py",
+        ])
+        .status()
+        .expect("standalone pytest");
+    assert!(st.success());
+    let parsed = serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+        &fs::read_to_string(&st_trace).expect("read trace"),
+    )
+    .expect("parse trace")
+    .into_expanded();
+    for suffix in [
+        "::test_multi_mode_ro",
+        "::test_pct_encoded_value",
+        "::test_pct_encoded_key",
+        "::test_fragment_stripped",
+        "::test_upper_mode_key",
+        "::test_ro_then_upper_mode_key",
+        "::test_pct_upper_mode_key",
+    ] {
+        assert!(
+            parsed
+                .tests
+                .iter()
+                .find(|t| t.nodeid.ends_with(suffix))
+                .expect("trace")
+                .read_assets
+                .iter()
+                .any(|a| a == "uri.sqlite"),
+            "standalone tracer missed uri.sqlite for {suffix}"
+        );
+    }
+    assert!(
+        parsed
+            .tests
+            .iter()
+            .find(|t| t.nodeid.ends_with("::test_2_second_only"))
+            .expect("fx2 trace")
+            .read_assets
+            .iter()
+            .any(|a| a == "VERSION"),
+        "standalone tracer dropped shared VERSION in fx2"
+    );
+
+    // 5. Non-CAS traced run without `reflect_symbol_lines` reports `+symbols` WITHOUT `+reflect_lines` (#373 #3).
+    let no_rl_trace = tmp.path().join("no_rl.json");
+    let opts_no_rl = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            trace: true,
+            trace_symbols: true,
+            reflect_symbol_lines: None,
+            targets: vec!["tests/test_shared_fx.py".to_owned()],
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: false,
+        trace_out: Some(no_rl_trace.clone()),
+        ..UnifiedRunOptions::default()
+    };
+    let out_no_rl = execute_unified_run_with_env(&opts_no_rl, Some(&clean_env()))
+        .await
+        .expect("non-cas traced run");
+    assert!(out_no_rl.report.trace_symbols_verified);
+    assert!(!out_no_rl.report.trace_reflect_lines_verified);
+    let no_rl_parsed = serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+        &fs::read_to_string(&no_rl_trace).expect("read no_rl trace"),
+    )
+    .expect("parse no_rl trace");
+    assert!(pyrn_core::is_verified_symbol_backend(
+        &no_rl_parsed.monitoring_backend
+    ));
+    assert!(!pyrn_core::is_verified_reflect_lines_backend(
+        &no_rl_parsed.monitoring_backend
+    ));
+
+    // 6. Sibling test import-time taint inheritance (#373 note b): test_b calling helper from test_a.
+    let sib_repo = tmp.path().join("sib_repo");
+    let sib_cache = tmp.path().join("sib_cas");
+    fs::create_dir_all(sib_repo.join("tests")).expect("mkdir sib tests");
+    write_text(&sib_repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    write_text(&sib_repo.join("VERSION"), "v1\n");
+    write_text(
+        &sib_repo.join("tests/test_a.py"),
+        "import os\n_M = 'stat'\n_SZ = getattr(os, _M)('VERSION').st_size\ndef helper():\n    return _SZ\ndef test_a():\n    assert _SZ == 3\n",
+    );
+    write_text(
+        &sib_repo.join("tests/test_b.py"),
+        "from tests.test_a import helper\ndef test_b():\n    assert helper() == 3\n",
+    );
+    write_text(
+        &sib_repo.join("tests/test_c.py"),
+        "def test_c():\n    assert 1 == 1\n",
+    );
+    let run_sib = || {
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: sib_repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(sib_cache.clone()),
+                trace: true,
+                trace_granularity: "test".to_owned(),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        async move {
+            execute_unified_run_with_env(&opts, Some(&clean_env()))
+                .await
+                .expect("sib run")
+        }
+    };
+    let s1 = run_sib().await;
+    assert_eq!(s1.report.exit_code, 0);
+    let s2 = run_sib().await;
+    assert_eq!(s2.report.exit_code, 0);
+    assert_eq!(outcome(&s2, "::test_b"), TestOutcome::Passed);
+    assert_eq!(outcome(&s2, "::test_c"), TestOutcome::Cached);
 }

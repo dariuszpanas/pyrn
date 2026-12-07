@@ -1615,6 +1615,7 @@ async fn daemon_forwards_request_env_and_removals_to_coverage_reporting() {
                     report_outputs: Vec::new(),
                     speculative_custom_files: None,
                     explicit_init_paths: None,
+                    reflect_symbol_lines: None,
                 }),
             })
             .await

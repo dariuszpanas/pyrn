@@ -1046,6 +1046,7 @@ async fn reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_er
         warm_files: std::collections::HashSet::new(),
         loaded_subdir_conftests: std::collections::BTreeSet::new(),
         tainted_dynamic_plugin: false,
+        reflect_lines_loaded: false,
     };
 
     let disc =
@@ -1079,6 +1080,7 @@ async fn reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_er
         extra_pytest_args: Vec::new(),
         env_addopts_forwarded: false,
         capture_boot_trace: true,
+        reflect_symbol_lines: None,
         env_overrides: BTreeMap::new(),
         passthrough_stdout: false,
         host: "127.0.0.1".to_owned(),
@@ -1345,6 +1347,7 @@ async fn boot_listener_isolates_stalled_invalid_and_oversized_pre_auth_probes() 
         extra_pytest_args: Vec::new(),
         env_addopts_forwarded: false,
         capture_boot_trace: true,
+        reflect_symbol_lines: None,
         env_overrides: BTreeMap::new(),
         passthrough_stdout: false,
         host: "127.0.0.1".to_owned(),

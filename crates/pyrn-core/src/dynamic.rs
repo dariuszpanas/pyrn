@@ -31,6 +31,21 @@ pub fn is_verified_pep669_audit_backend(backend: &str) -> bool {
         && trimmed.contains("+environ")
 }
 
+/// Return `true` when `monitoring_backend` additionally attests complete PEP 669 `PY_START`
+/// per-symbol (`rel::qualname`) capture across test execution, boot/import time, and cached
+/// non-function-scoped fixture setups (`+symbols`).
+#[must_use]
+pub fn is_verified_symbol_backend(backend: &str) -> bool {
+    is_verified_pep669_audit_backend(backend) && backend.contains("+symbols")
+}
+
+/// Return `true` when `monitoring_backend` additionally attests targeted PEP 669 local `LINE`
+/// instrumentation over `ParsedPyFile::symbol_reflect_lines` (`+reflect_lines`).
+#[must_use]
+pub fn is_verified_reflect_lines_backend(backend: &str) -> bool {
+    is_verified_symbol_backend(backend) && backend.contains("+reflect_lines")
+}
+
 /// Accept BOTH schema v2 (`["FOO", "BAR"]`) and legacy schema v1 (`{"FOO": "val", "BAR": null}`)
 /// representations for `env_vars_read`, preserving only variable names and discarding any raw
 /// values from legacy files.
@@ -423,13 +438,27 @@ pub struct AggregatedDynamicDeps {
     /// came from a verified PEP 669 `sys.monitoring` + PEP 578 audit + `os.environ` proxy backend
     /// without `dynamic:sys_monitoring_unavailable` or `dynamic:daemon_untraced_imports`.
     pub verified_pep669_audit: bool,
+    /// True ONLY when every merged record additionally attested `+symbols` capture with zero gaps.
+    pub verified_symbols: bool,
+    /// True ONLY when every merged record additionally attested `+reflect_lines` capture with zero gaps.
+    pub verified_reflect_lines: bool,
     backend_verified: bool,
     has_unverified_backend: bool,
+    symbols_verified: bool,
+    has_unverified_symbols: bool,
+    reflect_lines_verified: bool,
+    has_unverified_reflect_lines: bool,
     has_gap_taint: bool,
 }
 
 impl AggregatedDynamicDeps {
-    fn record_verification(&mut self, backend_verified: bool, has_gap_taint: bool) {
+    fn record_verification(
+        &mut self,
+        backend_verified: bool,
+        symbols_verified: bool,
+        reflect_lines_verified: bool,
+        has_gap_taint: bool,
+    ) {
         if backend_verified {
             if !self.has_unverified_backend {
                 self.backend_verified = true;
@@ -438,11 +467,32 @@ impl AggregatedDynamicDeps {
             self.has_unverified_backend = true;
             self.backend_verified = false;
         }
+        if symbols_verified {
+            if !self.has_unverified_symbols {
+                self.symbols_verified = true;
+            }
+        } else {
+            self.has_unverified_symbols = true;
+            self.symbols_verified = false;
+        }
+        if reflect_lines_verified {
+            if !self.has_unverified_reflect_lines {
+                self.reflect_lines_verified = true;
+            }
+        } else {
+            self.has_unverified_reflect_lines = true;
+            self.reflect_lines_verified = false;
+        }
         if has_gap_taint {
             self.has_gap_taint = true;
         }
         self.verified_pep669_audit =
             self.backend_verified && !self.has_unverified_backend && !self.has_gap_taint;
+        self.verified_symbols =
+            self.symbols_verified && !self.has_unverified_symbols && !self.has_gap_taint;
+        self.verified_reflect_lines = self.reflect_lines_verified
+            && !self.has_unverified_reflect_lines
+            && !self.has_gap_taint;
     }
 
     /// True ONLY when at least one variant executed and EVERY observed variant passed.
@@ -508,8 +558,65 @@ impl DynamicTraceIndex {
             .all(|a| a.backend_verified && !a.has_unverified_backend && a.dynamic_test_count > 0)
     }
 
+    /// True when `base_nid` has an exact per-test (`by_base_nodeid`) verified PEP 669 + PEP 578
+    /// dynamic trace with `+symbols` capture and zero monitoring-availability gaps.
+    #[must_use]
+    pub fn has_verified_symbols_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid
+            .get(base_nid)
+            .is_some_and(|a| a.verified_symbols && a.dynamic_test_count > 0)
+    }
+
+    /// True when `base_nid` has an exact per-test (`by_base_nodeid`) verified PEP 669 + PEP 578
+    /// dynamic trace with `+symbols+reflect_lines` capture and zero monitoring-availability gaps.
+    #[must_use]
+    pub fn has_verified_reflect_lines_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid
+            .get(base_nid)
+            .is_some_and(|a| a.verified_reflect_lines && a.dynamic_test_count > 0)
+    }
+
+    /// True when every merged record for `base_nid` came from a verified file-level
+    /// `monitoring_backend` header attesting `+symbols`.
+    #[must_use]
+    pub fn has_verified_symbols_backend_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid.get(base_nid).is_some_and(|a| {
+            a.symbols_verified && !a.has_unverified_symbols && a.dynamic_test_count > 0
+        })
+    }
+
+    /// True when every merged record for `base_nid` came from a verified file-level
+    /// `monitoring_backend` header attesting `+symbols+reflect_lines`.
+    #[must_use]
+    pub fn has_verified_reflect_lines_backend_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid.get(base_nid).is_some_and(|a| {
+            a.reflect_lines_verified && !a.has_unverified_reflect_lines && a.dynamic_test_count > 0
+        })
+    }
+
+    /// True when every indexed base test came from a verified file-level `monitoring_backend`
+    /// header attesting `+symbols` (vacuously `true` for an empty index).
+    #[must_use]
+    pub fn is_all_symbols_backend_verified(&self) -> bool {
+        self.by_base_nodeid
+            .values()
+            .all(|a| a.symbols_verified && !a.has_unverified_symbols && a.dynamic_test_count > 0)
+    }
+
+    /// True when every indexed base test came from a verified file-level `monitoring_backend`
+    /// header attesting `+symbols+reflect_lines` (vacuously `true` for an empty index).
+    #[must_use]
+    pub fn is_all_reflect_lines_backend_verified(&self) -> bool {
+        self.by_base_nodeid.values().all(|a| {
+            a.reflect_lines_verified && !a.has_unverified_reflect_lines && a.dynamic_test_count > 0
+        })
+    }
+
     pub fn merge(&mut self, trace_file: DynamicTraceFile) {
         let backend_verified = is_verified_pep669_audit_backend(&trace_file.monitoring_backend);
+        let symbols_verified = is_verified_symbol_backend(&trace_file.monitoring_backend);
+        let reflect_lines_verified =
+            is_verified_reflect_lines_backend(&trace_file.monitoring_backend);
         let trace_file = trace_file.into_expanded();
         for mut t in trace_file.tests {
             t.file_path = normalize_rel_path(&t.file_path);
@@ -520,8 +627,18 @@ impl DynamicTraceIndex {
 
             let file_agg = self.by_test_file.entry(t.file_path.clone()).or_default();
             let base_agg = self.by_base_nodeid.entry(base).or_default();
-            file_agg.record_verification(backend_verified, has_gap_taint);
-            base_agg.record_verification(backend_verified, has_gap_taint);
+            file_agg.record_verification(
+                backend_verified,
+                symbols_verified,
+                reflect_lines_verified,
+                has_gap_taint,
+            );
+            base_agg.record_verification(
+                backend_verified,
+                symbols_verified,
+                reflect_lines_verified,
+                has_gap_taint,
+            );
 
             for py in &t.executed_py_files {
                 let norm = normalize_rel_path(py);
