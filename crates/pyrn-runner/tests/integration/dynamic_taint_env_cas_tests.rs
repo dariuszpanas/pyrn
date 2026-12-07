@@ -2703,4 +2703,252 @@ def test_2_second_only(fx2):
             TestOutcome::Failed
         );
     }
+
+    // 11. Standalone `pytest_pyrn_trace.py` must install before initial `conftest.py` imports
+    //     (PRRT_kwDOV9gUg87Aoqk_):
+    //     (a) `-p pytest_pyrn_trace` with root `conftest.py` running `subprocess.check_output` at
+    //         import time captures `conftest.py` execution AND `dynamic:subprocess.Popen`, keeping
+    //         cache safety `TaintedAlwaysRun` when loaded into `DependencyGraph::build`.
+    //     (b) Late-loaded `pytest_plugins = ["pytest_pyrn_trace"]` inside `conftest.py` fails
+    //         closed (`no-boot-capture+...` unverified header + `dynamic:untraced_pre_import`),
+    //         preventing static taint clearing.
+    //     (c) Clean root `conftest.py` with `-p pytest_pyrn_trace` keeps verified `+symbols`
+    //         attestation and remains `DeterministicCacheable`.
+    let cf_load_trace = |repo_dir: &Path, use_dash_p: bool, trace_file: &Path| {
+        let mut cmd = Command::new(&python);
+        cmd.current_dir(repo_dir)
+            .env("PYTHONPATH", &py_dir)
+            .env("TMP", &iso_tmp)
+            .env("TEMP", &iso_tmp)
+            .env("TMPDIR", &iso_tmp)
+            .env_remove("PYTEST_ADDOPTS")
+            .args(["-m", "pytest", "-q"]);
+        if use_dash_p {
+            cmd.args(["-p", "pytest_pyrn_trace"]);
+        }
+        cmd.args([
+            "--pyrn-trace-out",
+            trace_file.to_str().expect("cf trace path utf8"),
+            "tests/test_cf.py",
+        ]);
+        let st = cmd.status().expect("run standalone conftest pytest");
+        assert!(st.success(), "standalone pytest failed in {repo_dir:?}");
+        serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+            &fs::read_to_string(trace_file).expect("read cf trace"),
+        )
+        .expect("parse cf trace")
+    };
+    let cf_eval_safety = |repo_dir: &Path, trace_file: pyrn_core::DynamicTraceFile| {
+        let mut tree = pyrn_core::InMemoryTree::default();
+        for rel in [
+            "conftest.py",
+            "test_support.py",
+            "boot_helper.py",
+            "preloaded_mod.py",
+            "tests/test_cf.py",
+        ] {
+            let p = repo_dir.join(rel);
+            if p.exists() {
+                tree.insert(rel, fs::read(&p).expect("read cf repo file"));
+            }
+        }
+        let cfg = pyrn_core::GraphConfig {
+            project: pyrn_core::PyrnConfig {
+                testpaths: vec!["tests".to_owned()],
+                ..pyrn_core::PyrnConfig::default()
+            },
+            ..pyrn_core::GraphConfig::default()
+        };
+        let idx = pyrn_core::DynamicTraceIndex::from_trace_file(trace_file);
+        let graph = pyrn_core::DependencyGraph::build(&tree, Some(&idx), cfg);
+        assert_eq!(graph.tests.len(), 1);
+        graph.test_safety[0].clone()
+    };
+
+    // (a) Early `-p pytest_pyrn_trace` with root `conftest.py` importing `test_support.py`
+    //     (`test_*` helper calling `subprocess.check_output`) and `boot_helper.py`.
+    let cf_early = tmp.path().join("cf_early_repo");
+    fs::create_dir_all(cf_early.join("tests")).expect("mkdir cf_early");
+    write_text(
+        &cf_early.join("test_support.py"),
+        "import subprocess, sys\nBOOT = subprocess.check_output([sys.executable, '-c', 'print(1)'])\n",
+    );
+    write_text(&cf_early.join("boot_helper.py"), "X = 42\n");
+    write_text(
+        &cf_early.join("conftest.py"),
+        "import boot_helper, test_support\nassert boot_helper.X == 42 and test_support.BOOT\n",
+    );
+    write_text(
+        &cf_early.join("tests/test_cf.py"),
+        "def test_ok():\n    assert True\n",
+    );
+    let tf_early = cf_load_trace(&cf_early, true, &tmp.path().join("cf_early.json"));
+    assert!(pyrn_core::is_verified_symbol_backend(
+        &tf_early.monitoring_backend
+    ));
+    let tf_early_exp = tf_early.clone().into_expanded();
+    let early_rec = &tf_early_exp.tests[0];
+    for expected_py in ["conftest.py", "boot_helper.py", "test_support.py"] {
+        assert!(
+            early_rec.executed_py_files.iter().any(|p| p == expected_py),
+            "early trace must record boot module {expected_py}: {:?}",
+            early_rec.executed_py_files
+        );
+    }
+    assert!(
+        early_rec
+            .executed_symbols
+            .iter()
+            .any(|s| s == "conftest.py::<module>")
+            && early_rec
+                .executed_symbols
+                .iter()
+                .any(|s| s == "test_support.py::<module>"),
+        "early trace must record conftest & test_support symbols: {:?}",
+        early_rec.executed_symbols
+    );
+    assert!(
+        early_rec
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:subprocess.Popen"),
+        "early trace must capture test_support import-time subprocess taint: {:?}",
+        early_rec.taint_reasons
+    );
+    assert!(
+        matches!(
+            cf_eval_safety(&cf_early, tf_early),
+            pyrn_core::CacheSafety::TaintedAlwaysRun { ref reasons }
+                if reasons.iter().any(|r| r == "dynamic:subprocess.Popen")
+        ),
+        "early trace loaded into graph must stay TaintedAlwaysRun"
+    );
+
+    // (b) Late-loaded `pytest_plugins = ["pytest_pyrn_trace"]` after import-time subprocess.
+    let cf_late = tmp.path().join("cf_late_repo");
+    fs::create_dir_all(cf_late.join("tests")).expect("mkdir cf_late");
+    write_text(
+        &cf_late.join("conftest.py"),
+        concat!(
+            "import subprocess, sys\n",
+            "_OUT = subprocess.check_output([sys.executable, '-c', 'print(1)'])\n",
+            "pytest_plugins = ['pytest_pyrn_trace']\n",
+        ),
+    );
+    write_text(
+        &cf_late.join("tests/test_cf.py"),
+        "def test_ok():\n    assert True\n",
+    );
+    let tf_late = cf_load_trace(&cf_late, false, &tmp.path().join("cf_late.json"));
+    assert!(
+        !pyrn_core::is_verified_pep669_audit_backend(&tf_late.monitoring_backend),
+        "late-loaded plugin must emit unverified backend header, got {}",
+        tf_late.monitoring_backend
+    );
+    assert!(!pyrn_core::is_verified_symbol_backend(
+        &tf_late.monitoring_backend
+    ));
+    let tf_late_exp = tf_late.clone().into_expanded();
+    assert!(
+        tf_late_exp.tests[0]
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:untraced_pre_import"),
+        "late-loaded plugin must emit dynamic:untraced_pre_import: {:?}",
+        tf_late_exp.tests[0].taint_reasons
+    );
+    assert!(
+        matches!(
+            cf_eval_safety(&cf_late, tf_late),
+            pyrn_core::CacheSafety::TaintedAlwaysRun { ref reasons }
+                if reasons.iter().any(|r| r == "dynamic:untraced_pre_import")
+                    && reasons.iter().any(|r| r == "call:subprocess.check_output")
+        ),
+        "late-loaded trace must retain static call:subprocess.check_output and gap taint"
+    );
+
+    // (c) Clean root `conftest.py` with `-p pytest_pyrn_trace` stays verified & cacheable.
+    let cf_clean = tmp.path().join("cf_clean_repo");
+    fs::create_dir_all(cf_clean.join("tests")).expect("mkdir cf_clean");
+    write_text(&cf_clean.join("conftest.py"), "MARKER = 1\n");
+    write_text(
+        &cf_clean.join("tests/test_cf.py"),
+        "def test_ok():\n    assert True\n",
+    );
+    let tf_clean = cf_load_trace(&cf_clean, true, &tmp.path().join("cf_clean.json"));
+    assert!(pyrn_core::is_verified_symbol_backend(
+        &tf_clean.monitoring_backend
+    ));
+    let tf_clean_exp = tf_clean.clone().into_expanded();
+    assert!(
+        tf_clean_exp.tests[0].taint_reasons.is_empty(),
+        "clean root conftest must have zero taints: {:?}",
+        tf_clean_exp.tests[0].taint_reasons
+    );
+    assert_eq!(
+        cf_eval_safety(&cf_clean, tf_clean),
+        pyrn_core::CacheSafety::DeterministicCacheable
+    );
+
+    // (d) Pre-imported in-repo plugin (`-p preloaded_mod -p pytest_pyrn_trace`) under the
+    //     default system tempdir (WITHOUT overriding TMP/TEMP/TMPDIR) must still be caught by
+    //     `check_preimported_repo_modules` (#499).
+    let cf_pre = tmp.path().join("cf_preloaded_repo");
+    fs::create_dir_all(cf_pre.join("tests")).expect("mkdir cf_pre");
+    write_text(
+        &cf_pre.join("preloaded_mod.py"),
+        "import subprocess, sys\n_PRE = subprocess.check_output([sys.executable, '-c', 'print(1)'])\n",
+    );
+    write_text(
+        &cf_pre.join("tests/test_cf.py"),
+        "def test_ok():\n    assert True\n",
+    );
+    let pre_trace_path = tmp.path().join("cf_pre.json");
+    let joined_py_path =
+        std::env::join_paths([cf_pre.as_path(), py_dir.as_path()]).expect("join PYTHONPATH");
+    let pre_st = Command::new(&python)
+        .current_dir(&cf_pre)
+        .env("PYTHONPATH", joined_py_path)
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "preloaded_mod",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            pre_trace_path.to_str().expect("pre trace path utf8"),
+            "tests/test_cf.py",
+        ])
+        .status()
+        .expect("run preloaded plugin pytest");
+    assert!(pre_st.success(), "preloaded plugin pytest failed");
+    let tf_pre = serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+        &fs::read_to_string(&pre_trace_path).expect("read pre trace"),
+    )
+    .expect("parse pre trace");
+    assert!(
+        !pyrn_core::is_verified_pep669_audit_backend(&tf_pre.monitoring_backend),
+        "preloaded in-repo plugin under default TMP must emit unverified header, got {}",
+        tf_pre.monitoring_backend
+    );
+    let tf_pre_exp = tf_pre.clone().into_expanded();
+    assert!(
+        tf_pre_exp.tests[0]
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:untraced_pre_import"),
+        "preloaded in-repo plugin under default TMP must emit dynamic:untraced_pre_import: {:?}",
+        tf_pre_exp.tests[0].taint_reasons
+    );
+    assert!(
+        matches!(
+            cf_eval_safety(&cf_pre, tf_pre),
+            pyrn_core::CacheSafety::TaintedAlwaysRun { ref reasons }
+                if reasons.iter().any(|r| r == "dynamic:untraced_pre_import")
+        ),
+        "preloaded plugin trace must stay TaintedAlwaysRun"
+    );
 }
