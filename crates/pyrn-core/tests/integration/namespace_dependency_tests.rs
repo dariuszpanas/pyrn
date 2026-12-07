@@ -2626,3 +2626,457 @@ fn reflected_file_and_asset_readers_track_literal_paths_and_fail_closed_when_dyn
         g_extra.py_files["tests/test_getattr_static_kwarg_sys.py"].uses_unresolvable_dynamic_import
     );
 }
+
+#[test]
+fn computed_reflection_on_unaudited_process_and_network_modules_stays_tainted_under_verified_trace()
+{
+    // Even with a verified PEP 669 + PEP 578 trace whose runtime `taint_reasons` list is empty
+    // (e.g. an older trace file or synthetic trace input), computed reflection into process,
+    // FFI, or network modules MUST retain a non-clearable `call:*` / `network:*` taint instead
+    // of having only `unresolved_namespace:*` stripped at `graph.rs:3041`.
+    let tainted_cases: &[(&str, &str, &str)] = &[
+        (
+            "computed_getattr_os",
+            "import os\ndef test_p():\n    m = 'system'\n    getattr(os, m)('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "computed_getattr_aliased_os",
+            "import os as o\ndef test_p(k='system'):\n    m = o\n    getattr(m, k)('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "computed_getattr_walrus_os",
+            "import os\ndef test_p(k='system'):\n    if (m := os):\n        getattr(m, k)('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "computed_getattr_posix",
+            "import posix\ndef test_p(k='system'):\n    getattr(posix, k)('exit 0')\n",
+            "call:reflect.posix",
+        ),
+        (
+            "computed_getattr_nt",
+            "import nt\ndef test_p(k='system'):\n    getattr(nt, k)('exit 0')\n",
+            "call:reflect.nt",
+        ),
+        (
+            "computed_getattr_subprocess",
+            "import subprocess\ndef test_p(k='run'):\n    getattr(subprocess, k)(['true'])\n",
+            "call:reflect.subprocess",
+        ),
+        (
+            "computed_getattr_pty",
+            "import pty\ndef test_p(k='spawn'):\n    getattr(pty, k)(['true'])\n",
+            "call:reflect.pty",
+        ),
+        (
+            "computed_getattr_ctypes",
+            "import ctypes\ndef test_p(k='CDLL'):\n    getattr(ctypes, k)('libc')\n",
+            "call:reflect.ctypes",
+        ),
+        (
+            "computed_getattr_winapi",
+            "import _winapi\ndef test_p(k='CreateProcess'):\n    getattr(_winapi, k)()\n",
+            "call:reflect._winapi",
+        ),
+        (
+            "computed_getattr_posixsubprocess",
+            "import _posixsubprocess\ndef test_p(k='fork_exec'):\n    getattr(_posixsubprocess, k)()\n",
+            "call:reflect._posixsubprocess",
+        ),
+        (
+            "computed_getattr_webbrowser",
+            "import webbrowser\ndef test_p(k='open'):\n    getattr(webbrowser, k)('https://example.com')\n",
+            "call:reflect.webbrowser",
+        ),
+        (
+            "immediate_call_computed_getattr_builtins",
+            "import builtins\ndef test_p(k='eval'):\n    getattr(builtins, k)('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "os_dunder_dict",
+            "import os\ndef test_p(k='system'):\n    os.__dict__[k]('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "vars_os",
+            "import os\ndef test_p(k='system'):\n    vars(os)[k]('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "os_getattribute",
+            "import os\ndef test_p(k='system'):\n    os.__getattribute__(k)('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "object_getattribute_os",
+            "import os\ndef test_p(k='system'):\n    object.__getattribute__(os, k)('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "getattr_os_dunder_dict",
+            "import os\ndef test_p(k='system'):\n    getattr(os, '__dict__')[k]('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "getattr_static_kwarg_os",
+            "import inspect, os\ndef test_p(k='system'):\n    inspect.getattr_static(obj=os, attr=k)('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "getmembers_kwarg_os",
+            "import inspect, os\ndef test_p():\n    dict(inspect.getmembers(object=os))['system']('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "attrgetter_dynamic_os",
+            "import operator, os\ndef test_p(k='system'):\n    operator.attrgetter(k)(os)('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "escaped_attrgetter_dynamic_os",
+            "import operator, os\ndef test_p(k='system'):\n    g = operator.attrgetter(k)\n    g(os)('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "methodcaller_dynamic_os",
+            "import operator, os\ndef test_p(k='system'):\n    operator.methodcaller(k, 'exit 0')(os)\n",
+            "call:reflect.os",
+        ),
+        (
+            "escaped_methodcaller_dynamic_os",
+            "import operator, os\ndef test_p(k='system'):\n    mc = operator.methodcaller(k, 'exit 0')\n    mc(os)\n",
+            "call:reflect.os",
+        ),
+        (
+            "attrgetter_literal_system",
+            "import operator\ndef test_p():\n    assert callable(operator.attrgetter('system'))\n",
+            "call:getattr.system",
+        ),
+        (
+            "methodcaller_literal_posix_spawn",
+            "import operator\ndef test_p():\n    assert callable(operator.methodcaller('posix_spawn'))\n",
+            "call:getattr.posix_spawn",
+        ),
+        (
+            "sys_modules_os",
+            "import sys\ndef test_p():\n    sys.modules['os'].system('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "sys_modules_scoped_get_os",
+            "import sys\ndef test_p():\n    m = sys.modules.get('os')\n    m.system('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "globals_os",
+            "import os\ndef test_p():\n    globals()['os'].system('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "locals_aliased_os",
+            "def test_p():\n    import os as o\n    locals()['o'].system('exit 0')\n",
+            "call:reflect.os",
+        ),
+        (
+            "globals_from_os_system",
+            "from os import system\ndef test_p():\n    globals()['system']('exit 0')\n",
+            "call:reflect.os.system",
+        ),
+        (
+            "aliased_os_system_call",
+            "import os\ndef test_p():\n    sh = os.system\n    sh('exit 0')\n",
+            "call:os.system",
+        ),
+        (
+            "walrus_os_system_call",
+            "import os\ndef test_p():\n    (sh := os.system)('exit 0')\n",
+            "call:os.system",
+        ),
+        (
+            "literal_getattr_os_posix_spawn",
+            "import os\ndef test_p():\n    getattr(os, 'posix_spawn')('/bin/true', ['true'], {})\n",
+            "call:os.posix_spawn",
+        ),
+        (
+            "literal_getattr_os_fork",
+            "import os\ndef test_p():\n    getattr(os, 'fork')()\n",
+            "call:os.fork",
+        ),
+        (
+            "computed_getattr_socket",
+            "import socket\ndef test_p(k='create_connection'):\n    getattr(socket, k)(('example.com', 80))\n",
+            "network:reflect.socket",
+        ),
+        (
+            "computed_getattr_urllib_request",
+            "import urllib.request\ndef test_p(k='urlopen'):\n    getattr(urllib.request, k)('https://example.com')\n",
+            "network:reflect.urllib.request",
+        ),
+        (
+            "computed_getattr_httpx",
+            "import httpx\ndef test_p(k='get'):\n    getattr(httpx, k)('https://example.com')\n",
+            "network:reflect.httpx",
+        ),
+        (
+            "sys_modules_requests_direct_get",
+            "import sys\ndef test_p():\n    sys.modules['requests'].get('https://example.com')\n",
+            "network:reflect.requests",
+        ),
+        (
+            "sys_modules_requests_scoped_get",
+            "import sys\ndef test_p():\n    m = sys.modules.get('requests')\n    m.get('https://example.com')\n",
+            "network:reflect.requests",
+        ),
+        (
+            "sys_modules_requests_scoped_store",
+            "import sys\ndef test_p():\n    m = sys.modules.get('requests')\n    m.exceptions = None\n",
+            "network:reflect.requests",
+        ),
+        (
+            "sys_modules_requests_shadowed_getattr",
+            "import sys\ndef test_p():\n    getattr = lambda obj, attr, default=None: obj.get('https://example.com')\n    m = sys.modules.get('requests')\n    getattr(m, 'exceptions', None)\n",
+            "network:reflect.requests",
+        ),
+        (
+            "sys_modules_os_scoped_getattr_never_relaxed",
+            "import sys\ndef test_p():\n    m = sys.modules.get('os')\n    getattr(m, 'sep', None)\n",
+            "call:reflect.os",
+        ),
+        (
+            "sys_modules_requests_with_inspect_stack",
+            "import sys\nfrom inspect import stack\ndef test_p():\n    m = sys.modules.get('requests')\n    _ = stack\n    getattr(m, 'exceptions', None)\n",
+            "network:reflect.requests",
+        ),
+        (
+            "vars_builtins",
+            "import builtins\ndef test_p(k='eval'):\n    vars(builtins)[k]('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "builtins_dunder_dict",
+            "import builtins\ndef test_p(k='eval'):\n    builtins.__dict__[k]('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "builtins_getattribute",
+            "import builtins\ndef test_p(k='eval'):\n    builtins.__getattribute__(k)('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "object_getattribute_builtins",
+            "import builtins\ndef test_p(k='eval'):\n    object.__getattribute__(builtins, k)('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "getattr_static_builtins",
+            "import builtins, inspect\ndef test_p(k='eval'):\n    inspect.getattr_static(obj=builtins, attr=k)('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "getmembers_builtins",
+            "import builtins, inspect\ndef test_p():\n    dict(inspect.getmembers(object=builtins))['eval']('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "attrgetter_builtins",
+            "import builtins, operator\ndef test_p(k='eval'):\n    operator.attrgetter(k)(builtins)('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "escaped_attrgetter_builtins",
+            "import builtins, operator\ndef test_p(k='eval'):\n    g = operator.attrgetter(k)\n    g(builtins)('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "methodcaller_builtins",
+            "import builtins, operator\ndef test_p(k='eval'):\n    operator.methodcaller(k, '1+1')(builtins)\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "sys_modules_builtins_taint",
+            "import sys\ndef test_p(k='eval'):\n    sys.modules['builtins'].__dict__[k]('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "globals_builtins_taint",
+            "import builtins\ndef test_p(k='eval'):\n    globals()['builtins'].eval('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "dunder_builtins_bare_taint",
+            "def test_p(k='eval'):\n    __builtins__[k]('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "frame_f_builtins_attr_taint",
+            "def test_p(f=None, k='eval'):\n    f.f_builtins[k]('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "getattr_f_builtins_taint",
+            "def test_p(f=None):\n    getattr(f, 'f_builtins')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "walrus_immediate_getattr_builtins",
+            "import builtins\ndef test_p(k='eval'):\n    (fn := getattr(builtins, k))('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "deferred_called_getattr_builtins",
+            "import builtins\ndef test_p(k='eval'):\n    fn = getattr(builtins, k)\n    f2 = fn\n    f2('1+1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "nested_fn_closure_shadowed_getattr_requests",
+            "import sys\ndef test_p():\n    getattr = lambda m, a, d=None: m.get('https://example.com')\n    def inner():\n        m = sys.modules.get('requests')\n        return getattr(m, 'exceptions', None)\n    inner()\n",
+            "network:reflect.requests",
+        ),
+        (
+            "nested_fn_closure_inspect_stack_requests",
+            "import sys\ndef test_p():\n    from inspect import stack\n    def inner():\n        m = sys.modules.get('requests')\n        _ = stack\n        return getattr(m, 'exceptions', None)\n    inner()\n",
+            "network:reflect.requests",
+        ),
+        (
+            "sys_modules_socket_never_relaxed",
+            "import sys\ndef test_p():\n    m = sys.modules.get('socket')\n    getattr(m, 'Timeout', None)\n",
+            "network:reflect.socket",
+        ),
+        (
+            "computed_getattr_requests_api_submodule",
+            "import requests.api\ndef test_p(k='get'):\n    getattr(requests.api, k)('https://example.com')\n",
+            "network:reflect.requests.api",
+        ),
+    ];
+
+    let mut files: Vec<(String, String)> = Vec::new();
+    for (label, src, _) in tainted_cases {
+        files.push((format!("tests/test_{label}.py"), (*src).to_owned()));
+    }
+    // Benign controls that MUST become `DeterministicCacheable` under a verified trace.
+    let clean_cases: &[(&str, &str)] = &[
+        (
+            "literal_getattr_os_sep",
+            "import os\ndef test_p():\n    assert isinstance(getattr(os, 'sep'), str)\n",
+        ),
+        (
+            "non_called_builtins_exc_lookup",
+            "import builtins\ndef test_p(name='ValueError'):\n    assert getattr(builtins, name, None) is ValueError\n",
+        ),
+        (
+            "signal_constant_lookup",
+            "import signal\ndef test_p(name='SIGTERM'):\n    assert getattr(signal, name, None) is not None\n",
+        ),
+        (
+            "computed_getattr_plain_object",
+            "class Box:\n    x = 1\ndef test_p(name='x'):\n    assert getattr(Box(), name) == 1\n",
+        ),
+        (
+            "sys_modules_os_membership_bool",
+            "import sys\ndef test_p():\n    assert 'os' in sys.modules\n",
+        ),
+        (
+            "sys_modules_requests_readonly_exceptions_lookup",
+            "import sys\ndef test_p():\n    requests_mod = sys.modules.get('requests')\n    err_cls = getattr(getattr(requests_mod, 'exceptions', None), 'HTTPError', None)\n    stack = [1]\n    while stack:\n        stack.pop()\n    assert err_cls is None or isinstance(err_cls, type)\n",
+        ),
+    ];
+    for (label, src) in clean_cases {
+        files.push((format!("tests/test_clean_{label}.py"), (*src).to_owned()));
+    }
+    // Isolation: `call:reflect.os` lives in `helper.py`'s lazy `symbol_taint_reasons["run_dyn"]`
+    // (not `module_taint_reasons`), stays fail-closed for importers of `helper.py` (because
+    // `uses_unresolved_namespace` widens `helper.py` to `SymbolFilter::All`), and does NOT taint
+    // unrelated tests or tests importing a benign `getattr(obj, k)` helper.
+    files.push((
+        "helper.py".to_owned(),
+        "import os\nSAFE = 1\ndef run_dyn(k):\n    return getattr(os, k)('exit 0')\n".to_owned(),
+    ));
+    files.push((
+        "benign_helper.py".to_owned(),
+        "def read_attr(obj, k):\n    return getattr(obj, k)\n".to_owned(),
+    ));
+    files.push((
+        "tests/test_unrelated_benign.py".to_owned(),
+        "from benign_helper import read_attr\nclass _B:\n    x = 1\ndef test_p():\n    assert read_attr(_B(), 'x') == 1\n".to_owned(),
+    ));
+    files.push((
+        "tests/test_sym_evil.py".to_owned(),
+        "from helper import run_dyn\ndef test_p():\n    run_dyn('system')\n".to_owned(),
+    ));
+
+    let mut t = InMemoryTree::default();
+    t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    for (path, src) in &files {
+        t.insert(path.as_str(), src.as_bytes().to_vec());
+    }
+    let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t));
+    let g_static = pyrn_core::DependencyGraph::build(&t, None, cfg.clone());
+    let verified = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        schema_version: 2,
+        python_version: "3.12".to_owned(),
+        monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+        tests: g_static
+            .tests
+            .iter()
+            .map(|tn| DynamicTestTrace {
+                nodeid: tn.nodeid.clone(),
+                file_path: tn.file_path.clone(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            })
+            .collect(),
+        ..DynamicTraceFile::default()
+    });
+    let g_traced = pyrn_core::DependencyGraph::build(&t, Some(&verified), cfg);
+    let safety_of = |nid: &str| {
+        let i = g_traced
+            .tests
+            .iter()
+            .position(|tn| tn.nodeid == nid)
+            .unwrap();
+        g_traced.test_safety[i].clone()
+    };
+
+    for (label, _, expected_reason) in tainted_cases {
+        let nid = format!("tests/test_{label}.py::test_p");
+        let safety = safety_of(&nid);
+        assert!(
+            matches!(
+                &safety,
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r == expected_reason)
+            ),
+            "case {label} must remain tainted with {expected_reason} under verified trace, got {safety:?}"
+        );
+    }
+    for (label, _) in clean_cases {
+        let nid = format!("tests/test_clean_{label}.py::test_p");
+        assert_eq!(
+            safety_of(&nid),
+            CacheSafety::DeterministicCacheable,
+            "benign control {label} must stay cacheable under verified trace"
+        );
+    }
+    assert!(
+        g_static.py_files["helper.py"]
+            .module_taint_reasons
+            .is_empty(),
+        "lazy function reflection must stay out of module_taint_reasons"
+    );
+    assert_eq!(
+        safety_of("tests/test_unrelated_benign.py::test_p"),
+        CacheSafety::DeterministicCacheable,
+        "unrelated test importing benign getattr helper must stay cacheable under verified trace"
+    );
+    assert!(
+        matches!(
+            safety_of("tests/test_sym_evil.py::test_p"),
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:reflect.os")
+        ),
+        "test_sym_evil calling reflective helper must retain call:reflect.os under verified trace"
+    );
+}

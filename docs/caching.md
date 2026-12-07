@@ -123,10 +123,16 @@ a test under verified PEP 669 + PEP 578 tracing with zero runtime taints (and no
 and PEP-578-audited static `call:*` taints (`subprocess.*`, `Popen`, `os.popen`,
 `create_subprocess_*`) are cleared before seeding so cold run #1 populates CAS and run #2 hits
 immediately while retaining full whole-module AST closure hashing. Unaudited process-spawning calls
-(`os.system`, `os.exec*`, `os.spawn*`, `pty.spawn`), static `network:*` calls (kept tainted because
-offline DNS failures emit `socket.getaddrinfo` without reaching `socket.connect`), configured
-`marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and all runtime `dynamic:*`
-taints always remain `tainted_always_run`.
+(`os.system`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `os.fork*`, `os.startfile`, `pty.spawn`,
+`_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`), computed/namespace
+reflection onto process/FFI/network modules (`call:reflect.*`, `network:reflect.*`), static
+`network:*` calls (kept tainted because offline DNS failures emit `socket.getaddrinfo` without
+reaching `socket.connect`), configured `marker:*` / `fixture:*` taints, `parse_fallback`,
+`unindexed_*`, and all runtime `dynamic:*` taints (including PEP 578 `subprocess.Popen`,
+`os.system`, `os.exec`, `os.spawn`, `os.posix_spawn`, `os.fork`, `os.forkpty`, `os.kill`,
+`os.killpg`, `os.startfile`, `pty.spawn`, `_winapi.CreateProcess`, `_posixsubprocess.fork_exec`,
+`webbrowser.open`, `socket.connect`, `socket.sendto`, `socket.sendmsg`, and `http.client.connect`)
+always remain `tainted_always_run`.
 Namespace access inside a Python file read solely as data—or inside a verified unexecuted
 `if ... and __name__ == "__main__":` body (while any preceding guard operand is still analyzed at
 import time)—does not activate this policy.

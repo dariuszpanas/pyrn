@@ -4330,11 +4330,30 @@ fn extract_literal_module_registry_lookup(expr: &Expr) -> Option<(&Expr, &str)> 
 fn collect_scoped_module_registry_attrs(
     params: &Parameters,
     body: &[Stmt],
-) -> BTreeMap<String, (String, BTreeSet<String>)> {
+    allow_unshadowed_getattr: bool,
+    stack_may_be_inspect: bool,
+) -> BTreeMap<String, (String, BTreeSet<String>, bool)> {
     struct Cand {
         bind_idx: usize,
         mod_key: String,
         attrs: BTreeSet<String>,
+        used_getattr: bool,
+        has_store: bool,
+    }
+
+    struct ScanState {
+        cands: BTreeMap<String, Cand>,
+        allow_getattr: bool,
+        stack_may_be_inspect: bool,
+    }
+
+    impl ScanState {
+        fn bind_name(&mut self, name: &str) {
+            if name == "getattr" {
+                self.allow_getattr = false;
+            }
+            self.cands.remove(name);
+        }
     }
 
     let mut cands: BTreeMap<String, Cand> = BTreeMap::new();
@@ -4363,6 +4382,8 @@ fn collect_scoped_module_registry_attrs(
                         bind_idx: idx,
                         mod_key: mod_key.to_owned(),
                         attrs: BTreeSet::new(),
+                        used_getattr: false,
+                        has_store: false,
                     },
                 );
             }
@@ -4372,28 +4393,37 @@ fn collect_scoped_module_registry_attrs(
         return BTreeMap::new();
     }
 
+    let mut state = ScanState {
+        cands,
+        allow_getattr: allow_unshadowed_getattr,
+        stack_may_be_inspect,
+    };
+
     for p in params
         .posonlyargs
         .iter()
         .chain(&params.args)
         .chain(&params.kwonlyargs)
     {
-        cands.remove(p.parameter.name.as_str());
+        if p.parameter.name.as_str() == "stack" {
+            state.stack_may_be_inspect = true;
+        }
+        state.bind_name(p.parameter.name.as_str());
     }
     if let Some(ref va) = params.vararg {
-        cands.remove(va.name.as_str());
+        state.bind_name(va.name.as_str());
     }
     if let Some(ref kw) = params.kwarg {
-        cands.remove(kw.name.as_str());
+        state.bind_name(kw.name.as_str());
     }
-    if cands.is_empty() {
+    if state.cands.is_empty() {
         return BTreeMap::new();
     }
 
     fn is_frame_or_locals_name(name: &str) -> bool {
         matches!(
             name,
-            "locals" | "vars" | "eval" | "exec" | "_getframe" | "currentframe" | "stack"
+            "locals" | "vars" | "eval" | "exec" | "_getframe" | "currentframe"
         )
     }
 
@@ -4401,38 +4431,47 @@ fn collect_scoped_module_registry_attrs(
         matches!(attr, "f_locals" | "_getframe" | "currentframe" | "stack")
     }
 
-    fn scan_expr(expr: &Expr, cur_idx: usize, cands: &mut BTreeMap<String, Cand>) {
-        if cands.is_empty() {
+    fn scan_expr(expr: &Expr, cur_idx: usize, state: &mut ScanState) {
+        if state.cands.is_empty() {
             return;
         }
         match expr {
             Expr::Name(n) => {
                 let id = n.id.as_str();
-                if is_frame_or_locals_name(id) {
-                    cands.clear();
+                if matches!(
+                    id,
+                    "setattr" | "delattr" | "globals" | "builtins" | "__builtins__"
+                ) {
+                    state.allow_getattr = false;
+                }
+                if is_frame_or_locals_name(id) || (id == "stack" && state.stack_may_be_inspect) {
+                    state.cands.clear();
                 } else {
-                    cands.remove(id);
+                    state.cands.remove(id);
                 }
             }
             Expr::Attribute(a) => {
                 if is_frame_attr(a.attr.as_str()) {
-                    cands.clear();
+                    state.cands.clear();
                     return;
                 }
                 if let Expr::Name(n) = a.value.as_ref()
-                    && let Some(cand) = cands.get_mut(n.id.as_str())
+                    && let Some(cand) = state.cands.get_mut(n.id.as_str())
                 {
                     if cur_idx > cand.bind_idx
                         && matches!(a.ctx, ast::ExprContext::Load | ast::ExprContext::Store)
                         && !a.attr.as_str().starts_with("__")
                     {
+                        if matches!(a.ctx, ast::ExprContext::Store) {
+                            cand.has_store = true;
+                        }
                         cand.attrs.insert(a.attr.to_string());
                     } else {
-                        cands.remove(n.id.as_str());
+                        state.cands.remove(n.id.as_str());
                     }
                     return;
                 }
-                scan_expr(&a.value, cur_idx, cands);
+                scan_expr(&a.value, cur_idx, state);
             }
             Expr::Compare(c) => {
                 if c.ops.len() == 1
@@ -4451,14 +4490,14 @@ fn collect_scoped_module_registry_attrs(
                         }
                         false
                     };
-                    if check_pair(&c.operands[0], &c.operands[1], cands)
-                        || check_pair(&c.operands[1], &c.operands[0], cands)
+                    if check_pair(&c.operands[0], &c.operands[1], &mut state.cands)
+                        || check_pair(&c.operands[1], &c.operands[0], &mut state.cands)
                     {
                         return;
                     }
                 }
                 for opnd in &c.operands {
-                    scan_expr(opnd, cur_idx, cands);
+                    scan_expr(opnd, cur_idx, state);
                 }
             }
             Expr::Lambda(_)
@@ -4466,66 +4505,95 @@ fn collect_scoped_module_registry_attrs(
             | Expr::SetComp(_)
             | Expr::DictComp(_)
             | Expr::Generator(_) => {
-                cands.clear();
+                state.cands.clear();
             }
             Expr::Call(c) => {
-                scan_expr(&c.func, cur_idx, cands);
+                if matches!(c.func.as_ref(), Expr::Name(f) if f.id.as_str() == "stack") {
+                    state.cands.clear();
+                    return;
+                }
+                if state.allow_getattr
+                    && matches!(c.func.as_ref(), Expr::Name(f) if f.id.as_str() == "getattr")
+                    && c.arguments.keywords.is_empty()
+                    && (2..=3).contains(&c.arguments.args.len())
+                    && !c
+                        .arguments
+                        .args
+                        .iter()
+                        .any(|a| matches!(a, Expr::Starred(_)))
+                    && let Expr::Name(n) = &c.arguments.args[0]
+                    && let Some(cand) = state.cands.get_mut(n.id.as_str())
+                    && let Some(attr) = expr_as_str(&c.arguments.args[1])
+                {
+                    if cur_idx > cand.bind_idx && !attr.starts_with("__") && is_valid_py_ident(attr)
+                    {
+                        cand.used_getattr = true;
+                        cand.attrs.insert(attr.to_owned());
+                        if let Some(default_arg) = c.arguments.args.get(2) {
+                            scan_expr(default_arg, cur_idx, state);
+                        }
+                    } else {
+                        state.cands.remove(n.id.as_str());
+                    }
+                    return;
+                }
+                scan_expr(&c.func, cur_idx, state);
                 for a in &c.arguments.args {
-                    scan_expr(a, cur_idx, cands);
+                    scan_expr(a, cur_idx, state);
                 }
                 for kw in &c.arguments.keywords {
-                    scan_expr(&kw.value, cur_idx, cands);
+                    scan_expr(&kw.value, cur_idx, state);
                 }
             }
-            Expr::BoolOp(b) => b.values.iter().for_each(|v| scan_expr(v, cur_idx, cands)),
+            Expr::BoolOp(b) => b.values.iter().for_each(|v| scan_expr(v, cur_idx, state)),
             Expr::BinOp(b) => {
-                scan_expr(&b.left, cur_idx, cands);
-                scan_expr(&b.right, cur_idx, cands);
+                scan_expr(&b.left, cur_idx, state);
+                scan_expr(&b.right, cur_idx, state);
             }
-            Expr::UnaryOp(u) => scan_expr(&u.operand, cur_idx, cands),
+            Expr::UnaryOp(u) => scan_expr(&u.operand, cur_idx, state),
             Expr::Named(n) => {
                 collect_target_bound_names(&n.target, &mut |name| {
-                    cands.remove(name);
+                    state.bind_name(name);
                 });
-                scan_expr(&n.value, cur_idx, cands);
+                scan_expr(&n.value, cur_idx, state);
             }
             Expr::If(i) => {
-                scan_expr(&i.test, cur_idx, cands);
-                scan_expr(&i.body, cur_idx, cands);
-                scan_expr(&i.orelse, cur_idx, cands);
+                scan_expr(&i.test, cur_idx, state);
+                scan_expr(&i.body, cur_idx, state);
+                scan_expr(&i.orelse, cur_idx, state);
             }
             Expr::Dict(d) => {
                 for item in &d.items {
                     if let Some(ref k) = item.key {
-                        scan_expr(k, cur_idx, cands);
+                        scan_expr(k, cur_idx, state);
                     }
-                    scan_expr(&item.value, cur_idx, cands);
+                    scan_expr(&item.value, cur_idx, state);
                 }
             }
-            Expr::Set(s) => s.elts.iter().for_each(|e| scan_expr(e, cur_idx, cands)),
-            Expr::List(l) => l.elts.iter().for_each(|e| scan_expr(e, cur_idx, cands)),
-            Expr::Tuple(t) => t.elts.iter().for_each(|e| scan_expr(e, cur_idx, cands)),
-            Expr::Await(a) => scan_expr(&a.value, cur_idx, cands),
+            Expr::Set(s) => s.elts.iter().for_each(|e| scan_expr(e, cur_idx, state)),
+            Expr::List(l) => l.elts.iter().for_each(|e| scan_expr(e, cur_idx, state)),
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| scan_expr(e, cur_idx, state)),
+            Expr::Await(a) => scan_expr(&a.value, cur_idx, state),
             Expr::Yield(y) => {
                 if let Some(ref v) = y.value {
-                    scan_expr(v, cur_idx, cands);
+                    scan_expr(v, cur_idx, state);
                 }
             }
-            Expr::YieldFrom(y) => scan_expr(&y.value, cur_idx, cands),
+            Expr::YieldFrom(y) => scan_expr(&y.value, cur_idx, state),
             Expr::Subscript(s) => {
-                scan_expr(&s.value, cur_idx, cands);
-                scan_expr(&s.slice, cur_idx, cands);
+                scan_expr(&s.value, cur_idx, state);
+                scan_expr(&s.slice, cur_idx, state);
             }
-            Expr::Starred(s) => scan_expr(&s.value, cur_idx, cands),
+            Expr::Starred(s) => scan_expr(&s.value, cur_idx, state),
             Expr::Slice(s) => {
                 if let Some(ref l) = s.lower {
-                    scan_expr(l, cur_idx, cands);
+                    scan_expr(l, cur_idx, state);
                 }
                 if let Some(ref u) = s.upper {
-                    scan_expr(u, cur_idx, cands);
+                    scan_expr(u, cur_idx, state);
                 }
                 if let Some(ref st) = s.step {
-                    scan_expr(st, cur_idx, cands);
+                    scan_expr(st, cur_idx, state);
                 }
             }
             Expr::FString(fs) => {
@@ -4533,9 +4601,9 @@ fn collect_scoped_module_registry_attrs(
                     if let ast::FStringPartRef::FString(fp) = part {
                         for el in &fp.elements {
                             if let ast::InterpolatedStringElement::Interpolation(interp) = el {
-                                scan_expr(&interp.expression, cur_idx, cands);
+                                scan_expr(&interp.expression, cur_idx, state);
                                 if interp.format_spec.is_some() {
-                                    cands.clear();
+                                    state.cands.clear();
                                     return;
                                 }
                             }
@@ -4547,9 +4615,9 @@ fn collect_scoped_module_registry_attrs(
                 for tp in &ts.value {
                     for el in &tp.elements {
                         if let ast::InterpolatedStringElement::Interpolation(interp) = el {
-                            scan_expr(&interp.expression, cur_idx, cands);
+                            scan_expr(&interp.expression, cur_idx, state);
                             if interp.format_spec.is_some() {
-                                cands.clear();
+                                state.cands.clear();
                                 return;
                             }
                         }
@@ -4560,24 +4628,19 @@ fn collect_scoped_module_registry_attrs(
         }
     }
 
-    fn scan_stmt(
-        stmt: &Stmt,
-        cur_idx: usize,
-        is_direct_binding: bool,
-        cands: &mut BTreeMap<String, Cand>,
-    ) {
-        if cands.is_empty() {
+    fn scan_stmt(stmt: &Stmt, cur_idx: usize, is_direct_binding: bool, state: &mut ScanState) {
+        if state.cands.is_empty() {
             return;
         }
         match stmt {
             Stmt::Global(g) => {
                 for n in &g.names {
-                    cands.remove(n.as_str());
+                    state.bind_name(n.as_str());
                 }
             }
             Stmt::Nonlocal(nl) => {
                 for n in &nl.names {
-                    cands.remove(n.as_str());
+                    state.bind_name(n.as_str());
                 }
             }
             Stmt::Import(i) => {
@@ -4587,175 +4650,179 @@ fn collect_scoped_module_registry_attrs(
                         .as_ref()
                         .map(|id| id.as_str())
                         .unwrap_or_else(|| a.name.split('.').next().unwrap_or(a.name.as_str()));
-                    cands.remove(bound);
+                    state.bind_name(bound);
                 }
             }
             Stmt::ImportFrom(i) => {
+                if i.module.as_deref() == Some("inspect") {
+                    state.cands.clear();
+                    return;
+                }
                 for a in &i.names {
                     if a.name.as_str() == "*" {
-                        cands.clear();
+                        state.cands.clear();
                         return;
                     }
                     let bound = a.asname.as_deref().unwrap_or(a.name.as_str());
-                    cands.remove(bound);
+                    state.bind_name(bound);
                 }
             }
             Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::TypeAlias(_) => {
-                cands.clear();
+                state.cands.clear();
             }
             Stmt::Assign(a) => {
                 if is_direct_binding
                     && let Some((reg_base, _)) = extract_literal_module_registry_lookup(&a.value)
                 {
-                    scan_expr(reg_base, cur_idx, cands);
+                    scan_expr(reg_base, cur_idx, state);
                     return;
                 }
                 for t in &a.targets {
                     collect_target_bound_names(t, &mut |name| {
-                        cands.remove(name);
+                        state.bind_name(name);
                     });
-                    scan_expr(t, cur_idx, cands);
+                    scan_expr(t, cur_idx, state);
                 }
-                scan_expr(&a.value, cur_idx, cands);
+                scan_expr(&a.value, cur_idx, state);
             }
             Stmt::AnnAssign(a) => {
                 collect_target_bound_names(&a.target, &mut |name| {
-                    cands.remove(name);
+                    state.bind_name(name);
                 });
-                scan_expr(&a.target, cur_idx, cands);
-                scan_expr(&a.annotation, cur_idx, cands);
+                scan_expr(&a.target, cur_idx, state);
+                scan_expr(&a.annotation, cur_idx, state);
                 if let Some(ref v) = a.value {
-                    scan_expr(v, cur_idx, cands);
+                    scan_expr(v, cur_idx, state);
                 }
             }
             Stmt::AugAssign(a) => {
                 collect_target_bound_names(&a.target, &mut |name| {
-                    cands.remove(name);
+                    state.bind_name(name);
                 });
-                scan_expr(&a.target, cur_idx, cands);
-                scan_expr(&a.value, cur_idx, cands);
+                scan_expr(&a.target, cur_idx, state);
+                scan_expr(&a.value, cur_idx, state);
             }
             Stmt::Delete(d) => {
                 for t in &d.targets {
                     collect_target_bound_names(t, &mut |name| {
-                        cands.remove(name);
+                        state.bind_name(name);
                     });
-                    scan_expr(t, cur_idx, cands);
+                    scan_expr(t, cur_idx, state);
                 }
             }
             Stmt::If(i) => {
-                scan_expr(&i.test, cur_idx, cands);
+                scan_expr(&i.test, cur_idx, state);
                 for s in &i.body {
-                    scan_stmt(s, cur_idx, false, cands);
+                    scan_stmt(s, cur_idx, false, state);
                 }
                 for cl in &i.elif_else_clauses {
                     if let Some(ref t) = cl.test {
-                        scan_expr(t, cur_idx, cands);
+                        scan_expr(t, cur_idx, state);
                     }
                     for s in &cl.body {
-                        scan_stmt(s, cur_idx, false, cands);
+                        scan_stmt(s, cur_idx, false, state);
                     }
                 }
             }
             Stmt::For(f) => {
                 collect_target_bound_names(&f.target, &mut |name| {
-                    cands.remove(name);
+                    state.bind_name(name);
                 });
-                scan_expr(&f.target, cur_idx, cands);
-                scan_expr(&f.iter, cur_idx, cands);
+                scan_expr(&f.target, cur_idx, state);
+                scan_expr(&f.iter, cur_idx, state);
                 for s in &f.body {
-                    scan_stmt(s, cur_idx, false, cands);
+                    scan_stmt(s, cur_idx, false, state);
                 }
                 for s in &f.orelse {
-                    scan_stmt(s, cur_idx, false, cands);
+                    scan_stmt(s, cur_idx, false, state);
                 }
             }
             Stmt::While(w) => {
-                scan_expr(&w.test, cur_idx, cands);
+                scan_expr(&w.test, cur_idx, state);
                 for s in &w.body {
-                    scan_stmt(s, cur_idx, false, cands);
+                    scan_stmt(s, cur_idx, false, state);
                 }
                 for s in &w.orelse {
-                    scan_stmt(s, cur_idx, false, cands);
+                    scan_stmt(s, cur_idx, false, state);
                 }
             }
             Stmt::With(w) => {
                 for item in &w.items {
-                    scan_expr(&item.context_expr, cur_idx, cands);
+                    scan_expr(&item.context_expr, cur_idx, state);
                     if let Some(ref var) = item.optional_vars {
                         collect_target_bound_names(var, &mut |name| {
-                            cands.remove(name);
+                            state.bind_name(name);
                         });
-                        scan_expr(var, cur_idx, cands);
+                        scan_expr(var, cur_idx, state);
                     }
                 }
                 for s in &w.body {
-                    scan_stmt(s, cur_idx, false, cands);
+                    scan_stmt(s, cur_idx, false, state);
                 }
             }
             Stmt::Try(t) => {
                 for s in &t.body {
-                    scan_stmt(s, cur_idx, false, cands);
+                    scan_stmt(s, cur_idx, false, state);
                 }
                 for h in &t.handlers {
                     let ExceptHandler::ExceptHandler(eh) = h;
                     if let Some(ref ty) = eh.type_ {
-                        scan_expr(ty, cur_idx, cands);
+                        scan_expr(ty, cur_idx, state);
                     }
                     if let Some(ref name) = eh.name {
-                        cands.remove(name.as_str());
+                        state.bind_name(name.as_str());
                     }
                     for s in &eh.body {
-                        scan_stmt(s, cur_idx, false, cands);
+                        scan_stmt(s, cur_idx, false, state);
                     }
                 }
                 for s in &t.orelse {
-                    scan_stmt(s, cur_idx, false, cands);
+                    scan_stmt(s, cur_idx, false, state);
                 }
                 for s in &t.finalbody {
-                    scan_stmt(s, cur_idx, false, cands);
+                    scan_stmt(s, cur_idx, false, state);
                 }
             }
             Stmt::Match(m) => {
-                scan_expr(&m.subject, cur_idx, cands);
+                scan_expr(&m.subject, cur_idx, state);
                 for case in &m.cases {
                     let mut pat_names = Vec::new();
                     walk_pattern_parts(
                         &case.pattern,
-                        &mut |e| scan_expr(e, cur_idx, cands),
+                        &mut |e| scan_expr(e, cur_idx, state),
                         &mut |name| pat_names.push(name.to_owned()),
                     );
                     for name in pat_names {
-                        cands.remove(name.as_str());
+                        state.bind_name(name.as_str());
                     }
                     if let Some(ref g) = case.guard {
-                        scan_expr(g, cur_idx, cands);
+                        scan_expr(g, cur_idx, state);
                     }
                     for s in &case.body {
-                        scan_stmt(s, cur_idx, false, cands);
+                        scan_stmt(s, cur_idx, false, state);
                     }
                 }
             }
             Stmt::Return(r) => {
                 if let Some(ref v) = r.value {
-                    scan_expr(v, cur_idx, cands);
+                    scan_expr(v, cur_idx, state);
                 }
             }
             Stmt::Raise(r) => {
                 if let Some(ref e) = r.exc {
-                    scan_expr(e, cur_idx, cands);
+                    scan_expr(e, cur_idx, state);
                 }
                 if let Some(ref c) = r.cause {
-                    scan_expr(c, cur_idx, cands);
+                    scan_expr(c, cur_idx, state);
                 }
             }
             Stmt::Assert(a) => {
-                scan_expr(&a.test, cur_idx, cands);
+                scan_expr(&a.test, cur_idx, state);
                 if let Some(ref m) = a.msg {
-                    scan_expr(m, cur_idx, cands);
+                    scan_expr(m, cur_idx, state);
                 }
             }
-            Stmt::Expr(e) => scan_expr(&e.value, cur_idx, cands),
+            Stmt::Expr(e) => scan_expr(&e.value, cur_idx, state),
             _ => {}
         }
     }
@@ -4765,18 +4832,20 @@ fn collect_scoped_module_registry_attrs(
             stmt,
             Stmt::Assign(a)
                 if a.targets.len() == 1
-                    && matches!(&a.targets[0], Expr::Name(n) if cands.get(n.id.as_str()).is_some_and(|c| c.bind_idx == idx))
+                    && matches!(&a.targets[0], Expr::Name(n) if state.cands.get(n.id.as_str()).is_some_and(|c| c.bind_idx == idx))
         );
-        scan_stmt(stmt, idx, is_direct, &mut cands);
-        if cands.is_empty() {
+        scan_stmt(stmt, idx, is_direct, &mut state);
+        if state.cands.is_empty() {
             return BTreeMap::new();
         }
     }
 
-    cands
+    let allow_getattr_final = state.allow_getattr;
+    state
+        .cands
         .into_iter()
-        .filter(|(_, c)| !c.attrs.is_empty())
-        .map(|(k, c)| (k, (c.mod_key, c.attrs)))
+        .filter(|(_, c)| !c.attrs.is_empty() && (!c.used_getattr || allow_getattr_final))
+        .map(|(k, c)| (k, (c.mod_key, c.attrs, !c.has_store)))
         .collect()
 }
 
@@ -5714,7 +5783,7 @@ struct ExtractCtx<'a> {
     /// Non-escaping local `m = sys.modules["pkg.mod"]` / `.get("pkg.mod"[, None])` bindings in the
     /// active function body whose uses are limited to `m is [not] None` and direct non-dunder
     /// `m.<attr>` accesses -> `(mod_key, attrs)`.
-    scoped_module_registry_attrs: BTreeMap<String, (String, BTreeSet<String>)>,
+    scoped_module_registry_attrs: BTreeMap<String, (String, BTreeSet<String>, bool)>,
     /// Conservative union of all non-relative module/submodule aliases observed anywhere in the
     /// file (top-level or local, e.g. `"_os" -> {"os"}`, `"ur" -> {"urllib.request"}`).
     module_import_aliases: BTreeMap<String, BTreeSet<String>>,
@@ -6523,9 +6592,11 @@ impl ExtractCtx<'_> {
             .collect();
         let prev_mod_aliases = self.loader_module_aliases.clone();
         let prev_fn_aliases = self.loader_fn_aliases.clone();
+        let allow_getattr = self.can_use_unshadowed_scoped_getattr();
+        let stack_may_be_inspect = self.stack_may_be_inspect_in_scope();
         let prev_scoped_reg = std::mem::replace(
             &mut self.scoped_module_registry_attrs,
-            collect_scoped_module_registry_attrs(args, body),
+            collect_scoped_module_registry_attrs(args, body, allow_getattr, stack_may_be_inspect),
         );
         for s in body {
             self.visit_stmt_deep(
@@ -6798,9 +6869,16 @@ impl ExtractCtx<'_> {
                 self.current_enclosing_symbol = body_enclosing.map(ToOwned::to_owned);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
+                let allow_getattr = !is_local && self.can_use_unshadowed_scoped_getattr();
+                let stack_may_be_inspect = is_local || self.stack_may_be_inspect_in_scope();
                 let prev_scoped_reg = std::mem::replace(
                     &mut self.scoped_module_registry_attrs,
-                    collect_scoped_module_registry_attrs(&f.parameters, &f.body),
+                    collect_scoped_module_registry_attrs(
+                        &f.parameters,
+                        &f.body,
+                        allow_getattr,
+                        stack_may_be_inspect,
+                    ),
                 );
                 if is_local {
                     for s in &f.body {
@@ -6895,7 +6973,7 @@ impl ExtractCtx<'_> {
                     && is_local
                     && a.targets.len() == 1
                     && let Expr::Name(n) = &a.targets[0]
-                    && let Some((mod_key, attrs)) = self
+                    && let Some((mod_key, attrs, read_only)) = self
                         .scoped_module_registry_attrs
                         .get(n.id.as_str())
                         .cloned()
@@ -6903,7 +6981,30 @@ impl ExtractCtx<'_> {
                         extract_literal_module_registry_lookup(&a.value)
                     && rhs_key == mod_key
                 {
-                    self.record_literal_module_registry_value_side_effects(rhs_key);
+                    let is_http_client_module = matches!(
+                        rhs_key,
+                        "requests" | "httpx" | "aiohttp" | "urllib.request" | "http.client"
+                    );
+                    let safe_readonly_net_exc = read_only
+                        && is_http_client_module
+                        && !attrs.is_empty()
+                        && attrs.iter().all(|attr| {
+                            matches!(
+                                attr.as_str(),
+                                "exceptions"
+                                    | "HTTPError"
+                                    | "RequestException"
+                                    | "ConnectionError"
+                                    | "Timeout"
+                                    | "URLError"
+                                    | "HTTPException"
+                            )
+                        });
+                    self.record_literal_module_registry_value_side_effects_inner(
+                        rhs_key,
+                        !safe_readonly_net_exc,
+                        taints,
+                    );
                     self.uses_unresolved_namespace = true;
                     for attr in attrs {
                         self.explicit_module_refs.insert((
@@ -7297,6 +7398,11 @@ impl ExtractCtx<'_> {
                 self.dynamic_import_reasons
                     .insert(format!("reflected_io:namespace.{key}"));
             }
+            if !is_resolved_direct_io
+                && self.expr_bases_push_reflective_taints(key, true, true, taints)
+            {
+                self.uses_unresolved_namespace = true;
+            }
             if self.expr_bases_include_sys(key) {
                 self.uses_unresolvable_dynamic_import = true;
                 self.uses_unresolved_namespace = true;
@@ -7335,7 +7441,7 @@ impl ExtractCtx<'_> {
                     && !call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
                     && let Some(key) = expr_as_str(&call_args[0])
                 {
-                    self.record_literal_module_registry_value_side_effects(key);
+                    self.record_literal_module_registry_value_side_effects(key, taints);
                     if is_exact_module_registry_value_key(key) {
                         self.uses_unresolved_namespace = true;
                         self.explicit_module_refs
@@ -7394,6 +7500,7 @@ impl ExtractCtx<'_> {
                             self.dynamic_import_reasons
                                 .insert(format!("reflected_io:getattr({io_mod})"));
                         }
+                        self.expr_bases_push_reflective_taints(&first_raw, false, false, taints);
                     }
                 }
                 let all_arg_exprs = || {
@@ -7407,6 +7514,10 @@ impl ExtractCtx<'_> {
                 let call_io_mod_arg = all_arg_exprs()
                     .filter_map(dotted_expr_name)
                     .find_map(|raw| self.expr_bases_first_io_module(&raw));
+                let is_literal_getattr_args = (2..=3).contains(&call_args.len())
+                    && call_keywords.is_empty()
+                    && !call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                    && expr_as_str(&call_args[1]).is_some();
                 if let Some(refl_kind) = self.resolve_sys_reflective_callee(&call.func) {
                     if refl_kind == "operator.attrgetter" {
                         for arg in call_args {
@@ -7432,6 +7543,24 @@ impl ExtractCtx<'_> {
                                     self.dynamic_import_reasons
                                         .insert("reflected_io:attrgetter".to_owned());
                                 }
+                                for seg in s.split('.') {
+                                    if matches!(seg, "__builtins__" | "f_builtins") {
+                                        Self::push_taint_unique(
+                                            taints,
+                                            "call:reflect.builtins".to_owned(),
+                                        );
+                                    }
+                                    if is_unaudited_exec_attr(seg) {
+                                        Self::push_taint_unique(
+                                            taints,
+                                            format!("call:getattr.{seg}"),
+                                        );
+                                        self.uses_dynamic_file_exec = true;
+                                        self.uses_unresolved_namespace = true;
+                                        self.dynamic_import_reasons
+                                            .insert(format!("attrgetter.{seg}"));
+                                    }
+                                }
                             }
                         }
                     } else if refl_kind == "operator.methodcaller" {
@@ -7451,6 +7580,16 @@ impl ExtractCtx<'_> {
                                 self.dynamic_import_reasons
                                     .insert("reflected_io:methodcaller".to_owned());
                             }
+                            if matches!(s, "__builtins__" | "f_builtins") {
+                                Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                            }
+                            if is_unaudited_exec_attr(s) {
+                                Self::push_taint_unique(taints, format!("call:getattr.{s}"));
+                                self.uses_dynamic_file_exec = true;
+                                self.uses_unresolved_namespace = true;
+                                self.dynamic_import_reasons
+                                    .insert(format!("methodcaller.{s}"));
+                            }
                         }
                     } else if refl_kind != "builtins.getattr" || literal_getattr_attr.is_none() {
                         let short = refl_kind.rsplit('.').next().unwrap_or(refl_kind);
@@ -7459,16 +7598,21 @@ impl ExtractCtx<'_> {
                             self.dynamic_import_reasons
                                 .insert(format!("module_registry:{short}(sys)"));
                         }
-                        if let Some(io_mod) = call_io_mod_arg.as_deref()
-                            && !(refl_kind == "builtins.getattr"
-                                && (2..=3).contains(&call_args.len())
-                                && call_keywords.is_empty()
-                                && !call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
-                                && expr_as_str(&call_args[1]).is_some())
-                        {
-                            self.uses_unresolvable_asset_io = true;
-                            self.dynamic_import_reasons
-                                .insert(format!("reflected_io:{short}({io_mod})"));
+                        if !(refl_kind == "builtins.getattr" && is_literal_getattr_args) {
+                            if let Some(io_mod) = call_io_mod_arg.as_deref() {
+                                self.uses_unresolvable_asset_io = true;
+                                self.dynamic_import_reasons
+                                    .insert(format!("reflected_io:{short}({io_mod})"));
+                            }
+                            let include_builtins = refl_kind != "builtins.getattr";
+                            for raw in all_arg_exprs().filter_map(dotted_expr_name) {
+                                self.expr_bases_push_reflective_taints(
+                                    &raw,
+                                    false,
+                                    include_builtins,
+                                    taints,
+                                );
+                            }
                         }
                     }
                 } else if let Expr::Call(inner) = unwrap_named_expr(call.func.as_ref())
@@ -7485,6 +7629,9 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
                             .insert(format!("reflected_io:{short}({io_mod})"));
+                    }
+                    for raw in all_arg_exprs().filter_map(dotted_expr_name) {
+                        self.expr_bases_push_reflective_taints(&raw, false, true, taints);
                     }
                 }
 
@@ -7677,6 +7824,34 @@ impl ExtractCtx<'_> {
                         taints.push(tag);
                     }
                 }
+                // Immediate (or walrus-wrapped) dynamic calls on `builtins`
+                // (`getattr(builtins, k)(...)`, `(fn := getattr(builtins, k))(...)`) can invoke
+                // `eval`/`exec`/`__import__`, while non-called exception-class lookups
+                // (`getattr(builtins, name, None)`) stay unpenalized.
+                if let Expr::Call(inner) = unwrap_named_expr(call.func.as_ref())
+                    && self.is_builtin_getattr_callee(&inner.func)
+                    && self.extract_literal_getattr_any(inner).is_none()
+                    && inner
+                        .arguments
+                        .args
+                        .iter()
+                        .chain(inner.arguments.keywords.iter().map(|kw| &kw.value))
+                        .filter_map(dotted_expr_name)
+                        .any(|r| self.expand_literal_getattr_bases(&r).contains("builtins"))
+                {
+                    Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                }
+                if !io_callee.is_empty() {
+                    for expanded in self.expand_literal_getattr_bases(&io_callee) {
+                        if expanded == "__pyrn_builtins__.dyn_attr" {
+                            Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                        } else if is_direct_unaudited_process_callee(&expanded) {
+                            Self::push_taint_unique(taints, format!("call:{expanded}"));
+                            self.uses_dynamic_file_exec = true;
+                            self.dynamic_import_reasons.insert(expanded);
+                        }
+                    }
+                }
                 if callee == "subprocess.call"
                     || callee == "Popen"
                     || callee.ends_with(".Popen")
@@ -7834,7 +8009,7 @@ impl ExtractCtx<'_> {
                 if let Some(reg_base) = module_registry_attr_base(&sub.value)
                     && let Some(key) = expr_as_str(&sub.slice)
                 {
-                    self.record_literal_module_registry_value_side_effects(key);
+                    self.record_literal_module_registry_value_side_effects(key, taints);
                     if is_exact_module_registry_value_key(key) {
                         self.uses_unresolved_namespace = true;
                         self.explicit_module_refs
@@ -7906,11 +8081,13 @@ impl ExtractCtx<'_> {
                         self.dynamic_import_reasons
                             .insert(format!("reflected_io:{io_mod}.{}", a.attr.as_str()));
                     }
+                    self.expr_bases_push_reflective_taints(&raw_base, false, true, taints);
                 }
                 if matches!(a.attr.as_str(), "__builtins__" | "f_builtins") {
                     self.uses_unresolvable_asset_io = true;
                     self.dynamic_import_reasons
                         .insert(format!("reflected_io:{}", a.attr.as_str()));
+                    Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
                 }
                 if builtin_reflection && matches!(a.attr.as_str(), "eval" | "exec") {
                     self.uses_dynamic_file_exec = true;
@@ -8092,7 +8269,43 @@ impl ExtractCtx<'_> {
         }
     }
 
-    fn record_literal_module_registry_value_side_effects(&mut self, key: &str) {
+    fn stack_may_be_inspect_in_scope(&self) -> bool {
+        self.namespace_bindings.contains("stack")
+            || self.namespace_bindings.contains("*")
+            || self.provenance.imports.values().any(|o| match o {
+                ImportOrigin::WholeModule(m) => m == "inspect",
+                ImportOrigin::From { module, .. } => module == "inspect",
+            })
+    }
+
+    fn can_use_unshadowed_scoped_getattr(&self) -> bool {
+        !self.namespace_bindings.contains("getattr")
+            && !self.namespace_bindings.contains("*")
+            && !self.namespace_bindings.contains("builtins")
+            && !self.provenance.imports.values().any(|o| match o {
+                ImportOrigin::WholeModule(m) => m == "builtins",
+                ImportOrigin::From { module, .. } => module == "builtins",
+            })
+            && !self.module_import_aliases.values().any(|s| {
+                s.iter()
+                    .any(|t| t == "builtins" || t.starts_with("builtins."))
+            })
+    }
+
+    fn record_literal_module_registry_value_side_effects(
+        &mut self,
+        key: &str,
+        taints: &mut Vec<String>,
+    ) {
+        self.record_literal_module_registry_value_side_effects_inner(key, true, taints);
+    }
+
+    fn record_literal_module_registry_value_side_effects_inner(
+        &mut self,
+        key: &str,
+        emit_network_taint: bool,
+        taints: &mut Vec<String>,
+    ) {
         if is_io_asset_module(key) {
             self.uses_unresolvable_asset_io = true;
             self.dynamic_import_reasons
@@ -8103,11 +8316,58 @@ impl ExtractCtx<'_> {
             || key == "runpy"
             || key.starts_with("runpy.")
             || key == "pty"
+            || key == "_winapi"
+            || key == "_posixsubprocess"
         {
             self.uses_dynamic_file_exec = true;
             self.dynamic_import_reasons
                 .insert(format!("sys.modules[{key}]"));
         }
+        if is_unaudited_process_or_ffi_module(key) || key == "builtins" {
+            Self::push_taint_unique(taints, format!("call:reflect.{key}"));
+        } else if emit_network_taint && is_unaudited_network_module(key) {
+            Self::push_taint_unique(taints, format!("network:reflect.{key}"));
+        }
+    }
+
+    fn push_reflective_module_taint(
+        mod_name: &str,
+        include_builtins: bool,
+        taints: &mut Vec<String>,
+    ) -> bool {
+        if is_unaudited_process_or_ffi_module(mod_name)
+            || (include_builtins && mod_name == "builtins")
+        {
+            Self::push_taint_unique(taints, format!("call:reflect.{mod_name}"));
+            return true;
+        }
+        if is_unaudited_network_module(mod_name) {
+            Self::push_taint_unique(taints, format!("network:reflect.{mod_name}"));
+            return true;
+        }
+        false
+    }
+
+    fn expr_bases_push_reflective_taints(
+        &self,
+        raw: &str,
+        include_callable_aliases: bool,
+        include_builtins: bool,
+        taints: &mut Vec<String>,
+    ) -> bool {
+        let mut pushed = false;
+        for cand in self.expand_literal_getattr_bases(raw) {
+            if Self::push_reflective_module_taint(&cand, include_builtins, taints) {
+                pushed = true;
+            } else if include_callable_aliases && cand == "__pyrn_builtins__.dyn_attr" {
+                Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                pushed = true;
+            } else if include_callable_aliases && is_direct_unaudited_process_callee(&cand) {
+                Self::push_taint_unique(taints, format!("call:reflect.{cand}"));
+                pushed = true;
+            }
+        }
+        pushed
     }
 
     fn record_monotone_expr_aliases(&mut self, names: &[&str], value: &Expr) {
@@ -8120,6 +8380,20 @@ impl ExtractCtx<'_> {
             {
                 Some("operator.attrgetter") => Some("__pyrn_operator__.attrgetter_bound"),
                 Some("operator.methodcaller") => Some("__pyrn_operator__.methodcaller_bound"),
+                Some("builtins.getattr")
+                    if self.extract_literal_getattr_any(inner_call).is_none()
+                        && inner_call
+                            .arguments
+                            .args
+                            .iter()
+                            .chain(inner_call.arguments.keywords.iter().map(|kw| &kw.value))
+                            .filter_map(dotted_expr_name)
+                            .any(|r| {
+                                self.expand_literal_getattr_bases(&r).contains("builtins")
+                            }) =>
+                {
+                    Some("__pyrn_builtins__.dyn_attr")
+                }
                 _ => None,
             }
         {
@@ -8151,11 +8425,15 @@ impl ExtractCtx<'_> {
             }
         }
         for cand in self.expand_literal_getattr_bases(&rhs_dotted) {
-            let is_io_alias = is_io_asset_module(&cand)
+            let is_tracked_alias = is_io_asset_module(&cand)
+                || is_unaudited_process_or_ffi_module(&cand)
+                || is_unaudited_network_module(&cand)
+                || is_direct_unaudited_process_callee(&cand)
+                || cand == "__pyrn_builtins__.dyn_attr"
                 || cand
                     .rsplit_once('.')
                     .is_some_and(|(m, a)| is_known_io_module_attr(m, a));
-            if is_io_alias {
+            if is_tracked_alias {
                 for name in names {
                     self.module_import_aliases
                         .entry((*name).to_owned())
@@ -8544,11 +8822,15 @@ impl ExtractCtx<'_> {
                 self.dynamic_import_reasons
                     .insert(format!("reflected_io:{io_mod}.{attr_name}"));
             }
+            for base in &cand_bases {
+                Self::push_reflective_module_taint(base, true, taints);
+            }
         }
         if matches!(attr_name, "__builtins__" | "f_builtins") {
             self.uses_unresolvable_asset_io = true;
             self.dynamic_import_reasons
                 .insert(format!("reflected_io:{attr_name}"));
+            Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
         }
         if !is_resolved_direct_io
             && (is_unambiguous_reflected_io_attr(attr_name)
@@ -8590,11 +8872,8 @@ impl ExtractCtx<'_> {
                     | "subprocess.call"
                     | "subprocess.check_output"
                     | "subprocess.check_call"
-                    | "os.system"
                     | "os.popen"
-                    | "pty.spawn"
-            ) || synthetic.starts_with("os.exec")
-                || synthetic.starts_with("os.spawn")
+            ) || is_direct_unaudited_process_callee(&synthetic)
                 || synthetic.ends_with(".Popen")
                 || synthetic.ends_with(".create_subprocess_exec")
                 || synthetic.ends_with(".create_subprocess_shell");
@@ -8665,25 +8944,7 @@ impl ExtractCtx<'_> {
         // cannot bypass static call/network/exec/env/Django tracking either. Direct
         // `platform.system()` calls remain unaffected; only reflective `getattr(..., "system")`
         // emits `call:getattr.system`.
-        let is_unaudited_exec_attr = matches!(
-            attr_name,
-            "system"
-                | "spawn"
-                | "execl"
-                | "execle"
-                | "execlp"
-                | "execlpe"
-                | "execv"
-                | "execve"
-                | "execvp"
-                | "execvpe"
-        ) || attr_name.strip_prefix("spawn").is_some_and(|suffix| {
-            matches!(
-                suffix,
-                "l" | "le" | "lp" | "lpe" | "v" | "ve" | "vp" | "vpe"
-            )
-        });
-        if is_unaudited_exec_attr {
+        if is_unaudited_exec_attr(attr_name) {
             if !emitted_call_taint {
                 Self::push_taint_unique(taints, format!("call:getattr.{attr_name}"));
             }
@@ -8791,6 +9052,7 @@ impl ExtractCtx<'_> {
             self.uses_unresolvable_asset_io = true;
             self.dynamic_import_reasons
                 .insert("reflected_io:__builtins__".to_owned());
+            Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
         }
         if is_annotation_evaluator(n.id.as_str()) {
             self.uses_unresolvable_dynamic_import = true;
@@ -9138,6 +9400,98 @@ fn record_io_asset_path_valid(raw: &str, out: &mut BTreeSet<String>) -> bool {
 
 fn record_io_asset_path(raw: &str, out: &mut BTreeSet<String>) {
     let _ = record_io_asset_path_valid(raw, out);
+}
+
+fn is_unaudited_process_or_ffi_module(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "os" | "posix"
+            | "nt"
+            | "subprocess"
+            | "pty"
+            | "runpy"
+            | "ctypes"
+            | "_ctypes"
+            | "cffi"
+            | "_winapi"
+            | "_posixsubprocess"
+            | "webbrowser"
+            | "multiprocessing"
+            | "fcntl"
+            | "resource"
+            | "winreg"
+            | "msvcrt"
+    ) || mod_name.starts_with("subprocess.")
+        || mod_name.starts_with("multiprocessing.")
+        || mod_name.starts_with("ctypes.")
+        || mod_name.starts_with("cffi.")
+        || mod_name.starts_with("runpy.")
+}
+
+fn is_unaudited_network_module(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "socket" | "_socket" | "urllib.request" | "http.client" | "requests" | "httpx" | "aiohttp"
+    ) || mod_name.starts_with("requests.")
+        || mod_name.starts_with("httpx.")
+        || mod_name.starts_with("aiohttp.")
+}
+
+fn is_unaudited_exec_attr(attr_name: &str) -> bool {
+    matches!(
+        attr_name,
+        "system"
+            | "spawn"
+            | "posix_spawn"
+            | "posix_spawnp"
+            | "fork"
+            | "forkpty"
+            | "startfile"
+            | "CreateProcess"
+            | "fork_exec"
+            | "execl"
+            | "execle"
+            | "execlp"
+            | "execlpe"
+            | "execv"
+            | "execve"
+            | "execvp"
+            | "execvpe"
+    ) || attr_name.strip_prefix("spawn").is_some_and(|suffix| {
+        matches!(
+            suffix,
+            "l" | "le" | "lp" | "lpe" | "v" | "ve" | "vp" | "vpe"
+        )
+    })
+}
+
+fn is_direct_unaudited_process_callee(callee: &str) -> bool {
+    matches!(
+        callee,
+        "os.system"
+            | "posix.system"
+            | "nt.system"
+            | "os.posix_spawn"
+            | "os.posix_spawnp"
+            | "posix.posix_spawn"
+            | "posix.posix_spawnp"
+            | "os.fork"
+            | "os.forkpty"
+            | "posix.fork"
+            | "posix.forkpty"
+            | "pty.spawn"
+            | "pty.fork"
+            | "os.startfile"
+            | "nt.startfile"
+            | "_winapi.CreateProcess"
+            | "_posixsubprocess.fork_exec"
+            | "webbrowser.open"
+    ) || callee.starts_with("os.exec")
+        || callee.starts_with("posix.exec")
+        || callee.starts_with("nt.exec")
+        || callee.starts_with("os.spawn")
+        || callee.starts_with("posix.spawn")
+        || callee.starts_with("nt.spawn")
 }
 
 fn is_path_taking_open_module(mod_name: &str) -> bool {
