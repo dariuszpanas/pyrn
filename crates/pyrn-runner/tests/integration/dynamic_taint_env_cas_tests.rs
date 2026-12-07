@@ -1430,19 +1430,26 @@ async fn pep578_sqlite3_connect_and_glob_glob2_track_assets_and_taint_external_p
             .unwrap_or_else(|| panic!("missing trace for {suffix}"))
     }
 
-    // Run 1: all 5 pass; 4 cacheable (:memory:, repo_db, glob non-wildcard, glob tmp root_dir),
-    // external sqlite DB emits dynamic:external_file_read and is NOT seeded.
+    // Run 1: all 5 pass; 3 cacheable (:memory:, glob non-wildcard, glob tmp root_dir).
+    // In-repo file-backed sqlite records data.sqlite in read_assets for TIA AND conservatively
+    // emits dynamic:sqlite3.connect (preventing stale CAS hits across WAL/sidecar updates);
+    // external sqlite DB emits dynamic:external_file_read.
     let out1 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
         .await
         .expect("run1");
     assert_eq!(out1.report.exit_code, 0, "{:?}", out1.report.results);
     assert_eq!(out1.report.passed, 5);
+    let repo_db_tr = trace_of(&out1, "::test_repo_db_caches_and_invalidates");
     assert!(
-        trace_of(&out1, "::test_repo_db_caches_and_invalidates")
-            .read_assets
-            .iter()
-            .any(|a| a == "data.sqlite"),
+        repo_db_tr.read_assets.iter().any(|a| a == "data.sqlite"),
         "sqlite3.connect must record data.sqlite in read_assets"
+    );
+    assert!(
+        repo_db_tr
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:sqlite3.connect"),
+        "in-repo on-disk sqlite3.connect must emit dynamic:sqlite3.connect"
     );
     assert!(
         trace_of(&out1, "::test_ext_db_stays_uncached")
@@ -1464,21 +1471,24 @@ async fn pep578_sqlite3_connect_and_glob_glob2_track_assets_and_taint_external_p
             .is_empty(),
         "glob.glob with root_dir=tmp_path must not record repo-root listed_dirs"
     );
-    assert_eq!(out1.cache_seeded, 4);
+    assert_eq!(out1.cache_seeded, 3);
 
-    // Run 2 (unchanged): all 4 cacheable tests HIT CAS; external DB re-runs.
+    // Run 2 (unchanged): all 3 cacheable tests HIT CAS; on-disk sqlite DBs re-run.
     let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
         .await
         .expect("run2");
     assert_eq!(out2.report.exit_code, 0);
     for cached in [
         "::test_memory_and_uri_cache",
-        "::test_repo_db_caches_and_invalidates",
         "::test_glob_non_wildcard_tracks_version",
         "::test_glob_tmp_root_dir_caches",
     ] {
         assert_eq!(outcome(&out2, cached), TestOutcome::Cached, "{cached}");
     }
+    assert_eq!(
+        outcome(&out2, "::test_repo_db_caches_and_invalidates"),
+        TestOutcome::Passed
+    );
     assert_eq!(
         outcome(&out2, "::test_ext_db_stays_uncached"),
         TestOutcome::Passed
@@ -1547,15 +1557,24 @@ async fn pep578_sqlite3_connect_and_glob_glob2_track_assets_and_taint_external_p
     assert!(!pyrn_core::is_verified_reflect_lines_backend(
         &parsed.monitoring_backend
     ));
+    let standalone_sqlite = parsed
+        .tests
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_repo_db_caches_and_invalidates"))
+        .expect("sqlite trace");
     assert!(
-        parsed
-            .tests
-            .iter()
-            .find(|t| t.nodeid.ends_with("::test_repo_db_caches_and_invalidates"))
-            .expect("sqlite trace")
+        standalone_sqlite
             .read_assets
             .iter()
             .any(|a| a == "data.sqlite")
+    );
+    assert!(
+        standalone_sqlite
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:sqlite3.connect"),
+        "standalone tracer must emit dynamic:sqlite3.connect for in-repo on-disk sqlite DB: {:?}",
+        standalone_sqlite.taint_reasons
     );
     assert!(
         parsed
@@ -1787,10 +1806,10 @@ def test_2_second_only(fx2):
         tr_fx2.env_vars_read
     );
 
-    // Run 2 (warm): pure/tracked tests cache, reflective ones re-run.
+    // Run 2 (warm): pure/in-memory/tracked tests cache; file-backed sqlite & reflective ones re-run.
     let out2 = run_cas(None).await;
     assert_eq!(out2.report.exit_code, 0);
-    assert_eq!(outcome(&out2, "::test_multi_mode_ro"), TestOutcome::Cached);
+    assert_eq!(outcome(&out2, "::test_multi_mode_ro"), TestOutcome::Passed);
     assert_eq!(
         outcome(&out2, "::test_last_mode_memory_caches"),
         TestOutcome::Cached
@@ -2210,4 +2229,207 @@ def test_2_second_only(fx2):
     );
     assert_eq!(outcome(&td3, "::test_clean_sess"), TestOutcome::Cached);
     assert_eq!(outcome(&td3, "::test_gfv_clean"), TestOutcome::Cached);
+
+    // 9. Reflected `getattr(sqlite3, 'connect')('data.sqlite')` on a WAL-mode repo DB whose
+    //    uncheckpointed WAL is mutated by a second open connection (leaving `data.sqlite` bytes
+    //    unchanged!) must never serve a stale passing CAS hit, while `:memory:` stays cached;
+    //    standalone `pytest_pyrn_trace.py` records both `data.sqlite`, `data.sqlite-wal`, and
+    //    `dynamic:sqlite3.connect`.
+    let wal_repo = tmp.path().join("wal_repo");
+    let wal_cache = tmp.path().join("wal_cas");
+    fs::create_dir_all(wal_repo.join("tests")).expect("mkdir wal tests");
+    write_text(&wal_repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    let wal_db = wal_repo.join("data.sqlite");
+    let wal_sidecar = wal_repo.join("data.sqlite-wal");
+    let wal_cmd = tmp.path().join("wal_cmd.txt");
+    let wal_ack = tmp.path().join("wal_ack.txt");
+    struct ChildCleanup(std::process::Child);
+    impl Drop for ChildCleanup {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut wal_holder = ChildCleanup(
+        Command::new(&python)
+            .args([
+                "-c",
+                concat!(
+                    "import pathlib, sqlite3, sys, time\n",
+                    "db, cmd_p, ack_p = map(pathlib.Path, sys.argv[1:4])\n",
+                    "con = sqlite3.connect(str(db))\n",
+                    "con.execute('PRAGMA journal_mode=WAL')\n",
+                    "con.execute('PRAGMA wal_autocheckpoint=0')\n",
+                    "con.execute('CREATE TABLE kv (v TEXT)')\n",
+                    "con.execute(\"INSERT INTO kv VALUES ('v1')\")\n",
+                    "con.commit()\n",
+                    "ack_p.write_text('ready1', encoding='utf-8')\n",
+                    "deadline = time.monotonic() + 30.0\n",
+                    "while time.monotonic() < deadline:\n",
+                    "    if cmd_p.exists() and cmd_p.read_text(encoding='utf-8') == 'update':\n",
+                    "        con.execute(\"UPDATE kv SET v = 'v2'\")\n",
+                    "        con.commit()\n",
+                    "        ack_p.write_text('ready2', encoding='utf-8')\n",
+                    "        break\n",
+                    "    time.sleep(0.02)\n",
+                    "while time.monotonic() < deadline:\n",
+                    "    if cmd_p.exists() and cmd_p.read_text(encoding='utf-8') == 'stop':\n",
+                    "        break\n",
+                    "    time.sleep(0.02)\n",
+                    "con.close()\n",
+                ),
+                wal_db.to_str().expect("wal db utf8"),
+                wal_cmd.to_str().expect("wal cmd utf8"),
+                wal_ack.to_str().expect("wal ack utf8"),
+            ])
+            .spawn()
+            .expect("spawn wal holder"),
+    );
+    for _ in 0..500 {
+        if fs::read_to_string(&wal_ack).ok().as_deref() == Some("ready1") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(&wal_ack).ok().as_deref(),
+        Some("ready1"),
+        "wal holder failed to initialize WAL db"
+    );
+    let main_bytes_before = fs::read(&wal_db).expect("read data.sqlite before");
+    let wal_bytes_before = fs::read(&wal_sidecar).expect("read data.sqlite-wal before");
+    write_text(
+        &wal_repo.join("tests/test_wal.py"),
+        concat!(
+            "import sqlite3\n",
+            "def test_reflected_wal_db():\n",
+            "    con = getattr(sqlite3, 'connect')('data.sqlite')\n",
+            "    try:\n",
+            "        assert con.execute('SELECT v FROM kv').fetchone() == ('v1',)\n",
+            "    finally:\n",
+            "        con.close()\n",
+        ),
+    );
+    write_text(
+        &wal_repo.join("tests/test_wal_mem.py"),
+        concat!(
+            "import sqlite3\n",
+            "def test_mem_stays_cached():\n",
+            "    con = sqlite3.connect(':memory:')\n",
+            "    try:\n",
+            "        assert con.execute('SELECT 1').fetchone() == (1,)\n",
+            "    finally:\n",
+            "        con.close()\n",
+        ),
+    );
+    let run_wal = || {
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: wal_repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(wal_cache.clone()),
+                trace: true,
+                trace_granularity: "test".to_owned(),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        async move {
+            execute_unified_run_with_env(&opts, Some(&clean_env()))
+                .await
+                .expect("wal run")
+        }
+    };
+    let w1 = run_wal().await;
+    assert_eq!(w1.report.exit_code, 0, "{:?}", w1.report.results);
+    assert_eq!(
+        w1.cache_seeded, 1,
+        "only :memory: test may seed CAS; WAL repo DB must stay unseeded"
+    );
+    let w1_tr = w1
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_reflected_wal_db"))
+        .expect("wal trace");
+    assert!(w1_tr.read_assets.iter().any(|a| a == "data.sqlite"));
+    assert!(w1_tr.read_assets.iter().any(|a| a == "data.sqlite-wal"));
+    assert!(
+        w1_tr
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:sqlite3.connect"),
+        "expected dynamic:sqlite3.connect, got {:?}",
+        w1_tr.taint_reasons
+    );
+    // Standalone pytest_pyrn_trace.py parity on the active WAL database.
+    let wal_standalone = tmp.path().join("wal_standalone.json");
+    let py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    let wal_st = Command::new(&python)
+        .current_dir(&wal_repo)
+        .env("PYTHONPATH", &py_dir)
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            wal_standalone.to_str().expect("wal standalone utf8"),
+            "tests/test_wal.py",
+        ])
+        .status()
+        .expect("standalone wal pytest");
+    assert!(wal_st.success());
+    let wal_parsed = serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+        &fs::read_to_string(&wal_standalone).expect("read wal standalone"),
+    )
+    .expect("parse wal standalone")
+    .into_expanded();
+    let wal_st_tr = wal_parsed
+        .tests
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_reflected_wal_db"))
+        .expect("standalone wal test trace");
+    assert!(wal_st_tr.read_assets.iter().any(|a| a == "data.sqlite"));
+    assert!(wal_st_tr.read_assets.iter().any(|a| a == "data.sqlite-wal"));
+    assert!(
+        wal_st_tr
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:sqlite3.connect"),
+        "standalone expected dynamic:sqlite3.connect, got {:?}",
+        wal_st_tr.taint_reasons
+    );
+    // Commit uncheckpointed WAL update while keeping the writer open: main DB bytes stay identical!
+    write_text(&wal_cmd, "update");
+    for _ in 0..500 {
+        if fs::read_to_string(&wal_ack).ok().as_deref() == Some("ready2") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_to_string(&wal_ack).ok().as_deref(), Some("ready2"));
+    assert_eq!(
+        fs::read(&wal_db).expect("read data.sqlite after"),
+        main_bytes_before,
+        "main data.sqlite bytes must stay unchanged by uncheckpointed WAL commit"
+    );
+    assert_ne!(
+        fs::read(&wal_sidecar).expect("read data.sqlite-wal after"),
+        wal_bytes_before,
+        "data.sqlite-wal must reflect committed update"
+    );
+    let w2 = run_wal().await;
+    write_text(&wal_cmd, "stop");
+    let _ = wal_holder.0.wait();
+    assert_ne!(w2.report.exit_code, 0, "WAL update must fail test on Run 2");
+    assert_eq!(outcome(&w2, "::test_reflected_wal_db"), TestOutcome::Failed);
+    assert_eq!(outcome(&w2, "::test_mem_stays_cached"), TestOutcome::Cached);
 }

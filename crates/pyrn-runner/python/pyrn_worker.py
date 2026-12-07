@@ -757,8 +757,11 @@ def _resolve_sqlite_connect_target(db_arg: object) -> tuple[str | None, bool]:
                 k, eq, v = part.partition("=")
                 if not eq:
                     continue
-                if _unquote_file_uri(k) == "mode":
+                key = _unquote_file_uri(k)
+                if key == "mode":
                     last_mode = _unquote_file_uri(v)
+                elif key == "vfs":
+                    return None, True
             if last_mode == "memory":
                 return (raw, False) if os.path.exists(raw) else (None, False)
         if uri_path.startswith("//"):
@@ -786,13 +789,18 @@ def _resolve_sqlite_connect_target(db_arg: object) -> tuple[str | None, bool]:
     return raw, False
 
 
-def _record_audit_external_taint(
+def _record_audit_taint(
     tracer: _WorkerTracer,
     cap: _TestCapture | None,
     col_cap: _CollectionCapture | None,
+    reason: str,
 ) -> None:
     if cap is not None:
-        tracer._add_cap_taint(cap, "dynamic:external_file_read")
+        add_taint = getattr(tracer, "_add_cap_taint", None)
+        if add_taint is not None:
+            add_taint(cap, reason)
+        else:
+            cap.taint_reasons.add(reason)
     elif col_cap is not None:
         caller_rel = _repo_caller_rel(
             tracer.root_str,
@@ -804,8 +812,16 @@ def _record_audit_external_taint(
             tracer._caller_filename_cache,
         )
         if caller_rel is not None:
-            col_cap.taint_reasons.add("dynamic:external_file_read")
-            tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
+            col_cap.taint_reasons.add(reason)
+            tracer.record_import_taint(caller_rel, reason)
+
+
+def _record_audit_external_taint(
+    tracer: _WorkerTracer,
+    cap: _TestCapture | None,
+    col_cap: _CollectionCapture | None,
+) -> None:
+    _record_audit_taint(tracer, cap, col_cap, "dynamic:external_file_read")
 
 
 def _record_audit_asset_path(
@@ -813,7 +829,7 @@ def _record_audit_asset_path(
     cap: _TestCapture | None,
     col_cap: _CollectionCapture | None,
     path_arg: str | os.PathLike[str],
-) -> None:
+) -> bool:
     if cap is not None:
         rel, is_symlink = _normalize_trace_repo_rel(
             path_arg,
@@ -829,6 +845,7 @@ def _record_audit_asset_path(
                 tracer._add_cap_asset(cap, rel)
                 if is_symlink:
                     tracer._add_cap_taint(cap, "dynamic:symlink_read")
+            return True
         elif not _is_benign_external_path(
             path_arg,
             tracer.root_str,
@@ -849,8 +866,6 @@ def _record_audit_asset_path(
             tracer.raw_root_lower,
         )
         if rel is not None:
-            if rel.endswith(".pyc"):
-                return
             caller_rel = _repo_caller_rel(
                 tracer.root_str,
                 tracer.root_lower,
@@ -861,11 +876,13 @@ def _record_audit_asset_path(
                 tracer._caller_filename_cache,
             )
             if caller_rel is not None:
-                col_cap.read_assets.add(rel)
-                tracer.record_import_asset(caller_rel, rel)
-                if is_symlink:
-                    col_cap.taint_reasons.add("dynamic:symlink_read")
-                    tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+                if not rel.endswith(".pyc"):
+                    col_cap.read_assets.add(rel)
+                    tracer.record_import_asset(caller_rel, rel)
+                    if is_symlink:
+                        col_cap.taint_reasons.add("dynamic:symlink_read")
+                        tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+                return True
         elif not _is_benign_external_path(
             path_arg,
             tracer.root_str,
@@ -875,6 +892,7 @@ def _record_audit_asset_path(
             tracer._root_norm_prefix,
         ):
             _record_audit_external_taint(tracer, None, col_cap)
+    return False
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
@@ -1022,7 +1040,16 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         if force_external:
             _record_audit_external_taint(tracer, cap, col_cap)
         elif db_target is not None:
-            _record_audit_asset_path(tracer, cap, col_cap, db_target)
+            if _record_audit_asset_path(tracer, cap, col_cap, db_target):
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = f"{db_target}{suffix}"
+                    try:
+                        has_sidecar = os.path.lexists(sidecar)
+                    except (OSError, ValueError):
+                        has_sidecar = False
+                    if has_sidecar:
+                        _record_audit_asset_path(tracer, cap, col_cap, sidecar)
+                _record_audit_taint(tracer, cap, col_cap, "dynamic:sqlite3.connect")
     elif event == "glob.glob/2" or (event == "glob.glob" and sys.version_info < (3, 10)):
         path_arg = args[0] if args else None
         root_dir = args[2] if (event == "glob.glob/2" and len(args) > 2) else None
