@@ -80,7 +80,7 @@ fn django_virtual_hubs_preserve_exact_tia_and_cas_closure_semantics() {
     );
     base.insert(
         "apps/core/reflect.py",
-        b"def dyn_call(mod, attr_name):\n    return getattr(mod, attr_name)()\n".to_vec(),
+        b"def dyn_call(mod, attr_name):\n    return getattr(mod, attr_name)\n".to_vec(),
     );
     base.insert(
         "apps/core/introspect.py",

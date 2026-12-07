@@ -3434,3 +3434,309 @@ fn unresolved_asset_readers_and_raw_source_consumers_trigger_on_comment_only_pyt
     let p_ex = plan(&ex_base, &ex_cand, ConfidenceTier::StrictImpacted, None);
     assert_eq!(p_ex.selected_files, ["tests/test_lit_reader.py"]);
 }
+
+#[test]
+fn escaped_and_deferred_computed_reader_lookups_preserve_asset_fanout() {
+    let reader_cases: &[(&str, &str)] = &[
+        (
+            "deferred_getattr_param_with_io_caller",
+            "import io\ndef read(module, method, path):\n    reader = getattr(module, method)\n    return reader(path).read()\ndef test_r():\n    assert read(io, 'open', 'VERSION')\n",
+        ),
+        (
+            "deferred_getattr_standalone_no_io_import",
+            "def read(module, method, path):\n    reader = getattr(module, method)\n    return reader(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "deferred_getattr_chained_alias",
+            "def read(module, method, path):\n    r1 = getattr(module, method)\n    r2 = r1\n    return r2(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "deferred_getattr_zero_arg_method",
+            "def read_zero(path_obj, method):\n    reader = getattr(path_obj, method)\n    return reader()\ndef test_r():\n    assert callable(read_zero)\n",
+        ),
+        (
+            "immediate_getattr_zero_arg_method",
+            "def read_zero(path_obj, method):\n    return getattr(path_obj, method)()\ndef test_r():\n    assert callable(read_zero)\n",
+        ),
+        (
+            "walrus_immediate_getattr",
+            "def read(module, method, path):\n    return (reader := getattr(module, method))(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "walrus_deferred_getattr",
+            "def read(module, method, path):\n    if (reader := getattr(module, method)):\n        return reader(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "returned_getattr_called_in_same_module",
+            "def get_reader(module, method):\n    reader = getattr(module, method)\n    return reader\ndef read(module, method, path):\n    fn = get_reader(module, method)\n    return fn(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "container_list_stored_reader",
+            "def read(module, method, path):\n    box = [getattr(module, method)]\n    return box[0](path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "container_dict_stored_reader",
+            "def read(module, method, path):\n    box = {'r': getattr(module, method)}\n    fn = box['r']\n    return fn(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "container_append_stored_reader",
+            "def read(module, method, path):\n    box = []\n    box.append(getattr(module, method))\n    return box[0](path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "attribute_stored_reader",
+            "def read(box, module, method, path):\n    box.fn = getattr(module, method)\n    return box.fn(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "tuple_unpack_stored_reader",
+            "def read(module, method, path):\n    reader, _ = getattr(module, method), None\n    return reader(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "vars_subscript_immediate",
+            "def read(module, method, path):\n    return vars(module)[method](path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "vars_get_deferred",
+            "def read(module, method, path):\n    ns = vars(module)\n    fn = ns.get(method)\n    return fn(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "dunder_dict_subscript",
+            "def read(module, method, path):\n    return module.__dict__[method](path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "dunder_getattribute_method",
+            "def read(module, method, path):\n    return module.__getattribute__(method)(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "object_dunder_getattribute",
+            "def read(module, method, path):\n    fn = object.__getattribute__(module, method)\n    return fn(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "inspect_getattr_static",
+            "import inspect\ndef read(module, method, path):\n    fn = inspect.getattr_static(module, method)\n    return fn(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "inspect_getmembers_dict",
+            "import inspect\ndef read(module, method, path):\n    return dict(inspect.getmembers(module))[method](path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "inspect_getmembers_loop",
+            "import inspect\ndef read(module, target, path):\n    for name, fn in inspect.getmembers(module):\n        if name == target:\n            return fn(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "operator_attrgetter_immediate",
+            "import operator\ndef read(module, method, path):\n    return operator.attrgetter(method)(module)(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "operator_attrgetter_deferred",
+            "import operator\ndef read(module, method, path):\n    ag = operator.attrgetter(method)\n    fn = ag(module)\n    return fn(path).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "operator_methodcaller_immediate",
+            "import operator\ndef read(module, method, path):\n    return operator.methodcaller(method, path)(module).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "operator_methodcaller_deferred",
+            "import operator\ndef read(module, method, path):\n    mc = operator.methodcaller(method, path)\n    return mc(module).read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "functools_partial_getattr",
+            "import functools\ndef read(module, method, path):\n    p = functools.partial(getattr(module, method), path)\n    return p().read()\ndef test_r():\n    assert callable(read)\n",
+        ),
+        (
+            "caller_escape_io_module",
+            "import io\ndef passthrough(x):\n    return x\ndef test_r():\n    assert passthrough(io) is io\n",
+        ),
+        (
+            "caller_escape_bare_open",
+            "def passthrough(fn, p):\n    return fn(p)\ndef test_r():\n    assert callable(lambda: passthrough(open, 'VERSION'))\n",
+        ),
+        (
+            "caller_escape_aliased_open",
+            "def passthrough(fn, p):\n    return fn(p)\ndef test_r():\n    f = open\n    assert callable(lambda: passthrough(f, 'VERSION'))\n",
+        ),
+        (
+            "caller_escape_pathlib_path",
+            "from pathlib import Path\ndef passthrough(cls, p):\n    return cls(p)\ndef test_r():\n    assert callable(lambda: passthrough(Path, 'VERSION'))\n",
+        ),
+        (
+            "caller_escape_default_param_io",
+            "import io\ndef f(mod=io):\n    return mod\ndef test_r():\n    assert f() is io\n",
+        ),
+        (
+            "caller_escape_class_attr_io",
+            "import io\nclass Box:\n    mod = io\ndef test_r():\n    assert Box.mod is io\n",
+        ),
+        (
+            "caller_escape_module_alias_io",
+            "import io\nIO_MOD = io\ndef test_r():\n    assert IO_MOD is io\n",
+        ),
+        (
+            "caller_escape_container_io",
+            "import io\ndef test_r():\n    assert [io][0] is io\n",
+        ),
+    ];
+
+    for (label, src) in reader_cases {
+        let mut base = InMemoryTree::default();
+        base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        base.insert("VERSION", b"1\n".to_vec());
+        base.insert(
+            "tests/test_direct_version.py",
+            b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+        );
+        base.insert(
+            "tests/test_clean.py",
+            b"def test_c():\n    assert True\n".to_vec(),
+        );
+        base.insert("tests/test_reader.py", src.as_bytes().to_vec());
+        let g = pyrn_core::DependencyGraph::build(
+            &base,
+            None,
+            pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&base)),
+        );
+        let parsed = &g.py_files["tests/test_reader.py"];
+        assert!(
+            parsed.uses_unresolvable_asset_io,
+            "case {label} must set uses_unresolvable_asset_io"
+        );
+        assert!(
+            !parsed.uses_dynamic_file_exec,
+            "case {label} must keep uses_dynamic_file_exec=false"
+        );
+        let mut edit_ver = base.clone();
+        edit_ver.insert("VERSION", b"2\n".to_vec());
+        let p = plan(&base, &edit_ver, ConfidenceTier::StrictImpacted, None);
+        assert_eq!(p.impact.effective_tier, ConfidenceTier::StrictImpacted);
+        assert_eq!(
+            p.selected_files,
+            ["tests/test_direct_version.py", "tests/test_reader.py"],
+            "case {label} must select test_reader.py on VERSION edit without widening test_clean.py"
+        );
+    }
+
+    // Cross-module returned-reader helper: `helper.py` only returns `getattr(m, k)`, while
+    // `tests/test_cross.py` passes `io` to it and invokes the returned callable.
+    let mut cross_base = InMemoryTree::default();
+    cross_base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    cross_base.insert("VERSION", b"1\n".to_vec());
+    cross_base.insert(
+        "helper.py",
+        b"def get_reader(module, method):\n    reader = getattr(module, method)\n    return reader\n".to_vec(),
+    );
+    cross_base.insert(
+        "tests/test_direct_version.py",
+        b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+    );
+    cross_base.insert(
+        "tests/test_cross.py",
+        b"import io\nfrom helper import get_reader\ndef test_x():\n    fn = get_reader(io, 'open')\n    assert fn('VERSION').read()\n".to_vec(),
+    );
+    cross_base.insert(
+        "tests/test_benign_importer.py",
+        b"from helper import get_reader\nclass Obj:\n    x = 1\ndef test_b():\n    assert get_reader(Obj(), 'x') == 1\n".to_vec(),
+    );
+    let mut cross_cand = cross_base.clone();
+    cross_cand.insert("VERSION", b"2\n".to_vec());
+    let p_cross = plan(
+        &cross_base,
+        &cross_cand,
+        ConfidenceTier::StrictImpacted,
+        None,
+    );
+    assert_eq!(
+        p_cross.selected_files,
+        ["tests/test_cross.py", "tests/test_direct_version.py"]
+    );
+
+    // `exempt_dynamic_imports` opts out cleanly.
+    let mut ex_base = InMemoryTree::default();
+    ex_base.insert(
+        ".pyrn.toml",
+        b"testpaths = [\"tests\"]\nexempt_dynamic_imports = [\"tests/test_reader.py\"]\n".to_vec(),
+    );
+    ex_base.insert("VERSION", b"1\n".to_vec());
+    ex_base.insert(
+        "tests/test_direct_version.py",
+        b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+    );
+    ex_base.insert(
+        "tests/test_reader.py",
+        b"import io\ndef read(module, method, path):\n    reader = getattr(module, method)\n    return reader(path).read()\ndef test_r():\n    assert read(io, 'open', 'VERSION')\n".to_vec(),
+    );
+    let mut ex_cand = ex_base.clone();
+    ex_cand.insert("VERSION", b"2\n".to_vec());
+    assert_eq!(
+        plan(&ex_base, &ex_cand, ConfidenceTier::StrictImpacted, None).selected_files,
+        ["tests/test_direct_version.py"]
+    );
+
+    // Benign controls must keep `uses_unresolvable_asset_io == false` and stay unselected.
+    let clean_controls: &[(&str, &str)] = &[
+        (
+            "non_called_getattr_compare",
+            "class Obj:\n    x = 1\ndef test_c(k='x'):\n    val = getattr(Obj(), k, None)\n    assert val == 1\n",
+        ),
+        (
+            "pep562_lazy_dunder_getattr",
+            "class Mod:\n    x = 1\ndef __getattr__(name):\n    return getattr(Mod, name)\ndef test_c():\n    assert __getattr__('x') == 1\n",
+        ),
+        (
+            "monkeypatch_setattr_io",
+            "import io\ndef test_c(monkeypatch):\n    monkeypatch.setattr(io, 'DEFAULT_BUFFER_SIZE', 4096)\n",
+        ),
+        (
+            "path_in_isinstance_and_annotations",
+            "from pathlib import Path\ndef helper(x: tuple[str, Path]) -> Path | None:\n    if isinstance(x[0], (str, Path)):\n        return None\n    return None\ndef test_c():\n    assert helper(('a', Path('x'))) is None\n",
+        ),
+        (
+            "literal_attrgetter_and_methodcaller",
+            "import operator\nclass Obj:\n    name = ' x '\ndef test_c():\n    ag = operator.attrgetter('name')\n    mc = operator.methodcaller('strip')\n    assert mc(ag(Obj())) == 'x'\n",
+        ),
+        (
+            "literal_vars_getattribute_getattr_static",
+            "import inspect\nclass Obj:\n    def __init__(self):\n        self.name = 1\ndef test_c():\n    o = Obj()\n    assert vars(o)['name'] == 1\n    assert o.__getattribute__('name') == 1\n    assert inspect.getattr_static(o, 'name', None) == 1\n",
+        ),
+        (
+            "benign_os_module_di",
+            "import os\ndef helper(*, os_module=None):\n    return os_module\ndef test_c():\n    assert helper(os_module=os) is os\n",
+        ),
+    ];
+    let mut clean_base = InMemoryTree::default();
+    clean_base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    clean_base.insert("VERSION", b"1\n".to_vec());
+    clean_base.insert(
+        "tests/test_direct_version.py",
+        b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+    );
+    for (label, src) in clean_controls {
+        clean_base.insert(
+            format!("tests/test_clean_{label}.py"),
+            src.as_bytes().to_vec(),
+        );
+    }
+    let g_clean = pyrn_core::DependencyGraph::build(
+        &clean_base,
+        None,
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&clean_base)),
+    );
+    for (label, _) in clean_controls {
+        let path = format!("tests/test_clean_{label}.py");
+        assert!(
+            !g_clean.py_files[&path].uses_unresolvable_asset_io,
+            "benign control {label} must not set uses_unresolvable_asset_io (reasons: {:?})",
+            g_clean.py_files[&path].dynamic_import_reasons
+        );
+    }
+    let mut clean_cand = clean_base.clone();
+    clean_cand.insert("VERSION", b"2\n".to_vec());
+    assert_eq!(
+        plan(
+            &clean_base,
+            &clean_cand,
+            ConfidenceTier::StrictImpacted,
+            None
+        )
+        .selected_files,
+        ["tests/test_direct_version.py"]
+    );
+}

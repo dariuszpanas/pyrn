@@ -669,8 +669,10 @@ pub fn parse_python_file(
         uses_dynamic_file_exec: false,
         uses_unresolvable_asset_io: false,
         in_resolved_reflected_io_callee: false,
+        in_type_annotation_or_check: false,
         uses_unresolvable_dynamic_import: false,
         dynamic_import_reasons: BTreeSet::new(),
+        reflective_returning_fns: BTreeSet::new(),
         loader_module_aliases: BTreeMap::new(),
         loader_fn_aliases: BTreeMap::new(),
         scoped_module_registry_attrs: BTreeMap::new(),
@@ -5774,8 +5776,11 @@ struct ExtractCtx<'a> {
     uses_dynamic_file_exec: bool,
     uses_unresolvable_asset_io: bool,
     in_resolved_reflected_io_callee: bool,
+    in_type_annotation_or_check: bool,
     uses_unresolvable_dynamic_import: bool,
     dynamic_import_reasons: BTreeSet<String>,
+    /// Function/symbol names in this module that return a dynamic reflective attribute lookup.
+    reflective_returning_fns: BTreeSet<String>,
     /// Local alias -> canonical dynamic loader module (e.g. `"il" -> "importlib"`).
     loader_module_aliases: BTreeMap<String, String>,
     /// Local alias -> canonical dynamic loader callable (e.g. `"load" -> "importlib.import_module"`).
@@ -6951,6 +6956,11 @@ impl ExtractCtx<'_> {
             }
             Stmt::Return(r) => {
                 if let Some(v) = &r.value {
+                    if self.is_dynamic_reflective_expr_or_alias(v)
+                        && let Some(sym) = self.current_enclosing_symbol.clone()
+                    {
+                        self.reflective_returning_fns.insert(sym);
+                    }
                     self.push_escaped_module_expr_taint(v, taints);
                     self.visit_expr(v, taints);
                 }
@@ -7022,6 +7032,7 @@ impl ExtractCtx<'_> {
                         self.push_escaped_module_expr_taint(&a.value, taints);
                     }
                     if !is_name {
+                        self.record_non_name_reflective_target(t, &a.value);
                         self.visit_expr(t, taints);
                     }
                 }
@@ -7037,7 +7048,10 @@ impl ExtractCtx<'_> {
                 self.visit_expr(&a.value, taints);
             }
             Stmt::AnnAssign(a) => {
+                let prev_type_ctx = self.in_type_annotation_or_check;
+                self.in_type_annotation_or_check = true;
                 self.visit_expr(&a.annotation, taints);
+                self.in_type_annotation_or_check = prev_type_ctx;
                 let tracked_loader_alias = a.value.as_ref().is_some_and(|v| {
                     self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), v, is_local)
                 });
@@ -7048,6 +7062,9 @@ impl ExtractCtx<'_> {
                     self.push_escaped_module_expr_taint(v, taints);
                 }
                 if !is_name {
+                    if let Some(v) = &a.value {
+                        self.record_non_name_reflective_target(&a.target, v);
+                    }
                     self.visit_expr(&a.target, taints);
                 }
                 if !tracked_loader_alias && let Some(v) = &a.value {
@@ -7055,6 +7072,9 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::For(f) => {
+                if self.is_dynamic_reflective_expr_or_alias(&f.iter) {
+                    self.tag_target_names_reflective(&f.target);
+                }
                 self.visit_expr(&f.target, taints);
                 self.visit_expr(&f.iter, taints);
                 for s in &f.body {
@@ -7362,7 +7382,10 @@ impl ExtractCtx<'_> {
             .chain(&args.kwonlyargs)
         {
             if let Some(annotation) = &arg.parameter.annotation {
+                let prev_type_ctx = self.in_type_annotation_or_check;
+                self.in_type_annotation_or_check = true;
                 self.visit_expr(annotation, taints);
+                self.in_type_annotation_or_check = prev_type_ctx;
             }
             if let Some(default) = &arg.default {
                 self.push_escaped_module_expr_taint(default, taints);
@@ -7373,11 +7396,17 @@ impl ExtractCtx<'_> {
             self.uses_unresolved_namespace |=
                 is_shadowable_constant_reflection_builtin(arg.name.as_str());
             if let Some(annotation) = &arg.annotation {
+                let prev_type_ctx = self.in_type_annotation_or_check;
+                self.in_type_annotation_or_check = true;
                 self.visit_expr(annotation, taints);
+                self.in_type_annotation_or_check = prev_type_ctx;
             }
         }
         if let Some(returns) = returns {
+            let prev_type_ctx = self.in_type_annotation_or_check;
+            self.in_type_annotation_or_check = true;
             self.visit_expr(returns, taints);
+            self.in_type_annotation_or_check = prev_type_ctx;
         }
         self.visit_type_params(params, taints);
     }
@@ -7654,13 +7683,13 @@ impl ExtractCtx<'_> {
                 // conservative off-closure asset invalidation when path arguments are dynamic,
                 // starred, missing, or when a dynamic `getattr(expr, var)(arg, ...)` is invoked.
                 let mut resolved_reflected_io_callee = false;
-                if let Expr::Call(inner) = call.func.as_ref()
+                if let Expr::Call(inner) = unwrap_named_expr(call.func.as_ref())
                     && self.is_builtin_getattr_callee(&inner.func)
                 {
                     if let Some((inner_base, attr_name)) = self.extract_literal_getattr_any(inner) {
                         resolved_reflected_io_callee =
                             self.extract_reflected_getattr_io_call(inner_base, attr_name, call);
-                    } else if !call_args.is_empty() || !call_keywords.is_empty() {
+                    } else {
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
                             .insert("reflected_io:getattr(<dynamic>)(...)".to_owned());
@@ -7716,6 +7745,25 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
                             .insert(format!("reflected_io:namespace.{ns_key}(<dynamic>)"));
+                    }
+                } else if let Some(kind) = self.dynamic_reflective_lookup_kind(call.func.as_ref()) {
+                    // Immediate call of a dynamic lookup such as `vars(m)[k](path)`,
+                    // `m.__dict__[k](path)`, `m.__getattribute__(k)(path)`,
+                    // `inspect.getattr_static(m, k)(path)`, `attrgetter(k)(m)(path)`,
+                    // `methodcaller(k, ...)(m)`, `box[0](path)`, or `get_reader(m, k)(path)`.
+                    // Skip uninvoked `attrgetter(k)(m)` (it only returns the attribute; chaining
+                    // `attrgetter(k)(m)(...)` or assigning `r = attrgetter(k)(m); r(...)` IS caught).
+                    let is_uninvoked_attrgetter = kind == "attrgetter"
+                        && matches!(
+                            unwrap_named_expr(call.func.as_ref()),
+                            Expr::Call(inner)
+                                if self.resolve_sys_reflective_callee(&inner.func)
+                                    == Some("operator.attrgetter")
+                        );
+                    if !is_uninvoked_attrgetter {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("reflected_io:{kind}(<dynamic>)(...)"));
                     }
                 }
 
@@ -7855,17 +7903,44 @@ impl ExtractCtx<'_> {
                     Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
                 }
                 if !io_callee.is_empty() {
-                    for expanded in self.expand_literal_getattr_bases(&io_callee) {
+                    if self
+                        .module_import_aliases
+                        .get(&io_callee)
+                        .is_some_and(|s| s.contains("__pyrn_reflect__.dyn_attr"))
+                    {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert("reflected_io:dyn_attr_call".to_owned());
+                    }
+                    let expanded_bases = self.expand_literal_getattr_bases(&io_callee);
+                    for expanded in &expanded_bases {
                         if expanded == "__pyrn_builtins__.dyn_attr" {
                             Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
-                        } else if is_direct_unaudited_process_callee(&expanded) {
+                        } else if expanded == "__pyrn_reflect__.dyn_attr" {
+                            self.uses_unresolvable_asset_io = true;
+                            self.dynamic_import_reasons
+                                .insert("reflected_io:dyn_attr_call".to_owned());
+                        } else if is_direct_unaudited_process_callee(expanded) {
                             Self::push_taint_unique(taints, format!("call:{expanded}"));
                             self.uses_dynamic_file_exec = true;
-                            self.dynamic_import_reasons.insert(expanded);
-                        } else if is_direct_network_callee(&expanded) {
+                            self.dynamic_import_reasons.insert(expanded.clone());
+                        } else if is_direct_network_callee(expanded) {
                             Self::push_taint_unique(taints, format!("network:{expanded}"));
                         }
                     }
+                }
+                if let Expr::Attribute(attr_fn) = unwrap_named_expr(call.func.as_ref())
+                    && matches!(attr_fn.attr.as_str(), "append" | "insert" | "setdefault")
+                    && let Some(recv_dotted) = dotted_expr_name(&attr_fn.value)
+                    && call_args
+                        .iter()
+                        .chain(call_keywords.iter().map(|kw| &kw.value))
+                        .any(|arg| self.is_dynamic_reflective_expr_or_alias(arg))
+                {
+                    self.module_import_aliases
+                        .entry(recv_dotted)
+                        .or_default()
+                        .insert("__pyrn_reflect__.dyn_attr".to_owned());
                 }
                 if callee == "subprocess.call"
                     || callee == "Popen"
@@ -7925,15 +8000,36 @@ impl ExtractCtx<'_> {
                         .expand_literal_getattr_bases(&raw_callee)
                         .iter()
                         .any(|c| is_non_escaping_module_arg0_callee(c));
+                let is_type_check_callee = !raw_callee.is_empty()
+                    && self
+                        .expand_literal_getattr_bases(&raw_callee)
+                        .iter()
+                        .any(|c| {
+                            matches!(
+                                c.as_str(),
+                                "isinstance"
+                                    | "builtins.isinstance"
+                                    | "issubclass"
+                                    | "builtins.issubclass"
+                            )
+                        });
                 let is_patch_target_kw_callee = !raw_callee.is_empty()
                     && self
                         .expand_literal_getattr_bases(&raw_callee)
                         .iter()
                         .any(|c| is_patch_target_kwarg_callee(c));
                 for (idx, arg) in call_args.iter().enumerate() {
-                    if !(idx == 0 && is_safe_arg0_mod_callee) {
-                        self.push_escaped_module_expr_taint(arg, taints);
+                    if idx == 0 && is_safe_arg0_mod_callee {
+                        continue;
                     }
+                    if idx == 1 && is_type_check_callee {
+                        let prev_type_ctx = self.in_type_annotation_or_check;
+                        self.in_type_annotation_or_check = true;
+                        self.push_escaped_module_expr_taint(arg, taints);
+                        self.in_type_annotation_or_check = prev_type_ctx;
+                        continue;
+                    }
+                    self.push_escaped_module_expr_taint(arg, taints);
                 }
                 for kw in call_keywords {
                     if !(is_patch_target_kw_callee && kw.arg.as_deref() == Some("target")) {
@@ -7993,6 +8089,13 @@ impl ExtractCtx<'_> {
                         || (handled_explicit_module_arg && idx == 0))
                         && expr_is_str_literal(arg)
                     {
+                        continue;
+                    }
+                    if idx == 1 && is_type_check_callee {
+                        let prev_type_ctx = self.in_type_annotation_or_check;
+                        self.in_type_annotation_or_check = true;
+                        self.visit_expr(arg, taints);
+                        self.in_type_annotation_or_check = prev_type_ctx;
                         continue;
                     }
                     self.visit_expr(arg, taints);
@@ -8393,7 +8496,7 @@ impl ExtractCtx<'_> {
             || self.resolve_loader_module(head).is_some()
     }
 
-    fn push_escaped_module_expr_taint(&self, expr: &Expr, taints: &mut Vec<String>) {
+    fn push_escaped_module_expr_taint(&mut self, expr: &Expr, taints: &mut Vec<String>) {
         match unwrap_named_expr(expr) {
             Expr::If(if_expr) => {
                 self.push_escaped_module_expr_taint(&if_expr.body, taints);
@@ -8412,12 +8515,26 @@ impl ExtractCtx<'_> {
                         || raw.ends_with(".f_builtins")
                     {
                         Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert("reflected_io:escape(__builtins__)".to_owned());
                         return;
                     }
                     if matches!(raw.as_str(), "eval" | "exec" | "__import__")
                         && !self.namespace_bindings.contains(raw.as_str())
                     {
                         Self::push_taint_unique(taints, format!("call:reflect.builtins.{raw}"));
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("reflected_io:escape(builtins.{raw})"));
+                        return;
+                    }
+                    if matches!(raw.as_str(), "open" | "open_code")
+                        && !self.namespace_bindings.contains(raw.as_str())
+                    {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("reflected_io:escape(builtins.{raw})"));
                         return;
                     }
                     if self.is_imported_or_aliased_module_head(&raw) {
@@ -8432,10 +8549,287 @@ impl ExtractCtx<'_> {
                             {
                                 Self::push_taint_unique(taints, format!("network:reflect.{cand}"));
                             }
+                            let is_io_esc_mod = is_escapable_io_asset_module(&cand);
+                            let is_io_esc_attr = cand
+                                .rsplit_once('.')
+                                .is_some_and(|(m, a)| is_known_io_module_attr(m, a))
+                                && !(self.in_type_annotation_or_check
+                                    && is_io_asset_type_class(&cand));
+                            if is_io_esc_mod
+                                || is_io_esc_attr
+                                || is_escapable_dynamic_exec_callee(&cand)
+                            {
+                                self.uses_unresolvable_asset_io = true;
+                                self.dynamic_import_reasons
+                                    .insert(format!("reflected_io:escape({cand})"));
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn is_reflective_namespace_dict_expr(&self, expr: &Expr) -> bool {
+        match unwrap_named_expr(expr) {
+            Expr::Attribute(a) => a.attr.as_str() == "__dict__",
+            Expr::Call(c) => {
+                // External/parameter object attribute dict (`vars(obj)`). Zero-arg `vars()` /
+                // `globals()` / `locals()` inspect the current module's own namespace and are
+                // already tracked by the literal/aliased namespace-binding checks.
+                self.resolve_sys_reflective_callee(&c.func) == Some("builtins.vars")
+                    && (!c.arguments.args.is_empty() || !c.arguments.keywords.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    fn is_reflective_io_key_or_dynamic(key_expr: &Expr) -> bool {
+        match expr_as_str(key_expr) {
+            None => true,
+            Some(key) => {
+                is_unambiguous_reflected_io_attr(key)
+                    || matches!(
+                        key,
+                        "read_text"
+                            | "read_binary"
+                            | "stat"
+                            | "walk"
+                            | "exists"
+                            | "join"
+                            | "input"
+                            | "copy"
+                            | "glob"
+                            | "connect"
+                            | "Config"
+                            | "__dict__"
+                            | "__getattribute__"
+                    )
+            }
+        }
+    }
+
+    fn dynamic_reflective_lookup_kind(&self, expr: &Expr) -> Option<&'static str> {
+        match unwrap_named_expr(expr) {
+            Expr::If(i) => self
+                .dynamic_reflective_lookup_kind(&i.body)
+                .or_else(|| self.dynamic_reflective_lookup_kind(&i.orelse)),
+            Expr::BoolOp(b) => b
+                .values
+                .iter()
+                .find_map(|v| self.dynamic_reflective_lookup_kind(v)),
+            Expr::Attribute(a) if a.attr.as_str() == "__dict__" => Some("__dict__"),
+            Expr::Subscript(s) => {
+                if self.is_reflective_namespace_dict_expr(&s.value) {
+                    Self::is_reflective_io_key_or_dynamic(&s.slice).then_some("subscript")
+                } else if self.is_dynamic_reflective_expr_or_alias(&s.value) {
+                    Some("subscript")
+                } else {
+                    None
+                }
+            }
+            Expr::Call(c) => {
+                if let Some(kind) = self.resolve_sys_reflective_callee(&c.func) {
+                    let args = &c.arguments.args;
+                    let kws = &c.arguments.keywords;
+                    let has_starred = args.iter().any(|a| matches!(a, Expr::Starred(_)));
+                    match kind {
+                        "builtins.getattr" => {
+                            return self
+                                .extract_literal_getattr_any(c)
+                                .is_none()
+                                .then_some("getattr");
+                        }
+                        "builtins.vars" => {
+                            return (!args.is_empty() || !kws.is_empty()).then_some("vars");
+                        }
+                        "object.__getattribute__" => {
+                            let is_obj_two_arg = dotted_expr_name(&c.func).is_some_and(|d| {
+                                d == "object.__getattribute__"
+                                    || d == "builtins.object.__getattribute__"
+                            });
+                            let lit_ok = kws.is_empty()
+                                && !has_starred
+                                && ((is_obj_two_arg
+                                    && args.len() == 2
+                                    && !Self::is_reflective_io_key_or_dynamic(&args[1]))
+                                    || (!is_obj_two_arg
+                                        && args.len() == 1
+                                        && !Self::is_reflective_io_key_or_dynamic(&args[0])));
+                            return (!lit_ok).then_some("__getattribute__");
+                        }
+                        "inspect.getattr_static" => {
+                            let lit_ok = kws.is_empty()
+                                && !has_starred
+                                && (2..=3).contains(&args.len())
+                                && !Self::is_reflective_io_key_or_dynamic(&args[1]);
+                            return (!lit_ok).then_some("getattr_static");
+                        }
+                        "inspect.getmembers" | "inspect.getmembers_static" => {
+                            return Some("getmembers");
+                        }
+                        "operator.attrgetter" => {
+                            let is_dyn = args.is_empty()
+                                || !kws.is_empty()
+                                || has_starred
+                                || args.iter().any(|a| expr_as_str(a).is_none());
+                            return is_dyn.then_some("attrgetter");
+                        }
+                        "operator.methodcaller" => {
+                            let is_dyn =
+                                has_starred || args.first().and_then(expr_as_str).is_none();
+                            return is_dyn.then_some("methodcaller");
+                        }
+                        "__pyrn_operator__.attrgetter_bound" => {
+                            if let Some(d) = dotted_expr_name(&c.func)
+                                && self
+                                    .expand_literal_getattr_bases(&d)
+                                    .contains("__pyrn_operator__.attrgetter_dyn")
+                            {
+                                return Some("attrgetter");
+                            }
+                            return None;
+                        }
+                        "__pyrn_operator__.methodcaller_bound" => return None,
+                        _ => {}
+                    }
+                }
+                if let Expr::Call(inner) = unwrap_named_expr(&c.func)
+                    && let Some(inner_kind) = self.resolve_sys_reflective_callee(&inner.func)
+                    && matches!(inner_kind, "operator.attrgetter" | "operator.methodcaller")
+                    && let Some(k) = self.dynamic_reflective_lookup_kind(&c.func)
+                {
+                    return Some(k);
+                }
+                if let Some(dotted) = dotted_expr_name(&c.func) {
+                    let expanded = self.expand_literal_getattr_bases(&dotted);
+                    if expanded.iter().any(|b| {
+                        matches!(
+                            b.as_str(),
+                            "dict" | "builtins.dict" | "partial" | "functools.partial"
+                        )
+                    }) && c
+                        .arguments
+                        .args
+                        .first()
+                        .is_some_and(|a| self.is_dynamic_reflective_expr_or_alias(a))
+                    {
+                        return Some("wrapper");
+                    }
+                    if self.reflective_returning_fns.contains(&dotted) {
+                        return Some("helper_return");
+                    }
+                }
+                if let Expr::Attribute(a) = unwrap_named_expr(&c.func) {
+                    match a.attr.as_str() {
+                        "get" | "pop" | "setdefault" => {
+                            if self.is_reflective_namespace_dict_expr(&a.value) {
+                                let is_dyn = c
+                                    .arguments
+                                    .args
+                                    .first()
+                                    .is_none_or(Self::is_reflective_io_key_or_dynamic);
+                                return is_dyn.then_some("mapping_lookup");
+                            }
+                            if self.is_dynamic_reflective_expr_or_alias(&a.value) {
+                                return Some("mapping_lookup");
+                            }
+                        }
+                        "values" | "items"
+                            if self.is_reflective_namespace_dict_expr(&a.value)
+                                || self.is_dynamic_reflective_expr_or_alias(&a.value) =>
+                        {
+                            return Some("mapping_iter");
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn is_dynamic_reflective_expr_or_alias(&self, expr: &Expr) -> bool {
+        if self.dynamic_reflective_lookup_kind(expr).is_some() {
+            return true;
+        }
+        match unwrap_named_expr(expr) {
+            Expr::List(l) => l
+                .elts
+                .iter()
+                .any(|e| self.is_dynamic_reflective_expr_or_alias(e)),
+            Expr::Tuple(t) => t
+                .elts
+                .iter()
+                .any(|e| self.is_dynamic_reflective_expr_or_alias(e)),
+            Expr::Set(s) => s
+                .elts
+                .iter()
+                .any(|e| self.is_dynamic_reflective_expr_or_alias(e)),
+            Expr::Dict(d) => d
+                .items
+                .iter()
+                .any(|item| self.is_dynamic_reflective_expr_or_alias(&item.value)),
+            inner => dotted_expr_name(inner).is_some_and(|raw| {
+                self.module_import_aliases
+                    .get(&raw)
+                    .is_some_and(|s| s.contains("__pyrn_reflect__.dyn_attr"))
+                    || self
+                        .expand_literal_getattr_bases(&raw)
+                        .contains("__pyrn_reflect__.dyn_attr")
+            }),
+        }
+    }
+
+    fn tag_target_names_reflective(&mut self, target: &Expr) {
+        match target {
+            Expr::Name(n) => {
+                self.module_import_aliases
+                    .entry(n.id.as_str().to_owned())
+                    .or_default()
+                    .insert("__pyrn_reflect__.dyn_attr".to_owned());
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elts {
+                    self.tag_target_names_reflective(e);
+                }
+            }
+            Expr::List(l) => {
+                for e in &l.elts {
+                    self.tag_target_names_reflective(e);
+                }
+            }
+            Expr::Starred(s) => self.tag_target_names_reflective(&s.value),
+            _ => {}
+        }
+    }
+
+    fn record_non_name_reflective_target(&mut self, target: &Expr, value: &Expr) {
+        if !self.is_dynamic_reflective_expr_or_alias(value) {
+            return;
+        }
+        match target {
+            Expr::Attribute(_) => {
+                if let Some(dotted) = dotted_expr_name(target) {
+                    self.module_import_aliases
+                        .entry(dotted)
+                        .or_default()
+                        .insert("__pyrn_reflect__.dyn_attr".to_owned());
+                }
+            }
+            Expr::Subscript(s) => {
+                if let Some(dotted) = dotted_expr_name(&s.value) {
+                    self.module_import_aliases
+                        .entry(dotted)
+                        .or_default()
+                        .insert("__pyrn_reflect__.dyn_attr".to_owned());
+                }
+            }
+            Expr::Tuple(_) | Expr::List(_) | Expr::Starred(_) => {
+                self.tag_target_names_reflective(target);
+            }
+            _ => {}
         }
     }
 
@@ -8491,13 +8885,30 @@ impl ExtractCtx<'_> {
                 _ => None,
             }
         {
+            let dyn_kind = self.dynamic_reflective_lookup_kind(inner_val);
+            for name in names {
+                let entry = self
+                    .module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default();
+                entry.insert(bound_sentinel.to_owned());
+                if bound_sentinel == "__pyrn_operator__.attrgetter_bound" {
+                    if dyn_kind.is_some() {
+                        entry.insert("__pyrn_operator__.attrgetter_dyn".to_owned());
+                    }
+                } else if dyn_kind.is_some() {
+                    entry.insert("__pyrn_reflect__.dyn_attr".to_owned());
+                }
+            }
+            return;
+        }
+        if self.is_dynamic_reflective_expr_or_alias(inner_val) {
             for name in names {
                 self.module_import_aliases
                     .entry((*name).to_owned())
                     .or_default()
-                    .insert(bound_sentinel.to_owned());
+                    .insert("__pyrn_reflect__.dyn_attr".to_owned());
             }
-            return;
         }
         let Some(rhs_dotted) = dotted_expr_name(inner_val) else {
             return;
@@ -8518,8 +8929,10 @@ impl ExtractCtx<'_> {
                     .insert(canon_refl.to_owned());
             }
         }
-        if matches!(rhs_dotted.as_str(), "eval" | "exec" | "__import__")
-            && !self.namespace_bindings.contains(rhs_dotted.as_str())
+        if matches!(
+            rhs_dotted.as_str(),
+            "eval" | "exec" | "__import__" | "open" | "open_code"
+        ) && !self.namespace_bindings.contains(rhs_dotted.as_str())
         {
             for name in names {
                 self.module_import_aliases
@@ -8537,6 +8950,8 @@ impl ExtractCtx<'_> {
                 || is_escapable_dynamic_exec_callee(&cand)
                 || is_direct_network_callee(&cand)
                 || cand == "__pyrn_builtins__.dyn_attr"
+                || cand == "__pyrn_reflect__.dyn_attr"
+                || cand == "__pyrn_operator__.attrgetter_dyn"
                 || cand
                     .rsplit_once('.')
                     .is_some_and(|(m, a)| is_known_io_module_attr(m, a));
@@ -9685,6 +10100,8 @@ fn is_non_escaping_module_arg0_callee(callee: &str) -> bool {
             | "builtins.isinstance"
             | "issubclass"
             | "builtins.issubclass"
+            | "callable"
+            | "builtins.callable"
             | "type"
             | "builtins.type"
             | "id"
@@ -9775,6 +10192,34 @@ fn is_path_taking_open_module(mod_name: &str) -> bool {
     matches!(
         mod_name,
         "io" | "_io" | "builtins" | "codecs" | "_codecs" | "os" | "posix" | "nt"
+    )
+}
+
+fn is_escapable_io_asset_module(mod_name: &str) -> bool {
+    // Same exact-module discipline as `is_escapable_process_or_ffi_module`: excludes bare `os`
+    // because benign filesystem DI (`os_module=os`) is widespread in production code (direct
+    // `os.open` / `os.listdir` / `os.scandir` / `os.stat` / `os.path` escapes remain caught via
+    // `is_known_io_module_attr`), while including `sys` and `importlib` meta-modules.
+    (is_io_asset_module(mod_name) && mod_name != "os") || matches!(mod_name, "sys" | "importlib")
+}
+
+fn is_io_asset_type_class(cand: &str) -> bool {
+    matches!(
+        cand,
+        "pathlib.Path"
+            | "pathlib.PurePath"
+            | "pathlib.PurePosixPath"
+            | "pathlib.PureWindowsPath"
+            | "pathlib.PosixPath"
+            | "pathlib.WindowsPath"
+            | "io.FileIO"
+            | "_io.FileIO"
+            | "fileinput.FileInput"
+            | "alembic.config.Config"
+            | "ctypes.CDLL"
+            | "ctypes.PyDLL"
+            | "ctypes.WinDLL"
+            | "ctypes.OleDLL"
     )
 }
 
