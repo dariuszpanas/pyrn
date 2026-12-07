@@ -22,8 +22,30 @@ import pytest
 
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
-_AUDIT_EVENTS = frozenset(
-    {"open", "os.listdir", "os.scandir", "subprocess.Popen", "socket.connect"}
+_DIRECT_TAINT_AUDIT_EVENTS = frozenset(
+    {
+        "os.system",
+        "os.exec",
+        "os.spawn",
+        "os.posix_spawn",
+        "os.fork",
+        "os.forkpty",
+        "os.kill",
+        "os.killpg",
+        "os.startfile",
+        "os.startfile/2",
+        "pty.spawn",
+        "_winapi.CreateProcess",
+        "_posixsubprocess.fork_exec",
+        "webbrowser.open",
+        "socket.sendto",
+        "socket.sendmsg",
+        "http.client.connect",
+    }
+)
+_AUDIT_EVENTS = (
+    frozenset({"open", "os.listdir", "os.scandir", "subprocess.Popen", "socket.connect"})
+    | _DIRECT_TAINT_AUDIT_EVENTS
 )
 _IGNORED_TRACE_ENV_KEYS = frozenset(
     {
@@ -656,6 +678,23 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             if caller_rel is not None:
                 col_cap.taint_reasons.add("dynamic:socket.connect")
                 tracer.record_import_taint(caller_rel, "dynamic:socket.connect")
+    elif event in _DIRECT_TAINT_AUDIT_EVENTS:
+        norm_event = "os.startfile" if event == "os.startfile/2" else event
+        reason = f"dynamic:{norm_event}"
+        if cap is not None:
+            cap.taint_reasons.add(reason)
+        elif col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if caller_rel is not None:
+                col_cap.taint_reasons.add(reason)
+                tracer.record_import_taint(caller_rel, reason)
 
 
 def _install_environ_read_proxy() -> None:

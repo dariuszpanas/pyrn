@@ -678,3 +678,146 @@ async fn verified_pep669_audit_cold_run_seeds_immediately_and_hits_on_run2() {
         "single per-record gap taint must not poison monitoring_backend for sibling cached tests"
     );
 }
+
+#[tokio::test]
+async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncached() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    write_text(&repo.join("pkg/__init__.py"), "");
+    // Completely opaque dispatcher where static AST sees neither `os` nor `"system"`:
+    // runtime PEP 578 auditing (`os.system`, `os.spawn`) must still taint the test!
+    write_text(
+        &repo.join("pkg/dispatch.py"),
+        "def invoke(target, name, *args):\n    return getattr(target, name)(*args)\n",
+    );
+    // Split into separate files so `test_opaque_helper_os_system` has zero static `call:reflect.os`
+    // taint (proving the runtime PEP 578 `os.system` audit hook alone blocks CAS seeding/reuse)
+    // and `test_benign_computed_getattr_caches` shares `pkg.dispatch.invoke` cleanly.
+    write_text(
+        &repo.join("tests/test_reflected_os_system.py"),
+        concat!(
+            "import os\n",
+            "def test_computed_getattr_os_system():\n",
+            "    method = 'sys' + 'tem'\n",
+            "    rc = getattr(os, method)('exit 0')\n",
+            "    assert rc == 0\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_opaque_os_system.py"),
+        concat!(
+            "import os\n",
+            "from pkg.dispatch import invoke\n",
+            "def test_opaque_helper_os_system():\n",
+            "    rc = invoke(os, 'sys' + 'tem', 'exit 0')\n",
+            "    assert rc == 0\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_reflected_os_spawn.py"),
+        concat!(
+            "import os, sys\n",
+            "def test_computed_getattr_os_spawnv():\n",
+            "    method = 'spawn' + 'v'\n",
+            "    rc = getattr(os, method)(os.P_WAIT, sys.executable, [sys.executable, '-c', 'pass'])\n",
+            "    assert rc == 0\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_benign_getattr.py"),
+        concat!(
+            "from pkg.dispatch import invoke\n",
+            "class _Box:\n",
+            "    def get_value(self):\n",
+            "        return 42\n",
+            "def test_benign_computed_getattr_caches():\n",
+            "    assert invoke(_Box(), 'get_' + 'value') == 42\n",
+        ),
+    );
+
+    let make_opts = || UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache.clone()),
+            trace: true,
+            trace_granularity: "test".to_owned(),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let out1 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("cold run 1");
+    assert_eq!(out1.report.exit_code, 0);
+    assert_eq!(out1.report.passed, 4);
+    assert_eq!(
+        out1.cache_seeded, 1,
+        "only the benign computed getattr test should be seeded into CAS, got {}",
+        out1.cache_seeded
+    );
+
+    let trace_of = |suffix: &str| {
+        out1.report
+            .traces
+            .iter()
+            .find(|t| t.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing trace for {suffix}"))
+    };
+    for (suffix, expected_taint) in [
+        ("::test_computed_getattr_os_system", "dynamic:os.system"),
+        ("::test_opaque_helper_os_system", "dynamic:os.system"),
+        ("::test_computed_getattr_os_spawnv", "dynamic:os.spawn"),
+    ] {
+        let tr = trace_of(suffix);
+        assert!(
+            tr.taint_reasons.iter().any(|r| r == expected_taint),
+            "expected {expected_taint} on {suffix}, got {:?}",
+            tr.taint_reasons
+        );
+    }
+
+    let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("warm run 2");
+    assert_eq!(out2.report.exit_code, 0);
+    let outcome_of = |suffix: &str| {
+        out2.report
+            .results
+            .iter()
+            .find(|r| r.nodeid.ends_with(suffix))
+            .map(|r| r.outcome)
+            .unwrap_or_else(|| panic!("missing result for {suffix}"))
+    };
+    assert_eq!(
+        outcome_of("::test_computed_getattr_os_system"),
+        TestOutcome::Passed
+    );
+    assert_eq!(
+        outcome_of("::test_opaque_helper_os_system"),
+        TestOutcome::Passed
+    );
+    assert_eq!(
+        outcome_of("::test_computed_getattr_os_spawnv"),
+        TestOutcome::Passed
+    );
+    assert_eq!(
+        outcome_of("::test_benign_computed_getattr_caches"),
+        TestOutcome::Cached
+    );
+}
