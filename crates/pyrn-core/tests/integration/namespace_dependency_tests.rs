@@ -3239,3 +3239,198 @@ fn computed_reflection_on_unaudited_process_and_network_modules_stays_tainted_un
         "test_sym_evil calling reflective helper must retain call:reflect.os under verified trace"
     );
 }
+
+#[test]
+fn unresolved_asset_readers_and_raw_source_consumers_trigger_on_comment_only_python_edits() {
+    let mut base = InMemoryTree::default();
+    base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    base.insert("payload.py", b"VALUE = 1\n".to_vec());
+    base.insert("tests/sub/conftest.py", b"MARKER = 1\n".to_vec());
+    base.insert(
+        "tests/sub/test_in_sub.py",
+        b"def test_s():\n    assert True\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_other.py",
+        b"def test_o():\n    assert 1 == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_clean.py",
+        b"def test_c():\n    assert True\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_dyn_reader.py",
+        b"import io\ndef test_r():\n    name = 'pay' + 'load' + '.py'\n    assert 'VALUE' in getattr(io, 'open')(name).read()\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_lit_reader.py",
+        b"import io\ndef test_l():\n    assert 'VALUE' in getattr(io, 'open')('payload.py').read()\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_subproc.py",
+        b"import subprocess\ndef test_sp():\n    subprocess.run(['python', '-V'])\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_dyn_import_only.py",
+        b"import importlib\ndef test_di(name='payload'):\n    assert importlib.import_module(name)\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_dyn_import_source.py",
+        b"import importlib, inspect\ndef test_dis(name='payload'):\n    assert inspect.getsource(importlib.import_module(name))\n".to_vec(),
+    );
+
+    // Comment-only, whitespace-only, and CRLF-only edits on off-closure `payload.py` select
+    // dynamic unresolved asset readers, literal asset readers, dynamic-file-exec callers, and
+    // dynamic-importer + source-introspection tests, while leaving clean and non-introspecting
+    // dynamic-import tests unselected.
+    for (label, content) in [
+        ("comment_only", b"# header comment\nVALUE = 1\n".as_slice()),
+        ("whitespace_only", b"VALUE = 1\n\n   \n".as_slice()),
+        ("crlf_only", b"VALUE = 1\r\n".as_slice()),
+    ] {
+        let mut cand = base.clone();
+        cand.insert("payload.py", content.to_vec());
+        let p = plan(&base, &cand, ConfidenceTier::StrictImpacted, None);
+        assert_eq!(
+            p.impact.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "{label}"
+        );
+        assert_eq!(
+            p.impact.comment_or_format_only_files,
+            ["payload.py"],
+            "{label}"
+        );
+        assert_eq!(
+            p.selected_files,
+            [
+                "tests/test_dyn_import_source.py",
+                "tests/test_dyn_reader.py",
+                "tests/test_lit_reader.py",
+                "tests/test_subproc.py",
+            ],
+            "unexpected selection for {label}"
+        );
+        assert!(
+            !p.selected_files.iter().any(|f| f == "tests/test_clean.py"),
+            "{label} must not select unrelated clean test"
+        );
+        assert!(
+            !p.selected_files
+                .iter()
+                .any(|f| f == "tests/test_dyn_import_only.py"),
+            "{label} must not select dynamic importer without source introspection"
+        );
+        assert!(
+            !p.impact
+                .dynamic_import_sources
+                .iter()
+                .any(|s| s.module == "tests/test_dyn_import_only.py"),
+            "{label} must not attribute unselected dynamic importer in dynamic_import_sources"
+        );
+    }
+
+    // Docstring-only edit is semantic and also selects the dynamic reader without widening clean.
+    let mut doc_cand = base.clone();
+    doc_cand.insert("payload.py", b"\"\"\"doc\"\"\"\nVALUE = 1\n".to_vec());
+    let p_doc = plan(&base, &doc_cand, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(p_doc.impact.semantic_changed_files, ["payload.py"]);
+    assert!(
+        p_doc
+            .selected_files
+            .iter()
+            .any(|f| f == "tests/test_dyn_reader.py")
+    );
+    assert!(
+        p_doc
+            .selected_files
+            .iter()
+            .any(|f| f == "tests/test_lit_reader.py")
+    );
+    assert!(
+        !p_doc
+            .selected_files
+            .iter()
+            .any(|f| f == "tests/test_clean.py")
+    );
+
+    // Deleting `payload.py` selects the dynamic reader.
+    let mut del_payload = base.clone();
+    del_payload.remove("payload.py");
+    let p_del = plan(&base, &del_payload, ConfidenceTier::StrictImpacted, None);
+    assert!(
+        p_del
+            .selected_files
+            .iter()
+            .any(|f| f == "tests/test_dyn_reader.py")
+    );
+    assert!(
+        p_del
+            .selected_files
+            .iter()
+            .any(|f| f == "tests/test_lit_reader.py")
+    );
+
+    // Comment-only & semantic edits on `tests/test_other.py` and `tests/sub/conftest.py` (plus
+    // deleting `tests/sub/conftest.py`) select `uses_unresolvable_asset_io` readers without
+    // pulling in unrelated `subprocess` or clean tests.
+    let mut other_comment = base.clone();
+    other_comment.insert(
+        "tests/test_other.py",
+        b"# note\ndef test_o():\n    assert 1 == 1\n".to_vec(),
+    );
+    let p_oc = plan(&base, &other_comment, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(p_oc.selected_files, ["tests/test_dyn_reader.py"]);
+    assert_eq!(
+        p_oc.impact
+            .dynamic_import_sources
+            .iter()
+            .map(|s| s.module.as_str())
+            .collect::<Vec<_>>(),
+        ["tests/test_dyn_reader.py"]
+    );
+
+    let mut other_sem = base.clone();
+    other_sem.insert(
+        "tests/test_other.py",
+        b"def test_o():\n    assert 2 == 2\n".to_vec(),
+    );
+    let p_os = plan(&base, &other_sem, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(
+        p_os.selected_files,
+        ["tests/test_dyn_reader.py", "tests/test_other.py"]
+    );
+
+    let mut cf_comment = base.clone();
+    cf_comment.insert("tests/sub/conftest.py", b"# note\nMARKER = 1\n".to_vec());
+    let p_cfc = plan(&base, &cf_comment, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(p_cfc.selected_files, ["tests/test_dyn_reader.py"]);
+
+    let mut cf_sem = base.clone();
+    cf_sem.insert("tests/sub/conftest.py", b"MARKER = 2\n".to_vec());
+    let p_cfs = plan(&base, &cf_sem, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(
+        p_cfs.selected_files,
+        ["tests/sub/test_in_sub.py", "tests/test_dyn_reader.py"]
+    );
+
+    let mut cf_del = base.clone();
+    cf_del.remove("tests/sub/conftest.py");
+    let p_cfd = plan(&base, &cf_del, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(
+        p_cfd.selected_files,
+        ["tests/sub/test_in_sub.py", "tests/test_dyn_reader.py"]
+    );
+
+    // `exempt_dynamic_imports` opts out the dynamic reader on comment-only edits while preserving
+    // literal asset selection.
+    let mut ex_base = base.clone();
+    ex_base.insert(
+        ".pyrn.toml",
+        b"testpaths = [\"tests\"]\nexempt_dynamic_imports = [\"tests/test_dyn_reader.py\", \"tests/test_subproc.py\", \"tests/test_dyn_import_source.py\"]\n".to_vec(),
+    );
+    let mut ex_cand = ex_base.clone();
+    ex_cand.insert("payload.py", b"# comment\nVALUE = 1\n".to_vec());
+    let p_ex = plan(&ex_base, &ex_cand, ConfidenceTier::StrictImpacted, None);
+    assert_eq!(p_ex.selected_files, ["tests/test_lit_reader.py"]);
+}

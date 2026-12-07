@@ -1405,7 +1405,7 @@ fn ns_fb_closure_preserves_restricted_settings_latent_asset_merge_without_execut
         ConfidenceTier::TransitiveImpacted,
     ] {
         let (cfg, _) = base_cfg.clone().effective_for_tier(tier);
-        let g = DependencyGraph::build(&tree, None, cfg);
+        let g = DependencyGraph::build(&tree, None, cfg.clone());
         assert!(g.is_django_project);
         assert_eq!(
             safety_of(&g, "tests/test_settings_only.py::test_only_settings"),
@@ -1440,7 +1440,7 @@ fn ns_fb_closure_preserves_restricted_settings_latent_asset_merge_without_execut
                     .impacted
                     .iter()
                     .any(|i| i.test_file == "tests/test_merged_asset.py"),
-                "unlocked unresolved_namespace must register tests/test_merged_asset.py in unresolved_namespace_test_files"
+                "unlocked unresolved_namespace must select tests/test_merged_asset.py"
             );
             let imp_unrelated = g.compute_impact_with_symbols(
                 &[ChangedFileSpec::with_symbols(
@@ -1449,12 +1449,59 @@ fn ns_fb_closure_preserves_restricted_settings_latent_asset_merge_without_execut
                 )],
                 ConfidenceTier::StrictImpacted,
             );
+            let unrelated_hit = imp_unrelated
+                .impacted
+                .iter()
+                .find(|i| i.test_file == "tests/test_merged_asset.py")
+                .expect("parse_fallback in executable closure stays fail-closed on raw .py edits");
             assert!(
-                !imp_unrelated
+                unrelated_hit
+                    .reasons
+                    .iter()
+                    .all(|r| !r.starts_with("unresolved_namespace:"))
+                    && unrelated_hit
+                        .reasons
+                        .iter()
+                        .any(|r| r.starts_with("dynamic_asset_exec_suspect:")),
+                "unrelated comment edit must NOT emit unresolved_namespace (only parse_fallback dynamic_asset_exec_suspect), got {:?}",
+                unrelated_hit.reasons
+            );
+            let mut ns_only_tree = tree.clone();
+            ns_only_tree.insert("pkg/broken_lazy.py", b"def ok():\n    pass\n".to_vec());
+            let g_ns_only = DependencyGraph::build(&ns_only_tree, None, cfg);
+            let imp_ns_only_in = g_ns_only.compute_impact_with_symbols(
+                &[ChangedFileSpec::with_symbols(
+                    "pkg/settings_reader.py",
+                    ChangedSymbols::None,
+                )],
+                ConfidenceTier::StrictImpacted,
+            );
+            let ns_only_hit = imp_ns_only_in
+                .impacted
+                .iter()
+                .find(|i| i.test_file == "tests/test_merged_asset.py")
+                .expect("unlocked unresolved_namespace without parse_fallback must still select on in-closure comment edit");
+            assert!(
+                ns_only_hit
+                    .reasons
+                    .iter()
+                    .any(|r| r == "unresolved_namespace:pkg/reflect_lazy.py"),
+                "ns-only in-closure comment edit must record unresolved_namespace reason, got {:?}",
+                ns_only_hit.reasons
+            );
+            let imp_ns_only_out = g_ns_only.compute_impact_with_symbols(
+                &[ChangedFileSpec::with_symbols(
+                    "pkg/other.py",
+                    ChangedSymbols::None,
+                )],
+                ConfidenceTier::StrictImpacted,
+            );
+            assert!(
+                !imp_ns_only_out
                     .impacted
                     .iter()
                     .any(|i| i.test_file == "tests/test_merged_asset.py"),
-                "unrelated comment edit outside executable closure must not fan out to tests/test_merged_asset.py"
+                "unrelated comment edit outside executable closure must not fan out without parse_fallback or asset I/O"
             );
         }
     }

@@ -5000,7 +5000,9 @@ impl DependencyGraph {
         let dyn_info = &self.dynamic_importer_analysis;
         let exec_info = &self.dynamic_asset_exec_analysis;
         let mut dynamic_fanout_triggered = false;
+        let mut dynamic_source_mods: BTreeSet<String> = BTreeSet::new();
         let mut asset_exec_fanout_triggered = false;
+        let mut asset_io_fanout_triggered = false;
         let mut effective_helm_roots = self.helm_chart_roots.clone();
         if self.config.trusted_helm_chart_roots.is_none() {
             for (changed, changed_syms) in &semantic_specs {
@@ -5075,6 +5077,21 @@ impl DependencyGraph {
                                 q_cf.push_back(d.clone());
                             }
                         }
+                    }
+                }
+                if !self.config.project.is_ignored(changed) {
+                    let prefix = if matches!(changed_syms, ChangedSymbols::Deleted) {
+                        "deleted_dynamic_asset_exec_suspect"
+                    } else {
+                        "dynamic_asset_exec_suspect"
+                    };
+                    if self.add_unresolvable_asset_io_tests(
+                        changed,
+                        prefix,
+                        exec_info,
+                        &mut impacted_map,
+                    ) {
+                        asset_io_fanout_triggered = true;
                     }
                 }
                 continue;
@@ -5606,6 +5623,19 @@ impl DependencyGraph {
                         );
                     }
                 }
+            } else if self.py_files.contains_key(changed)
+                && self.tests_by_file.contains_key(changed)
+                && !self.config.project.is_ignored(changed)
+                && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
+            {
+                if self.add_unresolvable_asset_io_tests(
+                    changed,
+                    "dynamic_asset_exec_suspect",
+                    exec_info,
+                    &mut impacted_map,
+                ) {
+                    asset_io_fanout_triggered = true;
+                }
             } else if !self.py_files.contains_key(changed)
                 && !self.config.project.is_ignored(changed)
                 && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
@@ -5766,6 +5796,48 @@ impl DependencyGraph {
                 if !self.unresolved_namespace_test_files.is_empty() {
                     self.add_closure_scoped_unresolved_namespace_tests(changed, &mut impacted_map);
                 }
+                if !self.config.project.is_ignored(changed) {
+                    if self.tests_by_file.contains_key(changed) || is_conftest_path(changed) {
+                        if self.add_unresolvable_asset_io_tests(
+                            changed,
+                            "dynamic_asset_exec_suspect",
+                            exec_info,
+                            &mut impacted_map,
+                        ) {
+                            asset_io_fanout_triggered = true;
+                        }
+                    } else {
+                        if !exec_info.test_to_importers.is_empty() {
+                            asset_exec_fanout_triggered = true;
+                            for (tf, importers) in &exec_info.test_to_importers {
+                                impacted_map.entry(tf.clone()).or_default().insert(
+                                    format_dynamic_import_reason(
+                                        "dynamic_asset_exec_suspect",
+                                        changed,
+                                        importers,
+                                    ),
+                                );
+                            }
+                        }
+                        if self.py_files.contains_key(changed)
+                            && !self.potential_source_introspection_test_files.is_empty()
+                            && !dyn_info.test_to_importers.is_empty()
+                        {
+                            for (tf, importers) in &dyn_info.test_to_importers {
+                                if self.potential_source_introspection_test_files.contains(tf) {
+                                    dynamic_source_mods.extend(importers.iter().cloned());
+                                    impacted_map.entry(tf.clone()).or_default().insert(
+                                        format_dynamic_import_reason(
+                                            "dynamic_import_suspect",
+                                            changed,
+                                            importers,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -5820,12 +5892,26 @@ impl DependencyGraph {
                 for s in &dyn_info.sources {
                     merged_by_module.insert(s.module.clone(), s.clone());
                 }
+            } else if !dynamic_source_mods.is_empty() {
+                for s in &dyn_info.sources {
+                    if dynamic_source_mods.contains(&s.module) {
+                        merged_by_module.insert(s.module.clone(), s.clone());
+                    }
+                }
             }
             if asset_exec_fanout_triggered {
                 for s in &exec_info.sources {
                     merged_by_module
                         .entry(s.module.clone())
                         .or_insert_with(|| s.clone());
+                }
+            } else if asset_io_fanout_triggered {
+                for s in &exec_info.sources {
+                    if self.is_unresolvable_asset_io_or_fallback(&s.module) {
+                        merged_by_module
+                            .entry(s.module.clone())
+                            .or_insert_with(|| s.clone());
+                    }
                 }
             }
             let mut list: Vec<DynamicImportSource> = merged_by_module.into_values().collect();
@@ -6041,6 +6127,51 @@ impl DependencyGraph {
     #[must_use]
     pub fn has_pure_static_import_closure(&self, file_path: &str) -> bool {
         self.collection_import_closure(file_path).0
+    }
+
+    fn is_unresolvable_asset_io_or_fallback(&self, module_path: &str) -> bool {
+        self.py_files
+            .get(module_path)
+            .is_some_and(|p| p.uses_unresolvable_asset_io || p.parse_fallback)
+    }
+
+    /// Conservatively add tests reaching unexempted `uses_unresolvable_asset_io` (or
+    /// `parse_fallback`) modules without pulling in unrelated `uses_dynamic_file_exec` callers.
+    fn add_unresolvable_asset_io_tests(
+        &self,
+        changed: &str,
+        reason_prefix: &str,
+        exec_info: &DynamicImporterAnalysis,
+        impacted_map: &mut BTreeMap<String, BTreeSet<String>>,
+    ) -> bool {
+        if exec_info.test_to_importers.is_empty()
+            || !exec_info
+                .sources
+                .iter()
+                .any(|s| self.is_unresolvable_asset_io_or_fallback(&s.module))
+        {
+            return false;
+        }
+        let mut added = false;
+        for (tf, importers) in &exec_info.test_to_importers {
+            let matching: BTreeSet<String> = importers
+                .iter()
+                .filter(|imp| self.is_unresolvable_asset_io_or_fallback(imp))
+                .cloned()
+                .collect();
+            if !matching.is_empty() {
+                added = true;
+                impacted_map
+                    .entry(tf.clone())
+                    .or_default()
+                    .insert(format_dynamic_import_reason(
+                        reason_prefix,
+                        changed,
+                        &matching,
+                    ));
+            }
+        }
+        added
     }
 
     /// True when `norm` is a global fail-closed TIA trigger (either registered in
