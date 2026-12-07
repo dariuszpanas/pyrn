@@ -1,6 +1,9 @@
 //! Regression tests for pytest `scope="package"` fixture lifetime across file work units (#117).
 
-use pyrn_runner::discovery::{DiscoveryOptions, discover_test_files_with_options};
+use pyrn_runner::discovery::{
+    DiscoveryOptions, discover_test_files_with_options,
+    discover_test_files_with_options_and_env_addopts,
+};
 use pyrn_runner::scheduler::{AffinityWorkQueue, TimingHistory};
 use pyrn_runner::{ExecVerdict, RunConfig, SlotRole, TestOutcome, execute_cold_run};
 use std::collections::{BTreeMap, BTreeSet};
@@ -3742,4 +3745,334 @@ def resource():
             "{label}: autouse package fixture must tear down once: {events:?}"
         );
     }
+}
+
+#[test]
+fn active_cli_plugins_propagate_conftest_registration_and_startup_hook_flags() {
+    let setup_repo = |root: &Path, conftest_src: &str, ini_addopts: &str| {
+        write_repo_file(
+            root,
+            "pytest.ini",
+            &format!("[pytest]\npythonpath = .\naddopts = {ini_addopts}\n"),
+        );
+        write_repo_file(root, "tests/__init__.py", "");
+        write_repo_file(root, "tests/pkg/__init__.py", "");
+        write_repo_file(root, "tests/pkg/conftest.py", conftest_src);
+        write_repo_file(
+            root,
+            "tests/pkg/test_a.py",
+            "def test_a():\n    assert True\n",
+        );
+        write_repo_file(
+            root,
+            "tests/pkg/test_b.py",
+            "def test_b():\n    assert True\n",
+        );
+    };
+    let ordinary_cf = "def pytest_configure(config):\n    _ = dict(a=1)\n";
+
+    // 1. Active `-p` plugin registering a provider named `tests/pkg/conftest.py` fails closed.
+    let tmp_reg = tempfile::tempdir().expect("tmp_reg");
+    setup_repo(tmp_reg.path(), ordinary_cf, "-p reg_plug");
+    write_repo_file(
+        tmp_reg.path(),
+        "reg_plug.py",
+        "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='tests/pkg/conftest.py')\n",
+    );
+    let (files_reg, _) = discover_test_files_with_options(
+        tmp_reg.path(),
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover reg_plug");
+    for f in &files_reg {
+        assert_eq!(
+            f.package_fixture_roots,
+            vec!["tests".to_owned(), "tests/pkg".to_owned()],
+            "addopts -p conftest registrar must fail closed: {}",
+            f.rel_path
+        );
+    }
+
+    // 2. Active `PYTEST_ADDOPTS=-p mod_patch_plug` mutating at module top-level fails closed.
+    let tmp_mod = tempfile::tempdir().expect("tmp_mod");
+    setup_repo(tmp_mod.path(), ordinary_cf, "");
+    write_repo_file(
+        tmp_mod.path(),
+        "mod_patch_plug.py",
+        "from unittest.mock import patch\npatch('tests.pkg.conftest.resource', object(), create=True).start()\n",
+    );
+    let (files_mod, _) = discover_test_files_with_options_and_env_addopts(
+        tmp_mod.path(),
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+        Some("-p mod_patch_plug"),
+    )
+    .expect("discover mod_patch_plug");
+    for f in &files_mod {
+        assert_eq!(
+            f.package_fixture_roots,
+            vec!["tests".to_owned(), "tests/pkg".to_owned()],
+            "module-level patching plugin must fail closed: {}",
+            f.rel_path
+        );
+    }
+
+    // 3. Unresolvable active `-p missing_opaque_plug` fails closed.
+    let tmp_missing = tempfile::tempdir().expect("tmp_missing");
+    setup_repo(tmp_missing.path(), ordinary_cf, "-p missing_opaque_plug");
+    let (files_missing, _) = discover_test_files_with_options(
+        tmp_missing.path(),
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover missing_opaque_plug");
+    for f in &files_missing {
+        assert_eq!(
+            f.package_fixture_roots,
+            vec!["tests".to_owned(), "tests/pkg".to_owned()],
+            "unresolvable -p plugin must fail closed: {}",
+            f.rel_path
+        );
+    }
+
+    // 4. Active `-p dyn_hook_plug` with ordinary dynamic `pytest_configure` promotes an existing
+    //    non-autouse package fixture into `package_fixture_roots` (for parameterless tests), while
+    //    leaving packages without any package fixture parallel.
+    let tmp_dyn = tempfile::tempdir().expect("tmp_dyn");
+    let pkg_fx_cf =
+        "import pytest\n\n@pytest.fixture(scope='package')\ndef pkg_res():\n    return 1\n";
+    setup_repo(tmp_dyn.path(), pkg_fx_cf, "-p dyn_hook_plug");
+    write_repo_file(
+        tmp_dyn.path(),
+        "dyn_hook_plug.py",
+        "def pytest_configure(config):\n    _ = dict(x=1)\n",
+    );
+    let (files_dyn, _) = discover_test_files_with_options(
+        tmp_dyn.path(),
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover dyn_hook_plug with pkg_res");
+    for f in &files_dyn {
+        assert_eq!(
+            f.package_fixture_roots,
+            vec!["tests/pkg".to_owned()],
+            "dynamic root plugin hook must promote existing package root: {}",
+            f.rel_path
+        );
+    }
+
+    // 5. Root plugin autouse fixture calling dynamic `request.getfixturevalue(name)` binds to
+    //    child package fixture roots.
+    let tmp_gfv = tempfile::tempdir().expect("tmp_gfv");
+    setup_repo(tmp_gfv.path(), pkg_fx_cf, "-p gfv_plug");
+    write_repo_file(
+        tmp_gfv.path(),
+        "gfv_plug.py",
+        "import pytest\n\n@pytest.fixture(autouse=True)\ndef _dyn(request):\n    name = 'pkg_res'\n    return request.getfixturevalue(name)\n",
+    );
+    let (files_gfv, _) = discover_test_files_with_options(
+        tmp_gfv.path(),
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover gfv_plug");
+    for f in &files_gfv {
+        assert_eq!(
+            f.package_fixture_roots,
+            vec!["tests/pkg".to_owned()],
+            "root plugin dynamic getfixturevalue must cover child package root: {}",
+            f.rel_path
+        );
+    }
+
+    // 6. Depth-1 bare module-level `patch(...).start()` (no assignment `lhs`) must fail closed
+    //    via `pytest_plugins`, `-p wrapper_plug` (`from ... import CONST`), and `-p wrapper_plug`
+    //    (`import ...` called from `pytest_configure`).
+    let bare_patch_helper = "from unittest.mock import patch\nCONST = 1\ndef noop():\n    pass\npatch('tests.pkg.conftest.resource', object(), create=True).start()\n";
+    for (label, ini_addopts, root_cf, extra_files) in [
+        (
+            "pytest_plugins_depth1_patch",
+            "",
+            Some("pytest_plugins = ('plugs.mod_patch',)\n"),
+            vec![
+                ("plugs/__init__.py", ""),
+                ("plugs/mod_patch.py", bare_patch_helper),
+            ],
+        ),
+        (
+            "cli_wrapper_from_import_depth1_patch",
+            "-p wrapper_plug",
+            None,
+            vec![
+                ("mod_patch_helper.py", bare_patch_helper),
+                ("wrapper_plug.py", "from mod_patch_helper import CONST\n"),
+            ],
+        ),
+        (
+            "cli_wrapper_import_hook_depth1_patch",
+            "-p wrapper_plug",
+            None,
+            vec![
+                ("mod_patch_helper.py", bare_patch_helper),
+                (
+                    "wrapper_plug.py",
+                    "import mod_patch_helper\ndef pytest_configure(config):\n    mod_patch_helper.noop()\n",
+                ),
+            ],
+        ),
+    ] {
+        let tmp_d1 = tempfile::tempdir().expect("tmp_d1");
+        setup_repo(tmp_d1.path(), ordinary_cf, ini_addopts);
+        if let Some(rcf) = root_cf {
+            write_repo_file(tmp_d1.path(), "conftest.py", rcf);
+        }
+        for (rel, body) in extra_files {
+            write_repo_file(tmp_d1.path(), rel, body);
+        }
+        let (files_d1, _) = discover_test_files_with_options(
+            tmp_d1.path(),
+            &[],
+            None,
+            &pyrn_core::PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+        )
+        .expect("discover depth1 patch");
+        for f in &files_d1 {
+            assert_eq!(
+                f.package_fixture_roots,
+                vec!["tests".to_owned(), "tests/pkg".to_owned()],
+                "{label}: depth-1 bare module-level patch must fail closed: {}",
+                f.rel_path
+            );
+        }
+    }
+
+    // 7. Benign active `-p benign_plug` (plain session plugin registration + ordinary dynamic
+    //    `pytest_configure`, no package fixtures) stays parallel.
+    let tmp_ok = tempfile::tempdir().expect("tmp_ok");
+    setup_repo(tmp_ok.path(), ordinary_cf, "-p benign_plug");
+    write_repo_file(
+        tmp_ok.path(),
+        "benign_plug.py",
+        "import pytest\n\n@pytest.fixture(scope='package', autouse=True)\ndef session_bound_fx():\n    return 1\n\ndef pytest_configure(config):\n    config.pluginmanager.register(object(), name='benign_session_plugin')\n    _ = dict(ok=True)\n",
+    );
+    let (files_ok, _) = discover_test_files_with_options(
+        tmp_ok.path(),
+        &[],
+        None,
+        &pyrn_core::PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+    )
+    .expect("discover benign_plug");
+    for f in &files_ok {
+        assert!(
+            f.package_fixture_roots.is_empty(),
+            "benign -p plugin must stay parallel for {}: {:?}",
+            f.rel_path,
+            f.package_fixture_roots
+        );
+    }
+}
+
+#[tokio::test]
+async fn active_cli_plugin_registering_conftest_package_fixture_runs_once_across_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let log_dir = repo.join("events");
+    fs::create_dir_all(&log_dir).expect("create events dir");
+
+    write_repo_file(
+        &repo,
+        "pytest.ini",
+        "[pytest]\npythonpath = .\naddopts = -p reg_plugin\n",
+    );
+    write_repo_file(
+        &repo,
+        "reg_plugin.py",
+        &format!(
+            r#"import os
+import pathlib
+import pytest
+
+LOG_DIR = pathlib.Path(r"{}")
+count = 0
+
+class _ConftestProvider:
+    @pytest.fixture(scope="package", autouse=True)
+    def resource(self):
+        global count
+        count += 1
+        pid = os.getpid()
+        with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"setup:{{pid}}:{{count}}\n")
+        yield count
+        with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"teardown:{{pid}}:{{count}}\n")
+
+def pytest_configure(config):
+    target = str(pathlib.Path(str(config.rootpath)) / "tests" / "conftest.py")
+    config.pluginmanager.register(_ConftestProvider(), name=target)
+"#,
+            log_dir.display()
+        ),
+    );
+    write_repo_file(&repo, "tests/__init__.py", "");
+    write_repo_file(&repo, "tests/pkg/__init__.py", "");
+    write_repo_file(
+        &repo,
+        "tests/pkg/conftest.py",
+        "def pytest_configure(config):\n    _ = dict(ordinary=True)\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run");
+    assert_eq!(rep.verdict, ExecVerdict::Pass, "report: {rep:?}");
+    assert_eq!(rep.passed, 2);
+
+    let events = read_events_dir(&log_dir);
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("setup:")).count(),
+        1,
+        "active -p plugin conftest provider autouse package fixture must set up once: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("teardown:")).count(),
+        1,
+        "active -p plugin conftest provider autouse package fixture must tear down once: {events:?}"
+    );
 }
