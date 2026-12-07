@@ -1037,14 +1037,15 @@ async fn reflected_os_stat_on_parameter_receiver_never_serves_stale_cas_on_asset
         ..UnifiedRunOptions::default()
     };
 
-    // Run 1: all 3 pass when VERSION is 2 bytes; only the literal-path test is safe to seed.
+    // Run 1: all 3 pass when VERSION is 2 bytes; reflected `os.stat` observes filesystem metadata
+    // beyond byte content (mtime/mode/inode), so none of the 3 is seeded into CAS.
     let out1 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
         .await
         .expect("run1");
     assert_eq!(out1.report.exit_code, 0);
-    assert_eq!(out1.cache_seeded, 1);
+    assert_eq!(out1.cache_seeded, 0);
 
-    // Run 2 (unchanged VERSION): literal-path hits CAS; dynamic & escaped re-run (uncached).
+    // Run 2 (unchanged VERSION): all 3 reflected `os.stat` tests re-run (uncached).
     let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
         .await
         .expect("run2");
@@ -1059,7 +1060,7 @@ async fn reflected_os_stat_on_parameter_receiver_never_serves_stale_cas_on_asset
     };
     assert_eq!(
         outcome(&out2, "::test_stat_literal_tracks_version"),
-        TestOutcome::Cached
+        TestOutcome::Passed
     );
     assert_eq!(
         outcome(&out2, "::test_stat_dynamic_stays_uncached"),
@@ -1975,4 +1976,119 @@ def test_2_second_only(fx2):
     assert_eq!(s2.report.exit_code, 0);
     assert_eq!(outcome(&s2, "::test_b"), TestOutcome::Passed);
     assert_eq!(outcome(&s2, "::test_c"), TestOutcome::Cached);
+
+    // 7. Literal reflected metadata readers (`PRRT_kwDOV9gUg87AiyAK`): touching VERSION (mtime-only,
+    //    identical bytes) must NOT serve stale passing CAS hits, while unexecuted helpers and pure
+    //    byte-content readers stay cached under `+symbols+reflect_lines`.
+    let meta_repo = tmp.path().join("meta_repo");
+    let meta_cache = tmp.path().join("meta_cas");
+    fs::create_dir_all(meta_repo.join("tests")).expect("mkdir meta tests");
+    write_text(&meta_repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    let meta_ver = meta_repo.join("VERSION");
+    write_text(&meta_ver, "v1\n");
+    let set_mtime = |ts: u64| {
+        let st = Command::new(&python)
+            .args([
+                "-c",
+                "import os, sys; t = int(sys.argv[2]); os.utime(sys.argv[1], (t, t))",
+                meta_ver.to_str().expect("utf8 path"),
+                &ts.to_string(),
+            ])
+            .status()
+            .expect("utime");
+        assert!(st.success());
+    };
+    set_mtime(1_700_000_000);
+    write_text(
+        &meta_repo.join("tests/test_meta_mtime.py"),
+        concat!(
+            "import os\n",
+            "from os.path import getmtime\n",
+            "from pathlib import Path\n",
+            "def test_getmtime_literal():\n",
+            "    assert int(getattr(os.path, 'getmtime')('VERSION')) == 1700000000\n",
+            "def test_stat_literal():\n",
+            "    assert int(getattr(os, 'stat')('VERSION').st_mtime) == 1700000000\n",
+            "def test_globals_getmtime_literal():\n",
+            "    assert int(globals()['getmtime']('VERSION')) == 1700000000\n",
+            "def test_path_stat_literal():\n",
+            "    assert int(getattr(Path('VERSION'), 'stat')().st_mtime) == 1700000000\n",
+            "def test_direct_getmtime_literal():\n",
+            "    assert int(os.path.getmtime('VERSION')) == 1700000000\n",
+            "def test_submod_getattr_getmtime_literal():\n",
+            "    osp = getattr(os, 'path')\n",
+            "    assert int(osp.getmtime('VERSION')) == 1700000000\n",
+            "def _param_stat(fs):\n",
+            "    return int(fs.stat('VERSION').st_mtime)\n",
+            "def test_param_stat_literal():\n",
+            "    assert _param_stat(os) == 1700000000\n",
+            "def test_direct_path_stat_literal():\n",
+            "    assert int(Path('VERSION').stat().st_mtime) == 1700000000\n",
+        ),
+    );
+    write_text(
+        &meta_repo.join("tests/test_meta_clean.py"),
+        concat!(
+            "import os\n",
+            "from pathlib import Path\n",
+            "def _unused_meta():\n",
+            "    return getattr(os.path, 'getmtime')('VERSION')\n",
+            "def test_unused_meta_helper():\n",
+            "    assert 1 == 1\n",
+            "def test_read_bytes_literal():\n",
+            "    assert getattr(Path('VERSION'), 'read_bytes')() == b'v1\\n'\n",
+        ),
+    );
+    let run_meta = || {
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: meta_repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(meta_cache.clone()),
+                trace: true,
+                trace_granularity: "test".to_owned(),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        async move {
+            execute_unified_run_with_env(&opts, Some(&clean_env()))
+                .await
+                .expect("meta run")
+        }
+    };
+    let m1 = run_meta().await;
+    assert_eq!(m1.report.exit_code, 0, "{:?}", m1.report.results);
+    // Change ONLY mtime, leaving VERSION bytes identical (`v1\n`).
+    set_mtime(1_700_000_123);
+    let m2 = run_meta().await;
+    for suffix in [
+        "::test_getmtime_literal",
+        "::test_stat_literal",
+        "::test_globals_getmtime_literal",
+        "::test_path_stat_literal",
+        "::test_direct_getmtime_literal",
+        "::test_submod_getattr_getmtime_literal",
+        "::test_param_stat_literal",
+        "::test_direct_path_stat_literal",
+    ] {
+        assert_eq!(
+            outcome(&m2, suffix),
+            TestOutcome::Failed,
+            "{suffix} must re-run and fail after mtime-only touch"
+        );
+    }
+    assert_eq!(
+        outcome(&m2, "::test_unused_meta_helper"),
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome(&m2, "::test_read_bytes_literal"),
+        TestOutcome::Cached
+    );
 }

@@ -8341,6 +8341,7 @@ impl ExtractCtx<'_> {
                         }
                     }
                     if matched && all_literal {
+                        self.push_namespace_key_metadata_taints(ns_key, taints);
                         resolved_reflected_io_callee = true;
                     } else {
                         self.uses_unresolvable_asset_io = true;
@@ -9587,27 +9588,66 @@ impl ExtractCtx<'_> {
         }
     }
 
+    fn extract_reflected_literal_attr_name<'b>(&self, expr: &'b Expr) -> Option<&'b str> {
+        match unwrap_named_expr(expr) {
+            Expr::Call(c) => {
+                if let Some((_, attr)) = self.extract_literal_getattr_any(c) {
+                    return Some(attr);
+                }
+                if let Some(kind) = self.resolve_sys_reflective_callee(&c.func) {
+                    let args = &c.arguments.args;
+                    return match kind {
+                        "inspect.getattr_static" => args.get(1).and_then(expr_as_str),
+                        "object.__getattribute__" => {
+                            if args.len() >= 2 {
+                                expr_as_str(&args[1])
+                            } else if args.len() == 1
+                                && matches!(unwrap_named_expr(&c.func), Expr::Attribute(_))
+                            {
+                                expr_as_str(&args[0])
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                }
+                if let Expr::Call(inner) = unwrap_named_expr(&c.func)
+                    && self.resolve_sys_reflective_callee(&inner.func)
+                        == Some("operator.attrgetter")
+                    && inner.arguments.args.len() == 1
+                    && inner.arguments.keywords.is_empty()
+                {
+                    return expr_as_str(&inner.arguments.args[0]);
+                }
+                None
+            }
+            Expr::Subscript(s) => match unwrap_named_expr(&s.value) {
+                Expr::Attribute(a) if a.attr.as_str() == "__dict__" => expr_as_str(&s.slice),
+                Expr::Call(c)
+                    if self.resolve_sys_reflective_callee(&c.func) == Some("builtins.vars")
+                        && c.arguments.args.len() == 1 =>
+                {
+                    expr_as_str(&s.slice)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn is_path_like_expr(&self, expr: &Expr) -> bool {
         match unwrap_named_expr(expr) {
-            Expr::Call(c) => dotted_expr_name(&c.func).is_some_and(|raw| {
-                self.expand_literal_getattr_bases(&raw).iter().any(|cand| {
-                    matches!(
-                        cand.as_str(),
-                        "Path"
-                            | "pathlib.Path"
-                            | "PurePath"
-                            | "pathlib.PurePath"
-                            | "PurePosixPath"
-                            | "pathlib.PurePosixPath"
-                            | "PureWindowsPath"
-                            | "pathlib.PureWindowsPath"
-                            | "PosixPath"
-                            | "pathlib.PosixPath"
-                            | "WindowsPath"
-                            | "pathlib.WindowsPath"
-                    )
-                })
-            }),
+            Expr::Call(c) => {
+                dotted_expr_name(&c.func).is_some_and(|raw| {
+                    self.expand_literal_getattr_bases(&raw).iter().any(|cand| {
+                        let tail = cand.rsplit('.').next().unwrap_or(cand.as_str());
+                        is_path_ctor_name(tail) && (cand == tail || cand.starts_with("pathlib."))
+                    })
+                }) || self
+                    .extract_reflected_literal_attr_name(&c.func)
+                    .is_some_and(|a| is_path_ctor_name(a.rsplit('.').next().unwrap_or(a)))
+            }
             Expr::BinOp(b) if matches!(b.op, Operator::Div) => self.is_path_like_expr(&b.left),
             inner => dotted_expr_name(inner).is_some_and(|raw| {
                 self.module_import_aliases
@@ -9623,17 +9663,21 @@ impl ExtractCtx<'_> {
     fn is_os_path_like_expr(&self, expr: &Expr) -> bool {
         match unwrap_named_expr(expr) {
             Expr::Attribute(a) if a.attr.as_str() == "path" => true,
-            other => dotted_expr_name(other).is_some_and(|raw| {
-                self.module_import_aliases
-                    .get(&raw)
-                    .is_some_and(|s| s.contains("__pyrn_os_path__.alias"))
-                    || self.expand_literal_getattr_bases(&raw).iter().any(|c| {
-                        matches!(
-                            c.as_str(),
-                            "__pyrn_os_path__.alias" | "os.path" | "posixpath" | "ntpath"
-                        )
+            other => {
+                self.extract_reflected_literal_attr_name(other)
+                    .is_some_and(|a| a == "path" || a.ends_with(".path"))
+                    || dotted_expr_name(other).is_some_and(|raw| {
+                        self.module_import_aliases
+                            .get(&raw)
+                            .is_some_and(|s| s.contains("__pyrn_os_path__.alias"))
+                            || self.expand_literal_getattr_bases(&raw).iter().any(|c| {
+                                matches!(
+                                    c.as_str(),
+                                    "__pyrn_os_path__.alias" | "os.path" | "posixpath" | "ntpath"
+                                )
+                            })
                     })
-            }),
+            }
         }
     }
 
@@ -9778,6 +9822,8 @@ impl ExtractCtx<'_> {
                     if !matches!(attr, "glob" | "iglob") {
                         self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
                     }
+                } else if is_non_content_fs_metadata_attr(attr) {
+                    self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
                 }
             }
         }
@@ -9819,11 +9865,15 @@ impl ExtractCtx<'_> {
                 | "realpath"
                 | "disk_usage"
                 | "cmpfiles"
+                | "pathconf"
+                | "listxattr"
+                | "getxattr"
+                | "fwalk"
         );
         let is_os_path_attr_chain = self.is_os_path_like_expr(&attr_expr.value)
             && (is_unaudited_fs_metadata_attr(attr) || attr == "exists");
-        let is_path_soft_method =
-            matches!(attr, "exists" | "resolve") && self.is_path_like_expr(&attr_expr.value);
+        let is_path_soft_method = matches!(attr, "exists" | "resolve" | "owner" | "group")
+            && self.is_path_like_expr(&attr_expr.value);
         if !is_unambiguous_method && !is_os_path_attr_chain && !is_path_soft_method {
             return;
         }
@@ -9916,6 +9966,8 @@ impl ExtractCtx<'_> {
             self.uses_unresolvable_asset_io = true;
             self.dynamic_import_reasons
                 .insert(format!("reflected_io:direct_attr.{attr}(<dynamic>)"));
+            self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
+        } else if is_non_content_fs_metadata_attr(attr) {
             self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
         }
     }
@@ -10340,6 +10392,25 @@ impl ExtractCtx<'_> {
                     .insert("__pyrn_path__.instance".to_owned());
             }
         }
+        if self.is_os_path_like_expr(inner_val) {
+            for name in names {
+                self.module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .insert("__pyrn_os_path__.alias".to_owned());
+            }
+        }
+        if let Some(refl_attr) = self.extract_reflected_literal_attr_name(inner_val) {
+            let tail = refl_attr.rsplit('.').next().unwrap_or(refl_attr);
+            if is_path_ctor_name(tail) {
+                for name in names {
+                    self.module_import_aliases
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .insert(format!("pathlib.{tail}"));
+                }
+            }
+        }
         if let Expr::Attribute(a) = inner_val {
             let attr = a.attr.as_str();
             let is_os_path = self.is_os_path_like_expr(&a.value);
@@ -10540,6 +10611,20 @@ impl ExtractCtx<'_> {
         match inner_base {
             Expr::Call(recv_call) => {
                 let Some(recv_raw) = dotted_expr_name(&recv_call.func) else {
+                    if let Some(refl_attr) =
+                        self.extract_reflected_literal_attr_name(&recv_call.func)
+                    {
+                        let tail = refl_attr.rsplit('.').next().unwrap_or(refl_attr);
+                        if is_path_ctor_name(tail) {
+                            let (m, lit) = extract_io_call_asset_paths_status(
+                                &format!("pathlib.{tail}"),
+                                recv_call,
+                                None,
+                                probe,
+                            );
+                            return m && lit;
+                        }
+                    }
                     return false;
                 };
                 let mut recv_matched = false;
@@ -10732,6 +10817,13 @@ impl ExtractCtx<'_> {
         }
 
         if matched && all_literal {
+            // Byte-content hashes do not cover filesystem metadata (timestamps, permissions,
+            // inode/link identity, or special-file mode), so reflected metadata/probe readers
+            // retain their `call:reflect.fs.<attr>` CAS taint even when the path is a literal
+            // (while still keeping exact `asset_path_refs` and `!uses_unresolvable_asset_io`).
+            if is_unaudited_fs_metadata_attr(attr_name) || attr_name == "exists" {
+                self.push_taint_unique(taints, format!("call:reflect.fs.{attr_name}"));
+            }
             true
         } else {
             let has_explicit_path_arg =
@@ -12901,12 +12993,60 @@ fn is_unaudited_fs_io_module(mod_name: &str) -> bool {
     )
 }
 
+fn is_path_ctor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Path" | "PurePath" | "PurePosixPath" | "PureWindowsPath" | "PosixPath" | "WindowsPath"
+    )
+}
+
+fn is_non_content_fs_metadata_attr(attr: &str) -> bool {
+    // Non-byte-content filesystem metadata / probe attributes (timestamps, mode/permissions,
+    // UID/GID, inode/device, symlink target, mount/special-file type, free space, xattrs, or
+    // shallow stat comparison) absent from BLAKE3 byte hashes. Direct literal calls to
+    // `exists`/`isfile`/`isdir`/`is_file`/`is_dir`/`getsize`/`resolve`/`realpath`/`abspath`
+    // remain cacheable on exact literal paths.
+    matches!(
+        attr,
+        "stat"
+            | "lstat"
+            | "access"
+            | "getmtime"
+            | "getatime"
+            | "getctime"
+            | "statvfs"
+            | "pathconf"
+            | "listxattr"
+            | "getxattr"
+            | "owner"
+            | "group"
+            | "readlink"
+            | "islink"
+            | "is_symlink"
+            | "ismount"
+            | "is_mount"
+            | "isjunction"
+            | "is_junction"
+            | "is_fifo"
+            | "is_socket"
+            | "is_block_device"
+            | "is_char_device"
+            | "lexists"
+            | "samefile"
+            | "sameopenfile"
+            | "disk_usage"
+            | "which"
+            | "cmp"
+            | "cmpfiles"
+            | "fwalk"
+    )
+}
+
 fn is_unaudited_fs_metadata_attr(attr: &str) -> bool {
     // Filesystem metadata / stat / path-probe attributes that emit NO subscribed PEP 578 audit
-    // event in CPython (including `shutil.{disk_usage,which}` and `glob.{glob,iglob}`, whose
-    // non-wildcard path probes emit only unsubscribed `glob.glob` / `glob.glob/2`). When reflected
-    // without statically resolved literal path arguments, these retain a non-cleared
-    // `call:reflect.fs.<attr>` CAS taint alongside `uses_unresolvable_asset_io`.
+    // event in CPython (or observe metadata beyond byte content, such as mtime/mode/inode/links).
+    // Reflected calls retain a non-cleared `call:reflect.fs.<attr>` CAS taint even on literal
+    // paths (and additionally set `uses_unresolvable_asset_io` when path arguments are dynamic).
     matches!(
         attr,
         "stat"
