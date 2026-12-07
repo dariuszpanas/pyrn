@@ -6951,6 +6951,7 @@ impl ExtractCtx<'_> {
             }
             Stmt::Return(r) => {
                 if let Some(v) = &r.value {
+                    self.push_escaped_module_expr_taint(v, taints);
                     self.visit_expr(v, taints);
                 }
             }
@@ -7016,7 +7017,11 @@ impl ExtractCtx<'_> {
                     return;
                 }
                 for t in &a.targets {
-                    if !matches!(t, Expr::Name(_)) {
+                    let is_name = matches!(t, Expr::Name(_));
+                    if self.in_class_body || !is_local || !is_name {
+                        self.push_escaped_module_expr_taint(&a.value, taints);
+                    }
+                    if !is_name {
                         self.visit_expr(t, taints);
                     }
                 }
@@ -7028,6 +7033,7 @@ impl ExtractCtx<'_> {
                 if !matches!(a.target.as_ref(), Expr::Name(_)) {
                     self.visit_expr(&a.target, taints);
                 }
+                self.push_escaped_module_expr_taint(&a.value, taints);
                 self.visit_expr(&a.value, taints);
             }
             Stmt::AnnAssign(a) => {
@@ -7035,7 +7041,13 @@ impl ExtractCtx<'_> {
                 let tracked_loader_alias = a.value.as_ref().is_some_and(|v| {
                     self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), v, is_local)
                 });
-                if !matches!(a.target.as_ref(), Expr::Name(_)) {
+                let is_name = matches!(a.target.as_ref(), Expr::Name(_));
+                if (self.in_class_body || !is_local || !is_name)
+                    && let Some(v) = &a.value
+                {
+                    self.push_escaped_module_expr_taint(v, taints);
+                }
+                if !is_name {
                     self.visit_expr(&a.target, taints);
                 }
                 if !tracked_loader_alias && let Some(v) = &a.value {
@@ -7353,6 +7365,7 @@ impl ExtractCtx<'_> {
                 self.visit_expr(annotation, taints);
             }
             if let Some(default) = &arg.default {
+                self.push_escaped_module_expr_taint(default, taints);
                 self.visit_expr(default, taints);
             }
         }
@@ -7849,6 +7862,8 @@ impl ExtractCtx<'_> {
                             Self::push_taint_unique(taints, format!("call:{expanded}"));
                             self.uses_dynamic_file_exec = true;
                             self.dynamic_import_reasons.insert(expanded);
+                        } else if is_direct_network_callee(&expanded) {
+                            Self::push_taint_unique(taints, format!("network:{expanded}"));
                         }
                     }
                 }
@@ -7902,20 +7917,27 @@ impl ExtractCtx<'_> {
                     self.uses_dynamic_file_exec = true;
                     self.dynamic_import_reasons.insert(callee.to_owned());
                 }
-                if callee == "socket.create_connection"
-                    || callee == "urllib.request.urlopen"
-                    || callee == "requests.get"
-                    || callee == "requests.post"
-                    || callee == "requests.put"
-                    || callee == "requests.delete"
-                    || callee == "requests.patch"
-                    || callee == "requests.request"
-                    || callee == "httpx.get"
-                    || callee == "httpx.post"
-                {
-                    let tag = format!("network:{callee}");
-                    if !taints.contains(&tag) {
-                        taints.push(tag);
+                if is_direct_network_callee(callee) {
+                    Self::push_taint_unique(taints, format!("network:{callee}"));
+                }
+                let is_safe_arg0_mod_callee = !raw_callee.is_empty()
+                    && self
+                        .expand_literal_getattr_bases(&raw_callee)
+                        .iter()
+                        .any(|c| is_non_escaping_module_arg0_callee(c));
+                let is_patch_target_kw_callee = !raw_callee.is_empty()
+                    && self
+                        .expand_literal_getattr_bases(&raw_callee)
+                        .iter()
+                        .any(|c| is_patch_target_kwarg_callee(c));
+                for (idx, arg) in call_args.iter().enumerate() {
+                    if !(idx == 0 && is_safe_arg0_mod_callee) {
+                        self.push_escaped_module_expr_taint(arg, taints);
+                    }
+                }
+                for kw in call_keywords {
+                    if !(is_patch_target_kw_callee && kw.arg.as_deref() == Some("target")) {
+                        self.push_escaped_module_expr_taint(&kw.value, taints);
                     }
                 }
 
@@ -8128,6 +8150,7 @@ impl ExtractCtx<'_> {
                 if let Some(ref params) = l.parameters {
                     self.visit_function_header(params, None, None, taints);
                 }
+                self.push_escaped_module_expr_taint(&l.body, taints);
                 self.visit_expr(&l.body, taints);
             }
             Expr::If(i) => {
@@ -8156,33 +8179,40 @@ impl ExtractCtx<'_> {
                 }
                 for item in &d.items {
                     if let Some(ref key) = item.key {
+                        self.push_escaped_module_expr_taint(key, taints);
                         self.visit_expr(key, taints);
                     }
+                    self.push_escaped_module_expr_taint(&item.value, taints);
                     self.visit_expr(&item.value, taints);
                 }
             }
             Expr::Set(s) => {
                 for e in &s.elts {
+                    self.push_escaped_module_expr_taint(e, taints);
                     self.visit_expr(e, taints);
                 }
             }
             Expr::List(l) => {
                 for e in &l.elts {
+                    self.push_escaped_module_expr_taint(e, taints);
                     self.visit_expr(e, taints);
                 }
             }
             Expr::Tuple(t) => {
                 for e in &t.elts {
+                    self.push_escaped_module_expr_taint(e, taints);
                     self.visit_expr(e, taints);
                 }
             }
             Expr::ListComp(c) => {
+                self.push_escaped_module_expr_taint(&c.elt, taints);
                 self.visit_expr(&c.elt, taints);
                 for g in &c.generators {
                     self.visit_comprehension(g, taints);
                 }
             }
             Expr::SetComp(c) => {
+                self.push_escaped_module_expr_taint(&c.elt, taints);
                 self.visit_expr(&c.elt, taints);
                 for g in &c.generators {
                     self.visit_comprehension(g, taints);
@@ -8190,14 +8220,17 @@ impl ExtractCtx<'_> {
             }
             Expr::DictComp(c) => {
                 if let Some(ref k) = c.key {
+                    self.push_escaped_module_expr_taint(k, taints);
                     self.visit_expr(k, taints);
                 }
+                self.push_escaped_module_expr_taint(&c.value, taints);
                 self.visit_expr(&c.value, taints);
                 for g in &c.generators {
                     self.visit_comprehension(g, taints);
                 }
             }
             Expr::Generator(c) => {
+                self.push_escaped_module_expr_taint(&c.elt, taints);
                 self.visit_expr(&c.elt, taints);
                 for g in &c.generators {
                     self.visit_comprehension(g, taints);
@@ -8206,10 +8239,14 @@ impl ExtractCtx<'_> {
             Expr::Await(a) => self.visit_expr(&a.value, taints),
             Expr::Yield(y) => {
                 if let Some(v) = &y.value {
+                    self.push_escaped_module_expr_taint(v, taints);
                     self.visit_expr(v, taints);
                 }
             }
-            Expr::YieldFrom(y) => self.visit_expr(&y.value, taints),
+            Expr::YieldFrom(y) => {
+                self.push_escaped_module_expr_taint(&y.value, taints);
+                self.visit_expr(&y.value, taints);
+            }
             Expr::Compare(c) => {
                 if c.ops.len() == 1
                     && c.operands.len() == 2
@@ -8348,6 +8385,60 @@ impl ExtractCtx<'_> {
         false
     }
 
+    fn is_imported_or_aliased_module_head(&self, raw: &str) -> bool {
+        let head = raw.split('.').next().unwrap_or(raw);
+        self.imported_module_bindings.contains(head)
+            || self.provenance.imports.contains_key(head)
+            || self.module_import_aliases.contains_key(head)
+            || self.resolve_loader_module(head).is_some()
+    }
+
+    fn push_escaped_module_expr_taint(&self, expr: &Expr, taints: &mut Vec<String>) {
+        match unwrap_named_expr(expr) {
+            Expr::If(if_expr) => {
+                self.push_escaped_module_expr_taint(&if_expr.body, taints);
+                self.push_escaped_module_expr_taint(&if_expr.orelse, taints);
+            }
+            Expr::BoolOp(bool_op) => {
+                for value in &bool_op.values {
+                    self.push_escaped_module_expr_taint(value, taints);
+                }
+            }
+            Expr::Starred(s) => self.push_escaped_module_expr_taint(&s.value, taints),
+            inner => {
+                if let Some(raw) = dotted_expr_name(inner) {
+                    if raw == "__builtins__"
+                        || raw.ends_with(".__builtins__")
+                        || raw.ends_with(".f_builtins")
+                    {
+                        Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                        return;
+                    }
+                    if matches!(raw.as_str(), "eval" | "exec" | "__import__")
+                        && !self.namespace_bindings.contains(raw.as_str())
+                    {
+                        Self::push_taint_unique(taints, format!("call:reflect.builtins.{raw}"));
+                        return;
+                    }
+                    if self.is_imported_or_aliased_module_head(&raw) {
+                        for cand in self.expand_literal_getattr_bases(&raw) {
+                            if is_escapable_process_or_ffi_module(&cand)
+                                || is_direct_unaudited_process_callee(&cand)
+                                || is_escapable_dynamic_exec_callee(&cand)
+                            {
+                                Self::push_taint_unique(taints, format!("call:reflect.{cand}"));
+                            } else if is_escapable_network_module(&cand)
+                                || is_direct_network_callee(&cand)
+                            {
+                                Self::push_taint_unique(taints, format!("network:reflect.{cand}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn expr_bases_push_reflective_taints(
         &self,
         raw: &str,
@@ -8364,6 +8455,9 @@ impl ExtractCtx<'_> {
                 pushed = true;
             } else if include_callable_aliases && is_direct_unaudited_process_callee(&cand) {
                 Self::push_taint_unique(taints, format!("call:reflect.{cand}"));
+                pushed = true;
+            } else if include_callable_aliases && is_direct_network_callee(&cand) {
+                Self::push_taint_unique(taints, format!("network:reflect.{cand}"));
                 pushed = true;
             }
         }
@@ -8424,11 +8518,24 @@ impl ExtractCtx<'_> {
                     .insert(canon_refl.to_owned());
             }
         }
+        if matches!(rhs_dotted.as_str(), "eval" | "exec" | "__import__")
+            && !self.namespace_bindings.contains(rhs_dotted.as_str())
+        {
+            for name in names {
+                self.module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .insert(format!("builtins.{rhs_dotted}"));
+            }
+        }
         for cand in self.expand_literal_getattr_bases(&rhs_dotted) {
             let is_tracked_alias = is_io_asset_module(&cand)
                 || is_unaudited_process_or_ffi_module(&cand)
+                || is_escapable_process_or_ffi_module(&cand)
                 || is_unaudited_network_module(&cand)
                 || is_direct_unaudited_process_callee(&cand)
+                || is_escapable_dynamic_exec_callee(&cand)
+                || is_direct_network_callee(&cand)
                 || cand == "__pyrn_builtins__.dyn_attr"
                 || cand
                     .rsplit_once('.')
@@ -8898,20 +9005,7 @@ impl ExtractCtx<'_> {
                 self.uses_dynamic_file_exec = true;
                 self.dynamic_import_reasons.insert(synthetic.clone());
             }
-            let is_network_call = matches!(
-                synthetic.as_str(),
-                "socket.create_connection"
-                    | "urllib.request.urlopen"
-                    | "requests.get"
-                    | "requests.post"
-                    | "requests.put"
-                    | "requests.delete"
-                    | "requests.patch"
-                    | "requests.request"
-                    | "httpx.get"
-                    | "httpx.post"
-            );
-            if is_network_call {
+            if is_direct_network_callee(&synthetic) {
                 Self::push_taint_unique(taints, format!("network:{synthetic}"));
                 emitted_network_taint = true;
             }
@@ -8975,6 +9069,11 @@ impl ExtractCtx<'_> {
                 }
                 "urlopen" => {
                     Self::push_taint_unique(taints, "network:urllib.request.urlopen".to_owned());
+                }
+                "getaddrinfo" | "getnameinfo" | "gethostbyname" | "gethostbyname_ex"
+                | "gethostbyaddr" | "getfqdn" | "getservbyname" | "getservbyport"
+                | "getprotobyname" | "sethostname" | "create_server" => {
+                    Self::push_taint_unique(taints, format!("network:socket.{attr_name}"));
                 }
                 "get" | "post" | "put" | "delete" | "patch" | "request" => {
                     Self::push_taint_unique(taints, format!("network:getattr.{attr_name}"));
@@ -9431,10 +9530,188 @@ fn is_unaudited_process_or_ffi_module(mod_name: &str) -> bool {
 fn is_unaudited_network_module(mod_name: &str) -> bool {
     matches!(
         mod_name,
-        "socket" | "_socket" | "urllib.request" | "http.client" | "requests" | "httpx" | "aiohttp"
+        "socket"
+            | "_socket"
+            | "urllib.request"
+            | "http.client"
+            | "requests"
+            | "httpx"
+            | "aiohttp"
+            | "ftplib"
+            | "smtplib"
+            | "imaplib"
+            | "poplib"
+            | "nntplib"
+            | "telnetlib"
     ) || mod_name.starts_with("requests.")
         || mod_name.starts_with("httpx.")
         || mod_name.starts_with("aiohttp.")
+}
+
+fn is_escapable_process_or_ffi_module(mod_name: &str) -> bool {
+    // Exact module / loader paths only so benign constants and exceptions (such as
+    // `subprocess.PIPE`, `subprocess.SubprocessError`, or `ctypes.wintypes.BOOL`) do not taint
+    // first-class value contexts. Excludes `os` because benign filesystem DI (`os_module=os`) is
+    // common in production code while `os` process/signal operations emit PEP 578 audit events in
+    // both tracers (and direct `os.system` / `os.exec*` / `os.spawn*` callables remain caught via
+    // `is_direct_unaudited_process_callee`).
+    matches!(
+        mod_name,
+        "posix"
+            | "nt"
+            | "subprocess"
+            | "pty"
+            | "runpy"
+            | "ctypes"
+            | "_ctypes"
+            | "ctypes.cdll"
+            | "ctypes.windll"
+            | "ctypes.oledll"
+            | "ctypes.pydll"
+            | "ctypes.pythonapi"
+            | "ctypes.util"
+            | "cffi"
+            | "_winapi"
+            | "_posixsubprocess"
+            | "webbrowser"
+            | "multiprocessing"
+            | "multiprocessing.connection"
+            | "multiprocessing.process"
+            | "multiprocessing.pool"
+            | "fcntl"
+            | "resource"
+            | "winreg"
+            | "msvcrt"
+            | "builtins"
+            | "importlib"
+            | "sys"
+    )
+}
+
+fn is_escapable_dynamic_exec_callee(callee: &str) -> bool {
+    // Excludes `importlib.import_module` because passing it directly as an optional-dependency
+    // loader (`import_module_fn=importlib.import_module`) is common in production code and follows
+    // the same policy as direct `importlib.import_module(var)` calls (relying on verified PEP 669
+    // + PEP 578 tracing), while escaping the `importlib` module itself or `eval`/`exec`/`__import__`
+    // remains statically tainted.
+    matches!(
+        callee,
+        "builtins.eval" | "builtins.exec" | "builtins.__import__" | "importlib.__import__"
+    )
+}
+
+fn is_escapable_network_module(mod_name: &str) -> bool {
+    // Exact module paths only so exception classes (`requests.exceptions.HTTPError`,
+    // `httpx.HTTPError`) stay cacheable in `isinstance(...)` / `except (...)` tuples. Excludes the
+    // top-level `requests` module object so optional-import exception helpers
+    // (`requests_mod=requests`) stay cacheable under verified PEP 578 tracing (`socket.getaddrinfo`,
+    // `http.client.connect`, `socket.connect`, `http.client.send`), while direct `requests.*`
+    // callables and `requests.api` / `requests.sessions` remain caught statically.
+    matches!(
+        mod_name,
+        "socket"
+            | "_socket"
+            | "urllib.request"
+            | "http.client"
+            | "requests.api"
+            | "requests.sessions"
+            | "httpx"
+            | "aiohttp"
+            | "ftplib"
+            | "smtplib"
+            | "imaplib"
+            | "poplib"
+            | "nntplib"
+            | "telnetlib"
+    )
+}
+
+fn is_direct_network_callee(callee: &str) -> bool {
+    matches!(
+        callee,
+        "socket.create_connection"
+            | "socket.create_server"
+            | "socket.getaddrinfo"
+            | "socket.getnameinfo"
+            | "socket.gethostbyname"
+            | "socket.gethostbyname_ex"
+            | "socket.gethostbyaddr"
+            | "socket.getfqdn"
+            | "socket.getservbyname"
+            | "socket.getservbyport"
+            | "socket.getprotobyname"
+            | "socket.sethostname"
+            | "urllib.request.urlopen"
+            | "requests.get"
+            | "requests.post"
+            | "requests.put"
+            | "requests.delete"
+            | "requests.patch"
+            | "requests.request"
+            | "requests.head"
+            | "requests.options"
+            | "httpx.get"
+            | "httpx.post"
+            | "httpx.put"
+            | "httpx.delete"
+            | "httpx.patch"
+            | "httpx.request"
+            | "httpx.head"
+            | "httpx.options"
+            | "httpx.stream"
+            | "ftplib.FTP"
+            | "ftplib.FTP_TLS"
+            | "smtplib.SMTP"
+            | "smtplib.SMTP_SSL"
+            | "imaplib.IMAP4"
+            | "imaplib.IMAP4_SSL"
+            | "poplib.POP3"
+            | "poplib.POP3_SSL"
+    )
+}
+
+fn is_non_escaping_module_arg0_callee(callee: &str) -> bool {
+    matches!(
+        callee,
+        "setattr"
+            | "builtins.setattr"
+            | "delattr"
+            | "builtins.delattr"
+            | "hasattr"
+            | "builtins.hasattr"
+            | "getattr"
+            | "builtins.getattr"
+            | "isinstance"
+            | "builtins.isinstance"
+            | "issubclass"
+            | "builtins.issubclass"
+            | "type"
+            | "builtins.type"
+            | "id"
+            | "builtins.id"
+            | "repr"
+            | "builtins.repr"
+            | "dir"
+            | "builtins.dir"
+            | "reload"
+            | "importlib.reload"
+            | "monkeypatch.setattr"
+            | "monkeypatch.delattr"
+            | "patch.object"
+            | "mock.patch.object"
+            | "unittest.mock.patch.object"
+    )
+}
+
+fn is_patch_target_kwarg_callee(callee: &str) -> bool {
+    matches!(
+        callee,
+        "monkeypatch.setattr"
+            | "monkeypatch.delattr"
+            | "patch.object"
+            | "mock.patch.object"
+            | "unittest.mock.patch.object"
+    )
 }
 
 fn is_unaudited_exec_attr(attr_name: &str) -> bool {

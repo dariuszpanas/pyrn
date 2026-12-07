@@ -125,14 +125,23 @@ and PEP-578-audited static `call:*` taints (`subprocess.*`, `Popen`, `os.popen`,
 immediately while retaining full whole-module AST closure hashing. Unaudited process-spawning calls
 (`os.system`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `os.fork*`, `os.startfile`, `pty.spawn`,
 `_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`), computed/namespace
-reflection onto process/FFI/network modules (`call:reflect.*`, `network:reflect.*`), static
-`network:*` calls (kept tainted because offline DNS failures emit `socket.getaddrinfo` without
-reaching `socket.connect`), configured `marker:*` / `fixture:*` taints, `parse_fallback`,
-`unindexed_*`, and all runtime `dynamic:*` taints (including PEP 578 `subprocess.Popen`,
-`os.system`, `os.exec`, `os.spawn`, `os.posix_spawn`, `os.fork`, `os.forkpty`, `os.kill`,
-`os.killpg`, `os.startfile`, `pty.spawn`, `_winapi.CreateProcess`, `_posixsubprocess.fork_exec`,
-`webbrowser.open`, `socket.connect`, `socket.sendto`, `socket.sendmsg`, and `http.client.connect`)
-always remain `tainted_always_run`.
+reflection and first-class value escapes of process/FFI/network/meta (`builtins`, `importlib`,
+`sys`) modules or callables (`call:reflect.*`, `network:reflect.*`, including parameter defaults
+and class/module attribute aliases; benign `os`/`requests`/`importlib.import_module` DI relies on
+PEP 578 audit events while computed reflection and direct callable escapes remain tainted
+statically),
+static `network:*` calls (including DNS/resolver and protocol clients),
+configured `marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and all runtime
+`dynamic:*` taints (including PEP 578 `subprocess.Popen`, `os.system`, `os.exec`, `os.spawn`,
+`os.posix_spawn`, `os.fork`, `os.forkpty`, `os.kill`, `os.killpg`, `os.startfile`, `pty.spawn`,
+`_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`, `socket.connect`,
+`socket.bind`, `socket.sendto`, `socket.sendmsg`, `socket.getaddrinfo`, `socket.getnameinfo`,
+`socket.gethostbyname`, `socket.gethostbyaddr`, `socket.getservbyname`, `socket.getservbyport`,
+`socket.sethostname`, `urllib.Request`, `http.client.connect`, `http.client.send`,
+`ftplib.*`/`smtplib.*`/`imaplib.*`/`poplib.*`/`nntplib.*`/`telnetlib.open`, `syslog.*`,
+`fcntl.ioctl`, `ctypes.dlopen`/`dlsym`/`dlsym/handle`/`call_function` outside stdlib
+`ctypes/__init__.py` initialization, and `winreg.*` key/value events) always remain
+`tainted_always_run`.
 Namespace access inside a Python file read solely as data—or inside a verified unexecuted
 `if ... and __name__ == "__main__":` body (while any preceding guard operand is still analyzed at
 import time)—does not activate this policy.
