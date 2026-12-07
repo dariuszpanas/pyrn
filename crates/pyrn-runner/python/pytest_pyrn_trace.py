@@ -1302,6 +1302,12 @@ class _PyrnTracer:
         self._import_dirs_by_file: dict[str, set[str]] = {}
         self._import_taints_by_file: dict[str, set[str]] = {}
         self._import_syms_by_file: dict[str, set[str]] = {}
+        self._import_py_files: set[str] = set()
+        self._in_boot_phase: bool = True
+        self._boot_py_files: set[str] = set()
+        self._collected_test_files: set[str] = set()
+        self._reflect_lines_opt: str = ""
+        self.untraced_imports_occurred: bool = False
         self._reflect_lines: dict[str, frozenset[int]] | None = _expand_reflect_symbol_lines(
             reflect_symbol_lines
         )
@@ -1362,27 +1368,57 @@ class _PyrnTracer:
             for frame in self._fixture_capture_stack:
                 frame["taint"].add(reason)
 
+    def _is_sibling_test_file(self, src_rel: str) -> bool:
+        if self._collected_test_files:
+            return src_rel in self._collected_test_files
+        return _looks_like_test_rel(src_rel)
+
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
         if self.tool_id is None:
             cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
+        if self.untraced_imports_occurred:
+            cap.taint_reasons.add("dynamic:untraced_pre_import")
         exec_py = cap.executed_py_files
+        exec_py.update(self._boot_py_files)
+        for src_rel in list(self._import_py_files):
+            if src_rel == "conftest.py" or (
+                src_rel.endswith("/conftest.py")
+                and cap.file_path.startswith(src_rel[: -len("conftest.py")])
+            ):
+                exec_py.add(src_rel)
         for src_rel, env_keys in list(self._import_env_by_file.items()):
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
+            if (
+                src_rel == cap.file_path
+                or not self._is_sibling_test_file(src_rel)
+                or src_rel in exec_py
+            ):
                 cap.env_vars_read.update(env_keys)
         for src_rel, assets in list(self._import_assets_by_file.items()):
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
+            if (
+                src_rel == cap.file_path
+                or not self._is_sibling_test_file(src_rel)
+                or src_rel in exec_py
+            ):
                 cap.read_assets.update(assets)
         for src_rel, dirs in list(self._import_dirs_by_file.items()):
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
+            if (
+                src_rel == cap.file_path
+                or not self._is_sibling_test_file(src_rel)
+                or src_rel in exec_py
+            ):
                 cap.listed_dirs.update(dirs)
         for src_rel, taints in list(self._import_taints_by_file.items()):
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
+            if (
+                src_rel == cap.file_path
+                or not self._is_sibling_test_file(src_rel)
+                or src_rel in exec_py
+            ):
                 cap.taint_reasons.update(taints)
         if self.capture_symbols:
             for src_rel, syms in list(self._import_syms_by_file.items()):
                 if (
                     src_rel == cap.file_path
-                    or not _looks_like_test_rel(src_rel)
+                    or not self._is_sibling_test_file(src_rel)
                     or src_rel in exec_py
                 ):
                     cap.executed_symbols.update(syms)
@@ -1396,10 +1432,70 @@ class _PyrnTracer:
         line_suffix = (
             "+reflect_lines" if (self.capture_symbols and self._reflect_lines is not None) else ""
         )
+        prefix = "no-boot-capture+" if self.untraced_imports_occurred else ""
         return (
-            f"sys.monitoring.PY_START+{mode}({self.granularity}){audit_suffix}"
+            f"{prefix}sys.monitoring.PY_START+{mode}({self.granularity}){audit_suffix}"
             f"{sym_suffix}{line_suffix}"
         )
+
+    def check_preimported_repo_modules(self, extra_plugins: Any = ()) -> bool:
+        """Mark `untraced_imports_occurred` if any in-repo Python module (other than this plugin
+        or benign stdlib/venv/cache paths) was already loaded before tracing started."""
+        candidates: list[str] = []
+        for mod in list(sys.modules.values()):
+            if mod is None:
+                continue
+            fname = getattr(mod, "__file__", None)
+            if isinstance(fname, str) and fname:
+                candidates.append(fname)
+            else:
+                spec = getattr(mod, "__spec__", None)
+                origin = getattr(spec, "origin", None) if spec is not None else None
+                if isinstance(origin, str) and origin and origin not in ("built-in", "frozen"):
+                    candidates.append(origin)
+        for plugin in list(extra_plugins):
+            fname = getattr(plugin, "__file__", None)
+            if isinstance(fname, str) and fname:
+                candidates.append(fname)
+        root_norms = tuple(
+            rn if rn.endswith(os.sep) else rn + os.sep
+            for rn in (
+                os.path.normcase(os.path.normpath(v))
+                for v in (self.root_str, self.real_root_str, self.raw_root_str)
+                if v
+            )
+            if rn
+        )
+        # Only exempt benign prefixes located *inside* the repo (e.g. an in-repo `.venv/` or
+        # `.pytest_cache/`), never an enclosing parent tempdir like `/tmp/` or `%TEMP%/`.
+        in_repo_benign_prefixes = tuple(
+            pref
+            for pref in self.benign_external_prefixes
+            if any(pref.startswith(rn) for rn in root_norms)
+        )
+        for fname in candidates:
+            if fname.startswith("<"):
+                continue
+            abs_f = os.path.abspath(fname)
+            norm_f = os.path.normcase(os.path.normpath(abs_f))
+            if norm_f == _PLUGIN_SELF_FILE:
+                continue
+            rel, _ = self._rel_cached(fname)
+            if rel is None:
+                continue
+            is_non_benign_venv = any(
+                norm_f.startswith(nb) or norm_f == nb.rstrip(os.sep)
+                for nb in self.non_benign_venv_src_prefixes
+            )
+            if not is_non_benign_venv and any(
+                norm_f.startswith(pref) or norm_f == pref.rstrip(os.sep)
+                for pref in in_repo_benign_prefixes
+            ):
+                continue
+            self.untraced_imports_occurred = True
+            self.backend = self._format_backend()
+            return True
+        return False
 
     def _emit_reflect_line_taint(self, rel: str, sym_key: str) -> None:
         tag = f"dynamic:reflect_line:{sym_key}"
@@ -1465,11 +1561,12 @@ class _PyrnTracer:
         self._filename_cache[filename] = res
         return res
 
-    def install(self) -> None:
+    def install(self, extra_plugins: Any = ()) -> None:
         global _ACTIVE_TRACER, _AUDIT_HOOK_INSTALLED
         if self._installed:
             return
         self._installed = True
+        self.check_preimported_repo_modules(extra_plugins)
         _ACTIVE_TRACER = self
 
         if hasattr(sys, "monitoring"):
@@ -1510,6 +1607,7 @@ class _PyrnTracer:
         global _ACTIVE_TRACER
         if not self._installed:
             return
+        self.backend = self._format_backend()
         self._installed = False
         self.active = None
         self.collect_cap = None
@@ -1540,6 +1638,9 @@ class _PyrnTracer:
     def _record_import_code_hit(
         self, rel: str, code: Any, is_symlink: bool = False
     ) -> None:
+        self._import_py_files.add(rel)
+        if self._in_boot_phase:
+            self._boot_py_files.add(rel)
         if self.capture_symbols:
             self._import_syms_by_file.setdefault(rel, set()).add(f"{rel}::{code.co_qualname}")
         if is_symlink:
@@ -1957,35 +2058,148 @@ def _parse_csv_option(raw: str | None, default: frozenset[str]) -> frozenset[str
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    out = config.getoption("pyrn_trace_out")
-    if not out:
-        return
-    tainted_markers = _parse_csv_option(
-        config.getoption("pyrn_tainted_markers"), _DEFAULT_TAINTED_MARKERS
-    )
-    tainted_fixtures = _parse_csv_option(
-        config.getoption("pyrn_tainted_fixtures"), _DEFAULT_TAINTED_FIXTURES
-    )
-    reflect_lines_opt = config.getoption("pyrn_reflect_lines")
+def _build_tracer_from_options(
+    root: Path,
+    out: str,
+    granularity: str,
+    capture_symbols: bool,
+    enable_audit: bool,
+    tainted_markers_raw: str | None,
+    tainted_fixtures_raw: str | None,
+    reflect_lines_opt: str | None,
+) -> _PyrnTracer:
+    tainted_markers = _parse_csv_option(tainted_markers_raw, _DEFAULT_TAINTED_MARKERS)
+    tainted_fixtures = _parse_csv_option(tainted_fixtures_raw, _DEFAULT_TAINTED_FIXTURES)
     reflect_lines_data: dict[str, Any] | None = None
     if reflect_lines_opt:
         reflect_lines_data = json.loads(Path(str(reflect_lines_opt)).read_text(encoding="utf-8"))
-    capture_symbols = bool(config.getoption("pyrn_trace_symbols")) and not bool(
-        config.getoption("pyrn_no_trace_symbols")
-    )
     tracer = _PyrnTracer(
-        root=Path(str(config.rootpath)),
-        out_path=Path(out),
-        granularity=str(config.getoption("pyrn_granularity")),
+        root=root,
+        out_path=Path(str(out)),
+        granularity=granularity,
         capture_symbols=capture_symbols,
-        enable_audit=not bool(config.getoption("pyrn_no_audit")),
+        enable_audit=enable_audit,
         tainted_markers=tainted_markers,
         tainted_fixtures=tainted_fixtures,
         reflect_symbol_lines=reflect_lines_data,
     )
-    tracer.install()
+    tracer._reflect_lines_opt = str(reflect_lines_opt or "")
+    return tracer
+
+
+def _norm_root_key(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(os.path.realpath(str(path))))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_load_initial_conftests(
+    early_config: pytest.Config, parser: pytest.Parser, args: list[str]
+) -> None:
+    if early_config.stash.get(_TRACER_KEY, None) is not None:
+        return
+    ns = early_config.known_args_namespace
+    out = getattr(ns, "pyrn_trace_out", None)
+    if not out:
+        try:
+            parsed_ns = parser.parse_known_args(args)
+        except SystemExit:
+            return
+        out = getattr(parsed_ns, "pyrn_trace_out", None)
+        if out:
+            ns = parsed_ns
+    if not out:
+        return
+    capture_symbols = bool(getattr(ns, "pyrn_trace_symbols", True)) and not bool(
+        getattr(ns, "pyrn_no_trace_symbols", False)
+    )
+    tracer = _build_tracer_from_options(
+        root=Path(str(early_config.rootpath)),
+        out=str(out),
+        granularity=str(getattr(ns, "pyrn_granularity", "file") or "file"),
+        capture_symbols=capture_symbols,
+        enable_audit=not bool(getattr(ns, "pyrn_no_audit", False)),
+        tainted_markers_raw=getattr(ns, "pyrn_tainted_markers", None),
+        tainted_fixtures_raw=getattr(ns, "pyrn_tainted_fixtures", None),
+        reflect_lines_opt=getattr(ns, "pyrn_reflect_lines", None),
+    )
+    tracer.install(extra_plugins=early_config.pluginmanager.get_plugins())
+    early_config.stash[_TRACER_KEY] = tracer
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    out = config.getoption("pyrn_trace_out")
+    if not out:
+        early = config.stash.get(_TRACER_KEY, None)
+        if early is not None:
+            early.uninstall()
+            del config.stash[_TRACER_KEY]
+        return
+    capture_symbols = bool(config.getoption("pyrn_trace_symbols")) and not bool(
+        config.getoption("pyrn_no_trace_symbols")
+    )
+    enable_audit = not bool(config.getoption("pyrn_no_audit"))
+    reflect_lines_opt = config.getoption("pyrn_reflect_lines")
+    final_root = Path(str(config.rootpath))
+    existing = config.stash.get(_TRACER_KEY, None)
+    if existing is not None:
+        existing.out_path = Path(str(out))
+        existing.granularity = str(config.getoption("pyrn_granularity"))
+        existing.tainted_markers = _parse_csv_option(
+            config.getoption("pyrn_tainted_markers"), _DEFAULT_TAINTED_MARKERS
+        )
+        existing.tainted_fixtures = _parse_csv_option(
+            config.getoption("pyrn_tainted_fixtures"), _DEFAULT_TAINTED_FIXTURES
+        )
+        if (
+            _norm_root_key(final_root) != _norm_root_key(existing.root)
+            or (enable_audit and not existing.enable_audit)
+            or (capture_symbols and not existing.capture_symbols)
+            or (str(reflect_lines_opt or "") != existing._reflect_lines_opt)
+        ):
+            existing.untraced_imports_occurred = True
+        if not enable_audit:
+            existing.enable_audit = False
+        if not capture_symbols and existing.granularity != "symbol":
+            existing.capture_symbols = False
+        existing.backend = existing._format_backend()
+        return
+    # Plugin loaded after `pytest_load_initial_conftests` (e.g. via `pytest_plugins` inside a
+    # `conftest.py`) or `--pyrn-trace-out` was enabled only at configure time: initial conftest
+    # imports were NOT observed, so fail closed on verification attestation.
+    tracer = _build_tracer_from_options(
+        root=final_root,
+        out=str(out),
+        granularity=str(config.getoption("pyrn_granularity")),
+        capture_symbols=capture_symbols,
+        enable_audit=enable_audit,
+        tainted_markers_raw=config.getoption("pyrn_tainted_markers"),
+        tainted_fixtures_raw=config.getoption("pyrn_tainted_fixtures"),
+        reflect_lines_opt=reflect_lines_opt,
+    )
+    tracer.untraced_imports_occurred = True
+    tracer.install(extra_plugins=config.pluginmanager.get_plugins())
     config.stash[_TRACER_KEY] = tracer
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection(session: pytest.Session) -> None:
+    tracer = session.config.stash.get(_TRACER_KEY, None)
+    if tracer is not None:
+        tracer._in_boot_phase = False
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(
+    session: pytest.Session, config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    del session
+    tracer = config.stash.get(_TRACER_KEY, None)
+    if tracer is None:
+        return
+    for item in items:
+        rel_file = _normalize_repo_rel(item.path, tracer.root_str, tracer.root_lower)
+        if rel_file is not None:
+            tracer._collected_test_files.add(rel_file)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
