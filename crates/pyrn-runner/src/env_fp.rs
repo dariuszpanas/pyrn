@@ -4669,15 +4669,11 @@ fn py_version_cache_file_path(cache_dir: &Path, key: &PyVersionCacheKey) -> Path
     cache_dir.join(format!("pyver_{}.json", &hex.as_str()[..24]))
 }
 
-/// Resolve effective directories searched by Python's `importlib.metadata` and module loader
-/// (`PYTHONPATH`, configured `pythonpath`, repo root, `site-packages`/`dist-packages` derived from
-/// `python_exe` honoring PEP 405 `pyvenv.cfg` `include-system-site-packages`, optional user-site,
-/// and `.pth`/`.egg-link` path entries) using pure filesystem inspection (0 subprocess spawns).
-pub(crate) fn collect_python_plugin_search_dirs(
+/// Collect interpreter `site-packages` / `dist-packages` / user-site / `.pth` / `.egg-link`
+/// search directories once for reuse across addopts capability detection and plugin discovery.
+pub(crate) fn collect_python_interpreter_site_dirs(
     project_root: &Path,
     python_exe: Option<&str>,
-    extra_pythonpath: &[String],
-    env_pythonpath: Option<&str>,
     env_map: Option<&BTreeMap<String, String>>,
 ) -> Vec<PathBuf> {
     let root_canon = clean_canonical_path(
@@ -4695,40 +4691,6 @@ pub(crate) fn collect_python_plugin_search_dirs(
         }
     };
 
-    // 1. Effective `PYTHONPATH` entries (preserving Python's path order).
-    if let Some(raw_pp) = env_pythonpath
-        && !raw_pp.trim().is_empty()
-    {
-        for entry in std::env::split_paths(raw_pp) {
-            if entry.as_os_str().is_empty() {
-                continue;
-            }
-            let abs = if entry.is_absolute() {
-                entry
-            } else {
-                root_canon.join(entry)
-            };
-            push_dir(&abs);
-        }
-    }
-
-    // 2. Configured `source_roots` / pytest `pythonpath` entries and repository root.
-    for raw in extra_pythonpath {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let p = Path::new(trimmed);
-        let abs = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            root_canon.join(p)
-        };
-        push_dir(&abs);
-    }
-    push_dir(&root_canon);
-
-    // 3. `site-packages` / `dist-packages` / user-site / `.pth` targets for `python_exe`.
     if let Some(py) = python_exe
         && !py.trim().is_empty()
     {
@@ -4809,6 +4771,87 @@ pub(crate) fn collect_python_plugin_search_dirs(
     }
 
     out
+}
+
+/// Assemble ordered plugin search directories (`PYTHONPATH`, configured `extra_pythonpath`,
+/// `project_root`, and pre-computed `interpreter_site_dirs`) with canonical deduplication.
+pub(crate) fn assemble_python_plugin_search_dirs(
+    root_canon: &Path,
+    extra_pythonpath: &[String],
+    env_pythonpath: Option<&str>,
+    interpreter_site_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |cand: &Path| {
+        if cand.is_dir() {
+            let canon =
+                clean_canonical_path(fs::canonicalize(cand).unwrap_or_else(|_| cand.to_path_buf()));
+            if seen.insert(canon.clone()) {
+                out.push(canon);
+            }
+        }
+    };
+
+    // 1. Effective `PYTHONPATH` entries (preserving Python's path order).
+    if let Some(raw_pp) = env_pythonpath
+        && !raw_pp.trim().is_empty()
+    {
+        for entry in std::env::split_paths(raw_pp) {
+            if entry.as_os_str().is_empty() {
+                continue;
+            }
+            let abs = if entry.is_absolute() {
+                entry
+            } else {
+                root_canon.join(entry)
+            };
+            push_dir(&abs);
+        }
+    }
+
+    // 2. Configured `source_roots` / pytest `pythonpath` entries and repository root.
+    for raw in extra_pythonpath {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root_canon.join(p)
+        };
+        push_dir(&abs);
+    }
+    push_dir(root_canon);
+
+    // 3. Pre-resolved interpreter `site-packages` / `dist-packages` / user-site / `.pth` targets.
+    for dir in interpreter_site_dirs {
+        if seen.insert(dir.clone()) {
+            out.push(dir.clone());
+        }
+    }
+
+    out
+}
+
+/// Resolve effective directories searched by Python's `importlib.metadata` and module loader
+/// (`PYTHONPATH`, configured `pythonpath`, repo root, `site-packages`/`dist-packages` derived from
+/// `python_exe` honoring PEP 405 `pyvenv.cfg` `include-system-site-packages`, optional user-site,
+/// and `.pth`/`.egg-link` path entries) using pure filesystem inspection (0 subprocess spawns).
+pub(crate) fn collect_python_plugin_search_dirs(
+    project_root: &Path,
+    python_exe: Option<&str>,
+    extra_pythonpath: &[String],
+    env_pythonpath: Option<&str>,
+    env_map: Option<&BTreeMap<String, String>>,
+) -> Vec<PathBuf> {
+    let root_canon = clean_canonical_path(
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let site_dirs = collect_python_interpreter_site_dirs(&root_canon, python_exe, env_map);
+    assemble_python_plugin_search_dirs(&root_canon, extra_pythonpath, env_pythonpath, &site_dirs)
 }
 
 /// Resolve the exact `major.minor.patch` Python version for dynamic trace metadata without

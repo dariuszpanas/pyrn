@@ -2,15 +2,24 @@
 //! BLAKE3 schema/code epoch fingerprinting, and content-hash + deletion invalidation.
 
 use crate::isolation::clean_canonical_path;
+pub use crate::plugin_cache::PluginCacheCounters;
+use crate::plugin_cache::{
+    DistDirListing, EntryPointsCachePayload, FileProof, PluginProbeRecorder,
+    PluginSummaryCachePayload, current_time_ns, entry_points_cache_file, lookup_entry_points_cache,
+    lookup_plugin_summary_cache, plugin_summary_cache_file, read_file_with_proof,
+    resolve_plugin_cache_dir, scan_dist_dir_listing, store_entry_points_cache,
+    store_plugin_summary_cache,
+};
 use crate::protocol::ResourceLane;
 use anyhow::{Context, Result, bail};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::tree::normalize_rel_path;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use walkdir::WalkDir;
 
 /// Discovered Python test file with static affinity and weight heuristics.
@@ -498,7 +507,8 @@ fn lookup_file_hints(path: &Path) -> FileHints {
         && effective_path.extension().and_then(|e| e.to_str()) == Some("py")
         && let Some(parent) = effective_path.parent()
     {
-        if file_has_inherited_stateful_class(parent, effective_path, &content, &[], &[], &[]) {
+        if file_has_inherited_stateful_class(parent, effective_path, &content, &[], &[], &[], None)
+        {
             hints.has_stateful_class = true;
         } else {
             let requested = extract_test_requested_fixtures(&content, &[], &[]);
@@ -987,6 +997,36 @@ pub(crate) struct DiscoveryEnv<'a> {
     pub(crate) pythonpath: Option<&'a str>,
     pub(crate) python_exe: Option<&'a str>,
     pub(crate) env_map: Option<&'a BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DiscoveryEnvWithCache<'a> {
+    pub(crate) env: &'a DiscoveryEnv<'a>,
+    pub(crate) cache_dir: Option<&'a Path>,
+    pub(crate) disable_plugin_cache: bool,
+    pub(crate) disable_shared_discovery_cache: bool,
+}
+
+/// Explicit environment and cache overrides for [`discover_test_files_with_cache_report`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExplicitDiscoveryEnv<'a> {
+    pub addopts: Option<&'a str>,
+    pub plugins: Option<&'a str>,
+    pub disable_plugin_autoload: bool,
+    pub pythonpath: Option<&'a str>,
+    pub python_exe: Option<&'a str>,
+    pub cache_dir: Option<&'a Path>,
+    pub disable_plugin_cache: bool,
+    pub disable_shared_discovery_cache: bool,
+}
+
+/// Output of [`discover_test_files_with_cache_report`], pairing discovered files and resolved
+/// targets with per-invocation plugin-summary cache hit/miss counters.
+#[derive(Clone, Debug)]
+pub struct DiscoveryWithCacheReport {
+    pub files: Vec<DiscoveredFile>,
+    pub resolved: ResolvedTargets,
+    pub cache_counters: PluginCacheCounters,
 }
 
 #[derive(Clone, Debug)]
@@ -5286,8 +5326,9 @@ fn is_candidate_custom_collector_file(path: &Path, rel: &str) -> bool {
         .is_ok_and(|m| m.len() <= MAX_CUSTOM_COLLECT_FILE_BYTES)
 }
 
-#[derive(Clone, Debug)]
-struct ConftestFixtureDef {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConftestFixtureDef {
     /// Exposed pytest fixture name (from `name=...` when specified, otherwise the function name).
     name: String,
     /// Python module attribute / binding name (`def <binding_name>` or import alias).
@@ -5304,8 +5345,9 @@ struct ConftestFixtureDef {
     params: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default)]
-struct ConftestFixtureSummary {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConftestFixtureSummary {
     defs: Vec<ConftestFixtureDef>,
     dynamic_module_scope: bool,
     dynamic_package_scope: bool,
@@ -6523,6 +6565,493 @@ fn is_known_non_fixture_module_root(top_pkg: &str) -> bool {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FixtureCacheKey {
+    canon: PathBuf,
+    parent_dir: Option<PathBuf>,
+    site_plugin_mode: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FixtureScanOutcome {
+    /// Maximum relative recursion depth strictly below this call (`0` for a leaf).
+    max_rel_depth: usize,
+    /// True if any transitive call hit `depth >= 8`.
+    hit_depth_cutoff: bool,
+    /// Active-stack ancestors reached via cycle back-edges that are still open above this call.
+    open_cycle_ancestors: HashSet<PathBuf>,
+    /// Populated when `hit_cycle || hit_depth_cutoff`: canonical nodes on cyclic or depth-truncated
+    /// paths whose presence on a caller's `active_stack` could alter cycle vs cutoff ordering.
+    blocked_nodes: HashSet<PathBuf>,
+    hit_cycle: bool,
+}
+
+impl FixtureScanOutcome {
+    fn merge_child(&mut self, child: FixtureScanOutcome) {
+        self.max_rel_depth = self
+            .max_rel_depth
+            .max(child.max_rel_depth.saturating_add(1));
+        self.hit_depth_cutoff |= child.hit_depth_cutoff;
+        if child.hit_cycle {
+            self.hit_cycle = true;
+            self.open_cycle_ancestors.extend(child.open_cycle_ancestors);
+        }
+        if child.hit_cycle || child.hit_depth_cutoff {
+            self.blocked_nodes.extend(child.blocked_nodes);
+        }
+    }
+
+    fn reusable_for_local(
+        &self,
+        cached_depth: usize,
+        depth: usize,
+        active_stack: &HashSet<PathBuf>,
+    ) -> bool {
+        let depth_ok = if self.hit_depth_cutoff {
+            cached_depth == depth
+        } else {
+            depth.saturating_add(self.max_rel_depth) < 8
+        };
+        if !depth_ok {
+            return false;
+        }
+        if !self.hit_cycle && !self.hit_depth_cutoff {
+            return true;
+        }
+        self.open_cycle_ancestors
+            .iter()
+            .all(|ancestor| active_stack.contains(ancestor))
+            && self.blocked_nodes.iter().all(|node| {
+                !active_stack.contains(node) || self.open_cycle_ancestors.contains(node)
+            })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedFixtureEntry {
+    summary: Arc<ConftestFixtureSummary>,
+    max_subtree_depth: usize,
+    blocked_nodes: Option<Arc<HashSet<PathBuf>>>,
+    hit_cycle: bool,
+}
+
+type LocalFixtureMemo =
+    HashMap<FixtureCacheKey, Vec<(usize, ConftestFixtureSummary, FixtureScanOutcome)>>;
+
+/// Thread-safe per-invocation discovery cache shared across ancestor `conftest.py` loading and
+/// parallel `classify_one` worker threads (#194 D1). Scoped strictly to a single discovery pass
+/// so edits between runs are never stale.
+struct SharedDiscoveryCache {
+    base_search_roots: Vec<PathBuf>,
+    probe_cache: RwLock<HashMap<(PathBuf, String), Option<PathBuf>>>,
+    canon_cache: RwLock<HashMap<PathBuf, PathBuf>>,
+    dir_exists_cache: RwLock<HashMap<PathBuf, bool>>,
+    fixture_cache: RwLock<HashMap<FixtureCacheKey, CachedFixtureEntry>>,
+    fixture_depth_cache: RwLock<HashMap<(FixtureCacheKey, usize), CachedFixtureEntry>>,
+    class_module_cache: RwLock<HashMap<PathBuf, Arc<ParsedModuleClasses>>>,
+}
+
+fn build_base_module_search_roots(root_canon: &Path, pythonpath: &[String]) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(pythonpath.len() + 3);
+    let mut push_unique = |p: PathBuf| {
+        if !roots.iter().any(|existing| existing == &p) {
+            roots.push(p);
+        }
+    };
+    push_unique(root_canon.to_path_buf());
+    for entry in pythonpath {
+        let p = Path::new(entry);
+        push_unique(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root_canon.join(p)
+        });
+    }
+    push_unique(root_canon.join("src"));
+    push_unique(root_canon.join("tests"));
+    roots
+}
+
+impl SharedDiscoveryCache {
+    fn new(root_canon: &Path, pythonpath: &[String]) -> Self {
+        Self {
+            base_search_roots: build_base_module_search_roots(root_canon, pythonpath),
+            probe_cache: RwLock::new(HashMap::new()),
+            canon_cache: RwLock::new(HashMap::new()),
+            dir_exists_cache: RwLock::new(HashMap::new()),
+            fixture_cache: RwLock::new(HashMap::new()),
+            fixture_depth_cache: RwLock::new(HashMap::new()),
+            class_module_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn canonicalize(&self, path: &Path) -> PathBuf {
+        if let Ok(guard) = self.canon_cache.read()
+            && let Some(hit) = guard.get(path)
+        {
+            return hit.clone();
+        }
+        let canon =
+            clean_canonical_path(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        if let Ok(mut guard) = self.canon_cache.write() {
+            guard.insert(path.to_path_buf(), canon.clone());
+        }
+        canon
+    }
+
+    fn probe(&self, base: &Path, mod_path: &str) -> Option<PathBuf> {
+        let key = (base.to_path_buf(), mod_path.to_owned());
+        if let Ok(guard) = self.probe_cache.read()
+            && let Some(hit) = guard.get(&key)
+        {
+            return hit.clone();
+        }
+        let found = probe_module_under_base(base, mod_path, None, Some(self));
+        if let Ok(mut guard) = self.probe_cache.write() {
+            guard.insert(key, found.clone());
+        }
+        found
+    }
+
+    fn dir_may_exist(&self, dir: &Path) -> bool {
+        if let Ok(guard) = self.dir_exists_cache.read()
+            && let Some(&hit) = guard.get(dir)
+        {
+            return hit;
+        }
+        let hit = raw_dir_may_exist(dir);
+        if let Ok(mut guard) = self.dir_exists_cache.write() {
+            guard.insert(dir.to_path_buf(), hit);
+        }
+        hit
+    }
+
+    fn lookup_fixture(
+        &self,
+        key: &FixtureCacheKey,
+        depth: usize,
+        active_stack: &HashSet<PathBuf>,
+    ) -> Option<(ConftestFixtureSummary, FixtureScanOutcome)> {
+        if let Ok(guard) = self.fixture_cache.read()
+            && let Some(entry) = guard.get(key)
+            && depth.saturating_add(entry.max_subtree_depth) < 8
+            && entry
+                .blocked_nodes
+                .as_ref()
+                .is_none_or(|bn| active_stack.is_disjoint(bn))
+        {
+            let outcome = FixtureScanOutcome {
+                max_rel_depth: entry.max_subtree_depth,
+                hit_depth_cutoff: false,
+                open_cycle_ancestors: HashSet::new(),
+                blocked_nodes: entry
+                    .blocked_nodes
+                    .as_ref()
+                    .map(|c| (**c).clone())
+                    .unwrap_or_default(),
+                hit_cycle: entry.hit_cycle,
+            };
+            return Some(((*entry.summary).clone(), outcome));
+        }
+        if let Ok(guard) = self.fixture_depth_cache.read()
+            && let Some(entry) = guard.get(&(key.clone(), depth))
+            && entry
+                .blocked_nodes
+                .as_ref()
+                .is_none_or(|bn| active_stack.is_disjoint(bn))
+        {
+            let outcome = FixtureScanOutcome {
+                max_rel_depth: entry.max_subtree_depth,
+                hit_depth_cutoff: true,
+                open_cycle_ancestors: HashSet::new(),
+                blocked_nodes: entry
+                    .blocked_nodes
+                    .as_ref()
+                    .map(|c| (**c).clone())
+                    .unwrap_or_default(),
+                hit_cycle: entry.hit_cycle,
+            };
+            return Some(((*entry.summary).clone(), outcome));
+        }
+        None
+    }
+
+    fn store_fixture(
+        &self,
+        key: FixtureCacheKey,
+        depth: usize,
+        summary: &ConftestFixtureSummary,
+        outcome: &FixtureScanOutcome,
+    ) {
+        if !outcome.open_cycle_ancestors.is_empty() {
+            return;
+        }
+        let entry = CachedFixtureEntry {
+            summary: Arc::new(summary.clone()),
+            max_subtree_depth: outcome.max_rel_depth,
+            blocked_nodes: (outcome.hit_cycle || outcome.hit_depth_cutoff)
+                .then(|| Arc::new(outcome.blocked_nodes.clone())),
+            hit_cycle: outcome.hit_cycle,
+        };
+        if outcome.hit_depth_cutoff {
+            if let Ok(mut guard) = self.fixture_depth_cache.write() {
+                guard.insert((key, depth), entry);
+            }
+        } else if let Ok(mut guard) = self.fixture_cache.write() {
+            guard.insert(key, entry);
+        }
+    }
+
+    fn get_or_parse_classes(
+        &self,
+        target_file: &Path,
+        canon_target: &Path,
+    ) -> Arc<ParsedModuleClasses> {
+        if let Ok(guard) = self.class_module_cache.read()
+            && let Some(hit) = guard.get(canon_target)
+        {
+            return Arc::clone(hit);
+        }
+        let parsed = Arc::new(
+            read_text_lossy(target_file)
+                .map(|c| parse_module_classes(&c, &[]))
+                .unwrap_or_default(),
+        );
+        if let Ok(mut guard) = self.class_module_cache.write() {
+            guard.insert(canon_target.to_path_buf(), Arc::clone(&parsed));
+        }
+        parsed
+    }
+}
+
+struct FixtureScanCtx<'a> {
+    shared: Option<&'a SharedDiscoveryCache>,
+    recorder: Option<&'a mut PluginProbeRecorder>,
+    now_ns: i128,
+}
+
+fn canonicalize_with_cache(path: &Path, cache: Option<&SharedDiscoveryCache>) -> PathBuf {
+    if let Some(c) = cache {
+        c.canonicalize(path)
+    } else {
+        clean_canonical_path(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    }
+}
+
+fn probe_module_under_base(
+    base: &Path,
+    mod_path: &str,
+    mut recorder: Option<&mut PluginProbeRecorder>,
+    cache: Option<&SharedDiscoveryCache>,
+) -> Option<PathBuf> {
+    let mut cur = base.to_path_buf();
+    if !mod_path.is_empty() {
+        for seg in mod_path.split('.') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return None;
+            }
+            cur.push(seg);
+        }
+        let as_py = cur.with_extension("py");
+        if as_py.is_file() {
+            if let Some(rec) = recorder.as_deref_mut() {
+                let canon = canonicalize_with_cache(&as_py, cache);
+                rec.record_resolved(&as_py, &canon);
+            }
+            return Some(as_py);
+        }
+        if let Some(rec) = recorder.as_deref_mut() {
+            rec.record_negative(&as_py);
+        }
+    }
+    let as_init = cur.join("__init__.py");
+    if as_init.is_file() {
+        if let Some(rec) = recorder.as_deref_mut() {
+            let canon = canonicalize_with_cache(&as_init, cache);
+            rec.record_resolved(&as_init, &canon);
+        }
+        return Some(as_init);
+    }
+    if let Some(rec) = recorder {
+        rec.record_negative(&as_init);
+    }
+    None
+}
+
+fn raw_dir_may_exist(dir: &Path) -> bool {
+    match fs::metadata(dir) {
+        Ok(meta) => meta.is_dir(),
+        Err(err) => !matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
+fn check_dir_may_exist(
+    dir: &Path,
+    cache: Option<&SharedDiscoveryCache>,
+    recorder: Option<&mut PluginProbeRecorder>,
+) -> bool {
+    if let Some(rec) = recorder {
+        if raw_dir_may_exist(dir) {
+            true
+        } else {
+            rec.record_negative_dir(dir);
+            false
+        }
+    } else if let Some(c) = cache {
+        c.dir_may_exist(dir)
+    } else {
+        raw_dir_may_exist(dir)
+    }
+}
+
+fn join_module_rel_dir(base: &Path, mod_name: &str) -> Option<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for seg in mod_name.split('.') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        cur.push(seg);
+    }
+    Some(cur)
+}
+
+/// Returns `false` only when no candidate search root contains a `<mod_name>` directory
+/// (regular package or PEP 420 namespace package), proving `<mod_name>.<sym>` file resolution
+/// cannot succeed anywhere. When both `cache` and `recorder` are `None` (unshared baseline mode),
+/// returns `true` so differential tests compare directly against unoptimized submodule probing.
+#[allow(clippy::too_many_arguments)]
+fn can_module_have_submodules(
+    root_canon: &Path,
+    current_file: &Path,
+    dots: usize,
+    mod_name: &str,
+    target: &Path,
+    pythonpath: &[String],
+    cache: Option<&SharedDiscoveryCache>,
+    mut recorder: Option<&mut PluginProbeRecorder>,
+) -> bool {
+    if (cache.is_none() && recorder.is_none())
+        || mod_name.is_empty()
+        || target.file_name().and_then(|n| n.to_str()) == Some("__init__.py")
+    {
+        return true;
+    }
+    if dots > 0 {
+        let Some(mut base) = current_file.parent() else {
+            return false;
+        };
+        for _ in 1..dots {
+            let Some(parent) = base.parent() else {
+                return false;
+            };
+            base = parent;
+        }
+        let Some(dir) = join_module_rel_dir(base, mod_name) else {
+            return false;
+        };
+        return check_dir_may_exist(&dir, cache, recorder);
+    }
+    let parent = current_file.parent();
+    if let Some(p) = parent {
+        let Some(dir) = join_module_rel_dir(p, mod_name) else {
+            return false;
+        };
+        if check_dir_may_exist(&dir, cache, recorder.as_deref_mut()) {
+            return true;
+        }
+    }
+    let owned_roots;
+    let base_roots: &[PathBuf] = if let Some(c) = cache {
+        &c.base_search_roots
+    } else {
+        owned_roots = build_base_module_search_roots(root_canon, pythonpath);
+        &owned_roots
+    };
+    for base in base_roots {
+        if parent == Some(base.as_path()) {
+            continue;
+        }
+        let Some(dir) = join_module_rel_dir(base, mod_name) else {
+            return false;
+        };
+        if check_dir_may_exist(&dir, cache, recorder.as_deref_mut()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_module_file_with_cache(
+    root_canon: &Path,
+    current_file: &Path,
+    dots: usize,
+    module_name: &str,
+    pythonpath: &[String],
+    cache: Option<&SharedDiscoveryCache>,
+    mut recorder: Option<&mut PluginProbeRecorder>,
+) -> Option<PathBuf> {
+    if dots > 0 {
+        let mut base = current_file.parent()?;
+        for _ in 1..dots {
+            base = base.parent()?;
+        }
+        return if recorder.is_none()
+            && let Some(c) = cache
+        {
+            c.probe(base, module_name)
+        } else {
+            probe_module_under_base(base, module_name, recorder, cache)
+        };
+    }
+
+    if module_name.is_empty() {
+        return None;
+    }
+
+    let parent = current_file.parent();
+    if let Some(p) = parent {
+        let found = if recorder.is_none()
+            && let Some(c) = cache
+        {
+            c.probe(p, module_name)
+        } else {
+            probe_module_under_base(p, module_name, recorder.as_deref_mut(), cache)
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+
+    let owned_roots;
+    let base_roots: &[PathBuf] = if let Some(c) = cache {
+        &c.base_search_roots
+    } else {
+        owned_roots = build_base_module_search_roots(root_canon, pythonpath);
+        &owned_roots
+    };
+
+    for base in base_roots {
+        if parent == Some(base.as_path()) {
+            continue;
+        }
+        let found = if recorder.is_none()
+            && let Some(c) = cache
+        {
+            c.probe(base, module_name)
+        } else {
+            probe_module_under_base(base, module_name, recorder.as_deref_mut(), cache)
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
 fn resolve_module_file_in_repo(
     root_canon: &Path,
     current_file: &Path,
@@ -6530,61 +7059,15 @@ fn resolve_module_file_in_repo(
     module_name: &str,
     pythonpath: &[String],
 ) -> Option<PathBuf> {
-    let probe = |base: &Path, mod_path: &str| -> Option<PathBuf> {
-        let mut cur = base.to_path_buf();
-        if !mod_path.is_empty() {
-            for seg in mod_path.split('.') {
-                if seg.is_empty() || seg == "." || seg == ".." {
-                    return None;
-                }
-                cur.push(seg);
-            }
-            let as_py = cur.with_extension("py");
-            if as_py.is_file() {
-                return Some(as_py);
-            }
-        }
-        let as_init = cur.join("__init__.py");
-        if as_init.is_file() {
-            return Some(as_init);
-        }
-        None
-    };
-
-    if dots > 0 {
-        let mut base = current_file.parent()?;
-        for _ in 1..dots {
-            base = base.parent()?;
-        }
-        return probe(base, module_name);
-    }
-
-    if module_name.is_empty() {
-        return None;
-    }
-
-    let mut search_roots: Vec<PathBuf> = Vec::new();
-    if let Some(parent) = current_file.parent() {
-        search_roots.push(parent.to_path_buf());
-    }
-    search_roots.push(root_canon.to_path_buf());
-    for entry in pythonpath {
-        let p = Path::new(entry);
-        search_roots.push(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            root_canon.join(p)
-        });
-    }
-    search_roots.push(root_canon.join("src"));
-    search_roots.push(root_canon.join("tests"));
-
-    for base in search_roots {
-        if let Some(found) = probe(&base, module_name) {
-            return Some(found);
-        }
-    }
-    None
+    resolve_module_file_with_cache(
+        root_canon,
+        current_file,
+        dots,
+        module_name,
+        pythonpath,
+        None,
+        None,
+    )
 }
 
 enum ParsedFromImportItems {
@@ -7636,7 +8119,9 @@ fn resolve_single_module_attr_binding(
     file_path: &Path,
     pythonpath: &[String],
     active_stack: &mut HashSet<PathBuf>,
-    memo: &mut HashMap<PathBuf, ConftestFixtureSummary>,
+    memo: &mut LocalFixtureMemo,
+    ctx: &mut FixtureScanCtx<'_>,
+    outcome: &mut FixtureScanOutcome,
     depth: usize,
     site_plugin_mode: bool,
     lhs: &str,
@@ -7660,6 +8145,35 @@ fn resolve_single_module_attr_binding(
         }
     }
 
+    // Resolve the base module first when non-empty: if it maps to a non-`__init__.py` file and
+    // no candidate search root holds a `<mod>` directory (regular or PEP 420 namespace package),
+    // `<mod>.<attr_chain>` / `<mod>.<sub>` probes cannot succeed.
+    let pre_resolved_base = if !mod_name.is_empty() {
+        resolve_module_file_with_cache(
+            root_canon,
+            file_path,
+            dots,
+            mod_name,
+            pythonpath,
+            ctx.shared,
+            ctx.recorder.as_deref_mut(),
+        )
+    } else {
+        None
+    };
+    let check_submodules = pre_resolved_base.as_ref().is_none_or(|base_target| {
+        can_module_have_submodules(
+            root_canon,
+            file_path,
+            dots,
+            mod_name,
+            base_target,
+            pythonpath,
+            ctx.shared,
+            ctx.recorder.as_deref_mut(),
+        )
+    });
+
     // If `<mod>.<attr_chain>` itself resolves to a submodule file (e.g. `sub = pkg.helpers`),
     // track `lhs` as a module alias rather than failing closed.
     let full_child_mod = if mod_name.is_empty() {
@@ -7667,7 +8181,16 @@ fn resolve_single_module_attr_binding(
     } else {
         format!("{mod_name}.{attr_chain}")
     };
-    if resolve_module_file_in_repo(root_canon, file_path, dots, &full_child_mod, pythonpath)
+    if check_submodules
+        && resolve_module_file_with_cache(
+            root_canon,
+            file_path,
+            dots,
+            &full_child_mod,
+            pythonpath,
+            ctx.shared,
+            ctx.recorder.as_deref_mut(),
+        )
         .is_some()
     {
         module_imports.insert(lhs.to_owned(), (dots, full_child_mod));
@@ -7675,36 +8198,73 @@ fn resolve_single_module_attr_binding(
     }
 
     // For multi-segment `sub.leaf`, check whether `<mod>.<sub>` resolves as a submodule first.
-    let (target_mod, leaf_attr, has_nested_obj) = if let Some((sub_prefix, leaf)) =
-        attr_chain.rsplit_once('.')
-    {
-        let sub_mod = if mod_name.is_empty() {
-            sub_prefix.to_owned()
+    let (target_opt, leaf_attr, has_nested_obj) =
+        if let Some((sub_prefix, leaf)) = attr_chain.rsplit_once('.') {
+            let sub_mod = if mod_name.is_empty() {
+                sub_prefix.to_owned()
+            } else {
+                format!("{mod_name}.{sub_prefix}")
+            };
+            let sub_target = if check_submodules {
+                resolve_module_file_with_cache(
+                    root_canon,
+                    file_path,
+                    dots,
+                    &sub_mod,
+                    pythonpath,
+                    ctx.shared,
+                    ctx.recorder.as_deref_mut(),
+                )
+            } else {
+                None
+            };
+            if let Some(st) = sub_target {
+                (Some(st), leaf, false)
+            } else {
+                let base_opt = pre_resolved_base.or_else(|| {
+                    mod_name.is_empty().then(|| {
+                        resolve_module_file_with_cache(
+                            root_canon,
+                            file_path,
+                            dots,
+                            mod_name,
+                            pythonpath,
+                            ctx.shared,
+                            ctx.recorder.as_deref_mut(),
+                        )
+                    })?
+                });
+                (base_opt, attr_chain, true)
+            }
         } else {
-            format!("{mod_name}.{sub_prefix}")
+            let base_opt = pre_resolved_base.or_else(|| {
+                mod_name.is_empty().then(|| {
+                    resolve_module_file_with_cache(
+                        root_canon,
+                        file_path,
+                        dots,
+                        mod_name,
+                        pythonpath,
+                        ctx.shared,
+                        ctx.recorder.as_deref_mut(),
+                    )
+                })?
+            });
+            (base_opt, attr_chain, false)
         };
-        if resolve_module_file_in_repo(root_canon, file_path, dots, &sub_mod, pythonpath).is_some()
-        {
-            (sub_mod, leaf, false)
-        } else {
-            (mod_name.to_owned(), attr_chain, true)
-        }
-    } else {
-        (mod_name.to_owned(), attr_chain, false)
-    };
 
-    if let Some(target) =
-        resolve_module_file_in_repo(root_canon, file_path, dots, &target_mod, pythonpath)
-    {
-        let sub = parse_module_fixtures_recursive_with_mode(
+    if let Some(target) = target_opt {
+        let (sub, child_out) = parse_module_fixtures_recursive_inner(
             root_canon,
             &target,
             pythonpath,
             active_stack,
             memo,
+            ctx,
             depth + 1,
             site_plugin_mode,
         );
+        outcome.merge_child(child_out);
         if !has_nested_obj && import_named_fixture_binding(leaf_attr, lhs, &sub, &mut summary.defs)
         {
             return;
@@ -8737,7 +9297,9 @@ fn scan_module_level_fixture_bindings(
     content: &str,
     pythonpath: &[String],
     active_stack: &mut HashSet<PathBuf>,
-    memo: &mut HashMap<PathBuf, ConftestFixtureSummary>,
+    memo: &mut LocalFixtureMemo,
+    ctx: &mut FixtureScanCtx<'_>,
+    outcome: &mut FixtureScanOutcome,
     depth: usize,
     strict_conftest_mode: bool,
     site_plugin_mode: bool,
@@ -9085,18 +9647,27 @@ fn scan_module_level_fixture_bindings(
                 // Check whether any `from <pkg> import <submod> [as alias]` imports a submodule
                 // directly (including namespace packages `from . import fixture_helpers` where
                 // `__init__.py` does not exist).
-                let resolved_mod =
-                    resolve_module_file_in_repo(root_canon, file_path, dots, &mod_name, pythonpath);
+                let resolved_mod = resolve_module_file_with_cache(
+                    root_canon,
+                    file_path,
+                    dots,
+                    &mod_name,
+                    pythonpath,
+                    ctx.shared,
+                    ctx.recorder.as_deref_mut(),
+                );
                 if let Some(target) = resolved_mod {
-                    let sub = parse_module_fixtures_recursive_with_mode(
+                    let (sub, child_out) = parse_module_fixtures_recursive_inner(
                         root_canon,
                         &target,
                         pythonpath,
                         active_stack,
                         memo,
+                        ctx,
                         depth + 1,
                         site_plugin_mode,
                     );
+                    outcome.merge_child(child_out);
                     match items {
                         ParsedFromImportItems::Wildcard => {
                             summary.dynamic_module_scope |= sub.dynamic_module_scope;
@@ -9117,6 +9688,16 @@ fn scan_module_level_fixture_bindings(
                             summary.defs.extend(sub.defs);
                         }
                         ParsedFromImportItems::Named(pairs) => {
+                            let target_can_have_submods = can_module_have_submodules(
+                                root_canon,
+                                file_path,
+                                dots,
+                                &mod_name,
+                                &target,
+                                pythonpath,
+                                ctx.shared,
+                                ctx.recorder.as_deref_mut(),
+                            );
                             for (orig, alias) in pairs {
                                 if import_named_fixture_binding(
                                     &orig,
@@ -9126,18 +9707,26 @@ fn scan_module_level_fixture_bindings(
                                 ) {
                                     continue;
                                 }
-                                let child_mod = if mod_name.is_empty() {
-                                    orig.clone()
-                                } else {
-                                    format!("{mod_name}.{orig}")
-                                };
-                                if resolve_module_file_in_repo(
-                                    root_canon, file_path, dots, &child_mod, pythonpath,
-                                )
-                                .is_some()
-                                {
-                                    module_imports.insert(alias, (dots, child_mod));
-                                    continue;
+                                if target_can_have_submods {
+                                    let child_mod = if mod_name.is_empty() {
+                                        orig.clone()
+                                    } else {
+                                        format!("{mod_name}.{orig}")
+                                    };
+                                    if resolve_module_file_with_cache(
+                                        root_canon,
+                                        file_path,
+                                        dots,
+                                        &child_mod,
+                                        pythonpath,
+                                        ctx.shared,
+                                        ctx.recorder.as_deref_mut(),
+                                    )
+                                    .is_some()
+                                    {
+                                        module_imports.insert(alias, (dots, child_mod));
+                                        continue;
+                                    }
                                 }
                                 if sub.unresolved_imported_names.contains(&orig)
                                     || sub.has_unresolved_wildcard_or_plugin
@@ -9171,8 +9760,14 @@ fn scan_module_level_fixture_bindings(
                                 } else {
                                     format!("{mod_name}.{orig}")
                                 };
-                                if resolve_module_file_in_repo(
-                                    root_canon, file_path, dots, &child_mod, pythonpath,
+                                if resolve_module_file_with_cache(
+                                    root_canon,
+                                    file_path,
+                                    dots,
+                                    &child_mod,
+                                    pythonpath,
+                                    ctx.shared,
+                                    ctx.recorder.as_deref_mut(),
                                 )
                                 .is_some()
                                 {
@@ -9207,18 +9802,26 @@ fn scan_module_level_fixture_bindings(
                         if matches!(plug.as_str(), "pytester" | "_pytest.pytester") {
                             continue;
                         }
-                        if let Some(target) =
-                            resolve_module_file_in_repo(root_canon, file_path, 0, &plug, pythonpath)
-                        {
-                            let sub = parse_module_fixtures_recursive_with_mode(
+                        if let Some(target) = resolve_module_file_with_cache(
+                            root_canon,
+                            file_path,
+                            0,
+                            &plug,
+                            pythonpath,
+                            ctx.shared,
+                            ctx.recorder.as_deref_mut(),
+                        ) {
+                            let (sub, child_out) = parse_module_fixtures_recursive_inner(
                                 root_canon,
                                 &target,
                                 pythonpath,
                                 active_stack,
                                 memo,
+                                ctx,
                                 depth + 1,
                                 site_plugin_mode,
                             );
+                            outcome.merge_child(child_out);
                             summary.dynamic_module_scope |= sub.dynamic_module_scope;
                             summary.dynamic_package_scope |= sub.dynamic_package_scope;
                             summary.has_dynamic_scope |= sub.has_dynamic_scope;
@@ -9280,6 +9883,8 @@ fn scan_module_level_fixture_bindings(
                                     pythonpath,
                                     active_stack,
                                     memo,
+                                    ctx,
+                                    outcome,
                                     depth,
                                     site_plugin_mode,
                                     &lhs,
@@ -9320,6 +9925,8 @@ fn scan_module_level_fixture_bindings(
                             pythonpath,
                             active_stack,
                             memo,
+                            ctx,
+                            outcome,
                             depth,
                             site_plugin_mode,
                             &lhs,
@@ -9376,18 +9983,27 @@ fn scan_module_level_fixture_bindings(
                             && is_known_non_fixture_module_root(
                                 mod_name.split('.').next().unwrap_or(""),
                             ))
-                        && let Some(target) = resolve_module_file_in_repo(
-                            root_canon, file_path, dots, &mod_name, pythonpath,
+                        && let Some(target) = resolve_module_file_with_cache(
+                            root_canon,
+                            file_path,
+                            dots,
+                            &mod_name,
+                            pythonpath,
+                            ctx.shared,
+                            ctx.recorder.as_deref_mut(),
                         )
                     {
-                        let sub = parse_module_fixtures_recursive(
+                        let (sub, child_out) = parse_module_fixtures_recursive_inner(
                             root_canon,
                             &target,
                             pythonpath,
                             active_stack,
                             memo,
+                            ctx,
                             depth + 1,
+                            false,
                         );
+                        outcome.merge_child(child_out);
                         if sub.dynamic_module_scope
                             || sub.dynamic_package_scope
                             || sub.has_dynamic_scope
@@ -9431,56 +10047,92 @@ fn scan_module_level_fixture_bindings(
     }
 }
 
-fn parse_module_fixtures_recursive(
+#[allow(clippy::too_many_arguments)]
+fn parse_module_fixtures_recursive_inner(
     root_canon: &Path,
     file_path: &Path,
     pythonpath: &[String],
     active_stack: &mut HashSet<PathBuf>,
-    memo: &mut HashMap<PathBuf, ConftestFixtureSummary>,
-    depth: usize,
-) -> ConftestFixtureSummary {
-    parse_module_fixtures_recursive_with_mode(
-        root_canon,
-        file_path,
-        pythonpath,
-        active_stack,
-        memo,
-        depth,
-        false,
-    )
-}
-
-fn parse_module_fixtures_recursive_with_mode(
-    root_canon: &Path,
-    file_path: &Path,
-    pythonpath: &[String],
-    active_stack: &mut HashSet<PathBuf>,
-    memo: &mut HashMap<PathBuf, ConftestFixtureSummary>,
+    memo: &mut LocalFixtureMemo,
+    ctx: &mut FixtureScanCtx<'_>,
     depth: usize,
     site_plugin_mode: bool,
-) -> ConftestFixtureSummary {
+) -> (ConftestFixtureSummary, FixtureScanOutcome) {
     if depth >= 8 {
-        return ConftestFixtureSummary {
-            dynamic_module_scope: true,
-            has_unresolved_wildcard_or_plugin: true,
-            ..ConftestFixtureSummary::default()
+        let canon = canonicalize_with_cache(file_path, ctx.shared);
+        let mut blocked_nodes = HashSet::new();
+        blocked_nodes.insert(canon);
+        return (
+            ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                ..ConftestFixtureSummary::default()
+            },
+            FixtureScanOutcome {
+                max_rel_depth: 0,
+                hit_depth_cutoff: true,
+                open_cycle_ancestors: HashSet::new(),
+                blocked_nodes,
+                hit_cycle: false,
+            },
+        );
+    }
+    let canon = canonicalize_with_cache(file_path, ctx.shared);
+    if active_stack.contains(&canon) {
+        let mut out = FixtureScanOutcome {
+            hit_cycle: true,
+            ..FixtureScanOutcome::default()
         };
+        out.open_cycle_ancestors.insert(canon);
+        return (ConftestFixtureSummary::default(), out);
     }
-    let canon = clean_canonical_path(
-        fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf()),
-    );
-    if let Some(cached) = memo.get(&canon) {
-        return cached.clone();
+    let cache_key = FixtureCacheKey {
+        canon: canon.clone(),
+        parent_dir: file_path.parent().map(Path::to_path_buf),
+        site_plugin_mode,
+    };
+    if let Some(entries) = memo.get(&cache_key)
+        && let Some((_, cached_sum, cached_out)) = entries
+            .iter()
+            .find(|(d, _, o)| o.reusable_for_local(*d, depth, active_stack))
+    {
+        return (cached_sum.clone(), cached_out.clone());
     }
-    if !active_stack.insert(canon.clone()) {
-        return ConftestFixtureSummary::default();
+    if ctx.recorder.is_none()
+        && let Some(shared) = ctx.shared
+        && let Some(hit) = shared.lookup_fixture(&cache_key, depth, active_stack)
+    {
+        return hit;
     }
-    let Some(content) = read_text_lossy(file_path) else {
+    active_stack.insert(canon.clone());
+    let content_opt = if let Some(rec) = ctx.recorder.as_deref_mut() {
+        match read_file_with_proof(file_path, ctx.now_ns) {
+            Some((bytes, Some(proof))) => {
+                rec.record_visited(proof);
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            Some((bytes, None)) => {
+                rec.mark_uncacheable();
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            None => {
+                rec.mark_uncacheable();
+                None
+            }
+        }
+    } else {
+        read_text_lossy(file_path)
+    };
+    let Some(content) = content_opt else {
         active_stack.remove(&canon);
-        return ConftestFixtureSummary::default();
+        return (
+            ConftestFixtureSummary::default(),
+            FixtureScanOutcome::default(),
+        );
     };
 
     let mut summary = parse_conftest_module_fixtures(&content);
+    let mut outcome = FixtureScanOutcome::default();
     scan_module_level_fixture_bindings(
         root_canon,
         file_path,
@@ -9488,6 +10140,8 @@ fn parse_module_fixtures_recursive_with_mode(
         pythonpath,
         active_stack,
         memo,
+        ctx,
+        &mut outcome,
         depth,
         true,
         site_plugin_mode,
@@ -9495,8 +10149,21 @@ fn parse_module_fixtures_recursive_with_mode(
     );
 
     active_stack.remove(&canon);
-    memo.insert(canon, summary.clone());
-    summary
+    if outcome.hit_cycle || outcome.hit_depth_cutoff {
+        outcome.blocked_nodes.insert(canon);
+    }
+    if outcome.hit_cycle {
+        outcome.open_cycle_ancestors.remove(&cache_key.canon);
+    }
+    if ctx.recorder.is_none()
+        && let Some(shared) = ctx.shared
+    {
+        shared.store_fixture(cache_key.clone(), depth, &summary, &outcome);
+    }
+    memo.entry(cache_key)
+        .or_default()
+        .push((depth, summary.clone(), outcome.clone()));
+    (summary, outcome)
 }
 
 fn parse_parametrize_direct_argnames(call_inner: &str) -> BTreeSet<String> {
@@ -9905,6 +10572,7 @@ fn extract_test_requested_fixtures(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_test_file_direct_fixture_imports(
     root_canon: &Path,
     abs_path: &Path,
@@ -9913,6 +10581,7 @@ fn resolve_test_file_direct_fixture_imports(
     requested: &BTreeSet<String>,
     conftest_scope: Option<&EffectiveConftestModuleScope>,
     asyncio_stateful_loop_scope: bool,
+    shared_cache: Option<&SharedDiscoveryCache>,
 ) -> (bool, bool, bool, BTreeSet<String>) {
     // Returns `(uses_module_fixture, uses_package_fixture, uses_class_fixture, local_pkg_roots)`.
     // Always inspect `from ... import ...` even when `requested` is empty so imported
@@ -9950,7 +10619,13 @@ fn resolve_test_file_direct_fixture_imports(
 
     let mut summary = parse_conftest_module_fixtures(content);
     let mut active_stack = HashSet::new();
-    let mut memo = HashMap::new();
+    let mut memo = LocalFixtureMemo::new();
+    let mut ctx = FixtureScanCtx {
+        shared: shared_cache,
+        recorder: None,
+        now_ns: 0,
+    };
+    let mut outcome = FixtureScanOutcome::default();
     scan_module_level_fixture_bindings(
         root_canon,
         abs_path,
@@ -9958,6 +10633,8 @@ fn resolve_test_file_direct_fixture_imports(
         pythonpath,
         &mut active_stack,
         &mut memo,
+        &mut ctx,
+        &mut outcome,
         0,
         false,
         false,
@@ -10444,12 +11121,36 @@ fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedMod
     parsed
 }
 
+fn load_parsed_module_classes(
+    target_file: &Path,
+    canon_target: &Path,
+    module_cache: &mut HashMap<PathBuf, Arc<ParsedModuleClasses>>,
+    shared_cache: Option<&SharedDiscoveryCache>,
+) -> Arc<ParsedModuleClasses> {
+    if let Some(local) = module_cache.get(canon_target) {
+        return Arc::clone(local);
+    }
+    let parsed = if let Some(shared) = shared_cache {
+        shared.get_or_parse_classes(target_file, canon_target)
+    } else {
+        Arc::new(
+            read_text_lossy(target_file)
+                .map(|c| parse_module_classes(&c, &[]))
+                .unwrap_or_default(),
+        )
+    };
+    module_cache.insert(canon_target.to_path_buf(), Arc::clone(&parsed));
+    parsed
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_base_class_stateful_recursive(
     root_canon: &Path,
     current_file: &Path,
     base_expr: &str,
     source_roots: &[String],
-    module_cache: &mut HashMap<PathBuf, ParsedModuleClasses>,
+    module_cache: &mut HashMap<PathBuf, Arc<ParsedModuleClasses>>,
+    shared_cache: Option<&SharedDiscoveryCache>,
     active_classes: &mut HashSet<(PathBuf, String)>,
     depth: usize,
 ) -> bool {
@@ -10464,17 +11165,9 @@ fn resolve_base_class_stateful_recursive(
         return true;
     }
 
-    let canon_file = clean_canonical_path(
-        fs::canonicalize(current_file).unwrap_or_else(|_| current_file.to_path_buf()),
-    );
-    let mod_info = module_cache
-        .entry(canon_file.clone())
-        .or_insert_with(|| {
-            read_text_lossy(current_file)
-                .map(|c| parse_module_classes(&c, &[]))
-                .unwrap_or_default()
-        })
-        .clone();
+    let canon_file = canonicalize_with_cache(current_file, shared_cache);
+    let mod_info =
+        load_parsed_module_classes(current_file, &canon_file, module_cache, shared_cache);
 
     fn is_django_stateful_test_base(module: &str, attr: &str) -> bool {
         let is_django_mod = module == "django.test"
@@ -10508,15 +11201,22 @@ fn resolve_base_class_stateful_recursive(
             if is_django_stateful_test_base(resolved_mod, cls_attr) {
                 return true;
             }
-            if let Some(target) =
-                resolve_module_file_in_repo(root_canon, current_file, 0, resolved_mod, source_roots)
-            {
+            if let Some(target) = resolve_module_file_with_cache(
+                root_canon,
+                current_file,
+                0,
+                resolved_mod,
+                source_roots,
+                shared_cache,
+                None,
+            ) {
                 return resolve_named_class_in_file(
                     root_canon,
                     &target,
                     cls_attr,
                     source_roots,
                     module_cache,
+                    shared_cache,
                     active_classes,
                     depth + 1,
                 );
@@ -10537,12 +11237,14 @@ fn resolve_base_class_stateful_recursive(
             if *dots == 0 && is_django_stateful_test_base(&full_mod, cls_attr) {
                 return true;
             }
-            if let Some(target) = resolve_module_file_in_repo(
+            if let Some(target) = resolve_module_file_with_cache(
                 root_canon,
                 current_file,
                 *dots,
                 &full_mod,
                 source_roots,
+                shared_cache,
+                None,
             ) {
                 return resolve_named_class_in_file(
                     root_canon,
@@ -10550,6 +11252,7 @@ fn resolve_base_class_stateful_recursive(
                     cls_attr,
                     source_roots,
                     module_cache,
+                    shared_cache,
                     active_classes,
                     depth + 1,
                 );
@@ -10569,15 +11272,22 @@ fn resolve_base_class_stateful_recursive(
             if is_django_stateful_test_base(&full_mod, cls_attr) {
                 return true;
             }
-            if let Some(target) =
-                resolve_module_file_in_repo(root_canon, current_file, 0, &full_mod, source_roots)
-            {
+            if let Some(target) = resolve_module_file_with_cache(
+                root_canon,
+                current_file,
+                0,
+                &full_mod,
+                source_roots,
+                shared_cache,
+                None,
+            ) {
                 return resolve_named_class_in_file(
                     root_canon,
                     &target,
                     cls_attr,
                     source_roots,
                     module_cache,
+                    shared_cache,
                     active_classes,
                     depth + 1,
                 );
@@ -10597,6 +11307,7 @@ fn resolve_base_class_stateful_recursive(
             local_cls,
             source_roots,
             module_cache,
+            shared_cache,
             active_classes,
             depth + 1,
         );
@@ -10610,15 +11321,22 @@ fn resolve_base_class_stateful_recursive(
         if *dots == 0 && is_django_stateful_test_base(from_mod, orig_sym) {
             return true;
         }
-        if let Some(target) =
-            resolve_module_file_in_repo(root_canon, current_file, *dots, from_mod, source_roots)
-        {
+        if let Some(target) = resolve_module_file_with_cache(
+            root_canon,
+            current_file,
+            *dots,
+            from_mod,
+            source_roots,
+            shared_cache,
+            None,
+        ) {
             return resolve_named_class_in_file(
                 root_canon,
                 &target,
                 orig_sym,
                 source_roots,
                 module_cache,
+                shared_cache,
                 active_classes,
                 depth + 1,
             );
@@ -10633,20 +11351,18 @@ fn resolve_base_class_stateful_recursive(
             if *dots == 0 && is_stdlib_stateless_base(from_mod, expr) {
                 return false;
             }
-            if let Some(target) =
-                resolve_module_file_in_repo(root_canon, current_file, *dots, from_mod, source_roots)
-            {
-                let canon_target = clean_canonical_path(
-                    fs::canonicalize(&target).unwrap_or_else(|_| target.clone()),
-                );
-                let target_info = module_cache
-                    .entry(canon_target.clone())
-                    .or_insert_with(|| {
-                        read_text_lossy(&target)
-                            .map(|c| parse_module_classes(&c, &[]))
-                            .unwrap_or_default()
-                    })
-                    .clone();
+            if let Some(target) = resolve_module_file_with_cache(
+                root_canon,
+                current_file,
+                *dots,
+                from_mod,
+                source_roots,
+                shared_cache,
+                None,
+            ) {
+                let canon_target = canonicalize_with_cache(&target, shared_cache);
+                let target_info =
+                    load_parsed_module_classes(&target, &canon_target, module_cache, shared_cache);
                 if target_info.classes.contains_key(expr)
                     || target_info.from_imports.contains_key(expr)
                 {
@@ -10656,6 +11372,7 @@ fn resolve_base_class_stateful_recursive(
                         expr,
                         source_roots,
                         module_cache,
+                        shared_cache,
                         active_classes,
                         depth + 1,
                     );
@@ -10668,29 +11385,23 @@ fn resolve_base_class_stateful_recursive(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_named_class_in_file(
     root_canon: &Path,
     target_file: &Path,
     class_name: &str,
     source_roots: &[String],
-    module_cache: &mut HashMap<PathBuf, ParsedModuleClasses>,
+    module_cache: &mut HashMap<PathBuf, Arc<ParsedModuleClasses>>,
+    shared_cache: Option<&SharedDiscoveryCache>,
     active_classes: &mut HashSet<(PathBuf, String)>,
     depth: usize,
 ) -> bool {
     if depth >= 12 {
         return true;
     }
-    let canon_target = clean_canonical_path(
-        fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf()),
-    );
-    let target_info = module_cache
-        .entry(canon_target.clone())
-        .or_insert_with(|| {
-            read_text_lossy(target_file)
-                .map(|c| parse_module_classes(&c, &[]))
-                .unwrap_or_default()
-        })
-        .clone();
+    let canon_target = canonicalize_with_cache(target_file, shared_cache);
+    let target_info =
+        load_parsed_module_classes(target_file, &canon_target, module_cache, shared_cache);
 
     if let Some(cls) = target_info.classes.get(class_name) {
         return check_parsed_class_stateful(
@@ -10699,6 +11410,7 @@ fn resolve_named_class_in_file(
             cls,
             source_roots,
             module_cache,
+            shared_cache,
             active_classes,
             depth,
         );
@@ -10713,6 +11425,7 @@ fn resolve_named_class_in_file(
             class_name,
             source_roots,
             module_cache,
+            shared_cache,
             active_classes,
             depth + 1,
         );
@@ -10722,12 +11435,14 @@ fn resolve_named_class_in_file(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_parsed_class_stateful(
     root_canon: &Path,
     file_canon: &Path,
     cls: &ParsedClassDef,
     source_roots: &[String],
-    module_cache: &mut HashMap<PathBuf, ParsedModuleClasses>,
+    module_cache: &mut HashMap<PathBuf, Arc<ParsedModuleClasses>>,
+    shared_cache: Option<&SharedDiscoveryCache>,
     active_classes: &mut HashSet<(PathBuf, String)>,
     depth: usize,
 ) -> bool {
@@ -10747,6 +11462,7 @@ fn check_parsed_class_stateful(
             base,
             source_roots,
             module_cache,
+            shared_cache,
             active_classes,
             depth + 1,
         ) {
@@ -10765,19 +11481,19 @@ fn file_has_inherited_stateful_class(
     source_roots: &[String],
     python_functions: &[String],
     python_classes: &[String],
+    shared_cache: Option<&SharedDiscoveryCache>,
 ) -> bool {
     if !content.contains("class ") {
         return false;
     }
-    let parsed = parse_module_classes(content, python_functions);
+    let parsed = Arc::new(parse_module_classes(content, python_functions));
     let has_any_bases = parsed.classes.values().any(|c| !c.bases.is_empty());
     if !has_any_bases {
         return false;
     }
-    let canon_file =
-        clean_canonical_path(fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf()));
+    let canon_file = canonicalize_with_cache(abs_path, shared_cache);
     let mut module_cache = HashMap::new();
-    module_cache.insert(canon_file.clone(), parsed.clone());
+    module_cache.insert(canon_file.clone(), Arc::clone(&parsed));
     let mut active_classes = HashSet::new();
 
     for cls in parsed.classes.values() {
@@ -10801,6 +11517,7 @@ fn file_has_inherited_stateful_class(
             cls,
             source_roots,
             &mut module_cache,
+            shared_cache,
             &mut active_classes,
             0,
         ) {
@@ -11226,34 +11943,149 @@ fn known_installed_pytest11_summary(
     }
 }
 
-fn resolve_cli_plugins_fixture_summary(
+fn resolve_cli_plugins_fixture_summary_cached(
     root_canon: &Path,
     active_plugins: &[String],
     pythonpath: &[String],
+    cache_dir: Option<&Path>,
+    use_shared_cache: bool,
+    counters: &mut PluginCacheCounters,
 ) -> ConftestFixtureSummary {
     if active_plugins.is_empty() {
         return ConftestFixtureSummary::default();
     }
     let mut combined = ConftestFixtureSummary::default();
-    let mut active_stack = HashSet::new();
-    let mut memo = HashMap::new();
+    let shared_plugin_cache =
+        use_shared_cache.then(|| SharedDiscoveryCache::new(root_canon, pythonpath));
+    let resolved_search_roots = match shared_plugin_cache.as_ref() {
+        Some(sc) => sc.base_search_roots.clone(),
+        None => build_base_module_search_roots(root_canon, pythonpath),
+    };
     let anchor = root_canon.join("conftest.py");
+    let now_ns = if cache_dir.is_some() {
+        current_time_ns()
+    } else {
+        0
+    };
+    let mut ext_path_memo: HashMap<PathBuf, bool> = HashMap::new();
+    let mut local_active_stack = HashSet::new();
+    let mut local_memo = LocalFixtureMemo::new();
+
     for plug in active_plugins {
-        if let Some(target) = resolve_module_file_in_repo(root_canon, &anchor, 0, plug, pythonpath)
-        {
-            let is_ext_plugin = is_installed_external_plugin_path(root_canon, &target);
-            let sub =
-                known_installed_pytest11_summary(root_canon, plug, &target).unwrap_or_else(|| {
-                    parse_module_fixtures_recursive_with_mode(
+        let mut entry_rec = cache_dir.map(|_| PluginProbeRecorder::new());
+        let resolved_target = resolve_module_file_with_cache(
+            root_canon,
+            &anchor,
+            0,
+            plug,
+            pythonpath,
+            if entry_rec.is_some() {
+                None
+            } else {
+                shared_plugin_cache.as_ref()
+            },
+            entry_rec.as_mut(),
+        );
+        if let Some(target) = resolved_target {
+            let target_canon = canonicalize_with_cache(&target, shared_plugin_cache.as_ref());
+            let is_ext_plugin = *ext_path_memo
+                .entry(target_canon.clone())
+                .or_insert_with(|| is_installed_external_plugin_path(root_canon, &target_canon));
+            let is_cacheable_plugin =
+                is_ext_plugin || !crate::isolation::path_is_within(&target_canon, root_canon);
+            let sub = if let Some(known) = if is_ext_plugin {
+                known_installed_pytest11_summary(root_canon, plug, &target_canon)
+            } else {
+                None
+            } {
+                known
+            } else if let Some(cd) = cache_dir
+                && is_cacheable_plugin
+                && let Some(cf) = plugin_summary_cache_file(
+                    cd,
+                    plug,
+                    is_ext_plugin,
+                    &target,
+                    &target_canon,
+                    &resolved_search_roots,
+                )
+            {
+                if let Some(hit) = lookup_plugin_summary_cache(
+                    &cf,
+                    plug,
+                    is_ext_plugin,
+                    &target,
+                    &target_canon,
+                    &resolved_search_roots,
+                    now_ns,
+                ) {
+                    counters.plugin_hits += 1;
+                    hit
+                } else {
+                    counters.plugin_misses += 1;
+                    let mut rec = entry_rec.unwrap_or_default();
+                    let mut plug_stack = HashSet::new();
+                    let mut plug_memo = LocalFixtureMemo::new();
+                    let mut ctx = FixtureScanCtx {
+                        shared: None,
+                        recorder: Some(&mut rec),
+                        now_ns,
+                    };
+                    let (computed, _) = parse_module_fixtures_recursive_inner(
                         root_canon,
                         &target,
                         pythonpath,
-                        &mut active_stack,
-                        &mut memo,
+                        &mut plug_stack,
+                        &mut plug_memo,
+                        &mut ctx,
                         0,
                         is_ext_plugin,
-                    )
-                });
+                    );
+                    if let (Some(tp_str), Some(tc_str), Some(roots_str), Some(recorded)) = (
+                        target.to_str(),
+                        target_canon.to_str(),
+                        resolved_search_roots
+                            .iter()
+                            .map(|r| r.to_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>(),
+                        rec.into_parts(),
+                    ) {
+                        store_plugin_summary_cache(
+                            &cf,
+                            PluginSummaryCachePayload {
+                                plug: plug.clone(),
+                                is_ext_plugin,
+                                target_path: tp_str.to_owned(),
+                                target_canon: tc_str.to_owned(),
+                                resolved_search_roots: roots_str,
+                                visited_files: recorded.visited_files,
+                                resolved_probes: recorded.resolved_probes,
+                                negative_probes: recorded.negative_probes,
+                                negative_dir_probes: recorded.negative_dir_probes,
+                                summary: computed.clone(),
+                            },
+                        );
+                    }
+                    computed
+                }
+            } else {
+                let mut ctx = FixtureScanCtx {
+                    shared: shared_plugin_cache.as_ref(),
+                    recorder: None,
+                    now_ns: 0,
+                };
+                parse_module_fixtures_recursive_inner(
+                    root_canon,
+                    &target,
+                    pythonpath,
+                    &mut local_active_stack,
+                    &mut local_memo,
+                    &mut ctx,
+                    0,
+                    is_ext_plugin,
+                )
+                .0
+            };
             combined.dynamic_module_scope |= sub.dynamic_module_scope;
             combined.dynamic_package_scope |= sub.dynamic_package_scope;
             combined.has_dynamic_scope |= sub.has_dynamic_scope;
@@ -11382,7 +12214,23 @@ pub(crate) fn detect_pytest_supports_addopts_pythonpath_override(
         pythonpath,
         env_map,
     );
-    for dir in &search_dirs {
+    detect_pytest_supports_addopts_pythonpath_override_with_dirs(
+        &root_canon,
+        &search_dirs,
+        python_exe,
+        pythonpath,
+        env_map,
+    )
+}
+
+fn detect_pytest_supports_addopts_pythonpath_override_with_dirs(
+    root_canon: &Path,
+    search_dirs: &[PathBuf],
+    python_exe: Option<&str>,
+    pythonpath: Option<&str>,
+    env_map: Option<&BTreeMap<String, String>>,
+) -> bool {
+    for dir in search_dirs {
         let cfg_init = dir.join("_pytest").join("config").join("__init__.py");
         if cfg_init.is_file()
             && let Some(text) = read_text_lossy(&cfg_init)
@@ -11390,7 +12238,7 @@ pub(crate) fn detect_pytest_supports_addopts_pythonpath_override(
             return text.contains("parse_override_ini(self.known_args_namespace.override_ini)");
         }
     }
-    if let Some((major, minor)) = detect_pytest_version_in_search_dirs(&search_dirs) {
+    if let Some((major, minor)) = detect_pytest_version_in_search_dirs(search_dirs) {
         return major > 9 || (major == 9 && minor >= 1);
     }
     let Some(py_exe) = python_exe.filter(|s| !s.trim().is_empty()) else {
@@ -11413,7 +12261,7 @@ pub(crate) fn detect_pytest_supports_addopts_pythonpath_override(
         return cached;
     }
     let mut cmd = std::process::Command::new(py_exe);
-    cmd.current_dir(&root_canon)
+    cmd.current_dir(root_canon)
         .args([
             "-c",
             "import inspect, _pytest.config; print('1' if 'parse_override_ini(self.known_args_namespace.override_ini)' in inspect.getsource(_pytest.config.Config.parse) else '0')",
@@ -13866,6 +14714,7 @@ fn resolve_effective_conftest_module_scope<'a>(
     pythonpath: &[String],
     root_plugin_summary: &ConftestFixtureSummary,
     asyncio_stateful_loop_scope: bool,
+    shared_cache: Option<&SharedDiscoveryCache>,
     file_summary_cache: &mut HashMap<PathBuf, ConftestFixtureSummary>,
     dir_effective_cache: &'a mut HashMap<PathBuf, EffectiveConftestModuleScope>,
 ) -> &'a EffectiveConftestModuleScope {
@@ -13891,7 +14740,7 @@ fn resolve_effective_conftest_module_scope<'a>(
         let has_pytest_asyncio_plugin = root_plugin_summary.has_pytest_asyncio_plugin;
         let has_anyio_plugin = root_plugin_summary.has_anyio_plugin;
 
-        let mut module_memo = HashMap::new();
+        let mut module_memo = LocalFixtureMemo::new();
         let mut package_fixture_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut autouse_package_roots: BTreeSet<String> = BTreeSet::new();
         let mut all_package_roots: BTreeSet<String> = BTreeSet::new();
@@ -13908,14 +14757,22 @@ fn resolve_effective_conftest_module_scope<'a>(
                 let conftest = dir.join("conftest.py");
                 if conftest.is_file() {
                     let mut active_stack = HashSet::new();
-                    parse_module_fixtures_recursive(
+                    let mut ctx = FixtureScanCtx {
+                        shared: shared_cache,
+                        recorder: None,
+                        now_ns: 0,
+                    };
+                    parse_module_fixtures_recursive_inner(
                         root_canon,
                         &conftest,
                         pythonpath,
                         &mut active_stack,
                         &mut module_memo,
+                        &mut ctx,
                         0,
+                        false,
                     )
+                    .0
                 } else {
                     ConftestFixtureSummary::default()
                 }
@@ -14146,7 +15003,9 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
     let cfg = &effective.config;
     let doctest_modules = effective.doctest_modules;
     let doctest_globs = &effective.doctest_globs;
-    let gitignore = GitIgnoreMatcher::for_repo(root_canon);
+    // Lazily initialize `GitIgnoreMatcher::for_repo` on the first directory target so explicit
+    // file targets avoid spawning `git ls-files --cached -z` (#194 D3).
+    let mut gitignore_slot: Option<Option<GitIgnoreMatcher>> = None;
 
     let mut seen = BTreeMap::<String, PathBuf>::new();
     let mut explicit_file_targets: BTreeSet<String> = resolved
@@ -14230,11 +15089,17 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
             if !target_rel.is_empty()
                 && (cfg.is_ignored(&target_rel)
                     || (!is_initial_collection_dir
-                        && cfg.is_pytest_dir_ignored_below(&target_rel, None))
-                    || (!is_explicit_dir
-                        && gitignore
-                            .as_ref()
-                            .is_some_and(|gi| gi.is_ignored(&lexical_path, true))))
+                        && cfg.is_pytest_dir_ignored_below(&target_rel, None)))
+            {
+                continue;
+            }
+            let gitignore: &Option<GitIgnoreMatcher> =
+                &*gitignore_slot.get_or_insert_with(|| GitIgnoreMatcher::for_repo(root_canon));
+            if !target_rel.is_empty()
+                && !is_explicit_dir
+                && gitignore
+                    .as_ref()
+                    .is_some_and(|gi| gi.is_ignored(&lexical_path, true))
             {
                 continue;
             }
@@ -14543,6 +15408,164 @@ fn discover_pytest11_entry_points(search_dirs: &[PathBuf]) -> Vec<(String, Strin
     out
 }
 
+fn discover_pytest11_entry_points_cached(
+    search_dirs: &[PathBuf],
+    cache_dir: Option<&Path>,
+    counters: &mut PluginCacheCounters,
+) -> Vec<(String, String)> {
+    let now_ns = if cache_dir.is_some() {
+        current_time_ns()
+    } else {
+        0
+    };
+    let cache_file = cache_dir.and_then(|cd| entry_points_cache_file(cd, search_dirs));
+    if let Some(ref cf) = cache_file {
+        if let Some(hit) = lookup_entry_points_cache(cf, search_dirs, now_ns) {
+            counters.ep_hits += 1;
+            return hit;
+        }
+        counters.ep_misses += 1;
+    } else {
+        return discover_pytest11_entry_points(search_dirs);
+    }
+
+    let mut out = Vec::new();
+    let mut seen_ep_files: HashSet<PathBuf> = HashSet::new();
+    let mut cacheable = true;
+    let mut dir_listings: Vec<DistDirListing> = Vec::with_capacity(search_dirs.len());
+    let mut ep_files: Vec<FileProof> = Vec::new();
+    let mut duplicate_ep_probes: Vec<(String, String)> = Vec::new();
+    let mut missing_ep_files: Vec<String> = Vec::new();
+
+    for dir in search_dirs {
+        match scan_dist_dir_listing(dir) {
+            Some(listing) => {
+                if !listing.readable {
+                    dir_listings.push(listing);
+                    continue;
+                }
+                for (name, is_dir) in &listing.entries {
+                    let lower = name.to_ascii_lowercase();
+                    let path = dir.join(name);
+                    let ep_file = if lower.ends_with(".dist-info") || lower.ends_with(".egg-info") {
+                        is_dir.then(|| path.join("entry_points.txt"))
+                    } else if lower.ends_with(".egg") && *is_dir {
+                        Some(path.join("EGG-INFO").join("entry_points.txt"))
+                    } else {
+                        None
+                    };
+                    let Some(ep_path) = ep_file else {
+                        continue;
+                    };
+                    if !ep_path.is_file() {
+                        if let Some(s) = ep_path.to_str() {
+                            missing_ep_files.push(s.to_owned());
+                        } else {
+                            cacheable = false;
+                        }
+                        continue;
+                    }
+                    let canon_ep = clean_canonical_path(
+                        fs::canonicalize(&ep_path).unwrap_or_else(|_| ep_path.clone()),
+                    );
+                    if !seen_ep_files.insert(canon_ep.clone()) {
+                        if let (Some(ps), Some(cs)) = (ep_path.to_str(), canon_ep.to_str()) {
+                            duplicate_ep_probes.push((ps.to_owned(), cs.to_owned()));
+                        } else {
+                            cacheable = false;
+                        }
+                        continue;
+                    }
+                    match read_file_with_proof(&ep_path, now_ns) {
+                        Some((bytes, proof_opt)) => {
+                            if let Some(proof) = proof_opt {
+                                ep_files.push(proof);
+                            } else {
+                                cacheable = false;
+                            }
+                            let text = String::from_utf8_lossy(&bytes);
+                            for pair in parse_pytest11_entry_points_txt(&text) {
+                                if !out.contains(&pair) {
+                                    out.push(pair);
+                                }
+                            }
+                        }
+                        None => {
+                            cacheable = false;
+                        }
+                    }
+                }
+                dir_listings.push(listing);
+            }
+            None => {
+                // Non-UTF-8 dist directory or entry name: fall back to uncached exact scan.
+                return discover_pytest11_entry_points(search_dirs);
+            }
+        }
+    }
+
+    if cacheable
+        && let Some(ref cf) = cache_file
+        && let Some(dirs_str) = search_dirs
+            .iter()
+            .map(|d| d.to_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+    {
+        store_entry_points_cache(
+            cf,
+            EntryPointsCachePayload {
+                search_dirs: dirs_str,
+                dir_listings,
+                ep_files,
+                duplicate_ep_probes,
+                missing_ep_files,
+                entries: out.clone(),
+            },
+        );
+    }
+    out
+}
+
+/// Deterministic public variant of [`discover_test_files_with_options`] with explicit environment
+/// overrides, plugin summary cache directory, and per-invocation cache hit/miss counters.
+pub fn discover_test_files_with_cache_report(
+    project_root: &Path,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+    explicit: &ExplicitDiscoveryEnv<'_>,
+) -> Result<DiscoveryWithCacheReport> {
+    let env = DiscoveryEnv {
+        addopts: explicit.addopts,
+        plugins: explicit.plugins,
+        disable_plugin_autoload: explicit.disable_plugin_autoload,
+        pythonpath: explicit.pythonpath,
+        python_exe: explicit.python_exe,
+        env_map: None,
+    };
+    let env_with_cache = DiscoveryEnvWithCache {
+        env: &env,
+        cache_dir: explicit.cache_dir,
+        disable_plugin_cache: explicit.disable_plugin_cache,
+        disable_shared_discovery_cache: explicit.disable_shared_discovery_cache,
+    };
+    let (files, resolved, cache_counters) = discover_test_files_inner(
+        project_root,
+        None,
+        targets,
+        exclude_markers,
+        config,
+        options,
+        &env_with_cache,
+    )?;
+    Ok(DiscoveryWithCacheReport {
+        files,
+        resolved,
+        cache_counters,
+    })
+}
+
 pub(crate) fn discover_test_files_with_options_and_env(
     project_root: &Path,
     targets: &[String],
@@ -14571,6 +15594,59 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
     options: &DiscoveryOptions<'_>,
     env: &DiscoveryEnv<'_>,
 ) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
+    discover_test_files_with_config_root_and_cache(
+        project_root,
+        config_root_override,
+        targets,
+        exclude_markers,
+        config,
+        options,
+        &DiscoveryEnvWithCache {
+            env,
+            cache_dir: None,
+            disable_plugin_cache: false,
+            disable_shared_discovery_cache: false,
+        },
+    )
+}
+
+pub(crate) fn discover_test_files_with_config_root_and_cache(
+    project_root: &Path,
+    config_root_override: Option<&Path>,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+    env_with_cache: &DiscoveryEnvWithCache<'_>,
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets)> {
+    let (files, resolved, _) = discover_test_files_inner(
+        project_root,
+        config_root_override,
+        targets,
+        exclude_markers,
+        config,
+        options,
+        env_with_cache,
+    )?;
+    Ok((files, resolved))
+}
+
+fn discover_test_files_inner(
+    project_root: &Path,
+    config_root_override: Option<&Path>,
+    targets: &[String],
+    exclude_markers: Option<&str>,
+    config: &PyrnConfig,
+    options: &DiscoveryOptions<'_>,
+    env_with_cache: &DiscoveryEnvWithCache<'_>,
+) -> Result<(Vec<DiscoveredFile>, ResolvedTargets, PluginCacheCounters)> {
+    let env = env_with_cache.env;
+    let mut cache_counters = PluginCacheCounters::default();
+    let plugin_cache_dir = resolve_plugin_cache_dir(
+        env_with_cache.cache_dir,
+        env.env_map,
+        env_with_cache.disable_plugin_cache,
+    );
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
@@ -14581,8 +15657,20 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
         None => root_canon.clone(),
     };
     let resolved = resolve_targets(&root_canon, targets)?;
-    let addopts_overrides_pythonpath = detect_pytest_supports_addopts_pythonpath_override(
+    let interpreter_site_dirs = crate::env_fp::collect_python_interpreter_site_dirs(
         &root_canon,
+        env.python_exe,
+        env.env_map,
+    );
+    let base_plugin_search_dirs = crate::env_fp::assemble_python_plugin_search_dirs(
+        &root_canon,
+        &[],
+        env.pythonpath,
+        &interpreter_site_dirs,
+    );
+    let addopts_overrides_pythonpath = detect_pytest_supports_addopts_pythonpath_override_with_dirs(
+        &root_canon,
+        &base_plugin_search_dirs,
         env.python_exe,
         env.pythonpath,
         env.env_map,
@@ -14618,13 +15706,16 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
         extend_unique_strings(&mut search_pythonpath, env_pp_entries);
     }
 
-    let plugin_search_dirs = crate::env_fp::collect_python_plugin_search_dirs(
-        &root_canon,
-        env.python_exe,
-        &search_pythonpath,
-        env.pythonpath,
-        env.env_map,
-    );
+    let plugin_search_dirs = if search_pythonpath.is_empty() {
+        base_plugin_search_dirs
+    } else {
+        crate::env_fp::assemble_python_plugin_search_dirs(
+            &root_canon,
+            &search_pythonpath,
+            env.pythonpath,
+            &interpreter_site_dirs,
+        )
+    };
     let mut plugin_pythonpath = search_pythonpath.clone();
     for dir in &plugin_search_dirs {
         let s = dir.to_string_lossy().into_owned();
@@ -14634,7 +15725,11 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
     }
 
     let discovered_eps = if !env.disable_plugin_autoload || !effective.active_plugins.is_empty() {
-        discover_pytest11_entry_points(&plugin_search_dirs)
+        discover_pytest11_entry_points_cached(
+            &plugin_search_dirs,
+            plugin_cache_dir.as_deref(),
+            &mut cache_counters,
+        )
     } else {
         Vec::new()
     };
@@ -14667,8 +15762,15 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
         }
     }
 
-    let cli_plugin_summary =
-        resolve_cli_plugins_fixture_summary(&root_canon, &all_active_plugins, &plugin_pythonpath);
+    let use_shared_cache = !env_with_cache.disable_shared_discovery_cache;
+    let cli_plugin_summary = resolve_cli_plugins_fixture_summary_cached(
+        &root_canon,
+        &all_active_plugins,
+        &plugin_pythonpath,
+        plugin_cache_dir.as_deref(),
+        use_shared_cache,
+        &mut cache_counters,
+    );
 
     let project_uses_django = detect_django_project_on_disk(
         &root_canon,
@@ -14677,6 +15779,8 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
         &cfg.testpaths,
     );
 
+    let shared_discovery_cache =
+        use_shared_cache.then(|| SharedDiscoveryCache::new(&root_canon, &search_pythonpath));
     let seen_entries: Vec<(String, PathBuf)> = seen.into_iter().collect();
     let mut conftest_summary_cache = HashMap::<PathBuf, ConftestFixtureSummary>::new();
     let mut conftest_effective_cache = HashMap::<PathBuf, EffectiveConftestModuleScope>::new();
@@ -14688,6 +15792,7 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
             &search_pythonpath,
             &cli_plugin_summary,
             effective.asyncio_stateful_loop_scope,
+            shared_discovery_cache.as_ref(),
             &mut conftest_summary_cache,
             &mut conftest_effective_cache,
         );
@@ -14756,6 +15861,7 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
                 requested_fixtures,
                 conftest_scope,
                 effective.asyncio_stateful_loop_scope,
+                shared_discovery_cache.as_ref(),
             )
         } else {
             (false, false, false, BTreeSet::new())
@@ -14849,6 +15955,7 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
                     &search_pythonpath,
                     &cfg.python_functions,
                     &cfg.python_classes,
+                    shared_discovery_cache.as_ref(),
                 ))
         {
             file_hints.has_stateful_class = true;
@@ -14964,7 +16071,7 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
         },
     );
 
-    Ok((out, resolved))
+    Ok((out, resolved, cache_counters))
 }
 
 /// Discover test files under `targets` (files, directories, or `file::nodeid` targets) honoring
