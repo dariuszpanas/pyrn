@@ -1281,6 +1281,82 @@ fn annotation_evaluators_preserve_off_closure_tia_and_unresolved_http_getattr_st
             "escaped_eval_alias",
             "runner = eval\ndef value():\n    return runner(\"__import__('payload').Alias\")\n",
         ),
+        (
+            "getattr_inspect_signature_eval_str",
+            "import inspect\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    return getattr(inspect, 'signature')(f, eval_str=True)\n",
+        ),
+        (
+            "getattr_inspect_signature_kwargs",
+            "import inspect\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value(kw):\n    return getattr(inspect, 'signature')(f, **kw)\n",
+        ),
+        (
+            "escaped_getattr_inspect_signature",
+            "import inspect\ndef value(f):\n    sig = getattr(inspect, 'signature')\n    return sig(f, eval_str=True)\n",
+        ),
+        (
+            "getattr_signature_from_callable_eval_str",
+            "import inspect\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    return getattr(inspect.Signature, 'from_callable')(f, eval_str=True)\n",
+        ),
+        (
+            "getattr_param_signature_eval_str",
+            "def f() -> \"__import__('payload').Alias\":\n    return 1\ndef value(mod):\n    return getattr(mod, 'signature')(f, eval_str=True)\n",
+        ),
+        (
+            "getattr_param_signature_3arg_eval_str",
+            "def f() -> \"__import__('payload').Alias\":\n    return 1\ndef value(mod):\n    return getattr(mod, 'signature', None)(f, eval_str=True)\n",
+        ),
+        (
+            "direct_inspect_signature_eval_str",
+            "import inspect\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    return inspect.signature(f, eval_str=True)\n",
+        ),
+        (
+            "globals_signature_eval_str",
+            "from inspect import signature\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    return globals()['signature'](f, eval_str=True)\n",
+        ),
+        (
+            "annotationlib_get_annotations",
+            "import annotationlib\ndef value(f):\n    return getattr(annotationlib, 'get_annotations')(f)\n",
+        ),
+        (
+            "annotationlib_call_annotate_function",
+            "import annotationlib\ndef value(fn, fmt):\n    return getattr(annotationlib, 'call_annotate_function')(fn, fmt)\n",
+        ),
+        (
+            "typing_eval_type",
+            "import typing\ndef value(t):\n    return getattr(typing, '_eval_type')(t, {}, {})\n",
+        ),
+        (
+            "forward_ref_evaluate",
+            "def value(ref):\n    return getattr(ref, '_evaluate')({}, {}, frozenset())\n",
+        ),
+        (
+            "getattr_pydoc_locate",
+            "import pydoc\ndef value(name):\n    return getattr(pydoc, 'locate')(name)\n",
+        ),
+        (
+            "getattr_logging_dictConfig",
+            "import logging.config\ndef value(cfg):\n    return getattr(logging.config, 'dictConfig')(cfg)\n",
+        ),
+        (
+            "local_alias_inspect_signature_eval_str",
+            "import inspect\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    sig = inspect.signature\n    return sig(f, eval_str=True)\n",
+        ),
+        (
+            "local_alias_from_callable_eval_str",
+            "import inspect\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    fc = inspect.Signature.from_callable\n    return fc(f, eval_str=True)\n",
+        ),
+        (
+            "getattr_signature_cls_alias_from_callable",
+            "import inspect\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    s = getattr(inspect, 'Signature')\n    fc = s.from_callable\n    return fc(f, eval_str=True)\n",
+        ),
+        (
+            "partial_inspect_signature_eval_str",
+            "import functools, inspect\ndef f() -> \"__import__('payload').Alias\":\n    return 1\ndef value():\n    return functools.partial(inspect.signature, eval_str=True)(f)\n",
+        ),
+        (
+            "returned_inspect_signature_escape",
+            "import inspect\ndef value():\n    return inspect.signature\n",
+        ),
     ] {
         let base = tree(&[
             ("mod.py", mod_src),
@@ -1303,6 +1379,49 @@ fn annotation_evaluators_preserve_off_closure_tia_and_unresolved_http_getattr_st
                 .iter()
                 .any(|f| f == "tests/test_payload_user.py"),
             "case {label} must also select direct importer"
+        );
+    }
+
+    // Controls: plain `inspect.signature(f)`, `eval_str=False`, safe immediate
+    // `getattr(inspect, 'signature')(f, eval_str=False)`, and 3-arg sentinel
+    // `getattr(obj, 'signature', None)` must NOT trigger off-closure fanout.
+    for (label, mod_src) in [
+        (
+            "plain_inspect_signature",
+            "import inspect\ndef f(x=1):\n    return x\ndef value():\n    return inspect.signature(f)\n",
+        ),
+        (
+            "inspect_signature_eval_str_false",
+            "import inspect\ndef f(x=1):\n    return x\ndef value():\n    return inspect.signature(f, eval_str=False)\n",
+        ),
+        (
+            "getattr_inspect_signature_eval_str_false",
+            "import inspect\ndef f(x=1):\n    return x\ndef value():\n    return getattr(inspect, 'signature')(f, eval_str=False)\n",
+        ),
+        (
+            "getattr_third_party_signature_default",
+            "def value(obj):\n    return getattr(obj, 'signature', None)\n",
+        ),
+        (
+            "local_alias_inspect_signature_no_eval_str",
+            "import inspect\ndef f(x=1):\n    return x\ndef value():\n    sig = inspect.signature\n    return sig(f)\n",
+        ),
+    ] {
+        let base = tree(&[
+            ("mod.py", mod_src),
+            ("payload.py", "Alias = int\n"),
+            (
+                "tests/test_payload_user.py",
+                "import payload\ndef test_p():\n    assert payload.Alias is int\n",
+            ),
+        ]);
+        let mut cand = base.clone();
+        cand.insert("payload.py", b"Alias = str\n".to_vec());
+        let p = plan(&base, &cand, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            !p.selected_files.iter().any(|f| f == TEST),
+            "control {label} must NOT select {TEST} on off-closure payload.py edit, got {:?}",
+            p.selected_files
         );
     }
 

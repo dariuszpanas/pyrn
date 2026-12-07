@@ -783,6 +783,7 @@ pub fn parse_python_file(
         uses_unresolvable_asset_io: false,
         in_resolved_reflected_io_callee: false,
         in_resolved_gfv_func: false,
+        in_safe_sig_call: false,
         current_fixture_params_out: None,
         has_shared_module_hook: false,
         current_class_has_shared_hook: false,
@@ -4485,8 +4486,27 @@ fn constant_namespace_lookup(expr: &Expr) -> Option<(&str, &str)> {
 fn is_annotation_evaluator(name: &str) -> bool {
     matches!(
         name,
-        "get_type_hints" | "get_annotations" | "evaluate_forward_ref" | "call_evaluate_function"
+        "get_type_hints"
+            | "get_annotations"
+            | "evaluate_forward_ref"
+            | "call_evaluate_function"
+            | "call_annotate_function"
+            | "_eval_type"
+            | "_evaluate"
     )
+}
+
+fn sig_call_may_eval_annotations(keywords: &[ast::Keyword]) -> bool {
+    keywords.iter().any(|kw| match kw.arg.as_deref() {
+        None => true,
+        Some("eval_str") => !matches!(
+            kw.value,
+            Expr::BooleanLiteral(ast::ExprBooleanLiteral { value: false, .. })
+                | Expr::NoneLiteral(_)
+        ),
+        Some("annotation_format" | "format") => true,
+        _ => false,
+    })
 }
 
 fn is_namespace_inspector(name: &str) -> bool {
@@ -6114,6 +6134,7 @@ struct ExtractCtx<'a> {
     uses_unresolvable_asset_io: bool,
     in_resolved_reflected_io_callee: bool,
     in_resolved_gfv_func: bool,
+    in_safe_sig_call: bool,
     current_fixture_params_out: Option<Vec<String>>,
     has_shared_module_hook: bool,
     current_class_has_shared_hook: bool,
@@ -8264,7 +8285,22 @@ impl ExtractCtx<'_> {
 
     fn visit_expr(&mut self, expr: &Expr, taints: &mut Vec<String>) {
         let is_resolved_direct_io = std::mem::take(&mut self.in_resolved_reflected_io_callee);
+        let is_safe_sig_call = std::mem::take(&mut self.in_safe_sig_call);
         if let Some(key) = self.extract_any_constant_namespace_key(expr) {
+            if is_annotation_evaluator(key)
+                || (!is_safe_sig_call
+                    && self.expand_literal_getattr_bases(key).iter().any(|b| {
+                        matches!(
+                            b.as_str(),
+                            "inspect.signature" | "inspect.Signature.from_callable"
+                        )
+                    }))
+            {
+                self.uses_unresolvable_dynamic_import = true;
+                self.uses_unresolved_namespace = true;
+                self.dynamic_import_reasons
+                    .insert(format!("eval_annotations:namespace.{key}"));
+            }
             if !is_resolved_direct_io && self.namespace_key_is_io_reader(key) {
                 self.uses_unresolvable_asset_io = true;
                 self.uses_unresolved_namespace = true;
@@ -8347,6 +8383,7 @@ impl ExtractCtx<'_> {
                         attr_name,
                         call_args.len() == 3,
                         is_resolved_direct_io,
+                        is_safe_sig_call,
                         taints,
                     );
                 } else if self.is_builtin_getattr_callee(&call.func) {
@@ -8363,6 +8400,7 @@ impl ExtractCtx<'_> {
                             attr_name,
                             call_args.len() == 3,
                             is_resolved_direct_io,
+                            is_safe_sig_call,
                             taints,
                         );
                     } else if let Some(first_raw) = call_args.first().and_then(dotted_expr_name) {
@@ -8447,6 +8485,14 @@ impl ExtractCtx<'_> {
                                     ) {
                                         self.record_signature_introspection();
                                     }
+                                    if is_annotation_evaluator(seg)
+                                        || matches!(seg, "signature" | "from_callable")
+                                    {
+                                        self.uses_unresolvable_dynamic_import = true;
+                                        self.uses_unresolved_namespace = true;
+                                        self.dynamic_import_reasons
+                                            .insert(format!("eval_annotations:attrgetter.{seg}"));
+                                    }
                                     if is_unaudited_fs_metadata_attr(seg) || seg == "exists" {
                                         self.push_taint_unique(
                                             taints,
@@ -8511,6 +8557,19 @@ impl ExtractCtx<'_> {
                                     | "from_callable"
                             ) {
                                 self.record_signature_introspection();
+                            }
+                            if is_annotation_evaluator(s)
+                                || (matches!(s, "signature" | "from_callable")
+                                    && (sig_call_may_eval_annotations(call_keywords)
+                                        || call_args
+                                            .iter()
+                                            .skip(1)
+                                            .any(|a| matches!(a, Expr::Starred(_)))))
+                            {
+                                self.uses_unresolvable_dynamic_import = true;
+                                self.uses_unresolved_namespace = true;
+                                self.dynamic_import_reasons
+                                    .insert(format!("eval_annotations:methodcaller.{s}"));
                             }
                             if is_unaudited_exec_attr(s) {
                                 self.push_taint_unique(taints, format!("call:getattr.{s}"));
@@ -8856,9 +8915,22 @@ impl ExtractCtx<'_> {
                         self.push_taint_unique(taints, "call:reflect.fs.exists".to_owned());
                     }
                     let expanded_bases = self.expand_literal_getattr_bases(&io_callee);
+                    let sig_may_eval = sig_call_may_eval_annotations(call_keywords)
+                        || call_args.iter().any(|a| matches!(a, Expr::Starred(_)));
                     for expanded in &expanded_bases {
                         if is_signature_introspection_callee(expanded) {
                             self.record_signature_introspection();
+                            if sig_may_eval
+                                && matches!(
+                                    expanded.as_str(),
+                                    "inspect.signature" | "inspect.Signature.from_callable"
+                                )
+                            {
+                                self.uses_unresolvable_dynamic_import = true;
+                                self.uses_unresolved_namespace = true;
+                                self.dynamic_import_reasons
+                                    .insert(format!("eval_annotations:{expanded}"));
+                            }
                         }
                         if expanded == "__pyrn_builtins__.dyn_attr" {
                             self.push_taint_unique(taints, "call:reflect.builtins".to_owned());
@@ -9043,6 +9115,46 @@ impl ExtractCtx<'_> {
                     || callee.ends_with(".assertLogs")
                     || callee == "assertNoLogs"
                     || callee.ends_with(".assertNoLogs");
+                let call_sig_may_eval = sig_call_may_eval_annotations(call_keywords)
+                    || call_args.iter().any(|a| matches!(a, Expr::Starred(_)));
+                if call_sig_may_eval {
+                    let dyn_sig_target = match unwrap_named_expr(call.func.as_ref()) {
+                        Expr::Attribute(a)
+                            if matches!(a.attr.as_str(), "signature" | "from_callable") =>
+                        {
+                            Some(a.attr.as_str())
+                        }
+                        Expr::Call(inner) => self
+                            .extract_unshadowed_literal_getattr(inner)
+                            .or_else(|| {
+                                (self.is_builtin_getattr_callee(&inner.func)
+                                    && (2..=3).contains(&inner.arguments.args.len())
+                                    && inner.arguments.keywords.is_empty())
+                                .then(|| expr_as_str(&inner.arguments.args[1]))
+                                .flatten()
+                            })
+                            .filter(|a| matches!(*a, "signature" | "from_callable")),
+                        other => self
+                            .extract_any_constant_namespace_key(other)
+                            .filter(|k| matches!(*k, "signature" | "from_callable")),
+                    };
+                    if let Some(sig_name) = dyn_sig_target {
+                        self.uses_unresolvable_dynamic_import = true;
+                        self.uses_unresolved_namespace = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("eval_annotations:{sig_name}"));
+                    }
+                }
+                if (callee == "getattr_static" || callee.ends_with(".getattr_static"))
+                    && let Some(attr_name) = call_args.get(1).and_then(expr_as_str)
+                    && (is_annotation_evaluator(attr_name)
+                        || matches!(attr_name, "signature" | "from_callable"))
+                {
+                    self.uses_unresolvable_dynamic_import = true;
+                    self.uses_unresolved_namespace = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("eval_annotations:getattr_static.{attr_name}"));
+                }
                 let mut resolved_lit_gfv = false;
                 if let Expr::Attribute(a) = call.func.as_ref()
                     && a.attr.as_str() == "getfixturevalue"
@@ -9064,9 +9176,12 @@ impl ExtractCtx<'_> {
                 if canonical_loader_callee.is_none() && literal_getattr_attr.is_none() {
                     let prev_resolved = self.in_resolved_reflected_io_callee;
                     let prev_resolved_gfv = self.in_resolved_gfv_func;
+                    let prev_safe_sig = self.in_safe_sig_call;
                     self.in_resolved_reflected_io_callee = resolved_reflected_io_callee;
                     self.in_resolved_gfv_func = resolved_lit_gfv;
+                    self.in_safe_sig_call = !call_sig_may_eval;
                     self.visit_callee_or_attr_base(&call.func, taints);
+                    self.in_safe_sig_call = prev_safe_sig;
                     self.in_resolved_gfv_func = prev_resolved_gfv;
                     self.in_resolved_reflected_io_callee = prev_resolved;
                 }
@@ -9670,6 +9785,15 @@ impl ExtractCtx<'_> {
                             {
                                 self.record_signature_introspection();
                             }
+                            if matches!(
+                                cand.as_str(),
+                                "inspect.signature" | "inspect.Signature.from_callable"
+                            ) {
+                                self.uses_unresolvable_dynamic_import = true;
+                                self.uses_unresolved_namespace = true;
+                                self.dynamic_import_reasons
+                                    .insert(format!("eval_annotations:escape({cand})"));
+                            }
                             if mod_eff == "os" {
                                 self.record_bare_os_or_path_escape();
                             }
@@ -9760,6 +9884,12 @@ impl ExtractCtx<'_> {
         known_io_receiver: bool,
         taints: &mut Vec<String>,
     ) {
+        if is_annotation_evaluator(attr) || matches!(attr, "signature" | "from_callable") {
+            self.uses_unresolvable_dynamic_import = true;
+            self.uses_unresolved_namespace = true;
+            self.dynamic_import_reasons
+                .insert(format!("eval_annotations:{source_label}.{attr}"));
+        }
         if is_unambiguous_reflected_io_attr(attr)
             || matches!(attr, "exists" | "read_text" | "read_binary")
             || (known_io_receiver && attr == "walk")
@@ -10747,6 +10877,13 @@ impl ExtractCtx<'_> {
                         .or_default()
                         .insert(format!("pathlib.{tail}"));
                 }
+            } else if tail == "Signature" {
+                for name in names {
+                    self.module_import_aliases
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .insert("inspect.Signature".to_owned());
+                }
             }
         }
         if let Expr::Attribute(a) = inner_val {
@@ -10815,6 +10952,8 @@ impl ExtractCtx<'_> {
                 || is_direct_unaudited_process_callee(&cand)
                 || is_escapable_dynamic_exec_callee(&cand)
                 || is_direct_network_callee(&cand)
+                || is_signature_introspection_callee(&cand)
+                || matches!(cand.as_str(), "inspect" | "inspect.Signature")
                 || cand == "__pyrn_builtins__.dyn_attr"
                 || cand == "__pyrn_reflect__.dyn_attr"
                 || cand == "__pyrn_reflect__.io_dyn_attr"
@@ -12172,6 +12311,7 @@ impl ExtractCtx<'_> {
         attr_name: &str,
         has_default: bool,
         is_resolved_direct_io: bool,
+        is_safe_sig_call: bool,
         taints: &mut Vec<String>,
     ) {
         let target_dotted = dotted_expr_name(base_expr);
@@ -12235,13 +12375,22 @@ impl ExtractCtx<'_> {
         if attr_name == "getfixturevalue" {
             self.push_taint_unique(taints, "call:reflect.getfixturevalue".to_owned());
         }
+        let is_inspect_sig_recv = cand_bases
+            .iter()
+            .any(|b| matches!(b.as_str(), "inspect" | "inspect.Signature"));
         if matches!(attr_name, "getfullargspec" | "getargspec" | "getcallargs")
-            || (cand_bases
-                .iter()
-                .any(|b| matches!(b.as_str(), "inspect" | "inspect.Signature"))
-                && matches!(attr_name, "signature" | "from_callable"))
+            || (is_inspect_sig_recv && matches!(attr_name, "signature" | "from_callable"))
         {
             self.record_signature_introspection();
+        }
+        if !is_safe_sig_call
+            && matches!(attr_name, "signature" | "from_callable")
+            && (is_inspect_sig_recv || attr_name == "from_callable" || !has_default)
+        {
+            self.uses_unresolvable_dynamic_import = true;
+            self.uses_unresolved_namespace = true;
+            self.dynamic_import_reasons
+                .insert(format!("eval_annotations:getattr.{attr_name}"));
         }
         let known_mod_io = cand_bases
             .iter()
@@ -12299,6 +12448,42 @@ impl ExtractCtx<'_> {
                 self.uses_dynamic_file_exec = true;
                 self.dynamic_import_reasons.insert(synthetic.clone());
                 emitted_call_taint = true;
+            }
+            if matches!(
+                synthetic.as_str(),
+                "pydoc.locate"
+                    | "pydoc.resolve"
+                    | "pydoc.safeimport"
+                    | "logging.config.dictConfig"
+                    | "logging.config.fileConfig"
+            ) {
+                self.uses_unresolvable_dynamic_import = true;
+                self.uses_unresolved_namespace = true;
+                self.dynamic_import_reasons
+                    .insert(format!("getattr:{synthetic}"));
+            }
+            if matches!(
+                synthetic.as_str(),
+                "timeit.timeit"
+                    | "timeit.repeat"
+                    | "cProfile.run"
+                    | "cProfile.runctx"
+                    | "profile.run"
+                    | "profile.runctx"
+                    | "code.compile_command"
+                    | "code.InteractiveInterpreter.runsource"
+                    | "pdb.run"
+                    | "pdb.runeval"
+                    | "pdb.runcall"
+                    | "doctest.run_docstring_examples"
+                    | "doctest.testmod"
+                    | "doctest.testfile"
+            ) {
+                self.uses_unresolvable_dynamic_import = true;
+                self.uses_dynamic_file_exec = true;
+                self.uses_unresolved_namespace = true;
+                self.dynamic_import_reasons
+                    .insert(format!("getattr:{synthetic}"));
             }
             let is_extra_file_exec = matches!(
                 synthetic.as_str(),
@@ -12416,8 +12601,25 @@ impl ExtractCtx<'_> {
                 | "resolve_name"
                 | "iter_modules"
                 | "walk_packages"
+                | "dictConfig"
+                | "fileConfig"
+                | "safeimport"
         ) {
             self.uses_unresolvable_dynamic_import = true;
+            self.dynamic_import_reasons
+                .insert(format!("getattr.{attr_name}"));
+        }
+        if matches!(
+            attr_name,
+            "runctx"
+                | "compile_command"
+                | "runeval"
+                | "run_docstring_examples"
+                | "testmod"
+                | "testfile"
+        ) {
+            self.uses_unresolvable_dynamic_import = true;
+            self.uses_dynamic_file_exec = true;
             self.dynamic_import_reasons
                 .insert(format!("getattr.{attr_name}"));
         }
