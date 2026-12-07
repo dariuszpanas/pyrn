@@ -10587,24 +10587,23 @@ fn local_import_has_dynamic_mutation(
     probe_cache: &mut HashMap<(usize, String), Option<PathBuf>>,
     saw_cycle: &mut bool,
 ) -> bool {
-    let mut resolve_cached =
-        |d: usize, m: &str, ctx: &mut FixtureScanCtx<'_>| -> Option<PathBuf> {
-            let key = (d, m.to_owned());
-            if let Some(hit) = probe_cache.get(&key) {
-                return hit.clone();
-            }
-            let resolved = resolve_module_file_with_cache(
-                root_canon,
-                file_path,
-                d,
-                m,
-                pythonpath,
-                ctx.shared,
-                ctx.recorder.as_deref_mut(),
-            );
-            probe_cache.insert(key, resolved.clone());
-            resolved
-        };
+    let mut resolve_cached = |d: usize, m: &str, ctx: &mut FixtureScanCtx<'_>| -> Option<PathBuf> {
+        let key = (d, m.to_owned());
+        if let Some(hit) = probe_cache.get(&key) {
+            return hit.clone();
+        }
+        let resolved = resolve_module_file_with_cache(
+            root_canon,
+            file_path,
+            d,
+            m,
+            pythonpath,
+            ctx.shared,
+            ctx.recorder.as_deref_mut(),
+        );
+        probe_cache.insert(key, resolved.clone());
+        resolved
+    };
     if let Some(orig) = orig_opt {
         let child_mod = if mod_name.is_empty() {
             orig.to_owned()
@@ -12241,6 +12240,22 @@ fn scan_module_level_fixture_bindings(
                 ) {
                     summary.dynamic_module_scope = true;
                     summary.has_unresolved_wildcard_or_plugin = true;
+                    summary.has_dynamic_startup_hook = true;
+                    if contains_dynamic_namespace_mutation(
+                        code,
+                        &dynamic_import_aliases,
+                        &importlib_aliases,
+                        &dynamic_exec_aliases,
+                    ) || contains_scoped_reflective_attr(
+                        code,
+                        &inspect_aliases,
+                        &importlib_aliases,
+                        &pydoc_aliases,
+                        &pkgutil_aliases,
+                        &mock_aliases,
+                    ) {
+                        summary.has_conftest_plugin_registration = true;
+                    }
                 }
             }
         }
@@ -12322,6 +12337,22 @@ fn scan_module_level_fixture_bindings(
                             ) {
                                 summary.dynamic_module_scope = true;
                                 summary.has_unresolved_wildcard_or_plugin = true;
+                                summary.has_dynamic_startup_hook = true;
+                                if contains_dynamic_namespace_mutation(
+                                    inline_suite,
+                                    &dynamic_import_aliases,
+                                    &importlib_aliases,
+                                    &dynamic_exec_aliases,
+                                ) || contains_scoped_reflective_attr(
+                                    inline_suite,
+                                    &inspect_aliases,
+                                    &importlib_aliases,
+                                    &pydoc_aliases,
+                                    &pkgutil_aliases,
+                                    &mock_aliases,
+                                ) {
+                                    summary.has_conftest_plugin_registration = true;
+                                }
                             }
                         } else {
                             in_site_startup_hook = Some(hook_state);
@@ -12329,6 +12360,8 @@ fn scan_module_level_fixture_bindings(
                     } else {
                         summary.dynamic_module_scope = true;
                         summary.has_unresolved_wildcard_or_plugin = true;
+                        summary.has_dynamic_startup_hook = true;
+                        summary.has_conftest_plugin_registration = true;
                     }
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 } else if strict_conftest_mode && is_conftest_startup_hook_name(fn_name) {
@@ -12559,6 +12592,9 @@ fn scan_module_level_fixture_bindings(
                     summary.has_unresolved_wildcard_or_plugin = true;
                     if is_ns_mut {
                         summary.has_unresolved_package_fixture = true;
+                        if strict_conftest_mode {
+                            summary.has_conftest_plugin_registration = true;
+                        }
                         for (lhs, _) in extract_top_level_assignment_pairs(part) {
                             if track_local_helpers {
                                 summary.mutating_helper_symbols.insert(lhs.clone());
@@ -13733,6 +13769,7 @@ fn parse_module_fixtures_recursive_inner(
                 has_unresolved_wildcard_or_plugin: true,
                 has_unresolved_package_fixture: true,
                 has_conftest_plugin_registration: true,
+                has_dynamic_startup_hook: true,
                 mutating_helper_symbols_computed: true,
                 ..ConftestFixtureSummary::default()
             },
@@ -13837,6 +13874,7 @@ fn parse_module_fixtures_recursive_inner(
         outcome.open_cycle_ancestors.remove(&cache_key.canon);
     }
     if ctx.recorder.is_none()
+        && (!compute_mutating_helpers || summary.mutating_helper_symbols_computed)
         && let Some(shared) = ctx.shared
     {
         shared.store_fixture(cache_key.clone(), depth, &summary, &outcome);
@@ -15609,6 +15647,95 @@ fn known_installed_pytest11_summary(
                 .push(make_plugin_fixture("freezer", false, false, false));
             Some(s)
         }
+        "time_machine" => {
+            let mut s = ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                has_dynamic_startup_hook: true,
+                ..ConftestFixtureSummary::default()
+            };
+            s.defs
+                .push(make_plugin_fixture("time_machine", false, false, false));
+            Some(s)
+        }
+        "pytest_examples" => {
+            let mut s = ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                ..ConftestFixtureSummary::default()
+            };
+            s.defs.push(make_plugin_fixture(
+                "_examples_to_update",
+                false,
+                false,
+                false,
+            ));
+            s.defs.push(make_plugin_fixture_with_deps(
+                "eval_example",
+                false,
+                false,
+                false,
+                false,
+                &["_examples_to_update"],
+            ));
+            Some(s)
+        }
+        "pytest_pretty" => {
+            let mut s = ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                ..ConftestFixtureSummary::default()
+            };
+            s.defs.push(make_plugin_fixture_with_deps(
+                "pytester_pretty",
+                false,
+                false,
+                false,
+                false,
+                &["pytester"],
+            ));
+            Some(s)
+        }
+        "pytest_benchmark" | "pytest_benchmark.plugin" => {
+            let mut s = ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                ..ConftestFixtureSummary::default()
+            };
+            s.defs
+                .push(make_plugin_fixture("benchmark", false, false, false));
+            s.defs.push(make_plugin_fixture_with_deps(
+                "benchmark_weave",
+                false,
+                false,
+                false,
+                false,
+                &["benchmark"],
+            ));
+            Some(s)
+        }
+        "pytest_codspeed" | "pytest_codspeed.plugin" => {
+            let mut s = ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                ..ConftestFixtureSummary::default()
+            };
+            s.defs.push(make_plugin_fixture(
+                "codspeed_benchmark",
+                false,
+                false,
+                false,
+            ));
+            s.defs.push(make_plugin_fixture_with_deps(
+                "benchmark",
+                false,
+                false,
+                false,
+                false,
+                &["codspeed_benchmark"],
+            ));
+            Some(s)
+        }
         // Ubiquitous site-packages plugins that only define markers, CLI options, reporting,
         // or property strategies (zero fixtures).
         "hypothesis"
@@ -15776,17 +15903,25 @@ fn resolve_cli_plugins_fixture_summary_cached(
             combined.has_dynamic_scope |= sub.has_dynamic_scope;
             combined.dynamic_class_scope |= sub.dynamic_class_scope;
             combined.has_unresolved_wildcard_or_plugin |= sub.has_unresolved_wildcard_or_plugin;
+            combined.has_conftest_plugin_registration |= sub.has_conftest_plugin_registration;
+            combined.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
             combined.has_pytest_asyncio_plugin |= sub.has_pytest_asyncio_plugin;
             combined.has_anyio_plugin |= sub.has_anyio_plugin;
             combined
                 .unresolved_imported_names
                 .extend(sub.unresolved_imported_names);
-            combined.defs.extend(sub.defs);
+            combined.defs.extend(sub.defs.into_iter().map(|mut d| {
+                d.from_session_plugin = true;
+                d
+            }));
         } else {
             // An unresolvable active `-p <plugin>` (external/installed plugin or entry point)
-            // may define `autouse=True` or module-scoped fixtures; fail closed conservatively.
+            // may define `autouse=True` / module-scoped fixtures or dynamically register a
+            // `conftest.py` provider; fail closed conservatively.
             combined.dynamic_module_scope = true;
             combined.has_unresolved_wildcard_or_plugin = true;
+            combined.has_conftest_plugin_registration = true;
+            combined.has_dynamic_startup_hook = true;
         }
     }
     combined
@@ -18430,8 +18565,9 @@ fn resolve_effective_conftest_module_scope<'a>(
         let mut autouse_package_roots: BTreeSet<String> = BTreeSet::new();
         let mut all_package_roots: BTreeSet<String> = BTreeSet::new();
         let mut enclosing_package_dirs: Vec<String> = Vec::new();
-        let mut has_conftest_plugin_registration = false;
-        let mut has_dynamic_startup_hook = false;
+        let mut has_conftest_plugin_registration =
+            root_plugin_summary.has_conftest_plugin_registration;
+        let mut has_dynamic_startup_hook = root_plugin_summary.has_dynamic_startup_hook;
         for dir in chain_dirs {
             let pkg_dir_rel = if dir != root_canon && dir.join("__init__.py").is_file() {
                 dir.strip_prefix(root_canon)
@@ -18496,14 +18632,6 @@ fn resolve_effective_conftest_module_scope<'a>(
                     all_package_roots.insert(pkg_rel.clone());
                 }
             }
-            for d in &summary.defs {
-                if d.has_dynamic_getfixturevalue && !all_package_roots.is_empty() {
-                    package_fixture_owners
-                        .entry(d.name.clone())
-                        .or_default()
-                        .extend(all_package_roots.iter().cloned());
-                }
-            }
             all_defs.extend(summary.defs.iter().cloned());
         }
         if has_conftest_plugin_registration {
@@ -18512,6 +18640,16 @@ fn resolve_effective_conftest_module_scope<'a>(
         }
         if has_dynamic_startup_hook {
             autouse_package_roots.extend(all_package_roots.iter().cloned());
+        }
+        if !all_package_roots.is_empty() {
+            for d in &all_defs {
+                if d.has_dynamic_getfixturevalue {
+                    package_fixture_owners
+                        .entry(d.name.clone())
+                        .or_default()
+                        .extend(all_package_roots.iter().cloned());
+                }
+            }
         }
 
         let all_def_names: BTreeSet<String> = all_defs.iter().map(|d| d.name.clone()).collect();
@@ -23557,5 +23695,238 @@ mod tests {
                 "benign presence check must stay parallel:\n{src}"
             );
         }
+    }
+
+    #[test]
+    fn env_and_pytest11_root_plugins_propagate_conftest_registration_flags() {
+        let make_pkg_repo = |root: &Path| {
+            fs::create_dir_all(root.join("tests/pkg")).unwrap();
+            fs::write(root.join("tests/__init__.py"), "").unwrap();
+            fs::write(root.join("tests/pkg/__init__.py"), "").unwrap();
+            fs::write(
+                root.join("tests/pkg/conftest.py"),
+                "def pytest_configure(config):\n    _ = dict(a=1)\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("tests/pkg/test_a.py"),
+                "def test_a():\n    assert True\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("tests/pkg/test_b.py"),
+                "def test_b():\n    assert True\n",
+            )
+            .unwrap();
+        };
+
+        // 1. `PYTEST_PLUGINS=reg_plug` registering a `tests/pkg/conftest.py` provider fails closed.
+        let tmp_env = tempfile::tempdir().unwrap();
+        make_pkg_repo(tmp_env.path());
+        fs::write(
+            tmp_env.path().join("reg_plug.py"),
+            "class _P:\n    pass\ndef pytest_configure(config):\n    config.pluginmanager.register(_P(), name='tests/pkg/conftest.py')\n",
+        )
+        .unwrap();
+        let (files_env, _) = discover_test_files_with_options_and_env(
+            tmp_env.path(),
+            &[],
+            None,
+            &PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                addopts: None,
+                plugins: Some("reg_plug"),
+                disable_plugin_autoload: true,
+                pythonpath: None,
+                python_exe: None,
+                env_map: None,
+            },
+        )
+        .expect("discover PYTEST_PLUGINS reg_plug");
+        for f in &files_env {
+            assert_eq!(
+                f.package_fixture_roots,
+                vec!["tests".to_owned(), "tests/pkg".to_owned()],
+                "PYTEST_PLUGINS conftest registrar must fail closed for {}",
+                f.rel_path
+            );
+        }
+
+        // 2. Benign `PYTEST_PLUGINS=safe_plug` stays parallel.
+        let tmp_safe = tempfile::tempdir().unwrap();
+        make_pkg_repo(tmp_safe.path());
+        fs::write(
+            tmp_safe.path().join("safe_plug.py"),
+            "class _P:\n    pass\ndef pytest_configure(config):\n    config.pluginmanager.register(_P(), name='safe_session_plugin')\n",
+        )
+        .unwrap();
+        let (files_safe, _) = discover_test_files_with_options_and_env(
+            tmp_safe.path(),
+            &[],
+            None,
+            &PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                addopts: None,
+                plugins: Some("safe_plug"),
+                disable_plugin_autoload: true,
+                pythonpath: None,
+                python_exe: None,
+                env_map: None,
+            },
+        )
+        .expect("discover PYTEST_PLUGINS safe_plug");
+        for f in &files_safe {
+            assert!(
+                f.package_fixture_roots.is_empty(),
+                "benign PYTEST_PLUGINS must stay parallel for {}: {:?}",
+                f.rel_path,
+                f.package_fixture_roots
+            );
+        }
+
+        // 3. Autoloaded external `site-packages` `pytest11` entry points: registrar & inline
+        //    namespace mutator fail closed, while known function-fixture reporters stay parallel.
+        for (label, ep_name, mod_name, src, expect_grouped) in [
+            (
+                "ext_reg_conftest",
+                "ext_reg",
+                "ext_reg_mod",
+                "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='tests/pkg/conftest.py')\n",
+                true,
+            ),
+            (
+                "ext_monkeypatch_setattr",
+                "ext_mp",
+                "ext_mp_mod",
+                "import pytest\ndef pytest_configure(config):\n    pytest.MonkeyPatch().setattr('tests.pkg.conftest.resource', object(), raising=False)\n",
+                true,
+            ),
+            (
+                "ext_top_level_mock_patch",
+                "ext_tl_patch",
+                "ext_tl_patch_mod",
+                "from unittest.mock import patch\npatch('tests.pkg.conftest.resource', object(), create=True).start()\n",
+                true,
+            ),
+            (
+                "ext_decorated_pytest_configure",
+                "ext_dec_cfg",
+                "ext_dec_cfg_mod",
+                "from unittest.mock import patch\n@patch('tests.pkg.conftest.resource', object(), create=True)\ndef pytest_configure(config):\n    pass\n",
+                true,
+            ),
+            (
+                "ext_known_pretty",
+                "pretty",
+                "pytest_pretty",
+                "def pytest_configure(config):\n    r = config.pluginmanager.getplugin('terminalreporter')\n    config.pluginmanager.register(r, 'terminalreporter')\n",
+                false,
+            ),
+            (
+                "ext_known_examples",
+                "examples",
+                "pytest_examples",
+                "from _opaque import *\n",
+                false,
+            ),
+            (
+                "ext_known_time_machine",
+                "time_machine",
+                "time_machine",
+                "import uuid\n_uuid_dict = uuid.__dict__\n",
+                false,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            let site_pkgs = tmp.path().join("venv/Lib/site-packages");
+            make_pkg_repo(&repo);
+            fs::create_dir_all(site_pkgs.join(format!("{ep_name}-1.0.dist-info"))).unwrap();
+            fs::write(
+                site_pkgs.join(format!("{ep_name}-1.0.dist-info/entry_points.txt")),
+                format!("[pytest11]\n{ep_name} = {mod_name}\n"),
+            )
+            .unwrap();
+            fs::write(site_pkgs.join(format!("{mod_name}.py")), src).unwrap();
+            let sp_str = site_pkgs.to_string_lossy().into_owned();
+            let (files, _) = discover_test_files_with_options_and_env(
+                &repo,
+                &[],
+                None,
+                &PyrnConfig::default(),
+                &DiscoveryOptions::default(),
+                &DiscoveryEnv {
+                    addopts: None,
+                    plugins: None,
+                    disable_plugin_autoload: false,
+                    pythonpath: Some(&sp_str),
+                    python_exe: None,
+                    env_map: None,
+                },
+            )
+            .expect("discover pytest11 plugin");
+            for f in &files {
+                if expect_grouped {
+                    assert_eq!(
+                        f.package_fixture_roots,
+                        vec!["tests".to_owned(), "tests/pkg".to_owned()],
+                        "{label}: must fail closed for {}",
+                        f.rel_path
+                    );
+                } else {
+                    assert!(
+                        f.package_fixture_roots.is_empty(),
+                        "{label}: must stay parallel for {}: {:?}",
+                        f.rel_path,
+                        f.package_fixture_roots
+                    );
+                }
+            }
+        }
+
+        // 4. Verify every PR #201 `ConftestFixtureSummary` / `ConftestFixtureDef` field survives
+        //    strict `#[serde(deny_unknown_fields)]` JSON round-trip used by `plugin_cache.rs`.
+        let sample = ConftestFixtureSummary {
+            defs: vec![ConftestFixtureDef {
+                name: "resource".to_owned(),
+                binding_name: "resource".to_owned(),
+                has_explicit_name: true,
+                is_module_scope: false,
+                is_package_scope: true,
+                is_dynamic_scope: false,
+                has_dynamic_getfixturevalue: true,
+                is_class_scope: false,
+                is_async: false,
+                autouse: true,
+                from_session_plugin: true,
+                params: vec!["request".to_owned()],
+            }],
+            dynamic_module_scope: true,
+            dynamic_package_scope: true,
+            local_dynamic_package_scope: true,
+            has_dynamic_scope: true,
+            local_has_dynamic_scope: true,
+            dynamic_class_scope: true,
+            unresolved_imported_names: BTreeSet::from(["dyn_sym".to_owned()]),
+            unresolved_package_names: BTreeSet::from(["pkg_sym".to_owned()]),
+            has_unresolved_wildcard_or_plugin: true,
+            has_unresolved_package_fixture: true,
+            has_conftest_plugin_registration: true,
+            has_dynamic_startup_hook: true,
+            has_pytest_asyncio_plugin: true,
+            has_anyio_plugin: true,
+            known_non_fixture_symbols: BTreeSet::from(["helper".to_owned()]),
+            known_non_fixture_values: BTreeSet::from(["VAL".to_owned()]),
+            mutating_helper_symbols: BTreeSet::from(["install".to_owned()]),
+            mutating_helper_symbols_computed: true,
+            is_cycle_placeholder: false,
+            hit_import_cycle: true,
+        };
+        let encoded = serde_json::to_string(&sample).expect("serialize summary");
+        let decoded: ConftestFixtureSummary =
+            serde_json::from_str(&encoded).expect("deserialize summary");
+        assert_eq!(decoded, sample);
     }
 }
