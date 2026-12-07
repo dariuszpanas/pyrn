@@ -1303,20 +1303,20 @@ class _PyrnTracer:
         if self.tool_id is None:
             cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
         exec_py = cap.executed_py_files
-        for src_rel, env_keys in self._import_env_by_file.items():
+        for src_rel, env_keys in list(self._import_env_by_file.items()):
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.env_vars_read.update(env_keys)
-        for src_rel, assets in self._import_assets_by_file.items():
+        for src_rel, assets in list(self._import_assets_by_file.items()):
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.read_assets.update(assets)
-        for src_rel, dirs in self._import_dirs_by_file.items():
+        for src_rel, dirs in list(self._import_dirs_by_file.items()):
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.listed_dirs.update(dirs)
-        for src_rel, taints in self._import_taints_by_file.items():
+        for src_rel, taints in list(self._import_taints_by_file.items()):
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.taint_reasons.update(taints)
         if self.capture_symbols:
-            for src_rel, syms in self._import_syms_by_file.items():
+            for src_rel, syms in list(self._import_syms_by_file.items()):
                 if (
                     src_rel == cap.file_path
                     or not _looks_like_test_rel(src_rel)
@@ -1456,7 +1456,7 @@ class _PyrnTracer:
             mon = sys.monitoring
             if self.repo_tool_id is not None:
                 with contextlib.suppress(Exception):
-                    for code, _, _ in self._repo_code_rels.values():
+                    for code, _, _ in list(self._repo_code_rels.values()):
                         with contextlib.suppress(Exception):
                             mon.set_local_events(self.repo_tool_id, code, 0)
                     mon.set_events(self.repo_tool_id, 0)
@@ -1516,7 +1516,7 @@ class _PyrnTracer:
                 line_ev = mon.events.LINE
                 repo_tid = self.repo_tool_id
                 armed = self._line_armed_codes
-                for cid, code in self._fired_repo_codes.items():
+                for cid, code in list(self._fired_repo_codes.items()):
                     mon.set_local_events(
                         repo_tid, code, (py_start | line_ev) if cid in armed else py_start
                     )
