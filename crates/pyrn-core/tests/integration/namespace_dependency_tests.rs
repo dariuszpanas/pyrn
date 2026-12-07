@@ -3740,3 +3740,488 @@ fn escaped_and_deferred_computed_reader_lookups_preserve_asset_fanout() {
         ["tests/test_direct_version.py"]
     );
 }
+
+#[test]
+fn reflected_stat_and_metadata_readers_preserve_tia_and_cas_invalidation() {
+    let literal_cases: &[(&str, &str)] = &[
+        (
+            "param_getattr_stat_literal",
+            "import os\ndef size(fs):\n    return getattr(fs, 'stat')('VERSION').st_size\ndef test_m():\n    assert size(os) > 0\n",
+        ),
+        (
+            "param_getattr_stat_kw_follow_symlinks",
+            "import os\ndef size(fs):\n    return getattr(fs, 'stat')('VERSION', follow_symlinks=False).st_size\ndef test_m():\n    assert size(os) > 0\n",
+        ),
+        (
+            "param_getattr_lstat_literal",
+            "def probe(fs):\n    return getattr(fs, 'lstat')('VERSION').st_size\ndef test_m():\n    assert callable(probe)\n",
+        ),
+        (
+            "param_getattr_access_literal",
+            "def probe(fs):\n    return getattr(fs, 'access')('VERSION', 0)\ndef test_m():\n    assert callable(probe)\n",
+        ),
+        (
+            "param_getattr_exists_literal",
+            "def probe(p):\n    return getattr(p, 'exists')('VERSION')\ndef test_m():\n    assert callable(probe)\n",
+        ),
+        (
+            "param_getattr_getsize_literal",
+            "def probe(p):\n    return getattr(p, 'getsize')('VERSION')\ndef test_m():\n    assert callable(probe)\n",
+        ),
+        (
+            "param_getattr_getmtime_literal",
+            "def probe(p):\n    return getattr(p, 'getmtime')('VERSION')\ndef test_m():\n    assert callable(probe)\n",
+        ),
+        (
+            "param_getattr_lexists_literal",
+            "def probe(p):\n    return getattr(p, 'lexists')('VERSION')\ndef test_m():\n    assert callable(probe)\n",
+        ),
+        (
+            "param_getattr_readlink_literal",
+            "def probe(fs):\n    return getattr(fs, 'readlink')('VERSION')\ndef test_m():\n    assert callable(probe)\n",
+        ),
+        (
+            "param_getattr_samefile_both_literal",
+            "def probe(p):\n    return getattr(p, 'samefile')('VERSION', 'OTHER.txt')\ndef test_m():\n    assert callable(probe)\n",
+        ),
+        (
+            "path_receiver_getattr_stat_zero_arg",
+            "from pathlib import Path\ndef test_m():\n    assert getattr(Path('VERSION'), 'stat')().st_size > 0\n",
+        ),
+        (
+            "path_receiver_getattr_read_bytes_zero_arg",
+            "from pathlib import Path\ndef test_m():\n    assert getattr(Path('VERSION'), 'read_bytes')()\n",
+        ),
+        (
+            "path_receiver_getattr_is_file_zero_arg",
+            "from pathlib import Path\ndef test_m():\n    assert getattr(Path('VERSION'), 'is_file')()\n",
+        ),
+        (
+            "path_receiver_getattr_samefile_literal",
+            "from pathlib import Path\ndef test_m():\n    assert getattr(Path('VERSION'), 'samefile')('OTHER.txt')\n",
+        ),
+        (
+            "path_receiver_getattr_exists_zero_arg",
+            "from pathlib import Path\ndef test_m():\n    assert getattr(Path('VERSION'), 'exists')()\n",
+        ),
+        (
+            "globals_stat_literal",
+            "from os import stat\ndef test_m():\n    assert globals()['stat']('VERSION').st_size > 0\n",
+        ),
+        (
+            "globals_aliased_stat_literal",
+            "from os import stat as st\ndef test_m():\n    assert globals()['st']('VERSION').st_size > 0\n",
+        ),
+        (
+            "globals_os_path_exists_literal",
+            "from os.path import exists\ndef test_m():\n    assert globals()['exists']('VERSION')\n",
+        ),
+        (
+            "known_glob_module_literal_non_wildcard",
+            "import glob\ndef test_m():\n    assert getattr(glob, 'glob')('VERSION')\n",
+        ),
+    ];
+
+    for (label, src) in literal_cases {
+        let mut base = InMemoryTree::default();
+        base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        base.insert("VERSION", b"1\n".to_vec());
+        base.insert("OTHER.txt", b"a\n".to_vec());
+        base.insert(
+            "tests/test_direct_version.py",
+            b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+        );
+        base.insert(
+            "tests/test_clean.py",
+            b"def test_c():\n    assert True\n".to_vec(),
+        );
+        base.insert("tests/test_meta.py", src.as_bytes().to_vec());
+
+        let mut cand = base.clone();
+        cand.insert("VERSION", b"12345\n".to_vec());
+        let p_before = plan(&base, &base, ConfidenceTier::StrictImpacted, None);
+        let p_after = plan(&base, &cand, ConfidenceTier::StrictImpacted, None);
+        assert_eq!(
+            p_after.selected_files,
+            ["tests/test_direct_version.py", "tests/test_meta.py"],
+            "literal metadata case {label} must select test_meta.py on VERSION edit"
+        );
+        let key_before = p_before
+            .cache_keys
+            .iter()
+            .find(|k| k.nodeid == "tests/test_meta.py::test_m")
+            .unwrap();
+        let key_after = p_after
+            .cache_keys
+            .iter()
+            .find(|k| k.nodeid == "tests/test_meta.py::test_m")
+            .unwrap();
+        assert_ne!(
+            key_before.cache_key, key_after.cache_key,
+            "literal metadata case {label} must rotate CAS cache key on VERSION edit"
+        );
+        let verified = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: "tests/test_meta.py::test_m".to_owned(),
+                file_path: "tests/test_meta.py".to_owned(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(
+            &base,
+            Some(&verified),
+            pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&base)),
+        );
+        assert!(
+            !g.py_files["tests/test_meta.py"].uses_unresolvable_asset_io,
+            "literal metadata case {label} should resolve exact path without uses_unresolvable_asset_io"
+        );
+        let idx = g
+            .tests
+            .iter()
+            .position(|t| t.nodeid == "tests/test_meta.py::test_m")
+            .unwrap();
+        assert_eq!(
+            g.test_safety[idx],
+            CacheSafety::DeterministicCacheable,
+            "literal metadata case {label} should remain DeterministicCacheable under verified trace"
+        );
+    }
+
+    let dynamic_cases: &[(&str, &str, &str)] = &[
+        (
+            "param_getattr_stat_dynamic_path",
+            "import os\ndef size(fs, path):\n    return getattr(fs, 'stat')(path).st_size\ndef test_m():\n    assert size(os, 'VERSION') > 0\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "param_getattr_stat_dir_fd",
+            "import os\ndef size(fs, fd):\n    return getattr(fs, 'stat')('VERSION', dir_fd=fd).st_size\ndef test_m():\n    assert callable(size)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "param_getattr_stat_zero_arg_opaque",
+            "def size(p):\n    return getattr(p, 'stat')().st_size\ndef test_m():\n    assert callable(size)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "param_getattr_stat_escaped_local",
+            "import os\ndef size(fs):\n    fn = getattr(fs, 'stat')\n    return fn('VERSION').st_size\ndef test_m():\n    assert size(os) > 0\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "param_getattr_exists_dynamic_arg",
+            "def check(p, name):\n    return getattr(p, 'exists')(name)\ndef test_m():\n    assert callable(check)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "known_os_path_exists_escaped",
+            "import os.path\ndef test_m():\n    return getattr(os.path, 'exists')\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "param_getattr_samefile_one_dynamic",
+            "def check(p, other):\n    return getattr(p, 'samefile')('VERSION', other)\ndef test_m():\n    assert callable(check)\n",
+            "call:reflect.fs.samefile",
+        ),
+        (
+            "operator_attrgetter_stat",
+            "import operator\ndef test_m():\n    return operator.attrgetter('stat')\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "operator_methodcaller_stat",
+            "import operator\ndef test_m():\n    return operator.methodcaller('stat', 'VERSION')\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "operator_methodcaller_exists_with_arg",
+            "import operator\ndef test_m():\n    return operator.methodcaller('exists', 'VERSION')\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "inspect_getattr_static_stat",
+            "import inspect\ndef probe(fs):\n    return inspect.getattr_static(fs, 'stat')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "dunder_getattribute_stat",
+            "def probe(fs):\n    return fs.__getattribute__('stat')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "object_dunder_getattribute_stat",
+            "def probe(fs):\n    return object.__getattribute__(fs, 'stat')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "vars_subscript_stat",
+            "def probe(fs):\n    return vars(fs)['stat']\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "dunder_dict_subscript_stat",
+            "def probe(fs):\n    return fs.__dict__['stat']\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "vars_get_lstat",
+            "def probe(fs):\n    return vars(fs).get('lstat')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.lstat",
+        ),
+        // #1: reflected `exists` across 2-arg getattr, 0-arg call, operator, getattr_static,
+        // __getattribute__, and namespace dict lookups (only uncalled 3-arg getattr stays clean).
+        (
+            "param_getattr_two_arg_exists_escaped",
+            "import os\ndef check(fs):\n    fn = getattr(fs.path, 'exists')\n    return fn('VERSION')\ndef test_m():\n    assert check(os)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "param_getattr_exists_zero_arg_opaque",
+            "def check(p):\n    return getattr(p, 'exists')()\ndef test_m():\n    assert callable(check)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "param_getattr_three_arg_exists_called_zero_arg",
+            "def check(p):\n    return getattr(p, 'exists', None)()\ndef test_m():\n    assert callable(check)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "known_os_path_exists_three_arg_escaped",
+            "import os.path\ndef test_m():\n    return getattr(os.path, 'exists', None)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "operator_attrgetter_exists",
+            "import operator\ndef test_m():\n    return operator.attrgetter('exists')\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "operator_attrgetter_path_exists",
+            "import operator\ndef test_m():\n    return operator.attrgetter('path.exists')\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "operator_methodcaller_exists_zero_arg",
+            "import operator\ndef test_m():\n    return operator.methodcaller('exists')\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "inspect_getattr_static_exists",
+            "import inspect\ndef probe(p):\n    return inspect.getattr_static(p, 'exists')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "inspect_getattr_static_kw_attr_stat",
+            "import inspect\ndef probe(fs):\n    return inspect.getattr_static(fs, attr='stat')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "dunder_getattribute_exists",
+            "def probe(p):\n    return p.__getattribute__('exists')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "vars_subscript_exists",
+            "def probe(p):\n    return vars(p)['exists']\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "dunder_dict_subscript_exists",
+            "def probe(p):\n    return p.__dict__['exists']\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "vars_get_exists",
+            "def probe(p):\n    return vars(p).get('exists')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.exists",
+        ),
+        // #2: uncalled and aliased globals()/locals()/vars() metadata lookups emit call:reflect.fs.*
+        (
+            "globals_uncalled_stat",
+            "from os import stat\ndef test_m():\n    fn = globals()['stat']\n    assert callable(fn)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "globals_aliased_stat_dynamic_call",
+            "from os import stat as st\ndef probe(path):\n    return globals()['st'](path)\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "locals_aliased_stat_uncalled",
+            "def test_m():\n    from os import stat as st\n    fn = locals()['st']\n    assert callable(fn)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "vars_zero_arg_aliased_exists_uncalled",
+            "def test_m():\n    from os.path import exists as ex\n    fn = vars()['ex']\n    assert callable(fn)\n",
+            "call:reflect.fs.exists",
+        ),
+        (
+            "globals_os_path_exists_dynamic_call",
+            "from os.path import exists\ndef probe(path):\n    return globals()['exists'](path)\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.exists",
+        ),
+        // #3: unbound / aliased Cls.__getattribute__(fs, 'stat') 2-arg indexing
+        (
+            "module_type_dunder_getattribute_stat",
+            "import types\ndef probe(fs):\n    return types.ModuleType.__getattribute__(fs, 'stat')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "aliased_object_dunder_getattribute_stat",
+            "from builtins import object as O\ndef probe(fs):\n    return O.__getattribute__(fs, 'stat')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        (
+            "assigned_object_dunder_getattribute_stat",
+            "ga = object.__getattribute__\ndef probe(fs):\n    return ga(fs, 'stat')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.stat",
+        ),
+        // #4: unaudited / unsubscribed fs readers (disk_usage, which, iglob, glob)
+        (
+            "param_getattr_disk_usage_dynamic",
+            "def probe(s, path):\n    return getattr(s, 'disk_usage')(path)\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.disk_usage",
+        ),
+        (
+            "param_getattr_disk_usage_literal_still_tainted",
+            "def probe(s):\n    return getattr(s, 'disk_usage')('VERSION')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.disk_usage",
+        ),
+        (
+            "param_getattr_which_literal",
+            "def probe(s):\n    return getattr(s, 'which')('git')\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.which",
+        ),
+        (
+            "globals_aliased_which_uncalled",
+            "from shutil import which as w\ndef test_m():\n    fn = globals()['w']\n    assert callable(fn)\n",
+            "call:reflect.fs.which",
+        ),
+        (
+            "param_getattr_iglob_dynamic",
+            "def probe(g, pat):\n    return list(getattr(g, 'iglob')(pat))\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.iglob",
+        ),
+        (
+            "param_getattr_glob_dynamic",
+            "def probe(g, pat):\n    return getattr(g, 'glob')(pat)\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.glob",
+        ),
+        (
+            "param_getattr_glob_literal_opaque_receiver",
+            "def probe(g):\n    return list(getattr(g, 'glob')('VERSION'))\ndef test_m():\n    assert callable(probe)\n",
+            "call:reflect.fs.glob",
+        ),
+        (
+            "known_glob_wildcard_fails_closed",
+            "import glob\ndef test_m():\n    return getattr(glob, 'glob')('*.txt')\n",
+            "call:reflect.fs.glob",
+        ),
+        (
+            "known_iglob_root_dir_fails_closed",
+            "import glob\ndef test_m():\n    return list(getattr(glob, 'iglob')('VERSION', root_dir='sub'))\n",
+            "call:reflect.fs.iglob",
+        ),
+    ];
+
+    for (label, src, expected_taint) in dynamic_cases {
+        let mut base = InMemoryTree::default();
+        base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        base.insert("VERSION", b"1\n".to_vec());
+        base.insert(
+            "tests/test_direct_version.py",
+            b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+        );
+        base.insert("tests/test_meta.py", src.as_bytes().to_vec());
+        let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&base));
+        let verified = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: "tests/test_meta.py::test_m".to_owned(),
+                file_path: "tests/test_meta.py".to_owned(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&base, Some(&verified), cfg);
+        assert!(
+            g.py_files["tests/test_meta.py"].uses_unresolvable_asset_io,
+            "dynamic metadata case {label} must set uses_unresolvable_asset_io"
+        );
+        let idx = g
+            .tests
+            .iter()
+            .position(|t| t.nodeid == "tests/test_meta.py::test_m")
+            .unwrap();
+        assert!(
+            matches!(
+                &g.test_safety[idx],
+                CacheSafety::TaintedAlwaysRun { reasons } if reasons.iter().any(|r| r == expected_taint)
+            ),
+            "dynamic metadata case {label} must retain {expected_taint} under verified trace, got {:?}",
+            g.test_safety[idx]
+        );
+        let mut cand = base.clone();
+        cand.insert("VERSION", b"2\n".to_vec());
+        let p = plan(&base, &cand, ConfidenceTier::StrictImpacted, None);
+        assert_eq!(
+            p.selected_files,
+            ["tests/test_direct_version.py", "tests/test_meta.py"],
+            "dynamic metadata case {label} must select test_meta.py on VERSION edit"
+        );
+    }
+
+    // Benign 3-arg `getattr(blob, 'exists', None)` optional-method check (no path arg, unknown
+    // receiver) stays clean for both TIA and verified CAS.
+    let mut benign = InMemoryTree::default();
+    benign.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    benign.insert("VERSION", b"1\n".to_vec());
+    benign.insert(
+        "tests/test_direct_version.py",
+        b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+    );
+    benign.insert(
+        "tests/test_blob_exists.py",
+        b"class Blob:\n    def exists(self):\n        return True\ndef test_b():\n    fn = getattr(Blob(), 'exists', None)\n    assert callable(fn) and fn()\n".to_vec(),
+    );
+    let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&benign));
+    let verified = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        schema_version: 2,
+        python_version: "3.12".to_owned(),
+        monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+        tests: vec![DynamicTestTrace {
+            nodeid: "tests/test_blob_exists.py::test_b".to_owned(),
+            file_path: "tests/test_blob_exists.py".to_owned(),
+            outcome: "passed".to_owned(),
+            ..DynamicTestTrace::default()
+        }],
+        ..DynamicTraceFile::default()
+    });
+    let g_benign = pyrn_core::DependencyGraph::build(&benign, Some(&verified), cfg);
+    assert!(!g_benign.py_files["tests/test_blob_exists.py"].uses_unresolvable_asset_io);
+    let b_idx = g_benign
+        .tests
+        .iter()
+        .position(|t| t.nodeid == "tests/test_blob_exists.py::test_b")
+        .unwrap();
+    assert_eq!(
+        g_benign.test_safety[b_idx],
+        CacheSafety::DeterministicCacheable
+    );
+    let mut benign_cand = benign.clone();
+    benign_cand.insert("VERSION", b"2\n".to_vec());
+    assert_eq!(
+        plan(&benign, &benign_cand, ConfidenceTier::StrictImpacted, None).selected_files,
+        ["tests/test_direct_version.py"]
+    );
+}
