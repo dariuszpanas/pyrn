@@ -13445,6 +13445,7 @@ fn is_unaudited_fs_metadata_attr(attr: &str) -> bool {
             | "which"
             | "glob"
             | "iglob"
+            | "rglob"
             | "resolve"
             | "cmp"
             | "cmpfiles"

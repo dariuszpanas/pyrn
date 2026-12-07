@@ -4141,6 +4141,11 @@ fn reflected_stat_and_metadata_readers_preserve_tia_and_cas_invalidation() {
             "import glob\ndef test_m():\n    return list(getattr(glob, 'iglob')('VERSION', root_dir='sub'))\n",
             "call:reflect.fs.iglob",
         ),
+        (
+            "known_path_rglob_fails_closed",
+            "from pathlib import Path\ndef test_m():\n    return list(getattr(Path('sub'), 'rglob')('*'))\n",
+            "call:reflect.fs.rglob",
+        ),
     ];
 
     for (label, src, expected_taint) in dynamic_cases {
