@@ -7439,6 +7439,7 @@ impl ExtractCtx<'_> {
                 self.uses_unresolved_namespace = true;
                 self.dynamic_import_reasons
                     .insert(format!("reflected_io:namespace.{key}"));
+                self.push_namespace_key_metadata_taints(key, taints);
             }
             if !is_resolved_direct_io
                 && self.expr_bases_push_reflective_taints(key, true, true, taints)
@@ -7513,6 +7514,7 @@ impl ExtractCtx<'_> {
                     self.apply_literal_getattr_effects(
                         &call_args[0],
                         attr_name,
+                        call_args.len() == 3,
                         is_resolved_direct_io,
                         taints,
                     );
@@ -7528,6 +7530,7 @@ impl ExtractCtx<'_> {
                         self.apply_literal_getattr_effects(
                             &call_args[0],
                             attr_name,
+                            call_args.len() == 3,
                             is_resolved_direct_io,
                             taints,
                         );
@@ -7575,7 +7578,8 @@ impl ExtractCtx<'_> {
                                     is_unambiguous_reflected_io_attr(seg)
                                         || matches!(
                                             seg,
-                                            "read_text"
+                                            "exists"
+                                                | "read_text"
                                                 | "read_binary"
                                                 | "__dict__"
                                                 | "__getattribute__"
@@ -7590,6 +7594,12 @@ impl ExtractCtx<'_> {
                                         Self::push_taint_unique(
                                             taints,
                                             "call:reflect.builtins".to_owned(),
+                                        );
+                                    }
+                                    if is_unaudited_fs_metadata_attr(seg) || seg == "exists" {
+                                        Self::push_taint_unique(
+                                            taints,
+                                            format!("call:reflect.fs.{seg}"),
                                         );
                                     }
                                     if is_unaudited_exec_attr(seg) {
@@ -7615,12 +7625,21 @@ impl ExtractCtx<'_> {
                             if is_unambiguous_reflected_io_attr(s)
                                 || matches!(
                                     s,
-                                    "read_text" | "read_binary" | "__dict__" | "__getattribute__"
+                                    "exists"
+                                        | "read_text"
+                                        | "read_binary"
+                                        | "__dict__"
+                                        | "__getattribute__"
                                 )
+                                || (s == "walk"
+                                    && (call_args.len() > 1 || !call_keywords.is_empty()))
                             {
                                 self.uses_unresolvable_asset_io = true;
                                 self.dynamic_import_reasons
                                     .insert("reflected_io:methodcaller".to_owned());
+                            }
+                            if is_unaudited_fs_metadata_attr(s) || s == "exists" {
+                                Self::push_taint_unique(taints, format!("call:reflect.fs.{s}"));
                             }
                             if matches!(s, "__builtins__" | "f_builtins") {
                                 Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
@@ -7652,6 +7671,32 @@ impl ExtractCtx<'_> {
                                     &raw,
                                     false,
                                     include_builtins,
+                                    taints,
+                                );
+                            }
+                            let lit_refl_attr = match refl_kind {
+                                "inspect.getattr_static" => call_args
+                                    .get(1)
+                                    .or_else(|| {
+                                        call_keywords
+                                            .iter()
+                                            .find(|kw| kw.arg.as_deref() == Some("attr"))
+                                            .map(|kw| &kw.value)
+                                    })
+                                    .and_then(expr_as_str),
+                                "object.__getattribute__" => if call_args.len() >= 2 {
+                                    call_args.get(1)
+                                } else {
+                                    call_args.first()
+                                }
+                                .and_then(expr_as_str),
+                                _ => None,
+                            };
+                            if let Some(attr) = lit_refl_attr {
+                                self.record_reflected_literal_io_or_metadata_attr(
+                                    short,
+                                    attr,
+                                    call_io_mod_arg.is_some(),
                                     taints,
                                 );
                             }
@@ -7687,8 +7732,8 @@ impl ExtractCtx<'_> {
                     && self.is_builtin_getattr_callee(&inner.func)
                 {
                     if let Some((inner_base, attr_name)) = self.extract_literal_getattr_any(inner) {
-                        resolved_reflected_io_callee =
-                            self.extract_reflected_getattr_io_call(inner_base, attr_name, call);
+                        resolved_reflected_io_callee = self
+                            .extract_reflected_getattr_io_call(inner_base, attr_name, call, taints);
                     } else {
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
@@ -7745,6 +7790,7 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
                             .insert(format!("reflected_io:namespace.{ns_key}(<dynamic>)"));
+                        self.push_namespace_key_metadata_taints(ns_key, taints);
                     }
                 } else if let Some(kind) = self.dynamic_reflective_lookup_kind(call.func.as_ref()) {
                     // Immediate call of a dynamic lookup such as `vars(m)[k](path)`,
@@ -7928,6 +7974,19 @@ impl ExtractCtx<'_> {
                             Self::push_taint_unique(taints, format!("network:{expanded}"));
                         }
                     }
+                }
+                if let Expr::Attribute(attr_fn) = unwrap_named_expr(call.func.as_ref())
+                    && matches!(attr_fn.attr.as_str(), "get" | "pop" | "setdefault")
+                    && self.is_reflective_namespace_dict_expr(&attr_fn.value)
+                    && let Some(key) = call_args.first().and_then(expr_as_str)
+                {
+                    let known_io_recv = self.reflective_dict_has_io_module_receiver(&attr_fn.value);
+                    self.record_reflected_literal_io_or_metadata_attr(
+                        attr_fn.attr.as_str(),
+                        key,
+                        known_io_recv,
+                        taints,
+                    );
                 }
                 if let Expr::Attribute(attr_fn) = unwrap_named_expr(call.func.as_ref())
                     && matches!(attr_fn.attr.as_str(), "append" | "insert" | "setdefault")
@@ -8157,6 +8216,17 @@ impl ExtractCtx<'_> {
                     self.uses_unresolvable_dynamic_import = true;
                     self.dynamic_import_reasons
                         .insert(format!("{canon_mod}.__dict__"));
+                }
+                if self.is_reflective_namespace_dict_expr(&sub.value)
+                    && let Some(key) = expr_as_str(&sub.slice)
+                {
+                    let known_io_recv = self.reflective_dict_has_io_module_receiver(&sub.value);
+                    self.record_reflected_literal_io_or_metadata_attr(
+                        "dict_subscript",
+                        key,
+                        known_io_recv,
+                        taints,
+                    );
                 }
                 self.visit_expr(&sub.value, taints);
                 self.visit_expr(&sub.slice, taints);
@@ -8567,6 +8637,46 @@ impl ExtractCtx<'_> {
                     }
                 }
             }
+        }
+    }
+
+    fn reflective_dict_has_io_module_receiver(&self, dict_expr: &Expr) -> bool {
+        match unwrap_named_expr(dict_expr) {
+            Expr::Attribute(a) if a.attr.as_str() == "__dict__" => dotted_expr_name(&a.value)
+                .and_then(|raw| self.expr_bases_first_io_module(&raw))
+                .is_some(),
+            Expr::Call(c)
+                if self.resolve_sys_reflective_callee(&c.func) == Some("builtins.vars") =>
+            {
+                c.arguments
+                    .args
+                    .first()
+                    .and_then(dotted_expr_name)
+                    .and_then(|raw| self.expr_bases_first_io_module(&raw))
+                    .is_some()
+            }
+            _ => false,
+        }
+    }
+
+    fn record_reflected_literal_io_or_metadata_attr(
+        &mut self,
+        source_label: &str,
+        attr: &str,
+        known_io_receiver: bool,
+        taints: &mut Vec<String>,
+    ) {
+        if is_unambiguous_reflected_io_attr(attr)
+            || matches!(attr, "exists" | "read_text" | "read_binary")
+            || (known_io_receiver && attr == "walk")
+        {
+            self.uses_unresolvable_asset_io = true;
+            self.uses_unresolved_namespace = true;
+            self.dynamic_import_reasons
+                .insert(format!("reflected_io:{source_label}.{attr}"));
+        }
+        if is_unaudited_fs_metadata_attr(attr) || attr == "exists" {
+            Self::push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
         }
     }
 
@@ -9030,13 +9140,27 @@ impl ExtractCtx<'_> {
 
     fn namespace_key_is_io_reader(&self, key: &str) -> bool {
         is_unambiguous_reflected_io_attr(key)
-            || matches!(key, "read_text" | "read_binary")
+            || matches!(key, "exists" | "read_text" | "read_binary")
             || self.expand_literal_getattr_bases(key).iter().any(|cand| {
                 is_io_asset_module(cand)
                     || cand
                         .rsplit_once('.')
                         .is_some_and(|(m, a)| is_known_io_module_attr(m, a))
             })
+    }
+
+    fn push_namespace_key_metadata_taints(&self, key: &str, taints: &mut Vec<String>) {
+        if is_unaudited_fs_metadata_attr(key) || key == "exists" {
+            Self::push_taint_unique(taints, format!("call:reflect.fs.{key}"));
+        }
+        for cand in self.expand_literal_getattr_bases(key) {
+            if let Some((m, attr)) = cand.rsplit_once('.')
+                && is_io_asset_module(m)
+                && (is_unaudited_fs_metadata_attr(attr) || attr == "exists")
+            {
+                Self::push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
+            }
+        }
     }
 
     fn extract_literal_path_receiver(
@@ -9107,6 +9231,7 @@ impl ExtractCtx<'_> {
         inner_base: &Expr,
         attr_name: &str,
         outer_call: &ast::ExprCall,
+        taints: &mut Vec<String>,
     ) -> bool {
         let cand_bases = dotted_expr_name(inner_base)
             .map(|raw| self.expand_literal_getattr_bases(&raw))
@@ -9121,8 +9246,15 @@ impl ExtractCtx<'_> {
             attr_name,
             "open_text" | "open_binary" | "read_text" | "read_binary" | "get_data"
         );
+        let is_soft_fs_attr = attr_name == "walk";
         let is_soft_io_method = matches!(attr_name, "read" | "connect" | "Config");
-        if !known_mod_io && !is_unambiguous && !is_read_resource_attr && !is_soft_io_method {
+        if !known_mod_io
+            && !is_unambiguous
+            && !is_read_resource_attr
+            && attr_name != "exists"
+            && !is_soft_fs_attr
+            && !is_soft_io_method
+        {
             return false;
         }
 
@@ -9159,35 +9291,95 @@ impl ExtractCtx<'_> {
             }
         }
 
-        // `getattr(Path("VERSION"), "open")("r")` / `getattr(ROOT / "VERSION", "open")(mode="r")`
-        // / `getattr(Path("VERSION"), "read_text")()`: `Path.open()` and `Path.read_text()` carry
-        // their path on the receiver expression, not `outer_call`'s mode/encoding args.
+        // `getattr(Path("VERSION"), "open")("r")` / `getattr(ROOT / "VERSION", "stat")()` /
+        // `getattr(Path("VERSION"), "read_bytes")()` / `getattr(Path("A"), "samefile")("B")`:
+        // `Path` instance methods carry their path on the receiver expression rather than as
+        // `outer_call`'s first argument.
         let has_path_or_resource_kwarg = outer_call.arguments.keywords.iter().any(|kw| {
             matches!(
                 kw.arg.as_deref(),
-                Some("file" | "filename" | "files" | "path" | "package" | "resource")
+                Some(
+                    "file"
+                        | "filename"
+                        | "files"
+                        | "path"
+                        | "pathname"
+                        | "top"
+                        | "f1"
+                        | "f2"
+                        | "package"
+                        | "resource"
+                )
             )
         });
-        if !matched
-            && matches!(attr_name, "open" | "read_text")
+        let has_dir_fd = outer_call
+            .arguments
+            .keywords
+            .iter()
+            .any(|kw| kw.arg.as_deref() == Some("dir_fd"));
+        let has_unpack = outer_call
+            .arguments
+            .args
+            .iter()
+            .any(|a| matches!(a, Expr::Starred(_)))
+            || outer_call
+                .arguments
+                .keywords
+                .iter()
+                .any(|kw| kw.arg.is_none());
+        let is_known_io_mod_recv = cand_bases.iter().any(|b| is_io_asset_module(b));
+        if (!matched || !all_literal)
+            && !has_dir_fd
+            && !has_unpack
+            && !is_known_io_mod_recv
             && !has_path_or_resource_kwarg
-            && !cand_bases.iter().any(|b| is_io_asset_module(b))
         {
-            let mut probe = BTreeSet::new();
-            if self.extract_literal_path_receiver(inner_base, &mut probe) {
-                self.asset_path_refs.extend(probe);
-                matched = true;
-                all_literal = true;
+            if is_receiver_path_io_attr(attr_name)
+                && (outer_call.arguments.args.is_empty() || attr_name == "open")
+            {
+                let mut probe = BTreeSet::new();
+                if self.extract_literal_path_receiver(inner_base, &mut probe) {
+                    self.asset_path_refs.extend(probe);
+                    matched = true;
+                    all_literal = true;
+                }
+            } else if attr_name == "samefile"
+                && outer_call.arguments.args.len() == 1
+                && outer_call.arguments.keywords.is_empty()
+            {
+                let mut probe = BTreeSet::new();
+                if self.extract_literal_path_receiver(inner_base, &mut probe)
+                    && collect_io_path_arg(&outer_call.arguments.args[0], &mut probe)
+                {
+                    self.asset_path_refs.extend(probe);
+                    matched = true;
+                    all_literal = true;
+                }
             }
+        }
+
+        if matches!(attr_name, "glob" | "iglob" | "rglob") && !known_mod_io {
+            all_literal = false;
         }
 
         if matched && all_literal {
             true
         } else {
-            if known_mod_io || is_unambiguous || is_read_resource_attr {
+            let has_explicit_path_arg =
+                !outer_call.arguments.args.is_empty() || has_path_or_resource_kwarg || has_unpack;
+            let must_fail_closed = known_mod_io
+                || is_unambiguous
+                || is_read_resource_attr
+                || attr_name == "exists"
+                || (is_soft_fs_attr && has_explicit_path_arg);
+            if must_fail_closed {
                 self.uses_unresolvable_asset_io = true;
+                self.uses_unresolved_namespace = true;
                 self.dynamic_import_reasons
                     .insert(format!("reflected_io:getattr.{attr_name}(<dynamic>)"));
+                if is_unaudited_fs_metadata_attr(attr_name) || attr_name == "exists" {
+                    Self::push_taint_unique(taints, format!("call:reflect.fs.{attr_name}"));
+                }
             }
             false
         }
@@ -9300,6 +9492,7 @@ impl ExtractCtx<'_> {
         &mut self,
         base_expr: &Expr,
         attr_name: &str,
+        has_default: bool,
         is_resolved_direct_io: bool,
         taints: &mut Vec<String>,
     ) {
@@ -9354,17 +9547,23 @@ impl ExtractCtx<'_> {
                 .insert(format!("reflected_io:{attr_name}"));
             Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
         }
+        let known_mod_io = cand_bases
+            .iter()
+            .any(|b| is_known_io_module_attr(b, attr_name));
+        let reflect_exists = attr_name == "exists" && (known_mod_io || !has_default);
         if !is_resolved_direct_io
             && (is_unambiguous_reflected_io_attr(attr_name)
                 || matches!(attr_name, "read_text" | "read_binary")
-                || cand_bases
-                    .iter()
-                    .any(|b| is_known_io_module_attr(b, attr_name)))
+                || known_mod_io
+                || reflect_exists)
         {
             self.uses_unresolvable_asset_io = true;
             self.uses_unresolved_namespace = true;
             self.dynamic_import_reasons
                 .insert(format!("reflected_io:getattr.{attr_name}"));
+            if is_unaudited_fs_metadata_attr(attr_name) || reflect_exists {
+                Self::push_taint_unique(taints, format!("call:reflect.fs.{attr_name}"));
+            }
         }
         if is_checkout_location_attr(attr_name) {
             push_checkout_loc_tag(taints);
@@ -10250,57 +10449,131 @@ fn is_io_asset_module(mod_name: &str) -> bool {
     )
 }
 
-fn is_unambiguous_reflected_io_attr(attr: &str) -> bool {
+fn is_unaudited_fs_metadata_attr(attr: &str) -> bool {
+    // Filesystem metadata / stat / path-probe attributes that emit NO subscribed PEP 578 audit
+    // event in CPython (including `shutil.{disk_usage,which}` and `glob.{glob,iglob}`, whose
+    // non-wildcard path probes emit only unsubscribed `glob.glob` / `glob.glob/2`). When reflected
+    // without statically resolved literal path arguments, these retain a non-cleared
+    // `call:reflect.fs.<attr>` CAS taint alongside `uses_unresolvable_asset_io`.
+    matches!(
+        attr,
+        "stat"
+            | "lstat"
+            | "access"
+            | "lexists"
+            | "isfile"
+            | "isdir"
+            | "islink"
+            | "ismount"
+            | "isjunction"
+            | "is_file"
+            | "is_dir"
+            | "is_symlink"
+            | "is_junction"
+            | "is_mount"
+            | "is_fifo"
+            | "is_socket"
+            | "is_block_device"
+            | "is_char_device"
+            | "getsize"
+            | "getmtime"
+            | "getatime"
+            | "getctime"
+            | "samefile"
+            | "sameopenfile"
+            | "realpath"
+            | "abspath"
+            | "readlink"
+            | "fwalk"
+            | "statvfs"
+            | "pathconf"
+            | "listxattr"
+            | "getxattr"
+            | "owner"
+            | "group"
+            | "disk_usage"
+            | "which"
+            | "glob"
+            | "iglob"
+    )
+}
+
+fn is_receiver_path_io_attr(attr: &str) -> bool {
     matches!(
         attr,
         "open"
-            | "open_code"
-            | "FileIO"
-            | "FileInput"
-            | "open_resource"
-            | "open_instance_resource"
-            | "from_pyfile"
-            | "from_file"
-            | "from_toml"
-            | "from_json"
-            | "render_template"
-            | "get_template"
-            | "send_file"
-            | "send_from_directory"
-            | "read_file"
-            | "read_files"
-            | "fileConfig"
-            | "dotenv_values"
-            | "load_dotenv"
-            | "find_dotenv"
-            | "joinpath"
-            | "with_name"
-            | "listdir"
-            | "scandir"
-            | "iglob"
+            | "read_text"
+            | "read_bytes"
+            | "stat"
             | "lstat"
-            | "copyfile"
-            | "copy2"
-            | "isfile"
-            | "isdir"
-            | "abspath"
-            | "realpath"
-            | "Path"
-            | "PurePath"
-            | "PurePosixPath"
-            | "PureWindowsPath"
-            | "PosixPath"
-            | "WindowsPath"
-            | "CDLL"
-            | "PyDLL"
-            | "WinDLL"
-            | "OleDLL"
-            | "LoadLibrary"
-            | "dlopen"
-            | "get_data"
-            | "open_text"
-            | "open_binary"
+            | "exists"
+            | "is_file"
+            | "is_dir"
+            | "is_symlink"
+            | "is_junction"
+            | "is_mount"
+            | "is_fifo"
+            | "is_socket"
+            | "is_block_device"
+            | "is_char_device"
+            | "readlink"
+            | "statvfs"
+            | "owner"
+            | "group"
+            | "iterdir"
     )
+}
+
+fn is_unambiguous_reflected_io_attr(attr: &str) -> bool {
+    is_unaudited_fs_metadata_attr(attr)
+        || matches!(
+            attr,
+            "open"
+                | "open_code"
+                | "FileIO"
+                | "FileInput"
+                | "open_resource"
+                | "open_instance_resource"
+                | "from_pyfile"
+                | "from_file"
+                | "from_toml"
+                | "from_json"
+                | "render_template"
+                | "get_template"
+                | "send_file"
+                | "send_from_directory"
+                | "read_file"
+                | "read_files"
+                | "read_bytes"
+                | "fileConfig"
+                | "dotenv_values"
+                | "load_dotenv"
+                | "find_dotenv"
+                | "joinpath"
+                | "with_name"
+                | "listdir"
+                | "scandir"
+                | "rglob"
+                | "iterdir"
+                | "copyfile"
+                | "copy2"
+                | "copytree"
+                | "Path"
+                | "PurePath"
+                | "PurePosixPath"
+                | "PureWindowsPath"
+                | "PosixPath"
+                | "WindowsPath"
+                | "CDLL"
+                | "PyDLL"
+                | "WinDLL"
+                | "OleDLL"
+                | "LoadLibrary"
+                | "dlopen"
+                | "get_data"
+                | "open_text"
+                | "open_binary"
+        )
 }
 
 fn is_known_io_module_attr(base: &str, attr: &str) -> bool {
@@ -10310,16 +10583,40 @@ fn is_known_io_module_attr(base: &str, attr: &str) -> bool {
             | ("builtins", "open")
             | ("codecs" | "_codecs", "open")
             | (
-                "os",
-                "open" | "stat" | "lstat" | "listdir" | "scandir" | "walk" | "path"
-            )
-            | (
-                "posix" | "nt",
-                "open" | "stat" | "lstat" | "listdir" | "scandir"
+                "os" | "posix" | "nt",
+                "open"
+                    | "stat"
+                    | "lstat"
+                    | "access"
+                    | "readlink"
+                    | "listdir"
+                    | "scandir"
+                    | "walk"
+                    | "fwalk"
+                    | "statvfs"
+                    | "pathconf"
+                    | "listxattr"
+                    | "getxattr"
+                    | "path"
             )
             | (
                 "os.path" | "posixpath" | "ntpath",
-                "join" | "exists" | "isfile" | "isdir" | "abspath" | "realpath"
+                "join"
+                    | "exists"
+                    | "lexists"
+                    | "isfile"
+                    | "isdir"
+                    | "islink"
+                    | "ismount"
+                    | "isjunction"
+                    | "getsize"
+                    | "getmtime"
+                    | "getatime"
+                    | "getctime"
+                    | "samefile"
+                    | "sameopenfile"
+                    | "abspath"
+                    | "realpath"
             )
             | (
                 "pathlib",
@@ -10331,7 +10628,10 @@ fn is_known_io_module_attr(base: &str, attr: &str) -> bool {
                     | "WindowsPath"
             )
             | ("fileinput", "input" | "FileInput")
-            | ("shutil", "copy" | "copyfile" | "copy2")
+            | (
+                "shutil",
+                "copy" | "copyfile" | "copy2" | "copytree" | "disk_usage" | "which"
+            )
             | ("glob", "glob" | "iglob")
             | ("sqlite3", "connect")
             | (
@@ -10495,6 +10795,27 @@ fn extract_io_call_asset_paths_status(
         return (true, false);
     }
 
+    if matches!(
+        callee,
+        "os.path.samefile" | "posixpath.samefile" | "ntpath.samefile" | "samefile"
+    ) {
+        let f1 = call_args.first().or_else(|| {
+            call_keywords
+                .iter()
+                .find(|kw| kw.arg.as_deref() == Some("f1"))
+                .map(|kw| &kw.value)
+        });
+        let f2 = call_args.get(1).or_else(|| {
+            call_keywords
+                .iter()
+                .find(|kw| kw.arg.as_deref() == Some("f2"))
+                .map(|kw| &kw.value)
+        });
+        let ok1 = f1.is_some_and(|e| collect_io_path_arg(e, out));
+        let ok2 = f2.is_some_and(|e| collect_io_path_arg(e, out));
+        return (true, !has_unpack && ok1 && ok2);
+    }
+
     // 3. Single-path IO / config / template / DB calls (including extensionless root files like
     //    `open("VERSION")`, `from_pyfile("flask_settings.cfg")`, `render_template("index.html")`).
     let single_path_kwarg: Option<&[&str]> = if matches!(
@@ -10579,63 +10900,151 @@ fn extract_io_call_asset_paths_status(
     } else if matches!(
         callee,
         "os.path.exists"
+            | "os.path.lexists"
             | "os.path.isfile"
             | "os.path.isdir"
+            | "os.path.islink"
+            | "os.path.ismount"
+            | "os.path.isjunction"
+            | "os.path.getsize"
+            | "os.path.getmtime"
+            | "os.path.getatime"
+            | "os.path.getctime"
             | "os.path.abspath"
             | "os.path.realpath"
             | "posixpath.exists"
+            | "posixpath.lexists"
             | "posixpath.isfile"
             | "posixpath.isdir"
+            | "posixpath.islink"
+            | "posixpath.ismount"
+            | "posixpath.isjunction"
+            | "posixpath.getsize"
+            | "posixpath.getmtime"
+            | "posixpath.getatime"
+            | "posixpath.getctime"
             | "posixpath.abspath"
             | "posixpath.realpath"
             | "ntpath.exists"
+            | "ntpath.lexists"
             | "ntpath.isfile"
             | "ntpath.isdir"
+            | "ntpath.islink"
+            | "ntpath.ismount"
+            | "ntpath.isjunction"
+            | "ntpath.getsize"
+            | "ntpath.getmtime"
+            | "ntpath.getatime"
+            | "ntpath.getctime"
             | "ntpath.abspath"
             | "ntpath.realpath"
             | "os.stat"
             | "os.lstat"
+            | "os.access"
+            | "os.readlink"
             | "os.listdir"
             | "os.scandir"
             | "os.walk"
+            | "os.fwalk"
+            | "os.statvfs"
+            | "os.pathconf"
+            | "os.listxattr"
+            | "os.getxattr"
             | "posix.stat"
             | "posix.lstat"
+            | "posix.access"
+            | "posix.readlink"
             | "posix.listdir"
             | "posix.scandir"
+            | "posix.walk"
+            | "posix.fwalk"
+            | "posix.statvfs"
+            | "posix.pathconf"
+            | "posix.listxattr"
+            | "posix.getxattr"
             | "nt.stat"
             | "nt.lstat"
+            | "nt.access"
+            | "nt.readlink"
             | "nt.listdir"
             | "nt.scandir"
+            | "nt.walk"
+            | "nt.fwalk"
+            | "nt.statvfs"
+            | "nt.pathconf"
+            | "nt.listxattr"
+            | "nt.getxattr"
             | "glob.glob"
             | "glob.iglob"
             | "shutil.copy"
             | "shutil.copyfile"
             | "shutil.copy2"
+            | "shutil.copytree"
+            | "shutil.disk_usage"
             | "listdir"
             | "scandir"
+            | "walk"
+            | "fwalk"
+            | "glob"
             | "iglob"
+            | "stat"
             | "lstat"
+            | "access"
+            | "readlink"
+            | "statvfs"
+            | "pathconf"
+            | "listxattr"
+            | "getxattr"
             | "copyfile"
             | "copy2"
+            | "copytree"
+            | "disk_usage"
+            | "exists"
+            | "lexists"
             | "isfile"
             | "isdir"
+            | "islink"
+            | "ismount"
+            | "isjunction"
+            | "getsize"
+            | "getmtime"
+            | "getatime"
+            | "getctime"
             | "abspath"
             | "realpath"
     ) || callee.ends_with(".with_name")
     {
-        Some(&["path", "pathname", "src", "name"])
+        Some(&["path", "pathname", "src", "name", "top"])
     } else {
         None
     };
 
+    let is_glob_callee = matches!(callee, "glob.glob" | "glob.iglob" | "glob" | "iglob")
+        || callee.ends_with(".glob")
+        || callee.ends_with(".iglob")
+        || callee.ends_with(".rglob");
+    let has_glob_wildcard = |expr: &Expr| -> bool {
+        matches!(
+            expr,
+            Expr::StringLiteral(s)
+                if s.value
+                    .to_str()
+                    .chars()
+                    .any(|c| matches!(c, '*' | '?' | '['))
+        )
+    };
     let mut matched = false;
     let mut saw_path_slot = false;
-    let mut all_slots_literal = !has_unpack;
+    let mut all_slots_literal = !has_unpack
+        && !call_keywords.iter().any(|kw| {
+            kw.arg.as_deref() == Some("dir_fd")
+                || (is_glob_callee && kw.arg.as_deref() == Some("root_dir"))
+        });
     if let Some(kw_names) = single_path_kwarg {
         matched = true;
         if let Some(first) = call_args.first() {
             saw_path_slot = true;
-            if !collect_io_path_arg(first, out) {
+            if !collect_io_path_arg(first, out) || (is_glob_callee && has_glob_wildcard(first)) {
                 all_slots_literal = false;
             }
         }
@@ -10644,12 +11053,17 @@ fn extract_io_call_asset_paths_status(
                 && kw_names.contains(&arg_name.as_str())
             {
                 saw_path_slot = true;
-                if !collect_io_path_arg(&kw.value, out) {
+                if !collect_io_path_arg(&kw.value, out)
+                    || (is_glob_callee && has_glob_wildcard(&kw.value))
+                {
                     all_slots_literal = false;
                 }
             }
         }
-        if callee.ends_with(".with_name") {
+        if callee.ends_with(".with_name")
+            || callee == "disk_usage"
+            || callee.ends_with(".disk_usage")
+        {
             all_slots_literal = false;
         }
     }

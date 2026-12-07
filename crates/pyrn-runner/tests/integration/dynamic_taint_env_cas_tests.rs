@@ -948,3 +948,116 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
         benign_tr.taint_reasons
     );
 }
+
+#[tokio::test]
+async fn reflected_os_stat_on_parameter_receiver_never_serves_stale_cas_on_asset_edit() {
+    let Some(python) = test_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_text(&repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    write_text(&repo.join("VERSION"), "12");
+    write_text(
+        &repo.join("tests/test_stat_literal.py"),
+        concat!(
+            "import os\n",
+            "def size(fs):\n",
+            "    return getattr(fs, 'stat')('VERSION').st_size\n",
+            "def test_stat_literal_tracks_version():\n",
+            "    assert size(os) == 2\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_stat_dynamic.py"),
+        concat!(
+            "import os\n",
+            "def size_dyn(fs, path):\n",
+            "    return getattr(fs, 'stat')(path).st_size\n",
+            "def test_stat_dynamic_stays_uncached():\n",
+            "    assert size_dyn(os, 'VERSION') == 2\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_stat_escaped.py"),
+        concat!(
+            "import os\n",
+            "def size_esc(fs):\n",
+            "    fn = getattr(fs, 'stat')\n",
+            "    return fn('VERSION').st_size\n",
+            "def test_stat_escaped_stays_uncached():\n",
+            "    assert size_esc(os) == 2\n",
+        ),
+    );
+
+    let make_opts = || UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache.clone()),
+            trace: true,
+            trace_granularity: "test".to_owned(),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // Run 1: all 3 pass when VERSION is 2 bytes; only the literal-path test is safe to seed.
+    let out1 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run1");
+    assert_eq!(out1.report.exit_code, 0);
+    assert_eq!(out1.cache_seeded, 1);
+
+    // Run 2 (unchanged VERSION): literal-path hits CAS; dynamic & escaped re-run (uncached).
+    let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run2");
+    assert_eq!(out2.report.exit_code, 0);
+    let outcome = |out: &pyrn_runner::UnifiedRunOutcome, suffix: &str| {
+        out.report
+            .results
+            .iter()
+            .find(|r| r.nodeid.ends_with(suffix))
+            .map(|r| r.outcome)
+            .unwrap_or_else(|| panic!("missing result for {suffix}"))
+    };
+    assert_eq!(
+        outcome(&out2, "::test_stat_literal_tracks_version"),
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome(&out2, "::test_stat_dynamic_stays_uncached"),
+        TestOutcome::Passed
+    );
+    assert_eq!(
+        outcome(&out2, "::test_stat_escaped_stays_uncached"),
+        TestOutcome::Passed
+    );
+
+    // Run 3 (VERSION changes from 2 bytes to 5 bytes): ALL 3 must re-run and fail (no stale hit!).
+    write_text(&repo.join("VERSION"), "12345");
+    let out3 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
+        .await
+        .expect("run3");
+    assert_ne!(out3.report.exit_code, 0);
+    assert_eq!(
+        outcome(&out3, "::test_stat_literal_tracks_version"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&out3, "::test_stat_dynamic_stays_uncached"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&out3, "::test_stat_escaped_stays_uncached"),
+        TestOutcome::Failed
+    );
+}
