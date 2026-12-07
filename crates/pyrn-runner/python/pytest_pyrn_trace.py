@@ -88,6 +88,8 @@ _AUDIT_EVENTS = (
             "sqlite3.connect",
             "glob.glob",
             "glob.glob/2",
+            "pathlib.Path.glob",
+            "pathlib.Path.rglob",
             "subprocess.Popen",
         }
     )
@@ -755,6 +757,87 @@ def _record_audit_asset_path(
     return False
 
 
+def _record_audit_dir_path(
+    tracer: _PyrnTracer,
+    cap: _TestCapture | None,
+    col_cap: _CollectionCapture | None,
+    path_arg: str | os.PathLike[str],
+) -> None:
+    if cap is not None:
+        rel, is_symlink = _normalize_trace_repo_rel(
+            path_arg,
+            tracer.root_str,
+            tracer.root_lower,
+            tracer.real_root_str,
+            tracer.real_root_lower,
+            tracer.raw_root_str,
+            tracer.raw_root_lower,
+            allow_root=True,
+        )
+        if rel is not None:
+            tracer._add_cap_dir(cap, rel)
+            if is_symlink:
+                tracer._add_cap_taint(cap, "dynamic:symlink_read")
+        elif not _is_benign_external_path(
+            path_arg,
+            tracer.root_str,
+            tracer.root_lower,
+            tracer.benign_external_prefixes,
+            tracer.non_benign_venv_src_prefixes,
+        ):
+            _record_audit_external_taint(tracer, cap, None)
+    elif col_cap is not None:
+        caller_rel = _repo_caller_rel(
+            tracer.root_str,
+            tracer.root_lower,
+            tracer.real_root_str,
+            tracer.real_root_lower,
+            tracer.raw_root_str,
+            tracer.raw_root_lower,
+        )
+        if caller_rel is not None:
+            rel, is_symlink = _normalize_trace_repo_rel(
+                path_arg,
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+                allow_root=True,
+            )
+            if rel is not None:
+                col_cap.listed_dirs.add(rel)
+                tracer.record_import_dir(caller_rel, rel)
+                if is_symlink:
+                    col_cap.taint_reasons.add("dynamic:symlink_read")
+                    tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+            elif not _is_benign_external_path(
+                path_arg,
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.benign_external_prefixes,
+                tracer.non_benign_venv_src_prefixes,
+            ):
+                col_cap.taint_reasons.add("dynamic:external_file_read")
+                tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
+
+
+def _glob_wildcard_dir_probe(target_path: str) -> str:
+    parts = target_path.replace("\\", "/").split("/")
+    prefix_parts: list[str] = []
+    for seg in parts:
+        if any(ch in seg for ch in "*?["):
+            break
+        prefix_parts.append(seg)
+    dir_probe = "/".join(prefix_parts) or "."
+    if len(dir_probe) == 2 and dir_probe[1] == ":" and dir_probe[0].isalpha():
+        dir_probe += "/"
+    elif target_path.startswith("/") and not dir_probe.startswith("/"):
+        dir_probe = "/" + dir_probe
+    return dir_probe
+
+
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     tracer = _ACTIVE_TRACER
     if tracer is None or event not in _AUDIT_EVENTS:
@@ -766,8 +849,23 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
 
     if event == "open":
         path_arg = args[0] if args else None
+        if not isinstance(path_arg, (str, bytes, os.PathLike)):
+            return
+        if not isinstance(path_arg, str):
+            try:
+                path_arg = os.fsdecode(path_arg)
+            except (TypeError, ValueError):
+                _record_audit_external_taint(tracer, cap, col_cap)
+                return
+        if (
+            not path_arg
+            or path_arg.startswith("<")
+            or path_arg.endswith(".pyc")
+            or (sys.platform == "win32" and len(path_arg) >= 4 and path_arg[-4:].lower() == ".pyc")
+        ):
+            return
         mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
-        if "w" not in mode and "x" not in mode and "a" not in mode:
+        if "w" not in mode and ("a" not in mode or "+" in mode):
             if cap is not None:
                 rel, is_symlink = _normalize_trace_repo_rel(
                     path_arg,
@@ -828,47 +926,15 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
     elif event in ("os.listdir", "os.scandir"):
         path_arg = args[0] if (args and args[0] is not None) else "."
-        if cap is not None:
-            rel, is_symlink = _normalize_trace_repo_rel(
-                path_arg,
-                tracer.root_str,
-                tracer.root_lower,
-                tracer.real_root_str,
-                tracer.real_root_lower,
-                tracer.raw_root_str,
-                tracer.raw_root_lower,
-                allow_root=True,
-            )
-            if rel is not None:
-                tracer._add_cap_dir(cap, rel)
-                if is_symlink:
-                    tracer._add_cap_taint(cap, "dynamic:symlink_read")
-        elif col_cap is not None:
-            caller_rel = _repo_caller_rel(
-                tracer.root_str,
-                tracer.root_lower,
-                tracer.real_root_str,
-                tracer.real_root_lower,
-                tracer.raw_root_str,
-                tracer.raw_root_lower,
-            )
-            if caller_rel is not None:
-                rel, is_symlink = _normalize_trace_repo_rel(
-                    path_arg,
-                    tracer.root_str,
-                    tracer.root_lower,
-                    tracer.real_root_str,
-                    tracer.real_root_lower,
-                    tracer.raw_root_str,
-                    tracer.raw_root_lower,
-                    allow_root=True,
-                )
-                if rel is not None:
-                    col_cap.listed_dirs.add(rel)
-                    tracer.record_import_dir(caller_rel, rel)
-                    if is_symlink:
-                        col_cap.taint_reasons.add("dynamic:symlink_read")
-                        tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+        if isinstance(path_arg, int) or not isinstance(path_arg, (str, bytes, os.PathLike)):
+            _record_audit_external_taint(tracer, cap, col_cap)
+            return
+        try:
+            dir_str = os.fsdecode(path_arg)
+        except (TypeError, ValueError):
+            _record_audit_external_taint(tracer, cap, col_cap)
+            return
+        _record_audit_dir_path(tracer, cap, col_cap, dir_str)
     elif event == "sqlite3.connect":
         db_target, force_external = _resolve_sqlite_connect_target(args[0] if args else None)
         if force_external:
@@ -908,77 +974,38 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         if not pat_raw:
             return
         if any(ch in pat_raw for ch in "*?["):
-            parts = target_path.replace("\\", "/").split("/")
-            prefix_parts: list[str] = []
-            for seg in parts:
-                if any(ch in seg for ch in "*?["):
-                    break
-                prefix_parts.append(seg)
-            dir_probe = "/".join(prefix_parts) or "."
-            if len(dir_probe) == 2 and dir_probe[1] == ":" and dir_probe[0].isalpha():
-                dir_probe += "/"
-            elif target_path.startswith("/") and not dir_probe.startswith("/"):
-                dir_probe = "/" + dir_probe
-            if cap is not None:
-                rel, is_symlink = _normalize_trace_repo_rel(
-                    dir_probe,
-                    tracer.root_str,
-                    tracer.root_lower,
-                    tracer.real_root_str,
-                    tracer.real_root_lower,
-                    tracer.raw_root_str,
-                    tracer.raw_root_lower,
-                    allow_root=True,
-                )
-                if rel is not None:
-                    tracer._add_cap_dir(cap, rel)
-                    if is_symlink:
-                        tracer._add_cap_taint(cap, "dynamic:symlink_read")
-                elif not _is_benign_external_path(
-                    dir_probe,
-                    tracer.root_str,
-                    tracer.root_lower,
-                    tracer.benign_external_prefixes,
-                    tracer.non_benign_venv_src_prefixes,
-                ):
-                    tracer._add_cap_taint(cap, "dynamic:external_file_read")
-            elif col_cap is not None:
-                caller_rel = _repo_caller_rel(
-                    tracer.root_str,
-                    tracer.root_lower,
-                    tracer.real_root_str,
-                    tracer.real_root_lower,
-                    tracer.raw_root_str,
-                    tracer.raw_root_lower,
-                )
-                if caller_rel is not None:
-                    rel, is_symlink = _normalize_trace_repo_rel(
-                        dir_probe,
-                        tracer.root_str,
-                        tracer.root_lower,
-                        tracer.real_root_str,
-                        tracer.real_root_lower,
-                        tracer.raw_root_str,
-                        tracer.raw_root_lower,
-                        allow_root=True,
-                    )
-                    if rel is not None:
-                        col_cap.listed_dirs.add(rel)
-                        tracer.record_import_dir(caller_rel, rel)
-                        if is_symlink:
-                            col_cap.taint_reasons.add("dynamic:symlink_read")
-                            tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
-                    elif not _is_benign_external_path(
-                        dir_probe,
-                        tracer.root_str,
-                        tracer.root_lower,
-                        tracer.benign_external_prefixes,
-                        tracer.non_benign_venv_src_prefixes,
-                    ):
-                        col_cap.taint_reasons.add("dynamic:external_file_read")
-                        tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
+            _record_audit_dir_path(tracer, cap, col_cap, _glob_wildcard_dir_probe(target_path))
         else:
             _record_audit_asset_path(tracer, cap, col_cap, target_path)
+    elif event in ("pathlib.Path.glob", "pathlib.Path.rglob"):
+        base_arg = args[0] if args else None
+        pat_arg = args[1] if len(args) > 1 else ""
+        if not isinstance(base_arg, (str, bytes, os.PathLike)) or not isinstance(
+            pat_arg, (str, bytes, os.PathLike)
+        ):
+            _record_audit_external_taint(tracer, cap, col_cap)
+            return
+        try:
+            base_str = os.fsdecode(base_arg)
+            pat_str = os.fsdecode(pat_arg)
+        except (TypeError, ValueError):
+            _record_audit_external_taint(tracer, cap, col_cap)
+            return
+        if event == "pathlib.Path.rglob":
+            _record_audit_dir_path(tracer, cap, col_cap, base_str or ".")
+            if pat_str and ".." in pat_str.replace("\\", "/").split("/"):
+                _record_audit_dir_path(
+                    tracer,
+                    cap,
+                    col_cap,
+                    _glob_wildcard_dir_probe(os.path.join(base_str, pat_str)),
+                )
+        else:
+            target_path = os.path.join(base_str, pat_str) if pat_str else (base_str or ".")
+            if any(ch in pat_str for ch in "*?["):
+                _record_audit_dir_path(tracer, cap, col_cap, _glob_wildcard_dir_probe(target_path))
+            else:
+                _record_audit_asset_path(tracer, cap, col_cap, target_path)
     elif event == "subprocess.Popen":
         if cap is not None:
             tracer._add_cap_taint(cap, "dynamic:subprocess.Popen")

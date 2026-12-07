@@ -2432,4 +2432,275 @@ def test_2_second_only(fx2):
     assert_ne!(w2.report.exit_code, 0, "WAL update must fail test on Run 2");
     assert_eq!(outcome(&w2, "::test_reflected_wal_db"), TestOutcome::Failed);
     assert_eq!(outcome(&w2, "::test_mem_stays_cached"), TestOutcome::Cached);
+
+    // 10. Reflected external `os.listdir` / `os.scandir` (str, bytes, and in-repo symlink to
+    //     external dir when supported) plus `open(b'...')` must taint and stay uncached across
+    //     both worker and standalone `pytest_pyrn_trace.py`, while `os.listdir(tmp_path)` stays
+    //     cached and `os.listdir(in_repo_dir)` caches until a new file is created.
+    let dir_repo = tmp.path().join("dir_repo");
+    let dir_cache = tmp.path().join("dir_cas");
+    let ext_dir = tmp.path().join("ext_list_dir");
+    let ext_file = ext_dir.join("seed.txt");
+    let ext_flag = tmp.path().join("ext_exclusive_flag.txt");
+    let missing_ext_dir = tmp.path().join("ext_missing_glob_dir");
+    let iso_tmp = tmp.path().join("dir_iso_tmp");
+    fs::create_dir_all(dir_repo.join("tests")).expect("mkdir dir tests");
+    fs::create_dir_all(dir_repo.join("repo_data")).expect("mkdir repo_data");
+    fs::create_dir_all(&ext_dir).expect("mkdir ext_dir");
+    fs::create_dir_all(&iso_tmp).expect("mkdir iso_tmp");
+    write_text(&dir_repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    write_text(&dir_repo.join("repo_data/a.txt"), "a");
+    write_text(&ext_file, "v1");
+    write_text(&ext_flag, "exists");
+    let ext_dir_lit = ext_dir.to_string_lossy().replace('\\', "/");
+    let ext_file_lit = ext_file.to_string_lossy().replace('\\', "/");
+    let ext_flag_lit = ext_flag.to_string_lossy().replace('\\', "/");
+    let missing_ext_lit = missing_ext_dir.to_string_lossy().replace('\\', "/");
+
+    let link_dir = dir_repo.join("ext_link");
+    #[cfg(unix)]
+    let has_symlink = std::os::unix::fs::symlink(&ext_dir, &link_dir).is_ok();
+    #[cfg(windows)]
+    let has_symlink = std::os::windows::fs::symlink_dir(&ext_dir, &link_dir).is_ok();
+
+    write_text(
+        &dir_repo.join("tests/test_ext_listdir.py"),
+        &format!(
+            concat!(
+                "import os, pathlib, pytest\n",
+                "def test_reflected_ext_listdir():\n",
+                "    assert sorted(getattr(os, 'listdir')('{ext}')) == ['seed.txt']\n",
+                "def test_reflected_ext_listdir_bytes():\n",
+                "    assert sorted(getattr(os, 'listdir')(os.fsencode('{ext}'))) == [b'seed.txt']\n",
+                "def test_reflected_ext_scandir():\n",
+                "    with getattr(os, 'scandir')('{ext}') as it:\n",
+                "        assert sorted(e.name for e in it) == ['seed.txt']\n",
+                "def test_ext_open_bytes():\n",
+                "    with open(os.fsencode('{ext_f}'), 'r', encoding='utf-8') as f:\n",
+                "        assert f.read() == 'v1'\n",
+                "def test_reflected_missing_ext_rglob():\n",
+                "    assert list(getattr(pathlib.Path('{miss}'), 'rglob')('*')) == []\n",
+                "def test_missing_ext_glob():\n",
+                "    assert list(pathlib.Path('{miss}').glob('*')) == []\n",
+                "def test_ext_open_exclusive_probe():\n",
+                "    with pytest.raises(FileExistsError):\n",
+                "        open('{flag}', 'x', encoding='utf-8').close()\n",
+            ),
+            ext = ext_dir_lit,
+            ext_f = ext_file_lit,
+            miss = missing_ext_lit,
+            flag = ext_flag_lit,
+        ),
+    );
+    if has_symlink {
+        write_text(
+            &dir_repo.join("tests/test_ext_symlink_dir.py"),
+            "import os\ndef test_symlink_ext_listdir():\n    assert sorted(os.listdir('ext_link')) == ['seed.txt']\n",
+        );
+    }
+    write_text(
+        &dir_repo.join("tests/test_tmp_listdir.py"),
+        "import os\ndef test_tmp_path_listdir_caches(tmp_path):\n    (tmp_path / 'ok.txt').write_text('1', encoding='utf-8')\n    assert os.listdir(tmp_path) == ['ok.txt']\n    assert list((tmp_path / 'no_such').rglob('*')) == []\n    with open(tmp_path / 'excl.txt', 'x', encoding='utf-8') as f:\n        f.write('x')\n",
+    );
+    write_text(
+        &dir_repo.join("tests/test_repo_listdir.py"),
+        "import os\ndef test_repo_dir_listdir_caches():\n    assert sorted(os.listdir('repo_data')) == ['a.txt']\n",
+    );
+
+    let dir_env = || {
+        let mut env = clean_env();
+        let tmp_s = iso_tmp.to_string_lossy().into_owned();
+        env.insert("TMP".to_owned(), tmp_s.clone());
+        env.insert("TEMP".to_owned(), tmp_s.clone());
+        env.insert("TMPDIR".to_owned(), tmp_s);
+        env
+    };
+    let run_dir = || {
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: dir_repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(dir_cache.clone()),
+                trace: true,
+                trace_granularity: "test".to_owned(),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        let env = dir_env();
+        async move {
+            execute_unified_run_with_env(&opts, Some(&env))
+                .await
+                .expect("dir run")
+        }
+    };
+    let d1 = run_dir().await;
+    assert_eq!(d1.report.exit_code, 0, "{:?}", d1.report.results);
+    assert_eq!(
+        d1.cache_seeded, 2,
+        "only tmp_path and in-repo listdir tests may seed CAS"
+    );
+    for suffix in [
+        "::test_reflected_ext_listdir",
+        "::test_reflected_ext_listdir_bytes",
+        "::test_reflected_ext_scandir",
+        "::test_ext_open_bytes",
+        "::test_reflected_missing_ext_rglob",
+        "::test_missing_ext_glob",
+        "::test_ext_open_exclusive_probe",
+    ] {
+        let tr = d1
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing trace {suffix}"));
+        assert!(
+            tr.taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:external_file_read"),
+            "{suffix} must emit dynamic:external_file_read, got {:?}",
+            tr.taint_reasons
+        );
+    }
+    if has_symlink {
+        let sym_tr = d1
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid.ends_with("::test_symlink_ext_listdir"))
+            .expect("missing symlink trace");
+        assert!(
+            sym_tr
+                .taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:symlink_read" || r == "dynamic:external_file_read"),
+            "symlink listdir must emit symlink/external taint, got {:?}",
+            sym_tr.taint_reasons
+        );
+    }
+    let repo_dir_tr = d1
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_repo_dir_listdir_caches"))
+        .expect("missing repo_data trace");
+    assert!(repo_dir_tr.listed_dirs.iter().any(|d| d == "repo_data"));
+
+    // Standalone pytest_pyrn_trace.py parity (with isolated TMP so ext_dir is non-benign).
+    let dir_standalone = tmp.path().join("dir_standalone.json");
+    let mut st_cmd = Command::new(&python);
+    st_cmd
+        .current_dir(&dir_repo)
+        .env("PYTHONPATH", &py_dir)
+        .env("TMP", &iso_tmp)
+        .env("TEMP", &iso_tmp)
+        .env("TMPDIR", &iso_tmp)
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            dir_standalone.to_str().expect("dir standalone utf8"),
+            "tests/test_ext_listdir.py",
+            "tests/test_repo_listdir.py",
+        ]);
+    assert!(st_cmd.status().expect("standalone dir pytest").success());
+    let dir_parsed = serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+        &fs::read_to_string(&dir_standalone).expect("read dir standalone"),
+    )
+    .expect("parse dir standalone")
+    .into_expanded();
+    for suffix in [
+        "::test_reflected_ext_listdir",
+        "::test_reflected_ext_listdir_bytes",
+        "::test_reflected_ext_scandir",
+        "::test_ext_open_bytes",
+        "::test_reflected_missing_ext_rglob",
+        "::test_missing_ext_glob",
+        "::test_ext_open_exclusive_probe",
+    ] {
+        let tr = dir_parsed
+            .tests
+            .iter()
+            .find(|t| t.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing standalone trace {suffix}"));
+        assert!(
+            tr.taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:external_file_read"),
+            "standalone {suffix} must emit dynamic:external_file_read, got {:?}",
+            tr.taint_reasons
+        );
+    }
+
+    // Run 2 (unchanged): tmp_path & repo_data HIT CAS; external dir/open/glob tests re-run.
+    let d2 = run_dir().await;
+    assert_eq!(d2.report.exit_code, 0);
+    assert_eq!(
+        outcome(&d2, "::test_tmp_path_listdir_caches"),
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome(&d2, "::test_repo_dir_listdir_caches"),
+        TestOutcome::Cached
+    );
+    for suffix in [
+        "::test_reflected_ext_listdir",
+        "::test_reflected_ext_listdir_bytes",
+        "::test_reflected_ext_scandir",
+        "::test_ext_open_bytes",
+        "::test_reflected_missing_ext_rglob",
+        "::test_missing_ext_glob",
+        "::test_ext_open_exclusive_probe",
+    ] {
+        assert_eq!(outcome(&d2, suffix), TestOutcome::Passed, "{suffix}");
+    }
+    if has_symlink {
+        assert_eq!(
+            outcome(&d2, "::test_symlink_ext_listdir"),
+            TestOutcome::Passed
+        );
+    }
+
+    // Run 3: mutate external dir/file, create previously missing glob dir + file, remove
+    // exclusive-create flag, and add file to repo_data -> affected tests fail; tmp_path cached.
+    write_text(&ext_dir.join("added.txt"), "new");
+    write_text(&ext_file, "v2");
+    fs::create_dir_all(&missing_ext_dir).expect("mkdir missing_ext_dir");
+    write_text(&missing_ext_dir.join("boom.txt"), "boom");
+    fs::remove_file(&ext_flag).expect("remove ext_flag");
+    write_text(&dir_repo.join("repo_data/b.txt"), "b");
+    let d3 = run_dir().await;
+    assert_ne!(d3.report.exit_code, 0);
+    assert_eq!(
+        outcome(&d3, "::test_tmp_path_listdir_caches"),
+        TestOutcome::Cached
+    );
+    for suffix in [
+        "::test_reflected_ext_listdir",
+        "::test_reflected_ext_listdir_bytes",
+        "::test_reflected_ext_scandir",
+        "::test_ext_open_bytes",
+        "::test_reflected_missing_ext_rglob",
+        "::test_missing_ext_glob",
+        "::test_ext_open_exclusive_probe",
+        "::test_repo_dir_listdir_caches",
+    ] {
+        assert_eq!(outcome(&d3, suffix), TestOutcome::Failed, "{suffix}");
+    }
+    if has_symlink {
+        assert_eq!(
+            outcome(&d3, "::test_symlink_ext_listdir"),
+            TestOutcome::Failed
+        );
+    }
 }
