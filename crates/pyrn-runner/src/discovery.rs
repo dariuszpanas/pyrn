@@ -3945,22 +3945,216 @@ fn find_unescaped_triple_quote(s: &str, tq: &str) -> Option<usize> {
     None
 }
 
+#[derive(Clone, Debug)]
+struct PyInterpFrame {
+    quote: u8,
+    triple: bool,
+    delim_depth: usize,
+    /// One entry per active `{` inside this f/t-string: `true` inside its `:format_spec`.
+    brace_specs: Vec<bool>,
+}
+
+fn is_interpolated_quote_at(bytes: &[u8], i: usize) -> bool {
+    let mut p = i;
+    while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
+        p -= 1;
+    }
+    let prefix_boundary = p == 0
+        || (bytes[p - 1] < 0x80 && !bytes[p - 1].is_ascii_alphanumeric() && bytes[p - 1] != b'_');
+    if !prefix_boundary {
+        return false;
+    }
+    matches!(
+        &bytes[p..i],
+        [b'f' | b'F' | b't' | b'T']
+            | [b'f' | b'F' | b't' | b'T', b'r' | b'R']
+            | [b'r' | b'R', b'f' | b'F' | b't' | b'T']
+    )
+}
+
+/// Advance `i` past Python string tokens (single, double, triple-quoted), `#`-to-`\n` comments,
+/// or entire PEP 701 `f`/`t`-string literals (including nested quote-reusing `{...}` expressions
+/// and `:format_spec` clauses). Returns `Some(next_i)` while inside a string/comment/f-string atom,
+/// or `None` when `bytes[i]` is top-level executable code outside them. Zero heap allocation when
+/// no `f`/`t` prefix is encountered.
+fn advance_py_string_or_fstring_atom(
+    bytes: &[u8],
+    i: usize,
+    quote: &mut Option<(u8, bool)>,
+    escape: &mut bool,
+    interp_stack: &mut Vec<PyInterpFrame>,
+) -> Option<usize> {
+    let b = bytes[i];
+    if let Some((q, triple)) = *quote {
+        if *escape {
+            *escape = false;
+            return Some(i + 1);
+        }
+        if b == b'\\' {
+            *escape = true;
+            return Some(i + 1);
+        }
+        if triple {
+            if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                *quote = None;
+                return Some(i + 3);
+            }
+        } else if b == q {
+            *quote = None;
+        }
+        return Some(i + 1);
+    }
+    if let Some(frame) = interp_stack.last_mut() {
+        if frame.brace_specs.is_empty() || frame.brace_specs.last() == Some(&true) {
+            let at_string_body = frame.brace_specs.is_empty();
+            if b == b'\\' {
+                if matches!(bytes.get(i + 1), Some(b'\\' | b'"' | b'\'')) {
+                    return Some(i + 2);
+                }
+                return Some(i + 1);
+            }
+            if at_string_body {
+                if frame.triple {
+                    if i + 2 < bytes.len()
+                        && bytes[i] == frame.quote
+                        && bytes[i + 1] == frame.quote
+                        && bytes[i + 2] == frame.quote
+                    {
+                        interp_stack.pop();
+                        return Some(i + 3);
+                    }
+                } else if b == frame.quote {
+                    interp_stack.pop();
+                    return Some(i + 1);
+                }
+            }
+            if b == b'{' {
+                if at_string_body && bytes.get(i + 1) == Some(&b'{') {
+                    return Some(i + 2);
+                }
+                frame.brace_specs.push(false);
+                return Some(i + 1);
+            }
+            if b == b'}' {
+                if at_string_body && bytes.get(i + 1) == Some(&b'}') {
+                    return Some(i + 2);
+                }
+                frame.brace_specs.pop();
+                return Some(i + 1);
+            }
+            return Some(i + 1);
+        }
+        if b == b'#' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            return Some(if j < bytes.len() { j + 1 } else { j });
+        }
+        match b {
+            b'(' | b'[' => {
+                frame.delim_depth += 1;
+                return Some(i + 1);
+            }
+            b')' | b']' => {
+                frame.delim_depth = frame.delim_depth.saturating_sub(1);
+                return Some(i + 1);
+            }
+            b'{' => {
+                frame.brace_specs.push(false);
+                return Some(i + 1);
+            }
+            b'}' => {
+                frame.brace_specs.pop();
+                return Some(i + 1);
+            }
+            b':' if frame.delim_depth == 0
+                && (frame.brace_specs.len() == 1
+                    || frame
+                        .brace_specs
+                        .get(frame.brace_specs.len().saturating_sub(2))
+                        == Some(&true)) =>
+            {
+                if let Some(last) = frame.brace_specs.last_mut() {
+                    *last = true;
+                }
+                return Some(i + 1);
+            }
+            b'"' | b'\'' => {
+                let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+                if is_interpolated_quote_at(bytes, i) {
+                    interp_stack.push(PyInterpFrame {
+                        quote: b,
+                        triple,
+                        delim_depth: 0,
+                        brace_specs: Vec::new(),
+                    });
+                } else {
+                    *quote = Some((b, triple));
+                }
+                return Some(i + if triple { 3 } else { 1 });
+            }
+            _ => return Some(i + 1),
+        }
+    }
+    if b == b'#' {
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(if j < bytes.len() { j + 1 } else { j });
+    }
+    if b == b'"' || b == b'\'' {
+        let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+        if is_interpolated_quote_at(bytes, i) {
+            interp_stack.push(PyInterpFrame {
+                quote: b,
+                triple,
+                delim_depth: 0,
+                brace_specs: Vec::new(),
+            });
+        } else {
+            *quote = Some((b, triple));
+        }
+        return Some(i + if triple { 3 } else { 1 });
+    }
+    None
+}
+
+fn utf8_step(s: &str, i: usize) -> usize {
+    let b = s.as_bytes()[i];
+    if b < 0x80 {
+        1
+    } else {
+        s[i..].chars().next().map_or(1, char::len_utf8)
+    }
+}
+
 fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut cur_indent: Option<usize> = None;
     let mut bracket_depth = 0usize;
-    let mut triple_quote: Option<&'static str> = None;
+    let mut plain_quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
 
     for raw_line in content.lines() {
-        let (scan_str, indent) = if let Some(tq) = triple_quote {
+        let in_open_interp = !interp_stack.is_empty();
+        let (scan_str, indent) = if let Some((q, true)) = plain_quote
+            && !in_open_interp
+        {
+            let tq = if q == b'"' { "\"\"\"" } else { "'''" };
             let Some(pos) = find_unescaped_triple_quote(raw_line, tq) else {
                 continue;
             };
-            triple_quote = None;
+            plain_quote = None;
+            escape = false;
             cur_indent.get_or_insert(0);
             cur.push_str(tq);
             (&raw_line[pos + 3..], cur_indent.unwrap_or(0))
+        } else if in_open_interp || plain_quote.is_some() {
+            (raw_line, cur_indent.unwrap_or(0))
         } else {
             let trimmed_start = raw_line.trim_start();
             if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
@@ -3973,72 +4167,226 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
             (trimmed_start, ind)
         };
 
-        // Strip trailing comment and track brackets/triple quotes on the remaining physical line.
+        // Strip trailing comments outside strings/f-string literal chunks and track brackets,
+        // triple-quoted strings, and PEP 701 `f`/`t`-string interpolation frames across lines.
         let mut piece = String::new();
         let bytes = scan_str.as_bytes();
         let mut i = 0usize;
-        let mut quote: Option<u8> = None;
-        let mut escape = false;
         while i < bytes.len() {
             let b = bytes[i];
-            if let Some(q) = quote {
-                let ch = scan_str[i..].chars().next().unwrap_or(' ');
-                piece.push(ch);
+            if let Some((q, triple)) = plain_quote {
                 if escape {
                     escape = false;
-                } else if b == b'\\' {
-                    escape = true;
-                } else if b == q {
-                    quote = None;
-                }
-                i += ch.len_utf8();
-                continue;
-            }
-            if i + 2 < bytes.len()
-                && (b == b'"' || b == b'\'')
-                && bytes[i + 1] == b
-                && bytes[i + 2] == b
-            {
-                let tq = if b == b'"' { "\"\"\"" } else { "'''" };
-                if let Some(rel_end) = find_unescaped_triple_quote(&scan_str[i + 3..], tq) {
-                    let end = i + 3 + rel_end + 3;
-                    piece.push_str(&scan_str[i..end]);
-                    i = end;
+                    let step = utf8_step(scan_str, i);
+                    piece.push_str(&scan_str[i..i + step]);
+                    i += step;
                     continue;
                 }
-                triple_quote = Some(tq);
-                piece.push_str(&scan_str[i..]);
+                if b == b'\\' {
+                    escape = true;
+                    piece.push('\\');
+                    i += 1;
+                    continue;
+                }
+                if triple {
+                    if i + 2 < bytes.len()
+                        && bytes[i] == q
+                        && bytes[i + 1] == q
+                        && bytes[i + 2] == q
+                    {
+                        plain_quote = None;
+                        piece.push_str(&scan_str[i..i + 3]);
+                        i += 3;
+                        continue;
+                    }
+                } else if b == q {
+                    plain_quote = None;
+                    piece.push(b as char);
+                    i += 1;
+                    continue;
+                }
+                let step = utf8_step(scan_str, i);
+                piece.push_str(&scan_str[i..i + step]);
+                i += step;
+                continue;
+            }
+            if let Some(frame) = interp_stack.last_mut()
+                && (frame.brace_specs.is_empty() || frame.brace_specs.last() == Some(&true))
+            {
+                let at_string_body = frame.brace_specs.is_empty();
+                if b == b'\\' {
+                    if matches!(bytes.get(i + 1), Some(b'\\' | b'"' | b'\'')) {
+                        piece.push_str(&scan_str[i..i + 2]);
+                        i += 2;
+                    } else {
+                        piece.push('\\');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if at_string_body {
+                    if frame.triple {
+                        if i + 2 < bytes.len()
+                            && bytes[i] == frame.quote
+                            && bytes[i + 1] == frame.quote
+                            && bytes[i + 2] == frame.quote
+                        {
+                            interp_stack.pop();
+                            piece.push_str(&scan_str[i..i + 3]);
+                            i += 3;
+                            continue;
+                        }
+                    } else if b == frame.quote {
+                        interp_stack.pop();
+                        piece.push(b as char);
+                        i += 1;
+                        continue;
+                    }
+                }
+                if b == b'{' {
+                    if at_string_body && bytes.get(i + 1) == Some(&b'{') {
+                        piece.push_str("{{");
+                        i += 2;
+                    } else {
+                        frame.brace_specs.push(false);
+                        piece.push('{');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'}' {
+                    if at_string_body && bytes.get(i + 1) == Some(&b'}') {
+                        piece.push_str("}}");
+                        i += 2;
+                    } else {
+                        frame.brace_specs.pop();
+                        piece.push('}');
+                        i += 1;
+                    }
+                    continue;
+                }
+                let step = utf8_step(scan_str, i);
+                piece.push_str(&scan_str[i..i + step]);
+                i += step;
+                continue;
+            }
+            if b == b'#' {
                 break;
             }
-            match b {
-                b'#' => break,
-                b'"' | b'\'' => {
-                    quote = Some(b);
-                    piece.push(b as char);
+            if let Some(frame) = interp_stack.last_mut() {
+                match b {
+                    b'(' | b'[' => {
+                        frame.delim_depth += 1;
+                        piece.push(b as char);
+                        i += 1;
+                        continue;
+                    }
+                    b')' | b']' => {
+                        frame.delim_depth = frame.delim_depth.saturating_sub(1);
+                        piece.push(b as char);
+                        i += 1;
+                        continue;
+                    }
+                    b'{' => {
+                        frame.brace_specs.push(false);
+                        piece.push('{');
+                        i += 1;
+                        continue;
+                    }
+                    b'}' => {
+                        frame.brace_specs.pop();
+                        piece.push('}');
+                        i += 1;
+                        continue;
+                    }
+                    b':' if frame.delim_depth == 0
+                        && (frame.brace_specs.len() == 1
+                            || frame
+                                .brace_specs
+                                .get(frame.brace_specs.len().saturating_sub(2))
+                                == Some(&true)) =>
+                    {
+                        if let Some(last) = frame.brace_specs.last_mut() {
+                            *last = true;
+                        }
+                        piece.push(':');
+                        i += 1;
+                        continue;
+                    }
+                    _ => {}
                 }
+            }
+            if b == b'"' || b == b'\'' {
+                let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+                if is_interpolated_quote_at(bytes, i) {
+                    let delim_len = if triple { 3 } else { 1 };
+                    interp_stack.push(PyInterpFrame {
+                        quote: b,
+                        triple,
+                        delim_depth: 0,
+                        brace_specs: Vec::new(),
+                    });
+                    piece.push_str(&scan_str[i..i + delim_len]);
+                    i += delim_len;
+                    continue;
+                }
+                if triple && interp_stack.is_empty() {
+                    let tq = if b == b'"' { "\"\"\"" } else { "'''" };
+                    if let Some(rel_end) = find_unescaped_triple_quote(&scan_str[i + 3..], tq) {
+                        let end = i + 3 + rel_end + 3;
+                        piece.push_str(&scan_str[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    plain_quote = Some((b, true));
+                    piece.push_str(&scan_str[i..]);
+                    break;
+                }
+                let delim_len = if triple { 3 } else { 1 };
+                plain_quote = Some((b, triple));
+                piece.push_str(&scan_str[i..i + delim_len]);
+                i += delim_len;
+                continue;
+            }
+            match b {
                 b'(' | b'[' | b'{' => {
                     bracket_depth += 1;
                     piece.push(b as char);
+                    i += 1;
                 }
                 b')' | b']' | b'}' => {
                     bracket_depth = bracket_depth.saturating_sub(1);
                     piece.push(b as char);
+                    i += 1;
                 }
                 _ => {
-                    let ch = scan_str[i..].chars().next().unwrap_or(' ');
-                    piece.push(ch);
-                    i += ch.len_utf8();
-                    continue;
+                    let step = utf8_step(scan_str, i);
+                    piece.push_str(&scan_str[i..i + step]);
+                    i += step;
                 }
             }
-            i += 1;
         }
 
-        let trimmed_piece = piece.trim_end();
+        // At physical EOL, a single-quoted string only stays open on `\` line continuation; a
+        // backslash at EOL escapes the newline separator we replace with a space below.
+        let ended_with_escape = escape;
+        escape = false;
+        if let Some((_, false)) = plain_quote
+            && !ended_with_escape
+        {
+            plain_quote = None;
+        }
+
+        let in_string_or_interp = plain_quote.is_some() || !interp_stack.is_empty();
+        let trimmed_piece = if in_string_or_interp {
+            piece.as_str()
+        } else {
+            piece.trim_end()
+        };
         if trimmed_piece.is_empty() && cur.is_empty() {
             continue;
         }
-        let line_cont = trimmed_piece.ends_with('\\');
+        let line_cont = !in_string_or_interp && trimmed_piece.ends_with('\\');
         let clean_piece = if line_cont {
             trimmed_piece.trim_end_matches('\\').trim_end()
         } else {
@@ -4054,7 +4402,7 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
             cur.push_str(clean_piece);
         }
 
-        if triple_quote.is_none() && bracket_depth == 0 && !line_cont {
+        if !in_string_or_interp && bracket_depth == 0 && !line_cont {
             let final_stmt = cur.trim();
             if !final_stmt.is_empty() {
                 out.push((cur_indent.unwrap_or(0), final_stmt.to_owned()));
@@ -4073,26 +4421,28 @@ fn split_python_logical_lines(content: &str) -> Vec<(usize, String)> {
 fn find_top_level_colon(stmt: &str) -> Option<usize> {
     let bytes = stmt.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (idx, ch) in stmt.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            idx,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            idx = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 && bytes.get(idx + 1) != Some(&b'=') => return Some(idx),
+        match bytes[idx] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 && bytes.get(idx + 1) != Some(&b'=') => return Some(idx),
             _ => {}
         }
+        idx += 1;
     }
     None
 }
@@ -4259,26 +4609,28 @@ fn is_pytest_plugins_mutation(part: &str) -> bool {
 
 fn split_top_level_semicolons(suite: &str) -> Vec<&str> {
     let mut out = Vec::new();
+    let bytes = suite.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
     let mut start = 0usize;
-    for (idx, ch) in suite.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            idx,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            idx = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ';' if depth == 0 => {
+        match bytes[idx] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => {
                 let piece = suite[start..idx].trim();
                 if !piece.is_empty() {
                     out.push(piece);
@@ -4287,6 +4639,7 @@ fn split_top_level_semicolons(suite: &str) -> Vec<&str> {
             }
             _ => {}
         }
+        idx += 1;
     }
     let tail = suite[start..].trim();
     if !tail.is_empty() {
@@ -4298,24 +4651,21 @@ fn split_top_level_semicolons(suite: &str) -> Vec<&str> {
 fn find_top_level_assign(stmt: &str) -> Option<(&str, &str)> {
     let bytes = stmt.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (i, ch) in stmt.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) =
+            advance_py_string_or_fstring_atom(bytes, i, &mut quote, &mut escape, &mut interp_stack)
+        {
+            i = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            '=' if depth == 0 => {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => {
                 let prev = i.checked_sub(1).map(|p| bytes[p]);
                 let next = bytes.get(i + 1).copied();
                 let is_non_assign = matches!(
@@ -4348,6 +4698,7 @@ fn find_top_level_assign(stmt: &str) -> Option<(&str, &str)> {
             }
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -4643,35 +4994,38 @@ fn strip_balanced_outer_parens(expr: &str) -> &str {
             return cur;
         }
         let inner = &cur[1..cur.len() - 1];
+        let bytes = inner.as_bytes();
         let mut depth = 0usize;
-        let mut quote: Option<char> = None;
+        let mut quote: Option<(u8, bool)> = None;
         let mut escape = false;
+        let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
         let mut wraps_entire = true;
         let mut has_top_level_comma = false;
-        for ch in inner.chars() {
-            if let Some(q) = quote {
-                if escape {
-                    escape = false;
-                } else if ch == '\\' {
-                    escape = true;
-                } else if ch == q {
-                    quote = None;
-                }
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some(next) = advance_py_string_or_fstring_atom(
+                bytes,
+                i,
+                &mut quote,
+                &mut escape,
+                &mut interp_stack,
+            ) {
+                i = next;
                 continue;
             }
-            match ch {
-                '"' | '\'' => quote = Some(ch),
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => {
+            match bytes[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
                     if depth == 0 {
                         wraps_entire = false;
                         break;
                     }
                     depth -= 1;
                 }
-                ',' if depth == 0 => has_top_level_comma = true,
+                b',' if depth == 0 => has_top_level_comma = true,
                 _ => {}
             }
+            i += 1;
         }
         if wraps_entire && depth == 0 && !has_top_level_comma {
             cur = inner.trim();
@@ -4694,25 +5048,23 @@ fn split_top_level_keyword_all<'a>(expr: &'a str, kw: &str) -> Vec<&'a str> {
 }
 
 fn split_top_level_comparison(expr: &str) -> Option<(&str, &'static str, &str)> {
+    let bytes = expr.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (i, ch) in expr.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) =
+            advance_py_string_or_fstring_atom(bytes, i, &mut quote, &mut escape, &mut interp_stack)
+        {
+            i = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && expr.is_char_boundary(i) => {
                 let tail = &expr[i..];
                 if let Some(rhs) = tail.strip_prefix("==") {
                     return Some((expr[..i].trim(), "==", rhs.trim()));
@@ -4739,6 +5091,7 @@ fn split_top_level_comparison(expr: &str) -> Option<(&str, &'static str, &str)> 
             }
             _ => {}
         }
+        i += utf8_step(expr, i);
     }
     None
 }
@@ -4750,22 +5103,19 @@ fn split_trailing_call(expr: &str) -> Option<(&str, &str)> {
     }
     let bytes = s.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
     let mut open_idx = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == q {
-                quote = None;
-            }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) =
+            advance_py_string_or_fstring_atom(bytes, i, &mut quote, &mut escape, &mut interp_stack)
+        {
+            i = next;
             continue;
         }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
+        match bytes[i] {
             b'(' => {
                 if depth == 0 {
                     open_idx = Some(i);
@@ -4782,6 +5132,7 @@ fn split_trailing_call(expr: &str) -> Option<(&str, &str)> {
             b']' | b'}' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        i += 1;
     }
     let open = open_idx?;
     let callee = s[..open].trim();
@@ -4793,28 +5144,31 @@ fn split_trailing_call(expr: &str) -> Option<(&str, &str)> {
 }
 
 fn split_top_level_last_dot(expr: &str) -> Option<(&str, &str)> {
+    let bytes = expr.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
     let mut last_dot = None;
-    for (idx, ch) in expr.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            idx,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            idx = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            '.' if depth == 0 => last_dot = Some(idx),
+        match bytes[idx] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'.' if depth == 0 => last_dot = Some(idx),
             _ => {}
         }
+        idx += 1;
     }
     let dot = last_dot?;
     Some((expr[..dot].trim(), expr[dot + 1..].trim()))
@@ -5397,6 +5751,11 @@ pub(crate) struct ConftestFixtureSummary {
     /// `eval()`, `.__dict__`, `sys.modules[...] =`, `import_module`, dynamic `builtins` import,
     /// or `getattr` on `.modules`) or an imported mutating helper.
     mutating_helper_symbols: BTreeSet<String>,
+    /// Maps each verified non-mutating top-level class or helper whose `return` statements all
+    /// construct a verified non-mutating local class to the exact explicit `def` method names
+    /// declared on that returned class (excluding dataclass/class fields).
+    #[serde(default)]
+    clean_return_helper_methods: BTreeMap<String, BTreeSet<String>>,
     /// Whether `mutating_helper_symbols` has been computed completely without hitting an active
     /// import cycle (done lazily when `depth > 0` so top-level `conftest.py` scans never traverse
     /// local imports of unrelated fixtures unless another module actually imports from that
@@ -5780,46 +6139,39 @@ fn parse_decorator_fixture_meta(
 
 fn split_top_level_args(args: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let bytes = args.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for ch in args.chars() {
-        if let Some(q) = quote {
-            cur.push(ch);
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut start = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            idx,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            idx = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => {
-                quote = Some(ch);
-                cur.push(ch);
-            }
-            '(' | '[' | '{' => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ')' | ']' | '}' => {
-                depth = depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            ',' if depth == 0 => {
-                let piece = cur.trim();
+        match bytes[idx] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let piece = args[start..idx].trim();
                 if !piece.is_empty() {
                     out.push(piece.to_owned());
                 }
-                cur.clear();
+                start = idx + 1;
             }
-            _ => cur.push(ch),
+            _ => {}
         }
+        idx += 1;
     }
-    let tail = cur.trim();
+    let tail = args[start..].trim();
     if !tail.is_empty() {
         out.push(tail.to_owned());
     }
@@ -5937,24 +6289,26 @@ fn record_parsed_decorator_scope(
 
 fn extract_balanced_paren_inner(code: &str, open_idx: usize) -> Option<&str> {
     let after = &code[open_idx + 1..];
+    let bytes = after.as_bytes();
     let mut depth = 1usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (rel, ch) in after.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut rel = 0usize;
+    while rel < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            rel,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            rel = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => {
+        match bytes[rel] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return Some(&after[..rel]);
@@ -5962,6 +6316,7 @@ fn extract_balanced_paren_inner(code: &str, open_idx: usize) -> Option<&str> {
             }
             _ => {}
         }
+        rel += 1;
     }
     None
 }
@@ -5987,24 +6342,35 @@ fn inspect_non_decorator_fixture_calls(
     if !code.contains('(') {
         return;
     }
-    let mut quote: Option<char> = None;
+    if let Some(segs) = split_executable_code_with_fstrings(code) {
+        for seg in &segs {
+            inspect_non_decorator_fixture_calls_plain(seg, bindings, out);
+        }
+        return;
+    }
+    inspect_non_decorator_fixture_calls_plain(code, bindings, out);
+}
+
+fn inspect_non_decorator_fixture_calls_plain(
+    code: &str,
+    bindings: &FixtureDecoratorBindings,
+    out: &mut ParsedFileFixtureScopes,
+) {
+    if !code.contains('(') {
+        return;
+    }
+    let bytes = code.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (i, ch) in code.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_comment(bytes, idx, &mut quote, &mut escape) {
+            idx = next;
             continue;
         }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            continue;
-        }
-        if ch != '(' {
+        let i = idx;
+        idx += 1;
+        if bytes[i] != b'(' {
             continue;
         }
         let callee = extract_preceding_callee(&code[..i]);
@@ -6098,24 +6464,26 @@ fn parse_ident_and_optional_pep695(raw: &str) -> Option<(&str, &str)> {
     if !after_ident.starts_with('[') {
         return Some((ident, after_ident));
     }
+    let bytes = after_ident.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (idx, ch) in after_ident.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            idx,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            idx = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '[' => depth += 1,
-            ']' => {
+        match bytes[idx] {
+            b'[' => depth += 1,
+            b']' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some((ident, after_ident[idx + 1..].trim_start()));
@@ -6123,6 +6491,7 @@ fn parse_ident_and_optional_pep695(raw: &str) -> Option<(&str, &str)> {
             }
             _ => {}
         }
+        idx += 1;
     }
     None
 }
@@ -6134,25 +6503,27 @@ fn parse_def_name_and_params(sig: &str) -> Option<(String, Vec<String>)> {
         .or_else(|| sig.trim_start().strip_prefix("def "))?;
     let (fn_name, after_ident) = parse_ident_and_optional_pep695(rest)?;
     let after_open = after_ident.strip_prefix('(')?;
+    let bytes = after_open.as_bytes();
     let mut depth = 1usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
     let mut close_idx = None;
-    for (idx, ch) in after_open.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            idx,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            idx = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => {
+        match bytes[idx] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     close_idx = Some(idx);
@@ -6161,6 +6532,7 @@ fn parse_def_name_and_params(sig: &str) -> Option<(String, Vec<String>)> {
             }
             _ => {}
         }
+        idx += 1;
     }
     let params_str = &after_open[..close_idx.unwrap_or(after_open.len())];
     let mut params = Vec::new();
@@ -6263,7 +6635,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
             // inline suite after the closing `:` that must be scanned before continuing.
             if let Some(inline_suite) = extract_header_inline_suite(code) {
                 for part in split_top_level_semicolons(inline_suite) {
-                    if part.contains("getfixturevalue(") {
+                    if part.contains("getfixturevalue") {
                         let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(part);
                         if let Some((_, def_idx)) = active_fixture_def {
                             if let Some(def) = defs.get_mut(def_idx) {
@@ -6300,7 +6672,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         if let Some(prev) = pending_fixture.take() {
             record_parsed_decorator_scope(&prev, &mut unmatched_scopes);
         }
-        if code.contains("getfixturevalue(") {
+        if code.contains("getfixturevalue") {
             let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(code);
             if let Some((_, def_idx)) = active_fixture_def {
                 if let Some(def) = defs.get_mut(def_idx) {
@@ -6363,6 +6735,7 @@ fn parse_conftest_module_fixtures(content: &str) -> ConftestFixtureSummary {
         known_non_fixture_symbols: BTreeSet::new(),
         known_non_fixture_values: BTreeSet::new(),
         mutating_helper_symbols: BTreeSet::new(),
+        clean_return_helper_methods: BTreeMap::new(),
         mutating_helper_symbols_computed: false,
         is_cycle_placeholder: false,
         hit_import_cycle: false,
@@ -6400,7 +6773,7 @@ fn is_builtin_pytest_fixture(name: &str) -> bool {
     )
 }
 
-fn is_known_non_fixture_module_root(top_pkg: &str) -> bool {
+fn is_pure_stdlib_module_root(top_pkg: &str) -> bool {
     matches!(
         top_pkg,
         "__future__"
@@ -6574,7 +6947,13 @@ fn is_known_non_fixture_module_root(top_pkg: &str) -> bool {
             | "winsound"
             | "xmlrpc"
             | "zipapp"
-            | "flask"
+    )
+}
+
+fn is_known_third_party_non_fixture_root(top_pkg: &str) -> bool {
+    matches!(
+        top_pkg,
+        "flask"
             | "django"
             | "fastapi"
             | "starlette"
@@ -6620,6 +6999,10 @@ fn is_known_non_fixture_module_root(top_pkg: &str) -> bool {
             | "gunicorn"
             | "coverage"
     )
+}
+
+fn is_known_non_fixture_module_root(top_pkg: &str) -> bool {
+    is_pure_stdlib_module_root(top_pkg) || is_known_third_party_non_fixture_root(top_pkg)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -7261,6 +7644,15 @@ fn is_dynamic_stdlib_module(top_pkg: &str) -> bool {
             | "pdb"
             | "pickle"
             | "marshal"
+            | "shelve"
+            | "zipimport"
+            | "code"
+            | "codeop"
+            | "webbrowser"
+            | "pty"
+            | "_io"
+            | "_posixsubprocess"
+            | "_winapi"
     )
 }
 
@@ -7269,6 +7661,7 @@ const SCOPED_MOD_IMPORTLIB: u8 = 1 << 1;
 const SCOPED_MOD_PYDOC: u8 = 1 << 2;
 const SCOPED_MOD_PKGUTIL: u8 = 1 << 3;
 const SCOPED_MOD_MOCK: u8 = 1 << 4;
+const SCOPED_MOD_LOGGING: u8 = 1 << 5;
 
 fn scoped_reflective_mod_flag(top_pkg: &str) -> u8 {
     match top_pkg {
@@ -7277,6 +7670,7 @@ fn scoped_reflective_mod_flag(top_pkg: &str) -> u8 {
         "pydoc" => SCOPED_MOD_PYDOC,
         "pkgutil" => SCOPED_MOD_PKGUTIL,
         "unittest" | "mock" => SCOPED_MOD_MOCK,
+        "logging" => SCOPED_MOD_LOGGING,
         _ => 0,
     }
 }
@@ -7288,6 +7682,7 @@ fn scoped_reflective_attr_flag(ident: &str) -> u8 {
         "locate" | "resolve" => SCOPED_MOD_PYDOC,
         "resolve_name" => SCOPED_MOD_PKGUTIL,
         "patch" | "_patch" | "_patch_object" | "_patch_dict" | "_patch_multiple" => SCOPED_MOD_MOCK,
+        "dictConfig" | "fileConfig" | "listen" => SCOPED_MOD_LOGGING,
         _ => 0,
     }
 }
@@ -7303,6 +7698,13 @@ fn is_reflective_pytest_symbol(mod_name: &str, orig: &str) -> bool {
 fn is_unconditional_mutating_stdlib_import(top_pkg: &str, mod_name: &str) -> bool {
     matches!(top_pkg, "runpy" | "ctypes" | "_imp" | "_operator")
         || mod_name.starts_with("importlib._")
+        || mod_name == "logging.config"
+        || mod_name.starts_with("logging.config.")
+        || mod_name == "django.utils.module_loading"
+        || mod_name.starts_with("django.utils.module_loading.")
+        || mod_name == "werkzeug.utils"
+        || mod_name.starts_with("werkzeug.utils.")
+        || top_pkg == "pkg_resources"
 }
 
 fn is_reflective_stdlib_module(top_pkg: &str) -> bool {
@@ -7319,6 +7721,7 @@ fn is_reflective_stdlib_module(top_pkg: &str) -> bool {
             | "traceback"
             | "unittest"
             | "mock"
+            | "logging"
     )
 }
 
@@ -7340,6 +7743,12 @@ fn is_reflective_stdlib_symbol(top_pkg: &str, orig: &str) -> bool {
         "sys" => matches!(
             orig,
             "modules"
+                | "meta_path"
+                | "path_hooks"
+                | "path_importer_cache"
+                | "addaudithook"
+                | "excepthook"
+                | "unraisablehook"
                 | "_getframe"
                 | "_current_frames"
                 | "_current_exceptions"
@@ -7372,6 +7781,7 @@ fn is_reflective_stdlib_symbol(top_pkg: &str, orig: &str) -> bool {
                 || orig.starts_with("_patch")
                 || matches!(orig, "_importer" | "_dot_lookup")
         }
+        "logging" => matches!(orig, "config" | "dictConfig" | "fileConfig" | "listen"),
         _ => false,
     }
 }
@@ -7437,7 +7847,7 @@ fn is_benign_builtin_call(name: &str) -> bool {
 
 fn is_benign_pytest_attr(attr_path: &str) -> bool {
     attr_path == "mark"
-        || attr_path.starts_with("mark.")
+        || (attr_path.starts_with("mark.") && attr_path != "mark.usefixtures")
         || matches!(
             attr_path,
             "param"
@@ -7449,6 +7859,8 @@ fn is_benign_pytest_attr(attr_path: &str) -> bool {
                 | "fixture"
                 | "deprecated_call"
                 | "StashKey"
+                | "UsageError"
+                | "Config"
         )
 }
 
@@ -7502,8 +7914,10 @@ fn is_benign_chained_value_method(method: &str) -> bool {
         method,
         "resolve"
             | "parent"
+            | "stem"
             | "expanduser"
             | "absolute"
+            | "is_absolute"
             | "joinpath"
             | "with_name"
             | "with_suffix"
@@ -7540,46 +7954,97 @@ fn is_benign_chained_value_method(method: &str) -> bool {
     )
 }
 
+/// Guard chained value calls so `Path.replace(target)` (1 arg) and Python 3.14+ `Path.copy(dst)`
+/// (>= 1 arg) cannot slip through under `str.replace(old, new[, count])` / `dict.copy()`.
+fn is_benign_chained_value_call(chain: &str, call_inner: &str) -> bool {
+    if !chain.split('.').all(is_benign_chained_value_method) {
+        return false;
+    }
+    match chain.rsplit('.').next().unwrap_or("") {
+        "copy" => call_inner.trim().is_empty(),
+        "replace" => {
+            let args = split_top_level_args(call_inner);
+            (2..=3).contains(&args.len())
+                && !args.iter().any(|a| a.trim_start().starts_with('*'))
+                && find_top_level_assign(&args[0]).is_none()
+                && find_top_level_assign(&args[1]).is_none()
+        }
+        _ => true,
+    }
+}
+
+fn is_single_balanced_list_literal(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = advance_py_string_or_comment(bytes, i, &mut quote, &mut escape) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1 == bytes.len();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn strip_balanced_outer_brackets(mut expr: &str) -> &str {
     loop {
         let trimmed = expr.trim();
         let pair = if trimmed.starts_with('(') && trimmed.ends_with(')') {
-            Some(('(', ')'))
+            Some((b'(', b')'))
         } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            Some(('[', ']'))
+            Some((b'[', b']'))
         } else {
             None
         };
-        let Some((open_ch, close_ch)) = pair else {
+        let Some((open_b, close_b)) = pair else {
             return trimmed;
         };
+        let bytes = trimmed.as_bytes();
         let mut depth = 0usize;
-        let mut quote: Option<char> = None;
+        let mut quote: Option<(u8, bool)> = None;
         let mut escape = false;
+        let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
         let mut closes_at_end = true;
-        for (idx, ch) in trimmed.char_indices() {
-            if let Some(q) = quote {
-                if escape {
-                    escape = false;
-                } else if ch == '\\' {
-                    escape = true;
-                } else if ch == q {
-                    quote = None;
-                }
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if let Some(next) = advance_py_string_or_fstring_atom(
+                bytes,
+                idx,
+                &mut quote,
+                &mut escape,
+                &mut interp_stack,
+            ) {
+                idx = next;
                 continue;
             }
-            match ch {
-                '"' | '\'' => quote = Some(ch),
-                c if c == open_ch => depth += 1,
-                c if c == close_ch => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 && idx + ch.len_utf8() < trimmed.len() {
-                        closes_at_end = false;
-                        break;
-                    }
+            let b = bytes[idx];
+            if b == open_b {
+                depth += 1;
+            } else if b == close_b {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx + 1 < bytes.len() {
+                    closes_at_end = false;
+                    break;
                 }
-                _ => {}
             }
+            idx += 1;
         }
         if closes_at_end && depth == 0 {
             expr = &trimmed[1..trimmed.len() - 1];
@@ -7592,26 +8057,23 @@ fn strip_balanced_outer_brackets(mut expr: &str) -> &str {
 fn split_top_level_assign_chain(stmt: &str) -> Vec<&str> {
     let bytes = stmt.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
     let mut parts = Vec::new();
     let mut start = 0usize;
-    for (i, ch) in stmt.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) =
+            advance_py_string_or_fstring_atom(bytes, i, &mut quote, &mut escape, &mut interp_stack)
+        {
+            i = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            '=' if depth == 0 => {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => {
                 let prev = i.checked_sub(1).map(|p| bytes[p]);
                 let next = bytes.get(i + 1).copied();
                 let is_non_assign = matches!(
@@ -7638,6 +8100,7 @@ fn split_top_level_assign_chain(stmt: &str) -> Vec<&str> {
             }
             _ => {}
         }
+        i += 1;
     }
     if !parts.is_empty() {
         parts.push(stmt[start..].trim());
@@ -7772,32 +8235,32 @@ fn contains_py_call_outside_strings(code: &str, callee: &str) -> bool {
     false
 }
 
-/// Return `true` if `code` contains `token` outside Python string literals.
+/// Return `true` if `code` contains `token` outside Python string literals and comments
+/// (including inside PEP 701 `f`/`t`-string `{...}` interpolations).
 fn contains_token_outside_strings(code: &str, token: &str) -> bool {
+    if !code.contains(token) {
+        return false;
+    }
+    if let Some(segs) = split_executable_code_with_fstrings(code) {
+        return segs
+            .iter()
+            .any(|seg| contains_token_outside_strings_plain(seg, token));
+    }
+    contains_token_outside_strings_plain(code, token)
+}
+
+fn contains_token_outside_strings_plain(code: &str, token: &str) -> bool {
     if !code.contains(token) {
         return false;
     }
     let bytes = code.as_bytes();
     let tbytes = token.as_bytes();
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            i += 1;
+        if let Some(next) = advance_py_string_or_comment(bytes, i, &mut quote, &mut escape) {
+            i = next;
             continue;
         }
         if bytes[i..].starts_with(tbytes) {
@@ -8160,6 +8623,23 @@ fn is_reflective_getattr_name(attr: &str) -> bool {
             | "_patch_object"
             | "_patch_dict"
             | "_patch_multiple"
+            | "dictConfig"
+            | "fileConfig"
+            | "listen"
+            | "import_string"
+            | "load_entry_point"
+            | "_arg2fixturedefs"
+            | "_nodeid_and_autousenames"
+            | "_inicache"
+            | "override_ini"
+            | "inicfg"
+            | "_store"
+            | "meta_path"
+            | "path_hooks"
+            | "path_importer_cache"
+            | "addaudithook"
+            | "hook"
+            | "ihook"
     )
 }
 
@@ -8379,39 +8859,29 @@ fn contains_pluginmanager_register(code: &str) -> bool {
 fn extract_def_inline_suite(code: &str) -> Option<&str> {
     let bytes = code.as_bytes();
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
     let mut saw_paren = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '#' {
+        if quote.is_none() && interp_stack.is_empty() && bytes[i] == b'#' {
             break;
         }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            i += 1;
+        if let Some(next) =
+            advance_py_string_or_fstring_atom(bytes, i, &mut quote, &mut escape, &mut interp_stack)
+        {
+            i = next;
             continue;
         }
-        match ch {
-            '(' => {
+        match bytes[i] {
+            b'(' => {
                 saw_paren = true;
                 depth += 1;
             }
-            '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ':' if saw_paren && depth == 0 => {
+            b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if saw_paren && depth == 0 && bytes.get(i + 1) != Some(&b'=') => {
                 let tail = code[i + 1..].trim();
                 if tail.is_empty() || tail.starts_with('#') {
                     return None;
@@ -9768,6 +10238,9 @@ fn contains_dynamic_namespace_mutation_plain(
         || contains_py_call_outside_strings(code, "exec")
         || contains_py_call_outside_strings(code, "eval")
         || contains_py_call_outside_strings(code, "__import__")
+        || contains_py_call_outside_strings(code, "dictConfig")
+        || contains_py_call_outside_strings(code, "fileConfig")
+        || contains_qualified_attr_outside_strings(code, "logging", "config")
         || contains_unambiguous_reflective_attr(code)
         || contains_unsafe_getattr_call(code)
         || contains_unsafe_dot_modules_access(code)
@@ -9840,7 +10313,324 @@ fn is_conftest_pre_collection_hook_name(name: &str) -> bool {
             | "pytest_cmdline_parse"
             | "pytest_sessionstart"
             | "pytest_plugin_registered"
+            | "pytest_collection"
+            | "pytest_collectstart"
+            | "pytest_make_collect_report"
+            | "pytest_collectreport"
+            | "pytest_collect_directory"
+            | "pytest_collect_file"
+            | "pytest_ignore_collect"
+            | "pytest_pycollect_makemodule"
+            | "pytest_pycollect_makeitem"
+            | "pytest_generate_tests"
+            | "pytest_itemcollected"
     )
+}
+
+fn is_allowlisted_structured_hook_name(name: &str) -> bool {
+    matches!(
+        name,
+        "pytest_configure" | "pytest_addoption" | "pytest_cmdline_main" | "pytest_itemcollected"
+    )
+}
+
+fn is_dynamic_fixture_activation_hook_name(name: &str) -> bool {
+    matches!(
+        name,
+        "pytest_collection_modifyitems"
+            | "pytest_collection_finish"
+            | "pytest_runtestloop"
+            | "pytest_runtest_protocol"
+            | "pytest_runtest_setup"
+            | "pytest_runtest_call"
+            | "pytest_pyfunc_call"
+            | "pytest_fixture_setup"
+    )
+}
+
+fn is_unsafe_stdlib_dotted_call(rest: &str) -> bool {
+    if rest.split('.').any(|seg| {
+        matches!(
+            seg,
+            "meta_path"
+                | "path_hooks"
+                | "path_importer_cache"
+                | "addaudithook"
+                | "excepthook"
+                | "unraisablehook"
+                | "__dict__"
+                | "__globals__"
+                | "__subclasses__"
+                | "__builtins__"
+                | "__loader__"
+                | "__spec__"
+        )
+    }) {
+        return true;
+    }
+    let leaf = rest.rsplit('.').next().unwrap_or("");
+    if (leaf.starts_with('_') && leaf != "_is_gil_enabled")
+        || leaf.starts_with("fork")
+        || leaf.starts_with("spawn")
+        || leaf.starts_with("exec")
+        || leaf.starts_with("create_subprocess")
+    {
+        return true;
+    }
+    matches!(
+        leaf,
+        "dictConfig"
+            | "fileConfig"
+            | "listen"
+            | "basicConfig"
+            | "FileHandler"
+            | "RotatingFileHandler"
+            | "TimedRotatingFileHandler"
+            | "WatchedFileHandler"
+            | "import_module"
+            | "reload"
+            | "import_string"
+            | "load_entry_point"
+            | "resolve_name"
+            | "safeimport"
+            | "importfile"
+            | "locate"
+            | "get_type_hints"
+            | "evaluate_forward_ref"
+            | "settrace"
+            | "setprofile"
+            | "getmodule"
+            | "currentframe"
+            | "stack"
+            | "trace"
+            | "getouterframes"
+            | "getinnerframes"
+            | "getmembers"
+            | "getmembers_static"
+            | "getattr_static"
+            | "getclosurevars"
+            | "get_referrers"
+            | "get_referents"
+            | "get_objects"
+            | "attrgetter"
+            | "methodcaller"
+            | "setitem"
+            | "delitem"
+            | "walk_stack"
+            | "walk_tb"
+            | "patch"
+            | "open"
+            | "fdopen"
+            | "FileIO"
+            | "write"
+            | "writelines"
+            | "write_text"
+            | "write_bytes"
+            | "pwrite"
+            | "pwritev"
+            | "writev"
+            | "sendfile"
+            | "copy_file_range"
+            | "truncate"
+            | "ftruncate"
+            | "dump"
+            | "connect"
+            | "ZipFile"
+            | "TarFile"
+            | "GzipFile"
+            | "BZ2File"
+            | "LZMAFile"
+            | "writer"
+            | "DictWriter"
+            | "input"
+            | "copy"
+            | "copy_into"
+            | "copyfile"
+            | "copy2"
+            | "copytree"
+            | "copyfileobj"
+            | "move"
+            | "move_into"
+            | "rename"
+            | "replace"
+            | "renames"
+            | "symlink"
+            | "symlink_to"
+            | "link"
+            | "hardlink_to"
+            | "touch"
+            | "mkdir"
+            | "makedirs"
+            | "unlink"
+            | "remove"
+            | "removedirs"
+            | "rmdir"
+            | "rmtree"
+            | "chmod"
+            | "chown"
+            | "lchmod"
+            | "lchown"
+            | "mknod"
+            | "mkfifo"
+            | "mkstemp"
+            | "mkdtemp"
+            | "NamedTemporaryFile"
+            | "TemporaryFile"
+            | "SpooledTemporaryFile"
+            | "TemporaryDirectory"
+            | "urlretrieve"
+            | "extract"
+            | "extractall"
+            | "unpack_archive"
+            | "make_archive"
+            | "compile_file"
+            | "compile_dir"
+            | "compile_path"
+            | "system"
+            | "popen"
+            | "Popen"
+            | "run"
+            | "check_call"
+            | "check_output"
+            | "call"
+            | "getoutput"
+            | "getstatusoutput"
+            | "startfile"
+            | "posix_spawn"
+            | "posix_spawnp"
+            | "kill"
+            | "killpg"
+            | "abort"
+    )
+}
+
+fn is_dangerous_hook_ident(ident: &str) -> bool {
+    matches!(
+        ident,
+        "_fixturemanager"
+            | "parsefactories"
+            | "_arg2fixturedefs"
+            | "_nodeid_and_autousenames"
+            | "_inicache"
+            | "override_ini"
+            | "_store"
+            | "meta_path"
+            | "path_hooks"
+            | "path_importer_cache"
+            | "addaudithook"
+            | "excepthook"
+            | "unraisablehook"
+            | "__subclasses__"
+            | "__globals__"
+            | "__builtins__"
+            | "__closure__"
+            | "__code__"
+            | "__func__"
+            | "__self__"
+            | "__dict__"
+            | "__class__"
+            | "__bases__"
+            | "__mro__"
+            | "__import__"
+            | "__loader__"
+            | "__spec__"
+            | "__getattribute__"
+            | "__setattr__"
+            | "__delattr__"
+            | "__init_subclass__"
+            | "__set_name__"
+            | "__prepare__"
+            | "f_globals"
+            | "f_locals"
+            | "f_builtins"
+            | "f_back"
+            | "gi_frame"
+            | "cr_frame"
+            | "ag_frame"
+            | "tb_frame"
+            | "cell_contents"
+    )
+}
+
+fn is_benign_add_marker_call(call_inner: &str, pytest_modules: &HashSet<String>) -> bool {
+    let args = split_top_level_args(call_inner);
+    if args.is_empty() || args.len() > 2 || args.iter().any(|a| a.trim_start().starts_with('*')) {
+        return false;
+    }
+    let first = if let Some((kw, val)) = find_top_level_assign(&args[0]) {
+        if kw.trim() != "marker" {
+            return false;
+        }
+        val.trim()
+    } else {
+        args[0].trim()
+    };
+    let first_clean = strip_balanced_outer_parens(first);
+    let marker_ok = if let Some((lit, rest)) = consume_plain_string_concat_value(first_clean) {
+        rest.trim().is_empty() && !lit.trim().eq_ignore_ascii_case("usefixtures")
+    } else if is_simple_dotted_ident(first_clean)
+        && let Some((root, rest)) = first_clean.split_once('.')
+        && pytest_modules.contains(root)
+        && let Some(mname) = rest.strip_prefix("mark.")
+    {
+        is_valid_py_ident(mname)
+            && !mname.starts_with('_')
+            && !mname.eq_ignore_ascii_case("usefixtures")
+    } else {
+        false
+    };
+    if !marker_ok {
+        return false;
+    }
+    if let Some(second) = args.get(1) {
+        let val = match find_top_level_assign(second) {
+            Some((kw, v)) if kw.trim() == "append" => v.trim(),
+            None => second.trim(),
+            _ => return false,
+        };
+        if !matches!(strip_balanced_outer_parens(val), "True" | "False") {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_benign_builtin_exception_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Exception"
+            | "RuntimeError"
+            | "ImportError"
+            | "ModuleNotFoundError"
+            | "ValueError"
+            | "TypeError"
+            | "OSError"
+            | "NotImplementedError"
+            | "AssertionError"
+            | "KeyError"
+            | "AttributeError"
+    )
+}
+
+fn extract_def_param_names(params_clean: &str, out: &mut HashSet<String>) {
+    for raw in split_top_level_args(params_clean) {
+        let p = raw.trim();
+        if p.is_empty() || p == "/" || p == "*" {
+            continue;
+        }
+        let no_star = p.trim_start_matches('*').trim();
+        let decl = match find_top_level_assign(no_star) {
+            Some((l, _)) => l.trim(),
+            None => no_star,
+        };
+        let pname = match find_top_level_colon(decl) {
+            Some(c) => decl[..c].trim(),
+            None => decl,
+        };
+        if is_valid_py_ident(pname) {
+            out.insert(pname.to_owned());
+        }
+    }
 }
 
 /// Extract identifier targets declared by any `global <name>[, ...]` statement in `code`
@@ -9882,18 +10672,98 @@ fn extract_global_stmt_names(code: &str) -> Vec<&str> {
     names
 }
 
+#[derive(Clone, Debug)]
+enum LocalReturnTarget {
+    Ctor(String),
+    Var(String),
+    Opaque,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalBenignImportKind {
+    Django,
+    DjangoConf,
+    DjangoSettings,
+    DjangoSetup,
+    Importlib,
+    Os,
+    StdlibModule,
+    StdlibSymbol,
+}
+
 #[derive(Clone, Debug, Default)]
 struct LocalSymbolBodyFacts {
     has_namespace_mutation: bool,
     has_global_stmt: bool,
     has_hook_or_plugins_global: bool,
+    has_non_trivial_body: bool,
+    has_dangerous_dunder_or_pytest_internal: bool,
+    has_unallowed_sub_or_del: bool,
+    has_lambda: bool,
+    is_class_body: bool,
+    pending_classmethod: bool,
+    pending_property: bool,
     /// Bitmask of `SCOPED_MOD_*` modules imported locally inside this symbol body.
     local_reflective_mod_flags: u8,
     referenced_idents: HashSet<String>,
     /// Local imports inside the symbol body: `(dots, mod_name, optional_orig_name)`.
     local_imports: Vec<(usize, String, Option<String>)>,
-    /// Executable body/header segments containing `(` for module-level purity checks.
+    /// Local non-stdlib/non-pytest bound import aliases inside this symbol body.
+    local_import_aliases: HashSet<String>,
+    /// Local pure-stdlib module aliases, symbol aliases, `importlib`, `os`, and `django` aliases.
+    local_stdlib_modules: HashSet<String>,
+    local_stdlib_symbols: HashSet<String>,
+    local_importlib_aliases: HashSet<String>,
+    local_os_aliases: HashSet<String>,
+    local_django_modules: HashSet<String>,
+    local_django_conf_modules: HashSet<String>,
+    local_django_settings_aliases: HashSet<String>,
+    local_django_setup_aliases: HashSet<String>,
+    /// Single-dot `root.attr = ...` assignment roots inside this symbol body.
+    mutated_attr_roots: HashSet<String>,
+    /// Dotted subscript assignment prefixes (`root.sub[...] = ...`) inside this symbol body.
+    mutated_dotted_sub_prefixes: HashSet<String>,
+    /// Bare variable subscript assignment roots (`var[...] = ...`) inside this symbol body.
+    mutated_bare_sub_roots: HashSet<String>,
+    /// Parameter names declared on this `def` (or its nested method `def`s inside a `class`).
+    param_names: HashSet<String>,
+    /// First parameter names of direct `@classmethod` methods declared on a `class` body.
+    classmethod_cls_names: HashSet<String>,
+    /// Explicit direct `def` method names declared on a `class` body (excludes class/dataclass fields).
+    class_method_names: HashSet<String>,
+    /// Loop variables bound by `for <v> in <param>:` (for read-only `item.get_closest_marker`).
+    param_iter_vars: HashSet<String>,
+    /// Local variables bound strictly by `var = <param>.getgroup(...)`.
+    option_group_vars: HashSet<String>,
+    /// Local variables bound strictly by `var = [...]` / `var = list(...)`.
+    local_list_vars: HashSet<String>,
+    /// Local variables bound strictly by `var = <BareCallee>(...)` (un-poisoned).
+    local_ctor_vars: HashMap<String, String>,
+    /// Local variables reassigned to non-matching RHS (blocks stale `param`/`group`/`ctor`/`list`/local imports).
+    poisoned_local_vars: HashSet<String>,
+    /// Any identifier locally bound inside this symbol body (including local imports & comprehension
+    /// targets), preventing a parameter or local from inheriting a module-scope allowlist alias.
+    local_shadowed_mod_vars: HashSet<String>,
+    /// Local `def <name>` names defined inside this symbol body (their bodies are already tracked).
+    nested_def_names: HashSet<String>,
+    /// Direct `return <expr>` targets of a top-level `def` (ignoring nested `def` returns).
+    top_level_returns: Vec<LocalReturnTarget>,
+    /// Executable body/header segments containing `(` for module-level and hook purity checks.
     call_exprs: Vec<String>,
+}
+
+impl LocalSymbolBodyFacts {
+    fn is_unshadowed_mod_ident(&self, id: &str) -> bool {
+        !self.param_names.contains(id)
+            && !self.param_iter_vars.contains(id)
+            && !self.option_group_vars.contains(id)
+            && !self.local_list_vars.contains(id)
+            && !self.local_ctor_vars.contains_key(id)
+            && !self.nested_def_names.contains(id)
+            && !self.poisoned_local_vars.contains(id)
+            && !self.local_import_aliases.contains(id)
+            && !self.local_shadowed_mod_vars.contains(id)
+    }
 }
 
 fn is_python_keyword_or_bool(ident: &str) -> bool {
@@ -9939,25 +10809,10 @@ fn is_python_keyword_or_bool(ident: &str) -> bool {
 
 fn has_interpolated_string_prefix(code: &str) -> bool {
     let bytes = code.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b != b'"' && b != b'\'' {
-            continue;
-        }
-        let mut p = i;
-        while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
-            p -= 1;
-        }
-        let len = i - p;
-        if (1..=2).contains(&len)
-            && (p == 0 || (!bytes[p - 1].is_ascii_alphanumeric() && bytes[p - 1] != b'_'))
-            && bytes[p..i]
-                .iter()
-                .any(|&ch| matches!(ch, b'f' | b'F' | b't' | b'T'))
-        {
-            return true;
-        }
-    }
-    false
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| (b == b'"' || b == b'\'') && is_interpolated_quote_at(bytes, i))
 }
 
 /// When `code` contains an f-string or t-string prefix (`f`/`F`/`t`/`T`), split executable code
@@ -10140,19 +10995,13 @@ fn split_executable_code_with_fstrings(code: &str) -> Option<Vec<String>> {
         }
         if b == b'"' || b == b'\'' {
             let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
-            let mut p = i;
-            while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
-                p -= 1;
-            }
-            let prefix_boundary =
-                p == 0 || (!bytes[p - 1].is_ascii_alphanumeric() && bytes[p - 1] != b'_');
-            let is_interpolated = prefix_boundary
-                && (i - p) <= 2
-                && bytes[p..i]
-                    .iter()
-                    .any(|&ch| matches!(ch, b'f' | b'F' | b't' | b'T'));
+            let is_interpolated = is_interpolated_quote_at(bytes, i);
             let cur = buf_stack.last_mut().unwrap();
             if is_interpolated {
+                let mut p = i;
+                while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
+                    p -= 1;
+                }
                 let prefix = &code[p..i];
                 if cur.ends_with(prefix) {
                     cur.truncate(cur.len() - prefix.len());
@@ -10351,10 +11200,411 @@ fn should_skip_helper_module_probe(dots: usize, mod_name: &str) -> bool {
     if matches!(top_pkg, "__future__" | "pytest" | "_pytest") {
         return true;
     }
-    if is_known_non_fixture_module_root(top_pkg) {
-        return !(mod_name == "sqlalchemy.testing" || mod_name.starts_with("sqlalchemy.testing."));
+    if mod_name == "django" || mod_name == "django.conf" {
+        return true;
     }
-    false
+    is_pure_stdlib_module_root(top_pkg)
+}
+
+fn find_top_level_aug_assign_lhs(part: &str) -> Option<&str> {
+    let bytes = part.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = advance_py_string_or_comment(bytes, i, &mut quote, &mut escape) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 && i > 0 => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    i += 2;
+                    continue;
+                }
+                let prev = bytes[i - 1];
+                if matches!(prev, b'+' | b'-' | b'%' | b'&' | b'|' | b'^' | b'@') {
+                    return Some(part[..i - 1].trim());
+                }
+                if matches!(prev, b'*' | b'/') {
+                    let start = if i >= 2 && bytes[i - 2] == prev {
+                        i - 2
+                    } else {
+                        i - 1
+                    };
+                    return Some(part[..start].trim());
+                }
+                if matches!(prev, b'<' | b'>') && i >= 2 && bytes[i - 2] == prev {
+                    return Some(part[..i - 2].trim());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn collect_target_mutation_facts(
+    raw: &str,
+    is_delete: bool,
+    facts: &mut LocalSymbolBodyFacts,
+    depth: usize,
+) {
+    if depth >= 16 {
+        facts.has_unallowed_sub_or_del = true;
+        return;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let no_star = trimmed.strip_prefix('*').map_or(trimmed, str::trim);
+    let unwrapped = strip_balanced_outer_brackets(no_star);
+    let no_ann = find_top_level_colon(unwrapped)
+        .map_or(unwrapped, |c| &unwrapped[..c])
+        .trim();
+    let items = split_top_level_args(no_ann);
+    if items.len() > 1 {
+        for it in items {
+            collect_target_mutation_facts(&it, is_delete, facts, depth + 1);
+        }
+        return;
+    }
+    let single = items.first().map_or(no_ann, |s| s.trim());
+    let single_no_star = single.strip_prefix('*').map_or(single, str::trim);
+    let single_unwrapped = strip_balanced_outer_brackets(single_no_star);
+    if single_unwrapped != trimmed && single_unwrapped != no_ann {
+        collect_target_mutation_facts(single_unwrapped, is_delete, facts, depth + 1);
+        return;
+    }
+    if !single_unwrapped.contains(['.', '[']) {
+        return;
+    }
+    if is_delete {
+        facts.has_unallowed_sub_or_del = true;
+        return;
+    }
+    // Check outermost subscript `[...]` at the tail (e.g. `config.stash[k]`, `os.environ[k]`,
+    // `items[:]`). Any chained attribute after `]` (e.g. `arr[0].x = 1`) fails closed.
+    if single_unwrapped.ends_with(']') {
+        let bytes = single_unwrapped.as_bytes();
+        let mut bdepth = 0usize;
+        let mut open_br = None;
+        for (idx, &b) in bytes.iter().enumerate().rev() {
+            if b == b']' {
+                bdepth += 1;
+            } else if b == b'[' {
+                bdepth = bdepth.saturating_sub(1);
+                if bdepth == 0 {
+                    open_br = Some(idx);
+                    break;
+                }
+            }
+        }
+        let Some(br_idx) = open_br else {
+            facts.has_unallowed_sub_or_del = true;
+            return;
+        };
+        let prefix = strip_balanced_outer_parens(single_unwrapped[..br_idx].trim());
+        if !is_simple_dotted_ident(prefix) {
+            facts.has_unallowed_sub_or_del = true;
+            return;
+        }
+        if prefix.contains('.') {
+            facts.mutated_dotted_sub_prefixes.insert(prefix.to_owned());
+        } else {
+            facts.mutated_bare_sub_roots.insert(prefix.to_owned());
+        }
+        return;
+    }
+    if is_simple_dotted_ident(single_unwrapped)
+        && single_unwrapped.matches('.').count() == 1
+        && let Some((root, _attr)) = single_unwrapped.split_once('.')
+    {
+        facts.mutated_attr_roots.insert(root.to_owned());
+    } else {
+        facts.has_unallowed_sub_or_del = true;
+    }
+}
+
+fn clear_local_benign_import_aliases(name: &str, facts: &mut LocalSymbolBodyFacts) {
+    facts.local_stdlib_modules.remove(name);
+    facts.local_stdlib_symbols.remove(name);
+    facts.local_importlib_aliases.remove(name);
+    facts.local_os_aliases.remove(name);
+    facts.local_django_modules.remove(name);
+    facts.local_django_conf_modules.remove(name);
+    facts.local_django_settings_aliases.remove(name);
+    facts.local_django_setup_aliases.remove(name);
+}
+
+fn poison_local_var(name: &str, facts: &mut LocalSymbolBodyFacts) {
+    facts.poisoned_local_vars.insert(name.to_owned());
+    facts.local_shadowed_mod_vars.insert(name.to_owned());
+    facts.param_names.remove(name);
+    facts.classmethod_cls_names.remove(name);
+    facts.param_iter_vars.remove(name);
+    facts.option_group_vars.remove(name);
+    facts.local_list_vars.remove(name);
+    facts.local_ctor_vars.remove(name);
+    clear_local_benign_import_aliases(name, facts);
+}
+
+fn record_local_benign_import(
+    alias: &str,
+    kind: LocalBenignImportKind,
+    facts: &mut LocalSymbolBodyFacts,
+) {
+    let matches_existing = match kind {
+        LocalBenignImportKind::Django => facts.local_django_modules.contains(alias),
+        LocalBenignImportKind::DjangoConf => facts.local_django_conf_modules.contains(alias),
+        LocalBenignImportKind::DjangoSettings => {
+            facts.local_django_settings_aliases.contains(alias)
+        }
+        LocalBenignImportKind::DjangoSetup => facts.local_django_setup_aliases.contains(alias),
+        LocalBenignImportKind::Importlib => facts.local_importlib_aliases.contains(alias),
+        LocalBenignImportKind::Os => {
+            facts.local_os_aliases.contains(alias) && facts.local_stdlib_modules.contains(alias)
+        }
+        LocalBenignImportKind::StdlibModule => {
+            facts.local_stdlib_modules.contains(alias) && !facts.local_os_aliases.contains(alias)
+        }
+        LocalBenignImportKind::StdlibSymbol => facts.local_stdlib_symbols.contains(alias),
+    };
+    if !facts.is_unshadowed_mod_ident(alias) && !matches_existing {
+        poison_local_var(alias, facts);
+        return;
+    }
+    facts.local_shadowed_mod_vars.insert(alias.to_owned());
+    if matches_existing {
+        return;
+    }
+    match kind {
+        LocalBenignImportKind::Django => {
+            facts.local_django_modules.insert(alias.to_owned());
+        }
+        LocalBenignImportKind::DjangoConf => {
+            facts.local_django_conf_modules.insert(alias.to_owned());
+        }
+        LocalBenignImportKind::DjangoSettings => {
+            facts.local_django_settings_aliases.insert(alias.to_owned());
+        }
+        LocalBenignImportKind::DjangoSetup => {
+            facts.local_django_setup_aliases.insert(alias.to_owned());
+        }
+        LocalBenignImportKind::Importlib => {
+            facts.local_importlib_aliases.insert(alias.to_owned());
+        }
+        LocalBenignImportKind::Os => {
+            facts.local_os_aliases.insert(alias.to_owned());
+            facts.local_stdlib_modules.insert(alias.to_owned());
+        }
+        LocalBenignImportKind::StdlibModule => {
+            facts.local_stdlib_modules.insert(alias.to_owned());
+        }
+        LocalBenignImportKind::StdlibSymbol => {
+            facts.local_stdlib_symbols.insert(alias.to_owned());
+        }
+    }
+}
+
+fn poison_bare_target_idents(target: &str, facts: &mut LocalSymbolBodyFacts, comp_only: bool) {
+    let mut idents = HashSet::new();
+    extract_idents_from_plain_code(target, &mut idents);
+    for id in idents {
+        if is_python_keyword_or_bool(&id) {
+            continue;
+        }
+        if comp_only {
+            facts.local_shadowed_mod_vars.insert(id.clone());
+            clear_local_benign_import_aliases(&id, facts);
+        } else {
+            poison_local_var(&id, facts);
+        }
+    }
+}
+
+fn record_comprehension_and_walrus_shadowing(seg: &str, facts: &mut LocalSymbolBodyFacts) {
+    if !seg.contains(":=") && !seg.contains("for") {
+        return;
+    }
+    let bytes = seg.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = advance_py_string_or_comment(bytes, i, &mut quote, &mut escape) {
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b':' if bytes.get(i + 1) == Some(&b'=') => {
+                let lhs = seg[..i].trim_end();
+                let ident = extract_preceding_callee(lhs);
+                if is_valid_py_ident(ident) && !is_python_keyword_or_bool(ident) {
+                    poison_local_var(ident, facts);
+                }
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if depth > 0
+            && i + 3 <= bytes.len()
+            && &bytes[i..i + 3] == b"for"
+            && (i == 0 || !is_py_ident_char(seg[..i].chars().next_back().unwrap_or(' ')))
+            && seg[i + 3..].starts_with(|c: char| !is_py_ident_char(c))
+        {
+            let target_start = i + 3;
+            let mut j = target_start;
+            let mut inner_depth = 0usize;
+            let mut q2: Option<(u8, bool)> = None;
+            let mut esc2 = false;
+            while j < bytes.len() {
+                if let Some(next) = advance_py_string_or_comment(bytes, j, &mut q2, &mut esc2) {
+                    j = next;
+                    continue;
+                }
+                match bytes[j] {
+                    b'(' | b'[' | b'{' => inner_depth += 1,
+                    b')' | b']' | b'}' => {
+                        if inner_depth == 0 {
+                            break;
+                        }
+                        inner_depth -= 1;
+                    }
+                    _ if inner_depth == 0
+                        && j + 2 <= bytes.len()
+                        && &bytes[j..j + 2] == b"in"
+                        && seg[..j].ends_with(|c: char| !is_py_ident_char(c))
+                        && seg[j + 2..].starts_with(|c: char| !is_py_ident_char(c)) =>
+                    {
+                        poison_bare_target_idents(&seg[target_start..j], facts, true);
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn extract_first_def_param_name(params_clean: &str) -> Option<String> {
+    let first = split_top_level_args(params_clean).into_iter().next()?;
+    let p = first.trim();
+    if p.is_empty() || p == "/" || p == "*" || p.starts_with('*') {
+        return None;
+    }
+    let decl = match find_top_level_assign(p) {
+        Some((l, _)) => l.trim(),
+        None => p,
+    };
+    let pname = match find_top_level_colon(decl) {
+        Some(c) => decl[..c].trim(),
+        None => decl,
+    };
+    is_valid_py_ident(pname).then(|| pname.to_owned())
+}
+
+fn split_simple_annotated_stmt(part: &str) -> Option<(&str, Option<&str>)> {
+    let chain = split_top_level_assign_chain(part);
+    if chain.len() == 2 {
+        let lhs_t = chain[0].trim();
+        let c = find_top_level_colon(lhs_t)?;
+        let ident = lhs_t[..c].trim();
+        if is_valid_py_ident(ident) && !is_python_keyword_or_bool(ident) {
+            return Some((ident, Some(chain[1].trim())));
+        }
+        return None;
+    }
+    if chain.len() > 2 {
+        return None;
+    }
+    let trimmed = part.trim();
+    let c = find_top_level_colon(trimmed)?;
+    let ident = trimmed[..c].trim();
+    if is_valid_py_ident(ident) && !is_python_keyword_or_bool(ident) {
+        return Some((ident, None));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_def_header_expr_facts(
+    tp: &str,
+    params: &str,
+    ret: Option<&str>,
+    future_annotations: bool,
+    dynamic_import_aliases: &HashSet<String>,
+    importlib_aliases: &HashSet<String>,
+    dynamic_exec_aliases: &HashSet<String>,
+    facts: &mut LocalSymbolBodyFacts,
+) {
+    if !tp.is_empty() {
+        record_local_symbol_expr_facts(
+            tp,
+            dynamic_import_aliases,
+            importlib_aliases,
+            dynamic_exec_aliases,
+            facts,
+        );
+    }
+    let skip_ann = future_annotations
+        && !has_interpolated_string_prefix(params)
+        && ret.is_none_or(|r| !has_interpolated_string_prefix(r));
+    if skip_ann {
+        for raw_param in split_top_level_args(params) {
+            let p = raw_param.trim().trim_start_matches('*').trim();
+            if let Some((_, default_val)) = find_top_level_assign(p) {
+                record_local_symbol_expr_facts(
+                    default_val.trim(),
+                    dynamic_import_aliases,
+                    importlib_aliases,
+                    dynamic_exec_aliases,
+                    facts,
+                );
+            }
+        }
+    } else {
+        if !params.is_empty() {
+            record_local_symbol_expr_facts(
+                params,
+                dynamic_import_aliases,
+                importlib_aliases,
+                dynamic_exec_aliases,
+                facts,
+            );
+        }
+        if let Some(r) = ret {
+            record_local_symbol_expr_facts(
+                r,
+                dynamic_import_aliases,
+                importlib_aliases,
+                dynamic_exec_aliases,
+                facts,
+            );
+        }
+    }
 }
 
 fn record_local_symbol_expr_facts_from_segments(
@@ -10392,33 +11642,52 @@ fn record_local_symbol_expr_facts_from_segments(
         "import_path",
         "_importer",
         "_dot_lookup",
+        "dictConfig",
+        "fileConfig",
     ];
     for &raw_seg in segments {
         let stripped = strip_py_comments_outside_strings(raw_seg);
         let seg = stripped.as_ref();
         extract_idents_from_plain_code(seg, &mut facts.referenced_idents);
+        record_comprehension_and_walrus_shadowing(seg, facts);
+        if contains_token_outside_strings(seg, "lambda") {
+            facts.has_lambda = true;
+        }
+        if contains_suspicious_addinivalue_line(seg)
+            || contains_non_readonly_inicfg_access(seg)
+            || contains_token_outside_strings(seg, "usefixtures")
+        {
+            facts.has_dangerous_dunder_or_pytest_internal = true;
+        }
         if facts.has_namespace_mutation {
             continue;
         }
-        let is_import_seg = starts_with_py_keyword(seg.trim_start(), "import").is_some()
-            || starts_with_py_keyword(seg.trim_start(), "from").is_some();
-        if !is_import_seg && seg.contains('(') && strip_python_string_literal(seg.trim()).is_none()
-        {
-            facts.call_exprs.push(seg.to_owned());
-        }
-        if contains_dynamic_namespace_mutation_plain(
-            seg,
-            dynamic_import_aliases,
-            importlib_aliases,
-            dynamic_exec_aliases,
-        ) || (!is_import_seg && contains_conftest_attr_access_plain(seg))
-            || (seg.contains('(')
-                && BARE_REFLECTIVE_CALLS
-                    .iter()
-                    .any(|callee| contains_py_call_outside_strings(seg, callee)))
-            || walrus_assigns_mutating_builtin(seg)
-        {
-            facts.has_namespace_mutation = true;
+        for raw_part in split_top_level_semicolons(seg) {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let is_import_part = starts_with_py_keyword(part, "import").is_some()
+                || starts_with_py_keyword(part, "from").is_some();
+            if !is_import_part && part.contains('(') && strip_python_string_literal(part).is_none()
+            {
+                facts.call_exprs.push(part.to_owned());
+            }
+            if contains_dynamic_namespace_mutation_plain(
+                part,
+                dynamic_import_aliases,
+                importlib_aliases,
+                dynamic_exec_aliases,
+            ) || (!is_import_part && contains_conftest_attr_access_plain(part))
+                || (part.contains('(')
+                    && BARE_REFLECTIVE_CALLS
+                        .iter()
+                        .any(|callee| contains_py_call_outside_strings(part, callee)))
+                || walrus_assigns_mutating_builtin(part)
+            {
+                facts.has_namespace_mutation = true;
+                break;
+            }
         }
     }
 }
@@ -10450,37 +11719,110 @@ fn record_local_symbol_expr_facts(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_local_symbol_stmt_facts(
     code: &str,
+    future_annotations: bool,
+    in_nested_def: bool,
     dynamic_import_aliases: &HashSet<String>,
     importlib_aliases: &HashSet<String>,
     dynamic_exec_aliases: &HashSet<String>,
     facts: &mut LocalSymbolBodyFacts,
 ) {
+    let trimmed_raw = code.trim();
+    let has_interp = has_interpolated_string_prefix(trimmed_raw);
+    let handled_pep563_def = future_annotations
+        && !has_interp
+        && (trimmed_raw.starts_with("def ") || trimmed_raw.starts_with("async def "))
+        && split_def_header_parts(trimmed_raw).is_some();
     let owned_segs = split_executable_code_with_fstrings(code);
     let top_level = match owned_segs.as_ref() {
-        Some(segs) => {
-            let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-            record_local_symbol_expr_facts_from_segments(
-                &refs,
-                dynamic_import_aliases,
-                importlib_aliases,
-                dynamic_exec_aliases,
-                facts,
-            );
-            segs[0].as_str()
-        }
-        None => {
-            record_local_symbol_expr_facts_from_segments(
-                &[code],
-                dynamic_import_aliases,
-                importlib_aliases,
-                dynamic_exec_aliases,
-                facts,
-            );
-            code
-        }
+        Some(segs) => segs[0].as_str(),
+        None => code,
     };
+    if handled_pep563_def {
+        if let Some((_, tp, params_clean, ret)) = split_def_header_parts(trimmed_raw) {
+            record_def_header_expr_facts(
+                tp,
+                params_clean,
+                ret,
+                true,
+                dynamic_import_aliases,
+                importlib_aliases,
+                dynamic_exec_aliases,
+                facts,
+            );
+            if let Some(suite) = extract_def_inline_suite(trimmed_raw) {
+                record_local_symbol_expr_facts(
+                    suite,
+                    dynamic_import_aliases,
+                    importlib_aliases,
+                    dynamic_exec_aliases,
+                    facts,
+                );
+            }
+        }
+    } else {
+        let semi_parts = split_top_level_semicolons(trimmed_raw);
+        let any_pep563_annot = future_annotations
+            && !has_interp
+            && !trimmed_raw.starts_with('@')
+            && !is_control_flow_header(trimmed_raw)
+            && !trimmed_raw.starts_with("class ")
+            && semi_parts
+                .iter()
+                .any(|p| split_simple_annotated_stmt(p).is_some());
+        if any_pep563_annot {
+            for raw_part in semi_parts {
+                let p_owned = strip_py_comments_outside_strings(raw_part);
+                let p = p_owned.trim();
+                if let Some((lhs_ident, rhs_opt)) = split_simple_annotated_stmt(p) {
+                    if is_dangerous_hook_ident(lhs_ident) {
+                        facts.has_dangerous_dunder_or_pytest_internal = true;
+                    }
+                    if let Some(rhs) = rhs_opt {
+                        record_local_symbol_expr_facts(
+                            rhs,
+                            dynamic_import_aliases,
+                            importlib_aliases,
+                            dynamic_exec_aliases,
+                            facts,
+                        );
+                    }
+                } else {
+                    record_local_symbol_expr_facts(
+                        p,
+                        dynamic_import_aliases,
+                        importlib_aliases,
+                        dynamic_exec_aliases,
+                        facts,
+                    );
+                }
+            }
+        } else {
+            match owned_segs.as_ref() {
+                Some(segs) => {
+                    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    record_local_symbol_expr_facts_from_segments(
+                        &refs,
+                        dynamic_import_aliases,
+                        importlib_aliases,
+                        dynamic_exec_aliases,
+                        facts,
+                    );
+                }
+                None => {
+                    record_local_symbol_expr_facts_from_segments(
+                        &[code],
+                        dynamic_import_aliases,
+                        importlib_aliases,
+                        dynamic_exec_aliases,
+                        facts,
+                    );
+                }
+            }
+        }
+    }
     let global_names = extract_global_stmt_names(top_level);
     if !global_names.is_empty() {
         facts.has_global_stmt = true;
@@ -10488,9 +11830,123 @@ fn record_local_symbol_stmt_facts(
             name == "pytest_plugins"
                 || is_conftest_startup_hook_name(name)
                 || is_conftest_pre_collection_hook_name(name)
+                || is_dynamic_fixture_activation_hook_name(name)
         }) {
             facts.has_hook_or_plugins_global = true;
         }
+    }
+    let trimmed_top = top_level.trim();
+    if trimmed_top.starts_with('@') {
+        let dec_head = strip_py_comments_outside_strings(trimmed_top);
+        if facts.is_class_body && !in_nested_def {
+            match dec_head.trim() {
+                "@classmethod" => facts.pending_classmethod = true,
+                "@property" | "@cached_property" | "@functools.cached_property" => {
+                    facts.pending_property = true;
+                }
+                _ => {}
+            }
+        }
+    } else if !(trimmed_top.starts_with("def ") || trimmed_top.starts_with("async def ")) {
+        facts.pending_classmethod = false;
+        facts.pending_property = false;
+    }
+    if !trimmed_top.is_empty()
+        && !matches!(trimmed_top, "pass" | "..." | "return" | "return None")
+        && strip_python_string_literal(trimmed_top).is_none()
+        && consume_plain_string_concat(trimmed_top).is_none_or(|r| !r.trim().is_empty())
+    {
+        facts.has_non_trivial_body = true;
+    }
+    if (trimmed_top.starts_with("def ") || trimmed_top.starts_with("async def "))
+        && let Some((nested_name, _tp, params_clean, _ret)) = split_def_header_parts(trimmed_top)
+    {
+        let is_cm =
+            std::mem::take(&mut facts.pending_classmethod) && facts.is_class_body && !in_nested_def;
+        let is_prop =
+            std::mem::take(&mut facts.pending_property) && facts.is_class_body && !in_nested_def;
+        poison_local_var(nested_name, facts);
+        facts.nested_def_names.insert(nested_name.to_owned());
+        if facts.is_class_body && !in_nested_def {
+            if is_prop {
+                facts.class_method_names.remove(nested_name);
+            } else {
+                facts.class_method_names.insert(nested_name.to_owned());
+            }
+        }
+        let first_cm_param = if is_cm {
+            extract_first_def_param_name(params_clean)
+        } else {
+            None
+        };
+        let mut pnames = HashSet::new();
+        extract_def_param_names(params_clean, &mut pnames);
+        for p in pnames {
+            if first_cm_param.as_deref() == Some(p.as_str()) {
+                if facts.is_unshadowed_mod_ident(&p) || facts.classmethod_cls_names.contains(&p) {
+                    facts.classmethod_cls_names.insert(p.clone());
+                } else {
+                    facts.classmethod_cls_names.remove(&p);
+                }
+            } else {
+                facts.classmethod_cls_names.remove(&p);
+            }
+            if facts.poisoned_local_vars.contains(&p)
+                || facts.local_import_aliases.contains(&p)
+                || facts.local_shadowed_mod_vars.contains(&p)
+            {
+                poison_local_var(&p, facts);
+            } else {
+                clear_local_benign_import_aliases(&p, facts);
+                facts.param_names.insert(p);
+            }
+        }
+    } else if trimmed_top.starts_with("class ")
+        && let Some((nested_cls, _)) = parse_class_header(trimmed_top)
+    {
+        poison_local_var(&nested_cls, facts);
+        if facts.is_class_body && !in_nested_def {
+            facts.class_method_names.remove(&nested_cls);
+        }
+    } else if let Some(after_for) = trimmed_top
+        .strip_prefix("async for ")
+        .or_else(|| trimmed_top.strip_prefix("for "))
+        && let Some(colon_pos) = find_top_level_colon(after_for)
+        && let Some((lhs_var, iter_expr)) = after_for[..colon_pos].split_once(" in ")
+    {
+        let lv = lhs_var.trim();
+        let iv = strip_balanced_outer_parens(iter_expr.trim());
+        if is_valid_py_ident(lv) {
+            if facts.param_names.contains(iv)
+                && !facts.poisoned_local_vars.contains(lv)
+                && !facts.local_shadowed_mod_vars.contains(lv)
+            {
+                clear_local_benign_import_aliases(lv, facts);
+                facts.param_iter_vars.insert(lv.to_owned());
+            } else {
+                poison_local_var(lv, facts);
+            }
+        } else {
+            poison_bare_target_idents(lv, facts, false);
+        }
+    } else if let Some(after_with) = trimmed_top
+        .strip_prefix("async with ")
+        .or_else(|| trimmed_top.strip_prefix("with "))
+        && let Some(colon_pos) = find_top_level_colon(after_with)
+    {
+        for item in
+            split_top_level_args(strip_balanced_outer_parens(after_with[..colon_pos].trim()))
+        {
+            if let Some((_, rhs_as)) = item.rsplit_once(" as ") {
+                poison_bare_target_idents(rhs_as, facts, false);
+            }
+        }
+    } else if let Some(after_exc) = trimmed_top.strip_prefix("except")
+        && after_exc.starts_with([' ', '\t', '(', '*'])
+        && let Some(colon_pos) = find_top_level_colon(after_exc)
+        && let Some((_, rhs_as)) = after_exc[..colon_pos].rsplit_once(" as ")
+    {
+        poison_bare_target_idents(rhs_as, facts, false);
     }
     let body = if is_control_flow_header(top_level)
         || top_level.starts_with("def ")
@@ -10504,43 +11960,89 @@ fn record_local_symbol_stmt_facts(
     } else {
         top_level
     };
+    let suite_in_nested =
+        in_nested_def || trimmed_top.starts_with("def ") || trimmed_top.starts_with("async def ");
     for raw in split_top_level_semicolons(body) {
         let part_owned = strip_py_comments_outside_strings(raw);
         let part = part_owned.trim();
         if part.starts_with("import ") {
-            for (_alias, mod_name) in parse_import_stmt_aliases(part) {
+            for (alias, mod_name) in parse_import_stmt_aliases(part) {
+                if facts.is_class_body && !suite_in_nested {
+                    facts.class_method_names.remove(&alias);
+                }
                 let top_pkg = mod_name.split('.').next().unwrap_or("");
                 if top_pkg == "builtins"
                     || is_unconditional_mutating_stdlib_import(top_pkg, &mod_name)
+                    || (is_dynamic_stdlib_module(top_pkg) && top_pkg != "importlib")
                     || mod_name == "_pytest.monkeypatch"
                     || mod_name.starts_with("_pytest.monkeypatch.")
                     || is_conftest_module_name(&mod_name)
                 {
+                    poison_local_var(&alias, facts);
                     facts.has_namespace_mutation = true;
                 } else {
                     facts.local_reflective_mod_flags |= scoped_reflective_mod_flag(top_pkg);
-                    if !should_skip_helper_module_probe(0, &mod_name) {
+                    if mod_name == "django" {
+                        record_local_benign_import(&alias, LocalBenignImportKind::Django, facts);
+                    } else if mod_name == "django.conf" {
+                        record_local_benign_import(
+                            &alias,
+                            LocalBenignImportKind::DjangoConf,
+                            facts,
+                        );
+                    } else if top_pkg == "importlib" {
+                        record_local_benign_import(&alias, LocalBenignImportKind::Importlib, facts);
+                    } else if is_pure_stdlib_module_root(top_pkg)
+                        && !matches!(top_pkg, "pytest" | "_pytest" | "__future__")
+                    {
+                        let kind = if mod_name == "os" {
+                            LocalBenignImportKind::Os
+                        } else {
+                            LocalBenignImportKind::StdlibModule
+                        };
+                        record_local_benign_import(&alias, kind, facts);
+                    } else if !should_skip_helper_module_probe(0, &mod_name) {
+                        poison_local_var(&alias, facts);
+                        facts.local_import_aliases.insert(alias);
                         facts.local_imports.push((0, mod_name, None));
+                    } else {
+                        poison_local_var(&alias, facts);
                     }
                 }
             }
         } else if let Some((dots, mod_name, items)) = parse_from_import_stmt(part) {
             let top_pkg = mod_name.split('.').next().unwrap_or("");
-            if dots == 0 && is_unconditional_mutating_stdlib_import(top_pkg, &mod_name) {
+            if facts.is_class_body
+                && !suite_in_nested
+                && let ParsedFromImportItems::Named(ref pairs) = items
+            {
+                for (_, alias) in pairs {
+                    facts.class_method_names.remove(alias);
+                }
+            }
+            if dots == 0
+                && (is_unconditional_mutating_stdlib_import(top_pkg, &mod_name)
+                    || (is_dynamic_stdlib_module(top_pkg) && top_pkg != "importlib"))
+            {
+                if let ParsedFromImportItems::Named(ref pairs) = items {
+                    for (_, alias) in pairs {
+                        poison_local_var(alias, facts);
+                    }
+                }
                 facts.has_namespace_mutation = true;
                 continue;
             }
             if dots == 0 && (top_pkg == "pytest" || top_pkg == "_pytest") {
                 match items {
                     ParsedFromImportItems::Wildcard => facts.has_namespace_mutation = true,
-                    ParsedFromImportItems::Named(ref pairs)
-                        if pairs
-                            .iter()
-                            .any(|(orig, _)| is_reflective_pytest_symbol(&mod_name, orig)) =>
-                    {
-                        facts.has_namespace_mutation = true;
+                    ParsedFromImportItems::Named(ref pairs) => {
+                        for (orig, alias) in pairs {
+                            poison_local_var(alias, facts);
+                            if is_reflective_pytest_symbol(&mod_name, orig) {
+                                facts.has_namespace_mutation = true;
+                            }
+                        }
                     }
-                    ParsedFromImportItems::Named(_) => {}
                 }
                 continue;
             }
@@ -10552,21 +12054,94 @@ fn record_local_symbol_stmt_facts(
                             .iter()
                             .any(|(orig, _)| is_reflective_stdlib_symbol(top_pkg, orig)) =>
                     {
+                        for (_, alias) in pairs {
+                            poison_local_var(alias, facts);
+                        }
                         facts.has_namespace_mutation = true;
                     }
                     ParsedFromImportItems::Named(ref pairs)
                         if mod_name == "unittest"
                             && pairs.iter().any(|(orig, _)| orig == "mock") =>
                     {
+                        for (_, alias) in pairs {
+                            poison_local_var(alias, facts);
+                        }
                         facts.local_reflective_mod_flags |= SCOPED_MOD_MOCK;
                     }
-                    ParsedFromImportItems::Named(_) => {}
+                    ParsedFromImportItems::Named(ref pairs) => {
+                        for (orig, alias) in pairs {
+                            if is_unsafe_stdlib_dotted_call(orig) {
+                                poison_local_var(alias, facts);
+                            } else {
+                                record_local_benign_import(
+                                    alias,
+                                    LocalBenignImportKind::StdlibSymbol,
+                                    facts,
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if dots == 0 && mod_name == "django" {
+                match items {
+                    ParsedFromImportItems::Wildcard => facts.has_namespace_mutation = true,
+                    ParsedFromImportItems::Named(pairs) => {
+                        for (orig, alias) in pairs {
+                            if orig == "setup" {
+                                record_local_benign_import(
+                                    &alias,
+                                    LocalBenignImportKind::DjangoSetup,
+                                    facts,
+                                );
+                            } else {
+                                poison_local_var(&alias, facts);
+                                facts.local_import_aliases.insert(alias);
+                                facts.local_imports.push((0, mod_name.clone(), Some(orig)));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if dots == 0 && mod_name == "django.conf" {
+                match items {
+                    ParsedFromImportItems::Wildcard => facts.has_namespace_mutation = true,
+                    ParsedFromImportItems::Named(pairs) => {
+                        for (orig, alias) in pairs {
+                            if orig == "settings" {
+                                record_local_benign_import(
+                                    &alias,
+                                    LocalBenignImportKind::DjangoSettings,
+                                    facts,
+                                );
+                            } else {
+                                poison_local_var(&alias, facts);
+                                facts.local_import_aliases.insert(alias);
+                                facts.local_imports.push((0, mod_name.clone(), Some(orig)));
+                            }
+                        }
+                    }
                 }
                 continue;
             }
             if should_skip_helper_module_probe(dots, &mod_name)
                 && !is_sqlalchemy_testing_import(&mod_name, &items)
             {
+                if let ParsedFromImportItems::Named(pairs) = items {
+                    for (orig, alias) in pairs {
+                        if is_unsafe_stdlib_dotted_call(&orig) {
+                            poison_local_var(&alias, facts);
+                        } else {
+                            record_local_benign_import(
+                                &alias,
+                                LocalBenignImportKind::StdlibSymbol,
+                                facts,
+                            );
+                        }
+                    }
+                }
                 continue;
             }
             match items {
@@ -10574,21 +12149,106 @@ fn record_local_symbol_stmt_facts(
                     facts.local_imports.push((dots, mod_name, None));
                 }
                 ParsedFromImportItems::Named(pairs) => {
-                    for (orig, _alias) in pairs {
+                    for (orig, alias) in pairs {
+                        poison_local_var(&alias, facts);
                         if orig.eq_ignore_ascii_case("conftest") {
                             facts.has_namespace_mutation = true;
                         }
+                        facts.local_import_aliases.insert(alias);
                         facts
                             .local_imports
                             .push((dots, mod_name.clone(), Some(orig)));
                     }
                 }
             }
-        } else if extract_top_level_assignment_pairs(part)
-            .iter()
-            .any(|(_, rhs)| is_mutating_builtin_name(strip_balanced_outer_parens(rhs)))
-        {
-            facts.has_namespace_mutation = true;
+        } else {
+            if !facts.is_class_body && !suite_in_nested {
+                if part == "return" {
+                    facts.top_level_returns.push(LocalReturnTarget::Opaque);
+                } else if let Some(after_ret) = starts_with_py_keyword(part, "return") {
+                    let ret_clean = strip_balanced_outer_parens(after_ret.trim());
+                    if let Some((head, _)) = split_trailing_call(ret_clean)
+                        && is_valid_py_ident(head.trim())
+                    {
+                        facts
+                            .top_level_returns
+                            .push(LocalReturnTarget::Ctor(head.trim().to_owned()));
+                    } else if is_valid_py_ident(ret_clean) && !is_python_keyword_or_bool(ret_clean)
+                    {
+                        facts
+                            .top_level_returns
+                            .push(LocalReturnTarget::Var(ret_clean.to_owned()));
+                    } else {
+                        facts.top_level_returns.push(LocalReturnTarget::Opaque);
+                    }
+                }
+            }
+            if let Some(after_del) = starts_with_py_keyword(part, "del") {
+                collect_target_mutation_facts(after_del, true, facts, 0);
+            } else {
+                let chain = split_top_level_assign_chain(part);
+                if chain.len() >= 2 {
+                    for lhs in &chain[..chain.len() - 1] {
+                        collect_target_mutation_facts(lhs, false, facts, 0);
+                    }
+                } else if let Some(aug_lhs) = find_top_level_aug_assign_lhs(part) {
+                    collect_target_mutation_facts(aug_lhs, false, facts, 0);
+                } else if let Some((lhs_ident, None)) = split_simple_annotated_stmt(part) {
+                    if facts.is_class_body && !suite_in_nested {
+                        facts.class_method_names.remove(lhs_ident);
+                    } else {
+                        poison_local_var(lhs_ident, facts);
+                    }
+                }
+            }
+            let pairs = extract_top_level_assignment_pairs(part);
+            for (lhs, rhs) in pairs {
+                if facts.is_class_body && !suite_in_nested {
+                    facts.class_method_names.remove(&lhs);
+                }
+                let rhs_clean = strip_balanced_outer_parens(&rhs);
+                if is_mutating_builtin_name(rhs_clean) {
+                    facts.has_namespace_mutation = true;
+                }
+                if !facts.poisoned_local_vars.contains(&lhs)
+                    && !facts.local_shadowed_mod_vars.contains(&lhs)
+                    && !facts.local_import_aliases.contains(&lhs)
+                    && !facts.param_names.contains(&lhs)
+                {
+                    if let Some((head, _)) = split_trailing_call(rhs_clean) {
+                        let head_t = head.trim();
+                        if let Some((recv, method)) = head_t.split_once('.')
+                            && method == "getgroup"
+                            && facts.param_names.contains(recv)
+                        {
+                            clear_local_benign_import_aliases(&lhs, facts);
+                            facts.option_group_vars.insert(lhs);
+                            continue;
+                        }
+                        if head_t == "list" && facts.is_unshadowed_mod_ident("list") {
+                            clear_local_benign_import_aliases(&lhs, facts);
+                            facts.local_list_vars.insert(lhs);
+                            continue;
+                        }
+                        if is_valid_py_ident(head_t) {
+                            match facts.local_ctor_vars.get(&lhs) {
+                                None => {
+                                    clear_local_benign_import_aliases(&lhs, facts);
+                                    facts.local_ctor_vars.insert(lhs, head_t.to_owned());
+                                    continue;
+                                }
+                                Some(prev) if prev == head_t => continue,
+                                Some(_) => {}
+                            }
+                        }
+                    } else if is_single_balanced_list_literal(rhs_clean) {
+                        clear_local_benign_import_aliases(&lhs, facts);
+                        facts.local_list_vars.insert(lhs);
+                        continue;
+                    }
+                }
+                poison_local_var(&lhs, facts);
+            }
         }
     }
 }
@@ -10695,7 +12355,10 @@ fn local_import_has_dynamic_mutation(
             None => !sub.mutating_helper_symbols.is_empty(),
         };
     }
-    false
+    // Fail closed on any unresolved non-allowlisted import reachable from a startup/pre-collection
+    // hook (e.g. an installed helper outside discovery's search roots attaching a package fixture
+    // via `sys.modules[module_name].resource = resource`).
+    !(dots == 0 && !site_plugin_mode && (mod_name == "django" || mod_name == "django.conf"))
 }
 
 /// Extract `(obj_expr, attr_expr)` from a top-level `getattr(obj, attr[, default])` call.
@@ -10745,26 +12408,30 @@ fn find_longest_module_import_prefix<'a>(
 }
 
 fn find_matching_open_paren(code: &str, close_idx: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    for (i, ch) in code[..=close_idx].char_indices().rev() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
+    let bytes = code.as_bytes();
+    if close_idx >= bytes.len() {
+        return None;
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i <= close_idx {
+        if let Some(next) = advance_py_string_or_comment(bytes, i, &mut quote, &mut escape) {
+            i = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            ')' | ']' | '}' => depth += 1,
-            '(' | '[' | '{' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(i);
+        match bytes[i] {
+            b'(' | b'[' | b'{' => stack.push(i),
+            b')' | b']' | b'}' => {
+                let open = stack.pop();
+                if i == close_idx {
+                    return open;
                 }
             }
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -11037,24 +12704,18 @@ fn expr_has_non_benign_call_impl(
     if !expr.contains('(') {
         return false;
     }
-    let mut quote: Option<char> = None;
+    let bytes = expr.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (i, ch) in expr.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_comment(bytes, idx, &mut quote, &mut escape) {
+            idx = next;
             continue;
         }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            continue;
-        }
-        if ch != '(' {
+        let i = idx;
+        idx += 1;
+        if bytes[i] != b'(' {
             continue;
         }
         let prefix = expr[..i].trim_end();
@@ -11086,13 +12747,17 @@ fn expr_has_non_benign_call_impl(
         if callee.is_empty() {
             return true;
         }
+        let Some(close_idx) = find_matching_paren_strict(expr, i) else {
+            return true;
+        };
+        let call_inner = &expr[i + 1..close_idx];
         // Check if callee is a chained method call immediately after a string literal or `)`
         // (e.g. `",".join(...)` or `Path(__file__).resolve()`).
         let before_callee = prefix.strip_suffix(callee).unwrap_or("").trim_end();
         if let Some(dot_prefix) = before_callee.strip_suffix('.') {
             let receiver_end = dot_prefix.trim_end();
             if receiver_end.ends_with(['"', '\'', ')', ']'])
-                && callee.split('.').all(is_benign_chained_value_method)
+                && is_benign_chained_value_call(callee, call_inner)
             {
                 // Note: the receiver's own call site (if any) was already checked earlier in
                 // this left-to-right scan, so a non-benign receiver call has already returned
@@ -11130,8 +12795,15 @@ fn expr_has_non_benign_call_impl(
                 | "locals"
                 | "vars"
                 | "setattr"
+                | "delattr"
                 | "type"
                 | "compile"
+                | "dictConfig"
+                | "fileConfig"
+                | "listen"
+                | "breakpoint"
+                | "input"
+                | "open"
         ) {
             return true;
         }
@@ -11140,9 +12812,15 @@ fn expr_has_non_benign_call_impl(
         }
         if let Some((root, rest)) = callee.split_once('.') {
             if stdlib_modules.contains(root) {
+                if is_unsafe_stdlib_dotted_call(rest) {
+                    return true;
+                }
                 continue;
             }
             if stdlib_symbols.contains(root) {
+                if is_unsafe_stdlib_dotted_call(rest) {
+                    return true;
+                }
                 continue;
             }
             if pytest_modules.contains(root) && is_benign_pytest_attr(rest) {
@@ -11151,7 +12829,7 @@ fn expr_has_non_benign_call_impl(
             if pytest_benign_symbols.contains(root) {
                 continue;
             }
-            if benign_values.contains(root) && rest.split('.').all(is_benign_chained_value_method) {
+            if benign_values.contains(root) && is_benign_chained_value_call(rest, call_inner) {
                 continue;
             }
             return true;
@@ -11170,6 +12848,534 @@ fn expr_has_non_benign_call_impl(
         }
     }
     false
+}
+
+struct HookAllowlistScope<'a> {
+    module_imports: &'a HashMap<String, (usize, String)>,
+    stdlib_modules: &'a HashSet<String>,
+    stdlib_symbols: &'a HashSet<String>,
+    importlib_aliases: &'a HashSet<String>,
+    mock_aliases: &'a HashSet<String>,
+    pytest_modules: &'a HashSet<String>,
+    pytest_benign_symbols: &'a HashSet<String>,
+    django_modules: &'a HashSet<String>,
+    django_conf_modules: &'a HashSet<String>,
+    django_settings_aliases: &'a HashSet<String>,
+    django_setup_aliases: &'a HashSet<String>,
+    unverified_external_aliases: &'a HashSet<String>,
+    unresolved_imported_names: &'a BTreeSet<String>,
+    clean_imported_symbols: &'a HashSet<String>,
+    clean_module_return_methods: &'a HashMap<String, BTreeSet<String>>,
+    imported_non_stdlib_aliases: &'a HashSet<String>,
+    local_symbols: &'a HashMap<String, LocalSymbolBodyFacts>,
+    rebound_local_symbols: &'a HashSet<String>,
+    direct_mutators: &'a HashSet<String>,
+    fixture_bindings: &'a FixtureDecoratorBindings,
+}
+
+fn local_class_has_explicit_method(
+    cls_name: &str,
+    method: &str,
+    scope: &HookAllowlistScope<'_>,
+) -> bool {
+    !method.contains('.')
+        && !method.contains("__")
+        && !is_dangerous_hook_ident(method)
+        && !scope.rebound_local_symbols.contains(cls_name)
+        && !scope.direct_mutators.contains(cls_name)
+        && scope
+            .local_symbols
+            .get(cls_name)
+            .is_some_and(|cf| cf.is_class_body && cf.class_method_names.contains(method))
+}
+
+fn imported_ctor_has_explicit_method(
+    ctor_name: &str,
+    method: &str,
+    scope: &HookAllowlistScope<'_>,
+) -> bool {
+    !method.contains('.')
+        && !method.contains("__")
+        && !is_dangerous_hook_ident(method)
+        && scope
+            .clean_module_return_methods
+            .get(ctor_name)
+            .is_some_and(|ms| ms.contains(method))
+}
+
+/// Strictly verify every call site inside an allowlisted startup/pre-collection hook or helper
+/// expression (`expr`). Returns `Some(bare_local_callees)` when every call satisfies the allowlist,
+/// or `None` to fail closed into `has_conftest_plugin_registration`.
+fn hook_expr_collect_callees(
+    expr: &str,
+    facts: &LocalSymbolBodyFacts,
+    scope: &HookAllowlistScope<'_>,
+) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    if !expr.contains('(') {
+        return Some(out);
+    }
+    let stripped = strip_py_comments_outside_strings(expr);
+    let expr = stripped.as_ref();
+    if !expr.contains('(') {
+        return Some(out);
+    }
+    let bytes = expr.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_comment(bytes, idx, &mut quote, &mut escape) {
+            idx = next;
+            continue;
+        }
+        let i = idx;
+        idx += 1;
+        if bytes[i] != b'(' {
+            continue;
+        }
+        let prefix = expr[..i].trim_end();
+        let Some(prev_ch) = prefix.chars().last() else {
+            continue;
+        };
+        if !is_py_ident_char(prev_ch) && prev_ch != ')' && prev_ch != ']' {
+            continue;
+        }
+        if prev_ch == ']' {
+            return None;
+        }
+        if prev_ch == ')' {
+            if let Some(open_idx) = find_matching_open_paren(prefix, prefix.len() - 1) {
+                let inner_callee = extract_preceding_callee(&prefix[..open_idx]);
+                let inner_root = inner_callee.split('.').next().unwrap_or("");
+                if (facts.is_unshadowed_mod_ident(inner_root)
+                    && resolve_strict_fixture_decorator_expr(inner_callee, scope.fixture_bindings)
+                        .is_some())
+                    || (inner_callee.is_empty()
+                        && prefix[open_idx..].trim() == "(0)"
+                        && find_matching_paren_strict(expr, i)
+                            .is_some_and(|close| &expr[i..=close] == "(0)"))
+                {
+                    continue;
+                }
+            }
+            return None;
+        }
+        let callee = extract_preceding_callee(prefix);
+        if callee.is_empty() {
+            return None;
+        }
+        let before_callee = prefix.strip_suffix(callee).unwrap_or("").trim_end();
+        if !before_callee.ends_with('.')
+            && matches!(
+                callee,
+                "and"
+                    | "or"
+                    | "not"
+                    | "if"
+                    | "elif"
+                    | "else"
+                    | "return"
+                    | "yield"
+                    | "await"
+                    | "in"
+                    | "is"
+                    | "assert"
+                    | "for"
+                    | "while"
+                    | "with"
+                    | "del"
+                    | "raise"
+                    | "except"
+                    | "match"
+                    | "case"
+                    | "from"
+                    | "import"
+                    | "as"
+            )
+        {
+            continue;
+        }
+        let close_idx = find_matching_paren_strict(expr, i)?;
+        let call_inner = &expr[i + 1..close_idx];
+        if let Some(dot_prefix) = before_callee.strip_suffix('.') {
+            let receiver_end = dot_prefix.trim_end();
+            if receiver_end.ends_with(['"', '\'', ')', ']'])
+                && is_benign_chained_value_call(callee, call_inner)
+            {
+                continue;
+            }
+            // Allow `<LocalClass>(...).<method>(...)` (e.g. `_Client().patch('/items')`) or
+            // `<CleanImportedCtor>(...).<method>(...)` only when `<method>` is an explicit `def`
+            // method on the returned verified class (never a dataclass/object field).
+            if receiver_end.ends_with(')')
+                && let Some(open_idx) =
+                    find_matching_open_paren(receiver_end, receiver_end.len() - 1)
+            {
+                let recv_callee = extract_preceding_callee(&receiver_end[..open_idx]);
+                if is_valid_py_ident(recv_callee)
+                    && facts.is_unshadowed_mod_ident(recv_callee)
+                    && (local_class_has_explicit_method(recv_callee, callee, scope)
+                        || imported_ctor_has_explicit_method(recv_callee, callee, scope))
+                {
+                    continue;
+                }
+            }
+            return None;
+        }
+        if callee == "getattr" {
+            if !facts.is_unshadowed_mod_ident("getattr") {
+                return None;
+            }
+            let callee_start = prefix.len() - callee.len();
+            if contains_unsafe_getattr_call(&expr[callee_start..=close_idx]) {
+                return None;
+            }
+            let args = split_top_level_args(call_inner);
+            let obj = strip_balanced_outer_parens(args.first()?.trim());
+            if !is_simple_dotted_ident(obj) {
+                return None;
+            }
+            let obj_root = obj.split('.').next().unwrap_or("");
+            let safe_recv = (facts.is_unshadowed_mod_ident(obj_root)
+                && scope.stdlib_modules.contains(obj_root))
+                || (!facts.poisoned_local_vars.contains(obj_root)
+                    && facts.local_stdlib_modules.contains(obj_root))
+                || (!facts.poisoned_local_vars.contains(obj_root)
+                    && facts.param_names.contains(obj_root))
+                || (!facts.poisoned_local_vars.contains(obj_root)
+                    && facts.param_iter_vars.contains(obj_root))
+                || (facts.is_unshadowed_mod_ident(obj_root)
+                    && scope.local_symbols.contains_key(obj_root)
+                    && !scope.rebound_local_symbols.contains(obj_root)
+                    && !scope.direct_mutators.contains(obj_root));
+            if !safe_recv {
+                return None;
+            }
+            continue;
+        }
+        if callee == "type" {
+            if !facts.is_unshadowed_mod_ident("type") {
+                return None;
+            }
+            let args = split_top_level_args(call_inner);
+            if args.len() == 1 && !args[0].trim_start().starts_with('*') {
+                continue;
+            }
+            return None;
+        }
+        if matches!(
+            callee,
+            "exec"
+                | "eval"
+                | "__import__"
+                | "import_module"
+                | "globals"
+                | "locals"
+                | "vars"
+                | "setattr"
+                | "delattr"
+                | "compile"
+                | "dictConfig"
+                | "fileConfig"
+                | "listen"
+                | "breakpoint"
+                | "input"
+                | "open"
+        ) {
+            return None;
+        }
+        let callee_root = callee.split('.').next().unwrap_or("");
+        if facts.is_unshadowed_mod_ident(callee_root)
+            && resolve_strict_fixture_decorator_expr(callee, scope.fixture_bindings).is_some()
+        {
+            continue;
+        }
+        if let Some((root, rest)) = callee.split_once('.') {
+            if rest.split('.').any(is_dangerous_hook_ident) {
+                return None;
+            }
+            let mod_unshadowed = facts.is_unshadowed_mod_ident(root);
+            let local_ok = !facts.poisoned_local_vars.contains(root);
+            if ((mod_unshadowed && scope.stdlib_modules.contains(root))
+                || (local_ok && facts.local_stdlib_modules.contains(root)))
+                && !is_unsafe_stdlib_dotted_call(rest)
+            {
+                continue;
+            }
+            if ((mod_unshadowed && scope.importlib_aliases.contains(root))
+                || (local_ok && facts.local_importlib_aliases.contains(root)))
+                && rest == "util.find_spec"
+            {
+                continue;
+            }
+            if mod_unshadowed
+                && scope.mock_aliases.contains(root)
+                && matches!(
+                    rest,
+                    "MagicMock"
+                        | "Mock"
+                        | "AsyncMock"
+                        | "NonCallableMock"
+                        | "NonCallableMagicMock"
+                        | "ANY"
+                        | "call"
+                        | "sentinel"
+                )
+            {
+                continue;
+            }
+            if ((mod_unshadowed && scope.django_modules.contains(root))
+                || (local_ok && facts.local_django_modules.contains(root)))
+                && rest == "setup"
+            {
+                continue;
+            }
+            if ((mod_unshadowed && scope.django_conf_modules.contains(root))
+                || (local_ok && facts.local_django_conf_modules.contains(root)))
+                && rest == "settings.configure"
+            {
+                continue;
+            }
+            if ((mod_unshadowed && scope.django_settings_aliases.contains(root))
+                || (local_ok && facts.local_django_settings_aliases.contains(root)))
+                && rest == "configure"
+            {
+                continue;
+            }
+            if mod_unshadowed && scope.pytest_modules.contains(root) && is_benign_pytest_attr(rest)
+            {
+                continue;
+            }
+            if ((mod_unshadowed
+                && (scope.stdlib_symbols.contains(root)
+                    || scope.pytest_benign_symbols.contains(root)))
+                || (local_ok && facts.local_stdlib_symbols.contains(root)))
+                && !is_unsafe_stdlib_dotted_call(rest)
+            {
+                continue;
+            }
+            if local_ok && facts.param_names.contains(root) {
+                let param_ok = matches!(
+                    rest,
+                    "addinivalue_line"
+                        | "getoption"
+                        | "stash.get"
+                        | "pluginmanager.has_plugin"
+                        | "pluginmanager.hasplugin"
+                        | "pluginmanager.is_blocked"
+                        | "pluginmanager.is_registered"
+                        | "pluginmanager.get_canonical_name"
+                        | "pluginmanager.get_name"
+                        | "pluginmanager.get_plugin"
+                        | "pluginmanager.getplugin"
+                        | "pluginmanager.register"
+                        | "addoption"
+                        | "getgroup"
+                        | "get_closest_marker"
+                ) || (matches!(rest, "getini" | "addini")
+                    && is_benign_addini_call(call_inner))
+                    || (rest == "add_marker"
+                        && scope
+                            .pytest_modules
+                            .iter()
+                            .all(|pm| facts.is_unshadowed_mod_ident(pm))
+                        && is_benign_add_marker_call(call_inner, scope.pytest_modules));
+                if param_ok {
+                    continue;
+                }
+            }
+            if local_ok && facts.option_group_vars.contains(root) && rest == "addoption" {
+                continue;
+            }
+            if local_ok
+                && facts.param_iter_vars.contains(root)
+                && (rest == "get_closest_marker"
+                    || (rest == "add_marker"
+                        && scope
+                            .pytest_modules
+                            .iter()
+                            .all(|pm| facts.is_unshadowed_mod_ident(pm))
+                        && is_benign_add_marker_call(call_inner, scope.pytest_modules)))
+            {
+                continue;
+            }
+            if local_ok
+                && facts.local_list_vars.contains(root)
+                && (matches!(rest, "append" | "extend" | "sort" | "clear")
+                    || (rest == "copy" && call_inner.trim().is_empty()))
+            {
+                continue;
+            }
+            if mod_unshadowed && local_class_has_explicit_method(root, rest, scope) {
+                out.push(root.to_owned());
+                continue;
+            }
+            let opaque_root = root == "pytest_plugins"
+                || scope.module_imports.contains_key(root)
+                || scope.imported_non_stdlib_aliases.contains(root)
+                || scope.unverified_external_aliases.contains(root)
+                || scope.unresolved_imported_names.contains(root)
+                || facts.local_import_aliases.contains(root)
+                || scope.direct_mutators.contains(root);
+            if !opaque_root && is_benign_chained_value_call(rest, call_inner) {
+                continue;
+            }
+            if local_ok
+                && let Some(ctor) = facts.local_ctor_vars.get(root)
+                && facts.is_unshadowed_mod_ident(ctor)
+            {
+                if local_class_has_explicit_method(ctor, rest, scope) {
+                    out.push(ctor.clone());
+                    continue;
+                }
+                if imported_ctor_has_explicit_method(ctor, rest, scope) {
+                    continue;
+                }
+            }
+            return None;
+        } else {
+            let mod_unshadowed = facts.is_unshadowed_mod_ident(callee);
+            let local_ok = !facts.poisoned_local_vars.contains(callee);
+            if facts.nested_def_names.contains(callee)
+                || (local_ok && facts.classmethod_cls_names.contains(callee))
+                || (local_ok
+                    && (facts.local_stdlib_symbols.contains(callee)
+                        || facts.local_django_setup_aliases.contains(callee)))
+                || (mod_unshadowed
+                    && (is_benign_builtin_call(callee)
+                        || is_benign_builtin_exception_name(callee)
+                        || scope.stdlib_symbols.contains(callee)
+                        || scope.pytest_benign_symbols.contains(callee)
+                        || scope.django_setup_aliases.contains(callee)
+                        || scope.clean_imported_symbols.contains(callee)))
+            {
+                continue;
+            }
+            if mod_unshadowed
+                && scope.local_symbols.contains_key(callee)
+                && !scope.rebound_local_symbols.contains(callee)
+                && !scope.direct_mutators.contains(callee)
+            {
+                out.push(callee.to_owned());
+                continue;
+            }
+            return None;
+        }
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_symbol_call_exprs(
+    facts: &LocalSymbolBodyFacts,
+    future_annotations: bool,
+    pytest_hookimpl_aliases: &HashSet<String>,
+    known_non_fixture_values: &BTreeSet<String>,
+    scope: &HookAllowlistScope<'_>,
+) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for call_expr in &facts.call_exprs {
+        let trimmed_call = call_expr.trim();
+        if trimmed_call.starts_with('@') {
+            let dec_body = trimmed_call.trim_start_matches('@').trim_start();
+            let dec_root = dec_body
+                .split(|c: char| !is_py_ident_char(c))
+                .next()
+                .unwrap_or("");
+            if (!dec_root.is_empty() && !facts.is_unshadowed_mod_ident(dec_root))
+                || !is_benign_module_decorator(
+                    trimmed_call,
+                    scope.stdlib_modules,
+                    scope.stdlib_symbols,
+                    scope.pytest_modules,
+                    scope.pytest_benign_symbols,
+                    pytest_hookimpl_aliases,
+                    scope.rebound_local_symbols,
+                    scope.local_symbols,
+                    known_non_fixture_values,
+                    scope.fixture_bindings,
+                )
+            {
+                return None;
+            }
+            continue;
+        }
+        let mut owned_fstr_segs: Option<Vec<String>> = None;
+        let sub_targets: Vec<&str> = if trimmed_call.starts_with("class ") {
+            let scan_cls = if let Some(segs) = split_executable_code_with_fstrings(trimmed_call) {
+                owned_fstr_segs = Some(segs);
+                owned_fstr_segs.as_ref().unwrap()[0].as_str()
+            } else {
+                trimmed_call
+            };
+            let mut nested_bases = Vec::new();
+            if class_header_has_non_benign_exec(
+                scan_cls,
+                scope.stdlib_modules,
+                scope.stdlib_symbols,
+                scope.pytest_modules,
+                scope.pytest_benign_symbols,
+                scope.rebound_local_symbols,
+                scope.local_symbols,
+                known_non_fixture_values,
+                scope.fixture_bindings,
+                Some(&mut nested_bases),
+            ) {
+                return None;
+            }
+            for base in nested_bases {
+                if !facts.is_unshadowed_mod_ident(&base)
+                    || scope.rebound_local_symbols.contains(&base)
+                    || scope.direct_mutators.contains(&base)
+                    || !scope.local_symbols.contains_key(&base)
+                {
+                    return None;
+                }
+                out.push(base);
+            }
+            let mut parts: Vec<&str> = extract_header_inline_suite(scan_cls).into_iter().collect();
+            if let Some(ref segs) = owned_fstr_segs {
+                parts.extend(segs[1..].iter().map(String::as_str));
+            }
+            parts
+        } else if trimmed_call.starts_with("def ") || trimmed_call.starts_with("async def ") {
+            let has_fstr = has_interpolated_string_prefix(trimmed_call);
+            let scan_def = if let Some(segs) = split_executable_code_with_fstrings(trimmed_call) {
+                owned_fstr_segs = Some(segs);
+                owned_fstr_segs.as_ref().unwrap()[0].as_str()
+            } else {
+                trimmed_call
+            };
+            let (_, tp, params, ret) = split_def_header_parts(scan_def)?;
+            let mut parts = Vec::new();
+            if !tp.is_empty() {
+                parts.push(tp);
+            }
+            if !params.is_empty() {
+                parts.push(params);
+            }
+            if (!future_annotations || has_fstr)
+                && let Some(r) = ret
+            {
+                parts.push(r);
+            }
+            if let Some(suite) = extract_def_inline_suite(scan_def) {
+                parts.push(suite);
+            }
+            if let Some(ref segs) = owned_fstr_segs {
+                parts.extend(segs[1..].iter().map(String::as_str));
+            }
+            parts
+        } else {
+            vec![trimmed_call]
+        };
+        for target_expr in sub_targets {
+            let sub_callees = hook_expr_collect_callees(target_expr, facts, scope)?;
+            out.extend(sub_callees);
+        }
+    }
+    Some(out)
 }
 
 fn strip_benign_builtin_exception_ctor(trimmed: &str) -> Option<&str> {
@@ -11374,31 +13580,35 @@ fn class_header_has_non_benign_exec(
     if contains_conftest_attr_access(after_kw) {
         return true;
     }
-    let Some(open) = after_kw.find('(') else {
-        return expr_has_non_benign_module_exec(
-            after_kw,
+    let Some((cls_name, after_ident)) = parse_ident_and_optional_pep695(after_kw) else {
+        return true;
+    };
+    let type_params = after_kw[cls_name.len()..after_kw.len() - after_ident.len()].trim();
+    if !type_params.is_empty()
+        && expr_has_non_benign_module_exec(
+            type_params,
             stdlib_modules,
             stdlib_symbols,
             pytest_modules,
             pytest_benign_symbols,
             benign_values,
             fixture_bindings,
-        );
-    };
-    if expr_has_non_benign_module_exec(
-        &after_kw[..open],
-        stdlib_modules,
-        stdlib_symbols,
-        pytest_modules,
-        pytest_benign_symbols,
-        benign_values,
-        fixture_bindings,
-    ) {
+        )
+    {
         return true;
     }
-    let Some(inner) = extract_balanced_paren_inner(after_kw, open) else {
+    if after_ident.is_empty() {
+        return false;
+    }
+    if !after_ident.starts_with('(') {
+        return true;
+    }
+    let Some(inner) = extract_balanced_paren_inner(after_ident, 0) else {
         return true;
     };
+    if !after_ident[1 + inner.len() + 1..].trim().is_empty() {
+        return true;
+    }
     if expr_has_non_benign_module_exec(
         inner,
         stdlib_modules,
@@ -11711,7 +13921,7 @@ fn scan_class_body_import_part(
             ) {
                 return Some(true);
             }
-            if top != "pytest" && top != "_pytest" && !is_known_non_fixture_module_root(top) {
+            if top != "pytest" && top != "_pytest" && !is_pure_stdlib_module_root(top) {
                 if shadows_benign_alias(&alias) {
                     return Some(true);
                 }
@@ -12142,7 +14352,7 @@ fn is_benign_site_plugin_hook_decorator(
 }
 
 fn is_site_plugin_startup_hook_name(name: &str) -> bool {
-    is_conftest_startup_hook_name(name) || name == "pytest_addoption"
+    is_conftest_startup_hook_name(name) || is_conftest_pre_collection_hook_name(name)
 }
 
 fn contains_suspicious_addinivalue_line(code: &str) -> bool {
@@ -12994,32 +15204,35 @@ fn site_plugin_startup_stmt_is_dynamic(
 
 fn extract_balanced_bracket_inner(code: &str, open_idx: usize) -> Option<&str> {
     let after = &code[open_idx + 1..];
+    let bytes = after.as_bytes();
     let mut depth = 1usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (rel, ch) in after.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut rel = 0usize;
+    while rel < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            rel,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            rel = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '[' | '(' | '{' => depth += 1,
-            ']' => {
+        match bytes[rel] {
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(&after[..rel]);
                 }
             }
-            ')' | '}' => depth = depth.saturating_sub(1),
+            b')' | b'}' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        rel += 1;
     }
     None
 }
@@ -13074,6 +15287,9 @@ fn def_header_exprs_have_call<F>(
 where
     F: FnMut(&str) -> bool,
 {
+    let skip_ann = future_annotations
+        && !has_interpolated_string_prefix(params_inner)
+        && ret_ann.is_none_or(|r| !has_interpolated_string_prefix(r));
     if !type_params_inner.is_empty() && has_bad_call(type_params_inner) {
         return true;
     }
@@ -13082,23 +15298,27 @@ where
         if param.is_empty() || param == "/" || param == "*" {
             continue;
         }
-        let (decl, default_opt) = match find_top_level_assign(param) {
-            Some((l, r)) => (l, Some(r)),
-            None => (param, None),
+        let chain = split_top_level_assign_chain(param);
+        let (decl, default_opt) = if chain.len() == 2 {
+            (chain[0], Some(chain[1]))
+        } else if chain.len() > 2 {
+            return true;
+        } else {
+            (param, None)
         };
         if let Some(def_expr) = default_opt
             && has_bad_call(def_expr)
         {
             return true;
         }
-        if !future_annotations
+        if !skip_ann
             && let Some((_pname, ann)) = decl.split_once(':')
             && has_bad_call(ann)
         {
             return true;
         }
     }
-    if !future_annotations
+    if !skip_ann
         && let Some(ret) = ret_ann
         && has_bad_call(ret)
     {
@@ -13130,6 +15350,8 @@ fn scan_module_level_fixture_bindings(
         let Some(pair) = collect_site_plugin_module_bindings(content) else {
             summary.dynamic_module_scope = true;
             summary.has_unresolved_wildcard_or_plugin = true;
+            summary.has_unresolved_package_fixture = true;
+            summary.has_conftest_plugin_registration = true;
             return;
         };
         pair
@@ -13158,10 +15380,21 @@ fn scan_module_level_fixture_bindings(
     let mut pydoc_aliases: HashSet<String> = HashSet::new();
     let mut pkgutil_aliases: HashSet<String> = HashSet::new();
     let mut mock_aliases: HashSet<String> = HashSet::new();
+    let mut logging_aliases: HashSet<String> = HashSet::new();
+    let mut os_aliases: HashSet<String> = HashSet::new();
+    let mut django_modules: HashSet<String> = HashSet::new();
+    let mut django_conf_modules: HashSet<String> = HashSet::new();
+    let mut django_settings_aliases: HashSet<String> = HashSet::new();
+    let mut django_setup_aliases: HashSet<String> = HashSet::new();
+    let mut unverified_external_aliases: HashSet<String> = HashSet::new();
+    let mut clean_imported_symbols: HashSet<String> = HashSet::new();
+    let mut clean_module_return_methods: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut imported_non_stdlib_aliases: HashSet<String> = HashSet::new();
     let mut module_level_mutator_aliases: HashSet<String> = HashSet::new();
     let mut dynamic_exec_aliases: HashSet<String> = HashSet::new();
     let mut in_pytest_configure: Option<(usize, String)> = None;
     let mut active_local_symbol: Option<(usize, String)> = None;
+    let mut active_local_nested_def_indent: Option<usize> = None;
     let mut local_symbols: HashMap<String, LocalSymbolBodyFacts> = HashMap::new();
     let mut startup_hook_seeds: Vec<(String, bool)> = Vec::new();
     let mut module_exec_exprs: Vec<String> = Vec::new();
@@ -13183,7 +15416,8 @@ fn scan_module_level_fixture_bindings(
     let mut future_annotations = false;
     let mut pending_decorator_indent: Option<usize> = None;
     let mut pending_decorators: Vec<String> = Vec::new();
-    let track_local_helpers = strict_conftest_mode && !site_plugin_mode && track_helpers_requested;
+    let child_track_helpers = track_helpers_requested && !site_plugin_mode;
+    let track_local_helpers = strict_conftest_mode && child_track_helpers;
     let allow_bool_pm_getter = !(content.contains("bool")
         && (content.contains("get_plugin") || content.contains("getplugin"))
         && content_potentially_shadows_bool(&logical_lines));
@@ -13205,6 +15439,7 @@ fn scan_module_level_fixture_bindings(
         if indent == 0 && !name_shadowed && is_main_guard_header(code) {
             in_pytest_configure = None;
             active_local_symbol = None;
+            active_local_nested_def_indent = None;
             in_site_startup_hook = None;
             class_body_stack.clear();
             class_def_skip = None;
@@ -13245,15 +15480,28 @@ fn scan_module_level_fixture_bindings(
         if let Some((sym_indent, ref sym_name)) = active_local_symbol {
             if indent <= sym_indent {
                 active_local_symbol = None;
+                active_local_nested_def_indent = None;
             } else if track_local_helpers {
+                if active_local_nested_def_indent.is_some_and(|di| indent <= di) {
+                    active_local_nested_def_indent = None;
+                }
+                let in_nested_def = active_local_nested_def_indent.is_some();
                 let facts = local_symbols.entry(sym_name.clone()).or_default();
                 record_local_symbol_stmt_facts(
                     code,
+                    future_annotations,
+                    in_nested_def,
                     &dynamic_import_aliases,
                     &importlib_aliases,
                     &dynamic_exec_aliases,
                     facts,
                 );
+                if !in_nested_def
+                    && (code.starts_with("def ") || code.starts_with("async def "))
+                    && extract_def_inline_suite(code).is_none()
+                {
+                    active_local_nested_def_indent = Some(indent);
+                }
             }
         }
 
@@ -13280,21 +15528,8 @@ fn scan_module_level_fixture_bindings(
                     summary.dynamic_module_scope = true;
                     summary.has_unresolved_wildcard_or_plugin = true;
                     summary.has_dynamic_startup_hook = true;
-                    if contains_dynamic_namespace_mutation(
-                        code,
-                        &dynamic_import_aliases,
-                        &importlib_aliases,
-                        &dynamic_exec_aliases,
-                    ) || contains_scoped_reflective_attr(
-                        code,
-                        &inspect_aliases,
-                        &importlib_aliases,
-                        &pydoc_aliases,
-                        &pkgutil_aliases,
-                        &mock_aliases,
-                    ) {
-                        summary.has_conftest_plugin_registration = true;
-                    }
+                    summary.has_unresolved_package_fixture = true;
+                    summary.has_conftest_plugin_registration = true;
                 }
             }
         }
@@ -13450,23 +15685,36 @@ fn scan_module_level_fixture_bindings(
                     };
                     let mut class_exec_risk = false;
                     if code.starts_with("def ") || code.starts_with("async def ") {
+                        let def_fstr = split_executable_code_with_fstrings(code);
+                        let def_scan = def_fstr.as_ref().map_or(code, |s| s[0].as_str());
+                        let eff_future_ann = future_annotations && def_fstr.is_none();
                         class_exec_risk = decs_risky
-                            || split_def_header_parts(code).is_none_or(|(_, tp, params, ret)| {
-                                def_header_exprs_have_call(
-                                    tp,
-                                    params,
-                                    ret,
-                                    future_annotations,
-                                    expr_risky,
-                                )
-                            });
-                        if extract_def_inline_suite(code).is_none() {
+                            || def_fstr
+                                .as_ref()
+                                .is_some_and(|s| s[1..].iter().any(|seg| expr_risky(seg)))
+                            || split_def_header_parts(def_scan).is_none_or(
+                                |(_, tp, params, ret)| {
+                                    def_header_exprs_have_call(
+                                        tp,
+                                        params,
+                                        ret,
+                                        eff_future_ann,
+                                        expr_risky,
+                                    )
+                                },
+                            );
+                        if extract_def_inline_suite(def_scan).is_none() {
                             class_def_skip = Some(indent);
                         }
                     } else if code.starts_with("class ") {
+                        let cls_fstr = split_executable_code_with_fstrings(code);
+                        let cls_scan = cls_fstr.as_ref().map_or(code, |s| s[0].as_str());
                         class_exec_risk = decs_risky
+                            || cls_fstr
+                                .as_ref()
+                                .is_some_and(|s| s[1..].iter().any(|seg| expr_risky(seg)))
                             || class_header_has_non_benign_exec(
-                                code,
+                                cls_scan,
                                 &stdlib_modules,
                                 &stdlib_symbols,
                                 &pytest_modules,
@@ -13477,7 +15725,7 @@ fn scan_module_level_fixture_bindings(
                                 &fixture_bindings,
                                 track_local_helpers.then_some(&mut module_exec_base_symbols),
                             );
-                        if let Some(suite) = extract_header_inline_suite(code) {
+                        if let Some(suite) = extract_header_inline_suite(cls_scan) {
                             for raw in split_top_level_semicolons(suite) {
                                 class_exec_risk |= check_class_part(raw.trim());
                             }
@@ -13510,7 +15758,10 @@ fn scan_module_level_fixture_bindings(
 
         // Inspect module-level `def`/`async def`/`class` headers.
         if code.starts_with("def ") || code.starts_with("async def ") {
-            if let Some(fn_name) = extract_def_name(code) {
+            let def_fstr = split_executable_code_with_fstrings(code);
+            let def_scan = def_fstr.as_ref().map_or(code, |s| s[0].as_str());
+            let eff_future_ann = future_annotations && def_fstr.is_none();
+            if let Some(fn_name) = extract_def_name(def_scan) {
                 if site_plugin_mode && is_site_plugin_startup_hook_name(fn_name) {
                     let decs_ok = !is_decorated
                         || active_decorators.iter().all(|d| {
@@ -13551,21 +15802,31 @@ fn scan_module_level_fixture_bindings(
                         shadowed_locals: HashSet::new(),
                         option_group_vars: HashSet::new(),
                     };
-                    let maybe_hook_state = split_def_header_parts(code).and_then(
+                    let maybe_hook_state = split_def_header_parts(def_scan).and_then(
                         |(_, type_params, params_clean, ret_ann)| {
-                            let hdr_clean = !def_header_exprs_have_call(
-                                type_params,
-                                params_clean,
-                                ret_ann,
-                                future_annotations,
-                                |expr| {
-                                    site_plugin_expr_has_unverified_call(
-                                        expr,
+                            let interps_clean = def_fstr.as_ref().is_none_or(|segs| {
+                                segs[1..].iter().all(|seg| {
+                                    !site_plugin_expr_has_unverified_call(
+                                        seg,
                                         &header_hook,
                                         &mod_scope,
                                     )
-                                },
-                            );
+                                })
+                            });
+                            let hdr_clean = interps_clean
+                                && !def_header_exprs_have_call(
+                                    type_params,
+                                    params_clean,
+                                    ret_ann,
+                                    eff_future_ann,
+                                    |expr| {
+                                        site_plugin_expr_has_unverified_call(
+                                            expr,
+                                            &header_hook,
+                                            &mod_scope,
+                                        )
+                                    },
+                                );
                             hdr_clean
                                 .then(|| {
                                     build_site_startup_hook_state(indent, fn_name, params_clean)
@@ -13574,34 +15835,23 @@ fn scan_module_level_fixture_bindings(
                         },
                     );
                     if let (true, Some(mut hook_state)) = (decs_ok, maybe_hook_state) {
-                        if let Some(inline_suite) = extract_def_inline_suite(code) {
-                            if site_plugin_startup_stmt_is_dynamic(
-                                inline_suite,
-                                &mut hook_state,
-                                future_annotations,
-                                &dynamic_import_aliases,
-                                &importlib_aliases,
-                                &dynamic_exec_aliases,
-                                &mod_scope,
-                            ) {
-                                summary.dynamic_module_scope = true;
-                                summary.has_unresolved_wildcard_or_plugin = true;
-                                summary.has_dynamic_startup_hook = true;
-                                if contains_dynamic_namespace_mutation(
+                        if let Some(inline_suite) = extract_def_inline_suite(def_scan) {
+                            if def_fstr.is_some()
+                                || site_plugin_startup_stmt_is_dynamic(
                                     inline_suite,
+                                    &mut hook_state,
+                                    eff_future_ann,
                                     &dynamic_import_aliases,
                                     &importlib_aliases,
                                     &dynamic_exec_aliases,
-                                ) || contains_scoped_reflective_attr(
-                                    inline_suite,
-                                    &inspect_aliases,
-                                    &importlib_aliases,
-                                    &pydoc_aliases,
-                                    &pkgutil_aliases,
-                                    &mock_aliases,
-                                ) {
-                                    summary.has_conftest_plugin_registration = true;
-                                }
+                                    &mod_scope,
+                                )
+                            {
+                                summary.dynamic_module_scope = true;
+                                summary.has_unresolved_wildcard_or_plugin = true;
+                                summary.has_dynamic_startup_hook = true;
+                                summary.has_unresolved_package_fixture = true;
+                                summary.has_conftest_plugin_registration = true;
                             }
                         } else {
                             in_site_startup_hook = Some(hook_state);
@@ -13610,6 +15860,7 @@ fn scan_module_level_fixture_bindings(
                         summary.dynamic_module_scope = true;
                         summary.has_unresolved_wildcard_or_plugin = true;
                         summary.has_dynamic_startup_hook = true;
+                        summary.has_unresolved_package_fixture = true;
                         summary.has_conftest_plugin_registration = true;
                     }
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
@@ -13665,13 +15916,25 @@ fn scan_module_level_fixture_bindings(
                         summary.has_conftest_plugin_registration = true;
                     }
                     if simple_param.is_none()
-                        && split_def_header_parts(code).is_none_or(
+                        && (def_fstr.as_ref().is_some_and(|segs| {
+                            segs[1..].iter().any(|seg| {
+                                expr_has_non_benign_call(
+                                    seg,
+                                    &stdlib_modules,
+                                    &stdlib_symbols,
+                                    &pytest_modules,
+                                    &pytest_benign_symbols,
+                                    &summary.known_non_fixture_values,
+                                    &fixture_bindings,
+                                )
+                            })
+                        }) || split_def_header_parts(def_scan).is_none_or(
                             |(_, type_params, params_clean, ret_ann)| {
                                 def_header_exprs_have_call(
                                     type_params,
                                     params_clean,
                                     ret_ann,
-                                    future_annotations,
+                                    eff_future_ann,
                                     |expr| {
                                         expr_has_non_benign_call(
                                             expr,
@@ -13685,18 +15948,20 @@ fn scan_module_level_fixture_bindings(
                                     },
                                 )
                             },
-                        )
+                        ))
                     {
                         summary.has_unresolved_package_fixture = true;
                         summary.has_conftest_plugin_registration = true;
                     }
-                    let inline_suite = extract_def_inline_suite(code);
+                    let inline_suite = extract_def_inline_suite(def_scan);
                     if is_pytest_configure
                         && !is_decorated
                         && let Some(cfg_param) = simple_param
                     {
                         if let Some(suite) = inline_suite {
-                            if pytest_configure_stmt_is_dynamic(suite, &cfg_param) {
+                            if def_fstr.is_some()
+                                || pytest_configure_stmt_is_dynamic(suite, &cfg_param)
+                            {
                                 summary.dynamic_module_scope = true;
                                 summary.has_unresolved_wildcard_or_plugin = true;
                                 summary.has_dynamic_startup_hook = true;
@@ -13716,6 +15981,9 @@ fn scan_module_level_fixture_bindings(
                     && is_conftest_pre_collection_hook_name(fn_name)
                 {
                     startup_hook_seeds.push((fn_name.to_owned(), true));
+                    summary.known_non_fixture_symbols.insert(fn_name.to_owned());
+                } else if strict_conftest_mode && is_dynamic_fixture_activation_hook_name(fn_name) {
+                    summary.has_dynamic_startup_hook = true;
                     summary.known_non_fixture_symbols.insert(fn_name.to_owned());
                 } else if strict_conftest_mode && fn_name == "__getattr__" {
                     summary.dynamic_module_scope = true;
@@ -13763,8 +16031,8 @@ fn scan_module_level_fixture_bindings(
                                 &summary.known_non_fixture_values,
                                 &fixture_bindings,
                             )
-                    }) || split_def_header_parts(code).is_none_or(|(_, tp, params, ret)| {
-                        def_header_exprs_have_call(tp, params, ret, future_annotations, |expr| {
+                    }) || def_fstr.as_ref().is_some_and(|segs| {
+                        segs[1..].iter().any(|expr| {
                             contains_conftest_attr_access(expr)
                                 || expr_uses_ident_set(expr, &module_level_mutator_aliases)
                                 || contains_dynamic_namespace_mutation(
@@ -13791,7 +16059,37 @@ fn scan_module_level_fixture_bindings(
                                     &fixture_bindings,
                                 )
                         })
-                    }))
+                    }) || split_def_header_parts(def_scan).is_none_or(
+                        |(_, tp, params, ret)| {
+                            def_header_exprs_have_call(tp, params, ret, eff_future_ann, |expr| {
+                                contains_conftest_attr_access(expr)
+                                    || expr_uses_ident_set(expr, &module_level_mutator_aliases)
+                                    || contains_dynamic_namespace_mutation(
+                                        expr,
+                                        &dynamic_import_aliases,
+                                        &importlib_aliases,
+                                        &dynamic_exec_aliases,
+                                    )
+                                    || contains_scoped_reflective_attr(
+                                        expr,
+                                        &inspect_aliases,
+                                        &importlib_aliases,
+                                        &pydoc_aliases,
+                                        &pkgutil_aliases,
+                                        &mock_aliases,
+                                    )
+                                    || expr_has_non_benign_module_exec(
+                                        expr,
+                                        &stdlib_modules,
+                                        &stdlib_symbols,
+                                        &pytest_modules,
+                                        &pytest_benign_symbols,
+                                        &summary.known_non_fixture_values,
+                                        &fixture_bindings,
+                                    )
+                            })
+                        },
+                    ))
                 {
                     summary.dynamic_module_scope = true;
                     summary.has_unresolved_wildcard_or_plugin = true;
@@ -13810,6 +16108,15 @@ fn scan_module_level_fixture_bindings(
                     &mut fixture_bindings,
                     false,
                 );
+                os_aliases.remove(fn_name);
+                django_modules.remove(fn_name);
+                django_conf_modules.remove(fn_name);
+                django_settings_aliases.remove(fn_name);
+                django_setup_aliases.remove(fn_name);
+                unverified_external_aliases.remove(fn_name);
+                clean_imported_symbols.remove(fn_name);
+                clean_module_return_methods.remove(fn_name);
+                imported_non_stdlib_aliases.remove(fn_name);
                 if track_local_helpers {
                     let facts = local_symbols.entry(fn_name.to_owned()).or_default();
                     for dec in &active_decorators {
@@ -13821,24 +16128,10 @@ fn scan_module_level_fixture_bindings(
                             facts,
                         );
                     }
-                    if let Some((_, tp, params, ret)) = split_def_header_parts(code) {
-                        record_local_symbol_expr_facts(
-                            tp,
-                            &dynamic_import_aliases,
-                            &importlib_aliases,
-                            &dynamic_exec_aliases,
-                            facts,
-                        );
-                        record_local_symbol_expr_facts(
-                            params,
-                            &dynamic_import_aliases,
-                            &importlib_aliases,
-                            &dynamic_exec_aliases,
-                            facts,
-                        );
-                        if let Some(r) = ret {
+                    if let Some(ref segs) = def_fstr {
+                        for seg in &segs[1..] {
                             record_local_symbol_expr_facts(
-                                r,
+                                seg,
                                 &dynamic_import_aliases,
                                 &importlib_aliases,
                                 &dynamic_exec_aliases,
@@ -13846,9 +16139,24 @@ fn scan_module_level_fixture_bindings(
                             );
                         }
                     }
-                    if let Some(suite) = extract_def_inline_suite(code) {
+                    if let Some((_, tp, params, ret)) = split_def_header_parts(def_scan) {
+                        extract_def_param_names(params, &mut facts.param_names);
+                        record_def_header_expr_facts(
+                            tp,
+                            params,
+                            ret,
+                            eff_future_ann,
+                            &dynamic_import_aliases,
+                            &importlib_aliases,
+                            &dynamic_exec_aliases,
+                            facts,
+                        );
+                    }
+                    if let Some(suite) = extract_def_inline_suite(def_scan) {
                         record_local_symbol_stmt_facts(
                             suite,
+                            eff_future_ann,
+                            false,
                             &dynamic_import_aliases,
                             &importlib_aliases,
                             &dynamic_exec_aliases,
@@ -13856,12 +16164,16 @@ fn scan_module_level_fixture_bindings(
                         );
                     } else {
                         active_local_symbol = Some((indent, fn_name.to_owned()));
+                        active_local_nested_def_indent = None;
                     }
                 }
             }
             continue;
         }
         if code.starts_with("class ") {
+            let cls_fstr = split_executable_code_with_fstrings(code);
+            let cls_scan = cls_fstr.as_ref().map_or(code, |s| s[0].as_str());
+            let eff_future_ann = future_annotations && cls_fstr.is_none();
             if strict_conftest_mode {
                 let mut cls_risk = active_decorators.iter().any(|d| {
                     contains_conftest_attr_access(d)
@@ -13892,8 +16204,36 @@ fn scan_module_level_fixture_bindings(
                             &summary.known_non_fixture_values,
                             &fixture_bindings,
                         )
+                }) || cls_fstr.as_ref().is_some_and(|segs| {
+                    segs[1..].iter().any(|expr| {
+                        contains_conftest_attr_access(expr)
+                            || expr_uses_ident_set(expr, &module_level_mutator_aliases)
+                            || contains_dynamic_namespace_mutation(
+                                expr,
+                                &dynamic_import_aliases,
+                                &importlib_aliases,
+                                &dynamic_exec_aliases,
+                            )
+                            || contains_scoped_reflective_attr(
+                                expr,
+                                &inspect_aliases,
+                                &importlib_aliases,
+                                &pydoc_aliases,
+                                &pkgutil_aliases,
+                                &mock_aliases,
+                            )
+                            || expr_has_non_benign_module_exec(
+                                expr,
+                                &stdlib_modules,
+                                &stdlib_symbols,
+                                &pytest_modules,
+                                &pytest_benign_symbols,
+                                &summary.known_non_fixture_values,
+                                &fixture_bindings,
+                            )
+                    })
                 }) || class_header_has_non_benign_exec(
-                    code,
+                    cls_scan,
                     &stdlib_modules,
                     &stdlib_symbols,
                     &pytest_modules,
@@ -13904,7 +16244,7 @@ fn scan_module_level_fixture_bindings(
                     &fixture_bindings,
                     track_local_helpers.then_some(&mut module_exec_base_symbols),
                 );
-                if let Some(suite) = extract_header_inline_suite(code) {
+                if let Some(suite) = extract_header_inline_suite(cls_scan) {
                     let mut inline_imports: HashMap<String, (usize, String)> = HashMap::new();
                     for raw in split_top_level_semicolons(suite) {
                         let part = raw.trim();
@@ -13984,7 +16324,7 @@ fn scan_module_level_fixture_bindings(
                     summary.has_conftest_plugin_registration = true;
                 }
             }
-            if let Some((cls_name, _)) = parse_class_header(code) {
+            if let Some((cls_name, _)) = parse_class_header(cls_scan) {
                 clear_shadowed_benign_alias(
                     &cls_name,
                     &mut stdlib_modules,
@@ -13997,11 +16337,21 @@ fn scan_module_level_fixture_bindings(
                     &mut fixture_bindings,
                     false,
                 );
+                os_aliases.remove(&cls_name);
+                django_modules.remove(&cls_name);
+                django_conf_modules.remove(&cls_name);
+                django_settings_aliases.remove(&cls_name);
+                django_setup_aliases.remove(&cls_name);
+                unverified_external_aliases.remove(&cls_name);
+                clean_imported_symbols.remove(&cls_name);
+                clean_module_return_methods.remove(&cls_name);
+                imported_non_stdlib_aliases.remove(&cls_name);
                 if cls_name == "__name__" {
                     name_shadowed = true;
                 }
                 if track_local_helpers {
                     let facts = local_symbols.entry(cls_name.clone()).or_default();
+                    facts.is_class_body = true;
                     for dec in &active_decorators {
                         record_local_symbol_expr_facts(
                             dec,
@@ -14011,7 +16361,18 @@ fn scan_module_level_fixture_bindings(
                             facts,
                         );
                     }
-                    let hdr = find_top_level_colon(code).map_or(code, |c| &code[..c]);
+                    if let Some(ref segs) = cls_fstr {
+                        for seg in &segs[1..] {
+                            record_local_symbol_expr_facts(
+                                seg,
+                                &dynamic_import_aliases,
+                                &importlib_aliases,
+                                &dynamic_exec_aliases,
+                                facts,
+                            );
+                        }
+                    }
+                    let hdr = find_top_level_colon(cls_scan).map_or(cls_scan, |c| &cls_scan[..c]);
                     record_local_symbol_expr_facts(
                         hdr,
                         &dynamic_import_aliases,
@@ -14019,9 +16380,11 @@ fn scan_module_level_fixture_bindings(
                         &dynamic_exec_aliases,
                         facts,
                     );
-                    if let Some(suite) = extract_header_inline_suite(code) {
+                    if let Some(suite) = extract_header_inline_suite(cls_scan) {
                         record_local_symbol_stmt_facts(
                             suite,
+                            eff_future_ann,
+                            false,
                             &dynamic_import_aliases,
                             &importlib_aliases,
                             &dynamic_exec_aliases,
@@ -14029,6 +16392,7 @@ fn scan_module_level_fixture_bindings(
                         );
                     } else {
                         active_local_symbol = Some((indent, cls_name.clone()));
+                        active_local_nested_def_indent = None;
                     }
                 }
                 summary.known_non_fixture_symbols.insert(cls_name);
@@ -14151,6 +16515,15 @@ fn scan_module_level_fixture_bindings(
                         &mut fixture_bindings,
                         keep_fx_mod,
                     );
+                    os_aliases.remove(&alias);
+                    django_modules.remove(&alias);
+                    django_conf_modules.remove(&alias);
+                    django_settings_aliases.remove(&alias);
+                    django_setup_aliases.remove(&alias);
+                    unverified_external_aliases.remove(&alias);
+                    clean_imported_symbols.remove(&alias);
+                    clean_module_return_methods.remove(&alias);
+                    imported_non_stdlib_aliases.remove(&alias);
                     if strict_conftest_mode && is_conftest_module_name(&mod_name) {
                         summary.dynamic_module_scope = true;
                         summary.has_unresolved_wildcard_or_plugin = true;
@@ -14181,6 +16554,9 @@ fn scan_module_level_fixture_bindings(
                         if track_local_helpers {
                             imported_mutating_helpers.insert(alias.clone());
                         }
+                        if is_unconditional_mutating_stdlib_import(top_pkg, &mod_name) {
+                            module_level_mutator_aliases.insert(alias.clone());
+                        }
                         if top_pkg == "importlib" {
                             importlib_aliases.insert(alias.clone());
                         }
@@ -14198,9 +16574,18 @@ fn scan_module_level_fixture_bindings(
                         } else {
                             pytest_modules.insert(alias.clone());
                         }
-                    } else if is_known_non_fixture_module_root(top_pkg)
+                    } else if mod_name == "django" {
+                        django_modules.insert(alias.clone());
+                    } else if mod_name == "django.conf" {
+                        django_conf_modules.insert(alias.clone());
+                    } else if is_known_third_party_non_fixture_root(top_pkg) {
+                        unverified_external_aliases.insert(alias.clone());
+                    } else if is_pure_stdlib_module_root(top_pkg)
                         && !is_dynamic_stdlib_module(top_pkg)
                     {
+                        if mod_name == "os" {
+                            os_aliases.insert(alias.clone());
+                        }
                         stdlib_modules.insert(alias.clone());
                     }
                     match top_pkg {
@@ -14215,6 +16600,9 @@ fn scan_module_level_fixture_bindings(
                         }
                         "unittest" | "mock" => {
                             mock_aliases.insert(alias.clone());
+                        }
+                        "logging" => {
+                            logging_aliases.insert(alias.clone());
                         }
                         _ => {}
                     }
@@ -14257,6 +16645,15 @@ fn scan_module_level_fixture_bindings(
                             &mut fixture_bindings,
                             keep_fx_from,
                         );
+                        os_aliases.remove(alias);
+                        django_modules.remove(alias);
+                        django_conf_modules.remove(alias);
+                        django_settings_aliases.remove(alias);
+                        django_setup_aliases.remove(alias);
+                        unverified_external_aliases.remove(alias);
+                        clean_imported_symbols.remove(alias);
+                        clean_module_return_methods.remove(alias);
+                        imported_non_stdlib_aliases.remove(alias);
                     }
                     if pairs.iter().any(|(_, alias)| alias == "__name__") {
                         name_shadowed = true;
@@ -14285,6 +16682,13 @@ fn scan_module_level_fixture_bindings(
                         summary.has_unresolved_wildcard_or_plugin = true;
                         summary.has_dynamic_startup_hook = true;
                     }
+                    if strict_conftest_mode
+                        && pairs
+                            .iter()
+                            .any(|(_, alias)| is_dynamic_fixture_activation_hook_name(alias))
+                    {
+                        summary.has_dynamic_startup_hook = true;
+                    }
                 } else {
                     name_shadowed = true;
                 }
@@ -14298,7 +16702,7 @@ fn scan_module_level_fixture_bindings(
                     }
                     if is_unconditional_mutating_stdlib_import(top_pkg, &mod_name) {
                         match items {
-                            ParsedFromImportItems::Wildcard if track_local_helpers => {
+                            ParsedFromImportItems::Wildcard if strict_conftest_mode => {
                                 summary.dynamic_module_scope = true;
                                 summary.has_unresolved_wildcard_or_plugin = true;
                                 summary.has_unresolved_package_fixture = true;
@@ -14309,6 +16713,7 @@ fn scan_module_level_fixture_bindings(
                                     if track_local_helpers {
                                         imported_mutating_helpers.insert(alias.clone());
                                     }
+                                    module_level_mutator_aliases.insert(alias.clone());
                                     dynamic_exec_aliases.insert(alias);
                                 }
                             }
@@ -14318,7 +16723,7 @@ fn scan_module_level_fixture_bindings(
                     }
                     if top_pkg == "pytest" || top_pkg == "_pytest" {
                         match items {
-                            ParsedFromImportItems::Wildcard if track_local_helpers => {
+                            ParsedFromImportItems::Wildcard if strict_conftest_mode => {
                                 summary.dynamic_module_scope = true;
                                 summary.has_unresolved_wildcard_or_plugin = true;
                                 summary.has_unresolved_package_fixture = true;
@@ -14356,7 +16761,7 @@ fn scan_module_level_fixture_bindings(
                     }
                     if is_reflective_stdlib_module(top_pkg) {
                         match items {
-                            ParsedFromImportItems::Wildcard if track_local_helpers => {
+                            ParsedFromImportItems::Wildcard if strict_conftest_mode => {
                                 summary.dynamic_module_scope = true;
                                 summary.has_unresolved_wildcard_or_plugin = true;
                                 summary.has_unresolved_package_fixture = true;
@@ -14392,6 +16797,30 @@ fn scan_module_level_fixture_bindings(
                     if is_known_non_fixture_module_root(top_pkg)
                         && !is_sqlalchemy_testing_import(&mod_name, &items)
                     {
+                        if is_known_third_party_non_fixture_root(top_pkg) {
+                            match items {
+                                ParsedFromImportItems::Named(pairs) => {
+                                    for (orig, alias) in pairs {
+                                        if mod_name == "django" && orig == "setup" {
+                                            django_setup_aliases.insert(alias.clone());
+                                        } else if mod_name == "django.conf" && orig == "settings" {
+                                            django_settings_aliases.insert(alias.clone());
+                                        } else if !is_reflective_stdlib_symbol(top_pkg, &orig) {
+                                            unverified_external_aliases.insert(alias.clone());
+                                        }
+                                        summary.known_non_fixture_symbols.insert(alias);
+                                    }
+                                }
+                                ParsedFromImportItems::Wildcard if strict_conftest_mode => {
+                                    summary.dynamic_module_scope = true;
+                                    summary.has_unresolved_wildcard_or_plugin = true;
+                                    summary.has_unresolved_package_fixture = true;
+                                    summary.has_conftest_plugin_registration = true;
+                                }
+                                ParsedFromImportItems::Wildcard => {}
+                            }
+                            continue;
+                        }
                         if !is_dynamic_stdlib_module(top_pkg)
                             && let ParsedFromImportItems::Named(pairs) = items
                         {
@@ -14410,7 +16839,9 @@ fn scan_module_level_fixture_bindings(
                                 {
                                     safe_stdlib_callables.insert(alias.clone());
                                 }
-                                stdlib_symbols.insert(alias.clone());
+                                if !is_unsafe_stdlib_dotted_call(&orig) {
+                                    stdlib_symbols.insert(alias.clone());
+                                }
                                 summary.known_non_fixture_symbols.insert(alias);
                             }
                         }
@@ -14440,7 +16871,7 @@ fn scan_module_level_fixture_bindings(
                         ctx,
                         depth + 1,
                         site_plugin_mode,
-                        track_local_helpers,
+                        child_track_helpers,
                     );
                     outcome.merge_child(child_out);
                     match items {
@@ -14501,24 +16932,36 @@ fn scan_module_level_fixture_bindings(
                                 saw_helper_cycle = true;
                             }
                             for (orig, alias) in pairs {
+                                imported_non_stdlib_aliases.insert(alias.clone());
                                 if track_local_helpers
                                     && (sub.is_cycle_placeholder
                                         || sub.mutating_helper_symbols.contains(&orig))
                                 {
                                     imported_mutating_helpers.insert(alias.clone());
+                                } else if track_local_helpers
+                                    && !sub.is_cycle_placeholder
+                                    && !sub.has_conftest_plugin_registration
+                                    && !sub.has_unresolved_wildcard_or_plugin
+                                    && !sub.unresolved_imported_names.contains(&orig)
+                                {
+                                    clean_imported_symbols.insert(alias.clone());
+                                    if !sub.hit_import_cycle
+                                        && let Some(methods) =
+                                            sub.clean_return_helper_methods.get(&orig)
+                                    {
+                                        clean_module_return_methods
+                                            .insert(alias.clone(), methods.clone());
+                                    }
                                 }
                                 if strict_conftest_mode
                                     && (is_conftest_startup_hook_name(&alias)
-                                        || (!site_plugin_mode
-                                            && is_conftest_pre_collection_hook_name(&alias)))
+                                        || is_conftest_pre_collection_hook_name(&alias))
                                 {
                                     summary.has_unresolved_package_fixture |=
                                         sub.has_unresolved_package_fixture;
                                     summary.has_dynamic_startup_hook |=
                                         sub.has_dynamic_startup_hook;
-                                    if !site_plugin_mode
-                                        && is_conftest_pre_collection_hook_name(&alias)
-                                    {
+                                    if is_conftest_pre_collection_hook_name(&alias) {
                                         summary.dynamic_module_scope |= sub.dynamic_module_scope;
                                         summary.has_unresolved_wildcard_or_plugin |=
                                             sub.has_unresolved_wildcard_or_plugin;
@@ -14528,14 +16971,11 @@ fn scan_module_level_fixture_bindings(
                                     // `from helpers import init as pytest_configure`), we did not
                                     // inspect it as a hook; fail closed.
                                     if !(is_conftest_startup_hook_name(&orig)
-                                        || (!site_plugin_mode
-                                            && is_conftest_pre_collection_hook_name(&orig)))
+                                        || is_conftest_pre_collection_hook_name(&orig))
                                     {
                                         summary.has_unresolved_package_fixture = true;
                                         summary.has_conftest_plugin_registration = true;
-                                        if !site_plugin_mode
-                                            && is_conftest_pre_collection_hook_name(&alias)
-                                        {
+                                        if is_conftest_pre_collection_hook_name(&alias) {
                                             summary.dynamic_module_scope = true;
                                             summary.has_unresolved_wildcard_or_plugin = true;
                                         }
@@ -14636,14 +17076,11 @@ fn scan_module_level_fixture_bindings(
                             for (orig, alias) in pairs {
                                 if strict_conftest_mode
                                     && (is_conftest_startup_hook_name(&alias)
-                                        || (!site_plugin_mode
-                                            && is_conftest_pre_collection_hook_name(&alias)))
+                                        || is_conftest_pre_collection_hook_name(&alias))
                                 {
                                     summary.has_unresolved_package_fixture = true;
                                     summary.has_conftest_plugin_registration = true;
-                                    if !site_plugin_mode
-                                        && is_conftest_pre_collection_hook_name(&alias)
-                                    {
+                                    if is_conftest_pre_collection_hook_name(&alias) {
                                         summary.dynamic_module_scope = true;
                                         summary.has_unresolved_wildcard_or_plugin = true;
                                     }
@@ -14696,6 +17133,7 @@ fn scan_module_level_fixture_bindings(
                                     && dots == 0
                                     && is_known_external_non_fixture_module(&child_mod)
                                 {
+                                    unverified_external_aliases.insert(alias.clone());
                                     summary.known_non_fixture_symbols.insert(alias);
                                 } else {
                                     saw_unresolved_symbol = true;
@@ -14837,6 +17275,15 @@ fn scan_module_level_fixture_bindings(
                             &mut fixture_bindings,
                             was_fixture_decorator_binding,
                         );
+                        os_aliases.remove(&lhs);
+                        django_modules.remove(&lhs);
+                        django_conf_modules.remove(&lhs);
+                        django_settings_aliases.remove(&lhs);
+                        django_setup_aliases.remove(&lhs);
+                        unverified_external_aliases.remove(&lhs);
+                        clean_imported_symbols.remove(&lhs);
+                        clean_module_return_methods.remove(&lhs);
+                        imported_non_stdlib_aliases.remove(&lhs);
                     }
                     let rhs_stripped = strip_balanced_outer_parens(&rhs);
                     if is_mutating_builtin_name(rhs_stripped)
@@ -14866,7 +17313,7 @@ fn scan_module_level_fixture_bindings(
                     }
                     if strict_conftest_mode
                         && (is_conftest_startup_hook_name(&lhs)
-                            || (!site_plugin_mode && is_conftest_pre_collection_hook_name(&lhs)))
+                            || is_conftest_pre_collection_hook_name(&lhs))
                     {
                         summary.dynamic_module_scope = true;
                         summary.has_unresolved_wildcard_or_plugin = true;
@@ -14874,6 +17321,9 @@ fn scan_module_level_fixture_bindings(
                         summary.has_unresolved_package_fixture = true;
                         summary.has_conftest_plugin_registration = true;
                         continue;
+                    }
+                    if strict_conftest_mode && is_dynamic_fixture_activation_hook_name(&lhs) {
+                        summary.has_dynamic_startup_hook = true;
                     }
                     if was_fixture_decorator_binding {
                         summary.known_non_fixture_symbols.insert(lhs);
@@ -15065,7 +17515,7 @@ fn scan_module_level_fixture_bindings(
                             ctx,
                             depth + 1,
                             site_plugin_mode,
-                            track_local_helpers,
+                            child_track_helpers,
                         );
                         outcome.merge_child(child_out);
                         if sub.dynamic_module_scope
@@ -15205,21 +17655,84 @@ fn scan_module_level_fixture_bindings(
             if mock_aliases.contains(ident) {
                 flags |= SCOPED_MOD_MOCK;
             }
+            if logging_aliases.contains(ident) {
+                flags |= SCOPED_MOD_LOGGING;
+            }
             flags
         };
 
-        // 1. Propagate namespace mutations and `global` bindings transitively from every startup /
-        //    pre-collection hook through reachable same-file helpers, classes, module aliases, and
-        //    resolved in-repo imports (including order-independent helpers defined later).
+        let hook_scope = HookAllowlistScope {
+            module_imports: &module_imports,
+            stdlib_modules: &stdlib_modules,
+            stdlib_symbols: &stdlib_symbols,
+            importlib_aliases: &importlib_aliases,
+            mock_aliases: &mock_aliases,
+            pytest_modules: &pytest_modules,
+            pytest_benign_symbols: &pytest_benign_symbols,
+            django_modules: &django_modules,
+            django_conf_modules: &django_conf_modules,
+            django_settings_aliases: &django_settings_aliases,
+            django_setup_aliases: &django_setup_aliases,
+            unverified_external_aliases: &unverified_external_aliases,
+            unresolved_imported_names: &summary.unresolved_imported_names,
+            clean_imported_symbols: &clean_imported_symbols,
+            clean_module_return_methods: &clean_module_return_methods,
+            imported_non_stdlib_aliases: &imported_non_stdlib_aliases,
+            local_symbols: &local_symbols,
+            rebound_local_symbols: &rebound_local_symbols,
+            direct_mutators: &direct_mutators,
+            fixture_bindings: &fixture_bindings,
+        };
+
+        let attr_root_allowed = |r: &str, facts: &LocalSymbolBodyFacts| -> bool {
+            (django_settings_aliases.contains(r) && facts.is_unshadowed_mod_ident(r))
+                || (facts.local_django_settings_aliases.contains(r)
+                    && !facts.poisoned_local_vars.contains(r))
+        };
+
+        let dotted_sub_prefix_allowed = |prefix: &str, facts: &LocalSymbolBodyFacts| -> bool {
+            let Some((root, attr)) = prefix.split_once('.') else {
+                return false;
+            };
+            (attr == "stash"
+                && facts.param_names.contains(root)
+                && !facts.poisoned_local_vars.contains(root))
+                || (attr == "environ"
+                    && ((os_aliases.contains(root) && facts.is_unshadowed_mod_ident(root))
+                        || (facts.local_os_aliases.contains(root)
+                            && !facts.poisoned_local_vars.contains(root))))
+        };
+
+        let bare_sub_root_forbidden = |r: &str, facts: &LocalSymbolBodyFacts| -> bool {
+            module_imports.contains_key(r)
+                || imported_non_stdlib_aliases.contains(r)
+                || summary.unresolved_imported_names.contains(r)
+                || unverified_external_aliases.contains(r)
+                || facts.local_import_aliases.contains(r)
+                || direct_mutators.contains(r)
+                || rebound_local_symbols.contains(r)
+        };
+
+        let has_forbidden_nested_hook = |facts: &LocalSymbolBodyFacts| -> bool {
+            facts.nested_def_names.iter().any(|n| {
+                (is_conftest_startup_hook_name(n) || is_conftest_pre_collection_hook_name(n))
+                    && !is_allowlisted_structured_hook_name(n)
+            })
+        };
+
+        // 1. Verify every startup / pre-collection hook through a strict fail-closed allowlist.
+        //    Non-structured pre-collection hooks (`pytest_collection`, `pytest_collectstart`,
+        //    `pytest_make_collect_report`, `pytest_collectreport`, `pytest_collect_directory`,
+        //    `pytest_collect_file`, `pytest_ignore_collect`, `pytest_pycollect_makemodule`,
+        //    `pytest_pycollect_makeitem`, `pytest_generate_tests`, `pytest_sessionstart`,
+        //    `pytest_cmdline_parse`, `pytest_plugin_registered`, `pytest_load_initial_conftests`,
+        //    `pytest_addhooks`) fail closed on any non-trivial body. Structured hooks
+        //    (`pytest_configure`, `pytest_addoption`, `pytest_cmdline_main`, `pytest_itemcollected`)
+        //    only permit allowlisted config/marker/option/django/stdlib calls, verified pure
+        //    same-file helpers, and resolved clean in-repo imports; anything else fails closed.
         for (seed_name, is_extra_pre_collection) in &startup_hook_seeds {
-            if has_cyclic_wildcard_import {
-                summary.has_unresolved_package_fixture = true;
-                summary.has_conftest_plugin_registration = true;
-                if *is_extra_pre_collection {
-                    summary.dynamic_module_scope = true;
-                    summary.has_unresolved_wildcard_or_plugin = true;
-                }
-            }
+            let mut hook_fail_closed = has_cyclic_wildcard_import;
+            let structured_hook = is_allowlisted_structured_hook_name(seed_name);
             let mut visited: HashSet<String> = HashSet::new();
             let mut stack: Vec<String> = vec![seed_name.clone()];
             let mut reachable_mod_flags = 0u8;
@@ -15227,24 +17740,36 @@ fn scan_module_level_fixture_bindings(
             visited.insert(seed_name.clone());
             while let Some(sym) = stack.pop() {
                 if direct_mutators.contains(&sym) {
-                    summary.has_unresolved_package_fixture = true;
-                    summary.has_conftest_plugin_registration = true;
-                    if *is_extra_pre_collection {
-                        summary.dynamic_module_scope = true;
-                        summary.has_unresolved_wildcard_or_plugin = true;
-                    }
+                    hook_fail_closed = true;
                 }
                 let Some(facts) = local_symbols.get(&sym) else {
+                    hook_fail_closed = true;
                     continue;
                 };
+                if !structured_hook && sym == *seed_name && facts.has_non_trivial_body {
+                    hook_fail_closed = true;
+                }
                 reachable_mod_flags |= facts.local_reflective_mod_flags;
-                if facts.has_namespace_mutation {
-                    summary.has_unresolved_package_fixture = true;
-                    summary.has_conftest_plugin_registration = true;
-                    if *is_extra_pre_collection {
-                        summary.dynamic_module_scope = true;
-                        summary.has_unresolved_wildcard_or_plugin = true;
-                    }
+                if facts.has_namespace_mutation
+                    || facts.has_hook_or_plugins_global
+                    || facts.has_dangerous_dunder_or_pytest_internal
+                    || facts.has_unallowed_sub_or_del
+                    || facts.has_lambda
+                    || has_forbidden_nested_hook(facts)
+                    || facts
+                        .mutated_attr_roots
+                        .iter()
+                        .any(|r| !attr_root_allowed(r, facts))
+                    || facts
+                        .mutated_dotted_sub_prefixes
+                        .iter()
+                        .any(|p| !dotted_sub_prefix_allowed(p, facts))
+                    || facts
+                        .mutated_bare_sub_roots
+                        .iter()
+                        .any(|r| bare_sub_root_forbidden(r, facts))
+                {
+                    hook_fail_closed = true;
                 }
                 if facts.has_global_stmt {
                     // `global <name>` binds into the defining module's own `__dict__`: inside a
@@ -15258,8 +17783,8 @@ fn scan_module_level_fixture_bindings(
                         summary.has_unresolved_wildcard_or_plugin = true;
                     }
                 }
-                if facts.has_hook_or_plugins_global {
-                    summary.has_conftest_plugin_registration = true;
+                if hook_fail_closed {
+                    break;
                 }
                 for (dots, mod_name, orig_opt) in &facts.local_imports {
                     if local_import_has_dynamic_mutation(
@@ -15278,18 +17803,20 @@ fn scan_module_level_fixture_bindings(
                         &mut probe_cache,
                         &mut saw_helper_cycle,
                     ) {
-                        summary.has_unresolved_package_fixture = true;
-                        summary.has_conftest_plugin_registration = true;
-                        if *is_extra_pre_collection {
-                            summary.dynamic_module_scope = true;
-                            summary.has_unresolved_wildcard_or_plugin = true;
-                        }
+                        hook_fail_closed = true;
+                        break;
                     }
+                }
+                if hook_fail_closed {
+                    break;
                 }
                 for ident in &facts.referenced_idents {
                     reachable_mod_flags |= ident_mod_flag(ident);
                     reachable_attr_flags |= scoped_reflective_attr_flag(ident);
                     if direct_mutators.contains(ident)
+                        || is_dangerous_hook_ident(ident)
+                        || summary.unresolved_imported_names.contains(ident)
+                        || unverified_external_aliases.contains(ident)
                         || check_mod_alias(
                             ident,
                             &helper_imported_modules,
@@ -15302,19 +17829,36 @@ fn scan_module_level_fixture_bindings(
                             &mut saw_helper_cycle,
                         )
                     {
-                        summary.has_unresolved_package_fixture = true;
-                        summary.has_conftest_plugin_registration = true;
-                        if *is_extra_pre_collection {
-                            summary.dynamic_module_scope = true;
-                            summary.has_unresolved_wildcard_or_plugin = true;
-                        }
+                        hook_fail_closed = true;
+                        break;
                     }
                     if local_symbols.contains_key(ident) && visited.insert(ident.clone()) {
                         stack.push(ident.clone());
                     }
                 }
+                if hook_fail_closed {
+                    break;
+                }
+                if let Some(sub_callees) = verify_symbol_call_exprs(
+                    facts,
+                    future_annotations,
+                    &pytest_hookimpl_aliases,
+                    &summary.known_non_fixture_values,
+                    &hook_scope,
+                ) {
+                    for c in sub_callees {
+                        if visited.insert(c.clone()) {
+                            stack.push(c);
+                        }
+                    }
+                } else {
+                    hook_fail_closed = true;
+                }
+                if hook_fail_closed {
+                    break;
+                }
             }
-            if (reachable_mod_flags & reachable_attr_flags) != 0 {
+            if hook_fail_closed || (reachable_mod_flags & reachable_attr_flags) != 0 {
                 summary.has_unresolved_package_fixture = true;
                 summary.has_conftest_plugin_registration = true;
                 if *is_extra_pre_collection {
@@ -15389,9 +17933,22 @@ fn scan_module_level_fixture_bindings(
                 reachable_mod_flags |= facts.local_reflective_mod_flags;
                 if facts.has_namespace_mutation
                     || facts.has_hook_or_plugins_global
+                    || facts.has_dangerous_dunder_or_pytest_internal
+                    || facts.has_unallowed_sub_or_del
+                    || facts.has_lambda
+                    || has_forbidden_nested_hook(facts)
+                    || !facts.mutated_attr_roots.is_empty()
+                    || !facts.mutated_dotted_sub_prefixes.is_empty()
                     || !facts.local_imports.is_empty()
                     || direct_mutators.contains(&sym)
                     || rebound_local_symbols.contains(&sym)
+                    || stdlib_modules
+                        .iter()
+                        .chain(stdlib_symbols.iter())
+                        .chain(pytest_modules.iter())
+                        .chain(pytest_benign_symbols.iter())
+                        .chain(summary.known_non_fixture_values.iter())
+                        .any(|m| !facts.is_unshadowed_mod_ident(m))
                 {
                     fail_closed = true;
                     break;
@@ -15400,7 +17957,9 @@ fn scan_module_level_fixture_bindings(
                     reachable_mod_flags |= ident_mod_flag(ident);
                     reachable_attr_flags |= scoped_reflective_attr_flag(ident);
                     if direct_mutators.contains(ident)
+                        || is_dangerous_hook_ident(ident)
                         || summary.unresolved_imported_names.contains(ident)
+                        || unverified_external_aliases.contains(ident)
                         || (module_imports.contains_key(ident)
                             && !stdlib_modules.contains(ident)
                             && !pytest_modules.contains(ident))
@@ -15417,10 +17976,18 @@ fn scan_module_level_fixture_bindings(
                 }
                 for call_expr in &facts.call_exprs {
                     let trimmed_call = call_expr.trim();
+                    let mut owned_fstr_segs: Option<Vec<String>> = None;
                     let sub_targets: Vec<&str> = if trimmed_call.starts_with("class ") {
+                        let scan_cls =
+                            if let Some(segs) = split_executable_code_with_fstrings(trimmed_call) {
+                                owned_fstr_segs = Some(segs);
+                                owned_fstr_segs.as_ref().unwrap()[0].as_str()
+                            } else {
+                                trimmed_call
+                            };
                         let mut nested_bases = Vec::new();
                         if class_header_has_non_benign_exec(
-                            trimmed_call,
+                            scan_cls,
                             &stdlib_modules,
                             &stdlib_symbols,
                             &pytest_modules,
@@ -15449,14 +18016,24 @@ fn scan_module_level_fixture_bindings(
                         if fail_closed {
                             break;
                         }
-                        extract_header_inline_suite(trimmed_call)
-                            .into_iter()
-                            .collect()
+                        let mut parts: Vec<&str> =
+                            extract_header_inline_suite(scan_cls).into_iter().collect();
+                        if let Some(ref segs) = owned_fstr_segs {
+                            parts.extend(segs[1..].iter().map(String::as_str));
+                        }
+                        parts
                     } else if trimmed_call.starts_with("def ")
                         || trimmed_call.starts_with("async def ")
                     {
-                        let Some((_, tp, params, ret)) = split_def_header_parts(trimmed_call)
-                        else {
+                        let has_fstr = has_interpolated_string_prefix(trimmed_call);
+                        let scan_def =
+                            if let Some(segs) = split_executable_code_with_fstrings(trimmed_call) {
+                                owned_fstr_segs = Some(segs);
+                                owned_fstr_segs.as_ref().unwrap()[0].as_str()
+                            } else {
+                                trimmed_call
+                            };
+                        let Some((_, tp, params, ret)) = split_def_header_parts(scan_def) else {
                             fail_closed = true;
                             break;
                         };
@@ -15467,11 +18044,16 @@ fn scan_module_level_fixture_bindings(
                         if !params.is_empty() {
                             parts.push(params);
                         }
-                        if !future_annotations && let Some(r) = ret {
+                        if (!future_annotations || has_fstr)
+                            && let Some(r) = ret
+                        {
                             parts.push(r);
                         }
-                        if let Some(suite) = extract_def_inline_suite(trimmed_call) {
+                        if let Some(suite) = extract_def_inline_suite(scan_def) {
                             parts.push(suite);
+                        }
+                        if let Some(ref segs) = owned_fstr_segs {
+                            parts.extend(segs[1..].iter().map(String::as_str));
                         }
                         parts
                     } else {
@@ -15568,11 +18150,30 @@ fn scan_module_level_fixture_bindings(
                 let mut is_mut = has_cyclic_wildcard_import
                     || facts.has_namespace_mutation
                     || facts.has_hook_or_plugins_global
+                    || facts.has_dangerous_dunder_or_pytest_internal
+                    || facts.has_unallowed_sub_or_del
+                    || facts.has_lambda
+                    || has_forbidden_nested_hook(facts)
+                    || facts
+                        .mutated_attr_roots
+                        .iter()
+                        .any(|r| !attr_root_allowed(r, facts))
+                    || facts
+                        .mutated_dotted_sub_prefixes
+                        .iter()
+                        .any(|p| !dotted_sub_prefix_allowed(p, facts))
+                    || facts
+                        .mutated_bare_sub_roots
+                        .iter()
+                        .any(|r| bare_sub_root_forbidden(r, facts))
                     || (sym_mod_flags & sym_attr_flags) != 0
                     || (is_conftest_file && facts.has_global_stmt)
                     || direct_mutators.contains(sym)
                     || facts.referenced_idents.iter().any(|id| {
                         direct_mutators.contains(id)
+                            || is_dangerous_hook_ident(id)
+                            || summary.unresolved_imported_names.contains(id)
+                            || unverified_external_aliases.contains(id)
                             || check_mod_alias(
                                 id,
                                 &helper_imported_modules,
@@ -15608,6 +18209,20 @@ fn scan_module_level_fixture_bindings(
                         }
                     }
                 }
+                let mut extra_call_deps: Vec<String> = Vec::new();
+                if !is_mut {
+                    if let Some(sub_callees) = verify_symbol_call_exprs(
+                        facts,
+                        future_annotations,
+                        &pytest_hookimpl_aliases,
+                        &summary.known_non_fixture_values,
+                        &hook_scope,
+                    ) {
+                        extra_call_deps = sub_callees;
+                    } else {
+                        is_mut = true;
+                    }
+                }
                 if is_mut && summary.mutating_helper_symbols.insert(sym.clone()) {
                     mut_worklist.push(sym.clone());
                 }
@@ -15617,6 +18232,11 @@ fn scan_module_level_fixture_bindings(
                             .entry(ident.as_str())
                             .or_default()
                             .push(sym.as_str());
+                    }
+                }
+                for callee in &extra_call_deps {
+                    if let Some((key, _)) = local_symbols.get_key_value(callee) {
+                        rev_refs.entry(key.as_str()).or_default().push(sym.as_str());
                     }
                 }
             }
@@ -15660,6 +18280,64 @@ fn scan_module_level_fixture_bindings(
                         if summary.mutating_helper_symbols.insert(caller.to_owned()) {
                             mut_worklist.push(caller.to_owned());
                         }
+                    }
+                }
+            }
+            for (sym, facts) in &local_symbols {
+                if summary.mutating_helper_symbols.contains(sym)
+                    || rebound_local_symbols.contains(sym)
+                {
+                    continue;
+                }
+                if facts.is_class_body && !facts.class_method_names.is_empty() {
+                    summary.clean_return_helper_methods.insert(
+                        sym.clone(),
+                        facts.class_method_names.iter().cloned().collect(),
+                    );
+                } else if !facts.is_class_body && !facts.top_level_returns.is_empty() {
+                    let mut common_methods: Option<BTreeSet<String>> = None;
+                    let mut all_ok = true;
+                    for ret in &facts.top_level_returns {
+                        let resolved_cls = match ret {
+                            LocalReturnTarget::Ctor(c) => Some(c.as_str()),
+                            LocalReturnTarget::Var(v) => (!facts.poisoned_local_vars.contains(v))
+                                .then(|| facts.local_ctor_vars.get(v).map(String::as_str))
+                                .flatten(),
+                            LocalReturnTarget::Opaque => None,
+                        };
+                        let Some(cls_name) = resolved_cls else {
+                            all_ok = false;
+                            break;
+                        };
+                        if !facts.is_unshadowed_mod_ident(cls_name)
+                            || summary.mutating_helper_symbols.contains(cls_name)
+                            || rebound_local_symbols.contains(cls_name)
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                        let Some(cls_facts) = local_symbols.get(cls_name) else {
+                            all_ok = false;
+                            break;
+                        };
+                        if !cls_facts.is_class_body || cls_facts.class_method_names.is_empty() {
+                            all_ok = false;
+                            break;
+                        }
+                        let methods: BTreeSet<String> =
+                            cls_facts.class_method_names.iter().cloned().collect();
+                        common_methods = Some(match common_methods {
+                            None => methods,
+                            Some(prev) => prev.intersection(&methods).cloned().collect(),
+                        });
+                    }
+                    if all_ok
+                        && let Some(methods) = common_methods
+                        && !methods.is_empty()
+                    {
+                        summary
+                            .clean_return_helper_methods
+                            .insert(sym.clone(), methods);
                     }
                 }
             }
@@ -15882,25 +18560,27 @@ fn extract_parametrize_calls_direct_argnames(expr: &str) -> BTreeSet<String> {
     let mut search_from = 0usize;
     while let Some(rel) = expr[search_from..].find("parametrize(") {
         let start = search_from + rel + "parametrize(".len();
+        let tail_bytes = &expr.as_bytes()[start..];
         let mut depth = 1isize;
-        let mut quote: Option<char> = None;
+        let mut quote: Option<(u8, bool)> = None;
         let mut escape = false;
+        let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
         let mut end = expr.len();
-        for (off, ch) in expr[start..].char_indices() {
-            if let Some(q) = quote {
-                if escape {
-                    escape = false;
-                } else if ch == '\\' {
-                    escape = true;
-                } else if ch == q {
-                    quote = None;
-                }
+        let mut off = 0usize;
+        while off < tail_bytes.len() {
+            if let Some(next) = advance_py_string_or_fstring_atom(
+                tail_bytes,
+                off,
+                &mut quote,
+                &mut escape,
+                &mut interp_stack,
+            ) {
+                off = next;
                 continue;
             }
-            match ch {
-                '"' | '\'' => quote = Some(ch),
-                '(' => depth += 1,
-                ')' => {
+            match tail_bytes[off] {
+                b'(' => depth += 1,
+                b')' => {
                     depth -= 1;
                     if depth == 0 {
                         end = start + off;
@@ -15909,6 +18589,7 @@ fn extract_parametrize_calls_direct_argnames(expr: &str) -> BTreeSet<String> {
                 }
                 _ => {}
             }
+            off += 1;
         }
         out.extend(parse_parametrize_direct_argnames(&expr[start..end]));
         search_from = (end + 1).min(expr.len());
@@ -15917,33 +18598,56 @@ fn extract_parametrize_calls_direct_argnames(expr: &str) -> BTreeSet<String> {
 }
 
 fn extract_usefixtures_targets(expr: &str) -> (BTreeSet<String>, bool) {
+    if !expr.contains("usefixtures") {
+        return (BTreeSet::new(), false);
+    }
+    if let Some(segs) = split_executable_code_with_fstrings(expr) {
+        let mut out = BTreeSet::new();
+        let mut has_dynamic = false;
+        for seg in &segs {
+            let (names, dyn_use) = extract_usefixtures_targets_plain(seg);
+            out.extend(names);
+            has_dynamic |= dyn_use;
+        }
+        return (out, has_dynamic);
+    }
+    extract_usefixtures_targets_plain(expr)
+}
+
+fn extract_usefixtures_targets_plain(expr: &str) -> (BTreeSet<String>, bool) {
     let mut out = BTreeSet::new();
     let mut has_dynamic = false;
-    if !expr.contains("usefixtures(") {
+    if !expr.contains("usefixtures") {
         return (out, false);
     }
-    let mut quote: Option<char> = None;
+    let bytes = expr.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (i, ch) in expr.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_comment(bytes, idx, &mut quote, &mut escape) {
+            idx = next;
             continue;
         }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            continue;
-        }
-        if ch == 'u'
-            && expr[i..].starts_with("usefixtures(")
+        let i = idx;
+        idx += utf8_step(expr, i);
+        if bytes[i] == b'u'
+            && expr[i..].starts_with("usefixtures")
             && (i == 0 || !expr[..i].chars().next_back().is_some_and(is_py_ident_char))
         {
-            let open_idx = i + "usefixtures".len();
+            let after_kw = i + "usefixtures".len();
+            if after_kw < bytes.len()
+                && expr[after_kw..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_py_ident_char)
+            {
+                continue;
+            }
+            let open_idx = skip_py_attr_ws_and_comments(bytes, after_kw);
+            if bytes.get(open_idx) != Some(&b'(') {
+                continue;
+            }
             if let Some(inner) = extract_balanced_paren_inner(expr, open_idx) {
                 for raw_arg in split_top_level_args(inner) {
                     let arg = raw_arg.trim();
@@ -15970,30 +18674,60 @@ fn extract_usefixtures_targets(expr: &str) -> (BTreeSet<String>, bool) {
 }
 
 fn extract_getfixturevalue_targets(expr: &str) -> (BTreeSet<String>, bool) {
+    if !expr.contains("getfixturevalue") {
+        return (BTreeSet::new(), false);
+    }
+    if let Some(segs) = split_executable_code_with_fstrings(expr) {
+        let mut out = BTreeSet::new();
+        let mut has_dynamic = false;
+        for seg in &segs {
+            let (names, dyn_gv) = extract_getfixturevalue_targets_plain(seg);
+            out.extend(names);
+            has_dynamic |= dyn_gv;
+        }
+        return (out, has_dynamic);
+    }
+    extract_getfixturevalue_targets_plain(expr)
+}
+
+fn extract_getfixturevalue_targets_plain(expr: &str) -> (BTreeSet<String>, bool) {
     let mut out = BTreeSet::new();
     let mut has_dynamic = false;
-    if !expr.contains("getfixturevalue(") {
+    if !expr.contains("getfixturevalue") {
         return (out, false);
     }
-    let mut quote: Option<char> = None;
+    let bytes = expr.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (i, ch) in expr.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_comment(bytes, idx, &mut quote, &mut escape) {
+            idx = next;
+            continue;
+        }
+        let i = idx;
+        idx += utf8_step(expr, i);
+        if bytes[i] == b'.' {
+            let attr_start = skip_py_attr_ws_and_comments(bytes, i + 1);
+            if !expr
+                .get(attr_start..)
+                .is_some_and(|tail| tail.starts_with("getfixturevalue"))
+            {
+                continue;
             }
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            continue;
-        }
-        if ch == '.' && expr[i..].starts_with(".getfixturevalue(") {
-            let open_idx = i + ".getfixturevalue".len();
+            let after_attr = attr_start + "getfixturevalue".len();
+            if after_attr < bytes.len()
+                && expr[after_attr..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_py_ident_char)
+            {
+                continue;
+            }
+            let open_idx = skip_py_attr_ws_and_comments(bytes, after_attr);
+            if bytes.get(open_idx) != Some(&b'(') {
+                continue;
+            }
             if let Some(inner) = extract_balanced_paren_inner(expr, open_idx) {
                 let args = split_top_level_args(inner);
                 if args.is_empty() {
@@ -16052,14 +18786,20 @@ struct ExtractedTestFixtures {
 }
 
 fn might_request_non_empty_fixtures(content: &str) -> bool {
-    if content.contains("usefixtures(") || content.contains("getfixturevalue(") {
+    if content.contains("usefixtures") || content.contains("getfixturevalue") {
         return true;
     }
     for line in content.lines() {
         let trimmed = line.trim_start();
-        if (trimmed.starts_with("def ") || trimmed.starts_with("async def "))
-            && let Some(open) = trimmed.find('(')
-        {
+        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+            let Some(open) = trimmed.find('(') else {
+                // Multiline signature (`def test_x\\\n (pkg_fx):`) cannot skip full parsing.
+                return true;
+            };
+            if trimmed[..open].contains('[') {
+                // PEP 695 type parameters (`def test_x[T: "()"](pkg_fx):`) may contain `(`.
+                return true;
+            }
             let after = trimmed[open + 1..].trim_start();
             if !(after.starts_with(')')
                 || after.starts_with("self)")
@@ -16099,12 +18839,12 @@ fn extract_test_requested_fixtures(
         }
         let is_module_scope = scope_tracker.step(indent, code);
 
-        if code.contains("usefixtures(") {
+        if code.contains("usefixtures") {
             let (names, dyn_use) = extract_usefixtures_targets(code);
             out.names.extend(names);
             out.has_dynamic_request |= dyn_use;
         }
-        if code.contains("getfixturevalue(") {
+        if code.contains("getfixturevalue") {
             let (names, dyn_gv) = extract_getfixturevalue_targets(code);
             out.names.extend(names);
             out.has_dynamic_request |= dyn_gv;
@@ -16281,7 +19021,7 @@ fn resolve_test_file_direct_fixture_imports(
         0,
         false,
         false,
-        false,
+        true,
         &mut summary,
     );
 
@@ -17571,6 +20311,51 @@ fn known_installed_pytest11_summary(
                 .push(make_plugin_fixture("freezer", false, false, false));
             Some(s)
         }
+        "pytest_locust" | "pytest_locust.plugin" => {
+            // Audited `pytest_locust/plugin.py`: captures `config` via module global `_config` in
+            // `pytest_configure`, registers `--host` / `-H` in `pytest_addoption`, and defines only
+            // function-scoped `session` and `fastsession` fixtures (no package/module fixtures or
+            // conftest registration).
+            let mut s = ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                has_dynamic_startup_hook: true,
+                ..ConftestFixtureSummary::default()
+            };
+            for name in ["session", "fastsession"] {
+                s.defs.push(make_plugin_fixture(name, false, false, false));
+            }
+            Some(s)
+        }
+        "pytest_run_parallel" | "pytest_run_parallel.plugin" => {
+            // Audited `pytest_run_parallel`: registers markers, CLI options / ini keys, and the
+            // session-scoped `RunParallelPlugin` (`_run-parallel`) with read-only AST/thread-safety
+            // inspection, exposing only function-scoped non-autouse fixtures (no package/module
+            // fixtures or conftest registration).
+            let mut s = ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                has_dynamic_startup_hook: true,
+                ..ConftestFixtureSummary::default()
+            };
+            for name in [
+                "num_parallel_threads",
+                "num_iterations",
+                "thread_index",
+                "iteration_index",
+            ] {
+                s.defs.push(make_plugin_fixture(name, false, false, false));
+            }
+            s.defs.push(make_plugin_fixture_with_deps(
+                "thread_comp",
+                false,
+                false,
+                false,
+                false,
+                &["num_parallel_threads"],
+            ));
+            Some(s)
+        }
         "time_machine" => {
             let mut s = ConftestFixtureSummary {
                 dynamic_module_scope: true,
@@ -18218,20 +21003,7 @@ fn expr_has_formatted_string_outside_quotes(expr: &str) -> bool {
             break;
         }
         if b == b'"' || b == b'\'' {
-            let mut p = i;
-            while p > 0 && (bytes[p - 1].is_ascii_alphanumeric() || bytes[p - 1] == b'_') {
-                p -= 1;
-            }
-            // Check 1- or 2-character string prefix immediately preceding the opening quote.
-            let prefix_has_fmt = match &bytes[p..i] {
-                [c1] => matches!(*c1, b'f' | b'F' | b't' | b'T'),
-                [c2, c1] if c2.is_ascii_alphabetic() && c1.is_ascii_alphabetic() => {
-                    matches!(*c2, b'f' | b'F' | b't' | b'T')
-                        || matches!(*c1, b'f' | b'F' | b't' | b'T')
-                }
-                _ => false,
-            };
-            if prefix_has_fmt {
+            if is_interpolated_quote_at(bytes, i) {
                 return true;
             }
             let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
@@ -19817,7 +22589,7 @@ fn is_pure_conftest_or_helper_recursive(
                         continue;
                     }
                     if code.starts_with("def ") || code.starts_with("async def ") {
-                        if is_enum_cls {
+                        if is_enum_cls || has_interpolated_string_prefix(code) {
                             return false;
                         }
                         *has_pending_method_dec = false;
@@ -19953,6 +22725,9 @@ fn is_pure_conftest_or_helper_recursive(
             }
 
             if code.starts_with("def ") || code.starts_with("async def ") {
+                if has_interpolated_string_prefix(code) {
+                    return false;
+                }
                 let Some((fn_name, type_params, params_clean, ret_ann)) =
                     split_def_header_parts(code)
                 else {
@@ -19984,6 +22759,9 @@ fn is_pure_conftest_or_helper_recursive(
             }
 
             if code.starts_with("class ") {
+                if has_interpolated_string_prefix(code) {
+                    return false;
+                }
                 if !active_decorators
                     .iter()
                     .all(|d| is_pure_conftest_class_decorator(d, &env))
@@ -22515,25 +25293,26 @@ fn eval_py_argvalues_len(expr: &str, constants: &HashMap<String, usize>) -> Opti
 
 fn split_top_level_mul(expr: &str) -> Option<(&str, &str)> {
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
     let bytes = expr.as_bytes();
-    for (idx, ch) in expr.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            idx,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            idx = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            '*' if depth == 0 => {
+        match bytes[idx] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'*' if depth == 0 => {
                 // Ignore `**` power operator.
                 let prev_star = idx > 0 && bytes[idx - 1] == b'*';
                 let next_star = bytes.get(idx + 1) == Some(&b'*');
@@ -22543,6 +25322,7 @@ fn split_top_level_mul(expr: &str) -> Option<(&str, &str)> {
             }
             _ => {}
         }
+        idx += 1;
     }
     None
 }
@@ -22563,90 +25343,85 @@ fn eval_simple_comprehension_len(inner: &str, constants: &HashMap<String, usize>
 
 fn find_top_level_keyword(input: &str, kw: &str) -> Option<usize> {
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
     let bytes = input.as_bytes();
     let kw_bytes = kw.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        let ch = input[i..].chars().next()?;
-        let char_len = ch.len_utf8();
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
-            i += char_len;
+        if let Some(next) =
+            advance_py_string_or_fstring_atom(bytes, i, &mut quote, &mut escape, &mut interp_stack)
+        {
+            i = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && bytes[i..].starts_with(kw_bytes) => {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && input.is_char_boundary(i) && bytes[i..].starts_with(kw_bytes) => {
                 let prev_ok =
                     i == 0 || !input[..i].chars().next_back().is_some_and(is_py_ident_char);
                 let end = i + kw_bytes.len();
                 let next_ok = end == bytes.len()
-                    || !input[end..].chars().next().is_some_and(is_py_ident_char);
+                    || (input.is_char_boundary(end)
+                        && !input[end..].chars().next().is_some_and(is_py_ident_char));
                 if prev_ok && next_ok {
                     return Some(i);
                 }
             }
             _ => {}
         }
-        i += char_len;
+        i += utf8_step(input, i);
     }
     None
 }
 
 fn strip_py_line_comment(line: &str) -> &str {
-    let mut quote: Option<char> = None;
+    let bytes = line.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for (idx, ch) in line.char_indices() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if quote.is_none() && interp_stack.is_empty() && bytes[idx] == b'#' {
+            return &line[..idx];
+        }
+        if let Some(next) = advance_py_string_or_fstring_atom(
+            bytes,
+            idx,
+            &mut quote,
+            &mut escape,
+            &mut interp_stack,
+        ) {
+            idx = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '#' => return &line[..idx],
-            _ => {}
-        }
+        idx += 1;
     }
     line
 }
 
 fn paren_bracket_delta(s: &str) -> isize {
+    let bytes = s.as_bytes();
     let mut delta = 0isize;
-    let mut quote: Option<char> = None;
+    let mut quote: Option<(u8, bool)> = None;
     let mut escape = false;
-    for ch in s.chars() {
-        if let Some(q) = quote {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut interp_stack: Vec<PyInterpFrame> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) =
+            advance_py_string_or_fstring_atom(bytes, i, &mut quote, &mut escape, &mut interp_stack)
+        {
+            i = next;
             continue;
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => delta += 1,
-            ')' | ']' | '}' => delta -= 1,
+        match bytes[i] {
+            b'(' | b'[' | b'{' => delta += 1,
+            b')' | b']' | b'}' => delta -= 1,
             _ => {}
         }
+        i += 1;
     }
     delta
 }
@@ -25783,6 +28558,48 @@ mod tests {
                 "import uuid\n_uuid_dict = uuid.__dict__\n",
                 false,
             ),
+            (
+                "ext_hook_helper_sys_modules",
+                "ext_hook_sm",
+                "ext_hook_sm_mod",
+                "import sys\ndef _install():\n    sys.modules['tests.pkg.conftest'].resource = object()\ndef pytest_configure(config):\n    _install()\n",
+                true,
+            ),
+            (
+                "ext_hook_pytest_collection",
+                "ext_hook_col",
+                "ext_hook_col_mod",
+                "def pytest_collection(session):\n    session.items.clear()\n",
+                true,
+            ),
+            (
+                "ext_hook_pytest_sessionstart",
+                "ext_hook_ss",
+                "ext_hook_ss_mod",
+                "def pytest_sessionstart(session):\n    _ = session\n",
+                true,
+            ),
+            (
+                "ext_wildcard_import_fails_closed",
+                "ext_wild",
+                "ext_wild_mod",
+                "from _opaque_installer import *\n",
+                true,
+            ),
+            (
+                "ext_known_locust",
+                "locust",
+                "pytest_locust",
+                "_config = None\ndef pytest_configure(config):\n    global _config\n    _config = config\n",
+                false,
+            ),
+            (
+                "ext_known_run_parallel",
+                "run_parallel",
+                "pytest_run_parallel",
+                "class RunParallelPlugin:\n    pass\ndef pytest_configure(config):\n    config.pluginmanager.register(RunParallelPlugin(), '_run-parallel')\n",
+                false,
+            ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let repo = tmp.path().join("repo");
@@ -25865,6 +28682,10 @@ mod tests {
             known_non_fixture_symbols: BTreeSet::from(["helper".to_owned()]),
             known_non_fixture_values: BTreeSet::from(["VAL".to_owned()]),
             mutating_helper_symbols: BTreeSet::from(["install".to_owned()]),
+            clean_return_helper_methods: BTreeMap::from([(
+                "load_manifest".to_owned(),
+                BTreeSet::from(["group".to_owned()]),
+            )]),
             mutating_helper_symbols_computed: true,
             is_cycle_placeholder: false,
             hit_import_cycle: true,
