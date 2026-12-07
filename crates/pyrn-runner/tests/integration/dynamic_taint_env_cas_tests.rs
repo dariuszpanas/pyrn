@@ -2951,4 +2951,85 @@ def test_2_second_only(fx2):
         ),
         "preloaded plugin trace must stay TaintedAlwaysRun"
     );
+
+    // 12. Direct `eval(...)` executing an unaudited metadata read (`os.stat('VERSION').st_mtime`)
+    //     must emit a targeted `dynamic:reflect_line` taint and re-run & fail when `VERSION`'s
+    //     mtime is bumped without changing its byte content (PRRT_kwDOV9gUg87Ap3K6), while an
+    //     unexecuted `if False: eval(...)` branch stays cached.
+    let ev_repo = tmp.path().join("eval_repo");
+    let ev_cache = tmp.path().join("eval_cas");
+    fs::create_dir_all(ev_repo.join("tests")).expect("mkdir eval tests");
+    write_text(&ev_repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    let ev_ver = ev_repo.join("VERSION");
+    write_text(&ev_ver, "v1\n");
+    let set_mtime_st = Command::new(&python)
+        .args([
+            "-c",
+            "import os, sys; os.utime(sys.argv[1], (1700000000, int(sys.argv[2])))",
+            ev_ver.to_str().expect("ev_ver utf8"),
+            "1700000000",
+        ])
+        .status()
+        .expect("set initial mtime");
+    assert!(set_mtime_st.success());
+    write_text(
+        &ev_repo.join("tests/test_eval_stat.py"),
+        concat!(
+            "def test_eval_mtime():\n",
+            "    assert int(eval(\"__import__('os').stat('VERSION').st_mtime\")) == 1700000000\n",
+            "def test_unexecuted_eval_caches():\n",
+            "    if False:\n",
+            "        eval(\"__import__('os').stat('VERSION').st_mtime\")\n",
+            "    assert True\n",
+        ),
+    );
+    let run_ev = || {
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: ev_repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(ev_cache.clone()),
+                trace: true,
+                trace_granularity: "test".to_owned(),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        async move {
+            execute_unified_run_with_env(&opts, Some(&clean_env()))
+                .await
+                .expect("eval run")
+        }
+    };
+    let e1 = run_ev().await;
+    assert_eq!(e1.report.exit_code, 0, "{:?}", e1.report.results);
+    assert_eq!(
+        e1.cache_seeded, 1,
+        "only unexecuted eval branch may seed CAS"
+    );
+    let bump_mtime_st = Command::new(&python)
+        .args([
+            "-c",
+            "import os, sys; os.utime(sys.argv[1], (1700000100, int(sys.argv[2])))",
+            ev_ver.to_str().expect("ev_ver utf8"),
+            "1700000100",
+        ])
+        .status()
+        .expect("bump mtime");
+    assert!(bump_mtime_st.success());
+    let e2 = run_ev().await;
+    assert_ne!(
+        e2.report.exit_code, 0,
+        "mtime bump with unchanged bytes must fail eval os.stat test on Run 2"
+    );
+    assert_eq!(outcome(&e2, "::test_eval_mtime"), TestOutcome::Failed);
+    assert_eq!(
+        outcome(&e2, "::test_unexecuted_eval_caches"),
+        TestOutcome::Cached
+    );
 }

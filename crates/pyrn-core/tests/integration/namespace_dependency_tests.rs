@@ -6300,4 +6300,286 @@ fn review_373_374_conditional_defs_class_fixture_os_di_inspect_and_reflect_escap
             "{label} control must remain DeterministicCacheable"
         );
     }
+
+    // Opaque code execution (eval/exec/compile and stdlib runners) retains static
+    // `call:reflect.*` taints and `symbol_reflect_lines` spans even under verified
+    // dynamic tracing (since executed code can invoke unaudited calls like `os.stat`).
+    let opaque_cases: &[(&str, &str, &str)] = &[
+        (
+            "direct_eval",
+            "def test_op():\n    assert eval('1') == 1\n",
+            "call:reflect.eval",
+        ),
+        (
+            "direct_exec",
+            "def test_op():\n    exec('x = 1')\n",
+            "call:reflect.exec",
+        ),
+        (
+            "aliased_eval",
+            "def test_op():\n    e = eval\n    assert e('1') == 1\n",
+            "call:reflect.eval",
+        ),
+        (
+            "imported_builtins_eval",
+            "from builtins import eval as ev\ndef test_op():\n    assert ev('1') == 1\n",
+            "call:reflect.eval",
+        ),
+        (
+            "local_imported_builtins_eval",
+            "def test_op():\n    from builtins import eval\n    assert eval('1') == 1\n",
+            "call:reflect.eval",
+        ),
+        (
+            "getattr_builtins_eval",
+            "import builtins\ndef test_op():\n    assert getattr(builtins, 'eval')('1') == 1\n",
+            "call:reflect.eval",
+        ),
+        (
+            "globals_eval",
+            "from builtins import eval\ndef test_op():\n    assert globals()['eval']('1') == 1\n",
+            "call:reflect.eval",
+        ),
+        (
+            "direct_compile",
+            "def test_op():\n    assert compile('1', '<x>', 'eval') is not None\n",
+            "call:reflect.compile",
+        ),
+        (
+            "types_function_type_call",
+            "import types\ndef test_op():\n    f = types.FunctionType((lambda: 1).__code__, {})\n    assert f() == 1\n",
+            "call:reflect.exec",
+        ),
+        (
+            "timeit_timeit",
+            "import timeit\ndef test_op():\n    assert timeit.timeit('1', number=1) >= 0\n",
+            "call:reflect.exec",
+        ),
+        (
+            "cprofile_run",
+            "import cProfile\ndef test_op():\n    cProfile.run('1')\n",
+            "call:reflect.exec",
+        ),
+        (
+            "runpy_run_module",
+            "import runpy\ndef test_op():\n    runpy.run_module('math')\n",
+            "call:reflect.exec",
+        ),
+        (
+            "inspect_signature_eval_str",
+            "import inspect\ndef _f(x: 'int'):\n    return x\ndef test_op():\n    assert inspect.signature(_f, eval_str=True) is not None\n",
+            "call:reflect.eval",
+        ),
+        (
+            "typing_get_type_hints",
+            "from __future__ import annotations\nimport typing\ndef _f(x: 'int'):\n    return x\ndef test_op():\n    assert typing.get_type_hints(_f)\n",
+            "call:reflect.eval",
+        ),
+        (
+            "aliased_get_type_hints",
+            "from typing import get_type_hints as gth\ndef _f(x: 'int'):\n    return x\ndef test_op():\n    assert gth(_f)\n",
+            "call:reflect.eval",
+        ),
+        (
+            "typing_forward_ref_evaluate",
+            "import typing\ndef test_op():\n    ref = typing.ForwardRef('int')\n    assert ref._evaluate({}, {}, set()) is int\n",
+            "call:reflect.eval",
+        ),
+        (
+            "aliased_get_annotations_eval_str",
+            "import inspect\ndef _f(x: 'int'):\n    return x\ndef test_op():\n    fn = inspect.get_annotations\n    assert fn(_f, eval_str=True)\n",
+            "call:reflect.eval",
+        ),
+        (
+            "escaped_get_annotations_partial",
+            "import functools, inspect\ndef _f(x: 'int'):\n    return x\ndef test_op():\n    fn = functools.partial(inspect.get_annotations, eval_str=True)\n    assert fn(_f)\n",
+            "call:reflect.eval",
+        ),
+        (
+            "reflected_getattr_get_type_hints",
+            "import typing\ndef _f(x: 'int'):\n    return x\ndef test_op():\n    assert getattr(typing, 'get_type_hints')(_f)\n",
+            "call:reflect.eval",
+        ),
+        (
+            "reflected_getattr_get_annotations_eval_str",
+            "import inspect\ndef _f(x: 'int'):\n    return x\ndef test_op():\n    assert getattr(inspect, 'get_annotations')(_f, eval_str=True)\n",
+            "call:reflect.eval",
+        ),
+        (
+            "reflected_methodcaller_get_annotations_eval_str",
+            "import inspect, operator\ndef _f(x: 'int'):\n    return x\ndef test_op():\n    assert operator.methodcaller('get_annotations', _f, eval_str=True)(inspect)\n",
+            "call:reflect.eval",
+        ),
+        (
+            "aliased_annotationlib_call_evaluate",
+            "import annotationlib\ndef test_op():\n    fn = annotationlib.call_evaluate_function\n    assert fn(lambda fmt: 1, 1) == 1\n",
+            "call:reflect.eval",
+        ),
+        (
+            "timeit_timer",
+            "import timeit\ndef test_op():\n    assert timeit.Timer('1').timeit(1) >= 0\n",
+            "call:reflect.exec",
+        ),
+        (
+            "codeop_compile_command",
+            "import codeop\ndef test_op():\n    assert codeop.compile_command('1') is not None\n",
+            "call:reflect.exec",
+        ),
+        (
+            "cprofile_profile_instance_run",
+            "import cProfile\ndef test_op():\n    p = cProfile.Profile()\n    p.run('1')\n",
+            "call:reflect.exec",
+        ),
+        (
+            "cprofile_profile_chained_run",
+            "import cProfile\ndef test_op():\n    cProfile.Profile().run('1')\n",
+            "call:reflect.exec",
+        ),
+        (
+            "pdb_instance_runeval",
+            "import pdb\ndef test_op():\n    pdb.Pdb().runeval('1')\n",
+            "call:reflect.exec",
+        ),
+        (
+            "escaped_partial_timeit",
+            "import functools, timeit\ndef test_op():\n    assert functools.partial(timeit.timeit, '1', number=1)() >= 0\n",
+            "call:reflect.exec",
+        ),
+        (
+            "escaped_map_cprofile_run",
+            "import cProfile\ndef test_op():\n    list(map(cProfile.run, ['1']))\n",
+            "call:reflect.exec",
+        ),
+        (
+            "escaped_partial_types_function_type",
+            "import functools, types\ndef test_op():\n    fn = functools.partial(types.FunctionType)((lambda: 1).__code__, {})\n    assert fn() == 1\n",
+            "call:reflect.exec",
+        ),
+        (
+            "escaped_bare_timeit_module",
+            "import timeit\ndef _h(m):\n    return m.timeit('1', number=1)\ndef test_op():\n    assert _h(timeit) >= 0\n",
+            "call:reflect.exec",
+        ),
+        (
+            "escaped_partial_profile_run",
+            "import cProfile, functools\ndef test_op():\n    p = cProfile.Profile()\n    functools.partial(p.run, '1')()\n",
+            "call:reflect.exec",
+        ),
+        (
+            "dunder_code_store",
+            "def _a():\n    return 1\ndef _b():\n    return 2\ndef test_op():\n    _a.__code__ = _b.__code__\n",
+            "call:reflect.exec",
+        ),
+        (
+            "setattr_dunder_code",
+            "def _a():\n    return 1\ndef _b():\n    return 2\ndef test_op():\n    setattr(_a, '__code__', _b.__code__)\n",
+            "call:reflect.exec",
+        ),
+        (
+            "aliased_setattr_dunder_code",
+            "def _a():\n    return 1\ndef _b():\n    return 2\ndef test_op():\n    sa = setattr\n    sa(_a, '__code__', _b.__code__)\n",
+            "call:reflect.exec",
+        ),
+        (
+            "dunder_setattr_code",
+            "def _a():\n    return 1\ndef _b():\n    return 2\ndef test_op():\n    _a.__setattr__('__code__', _b.__code__)\n",
+            "call:reflect.exec",
+        ),
+    ];
+    for &(label, src, expected_tag) in opaque_cases {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        b.insert("tests/test_op.py", src.as_bytes().to_vec());
+        let tr = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: "sys.monitoring.PY_START+LOCAL(test)+audit+environ+symbols"
+                .to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: "tests/test_op.py::test_op".to_owned(),
+                file_path: "tests/test_op.py".to_owned(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec!["tests/test_op.py".to_owned()],
+                executed_symbols: vec!["tests/test_op.py::test_op".to_owned()],
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&b, Some(&tr), cfg_of(&b));
+        let py = &g.py_files["tests/test_op.py"];
+        assert!(
+            py.symbol_reflect_lines.contains_key("test_op"),
+            "{label} must record symbol_reflect_lines for test_op, got {:?}",
+            py.symbol_reflect_lines
+        );
+        assert!(
+            matches!(
+                &g.test_safety[0],
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r == expected_tag)
+            ),
+            "{label} must retain {expected_tag}, got {:?}",
+            g.test_safety[0]
+        );
+    }
+
+    let opaque_controls: &[(&str, &str)] = &[
+        (
+            "re_compile_clean",
+            "import re\ndef test_ok():\n    assert re.compile('a').match('a')\n",
+        ),
+        (
+            "isinstance_types_function_type_clean",
+            "import types\ndef _f():\n    return 1\ndef test_ok():\n    assert isinstance(_f, types.FunctionType)\n",
+        ),
+        (
+            "unexecuted_eval_branch_under_reflect_lines",
+            "def test_ok():\n    if False:\n        eval('1')\n    assert True\n",
+        ),
+        (
+            "inspect_signature_no_eval_str_clean",
+            "import inspect\ndef _f(x: 'int'):\n    return x\ndef test_ok():\n    assert inspect.signature(_f) is not None\n",
+        ),
+        (
+            "inspect_get_annotations_no_eval_str_clean",
+            "import inspect\ndef _f(x: 'int'):\n    return x\ndef test_ok():\n    assert inspect.get_annotations(_f) is not None\n",
+        ),
+        (
+            "cprofile_profile_enable_disable_clean",
+            "import cProfile\ndef _f():\n    return 1\ndef test_ok():\n    p = cProfile.Profile()\n    p.enable()\n    assert _f() == 1\n    p.disable()\n",
+        ),
+        (
+            "dunder_code_load_clean",
+            "def _f():\n    return 1\ndef test_ok():\n    assert _f.__code__.co_name == '_f'\n",
+        ),
+        (
+            "unexecuted_get_type_hints_branch_clean",
+            "import typing\ndef _f(x: 'int'):\n    return x\ndef test_ok():\n    if False:\n        typing.get_type_hints(_f)\n    assert True\n",
+        ),
+    ];
+    for &(label, src) in opaque_controls {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        b.insert("tests/test_ctrl.py", src.as_bytes().to_vec());
+        let tr = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: line_backend.to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: "tests/test_ctrl.py::test_ok".to_owned(),
+                file_path: "tests/test_ctrl.py".to_owned(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec!["tests/test_ctrl.py".to_owned()],
+                executed_symbols: vec!["tests/test_ctrl.py::test_ok".to_owned()],
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&b, Some(&tr), cfg_of(&b));
+        assert_eq!(
+            g.test_safety[0],
+            CacheSafety::DeterministicCacheable,
+            "{label} control must remain DeterministicCacheable"
+        );
+    }
 }
