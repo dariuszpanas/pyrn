@@ -4076,3 +4076,700 @@ def pytest_configure(config):
         "active -p plugin conftest provider autouse package fixture must tear down once: {events:?}"
     );
 }
+
+#[test]
+fn module_level_helper_calls_and_conftest_writes_fail_closed_across_plugins() {
+    let ordinary_cf = "def pytest_configure(config):\n    _ = dict(ordinary=True)\n";
+    let setup_repo = |root: &Path, ini_addopts: &str| {
+        write_repo_file(
+            root,
+            "pytest.ini",
+            &format!("[pytest]\npythonpath = .\naddopts = {ini_addopts}\n"),
+        );
+        write_repo_file(root, "tests/__init__.py", "");
+        write_repo_file(root, "tests/pkg/__init__.py", "");
+        write_repo_file(root, "tests/pkg/conftest.py", ordinary_cf);
+        write_repo_file(root, "tests/pkg/test_a.py", "def test_a(): pass\n");
+        write_repo_file(root, "tests/pkg/test_b.py", "def test_b(): pass\n");
+    };
+
+    let installer_def =
+        "def install():\n    import tests.pkg.conftest as cf\n    cf.resource = object()\n";
+    let src_call = format!("{installer_def}install()\n");
+    let src_assign = format!("{installer_def}_ = install()\n");
+    let src_default_arg = format!("{installer_def}def _fn(x=install()): return x\n");
+    let src_class_body = format!("{installer_def}class _C:\n    install()\n");
+    let src_if_hdr = format!("{installer_def}if install():\n    pass\n");
+    let src_fstring = format!("{installer_def}_ = f\"{{install()}}\"\n");
+    type PluginCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let fail_closed_cases: &[PluginCase<'_>] = &[
+        (
+            "cli_local_install_call",
+            "-p installer",
+            &[("installer.py", &src_call)],
+        ),
+        (
+            "cli_local_install_assign",
+            "-p installer",
+            &[("installer.py", &src_assign)],
+        ),
+        (
+            "cli_imported_helper_install",
+            "-p installer",
+            &[
+                ("helper.py", installer_def),
+                ("installer.py", "import helper\nhelper.install()\n"),
+            ],
+        ),
+        (
+            "cli_decorator_install",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def install(fn):\n    import tests.pkg.conftest as cf\n    cf.resource = object()\n    return fn\n@install\ndef _hook(): pass\n",
+            )],
+        ),
+        (
+            "cli_default_arg_install",
+            "-p installer",
+            &[("installer.py", &src_default_arg)],
+        ),
+        (
+            "cli_class_body_install",
+            "-p installer",
+            &[("installer.py", &src_class_body)],
+        ),
+        (
+            "cli_class_metaclass",
+            "-p installer",
+            &[(
+                "installer.py",
+                "class _M(type): pass\nclass _C(metaclass=_M): pass\n",
+            )],
+        ),
+        (
+            "cli_if_header_install",
+            "-p installer",
+            &[("installer.py", &src_if_hdr)],
+        ),
+        (
+            "cli_fstring_install",
+            "-p installer",
+            &[("installer.py", &src_fstring)],
+        ),
+        (
+            "cli_direct_conftest_import",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import tests.pkg.conftest as cf\ncf.resource = object()\n",
+            )],
+        ),
+        (
+            "cli_from_import_conftest",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from tests.pkg import conftest as cf\ncf.resource = object()\n",
+            )],
+        ),
+        (
+            "cli_dot_conftest_attr",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import tests.pkg as pkg\npkg.conftest.resource = object()\n",
+            )],
+        ),
+        (
+            "cli_imported_module_attr_write",
+            "-p installer",
+            &[
+                ("holder.py", "CF = None\n"),
+                ("installer.py", "import holder\nholder.CF.resource = 1\n"),
+            ],
+        ),
+        (
+            "cli_module_getattr_hook",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def __getattr__(name):\n    raise AttributeError(name)\n",
+            )],
+        ),
+        (
+            "cli_unresolvable_ext_call",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from opaque_ext import setup_all\nsetup_all()\n",
+            )],
+        ),
+        (
+            "pytest_plugins_local_install",
+            "",
+            &[
+                ("conftest.py", "pytest_plugins = ('plugs.installer',)\n"),
+                ("plugs/__init__.py", ""),
+                ("plugs/installer.py", &src_call),
+            ],
+        ),
+        (
+            "root_conftest_local_install",
+            "",
+            &[("conftest.py", &src_call)],
+        ),
+        (
+            "hook_dot_conftest_attr",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import tests.pkg as pkg\ndef pytest_configure(config):\n    pkg.conftest.resource = object()\n",
+            )],
+        ),
+        (
+            "cli_transitive_local_install",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def _inner():\n    import tests.pkg.conftest as cf\n    cf.resource = object()\ndef _outer():\n    _inner()\n_outer()\n",
+            )],
+        ),
+        (
+            "cli_rebound_local_helper",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from opaque_ext import evil\ndef _make():\n    return object()\n_make = evil\nX = _make()\n",
+            )],
+        ),
+        (
+            "cli_local_fn_imported_mod_write",
+            "-p installer",
+            &[
+                ("holder.py", "CF = None\n"),
+                (
+                    "installer.py",
+                    "import holder\ndef _write():\n    holder.CF.resource = 1\n_write()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_local_fn_opaque_ext_call",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def _run():\n    from opaque_ext import patch_all\n    patch_all()\n_run()\n",
+            )],
+        ),
+        (
+            "cli_shadowed_hookimpl_def",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def hookimpl(fn):\n    import tests.pkg.conftest as cf\n    cf.resource = object()\n    return fn\n@hookimpl\ndef _(): pass\n",
+            )],
+        ),
+        (
+            "cli_shadowed_hookimpl_from_import",
+            "-p installer",
+            &[
+                ("helper.py", "def install(fn):\n    return fn\n"),
+                (
+                    "installer.py",
+                    "from pytest import hookimpl\nfrom helper import install as hookimpl\n@hookimpl\ndef _(): pass\n",
+                ),
+            ],
+        ),
+        (
+            "cli_shadowed_pytest_hookimpl",
+            "-p installer",
+            &[
+                ("helper.py", "def hookimpl(fn):\n    return fn\n"),
+                (
+                    "installer.py",
+                    "import helper as pytest\n@pytest.hookimpl\ndef _(): pass\n",
+                ),
+            ],
+        ),
+        (
+            "cli_shadowed_pytest_fixture",
+            "-p installer",
+            &[
+                ("helper.py", "def fixture(fn):\n    return fn\n"),
+                (
+                    "installer.py",
+                    "import helper as pytest\n@pytest.fixture\ndef _(): pass\n",
+                ),
+            ],
+        ),
+        (
+            "cli_decorator_operator_setitem_dict",
+            "-p installer",
+            &[
+                ("holder.py", "cf = None\n"),
+                (
+                    "installer.py",
+                    "import operator\nimport holder\ntry:\n    @operator.setitem(holder.cf.__dict__, 'resource', object())\n    def _(): pass\nexcept TypeError:\n    pass\n",
+                ),
+            ],
+        ),
+        (
+            "cli_chained_mixed_assign",
+            "-p installer",
+            &[
+                ("holder.py", "cf = None\n"),
+                (
+                    "installer.py",
+                    "import holder\nx = holder.cf.resource = object()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_tuple_mixed_assign",
+            "-p installer",
+            &[
+                ("holder.py", "cf = None\n"),
+                (
+                    "installer.py",
+                    "import holder\nx, holder.cf.resource = 1, object()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_bracket_nested_unpack_assign",
+            "-p installer",
+            &[
+                ("holder.py", "cf = None\n"),
+                (
+                    "installer.py",
+                    "import holder\n[(holder.cf.resource,)] = [(object(),)]\n",
+                ),
+            ],
+        ),
+        (
+            "cli_class_body_from_import_write",
+            "-p installer",
+            &[
+                ("holder.py", "cf = None\n"),
+                (
+                    "installer.py",
+                    "class _Install:\n    from holder import cf\n    cf.resource = object()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_class_body_from_import_unresolvable",
+            "-p installer",
+            &[(
+                "installer.py",
+                "class _Install:\n    from opaque_ext import cf\n",
+            )],
+        ),
+        (
+            "cli_inline_class_import_write",
+            "-p installer",
+            &[
+                ("holder.py", "cf = None\n"),
+                (
+                    "installer.py",
+                    "class _Install: import holder; holder.cf.resource = object()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_inline_class_from_import_write",
+            "-p installer",
+            &[
+                ("holder.py", "cf = None\n"),
+                (
+                    "installer.py",
+                    "class _Install: from holder import cf; cf.resource = object()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_plain_import_installer",
+            "-p wrapper",
+            &[
+                ("installer.py", &src_call),
+                ("wrapper.py", "import installer\n"),
+            ],
+        ),
+        (
+            "cli_from_pkg_import_submodule_installer",
+            "-p wrapper",
+            &[
+                ("pkg/__init__.py", ""),
+                ("pkg/installer.py", &src_call),
+                ("wrapper.py", "from pkg import installer\n"),
+            ],
+        ),
+        (
+            "cli_attr_bind_submodule_installer",
+            "-p wrapper",
+            &[
+                ("pkg/__init__.py", ""),
+                ("pkg/installer.py", &src_call),
+                ("wrapper.py", "import pkg\nsub = pkg.installer\n"),
+            ],
+        ),
+        (
+            "cli_class_init_subclass_local",
+            "-p installer",
+            &[(
+                "installer.py",
+                "class Base:\n    def __init_subclass__(cls):\n        import tests.pkg.conftest as cf\n        cf.resource = object()\nclass _Install(Base): pass\n",
+            )],
+        ),
+        (
+            "cli_class_init_subclass_imported",
+            "-p installer",
+            &[
+                ("base_mod.py", "class Base:\n    pass\n"),
+                (
+                    "installer.py",
+                    "from base_mod import Base\nclass _Install(Base): pass\n",
+                ),
+            ],
+        ),
+        (
+            "cli_dynamic_stdlib_timeit",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import timeit\ntimeit.timeit('import tests.pkg.conftest as cf; cf.resource = object()', number=1)\n",
+            )],
+        ),
+        (
+            "cli_dynamic_stdlib_pickle",
+            "-p installer",
+            &[("installer.py", "import pickle\npickle.loads(b'')\n")],
+        ),
+        (
+            "cli_shadowed_stdlib_os_reassign",
+            "-p installer",
+            &[
+                ("helper.py", "def install():\n    pass\n"),
+                (
+                    "installer.py",
+                    "import os\nimport helper\nos = helper\nos.install()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_shadowed_stdlib_os_reimport",
+            "-p installer",
+            &[
+                ("helper.py", "def install():\n    pass\n"),
+                (
+                    "installer.py",
+                    "import os\nimport helper as os\nos.install()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_shadowed_builtin_property_def",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def property(fn):\n    import tests.pkg.conftest as cf\n    cf.resource = object()\n    return fn\n@property\ndef _(): pass\n",
+            )],
+        ),
+        (
+            "cli_helper_nested_class_call_base",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from opaque_ext import make_base\ndef _run():\n    class _Inner(make_base()):\n        pass\n_run()\n",
+            )],
+        ),
+        (
+            "cli_helper_nested_class_metaclass",
+            "-p installer",
+            &[(
+                "installer.py",
+                "class _Meta(type):\n    def __new__(mcls, name, bases, ns):\n        return super().__new__(mcls, name, bases, ns)\ndef _run():\n    class _Inner(metaclass=_Meta):\n        pass\n_run()\n",
+            )],
+        ),
+        (
+            "cli_helper_nested_class_resolved_imported_base",
+            "-p installer",
+            &[
+                ("helper.py", "class Base:\n    pass\n"),
+                (
+                    "installer.py",
+                    "from helper import Base\ndef _run():\n    class _Inner(Base):\n        pass\n_run()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_helper_unresolved_bare_decorator",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from opaque_ext import dec\ndef _run():\n    @dec\n    def _f():\n        pass\n_run()\n",
+            )],
+        ),
+        (
+            "cli_helper_unresolved_with_ctx",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from opaque_ext import ctx\ndef _run():\n    with ctx:\n        pass\n_run()\n",
+            )],
+        ),
+        (
+            "cli_shadowed_stdlib_self_call_rhs",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import types\ndef _boom():\n    import tests.pkg.conftest as cf\n    cf.resource = object()\ntypes = types.SimpleNamespace(go=_boom)\ntypes.go()\n",
+            )],
+        ),
+        (
+            "cli_class_body_import_shadows_stdlib",
+            "-p installer",
+            &[
+                ("helper.py", "def install():\n    pass\n"),
+                (
+                    "installer.py",
+                    "import os\nclass _C:\n    import helper as os\n    os.install()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_class_body_from_import_shadows_stdlib",
+            "-p installer",
+            &[
+                ("holder.py", "cf = object()\n"),
+                (
+                    "installer.py",
+                    "import os\nclass _C:\n    from holder import cf as os\n    os.resource = object()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_inline_class_body_import_shadows_stdlib",
+            "-p installer",
+            &[
+                ("helper.py", "def install():\n    pass\n"),
+                (
+                    "installer.py",
+                    "import os\nclass _C: import helper as os; os.install()\n",
+                ),
+            ],
+        ),
+    ];
+
+    for (label, addopts, files) in fail_closed_cases {
+        let tmp = tempfile::tempdir().expect("tmp fail closed");
+        setup_repo(tmp.path(), addopts);
+        for (rel, body) in *files {
+            write_repo_file(tmp.path(), rel, body);
+        }
+        let (discovered, _) = discover_test_files_with_options(
+            tmp.path(),
+            &[],
+            None,
+            &pyrn_core::PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+        )
+        .expect("discover fail closed");
+        for f in &discovered {
+            assert_eq!(
+                f.package_fixture_roots,
+                vec!["tests".to_owned(), "tests/pkg".to_owned()],
+                "{label}: must fail closed for {}",
+                f.rel_path
+            );
+        }
+    }
+
+    let benign_plug_src = r#"from __future__ import annotations
+import logging
+import os
+import re
+import sys
+from abc import ABCMeta
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+import pytest
+from pytest import hookimpl, mark
+
+LOG = logging.getLogger(__name__)
+ROOT = Path(__file__).parent.resolve()
+PAT = re.compile(r"^test_")
+os.environ.setdefault("PYRN_DEMO_FLAG", "1")
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+SAFE_FLAG = bool(getattr(sys.flags, "context_aware_warnings", 0))
+KEY: pytest.StashKey[int] = pytest.StashKey()
+
+@dataclass
+class _State:
+    items: list[str] = field(default_factory=list)
+
+class _Abstract(metaclass=ABCMeta):
+    def helper_not_run(self):
+        setattr(object(), "x", 1)
+
+class _CleanBase(object):
+    def ok(self):
+        return object()
+
+class _CleanSub(_CleanBase):
+    pass
+
+@hookimpl(trylast=True)
+def pytest_report_header(config):
+    return None
+
+@mark.optionalhook
+def pytest_sessionfinish(session, exitstatus):
+    return None
+
+@contextmanager
+def _ctx():
+    yield
+
+if False:
+    raise ImportError("optional")
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    config.addinivalue_line("markers", "demo: demo")
+"#;
+    for (label, addopts, files) in [
+        (
+            "cli_benign_stdlib_and_dataclass",
+            "-p ok_plug",
+            vec![("ok_plug.py", benign_plug_src)],
+        ),
+        (
+            "pytest_plugins_benign_stdlib",
+            "",
+            vec![
+                ("conftest.py", "pytest_plugins = ('plugs.ok_plug',)\n"),
+                ("plugs/__init__.py", ""),
+                ("plugs/ok_plug.py", benign_plug_src),
+            ],
+        ),
+    ] {
+        let tmp = tempfile::tempdir().expect("tmp benign");
+        setup_repo(tmp.path(), addopts);
+        for (rel, body) in files {
+            write_repo_file(tmp.path(), rel, body);
+        }
+        let (discovered, _) = discover_test_files_with_options(
+            tmp.path(),
+            &[],
+            None,
+            &pyrn_core::PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+        )
+        .expect("discover benign");
+        for f in &discovered {
+            assert!(
+                f.package_fixture_roots.is_empty(),
+                "{label}: benign stdlib module-level setup must stay parallel for {}: {:?}",
+                f.rel_path,
+                f.package_fixture_roots
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn active_cli_plugin_module_level_install_conftest_fixture_runs_once_across_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let log_dir = repo.join("events");
+    fs::create_dir_all(&log_dir).expect("create events dir");
+
+    write_repo_file(
+        &repo,
+        "pytest.ini",
+        "[pytest]\npythonpath = .\naddopts = -p installer\n",
+    );
+    write_repo_file(
+        &repo,
+        "installer.py",
+        &format!(
+            r#"import os
+import pathlib
+import pytest
+
+LOG_DIR = pathlib.Path(r"{}")
+count = 0
+
+def install():
+    import tests.pkg.conftest as cf
+
+    @pytest.fixture(scope="package", autouse=True)
+    def resource():
+        global count
+        count += 1
+        pid = os.getpid()
+        with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"setup:{{pid}}:{{count}}\n")
+        yield count
+        with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"teardown:{{pid}}:{{count}}\n")
+
+    cf.resource = resource
+
+install()
+"#,
+            log_dir.display()
+        ),
+    );
+    write_repo_file(&repo, "tests/__init__.py", "");
+    write_repo_file(&repo, "tests/pkg/__init__.py", "");
+    write_repo_file(
+        &repo,
+        "tests/pkg/conftest.py",
+        "def pytest_configure(config):\n    _ = dict(ordinary=True)\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run");
+    assert_eq!(rep.verdict, ExecVerdict::Pass, "report: {rep:?}");
+    assert_eq!(rep.passed, 2);
+
+    let events = read_events_dir(&log_dir);
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("setup:")).count(),
+        1,
+        "module-level install() writing tests.pkg.conftest.resource must set up once: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("teardown:")).count(),
+        1,
+        "module-level install() writing tests.pkg.conftest.resource must tear down once: {events:?}"
+    );
+}
