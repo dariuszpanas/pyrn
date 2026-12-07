@@ -1382,11 +1382,11 @@ fn apply_toml_pytest_table(
     }
     if let Some(addopts_val) = table.get("addopts") {
         let raw_args = pyrn_core::config::extract_toml_addopts_args(addopts_val);
-        let (ign, ign_globs, addopts_roots) =
-            pyrn_core::config::extract_addopts_ignore_rules(&raw_args);
-        cfg.pytest_ignore = ign;
-        cfg.pytest_ignore_globs = ign_globs;
-        cfg.pytest_addopts_roots = addopts_roots;
+        let parsed = pyrn_core::config::parse_addopts_ignore_rules(&raw_args);
+        cfg.pytest_ignore = parsed.ignore;
+        cfg.pytest_ignore_globs = parsed.ignore_globs;
+        cfg.pytest_addopts_roots = parsed.roots;
+        cfg.pytest_addopts_unresolved_roots = parsed.unresolved_roots;
     }
     let tokens = extract_toml_addopts_tokens(table.get("addopts"));
     if !tokens.is_empty() {
@@ -1438,11 +1438,11 @@ fn apply_ini_pytest_entries(
     }
     if let Some(raw) = entries.get("addopts") {
         let raw_args = pyrn_core::config::split_addopts_args(raw);
-        let (ign, ign_globs, addopts_roots) =
-            pyrn_core::config::extract_addopts_ignore_rules(&raw_args);
-        cfg.pytest_ignore = ign;
-        cfg.pytest_ignore_globs = ign_globs;
-        cfg.pytest_addopts_roots = addopts_roots;
+        let parsed = pyrn_core::config::parse_addopts_ignore_rules(&raw_args);
+        cfg.pytest_ignore = parsed.ignore;
+        cfg.pytest_ignore_globs = parsed.ignore_globs;
+        cfg.pytest_addopts_roots = parsed.roots;
+        cfg.pytest_addopts_unresolved_roots = parsed.unresolved_roots;
         *config_addopts_tokens = split_shell_tokens(raw);
     }
     extra_opts.apply_from_ini_entries(entries);
@@ -1475,6 +1475,7 @@ fn load_explicit_pytest_config_file(
     cfg.pytest_ignore.clear();
     cfg.pytest_ignore_globs.clear();
     cfg.pytest_addopts_roots.clear();
+    cfg.pytest_addopts_unresolved_roots.clear();
     *explicit_testpaths = false;
     config_addopts_tokens.clear();
     extra_pythonpath.clear();
@@ -1517,6 +1518,7 @@ fn load_explicit_pytest_config_file(
                         cfg.pytest_ignore.clear();
                         cfg.pytest_ignore_globs.clear();
                         cfg.pytest_addopts_roots.clear();
+                        cfg.pytest_addopts_unresolved_roots.clear();
                     }
                 }
                 if native_has_keys {
@@ -1689,6 +1691,7 @@ fn inspect_project_pytest_configs(
                         cfg.pytest_ignore.clear();
                         cfg.pytest_ignore_globs.clear();
                         cfg.pytest_addopts_roots.clear();
+                        cfg.pytest_addopts_unresolved_roots.clear();
                     }
                 } else {
                     if extract_toml_str_list(tbl.get("testpaths")).is_some() {
@@ -1959,14 +1962,24 @@ fn extend_pytest_ignore_entries(dst: &mut Vec<String>, src: Vec<String>) {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EffectiveDiscoveryEnv<'a> {
+    pub(crate) addopts: Option<&'a str>,
+    pub(crate) plugins: Option<&'a str>,
+    pub(crate) pythonpath: Option<&'a str>,
+}
+
 fn resolve_effective_discovery_config_with_env(
     root_canon: &Path,
+    project_root: &Path,
     base: &PyrnConfig,
     options: &DiscoveryOptions<'_>,
-    env_addopts: Option<&str>,
-    env_plugins: Option<&str>,
+    env: EffectiveDiscoveryEnv<'_>,
     addopts_overrides_pythonpath: bool,
 ) -> EffectiveDiscoveryConfig {
+    let env_addopts = env.addopts;
+    let env_plugins = env.plugins;
+    let env_pythonpath = env.pythonpath;
     let mut cfg = base.clone();
     let mut explicit_testpaths = base.testpaths != PyrnConfig::default().testpaths;
     let mut config_addopts_tokens = Vec::new();
@@ -2094,11 +2107,11 @@ fn resolve_effective_discovery_config_with_env(
     if let Some((_, last_addopts)) = cli_overrides.iter().rev().find(|(k, _)| k == "addopts") {
         config_addopts_tokens = split_shell_tokens(last_addopts);
         let raw_args = pyrn_core::config::split_addopts_args(last_addopts);
-        let (ign, ign_globs, addopts_roots) =
-            pyrn_core::config::extract_addopts_ignore_rules(&raw_args);
-        cfg.pytest_ignore = ign;
-        cfg.pytest_ignore_globs = ign_globs;
-        cfg.pytest_addopts_roots = addopts_roots;
+        let parsed = pyrn_core::config::parse_addopts_ignore_rules(&raw_args);
+        cfg.pytest_ignore = parsed.ignore;
+        cfg.pytest_ignore_globs = parsed.ignore_globs;
+        cfg.pytest_addopts_roots = parsed.roots;
+        cfg.pytest_addopts_unresolved_roots = parsed.unresolved_roots;
     }
     // `PYTEST_ADDOPTS` is parsed via Python `shlex.split` and stays active even when
     // `-o addopts=...` replaces the config file's `addopts` (matching pytest `Config.parse`).
@@ -2106,24 +2119,24 @@ fn resolve_effective_discovery_config_with_env(
         .map(pyrn_core::config::split_addopts_args)
         .unwrap_or_default();
     if !env_shlex_tokens.is_empty() {
-        let (env_ign, env_globs, env_roots) =
-            pyrn_core::config::extract_addopts_ignore_rules(&env_shlex_tokens);
-        extend_pytest_ignore_entries(&mut cfg.pytest_ignore, env_ign);
-        extend_pytest_ignore_entries(&mut cfg.pytest_ignore_globs, env_globs);
-        extend_pytest_ignore_entries(&mut cfg.pytest_addopts_roots, env_roots);
+        let env_parsed = pyrn_core::config::parse_addopts_ignore_rules(&env_shlex_tokens);
+        extend_pytest_ignore_entries(&mut cfg.pytest_ignore, env_parsed.ignore);
+        extend_pytest_ignore_entries(&mut cfg.pytest_ignore_globs, env_parsed.ignore_globs);
+        extend_pytest_ignore_entries(&mut cfg.pytest_addopts_roots, env_parsed.roots);
+        extend_pytest_ignore_entries(
+            &mut cfg.pytest_addopts_unresolved_roots,
+            env_parsed.unresolved_roots,
+        );
     }
     // Preserve any positional collection targets supplied via passthrough `extra_pytest_args` as
     // fail-safe ignore exemptions (leaving passthrough `--ignore*` filtering to pytest hooks).
     if !options.extra_pytest_args.is_empty() {
-        let (_, _, cli_roots) =
-            pyrn_core::config::extract_addopts_ignore_rules(options.extra_pytest_args);
-        extend_pytest_ignore_entries(&mut cfg.pytest_addopts_roots, cli_roots);
-    }
-    if pyrn_core::config::args_enable_pyargs(&config_addopts_tokens)
-        || pyrn_core::config::args_enable_pyargs(&env_shlex_tokens)
-        || pyrn_core::config::args_enable_pyargs(options.extra_pytest_args)
-    {
-        pyrn_core::config::expand_pyargs_roots(&mut cfg.pytest_addopts_roots);
+        let cli_parsed = pyrn_core::config::parse_addopts_ignore_rules(options.extra_pytest_args);
+        extend_pytest_ignore_entries(&mut cfg.pytest_addopts_roots, cli_parsed.roots);
+        extend_pytest_ignore_entries(
+            &mut cfg.pytest_addopts_unresolved_roots,
+            cli_parsed.unresolved_roots,
+        );
     }
     let mut addopts_doctest_globs = Vec::new();
     apply_addopts_ini_overrides(
@@ -2139,6 +2152,7 @@ fn resolve_effective_discovery_config_with_env(
         .any(|t| t == "--doctest-modules");
 
     // Apply `-o key=val` overrides in CLI order (last wins, matching pytest).
+    let mut cli_overrode_pythonpath = false;
     for (key, val) in cli_overrides {
         match key.as_str() {
             "testpaths" => {
@@ -2158,6 +2172,7 @@ fn resolve_effective_discovery_config_with_env(
                 cfg.norecursedirs = split_ini_values(&val);
             }
             "pythonpath" => {
+                cli_overrode_pythonpath = true;
                 let next_pp = split_ini_values(&val);
                 replace_pytest_pythonpath_in_source_roots(
                     &mut cfg.source_roots,
@@ -2189,6 +2204,76 @@ fn resolve_effective_discovery_config_with_env(
             _ => {}
         }
     }
+
+    // Expand `--pyargs` positional targets across repo root plus configured `pythonpath`,
+    // `addopts` `-o pythonpath=...` (unless overridden via explicit `-o pythonpath=...`),
+    // `PYTHONPATH`, and `source_roots` BEFORE resolving absolute/`..` candidates below.
+    if pyrn_core::config::args_enable_pyargs(&config_addopts_tokens)
+        || pyrn_core::config::args_enable_pyargs(&env_shlex_tokens)
+        || pyrn_core::config::args_enable_pyargs(options.extra_pytest_args)
+    {
+        let mut pyargs_search_paths = Vec::new();
+        extend_unique_strings(&mut pyargs_search_paths, extra_pythonpath.clone());
+        if !cli_overrode_pythonpath {
+            extend_unique_strings(
+                &mut pyargs_search_paths,
+                pyrn_core::config::extract_pythonpath_overrides_from_args(&config_addopts_tokens),
+            );
+        }
+        if let Some(raw_pp) = env_pythonpath
+            && !raw_pp.trim().is_empty()
+        {
+            let env_pp_entries: Vec<String> = std::env::split_paths(raw_pp)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            extend_unique_strings(&mut pyargs_search_paths, env_pp_entries);
+        }
+        let stripped_outside_pp: Vec<String> = pyargs_search_paths
+            .iter()
+            .filter(|raw| !pyrn_core::config::is_pytest_rel_path(raw))
+            .map(|raw| raw.trim().replace('\\', "/").trim_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for sr in &cfg.source_roots {
+            if !stripped_outside_pp.iter().any(|o| o == sr)
+                && !pyargs_search_paths.iter().any(|existing| existing == sr)
+            {
+                pyargs_search_paths.push(sr.clone());
+            }
+        }
+        let entry_in = |list: &[String], needle: &str| {
+            if cfg!(windows) {
+                let lc = needle.to_lowercase();
+                list.iter().any(|item| item.to_lowercase() == lc)
+            } else {
+                list.iter().any(|item| item == needle)
+            }
+        };
+        let has_positional_unresolved = cfg
+            .pytest_addopts_unresolved_roots
+            .iter()
+            .any(|u| !entry_in(&base.testpaths, u) && !entry_in(&cfg.testpaths, u));
+        if cfg.pytest_addopts_roots.is_empty() && !has_positional_unresolved {
+            pyrn_core::config::expand_pyargs_candidates_with_search_paths(
+                &cfg.testpaths,
+                &mut cfg.pytest_addopts_roots,
+                &mut cfg.pytest_addopts_unresolved_roots,
+                &pyargs_search_paths,
+            );
+        } else {
+            pyrn_core::config::expand_pyargs_roots_with_search_paths(
+                &mut cfg.pytest_addopts_roots,
+                &mut cfg.pytest_addopts_unresolved_roots,
+                &pyargs_search_paths,
+            );
+        }
+    }
+
+    // Resolve any absolute or `..`-escaping positional targets (and absolute `testpaths`,
+    // including `-o testpaths=...`) against the real `project_root` (not any ephemeral base-config
+    // directory), keeping truly ambiguous targets unresolved so ignore pruning fails open.
+    cfg.resolve_pytest_addopts_roots_in_dir(project_root);
 
     let mut active_plugins = Vec::new();
     let mut disabled_plugins = BTreeSet::new();
@@ -2255,19 +2340,43 @@ pub(crate) fn resolve_effective_discovery_for_root(
     env_addopts: Option<&str>,
     addopts_overrides_pythonpath: bool,
 ) -> EffectiveDiscoveryConfig {
+    resolve_effective_discovery_for_project_and_config_root(
+        config_root,
+        config_root,
+        base,
+        config_file,
+        extra_pytest_args,
+        EffectiveDiscoveryEnv {
+            addopts: env_addopts,
+            plugins: None,
+            pythonpath: None,
+        },
+        addopts_overrides_pythonpath,
+    )
+}
+
+pub(crate) fn resolve_effective_discovery_for_project_and_config_root(
+    project_root: &Path,
+    config_root: &Path,
+    base: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env: EffectiveDiscoveryEnv<'_>,
+    addopts_overrides_pythonpath: bool,
+) -> EffectiveDiscoveryConfig {
     let root_canon = clean_canonical_path(
         fs::canonicalize(config_root).unwrap_or_else(|_| config_root.to_path_buf()),
     );
     resolve_effective_discovery_config_with_env(
         &root_canon,
+        project_root,
         base,
         &DiscoveryOptions {
             config_file,
             extra_pytest_args,
             doctest_modules: false,
         },
-        env_addopts,
-        None,
+        env,
         addopts_overrides_pythonpath,
     )
 }
@@ -2335,12 +2444,14 @@ pub fn apply_pytest_cli_overrides(
     extra_pytest_args: &[String],
 ) -> (PyrnConfig, bool) {
     let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
-    apply_pytest_cli_overrides_with_env_addopts(
+    let env_pythonpath = std::env::var("PYTHONPATH").ok();
+    apply_pytest_cli_overrides_with_env_addopts_and_pythonpath(
         project_root,
         base,
         config_file,
         extra_pytest_args,
         env_addopts.as_deref(),
+        env_pythonpath.as_deref(),
     )
 }
 
@@ -2354,19 +2465,44 @@ pub fn apply_pytest_cli_overrides_with_env_addopts(
     extra_pytest_args: &[String],
     env_addopts: Option<&str>,
 ) -> (PyrnConfig, bool) {
+    apply_pytest_cli_overrides_with_env_addopts_and_pythonpath(
+        project_root,
+        base,
+        config_file,
+        extra_pytest_args,
+        env_addopts,
+        None,
+    )
+}
+
+/// Deterministic variant of [`apply_pytest_cli_overrides`] accepting explicit `PYTEST_ADDOPTS` and
+/// `PYTHONPATH` values instead of reading the process environment.
+#[must_use]
+pub fn apply_pytest_cli_overrides_with_env_addopts_and_pythonpath(
+    project_root: &Path,
+    base: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+    env_pythonpath: Option<&str>,
+) -> (PyrnConfig, bool) {
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
     let eff = resolve_effective_discovery_config_with_env(
         &root_canon,
+        project_root,
         base,
         &DiscoveryOptions {
             config_file,
             extra_pytest_args,
             doctest_modules: false,
         },
-        env_addopts,
-        None,
+        EffectiveDiscoveryEnv {
+            addopts: env_addopts,
+            plugins: None,
+            pythonpath: env_pythonpath,
+        },
         false,
     );
     (eff.config, eff.doctest_modules)
@@ -2688,14 +2824,18 @@ pub(crate) fn effective_worker_pytest_args_with_env(
     );
     let eff = resolve_effective_discovery_config_with_env(
         &root_canon,
+        project_root,
         base,
         &DiscoveryOptions {
             config_file,
             extra_pytest_args,
             doctest_modules: false,
         },
-        env_addopts,
-        None,
+        EffectiveDiscoveryEnv {
+            addopts: env_addopts,
+            plugins: None,
+            pythonpath: None,
+        },
         false,
     );
     let mut out = Vec::new();
@@ -14449,10 +14589,14 @@ pub(crate) fn discover_test_files_with_config_root_and_env(
     );
     let effective = resolve_effective_discovery_config_with_env(
         &cfg_root_canon,
+        project_root,
         config,
         options,
-        env.addopts,
-        env.plugins,
+        EffectiveDiscoveryEnv {
+            addopts: env.addopts,
+            plugins: env.plugins,
+            pythonpath: env.pythonpath,
+        },
         addopts_overrides_pythonpath,
     );
     let cfg = &effective.config;
@@ -16212,14 +16356,18 @@ pub(crate) fn collect_configured_report_output_paths_with_env(
     );
     let eff = resolve_effective_discovery_config_with_env(
         &root_canon,
+        project_root,
         base,
         &DiscoveryOptions {
             config_file,
             extra_pytest_args,
             doctest_modules: false,
         },
-        env_addopts,
-        None,
+        EffectiveDiscoveryEnv {
+            addopts: env_addopts,
+            plugins: None,
+            pythonpath: None,
+        },
         false,
     );
     let mut out = eff.configured_report_outputs;
@@ -18494,5 +18642,72 @@ mod tests {
         assert!(!project_needs_django_sqlite_template(root, None));
         fs::write(root.join("manage.py"), "# django\n").unwrap();
         assert!(project_needs_django_sqlite_template(root, None));
+    }
+
+    #[test]
+    fn effective_discovery_threads_env_pythonpath_for_pyargs_across_ephemeral_config_root() {
+        let tmp = tempfile::tempdir().expect("tempdir pyargs env pythonpath");
+        let project_root = tmp.path().join("myrepo");
+        let eph_cfg_root = tmp.path().join("ephemeral_base_cfg");
+        fs::create_dir_all(project_root.join("src/pkg")).unwrap();
+        fs::create_dir_all(project_root.join("docs_src")).unwrap();
+        fs::create_dir_all(&eph_cfg_root).unwrap();
+        fs::write(project_root.join("src/pkg/__init__.py"), "").unwrap();
+        fs::write(
+            project_root.join("src/pkg/test_mod.py"),
+            "def test_m(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            project_root.join("src/pkg/test_other.py"),
+            "def test_o(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            project_root.join("docs_src/test_doc.py"),
+            "def test_d(): pass\n",
+        )
+        .unwrap();
+        let ini = "[pytest]\naddopts = --pyargs --ignore=src/pkg --ignore=docs_src pkg.test_mod\n";
+        fs::write(project_root.join("pytest.ini"), ini).unwrap();
+        fs::write(eph_cfg_root.join("pytest.ini"), ini).unwrap();
+
+        let abs_src = project_root.join("src").to_string_lossy().into_owned();
+        let eff = resolve_effective_discovery_for_project_and_config_root(
+            &project_root,
+            &eph_cfg_root,
+            &PyrnConfig::default(),
+            None,
+            &[],
+            EffectiveDiscoveryEnv {
+                addopts: None,
+                plugins: None,
+                pythonpath: Some(&abs_src),
+            },
+            false,
+        );
+        assert!(eff.config.pytest_addopts_unresolved_roots.is_empty());
+        assert!(!eff.config.is_collection_ignored("src/pkg/test_mod.py"));
+        assert!(eff.config.is_collection_ignored("src/pkg/test_other.py"));
+        assert!(eff.config.is_collection_ignored("docs_src/test_doc.py"));
+
+        let (files, _) = discover_test_files_with_options_and_env(
+            &project_root,
+            &[],
+            None,
+            &PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                addopts: None,
+                plugins: None,
+                disable_plugin_autoload: true,
+                pythonpath: Some(&abs_src),
+                python_exe: None,
+                env_map: None,
+            },
+        )
+        .expect("discover with PYTHONPATH");
+        let found: Vec<String> = files.into_iter().map(|f| f.rel_path).collect();
+        assert_eq!(found, vec!["src/pkg/test_mod.py"]);
     }
 }

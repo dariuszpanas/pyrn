@@ -3,9 +3,11 @@
 //! `tox.ini`, `setup.cfg`) across `PyrnConfig`, `DependencyGraph`, and `plan_python_tests` (#195).
 
 use pyrn_core::config::{
-    args_enable_pyargs, expand_pyargs_roots_for_platform, extract_addopts_ignore_rules,
+    args_enable_pyargs, expand_pyargs_roots_for_platform,
+    expand_pyargs_roots_with_search_paths_for_platform, extract_addopts_ignore_rules,
     extract_addopts_ignore_rules_for_platform, extract_ignores_from_args,
-    extract_ignores_from_args_for_platform, extract_toml_addopts_args, split_addopts_args,
+    extract_ignores_from_args_for_platform, extract_pythonpath_overrides_from_args,
+    extract_toml_addopts_args, parse_addopts_ignore_rules_for_platform, split_addopts_args,
 };
 use pyrn_core::{
     ConfidenceTier, DependencyGraph, GraphConfig, InMemoryTree, PlanOptions, PyrnConfig,
@@ -1198,4 +1200,603 @@ fn addopts_positional_collection_targets_exempt_from_pytest_ignores() {
     let mut win_roots = vec!["pkg/sub.mod".to_owned(), "test_top".to_owned()];
     expand_pyargs_roots_for_platform(&mut win_roots, true);
     assert_eq!(win_roots, vec!["pkg/sub.mod", "test_top", "test_top.py"]);
+}
+
+#[test]
+fn absolute_and_parent_escaping_addopts_roots_fail_open_or_resolve_precisely() {
+    // `PRRT_kwDOV9gUg87AaPVp`: rootless `TreeSource` planning preserves absolute & `..`-escaping
+    // positional targets in `pytest_addopts_unresolved_roots` and fails open on `pytest_ignore*`
+    // (while still enforcing `.pyrn.toml` `ignore`).
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        "pytest.ini",
+        b"[pytest]\naddopts = --ignore=tests --ignore=docs_src /repo/tests/test_ok.py::test_o\n"
+            .to_vec(),
+    );
+    tree.insert(".pyrn.toml", b"ignore = [\"vendor\"]\n".to_vec());
+    tree.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+    tree.insert("docs_src/test_doc.py", b"def test_d(): pass\n".to_vec());
+    tree.insert("vendor/test_v.py", b"def test_v(): pass\n".to_vec());
+
+    let cfg = PyrnConfig::from_tree(&tree);
+    assert_eq!(
+        cfg.pytest_addopts_unresolved_roots,
+        vec!["/repo/tests/test_ok.py"]
+    );
+    assert!(!cfg.is_collection_ignored("tests/test_ok.py"));
+    assert!(!cfg.is_pytest_dir_ignored_below("tests", None));
+    assert!(cfg.is_collection_ignored("vendor/test_v.py"));
+
+    let plan = plan_python_tests(None, &tree, None, &PlanOptions::default());
+    assert_eq!(
+        plan.selected_files,
+        vec![
+            "docs_src/test_doc.py".to_owned(),
+            "tests/test_ok.py".to_owned(),
+        ]
+    );
+
+    // Partial `GraphConfig` merge inherits `pytest_addopts_unresolved_roots` alongside
+    // `pytest_ignore_globs`.
+    let mut partial_tree = InMemoryTree::default();
+    partial_tree.insert(
+        "pytest.ini",
+        b"[pytest]\naddopts = --ignore-glob=* ../myrepo/tests\n".to_vec(),
+    );
+    partial_tree.insert("tests/test_ok.py", b"def test_o(): pass\n".to_vec());
+    let mut partial_cfg = GraphConfig::default();
+    partial_cfg.project.pytest_ignore = vec!["other".to_owned()];
+    let partial_graph = DependencyGraph::build(&partial_tree, None, partial_cfg);
+    assert_eq!(
+        partial_graph.tests_by_file.keys().collect::<Vec<_>>(),
+        vec!["tests/test_ok.py"]
+    );
+
+    // Dual-platform lexical resolution (POSIX): in-repo `/repo/tests` & `../myrepo/tests` resolve
+    // cleanly; `/repo` (RepoRoot), `..`, and `/outside/tests` drop without exempting `tests`.
+    let posix_parsed = parse_addopts_ignore_rules_for_platform(
+        &split_addopts_args(
+            "--ignore=tests --ignore=tests/sub --ignore=docs_src /work/myrepo/tests ../myrepo/extra/test_e.py::test_fn /work/myrepo .. /outside/dir",
+        ),
+        false,
+    );
+    assert_eq!(
+        posix_parsed.unresolved_roots,
+        vec![
+            "/work/myrepo/tests",
+            "../myrepo/extra/test_e.py",
+            "/work/myrepo",
+            "..",
+            "/outside/dir",
+        ]
+    );
+    let mut posix_cfg = PyrnConfig {
+        pytest_ignore: posix_parsed.ignore,
+        pytest_addopts_roots: posix_parsed.roots,
+        pytest_addopts_unresolved_roots: posix_parsed.unresolved_roots,
+        ..PyrnConfig::default()
+    };
+    posix_cfg.resolve_pytest_addopts_roots_lexically_for_platform("/work/myrepo", false);
+    assert!(posix_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert_eq!(
+        posix_cfg.pytest_addopts_roots,
+        vec!["tests", "extra/test_e.py"]
+    );
+    assert!(!posix_cfg.is_pytest_ignored_below_for_platform("tests/test_ok.py", None, false));
+    assert!(posix_cfg.is_pytest_ignored_below_for_platform("tests/sub/test_s.py", None, false));
+    assert!(posix_cfg.is_pytest_ignored_below_for_platform("docs_src/test_d.py", None, false));
+
+    // POSIX: `C:\repo\tests` is a literal relative filename, NOT an absolute Windows path.
+    let posix_drive = parse_addopts_ignore_rules_for_platform(
+        &["--ignore=tests".to_owned(), r"C:\repo\tests".to_owned()],
+        false,
+    );
+    assert!(posix_drive.unresolved_roots.is_empty());
+    assert_eq!(posix_drive.roots, vec![r"C:\repo\tests"]);
+
+    // Windows lexical resolution: mixed-case drives, verbatim `\\?\`, single-slash rooted paths,
+    // `..\myrepo\...`, UNC shares, outside drives, and ambiguous `C:tests` (stays unresolved!).
+    let win_parsed = parse_addopts_ignore_rules_for_platform(
+        &[
+            "--ignore=tests".to_owned(),
+            "--ignore=docs_src".to_owned(),
+            r"c:/WORK/MYREPO/TESTS".to_owned(),
+            r"\\?\C:\work\myrepo\pkg\test_p.py::test_fn".to_owned(),
+            r"\work\myrepo\rooted".to_owned(),
+            r"..\myrepo\reenter".to_owned(),
+            r"C:\work\myrepo".to_owned(),
+            r"D:\work\myrepo\tests".to_owned(),
+        ],
+        true,
+    );
+    let mut win_cfg = PyrnConfig {
+        pytest_ignore: win_parsed.ignore,
+        pytest_addopts_roots: win_parsed.roots,
+        pytest_addopts_unresolved_roots: win_parsed.unresolved_roots,
+        ..PyrnConfig::default()
+    };
+    win_cfg.resolve_pytest_addopts_roots_lexically_for_platform(r"C:\work\myrepo", true);
+    assert!(win_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert_eq!(
+        win_cfg.pytest_addopts_roots,
+        vec!["TESTS", "pkg/test_p.py", "rooted", "reenter"]
+    );
+    assert!(!win_cfg.is_pytest_ignored_below_for_platform("tests/test_ok.py", None, true));
+    assert!(win_cfg.is_pytest_ignored_below_for_platform("docs_src/test_d.py", None, true));
+
+    // Windows drive-relative non-rooted `C:tests` cannot be resolved reliably -> stays unresolved.
+    let mut win_rel_drive = PyrnConfig {
+        pytest_ignore: vec!["tests".to_owned()],
+        pytest_addopts_unresolved_roots: vec!["C:tests".to_owned()],
+        ..PyrnConfig::default()
+    };
+    win_rel_drive.resolve_pytest_addopts_roots_lexically_for_platform(r"C:\work\myrepo", true);
+    assert_eq!(
+        win_rel_drive.pytest_addopts_unresolved_roots,
+        vec!["C:tests"]
+    );
+    assert!(!win_rel_drive.is_pytest_ignored_below_for_platform("tests/test_ok.py", None, true));
+
+    // Windows UNC share resolution (`\\server\share\repo\tests` & `\\?\UNC\server\share\repo\pkg`).
+    let mut unc_cfg = PyrnConfig {
+        pytest_ignore: vec!["tests".to_owned(), "docs_src".to_owned()],
+        pytest_addopts_unresolved_roots: vec![
+            r"\\SERVER\Share\repo\tests".to_owned(),
+            r"\\?\UNC\server\share\repo\pkg".to_owned(),
+            r"\\other\share\repo\docs_src".to_owned(),
+        ],
+        ..PyrnConfig::default()
+    };
+    unc_cfg.resolve_pytest_addopts_roots_lexically_for_platform(r"\\server\share\repo", true);
+    assert!(unc_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert_eq!(unc_cfg.pytest_addopts_roots, vec!["tests", "pkg"]);
+    assert!(!unc_cfg.is_pytest_ignored_below_for_platform("tests/test_ok.py", None, true));
+    assert!(unc_cfg.is_pytest_ignored_below_for_platform("docs_src/test_d.py", None, true));
+
+    // Glob `testpaths = ["t*s"]` exempts matching root `tests` while keeping `tests/sub` ignored.
+    let glob_tp = PyrnConfig {
+        testpaths: vec!["t*s".to_owned()],
+        pytest_ignore: vec!["tests".to_owned(), "tests/sub".to_owned()],
+        ..PyrnConfig::default()
+    };
+    assert!(!glob_tp.is_collection_ignored("tests/test_ok.py"));
+    assert!(glob_tp.is_collection_ignored("tests/sub/test_sub.py"));
+
+    // Known single-arg option with absolute path (`--basetemp /tmp/bt`) does NOT mark unresolved.
+    let opt_abs = parse_addopts_ignore_rules_for_platform(
+        &split_addopts_args(
+            "--ignore=docs_src --basetemp /tmp/bt --rootdir /repo -c /repo/pytest.ini",
+        ),
+        false,
+    );
+    assert!(opt_abs.unresolved_roots.is_empty());
+    assert_eq!(opt_abs.ignore, vec!["docs_src"]);
+
+    // Disk `PyrnConfig::load_from_dir` resolves in-repo absolute paths precisely (`fs` feature).
+    #[cfg(feature = "fs")]
+    {
+        let td = tempfile::tempdir().expect("tempdir abs core");
+        let repo = td.path().join("myrepo");
+        std::fs::create_dir_all(repo.join("tests/sub")).unwrap();
+        std::fs::create_dir_all(repo.join("docs_src")).unwrap();
+        let abs_tests = repo.join("tests").to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            repo.join("pytest.ini"),
+            format!("[pytest]\naddopts = --ignore=tests --ignore=tests/sub --ignore=docs_src '{abs_tests}'\n"),
+        )
+        .unwrap();
+        let loaded = PyrnConfig::load_from_dir(&repo);
+        assert!(loaded.pytest_addopts_unresolved_roots.is_empty());
+        assert_eq!(loaded.pytest_addopts_roots, vec!["tests"]);
+        assert!(!loaded.is_collection_ignored("tests/test_ok.py"));
+        assert!(loaded.is_collection_ignored("tests/sub/test_sub.py"));
+        assert!(loaded.is_collection_ignored("docs_src/test_doc.py"));
+    }
+}
+
+#[test]
+fn rootless_testpaths_parent_globs_trailing_dotdot_and_pyargs_pythonpath() {
+    // 1. Rootless `from_tree` records absolute / `..`-escaping `testpaths` as unresolved so
+    //    `pytest_ignore` fails open while `.pyrn.toml` `ignore` stays enforced.
+    let mut abs_tp_tree = InMemoryTree::default();
+    abs_tp_tree.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = /repo/tests\naddopts = --ignore=tests\n".to_vec(),
+    );
+    abs_tp_tree.insert(".pyrn.toml", b"ignore = [\"vendor\"]\n".to_vec());
+    let abs_tp_cfg = PyrnConfig::from_tree(&abs_tp_tree);
+    assert_eq!(
+        abs_tp_cfg.pytest_addopts_unresolved_roots,
+        vec!["/repo/tests"]
+    );
+    assert!(!abs_tp_cfg.is_collection_ignored("tests/test_ok.py"));
+    assert!(!abs_tp_cfg.is_pytest_ignored_below("tests/test_ok.py", None));
+    assert!(!abs_tp_cfg.is_pytest_dir_ignored_below("tests", None));
+    assert!(abs_tp_cfg.is_collection_ignored("vendor/test_vendor.py"));
+
+    // Also verify `plan_python_tests` on a rootless `InMemoryTree` when `testpaths` includes
+    // both `.` and an unresolved absolute path.
+    let mut plan_tree = InMemoryTree::default();
+    plan_tree.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = . /repo/tests\naddopts = --ignore=tests\n".to_vec(),
+    );
+    plan_tree.insert("app/mod_a.py", b"X = 1\n".to_vec());
+    plan_tree.insert(
+        "tests/test_ok.py",
+        b"from app.mod_a import X\ndef test_ok(): assert X == 1\n".to_vec(),
+    );
+    let mut plan_after = plan_tree.clone();
+    plan_after.insert("app/mod_a.py", b"X = 2\n".to_vec());
+    let plan = plan_python_tests(Some(&plan_tree), &plan_after, None, &PlanOptions::default());
+    assert!(
+        plan.selected_files.iter().any(|f| f == "tests/test_ok.py"),
+        "expected tests/test_ok.py kept on rootless abs testpaths, got {:?}",
+        plan.selected_files
+    );
+
+    // 2. Manual `PyrnConfig` with unresolved `testpaths` fails open prior to lexical resolution;
+    //    lexical resolution promotes in-repo entries, drops provably outside entries, and keeps
+    //    absolute/escaping glob `testpaths` (including wildcards in parent segments) unresolved.
+    let mut in_repo_tp = PyrnConfig {
+        testpaths: vec!["/work/myrepo/tests".to_owned()],
+        pytest_ignore: vec!["tests".to_owned(), "docs_src".to_owned()],
+        ..PyrnConfig::default()
+    };
+    assert!(!in_repo_tp.is_collection_ignored_below_for_platform(
+        "tests/test_ok.py",
+        &in_repo_tp.testpaths,
+        false
+    ));
+    in_repo_tp.resolve_pytest_addopts_roots_lexically_for_platform("/work/myrepo", false);
+    assert!(in_repo_tp.pytest_addopts_unresolved_roots.is_empty());
+    assert_eq!(in_repo_tp.pytest_addopts_roots, vec!["tests"]);
+    assert_eq!(
+        in_repo_tp.pytest_resolved_testpaths,
+        vec!["/work/myrepo/tests"]
+    );
+    assert!(!in_repo_tp.is_collection_ignored_below_for_platform(
+        "tests/test_ok.py",
+        &in_repo_tp.testpaths,
+        false
+    ));
+    assert!(in_repo_tp.is_collection_ignored_below_for_platform(
+        "docs_src/test_doc.py",
+        &in_repo_tp.testpaths,
+        false
+    ));
+
+    let mut outside_tp = PyrnConfig {
+        testpaths: vec!["/elsewhere/tests".to_owned()],
+        pytest_ignore: vec!["tests".to_owned()],
+        ..PyrnConfig::default()
+    };
+    assert!(!outside_tp.is_collection_ignored_below_for_platform(
+        "tests/test_ok.py",
+        &outside_tp.testpaths,
+        false
+    ));
+    outside_tp.resolve_pytest_addopts_roots_lexically_for_platform("/work/myrepo", false);
+    assert!(outside_tp.pytest_addopts_unresolved_roots.is_empty());
+    assert!(outside_tp.pytest_addopts_roots.is_empty());
+    assert_eq!(
+        outside_tp.pytest_resolved_testpaths,
+        vec!["/elsewhere/tests"]
+    );
+    assert!(outside_tp.is_collection_ignored_below_for_platform(
+        "tests/test_ok.py",
+        &outside_tp.testpaths,
+        false
+    ));
+
+    // Parent-segment wildcard in absolute and `..`-escaping `testpaths` must stay unresolved.
+    for glob_raw in ["/work/*repo/tests", "../my*po/tests", "/work/myrepo/t?sts"] {
+        let mut parent_glob = PyrnConfig {
+            testpaths: vec![glob_raw.to_owned()],
+            pytest_ignore: vec!["tests".to_owned()],
+            ..PyrnConfig::default()
+        };
+        parent_glob.resolve_pytest_addopts_roots_lexically_for_platform("/work/myrepo", false);
+        assert_eq!(parent_glob.pytest_addopts_unresolved_roots, vec![glob_raw]);
+        assert!(parent_glob.pytest_resolved_testpaths.is_empty());
+        assert!(!parent_glob.is_collection_ignored_below_for_platform(
+            "tests/test_ok.py",
+            &parent_glob.testpaths,
+            false
+        ));
+    }
+
+    // 3. `--pyargs` expansion across `pythonpath`, `.pyrn.toml` `source_roots`, and `-o pythonpath=`.
+    let mut pyargs_tree = InMemoryTree::default();
+    pyargs_tree.insert(
+        "pytest.ini",
+        b"[pytest]\npythonpath = src\naddopts = --pyargs --ignore=src/pkg --ignore=src/pkg/sub --ignore=lib pkg.test_mod::test_fn test_top\n"
+            .to_vec(),
+    );
+    pyargs_tree.insert(".pyrn.toml", b"source_roots = [\"lib\"]\n".to_vec());
+    let pyargs_cfg = PyrnConfig::from_tree(&pyargs_tree);
+    assert!(!pyargs_cfg.is_collection_ignored("src/pkg/test_mod.py"));
+    assert!(pyargs_cfg.is_collection_ignored("src/pkg/test_other.py"));
+    assert!(pyargs_cfg.is_collection_ignored("src/pkg/sub/test_nested.py"));
+    assert!(!pyargs_cfg.is_collection_ignored("src/test_top.py"));
+    assert!(!pyargs_cfg.is_collection_ignored("lib/test_top.py"));
+    assert!(pyargs_cfg.is_collection_ignored("lib/test_other.py"));
+
+    // `-o pythonpath=...` extraction stops at `--` and keeps the last override.
+    assert_eq!(
+        extract_pythonpath_overrides_from_args(&split_addopts_args(
+            "-o pythonpath=old --override-ini=pythonpath=src -k foo -- -o pythonpath=after"
+        )),
+        vec!["src"]
+    );
+    let mut addopts_pp_tree = InMemoryTree::default();
+    addopts_pp_tree.insert(
+        "pytest.ini",
+        b"[pytest]\naddopts = -o pythonpath=src --pyargs --ignore=src/pkg pkg.test_mod\n".to_vec(),
+    );
+    let addopts_pp_cfg = PyrnConfig::from_tree(&addopts_pp_tree);
+    assert!(!addopts_pp_cfg.is_collection_ignored("src/pkg/test_mod.py"));
+    assert!(addopts_pp_cfg.is_collection_ignored("src/pkg/test_other.py"));
+
+    // `--pyargs` with NO positional args falls back to `testpaths` (`Config._decide_args`),
+    // both with `pythonpath = src` and without `pythonpath`, plus single-component modules.
+    let mut tp_pyargs_pp_tree = InMemoryTree::default();
+    tp_pyargs_pp_tree.insert(
+        "pytest.ini",
+        b"[pytest]\npythonpath = src\ntestpaths = pkg.test_mod test_top\naddopts = --pyargs --ignore=src/pkg --ignore=src\n"
+            .to_vec(),
+    );
+    let tp_pyargs_pp_cfg = PyrnConfig::from_tree(&tp_pyargs_pp_tree);
+    assert!(!tp_pyargs_pp_cfg.is_collection_ignored("src/pkg/test_mod.py"));
+    assert!(tp_pyargs_pp_cfg.is_collection_ignored("src/pkg/test_other.py"));
+    assert!(!tp_pyargs_pp_cfg.is_pytest_dir_ignored_below("src/pkg", None));
+    assert!(!tp_pyargs_pp_cfg.is_collection_ignored("src/test_top.py"));
+    assert!(tp_pyargs_pp_cfg.is_collection_ignored("src/test_other.py"));
+
+    let mut tp_pyargs_root_tree = InMemoryTree::default();
+    tp_pyargs_root_tree.insert(
+        "pytest.ini",
+        b"[pytest]\ntestpaths = pkg2.test_m2\naddopts = --pyargs --ignore=pkg2\n".to_vec(),
+    );
+    let tp_pyargs_root_cfg = PyrnConfig::from_tree(&tp_pyargs_root_tree);
+    assert!(!tp_pyargs_root_cfg.is_collection_ignored("pkg2/test_m2.py"));
+    assert!(tp_pyargs_root_cfg.is_collection_ignored("pkg2/test_other.py"));
+
+    // Explicit positional target suppresses `testpaths` `--pyargs` fallback.
+    let mut tp_pyargs_override_tree = InMemoryTree::default();
+    tp_pyargs_override_tree.insert(
+        "pytest.ini",
+        b"[pytest]\npythonpath = src\ntestpaths = pkg.test_mod\naddopts = --pyargs --ignore=src/pkg pkg.test_other\n"
+            .to_vec(),
+    );
+    let tp_pyargs_override_cfg = PyrnConfig::from_tree(&tp_pyargs_override_tree);
+    assert!(!tp_pyargs_override_cfg.is_collection_ignored("src/pkg/test_other.py"));
+    assert!(tp_pyargs_override_cfg.is_collection_ignored("src/pkg/test_mod.py"));
+
+    // Standalone `apply_pytest_ini` also expands `testpaths` under `--pyargs`, and glob `testpaths`
+    // (`t*s`) are not emitted as bogus literal `--pyargs` roots.
+    let mut ini_tp_pyargs = PyrnConfig::default();
+    assert!(ini_tp_pyargs.apply_pytest_ini(
+        "[pytest]\npythonpath = src\ntestpaths = pkg.test_mod\naddopts = --pyargs --ignore=src/pkg\n",
+        "pytest",
+    ));
+    assert!(!ini_tp_pyargs.is_collection_ignored("src/pkg/test_mod.py"));
+    assert!(ini_tp_pyargs.is_collection_ignored("src/pkg/test_other.py"));
+
+    let mut glob_tp_pyargs = PyrnConfig::default();
+    assert!(glob_tp_pyargs.apply_pytest_ini(
+        "[pytest]\ntestpaths = t*s\naddopts = --pyargs --ignore=tests\n",
+        "pytest",
+    ));
+    assert!(glob_tp_pyargs.pytest_addopts_roots.is_empty());
+    assert!(!glob_tp_pyargs.is_collection_ignored("tests/test_ok.py"));
+
+    // Absolute `pythonpath` + `testpaths` + `--pyargs`: fail open rootless, resolve lexically.
+    let mut tp_abs_pp_tree = InMemoryTree::default();
+    tp_abs_pp_tree.insert(
+        "pytest.ini",
+        b"[pytest]\npythonpath = /work/myrepo/src\ntestpaths = pkg.test_mod\naddopts = --pyargs --ignore=src/pkg --ignore=docs_src\n"
+            .to_vec(),
+    );
+    let mut tp_abs_pp_cfg = PyrnConfig::from_tree(&tp_abs_pp_tree);
+    assert!(!tp_abs_pp_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert!(!tp_abs_pp_cfg.is_collection_ignored_below_for_platform(
+        "docs_src/test_doc.py",
+        &tp_abs_pp_cfg.testpaths,
+        false
+    ));
+    tp_abs_pp_cfg.resolve_pytest_addopts_roots_lexically_for_platform("/work/myrepo", false);
+    assert!(tp_abs_pp_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert!(!tp_abs_pp_cfg.is_collection_ignored_below_for_platform(
+        "src/pkg/test_mod.py",
+        &tp_abs_pp_cfg.testpaths,
+        false
+    ));
+    assert!(tp_abs_pp_cfg.is_collection_ignored_below_for_platform(
+        "src/pkg/test_other.py",
+        &tp_abs_pp_cfg.testpaths,
+        false
+    ));
+    assert!(tp_abs_pp_cfg.is_collection_ignored_below_for_platform(
+        "docs_src/test_doc.py",
+        &tp_abs_pp_cfg.testpaths,
+        false
+    ));
+
+    // Absolute `pythonpath` + `--pyargs` fails open on rootless `from_tree`, resolves precisely
+    // against `/work/myrepo`, and does not emit a bogus slash-stripped `work/myrepo/src/...` root.
+    let mut abs_pp_roots = vec!["pkg.test_mod".to_owned()];
+    let mut abs_pp_unresolved = Vec::new();
+    expand_pyargs_roots_with_search_paths_for_platform(
+        &mut abs_pp_roots,
+        &mut abs_pp_unresolved,
+        &["/work/myrepo/src".to_owned()],
+        false,
+    );
+    assert_eq!(
+        abs_pp_unresolved,
+        vec![
+            "/work/myrepo/src/pkg/test_mod",
+            "/work/myrepo/src/pkg/test_mod.py"
+        ]
+    );
+    let mut abs_pp_cfg = PyrnConfig {
+        pytest_ignore: vec!["src/pkg".to_owned(), "docs_src".to_owned()],
+        pytest_addopts_roots: abs_pp_roots,
+        pytest_addopts_unresolved_roots: abs_pp_unresolved,
+        ..PyrnConfig::default()
+    };
+    assert!(!abs_pp_cfg.is_pytest_ignored_below_for_platform("docs_src/test_doc.py", None, false));
+    abs_pp_cfg.resolve_pytest_addopts_roots_lexically_for_platform("/work/myrepo", false);
+    assert!(abs_pp_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert!(!abs_pp_cfg.is_pytest_ignored_below_for_platform("src/pkg/test_mod.py", None, false));
+    assert!(abs_pp_cfg.is_pytest_ignored_below_for_platform("src/pkg/test_other.py", None, false));
+    assert!(abs_pp_cfg.is_pytest_ignored_below_for_platform("docs_src/test_doc.py", None, false));
+
+    // Windows drive-relative `C:src` + `--pyargs` stays unresolved (fails open).
+    let mut win_pp_roots = vec!["pkg.test_mod".to_owned()];
+    let mut win_pp_unresolved = Vec::new();
+    expand_pyargs_roots_with_search_paths_for_platform(
+        &mut win_pp_roots,
+        &mut win_pp_unresolved,
+        &["C:src".to_owned()],
+        true,
+    );
+    let mut win_pp_cfg = PyrnConfig {
+        pytest_ignore: vec!["src/pkg".to_owned()],
+        pytest_addopts_roots: win_pp_roots,
+        pytest_addopts_unresolved_roots: win_pp_unresolved,
+        ..PyrnConfig::default()
+    };
+    win_pp_cfg.resolve_pytest_addopts_roots_lexically_for_platform(r"C:\work\myrepo", true);
+    assert!(!win_pp_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert!(!win_pp_cfg.is_pytest_ignored_below_for_platform("src/pkg/test_mod.py", None, true));
+
+    // 4. Filesystem checks (`fs` feature): parent-glob `testpaths`, outside `testpaths`,
+    //    absolute `pythonpath` + `--pyargs`, trailing `..` over nonexistent segment via symlink/junction,
+    //    and non-UTF-8 canonical target on Unix.
+    #[cfg(feature = "fs")]
+    {
+        let td = tempfile::tempdir().expect("tempdir fs checks");
+        let repo = td.path().join("myrepo_alpha");
+        std::fs::create_dir_all(repo.join("tests/sub")).unwrap();
+        std::fs::create_dir_all(repo.join("src/pkg")).unwrap();
+        std::fs::create_dir_all(repo.join("docs_src")).unwrap();
+        let parent_posix = td.path().to_string_lossy().replace('\\', "/");
+        let repo_posix = repo.to_string_lossy().replace('\\', "/");
+
+        // Absolute parent-glob `testpaths` must fail open instead of classifying as `Outside`.
+        std::fs::write(
+            repo.join("pytest.ini"),
+            format!(
+                "[pytest]\ntestpaths = {parent_posix}/*alpha/tests\naddopts = --ignore=tests\n"
+            ),
+        )
+        .unwrap();
+        let glob_loaded = PyrnConfig::load_from_dir(&repo);
+        assert!(!glob_loaded.pytest_addopts_unresolved_roots.is_empty());
+        assert!(glob_loaded.pytest_resolved_testpaths.is_empty());
+        assert!(!glob_loaded.is_collection_ignored("tests/test_ok.py"));
+
+        // Provably outside `testpaths` is resolved and pruned.
+        let outside_dir = td.path().join("other_repo/tests");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_posix = outside_dir.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            repo.join("pytest.ini"),
+            format!("[pytest]\ntestpaths = {outside_posix}\naddopts = --ignore=tests\n"),
+        )
+        .unwrap();
+        let out_loaded = PyrnConfig::load_from_dir(&repo);
+        assert!(out_loaded.pytest_addopts_unresolved_roots.is_empty());
+        assert_eq!(out_loaded.pytest_resolved_testpaths, vec![outside_posix]);
+        assert!(out_loaded.is_collection_ignored("tests/test_ok.py"));
+
+        // Absolute `pythonpath = <repo>/src` + `--pyargs` resolves cleanly without slash-stripped clone.
+        std::fs::write(
+            repo.join("pytest.ini"),
+            format!(
+                "[pytest]\npythonpath = {repo_posix}/src\naddopts = --pyargs --ignore=src/pkg --ignore=docs_src pkg.test_mod\n"
+            ),
+        )
+        .unwrap();
+        let pp_loaded = PyrnConfig::load_from_dir(&repo);
+        assert!(pp_loaded.pytest_addopts_unresolved_roots.is_empty());
+        assert!(!pp_loaded.is_collection_ignored("src/pkg/test_mod.py"));
+        assert!(pp_loaded.is_collection_ignored("src/pkg/test_other.py"));
+        assert!(pp_loaded.is_collection_ignored("docs_src/test_doc.py"));
+        assert!(
+            !pp_loaded
+                .pytest_addopts_roots
+                .iter()
+                .any(|r| r.contains("myrepo_alpha")),
+            "unexpected slash-stripped root in {:?}",
+            pp_loaded.pytest_addopts_roots
+        );
+
+        // Trailing `..` over a nonexistent segment through a symlink (or NTFS junction on Windows).
+        let link = td.path().join("link_alias");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&repo, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&repo, &link).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&repo)
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if linked {
+            let link_posix = link.to_string_lossy().replace('\\', "/");
+            std::fs::write(
+                repo.join("pytest.ini"),
+                format!(
+                    "[pytest]\naddopts = --ignore=tests --ignore=docs_src '{link_posix}/tests/nonexistent/..'\n"
+                ),
+            )
+            .unwrap();
+            let link_loaded = PyrnConfig::load_from_dir(&repo);
+            assert!(link_loaded.pytest_addopts_unresolved_roots.is_empty());
+            assert_eq!(link_loaded.pytest_addopts_roots, vec!["tests"]);
+            assert!(!link_loaded.is_collection_ignored("tests/test_ok.py"));
+            assert!(link_loaded.is_collection_ignored("docs_src/test_doc.py"));
+
+            // `<link>/nonexistent/..` collapses to repo root -> does NOT exempt `tests/`.
+            std::fs::write(
+                repo.join("pytest.ini"),
+                format!("[pytest]\naddopts = --ignore=tests '{link_posix}/nonexistent/..'\n"),
+            )
+            .unwrap();
+            let link_root = PyrnConfig::load_from_dir(&repo);
+            assert!(link_root.pytest_addopts_roots.is_empty());
+            assert!(link_root.is_collection_ignored("tests/test_ok.py"));
+
+            let _ = std::fs::remove_dir(&link);
+        }
+
+        // UTF-8 symlink pointing to a non-UTF-8 canonical directory keeps roots unresolved (Unix).
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw_dir = td.path().join(OsStr::from_bytes(b"non_utf8_\xff_repo"));
+            if std::fs::create_dir_all(raw_dir.join("tests")).is_ok() {
+                let utf8_link = td.path().join("utf8_link");
+                if std::os::unix::fs::symlink(&raw_dir, &utf8_link).is_ok() {
+                    std::fs::write(
+                        utf8_link.join("pytest.ini"),
+                        b"[pytest]\naddopts = --ignore=tests /some/alias/tests\n",
+                    )
+                    .unwrap();
+                    let bad_loaded = PyrnConfig::load_from_dir(&utf8_link);
+                    assert_eq!(
+                        bad_loaded.pytest_addopts_unresolved_roots,
+                        vec!["/some/alias/tests"]
+                    );
+                    assert!(!bad_loaded.is_collection_ignored("tests/test_ok.py"));
+                    let _ = std::fs::remove_file(&utf8_link);
+                }
+            }
+        }
+    }
 }

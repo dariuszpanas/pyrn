@@ -893,6 +893,15 @@ impl DependencyGraph {
                         config.project.pytest_addopts_roots.push(root);
                     }
                 }
+                for root in detected_proj.pytest_addopts_unresolved_roots {
+                    if !config
+                        .project
+                        .pytest_addopts_unresolved_roots
+                        .contains(&root)
+                    {
+                        config.project.pytest_addopts_unresolved_roots.push(root);
+                    }
+                }
             }
             if config.project.exempt_dynamic_imports.is_empty() {
                 config.project.exempt_dynamic_imports = detected_proj.exempt_dynamic_imports;
@@ -914,6 +923,7 @@ impl DependencyGraph {
             }
             if config.project.testpaths == default_proj.testpaths {
                 config.project.testpaths = detected_proj.testpaths;
+                config.project.pytest_resolved_testpaths.clear();
             }
             if config.project.norecursedirs == default_proj.norecursedirs {
                 config.project.norecursedirs = detected_proj.norecursedirs;

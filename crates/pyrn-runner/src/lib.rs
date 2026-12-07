@@ -630,19 +630,25 @@ pub async fn execute_unified_run_with_env(
         .as_ref()
         .map_or(project_root.as_path(), EphemeralConfigDir::path);
 
+    let env_pythonpath = env_fp::env_get(&env_map, "PYTHONPATH");
     let addopts_overrides_pythonpath =
         discovery::detect_pytest_supports_addopts_pythonpath_override(
             &project_root,
             Some(run_cfg.python_exe.as_str()),
-            env_fp::env_get(&env_map, "PYTHONPATH"),
+            env_pythonpath,
             Some(&effective_interp_env),
         );
-    let effective_discovery = discovery::resolve_effective_discovery_for_root(
+    let effective_discovery = discovery::resolve_effective_discovery_for_project_and_config_root(
+        &project_root,
         discovery_cfg_root,
         &pyrn_cfg,
         run_cfg.config_file.as_deref(),
         &run_cfg.extra_pytest_args,
-        env_addopts,
+        discovery::EffectiveDiscoveryEnv {
+            addopts: env_addopts,
+            plugins: None,
+            pythonpath: env_pythonpath,
+        },
         addopts_overrides_pythonpath,
     );
     pyrn_cfg = effective_discovery.config.clone();

@@ -107,6 +107,21 @@ pub struct PyrnConfig {
     /// without replacing `testpaths` so unknown plugin option values stay fail-safe.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pytest_addopts_roots: Vec<String>,
+    /// Unresolved absolute or parent-escaping (`..`) positional targets (stripped of `::nodeid`)
+    /// from pytest `addopts`, `PYTEST_ADDOPTS`, or passthrough CLI args (for example `/repo/tests`
+    /// or `../repo/tests`). Resolved against the project directory by
+    /// [`Self::resolve_pytest_addopts_roots_in_dir`] (`load_from_dir` and `pyrn-runner` discovery);
+    /// while non-empty (e.g. rootless `TreeSource` planning or Windows drive-relative `C:rel`),
+    /// `pytest_ignore` / `pytest_ignore_globs` pruning fails open while `.pyrn.toml` `ignore`
+    /// stays active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_addopts_unresolved_roots: Vec<String>,
+    /// Absolute or parent-escaping (`..`) `testpaths` entries that have already been resolved
+    /// against a concrete project directory (either promoted into `pytest_addopts_roots` or
+    /// proved equal to repo root / outside the repository). Unresolved entries absent from this
+    /// list cause `pytest_ignore*` collection checks to fail open on rootless configs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_resolved_testpaths: Vec<String>,
     /// Repository-relative paths or glob patterns excluded from TIA impact triggering
     /// (edits or deletions matching these patterns never trigger tests or fail-closed fallbacks).
     #[serde(default)]
@@ -171,6 +186,8 @@ impl Default for PyrnConfig {
             pytest_ignore: Vec::new(),
             pytest_ignore_globs: Vec::new(),
             pytest_addopts_roots: Vec::new(),
+            pytest_addopts_unresolved_roots: Vec::new(),
+            pytest_resolved_testpaths: Vec::new(),
             tia_exclude: Vec::new(),
             exempt_dynamic_imports: Vec::new(),
             max_workers: None,
@@ -310,7 +327,9 @@ impl PyrnConfig {
     #[cfg(feature = "fs")]
     #[must_use]
     pub fn load_from_dir(root: &std::path::Path) -> Self {
-        Self::load_with_reader(|rel| std::fs::read_to_string(root.join(rel)).ok())
+        let mut cfg = Self::load_with_reader(|rel| std::fs::read_to_string(root.join(rel)).ok());
+        cfg.resolve_pytest_addopts_roots_in_dir(root);
+        cfg
     }
 
     /// Strict variant of [`Self::from_tree`] that fails loudly when `.pyrn.toml`, `pyrn.toml`,
@@ -402,7 +421,7 @@ impl PyrnConfig {
         F: FnMut(&str) -> Option<String>,
     {
         let mut cfg = Self::default();
-        let mut explicit_testpaths = false;
+        let mut pytest_meta = PytestConfigMeta::default();
 
         let pytest_toml = read("pytest.toml");
         let dot_pytest_toml = read(".pytest.toml");
@@ -415,34 +434,33 @@ impl PyrnConfig {
         // 1. Apply the single winning pytest configuration file in pytest's official precedence order.
         if let Some(ref text) = pytest_toml {
             cfg.pytest_config_source = Some("pytest.toml".to_string());
-            explicit_testpaths |= cfg.apply_pytest_toml_file(text);
+            pytest_meta = cfg.apply_pytest_toml_file(text);
         } else if let Some(ref text) = dot_pytest_toml {
             cfg.pytest_config_source = Some(".pytest.toml".to_string());
-            explicit_testpaths |= cfg.apply_pytest_toml_file(text);
+            pytest_meta = cfg.apply_pytest_toml_file(text);
         } else if let Some(ref text) = pytest_ini {
             cfg.pytest_config_source = Some("pytest.ini".to_string());
-            explicit_testpaths |= cfg.apply_pytest_ini_tracking(text, "pytest").1;
+            pytest_meta = cfg.apply_pytest_ini_tracking(text, "pytest").1;
         } else if let Some(ref text) = dot_pytest_ini {
             cfg.pytest_config_source = Some(".pytest.ini".to_string());
-            explicit_testpaths |= cfg.apply_pytest_ini_tracking(text, "pytest").1;
+            pytest_meta = cfg.apply_pytest_ini_tracking(text, "pytest").1;
         } else if let Some(ref text) = pyproject_toml
             && pyproject_has_pytest_config(text)
         {
             cfg.pytest_config_source = Some("pyproject.toml".to_string());
-            explicit_testpaths |= cfg.apply_pyproject_pytest_options_tracking(text);
+            pytest_meta = cfg.apply_pyproject_pytest_options_tracking(text);
         } else if let Some(ref text) = tox_ini
             && parse_ini_section(text, "pytest").is_some()
         {
-            let (_, set_tp) = cfg.apply_pytest_ini_tracking(text, "pytest");
+            pytest_meta = cfg.apply_pytest_ini_tracking(text, "pytest").1;
             cfg.pytest_config_source = Some("tox.ini".to_string());
-            explicit_testpaths |= set_tp;
         } else if let Some(ref text) = setup_cfg
             && parse_ini_section(text, "tool:pytest").is_some()
         {
-            let (_, set_tp) = cfg.apply_pytest_ini_tracking(text, "tool:pytest");
+            pytest_meta = cfg.apply_pytest_ini_tracking(text, "tool:pytest").1;
             cfg.pytest_config_source = Some("setup.cfg".to_string());
-            explicit_testpaths |= set_tp;
         }
+        let mut explicit_testpaths = pytest_meta.set_testpaths;
 
         // 2. Always apply `[tool.hatch.build.targets.wheel]`, `[tool.setuptools*]`,
         //    `[tool.poetry]`, and `[tool.pyrn]` from `pyproject.toml` without clobbering pytest
@@ -478,7 +496,84 @@ impl PyrnConfig {
             cfg.testpaths = vec![".".to_string()];
         }
 
+        // Expand `--pyargs` positional roots against all configured `pythonpath` / `source_roots`
+        // entries (preserving raw absolute/`..` `pythonpath` values in `unresolved_roots`), and
+        // record any absolute/`..`-escaping `testpaths` entries as unresolved until a concrete
+        // repository root is supplied.
+        let windows_paths = cfg!(windows);
+        if pytest_meta.addopts_pyargs {
+            cfg.expand_pyargs_roots_with_raw_pythonpath(
+                &pytest_meta.all_pythonpath(),
+                windows_paths,
+            );
+        }
+        cfg.record_unresolved_testpaths(windows_paths);
+
         cfg
+    }
+
+    fn record_unresolved_testpaths(&mut self, windows_paths: bool) {
+        for tp in &self.testpaths {
+            if !tp.is_empty()
+                && matches!(
+                    classify_pytest_rel_path(tp, windows_paths),
+                    NormalizedPytestPath::OutsideOrInvalid
+                )
+            {
+                push_dedup_pytest_entry(
+                    &mut self.pytest_addopts_unresolved_roots,
+                    tp.clone(),
+                    windows_paths,
+                );
+            }
+        }
+    }
+
+    fn expand_pyargs_roots_with_raw_pythonpath(
+        &mut self,
+        raw_pythonpath: &[String],
+        windows_paths: bool,
+    ) {
+        let mut search_paths = Vec::new();
+        for p in raw_pythonpath {
+            if !p.is_empty() && !search_paths.iter().any(|existing| existing == p) {
+                search_paths.push(p.clone());
+            }
+        }
+        let stripped_outside: Vec<String> = raw_pythonpath
+            .iter()
+            .filter(|raw| {
+                matches!(
+                    classify_pytest_rel_path(raw, windows_paths),
+                    NormalizedPytestPath::OutsideOrInvalid
+                )
+            })
+            .map(|raw| normalize_ignore_path(raw).trim_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for sr in &self.source_roots {
+            if !stripped_outside.iter().any(|o| o == sr)
+                && !search_paths.iter().any(|existing| existing == sr)
+            {
+                search_paths.push(sr.clone());
+            }
+        }
+        if self.pytest_addopts_roots.is_empty() && self.pytest_addopts_unresolved_roots.is_empty() {
+            expand_pyargs_candidates_with_search_paths_for_platform(
+                &self.testpaths,
+                &mut self.pytest_addopts_roots,
+                &mut self.pytest_addopts_unresolved_roots,
+                &search_paths,
+                windows_paths,
+            );
+        } else {
+            expand_pyargs_roots_with_search_paths_for_platform(
+                &mut self.pytest_addopts_roots,
+                &mut self.pytest_addopts_unresolved_roots,
+                &search_paths,
+                windows_paths,
+            );
+        }
     }
 
     fn push_source_root(&mut self, raw: &str) {
@@ -492,19 +587,28 @@ impl PyrnConfig {
     /// Parse `[pytest]` (for `pytest.ini` / `.pytest.ini` / `tox.ini`) or `[tool:pytest]`
     /// (for `setup.cfg`) from an INI string. Returns `true` if `section` was present.
     pub fn apply_pytest_ini(&mut self, text: &str, section: &str) -> bool {
-        self.apply_pytest_ini_tracking(text, section).0
+        let (present, meta) = self.apply_pytest_ini_tracking(text, section);
+        let windows_paths = cfg!(windows);
+        if meta.addopts_pyargs {
+            self.expand_pyargs_roots_with_raw_pythonpath(&meta.all_pythonpath(), windows_paths);
+        }
+        if meta.set_testpaths {
+            self.pytest_resolved_testpaths.clear();
+            self.record_unresolved_testpaths(windows_paths);
+        }
+        present
     }
 
-    fn apply_pytest_ini_tracking(&mut self, text: &str, section: &str) -> (bool, bool) {
+    fn apply_pytest_ini_tracking(&mut self, text: &str, section: &str) -> (bool, PytestConfigMeta) {
         let Some(entries) = parse_ini_section(text, section) else {
-            return (false, false);
+            return (false, PytestConfigMeta::default());
         };
-        let mut set_testpaths = false;
+        let mut meta = PytestConfigMeta::default();
         if let Some(raw) = entries.get("testpaths") {
             let v = split_ini_list(raw);
             if !v.is_empty() {
                 self.testpaths = v;
-                set_testpaths = true;
+                meta.set_testpaths = true;
             }
         }
         if let Some(raw) = entries.get("python_files") {
@@ -520,9 +624,11 @@ impl PyrnConfig {
             self.norecursedirs = split_ini_list(raw);
         }
         if let Some(raw) = entries.get("pythonpath") {
-            for p in split_ini_list(raw) {
-                self.push_source_root(&p);
+            let pp = split_ini_list(raw);
+            for p in &pp {
+                self.push_source_root(p);
             }
+            meta.raw_pythonpath = pp;
         }
         if let Some(raw) = entries.get("django_settings_module")
             && let Some(dsm) = clean_ini_scalar(raw)
@@ -537,26 +643,37 @@ impl PyrnConfig {
         }
         if let Some(raw) = entries.get("addopts") {
             let args = split_addopts_args(raw);
-            self.apply_addopts_args(&args);
+            let (pyargs, addopts_pp) = self.apply_addopts_args(&args);
+            meta.addopts_pyargs = pyargs;
+            meta.addopts_pythonpath = addopts_pp;
         }
-        (true, set_testpaths)
+        (true, meta)
     }
 
-    fn apply_addopts_args(&mut self, args: &[String]) {
+    fn apply_addopts_args(&mut self, args: &[String]) -> (bool, Vec<String>) {
         if let Some(dsm) = extract_django_settings_from_args(args) {
             self.django_settings_module = Some(dsm);
         }
-        let (ignores, ignore_globs, addopts_roots) = extract_addopts_ignore_rules(args);
-        self.pytest_ignore = ignores;
-        self.pytest_ignore_globs = ignore_globs;
-        self.pytest_addopts_roots = addopts_roots;
+        let parsed = parse_addopts_ignore_rules(args);
+        self.pytest_ignore = parsed.ignore;
+        self.pytest_ignore_globs = parsed.ignore_globs;
+        self.pytest_addopts_roots = parsed.roots;
+        self.pytest_addopts_unresolved_roots = parsed.unresolved_roots;
+        (
+            args_enable_pyargs(args),
+            extract_pythonpath_overrides_from_args(args),
+        )
     }
 
-    fn apply_pytest_toml_table(&mut self, tbl: &toml::Value, apply_addopts: bool) -> bool {
-        let mut set_testpaths = false;
+    fn apply_pytest_toml_table(
+        &mut self,
+        tbl: &toml::Value,
+        apply_addopts: bool,
+        meta: &mut PytestConfigMeta,
+    ) {
         if let Some(v) = extract_str_list(tbl.get("testpaths")) {
             self.testpaths = v;
-            set_testpaths = true;
+            meta.set_testpaths = true;
         }
         if let Some(v) = extract_str_list_allow_empty(tbl.get("python_files")) {
             self.python_files = v;
@@ -571,9 +688,10 @@ impl PyrnConfig {
             self.norecursedirs = v;
         }
         if let Some(v) = extract_str_list(tbl.get("pythonpath")) {
-            for p in v {
-                self.push_source_root(&p);
+            for p in &v {
+                self.push_source_root(p);
             }
+            meta.raw_pythonpath = v;
         }
         if let Some(map) = tbl.as_table() {
             let direct = map
@@ -616,39 +734,41 @@ impl PyrnConfig {
         }
         if apply_addopts && let Some(addopts_val) = tbl.get("addopts") {
             let args = extract_toml_addopts_args(addopts_val);
-            self.apply_addopts_args(&args);
+            let (pyargs, addopts_pp) = self.apply_addopts_args(&args);
+            meta.addopts_pyargs = pyargs;
+            meta.addopts_pythonpath = addopts_pp;
         }
-        set_testpaths
     }
 
-    fn apply_pytest_toml_file(&mut self, text: &str) -> bool {
+    fn apply_pytest_toml_file(&mut self, text: &str) -> PytestConfigMeta {
+        let mut meta = PytestConfigMeta::default();
         let Ok(val) = toml::from_str::<toml::Value>(text) else {
-            return false;
+            return meta;
         };
         if let Some(tbl) = val.get("pytest") {
-            return self.apply_pytest_toml_table(tbl, true);
+            self.apply_pytest_toml_table(tbl, true, &mut meta);
         }
-        false
+        meta
     }
 
-    fn apply_pyproject_pytest_options_tracking(&mut self, text: &str) -> bool {
+    fn apply_pyproject_pytest_options_tracking(&mut self, text: &str) -> PytestConfigMeta {
+        let mut meta = PytestConfigMeta::default();
         let Ok(val) = toml::from_str::<toml::Value>(text) else {
-            return false;
+            return meta;
         };
-        let mut set_testpaths = false;
         if let Some(pytest_tbl) = val.get("tool").and_then(|t| t.get("pytest")) {
             let native_has_keys = pytest_tbl
                 .as_table()
                 .is_some_and(|t| t.keys().any(|k| k != "ini_options"));
             let native_has_addopts = pytest_tbl.get("addopts").is_some();
             if let Some(ini) = pytest_tbl.get("ini_options") {
-                set_testpaths |= self.apply_pytest_toml_table(ini, !native_has_addopts);
+                self.apply_pytest_toml_table(ini, !native_has_addopts, &mut meta);
             }
             if native_has_keys {
-                set_testpaths |= self.apply_pytest_toml_table(pytest_tbl, true);
+                self.apply_pytest_toml_table(pytest_tbl, true, &mut meta);
             }
         }
-        set_testpaths
+        meta
     }
 
     fn apply_pyproject_non_pytest_tracking(&mut self, text: &str) -> bool {
@@ -1086,11 +1206,286 @@ impl PyrnConfig {
         self.is_pytest_ignored_below_for_platform(rel_path, explicit_root, cfg!(windows))
     }
 
+    /// Resolve any absolute or `..`-escaping targets in `self.pytest_addopts_unresolved_roots`
+    /// (and any absolute/`..`-escaping entries in `self.testpaths`) against `root` using both
+    /// lexical path normalization and `fs::canonicalize` (handling symlinks, junctions, and
+    /// Windows 8.3 short paths).
+    ///
+    /// In-repository targets are promoted into `self.pytest_addopts_roots`; targets equal to the
+    /// repository root or provably outside the repository are discarded; ambiguous or unreadable
+    /// targets (e.g. Windows drive-relative `C:rel` or `PermissionDenied` paths) remain in
+    /// `self.pytest_addopts_unresolved_roots` so `pytest_ignore*` pruning fails open.
+    #[cfg(feature = "fs")]
+    pub fn resolve_pytest_addopts_roots_in_dir(&mut self, root: &std::path::Path) {
+        let windows_paths = cfg!(windows);
+        self.pytest_resolved_testpaths.clear();
+        let outside_testpaths: Vec<String> = self
+            .testpaths
+            .iter()
+            .filter(|tp| {
+                !tp.is_empty()
+                    && matches!(
+                        classify_pytest_rel_path(tp, windows_paths),
+                        NormalizedPytestPath::OutsideOrInvalid
+                    )
+            })
+            .cloned()
+            .collect();
+        if self.pytest_addopts_unresolved_roots.is_empty() && outside_testpaths.is_empty() {
+            return;
+        }
+        let fail_open_testpaths = |dst: &mut Vec<String>, entries: Vec<String>| {
+            for tp in entries {
+                push_dedup_pytest_entry(dst, tp, windows_paths);
+            }
+        };
+        let root_abs = if root.is_absolute() {
+            root.to_path_buf()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(root)
+        } else {
+            fail_open_testpaths(&mut self.pytest_addopts_unresolved_roots, outside_testpaths);
+            return;
+        };
+        let Some(root_abs_str) = root_abs.to_str() else {
+            fail_open_testpaths(&mut self.pytest_addopts_unresolved_roots, outside_testpaths);
+            return;
+        };
+        let Some((root_abs_anchor, root_abs_segs)) =
+            parse_abs_path_for_platform(root_abs_str, windows_paths)
+        else {
+            fail_open_testpaths(&mut self.pytest_addopts_unresolved_roots, outside_testpaths);
+            return;
+        };
+        let root_canon = match std::fs::canonicalize(&root_abs) {
+            Ok(p) => Some(p),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => {
+                fail_open_testpaths(&mut self.pytest_addopts_unresolved_roots, outside_testpaths);
+                return;
+            }
+        };
+        let root_canon_info = match root_canon.as_deref() {
+            Some(p) => {
+                let Some(rc_str) = p.to_str() else {
+                    // UTF-8 symlink pointing to a non-UTF-8 canonical directory: keep targets
+                    // unresolved so ignore pruning fails open instead of skipping canonicalization.
+                    fail_open_testpaths(
+                        &mut self.pytest_addopts_unresolved_roots,
+                        outside_testpaths,
+                    );
+                    return;
+                };
+                let Some((rc_anchor, rc_segs)) = parse_abs_path_for_platform(rc_str, windows_paths)
+                else {
+                    fail_open_testpaths(
+                        &mut self.pytest_addopts_unresolved_roots,
+                        outside_testpaths,
+                    );
+                    return;
+                };
+                Some((rc_anchor, rc_segs, rc_str))
+            }
+            None => None,
+        };
+
+        let resolve_one = |raw: &str,
+                           roots: &mut Vec<String>,
+                           unresolved: &mut Vec<String>,
+                           keep_glob_unresolved: bool|
+         -> bool {
+            // Pytest expands `testpaths` with `glob.iglob`, including wildcards in parent
+            // directories outside the repo root (`<parent>/*<suffix>/tests`); fail open up front.
+            if keep_glob_unresolved && raw.contains(['*', '?', '[']) {
+                push_dedup_pytest_entry(unresolved, raw.to_owned(), windows_paths);
+                return false;
+            }
+            let Some((cand_anchor, cand_segs)) =
+                resolve_pytest_candidate_abs(raw, &root_abs_anchor, &root_abs_segs, windows_paths)
+            else {
+                push_dedup_pytest_entry(unresolved, raw.to_owned(), windows_paths);
+                return false;
+            };
+            let mut resolved = true;
+            let mut matched_in_repo = false;
+            if let ResolvedAddoptsRoot::InRepo(rel) = compare_abs_segments(
+                &cand_anchor,
+                &cand_segs,
+                &root_abs_anchor,
+                &root_abs_segs,
+                windows_paths,
+            ) {
+                matched_in_repo = true;
+                push_dedup_pytest_entry(roots, rel, windows_paths);
+            }
+            if let Some((ref rc_anchor, ref rc_segs, rc_str)) = root_canon_info {
+                // Check lexical resolution against `root_canon` (e.g. `root` was a symlink and
+                // `raw` already spelled the canonical path).
+                let canon_cand =
+                    resolve_pytest_candidate_abs(raw, rc_anchor, rc_segs, windows_paths);
+                match canon_cand {
+                    Some((ref cc_anchor, ref cc_segs)) => {
+                        if let ResolvedAddoptsRoot::InRepo(rel) = compare_abs_segments(
+                            cc_anchor,
+                            cc_segs,
+                            rc_anchor,
+                            rc_segs,
+                            windows_paths,
+                        ) {
+                            matched_in_repo = true;
+                            push_dedup_pytest_entry(roots, rel, windows_paths);
+                        }
+                    }
+                    None => {
+                        resolved = false;
+                        push_dedup_pytest_entry(unresolved, raw.to_owned(), windows_paths);
+                    }
+                }
+                // Check kernel `canonicalize` on the lexically collapsed candidate path (matching
+                // Python's lexical `os.path.abspath` for `nonexistent/..` and `symlink/..`, while
+                // resolving parent symlinks, junctions, and Windows 8.3 short names and anchoring
+                // single-slash rooted paths onto `root`'s drive).
+                let mut check_canon_path = |cand_path: &std::path::Path| -> bool {
+                    match canonicalize_nearest_existing(cand_path) {
+                        CanonPathOutcome::Resolved(cand_canon) => {
+                            if let Some(cand_str) = cand_canon.to_str() {
+                                match resolve_pytest_root_lexically(cand_str, rc_str, windows_paths)
+                                {
+                                    ResolvedAddoptsRoot::InRepo(rel) => {
+                                        push_dedup_pytest_entry(roots, rel, windows_paths);
+                                        return true;
+                                    }
+                                    ResolvedAddoptsRoot::Unresolved => {
+                                        resolved = false;
+                                        push_dedup_pytest_entry(
+                                            unresolved,
+                                            raw.to_owned(),
+                                            windows_paths,
+                                        );
+                                    }
+                                    ResolvedAddoptsRoot::RepoRoot
+                                    | ResolvedAddoptsRoot::Outside => {}
+                                }
+                            } else {
+                                resolved = false;
+                                push_dedup_pytest_entry(unresolved, raw.to_owned(), windows_paths);
+                            }
+                        }
+                        CanonPathOutcome::MissingRoot => {}
+                        CanonPathOutcome::Unresolved => {
+                            resolved = false;
+                            push_dedup_pytest_entry(unresolved, raw.to_owned(), windows_paths);
+                        }
+                    }
+                    false
+                };
+                let lex_path = lexical_abs_path_buf(&cand_anchor, &cand_segs, windows_paths);
+                matched_in_repo |= check_canon_path(&lex_path);
+                if let Some((ref cc_anchor, ref cc_segs)) = canon_cand
+                    && (cc_anchor != &cand_anchor || cc_segs != &cand_segs)
+                {
+                    let canon_lex_path = lexical_abs_path_buf(cc_anchor, cc_segs, windows_paths);
+                    matched_in_repo |= check_canon_path(&canon_lex_path);
+                }
+                if !matched_in_repo
+                    && windows_paths
+                    && (raw.starts_with(r"\\?\") || raw.starts_with("//?/"))
+                {
+                    check_canon_path(&root_abs.join(raw));
+                }
+            }
+            resolved
+        };
+
+        let pending = std::mem::take(&mut self.pytest_addopts_unresolved_roots);
+        let mut still_unresolved = Vec::new();
+        for raw in pending {
+            if contains_pytest_entry(&outside_testpaths, &raw, windows_paths) {
+                continue;
+            }
+            resolve_one(
+                &raw,
+                &mut self.pytest_addopts_roots,
+                &mut still_unresolved,
+                false,
+            );
+        }
+        for tp in outside_testpaths {
+            if resolve_one(
+                &tp,
+                &mut self.pytest_addopts_roots,
+                &mut still_unresolved,
+                true,
+            ) {
+                push_dedup_pytest_entry(&mut self.pytest_resolved_testpaths, tp, windows_paths);
+            }
+        }
+        self.pytest_addopts_unresolved_roots = still_unresolved;
+    }
+
+    /// Deterministic pure lexical variant of [`Self::resolve_pytest_addopts_roots_in_dir`] usable
+    /// without filesystem access (`--no-default-features`) and for dual-platform testing.
+    pub fn resolve_pytest_addopts_roots_lexically_for_platform(
+        &mut self,
+        root_str: &str,
+        windows_paths: bool,
+    ) {
+        self.pytest_resolved_testpaths.clear();
+        let outside_testpaths: Vec<String> = self
+            .testpaths
+            .iter()
+            .filter(|tp| {
+                !tp.is_empty()
+                    && matches!(
+                        classify_pytest_rel_path(tp, windows_paths),
+                        NormalizedPytestPath::OutsideOrInvalid
+                    )
+            })
+            .cloned()
+            .collect();
+        let pending = std::mem::take(&mut self.pytest_addopts_unresolved_roots);
+        let mut still_unresolved = Vec::new();
+        for raw in pending {
+            if contains_pytest_entry(&outside_testpaths, &raw, windows_paths) {
+                continue;
+            }
+            match resolve_pytest_root_lexically(&raw, root_str, windows_paths) {
+                ResolvedAddoptsRoot::InRepo(rel) => {
+                    push_dedup_pytest_entry(&mut self.pytest_addopts_roots, rel, windows_paths);
+                }
+                ResolvedAddoptsRoot::Unresolved => {
+                    push_dedup_pytest_entry(&mut still_unresolved, raw, windows_paths);
+                }
+                ResolvedAddoptsRoot::RepoRoot | ResolvedAddoptsRoot::Outside => {}
+            }
+        }
+        for tp in outside_testpaths {
+            if tp.contains(['*', '?', '[']) {
+                push_dedup_pytest_entry(&mut still_unresolved, tp, windows_paths);
+                continue;
+            }
+            match resolve_pytest_root_lexically(&tp, root_str, windows_paths) {
+                ResolvedAddoptsRoot::InRepo(rel) => {
+                    push_dedup_pytest_entry(&mut self.pytest_addopts_roots, rel, windows_paths);
+                    push_dedup_pytest_entry(&mut self.pytest_resolved_testpaths, tp, windows_paths);
+                }
+                ResolvedAddoptsRoot::RepoRoot | ResolvedAddoptsRoot::Outside => {
+                    push_dedup_pytest_entry(&mut self.pytest_resolved_testpaths, tp, windows_paths);
+                }
+                ResolvedAddoptsRoot::Unresolved => {
+                    push_dedup_pytest_entry(&mut still_unresolved, tp, windows_paths);
+                }
+            }
+        }
+        self.pytest_addopts_unresolved_roots = still_unresolved;
+    }
+
     /// Deterministic platform-parameterized variant of [`Self::is_pytest_ignored_below`].
     ///
     /// Considers both `explicit_root` and any positional initial collection targets recorded in
     /// `self.pytest_addopts_roots` (returning `false` if any matching root reaches `rel_path`
-    /// without hitting an ignored prefix).
+    /// without hitting an ignored prefix, or if `self.pytest_addopts_unresolved_roots` is
+    /// non-empty).
     #[must_use]
     pub fn is_pytest_ignored_below_for_platform(
         &self,
@@ -1098,7 +1493,9 @@ impl PyrnConfig {
         explicit_root: Option<&str>,
         windows_paths: bool,
     ) -> bool {
-        if self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty() {
+        if (self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty())
+            || !self.pytest_addopts_unresolved_roots.is_empty()
+        {
             return false;
         }
         let NormalizedPytestPath::Relative(norm) =
@@ -1108,8 +1505,20 @@ impl PyrnConfig {
         };
         let segments: Vec<&str> = norm.split('/').collect();
         let primary_ignored = match explicit_root {
+            Some(root)
+                if !root.is_empty()
+                    && matches!(
+                        classify_pytest_rel_path(root, windows_paths),
+                        NormalizedPytestPath::OutsideOrInvalid
+                    ) =>
+            {
+                if !contains_pytest_entry(&self.pytest_resolved_testpaths, root, windows_paths) {
+                    return false;
+                }
+                self.is_pytest_ignored_from_depth(&segments, 0, windows_paths)
+            }
             Some(root) => self
-                .is_pytest_ignored_for_root(&norm, &segments, root, windows_paths)
+                .is_pytest_ignored_for_root(&norm, &segments, root, windows_paths, false)
                 .unwrap_or_else(|| self.is_pytest_ignored_from_depth(&segments, 0, windows_paths)),
             None => self.is_pytest_ignored_from_depth(&segments, 0, windows_paths),
         };
@@ -1117,7 +1526,7 @@ impl PyrnConfig {
             return false;
         }
         for addopts_root in &self.pytest_addopts_roots {
-            if self.is_pytest_ignored_for_root(&norm, &segments, addopts_root, windows_paths)
+            if self.is_pytest_ignored_for_root(&norm, &segments, addopts_root, windows_paths, false)
                 == Some(false)
             {
                 return false;
@@ -1146,7 +1555,9 @@ impl PyrnConfig {
         explicit_root: Option<&str>,
         windows_paths: bool,
     ) -> bool {
-        if self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty() {
+        if (self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty())
+            || !self.pytest_addopts_unresolved_roots.is_empty()
+        {
             return false;
         }
         let NormalizedPytestPath::Relative(dir_norm) =
@@ -1196,7 +1607,9 @@ impl PyrnConfig {
         collection_roots: &[String],
         windows_paths: bool,
     ) -> bool {
-        if self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty() {
+        if (self.pytest_ignore.is_empty() && self.pytest_ignore_globs.is_empty())
+            || !self.pytest_addopts_unresolved_roots.is_empty()
+        {
             return false;
         }
         let NormalizedPytestPath::Relative(norm) =
@@ -1213,8 +1626,23 @@ impl PyrnConfig {
             }
         } else {
             for raw_root in collection_roots {
+                if !raw_root.is_empty()
+                    && matches!(
+                        classify_pytest_rel_path(raw_root, windows_paths),
+                        NormalizedPytestPath::OutsideOrInvalid
+                    )
+                {
+                    if !contains_pytest_entry(
+                        &self.pytest_resolved_testpaths,
+                        raw_root,
+                        windows_paths,
+                    ) {
+                        return false;
+                    }
+                    continue;
+                }
                 if let Some(ignored) =
-                    self.is_pytest_ignored_for_root(&norm, &segments, raw_root, windows_paths)
+                    self.is_pytest_ignored_for_root(&norm, &segments, raw_root, windows_paths, true)
                 {
                     matched_any_root = true;
                     if !ignored {
@@ -1225,7 +1653,7 @@ impl PyrnConfig {
         }
         for raw_root in &self.pytest_addopts_roots {
             if let Some(ignored) =
-                self.is_pytest_ignored_for_root(&norm, &segments, raw_root, windows_paths)
+                self.is_pytest_ignored_for_root(&norm, &segments, raw_root, windows_paths, false)
             {
                 matched_any_root = true;
                 if !ignored {
@@ -1245,6 +1673,7 @@ impl PyrnConfig {
         segments: &[&str],
         raw_root: &str,
         windows_paths: bool,
+        allow_glob: bool,
     ) -> Option<bool> {
         if raw_root.is_empty() {
             return Some(self.is_pytest_ignored_from_depth(segments, 0, windows_paths));
@@ -1277,6 +1706,23 @@ impl PyrnConfig {
                 } else if is_descendant {
                     let root_depth = root_norm.split('/').count();
                     Some(self.is_pytest_ignored_from_depth(segments, root_depth, windows_paths))
+                } else if allow_glob && root_norm.contains(['*', '?', '[']) {
+                    let mut prefix = String::new();
+                    let mut matched_glob = false;
+                    for (idx, seg) in segments.iter().enumerate() {
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(seg);
+                        if pytest_fnmatch(&root_norm, &prefix, windows_paths) {
+                            matched_glob = true;
+                            if !self.is_pytest_ignored_from_depth(segments, idx + 1, windows_paths)
+                            {
+                                return Some(false);
+                            }
+                        }
+                    }
+                    matched_glob.then_some(true)
                 } else {
                     None
                 }
@@ -2035,46 +2481,378 @@ fn pytest_fnmatch(pattern: &str, text: &str, windows_paths: bool) -> bool {
     pi == p.len()
 }
 
+enum ResolvedAddoptsRoot {
+    RepoRoot,
+    InRepo(String),
+    Outside,
+    Unresolved,
+}
+
+fn push_lexical_abs_segments(segs: &mut Vec<String>, rest: &str) {
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segs.pop();
+            continue;
+        }
+        segs.push(seg.to_owned());
+    }
+}
+
+fn is_windows_drive_relative_no_slash(norm_slashes: &str) -> bool {
+    let b = norm_slashes.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && b.get(2) != Some(&b'/')
+}
+
+fn parse_abs_path_for_platform(raw: &str, windows_paths: bool) -> Option<(String, Vec<String>)> {
+    if raw.is_empty() {
+        return None;
+    }
+    if !windows_paths {
+        let rest = raw.strip_prefix('/')?;
+        let mut segs = Vec::new();
+        push_lexical_abs_segments(&mut segs, rest);
+        return Some(("/".to_owned(), segs));
+    }
+    let norm = raw.replace('\\', "/");
+    let stripped = if let Some(unc) = norm
+        .strip_prefix("//?/UNC/")
+        .or_else(|| norm.strip_prefix("//?/unc/"))
+        .or_else(|| norm.strip_prefix("//./UNC/"))
+        .or_else(|| norm.strip_prefix("//./unc/"))
+    {
+        let mut parts = unc.split('/').filter(|s| !s.is_empty());
+        let server = parts.next()?.to_lowercase();
+        let share = parts.next()?.to_lowercase();
+        let mut segs = Vec::new();
+        for seg in parts {
+            if seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                segs.pop();
+                continue;
+            }
+            segs.push(seg.to_owned());
+        }
+        return Some((format!("//{server}/{share}"), segs));
+    } else if let Some(rest) = norm
+        .strip_prefix("//?/")
+        .or_else(|| norm.strip_prefix("//./"))
+    {
+        rest
+    } else {
+        norm.as_str()
+    };
+    if let Some(unc) = stripped.strip_prefix("//") {
+        let mut parts = unc.split('/').filter(|s| !s.is_empty());
+        let server = parts.next()?.to_lowercase();
+        let share = parts.next()?.to_lowercase();
+        let mut segs = Vec::new();
+        for seg in parts {
+            if seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                segs.pop();
+                continue;
+            }
+            segs.push(seg.to_owned());
+        }
+        return Some((format!("//{server}/{share}"), segs));
+    }
+    let b = stripped.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+        let drive = format!("{}:", (b[0] as char).to_ascii_lowercase());
+        let mut segs = Vec::new();
+        push_lexical_abs_segments(&mut segs, &stripped[3..]);
+        return Some((drive, segs));
+    }
+    None
+}
+
+#[derive(Default)]
+struct PytestConfigMeta {
+    set_testpaths: bool,
+    raw_pythonpath: Vec<String>,
+    addopts_pythonpath: Vec<String>,
+    addopts_pyargs: bool,
+}
+
+impl PytestConfigMeta {
+    fn all_pythonpath(&self) -> Vec<String> {
+        let mut out = self.raw_pythonpath.clone();
+        for p in &self.addopts_pythonpath {
+            if !out.iter().any(|existing| existing == p) {
+                out.push(p.clone());
+            }
+        }
+        out
+    }
+}
+
+fn resolve_pytest_candidate_abs(
+    raw: &str,
+    root_anchor: &str,
+    root_segs: &[String],
+    windows_paths: bool,
+) -> Option<(String, Vec<String>)> {
+    if windows_paths {
+        let norm = raw.replace('\\', "/");
+        if is_windows_drive_relative_no_slash(&norm) {
+            return None;
+        }
+        if let Some(parsed) = parse_abs_path_for_platform(&norm, true) {
+            Some(parsed)
+        } else if norm.starts_with('/') && !norm.starts_with("//") {
+            if root_anchor.starts_with("//") {
+                return None;
+            }
+            let mut segs = Vec::new();
+            push_lexical_abs_segments(&mut segs, &norm[1..]);
+            Some((root_anchor.to_owned(), segs))
+        } else if norm.starts_with("//") {
+            None
+        } else {
+            let mut segs = root_segs.to_vec();
+            push_lexical_abs_segments(&mut segs, &norm);
+            Some((root_anchor.to_owned(), segs))
+        }
+    } else if let Some(parsed) = parse_abs_path_for_platform(raw, false) {
+        Some(parsed)
+    } else {
+        let mut segs = root_segs.to_vec();
+        push_lexical_abs_segments(&mut segs, raw);
+        Some((root_anchor.to_owned(), segs))
+    }
+}
+
+fn compare_abs_segments(
+    cand_anchor: &str,
+    cand_segs: &[String],
+    root_anchor: &str,
+    root_segs: &[String],
+    windows_paths: bool,
+) -> ResolvedAddoptsRoot {
+    if cand_anchor != root_anchor || cand_segs.len() < root_segs.len() {
+        return ResolvedAddoptsRoot::Outside;
+    }
+    for (c, r) in cand_segs.iter().zip(root_segs.iter()) {
+        let eq = if windows_paths {
+            c.to_lowercase() == r.to_lowercase()
+        } else {
+            c == r
+        };
+        if !eq {
+            return ResolvedAddoptsRoot::Outside;
+        }
+    }
+    if cand_segs.len() == root_segs.len() {
+        ResolvedAddoptsRoot::RepoRoot
+    } else {
+        ResolvedAddoptsRoot::InRepo(cand_segs[root_segs.len()..].join("/"))
+    }
+}
+
+fn resolve_pytest_root_lexically(
+    raw: &str,
+    root_str: &str,
+    windows_paths: bool,
+) -> ResolvedAddoptsRoot {
+    let Some((root_anchor, root_segs)) = parse_abs_path_for_platform(root_str, windows_paths)
+    else {
+        return ResolvedAddoptsRoot::Unresolved;
+    };
+    let Some((cand_anchor, cand_segs)) =
+        resolve_pytest_candidate_abs(raw, &root_anchor, &root_segs, windows_paths)
+    else {
+        return ResolvedAddoptsRoot::Unresolved;
+    };
+    compare_abs_segments(
+        &cand_anchor,
+        &cand_segs,
+        &root_anchor,
+        &root_segs,
+        windows_paths,
+    )
+}
+
+#[cfg(feature = "fs")]
+fn lexical_abs_path_buf(anchor: &str, segs: &[String], windows_paths: bool) -> std::path::PathBuf {
+    if !windows_paths {
+        let mut p = std::path::PathBuf::from("/");
+        for seg in segs {
+            p.push(seg);
+        }
+        return p;
+    }
+    let mut s = if anchor.starts_with("//") {
+        let mut unc = anchor.replace('/', "\\");
+        unc.push('\\');
+        unc
+    } else {
+        format!("{anchor}\\")
+    };
+    for (idx, seg) in segs.iter().enumerate() {
+        if idx > 0 {
+            s.push('\\');
+        }
+        s.push_str(seg);
+    }
+    std::path::PathBuf::from(s)
+}
+
+#[cfg(feature = "fs")]
+enum CanonPathOutcome {
+    Resolved(std::path::PathBuf),
+    MissingRoot,
+    Unresolved,
+}
+
+#[cfg(feature = "fs")]
+fn canonicalize_nearest_existing(path: &std::path::Path) -> CanonPathOutcome {
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&cur) {
+            Ok(mut base) => {
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                return CanonPathOutcome::Resolved(base);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let Some(last) = cur.components().next_back() else {
+                    return CanonPathOutcome::MissingRoot;
+                };
+                match last {
+                    std::path::Component::Normal(name) => {
+                        tail.push(name.to_os_string());
+                    }
+                    std::path::Component::ParentDir => {
+                        tail.push(std::ffi::OsString::from(".."));
+                    }
+                    std::path::Component::CurDir => {}
+                    std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                        return CanonPathOutcome::MissingRoot;
+                    }
+                }
+                if !cur.pop() {
+                    return CanonPathOutcome::MissingRoot;
+                }
+            }
+            Err(_) => return CanonPathOutcome::Unresolved,
+        }
+    }
+}
+
+fn contains_pytest_entry(entries: &[String], item: &str, windows_paths: bool) -> bool {
+    if windows_paths {
+        let lc = item.to_lowercase();
+        entries.iter().any(|existing| existing.to_lowercase() == lc)
+    } else {
+        entries.iter().any(|existing| existing == item)
+    }
+}
+
+fn push_dedup_pytest_entry(dst: &mut Vec<String>, item: String, windows_paths: bool) {
+    if !contains_pytest_entry(dst, &item, windows_paths) {
+        dst.push(item);
+    }
+}
+
+fn is_pyargs_module_spec(base: &str) -> bool {
+    !base.is_empty()
+        && !base.starts_with('.')
+        && !base.starts_with('-')
+        && !base.contains('/')
+        && !base.contains('\\')
+        && !base.contains(['*', '?', '['])
+        && !base.ends_with(".py")
+        && base.split('.').all(|seg| !seg.is_empty())
+}
+
+fn join_raw_search_path(sp: &str, rel: &str, windows_paths: bool) -> String {
+    if sp.ends_with('/')
+        || (windows_paths
+            && (sp.ends_with('\\') || (sp.len() == 2 && is_windows_drive_relative_no_slash(sp))))
+    {
+        format!("{sp}{rel}")
+    } else {
+        format!("{sp}/{rel}")
+    }
+}
+
+/// Return `true` if `raw` classifies as a repository-relative (or repo-root) path under host
+/// platform pytest path rules (i.e. neither absolute nor parent-escaping).
+#[must_use]
+pub fn is_pytest_rel_path(raw: &str) -> bool {
+    !matches!(
+        classify_pytest_rel_path(raw, cfg!(windows)),
+        NormalizedPytestPath::OutsideOrInvalid
+    )
+}
+
 fn push_normalized_ignore(dst: &mut Vec<String>, raw: &str, windows_paths: bool) {
     if let NormalizedPytestPath::Relative(norm) = classify_pytest_rel_path(raw, windows_paths) {
-        let dup = if windows_paths {
-            let norm_lc = norm.to_lowercase();
-            dst.iter()
-                .any(|existing| existing.to_lowercase() == norm_lc)
-        } else {
-            dst.iter().any(|existing| existing == &norm)
-        };
-        if !dup {
-            dst.push(norm);
-        }
+        push_dedup_pytest_entry(dst, norm, windows_paths);
     }
 }
 
 fn push_normalized_addopts_root(
     dst: &mut Vec<String>,
+    unresolved: Option<&mut Vec<String>>,
     raw: &str,
     pyargs: bool,
     windows_paths: bool,
 ) {
     let base = raw.split_once("::").map_or(raw, |(path_part, _)| path_part);
-    push_normalized_ignore(dst, base, windows_paths);
-    if pyargs
-        && !base.is_empty()
-        && !base.starts_with('.')
-        && !base.contains('/')
-        && !base.contains('\\')
-        && !base.ends_with(".py")
-        && base.split('.').all(|seg| !seg.is_empty())
-    {
-        let as_path = if base.contains('.') {
-            let p = base.replace('.', "/");
-            push_normalized_ignore(dst, &p, windows_paths);
-            p
-        } else {
-            base.to_owned()
-        };
-        push_normalized_ignore(dst, &format!("{as_path}.py"), windows_paths);
+    if base.is_empty() {
+        return;
     }
+    match classify_pytest_rel_path(base, windows_paths) {
+        NormalizedPytestPath::Relative(norm) => {
+            push_dedup_pytest_entry(dst, norm, windows_paths);
+            if pyargs && is_pyargs_module_spec(base) {
+                let as_path = if base.contains('.') {
+                    let p = base.replace('.', "/");
+                    push_normalized_ignore(dst, &p, windows_paths);
+                    p
+                } else {
+                    base.to_owned()
+                };
+                push_normalized_ignore(dst, &format!("{as_path}.py"), windows_paths);
+            }
+        }
+        NormalizedPytestPath::RepoRoot => {}
+        NormalizedPytestPath::OutsideOrInvalid => {
+            if let Some(out) = unresolved {
+                push_dedup_pytest_entry(out, base.to_owned(), windows_paths);
+            }
+        }
+    }
+}
+
+/// Extracted `--ignore` / `--ignore-glob` filters and positional initial collection targets from
+/// pytest `addopts`, `PYTEST_ADDOPTS`, or CLI arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedAddoptsIgnoreRules {
+    /// Normalized repo-relative `--ignore` paths.
+    pub ignore: Vec<String>,
+    /// Normalized repo-relative `--ignore-glob` patterns.
+    pub ignore_globs: Vec<String>,
+    /// Normalized repo-relative positional initial collection roots.
+    pub roots: Vec<String>,
+    /// Raw (nodeid-stripped) absolute or parent-escaping (`..`) positional targets awaiting
+    /// resolution against a concrete repository directory.
+    pub unresolved_roots: Vec<String>,
 }
 
 /// Extract normalized, deduplicated `(--ignore, --ignore-glob)` values from pytest CLI / `addopts`
@@ -2095,19 +2873,15 @@ pub fn extract_ignores_from_args_for_platform(
     args: &[String],
     windows_paths: bool,
 ) -> (Vec<String>, Vec<String>) {
-    let (ignores, ignore_globs, _) = extract_addopts_ignore_rules_for_platform(args, windows_paths);
-    (ignores, ignore_globs)
+    let parsed = parse_addopts_ignore_rules_for_platform(args, windows_paths);
+    (parsed.ignore, parsed.ignore_globs)
 }
 
 /// Extract normalized, deduplicated `(--ignore, --ignore-glob, positional_roots)` from pytest
 /// `addopts` arguments using the host platform's path-separator and case-dedup rules.
 ///
-/// Positional targets include non-`-` tokens outside known core pytest option-value slots, all
-/// tokens after `--` (including `-`-prefixed paths such as `-dash`), nodeids stripped at `::`,
-/// and dotted module/package paths when `--pyargs` is present. Values following unknown plugin
-/// options are conservatively included as potential initial roots so ignore filtering fails safe
-/// (never drops eligible tests). Repo-root `.` targets are excluded because `.` does not exempt
-/// child directories in pytest.
+/// See [`parse_addopts_ignore_rules`] to also retrieve absolute or parent-escaping positional
+/// targets (`unresolved_roots`).
 #[must_use]
 pub fn extract_addopts_ignore_rules(args: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
     extract_addopts_ignore_rules_for_platform(args, cfg!(windows))
@@ -2119,8 +2893,30 @@ pub fn extract_addopts_ignore_rules_for_platform(
     args: &[String],
     windows_paths: bool,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut ignores = Vec::new();
-    let mut ignore_globs = Vec::new();
+    let parsed = parse_addopts_ignore_rules_for_platform(args, windows_paths);
+    (parsed.ignore, parsed.ignore_globs, parsed.roots)
+}
+
+/// Parse normalized `--ignore`, `--ignore-glob`, repo-relative positional roots, and unresolved
+/// absolute/`..`-escaping positional targets from pytest `addopts`, `PYTEST_ADDOPTS`, or CLI args.
+///
+/// Positional targets include non-`-` tokens outside known core pytest option-value slots, all
+/// tokens after `--` (including `-`-prefixed paths such as `-dash`), nodeids stripped at `::`,
+/// and single/dotted `--pyargs` module/package paths. Values following unknown plugin options are
+/// conservatively recorded as potential initial roots so ignore filtering fails safe. Repo-root
+/// `.` targets are excluded because `.` does not exempt child directories in pytest.
+#[must_use]
+pub fn parse_addopts_ignore_rules(args: &[String]) -> ParsedAddoptsIgnoreRules {
+    parse_addopts_ignore_rules_for_platform(args, cfg!(windows))
+}
+
+/// Deterministic platform-parameterized variant of [`parse_addopts_ignore_rules`].
+#[must_use]
+pub fn parse_addopts_ignore_rules_for_platform(
+    args: &[String],
+    windows_paths: bool,
+) -> ParsedAddoptsIgnoreRules {
+    let mut out = ParsedAddoptsIgnoreRules::default();
     let mut raw_roots: Vec<&str> = Vec::new();
     let mut pyargs = false;
     let mut i = 0usize;
@@ -2145,17 +2941,17 @@ pub fn extract_addopts_ignore_rules_for_platform(
             }
             if !next.starts_with('-') {
                 if arg == "--ignore" {
-                    push_normalized_ignore(&mut ignores, next, windows_paths);
+                    push_normalized_ignore(&mut out.ignore, next, windows_paths);
                 } else {
-                    push_normalized_ignore(&mut ignore_globs, next, windows_paths);
+                    push_normalized_ignore(&mut out.ignore_globs, next, windows_paths);
                 }
                 i += 2;
                 continue;
             }
         } else if let Some(raw) = arg.strip_prefix("--ignore=") {
-            push_normalized_ignore(&mut ignores, raw, windows_paths);
+            push_normalized_ignore(&mut out.ignore, raw, windows_paths);
         } else if let Some(raw) = arg.strip_prefix("--ignore-glob=") {
-            push_normalized_ignore(&mut ignore_globs, raw, windows_paths);
+            push_normalized_ignore(&mut out.ignore_globs, raw, windows_paths);
         } else if addopts_option_takes_separate_value(arg)
             && let Some(next) = args.get(i + 1)
         {
@@ -2170,11 +2966,16 @@ pub fn extract_addopts_ignore_rules_for_platform(
         }
         i += 1;
     }
-    let mut roots = Vec::new();
     for raw in raw_roots {
-        push_normalized_addopts_root(&mut roots, raw, pyargs, windows_paths);
+        push_normalized_addopts_root(
+            &mut out.roots,
+            Some(&mut out.unresolved_roots),
+            raw,
+            pyargs,
+            windows_paths,
+        );
     }
-    (ignores, ignore_globs, roots)
+    out
 }
 
 /// Return `true` if `args` contains a standalone `--pyargs` option before `--` (skipping values
@@ -2222,10 +3023,192 @@ pub fn expand_pyargs_roots(roots: &mut Vec<String>) {
 
 /// Deterministic platform-parameterized variant of [`expand_pyargs_roots`].
 pub fn expand_pyargs_roots_for_platform(roots: &mut Vec<String>, windows_paths: bool) {
+    let mut ignored_unresolved = Vec::new();
+    expand_pyargs_roots_with_search_paths_for_platform(
+        roots,
+        &mut ignored_unresolved,
+        &[],
+        windows_paths,
+    );
+}
+
+/// Expand already-extracted positional `roots` with `--pyargs` module/package candidate paths
+/// across both the repository root and each configured `search_paths` entry (`pythonpath`,
+/// `source_roots`, `PYTHONPATH`) using host-platform path rules.
+///
+/// Repo-relative search roots produce direct prefixed entries in `roots` (e.g. `src/pkg/mod` and
+/// `src/pkg/mod.py`); absolute or parent-escaping (`..`) search roots produce joined candidate
+/// paths in `unresolved` so rootless configs fail open and rooted configs resolve them against
+/// the project directory.
+pub fn expand_pyargs_roots_with_search_paths(
+    roots: &mut Vec<String>,
+    unresolved: &mut Vec<String>,
+    search_paths: &[String],
+) {
+    expand_pyargs_roots_with_search_paths_for_platform(
+        roots,
+        unresolved,
+        search_paths,
+        cfg!(windows),
+    );
+}
+
+fn expand_pyargs_spec_in_search_paths(
+    base: &str,
+    roots: &mut Vec<String>,
+    unresolved: &mut Vec<String>,
+    search_paths: &[String],
+    windows_paths: bool,
+) {
+    let as_path = if base.contains('.') {
+        base.replace('.', "/")
+    } else {
+        base.to_owned()
+    };
+    let as_file = format!("{as_path}.py");
+    for sp in search_paths {
+        let trimmed = sp.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match classify_pytest_rel_path(trimmed, windows_paths) {
+            NormalizedPytestPath::Relative(sp_norm) => {
+                push_normalized_ignore(roots, &format!("{sp_norm}/{as_path}"), windows_paths);
+                push_normalized_ignore(roots, &format!("{sp_norm}/{as_file}"), windows_paths);
+            }
+            NormalizedPytestPath::RepoRoot => {}
+            NormalizedPytestPath::OutsideOrInvalid => {
+                push_dedup_pytest_entry(
+                    unresolved,
+                    join_raw_search_path(trimmed, &as_path, windows_paths),
+                    windows_paths,
+                );
+                push_dedup_pytest_entry(
+                    unresolved,
+                    join_raw_search_path(trimmed, &as_file, windows_paths),
+                    windows_paths,
+                );
+            }
+        }
+    }
+}
+
+/// Deterministic platform-parameterized variant of [`expand_pyargs_roots_with_search_paths`].
+pub fn expand_pyargs_roots_with_search_paths_for_platform(
+    roots: &mut Vec<String>,
+    unresolved: &mut Vec<String>,
+    search_paths: &[String],
+    windows_paths: bool,
+) {
     let snapshot = roots.clone();
     for raw in snapshot {
-        push_normalized_addopts_root(roots, &raw, true, windows_paths);
+        push_normalized_addopts_root(roots, None, &raw, true, windows_paths);
+        let base = raw.split_once("::").map_or(raw.as_str(), |(p, _)| p);
+        if is_pyargs_module_spec(base) {
+            expand_pyargs_spec_in_search_paths(
+                base,
+                roots,
+                unresolved,
+                search_paths,
+                windows_paths,
+            );
+        }
     }
+}
+
+/// Expand dotted/single module-spec entries from `candidates` (such as configured `testpaths`
+/// when `--pyargs` is enabled with no positional arguments, matching pytest `Config._decide_args`)
+/// into `roots` and `unresolved` across the repository root and each `search_paths` entry.
+pub fn expand_pyargs_candidates_with_search_paths(
+    candidates: &[String],
+    roots: &mut Vec<String>,
+    unresolved: &mut Vec<String>,
+    search_paths: &[String],
+) {
+    expand_pyargs_candidates_with_search_paths_for_platform(
+        candidates,
+        roots,
+        unresolved,
+        search_paths,
+        cfg!(windows),
+    );
+}
+
+/// Deterministic platform-parameterized variant of [`expand_pyargs_candidates_with_search_paths`].
+pub fn expand_pyargs_candidates_with_search_paths_for_platform(
+    candidates: &[String],
+    roots: &mut Vec<String>,
+    unresolved: &mut Vec<String>,
+    search_paths: &[String],
+    windows_paths: bool,
+) {
+    for raw in candidates {
+        let base = raw.split_once("::").map_or(raw.as_str(), |(p, _)| p);
+        if !is_pyargs_module_spec(base) {
+            continue;
+        }
+        push_normalized_addopts_root(roots, None, raw, true, windows_paths);
+        expand_pyargs_spec_in_search_paths(base, roots, unresolved, search_paths, windows_paths);
+    }
+}
+
+fn parse_pythonpath_override_spec(spec: &str) -> Option<Vec<String>> {
+    let (key, val) = spec.split_once('=')?;
+    (key.trim() == "pythonpath").then(|| split_ini_list(val))
+}
+
+/// Extract the last `-o pythonpath=...` / `--override-ini=pythonpath=...` value list before `--`.
+#[must_use]
+pub fn extract_pythonpath_overrides_from_args(args: &[String]) -> Vec<String> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if (arg == "-o" || arg == "--override-ini")
+            && let Some(next) = args.get(i + 1)
+        {
+            if next == "--" {
+                break;
+            }
+            if let Some(pp) = parse_pythonpath_override_spec(next) {
+                found = Some(pp);
+            }
+            i += 2;
+            continue;
+        } else if let Some(spec) = arg.strip_prefix("--override-ini=")
+            && let Some(pp) = parse_pythonpath_override_spec(spec)
+        {
+            found = Some(pp);
+        } else if let Some(spec) = arg.strip_prefix("-o")
+            && !spec.is_empty()
+            && let Some(pp) = parse_pythonpath_override_spec(spec)
+        {
+            found = Some(pp);
+        } else if (arg == "--ignore" || arg == "--ignore-glob")
+            && let Some(next) = args.get(i + 1)
+        {
+            if next == "--" {
+                break;
+            }
+            if !next.starts_with('-') {
+                i += 2;
+                continue;
+            }
+        } else if addopts_option_takes_separate_value(arg)
+            && let Some(next) = args.get(i + 1)
+        {
+            if next == "--" {
+                break;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    found.unwrap_or_default()
 }
 
 fn matches_ignore_lists(rel_path: &str, ignore: &[String], ignore_globs: &[String]) -> bool {
