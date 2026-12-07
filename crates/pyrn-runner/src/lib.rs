@@ -18,6 +18,7 @@ pub mod diagnostics;
 pub mod discovery;
 pub mod env_fp;
 pub mod isolation;
+mod plugin_cache;
 pub mod progress;
 pub mod protocol;
 pub mod resources;

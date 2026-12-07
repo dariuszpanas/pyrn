@@ -13,12 +13,12 @@
 
 use crate::compute_runtime_env_fingerprint;
 use crate::discovery::{
-    DiscoveredFile, DiscoveryEnv, DiscoveryOptions, RepoFingerprint,
+    DiscoveredFile, DiscoveryEnv, DiscoveryEnvWithCache, DiscoveryOptions, RepoFingerprint,
     collect_configured_report_output_paths_with_env, collect_file_conftest_scopes,
     compute_migrations_hash, detect_pytest_supports_isolated_subdir_conftests,
-    diff_changed_test_files, discover_test_files_with_options_and_env, merge_explicit_allowlists,
-    normalize_ignore_entries, resolve_effective_discovery_for_root, resolve_targets,
-    scan_repo_fingerprint_excluding, to_rel_posix,
+    diff_changed_test_files, discover_test_files_with_config_root_and_cache,
+    merge_explicit_allowlists, normalize_ignore_entries, resolve_effective_discovery_for_root,
+    resolve_targets, scan_repo_fingerprint_excluding, to_rel_posix,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
@@ -1696,8 +1696,17 @@ async fn execute_daemon_run_locked(
         .as_ref()
         .map(|(fp, _)| fp.resolved_python_exe.to_string_lossy().into_owned())
         .unwrap_or_else(|| rt.spawn_spec.python_exe.clone());
-    let (discovered_files, resolved_targets) = discover_test_files_with_options_and_env(
+    let discovery_env = DiscoveryEnv {
+        addopts: effective_env_addopts,
+        plugins: effective_env_plugins,
+        disable_plugin_autoload: effective_disable_autoload,
+        pythonpath: effective_pythonpath,
+        python_exe: Some(effective_python_exe.as_str()),
+        env_map: Some(&effective_env_normalized),
+    };
+    let (discovered_files, resolved_targets) = discover_test_files_with_config_root_and_cache(
         &rt.cfg.project_root,
+        None,
         &params.paths,
         effective_markers.as_deref(),
         &effective_pyrn_cfg,
@@ -1706,13 +1715,11 @@ async fn execute_daemon_run_locked(
             extra_pytest_args: &effective_raw_extra_args,
             doctest_modules: false,
         },
-        &DiscoveryEnv {
-            addopts: effective_env_addopts,
-            plugins: effective_env_plugins,
-            disable_plugin_autoload: effective_disable_autoload,
-            pythonpath: effective_pythonpath,
-            python_exe: Some(effective_python_exe.as_str()),
-            env_map: Some(&effective_env_normalized),
+        &DiscoveryEnvWithCache {
+            env: &discovery_env,
+            cache_dir: rt.cfg.cache_dir.as_deref(),
+            disable_plugin_cache: false,
+            disable_shared_discovery_cache: false,
         },
     )?;
 

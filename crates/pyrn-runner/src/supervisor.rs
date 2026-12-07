@@ -9,9 +9,10 @@
 //! - Optional live NDJSON event streaming
 
 use crate::discovery::{
-    DiscoveredFile, DiscoveryEnv, DiscoveryOptions, collect_file_conftest_scopes,
-    compute_migrations_hash, detect_pytest_supports_isolated_subdir_conftests,
-    discover_test_files_with_config_root_and_env, merge_explicit_allowlists,
+    DiscoveredFile, DiscoveryEnv, DiscoveryEnvWithCache, DiscoveryOptions,
+    collect_file_conftest_scopes, compute_migrations_hash,
+    detect_pytest_supports_isolated_subdir_conftests,
+    discover_test_files_with_config_root_and_cache, merge_explicit_allowlists,
     normalize_ignore_entries,
 };
 use crate::isolation::{
@@ -1485,7 +1486,15 @@ async fn execute_cold_run_inner(
         crate::env_fp::env_get(&merged_env, "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
             .is_some_and(|v| !v.is_empty());
     let env_pythonpath = crate::env_fp::env_get(&merged_env, "PYTHONPATH").map(str::to_owned);
-    let (discovered_files, resolved_targets) = discover_test_files_with_config_root_and_env(
+    let discovery_env = DiscoveryEnv {
+        addopts: env_addopts.as_deref(),
+        plugins: env_plugins.as_deref(),
+        disable_plugin_autoload,
+        pythonpath: env_pythonpath.as_deref(),
+        python_exe: Some(effective_python_exe.as_str()),
+        env_map: Some(&merged_env),
+    };
+    let (discovered_files, resolved_targets) = discover_test_files_with_config_root_and_cache(
         &cfg.project_root,
         auth_base_cfg_dir,
         &cfg.targets,
@@ -1496,13 +1505,11 @@ async fn execute_cold_run_inner(
             extra_pytest_args: &cfg.extra_pytest_args,
             doctest_modules: false,
         },
-        &DiscoveryEnv {
-            addopts: env_addopts.as_deref(),
-            plugins: env_plugins.as_deref(),
-            disable_plugin_autoload,
-            pythonpath: env_pythonpath.as_deref(),
-            python_exe: Some(effective_python_exe.as_str()),
-            env_map: Some(&merged_env),
+        &DiscoveryEnvWithCache {
+            env: &discovery_env,
+            cache_dir: cfg.cache_dir.as_deref(),
+            disable_plugin_cache: false,
+            disable_shared_discovery_cache: false,
         },
     )?;
     let needs_sqlite_template = cfg.sqlite_template
