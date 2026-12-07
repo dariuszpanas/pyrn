@@ -2091,4 +2091,123 @@ def test_2_second_only(fx2):
         outcome(&m2, "::test_read_bytes_literal"),
         TestOutcome::Cached
     );
+
+    // 8. Deferred shared-fixture teardown (session/module `yield` and `addfinalizer` calling
+    //    `subprocess.run(..., check=True)` after setup) must NOT seed stale passing CAS hits for
+    //    any consuming test (including `test_1`), while a clean `yield` fixture stays cached.
+    let td_repo = tmp.path().join("td_repo");
+    let td_cache = tmp.path().join("td_cas");
+    fs::create_dir_all(td_repo.join("tests")).expect("mkdir td tests");
+    write_text(&td_repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    let gate_file = tmp.path().join("teardown_gate.txt");
+    write_text(&gate_file, "ok");
+    let gate_lit = gate_file.to_string_lossy().replace('\\', "/");
+    write_text(
+        &td_repo.join("tests/conftest.py"),
+        &format!(
+            concat!(
+                "import pytest, subprocess, sys\n",
+                "_CMD = [sys.executable, '-c', \"import pathlib, sys; sys.exit(0 if pathlib.Path('{gate}').read_text() == 'ok' else 1)\"]\n",
+                "@pytest.fixture(scope='session')\n",
+                "def sess_yield_subproc():\n",
+                "    yield 'ready'\n",
+                "    subprocess.run(_CMD, check=True)\n",
+                "@pytest.fixture(scope='module')\n",
+                "def mod_yield_subproc():\n",
+                "    yield 'ready'\n",
+                "    subprocess.run(_CMD, check=True)\n",
+                "@pytest.fixture(scope='session')\n",
+                "def sess_clean_yield():\n",
+                "    yield 'clean'\n",
+            ),
+            gate = gate_lit
+        ),
+    );
+    write_text(
+        &td_repo.join("tests/test_sess_td.py"),
+        "def test_s1(sess_yield_subproc):\n    assert sess_yield_subproc == 'ready'\ndef test_s2(sess_yield_subproc):\n    assert sess_yield_subproc == 'ready'\n",
+    );
+    write_text(
+        &td_repo.join("tests/test_mod_td.py"),
+        "def test_m1(mod_yield_subproc):\n    assert mod_yield_subproc == 'ready'\ndef test_m2(mod_yield_subproc):\n    assert mod_yield_subproc == 'ready'\n",
+    );
+    write_text(
+        &td_repo.join("tests/test_clean_td.py"),
+        "def test_clean_sess(sess_clean_yield):\n    assert sess_clean_yield == 'clean'\ndef test_gfv_clean(request):\n    assert request.getfixturevalue('sess_clean_yield') == 'clean'\n",
+    );
+    write_text(
+        &td_repo.join("tests/test_gfv_td.py"),
+        "def test_gfv_sess(request):\n    assert request.getfixturevalue('sess_yield_subproc') == 'ready'\n",
+    );
+    write_text(
+        &td_repo.join("tests/test_xunit_td.py"),
+        &format!(
+            concat!(
+                "import subprocess, sys\n",
+                "_CMD = [sys.executable, '-c', \"import pathlib, sys; sys.exit(0 if pathlib.Path('{gate}').read_text() == 'ok' else 1)\"]\n",
+                "def teardown_module():\n",
+                "    subprocess.run(_CMD, check=True)\n",
+                "def test_x1():\n",
+                "    assert True\n",
+                "def test_x2():\n",
+                "    assert True\n",
+            ),
+            gate = gate_lit
+        ),
+    );
+    let run_td = || {
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: td_repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(td_cache.clone()),
+                trace: true,
+                trace_granularity: "test".to_owned(),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        async move {
+            execute_unified_run_with_env(&opts, Some(&clean_env()))
+                .await
+                .expect("td run")
+        }
+    };
+    let td1 = run_td().await;
+    assert_eq!(td1.report.exit_code, 0, "{:?}", td1.report.results);
+    // Run 2 (external gate still ok): session & module yield subprocess fixtures (including
+    // via `request.getfixturevalue`) and `teardown_module` MUST NOT hit CAS; clean `yield` stays cached.
+    let td2 = run_td().await;
+    assert_eq!(td2.report.exit_code, 0, "{:?}", td2.report.results);
+    for suffix in [
+        "::test_s1",
+        "::test_s2",
+        "::test_m1",
+        "::test_m2",
+        "::test_gfv_sess",
+        "::test_x1",
+        "::test_x2",
+    ] {
+        assert_eq!(
+            outcome(&td2, suffix),
+            TestOutcome::Passed,
+            "{suffix} with deferred teardown subprocess must stay uncached"
+        );
+    }
+    assert_eq!(outcome(&td2, "::test_clean_sess"), TestOutcome::Cached);
+    assert_eq!(outcome(&td2, "::test_gfv_clean"), TestOutcome::Cached);
+    // Run 3: flip external teardown gate -> teardown subprocess fails (must not return exit 0!).
+    write_text(&gate_file, "fail");
+    let td3 = run_td().await;
+    assert_ne!(
+        td3.report.exit_code, 0,
+        "failing session/module teardown subprocess must surface non-zero exit code"
+    );
+    assert_eq!(outcome(&td3, "::test_clean_sess"), TestOutcome::Cached);
+    assert_eq!(outcome(&td3, "::test_gfv_clean"), TestOutcome::Cached);
 }

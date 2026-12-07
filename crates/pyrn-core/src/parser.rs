@@ -115,6 +115,11 @@ pub struct FixtureDef {
     pub referenced_names: BTreeSet<String>,
     pub is_db_conditional: bool,
     pub is_cache_reset_only: bool,
+    /// True when this fixture may execute deferred teardown logic after setup returns
+    /// (`yield` / `yield from`, `addfinalizer` / `add_cleanup`, non-readonly `request` usage,
+    /// `atexit` / `weakref.finalize`, or a non-fixture wrapper decorator).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_deferred_teardown: bool,
     pub local_import_targets: Vec<String>,
 }
 
@@ -145,6 +150,10 @@ pub struct ClassHierarchyInfo {
     pub usefixtures: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_tests: Vec<TestNode>,
+    /// True when the class directly or conditionally defines/binds an xunit/`unittest`
+    /// shared class lifecycle hook (`setup_class`/`teardown_class`/`setUpClass`/`tearDownClass`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_shared_class_hook: bool,
 }
 
 /// Discovered pytest test item (function or class method).
@@ -190,6 +199,10 @@ pub struct ParsedPyFile {
     pub fixtures: Vec<FixtureDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_symbols: Vec<String>,
+    /// True when the module directly or conditionally defines/binds/imports an xunit/`unittest`
+    /// shared module lifecycle hook (`setup_module`/`teardown_module`/`setUpModule`/`tearDownModule`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_shared_module_hook: bool,
     pub tests: Vec<TestNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<ClassHierarchyInfo>,
@@ -769,6 +782,10 @@ pub fn parse_python_file(
         uses_dynamic_file_exec: false,
         uses_unresolvable_asset_io: false,
         in_resolved_reflected_io_callee: false,
+        in_resolved_gfv_func: false,
+        current_fixture_params_out: None,
+        has_shared_module_hook: false,
+        current_class_has_shared_hook: false,
         in_type_annotation_or_check: false,
         uses_unresolvable_dynamic_import: false,
         dynamic_import_reasons: BTreeSet::new(),
@@ -1026,6 +1043,7 @@ pub fn parse_python_file(
         pytest_plugins: ctx.pytest_plugins,
         fixtures: ctx.fixtures,
         hook_symbols: ctx.hook_symbols.into_iter().collect(),
+        has_shared_module_hook: ctx.has_shared_module_hook,
         tests: ctx.tests,
         classes: ctx.classes,
         string_module_refs: ctx.string_module_refs.into_iter().collect(),
@@ -5929,6 +5947,7 @@ fn fallback_parsed(
         pytest_plugins: Vec::new(),
         fixtures: Vec::new(),
         hook_symbols: Vec::new(),
+        has_shared_module_hook: false,
         tests,
         classes: Vec::new(),
         string_module_refs: Vec::new(),
@@ -5980,6 +5999,65 @@ fn fallback_parsed(
         top_level_runtime_bound_names: BTreeSet::new(),
         module_bound_names: BTreeSet::new(),
         type_checking_imports: Vec::new(),
+    }
+}
+
+fn is_shared_module_hook_name(name: &str) -> bool {
+    matches!(
+        name,
+        "setup_module" | "teardown_module" | "setUpModule" | "tearDownModule"
+    )
+}
+
+fn is_shared_class_hook_name(name: &str) -> bool {
+    matches!(
+        name,
+        "setup_class" | "teardown_class" | "setUpClass" | "tearDownClass"
+    )
+}
+
+fn import_from_bound_names<'a>(
+    names: &'a [String],
+    aliases: &'a BTreeMap<String, Vec<String>>,
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for orig in names {
+        if let Some(bound) = aliases.get(orig)
+            && !bound.is_empty()
+        {
+            out.extend(bound.iter().map(String::as_str));
+        } else {
+            out.push(orig.as_str());
+        }
+    }
+    out
+}
+
+fn import_from_binds_any(
+    names: &[String],
+    aliases: &BTreeMap<String, Vec<String>>,
+    pred: fn(&str) -> bool,
+) -> bool {
+    import_from_bound_names(names, aliases)
+        .into_iter()
+        .any(pred)
+}
+
+fn collect_assign_target_names_rec<'a>(target: &'a Expr, out: &mut Vec<&'a str>) {
+    match target {
+        Expr::Name(n) => out.push(n.id.as_str()),
+        Expr::Tuple(t) => {
+            for elt in &t.elts {
+                collect_assign_target_names_rec(elt, out);
+            }
+        }
+        Expr::List(l) => {
+            for elt in &l.elts {
+                collect_assign_target_names_rec(elt, out);
+            }
+        }
+        Expr::Starred(s) => collect_assign_target_names_rec(&s.value, out),
+        _ => {}
     }
 }
 
@@ -6035,6 +6113,10 @@ struct ExtractCtx<'a> {
     uses_dynamic_file_exec: bool,
     uses_unresolvable_asset_io: bool,
     in_resolved_reflected_io_callee: bool,
+    in_resolved_gfv_func: bool,
+    current_fixture_params_out: Option<Vec<String>>,
+    has_shared_module_hook: bool,
+    current_class_has_shared_hook: bool,
     in_type_annotation_or_check: bool,
     uses_unresolvable_dynamic_import: bool,
     dynamic_import_reasons: BTreeSet<String>,
@@ -6595,6 +6677,14 @@ impl ExtractCtx<'_> {
                 let module = imp.module.as_ref().map(|m| m.to_string());
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 let aliases = extract_import_from_aliases(&imp.names);
+                if import_from_binds_any(&names, &aliases, is_shared_module_hook_name) {
+                    self.has_shared_module_hook = true;
+                    for bound in import_from_bound_names(&names, &aliases) {
+                        if is_shared_module_hook_name(bound) {
+                            self.hook_symbols.insert(bound.to_owned());
+                        }
+                    }
+                }
                 let is_wildcard = names.iter().any(|n| n == "*");
                 let level = imp.level as usize;
                 self.check_import_signals(module.as_deref(), &names);
@@ -6733,6 +6823,8 @@ impl ExtractCtx<'_> {
         // module is imported (`is_local = false`, `current_enclosing_symbol = None`). Only method
         // bodies execute lazily under `Some(c.name)`.
         let prev_in_class_body = std::mem::replace(&mut self.in_class_body, true);
+        let prev_class_shared_hook =
+            std::mem::replace(&mut self.current_class_has_shared_hook, false);
         let prev_mod_aliases = self.loader_module_aliases.clone();
         let prev_fn_aliases = self.loader_fn_aliases.clone();
         for body_stmt in &c.body {
@@ -6767,6 +6859,10 @@ impl ExtractCtx<'_> {
         }
         self.loader_module_aliases = prev_mod_aliases;
         self.loader_fn_aliases = prev_fn_aliases;
+        let has_shared_class_hook = std::mem::replace(
+            &mut self.current_class_has_shared_hook,
+            prev_class_shared_hook,
+        );
         self.in_class_body = prev_in_class_body;
         self.module_taint_reasons.extend(class_eager_taints);
         self.classes.push(ClassHierarchyInfo {
@@ -6779,6 +6875,7 @@ impl ExtractCtx<'_> {
             markers: class_markers,
             usefixtures: class_usefixtures,
             candidate_tests,
+            has_shared_class_hook,
         });
     }
 
@@ -6915,6 +7012,13 @@ impl ExtractCtx<'_> {
             &mut self.scoped_module_registry_attrs,
             collect_scoped_module_registry_attrs(args, body, allow_getattr, stack_may_be_inspect),
         );
+        let is_test_or_fixture = fixture_meta.is_some()
+            || (self.config.matches_test_function(name.as_str())
+                && self.config.matches_test_filename(&self.rel_path));
+        let prev_gfv_out = std::mem::replace(
+            &mut self.current_fixture_params_out,
+            is_test_or_fixture.then(Vec::new),
+        );
         for s in body {
             self.visit_stmt_deep(
                 s,
@@ -6925,6 +7029,15 @@ impl ExtractCtx<'_> {
                 Some(body_taint_sym.as_str()),
                 &mut body_taints,
             );
+        }
+        if let Some(gfv_params) =
+            std::mem::replace(&mut self.current_fixture_params_out, prev_gfv_out)
+        {
+            for gfv in gfv_params {
+                if !params.contains(&gfv) {
+                    params.push(gfv);
+                }
+            }
         }
         self.scoped_module_registry_attrs = prev_scoped_reg;
         self.loader_module_aliases = prev_mod_aliases;
@@ -6975,6 +7088,12 @@ impl ExtractCtx<'_> {
             let mut fx_refs = BTreeSet::new();
             collect_stmt_name_refs(full_stmt, &mut fx_refs);
             fx_refs.remove(name.as_str());
+            let has_deferred_teardown = fixture_stmt_has_deferred_teardown(
+                full_stmt,
+                &params,
+                self.provenance,
+                self.nested_rebindings,
+            );
             self.fixtures.push(FixtureDef {
                 name: explicit_name.unwrap_or_else(|| name.to_string()),
                 def_name: enclosing_sym.to_owned(),
@@ -6989,18 +7108,23 @@ impl ExtractCtx<'_> {
                 referenced_names: fx_refs,
                 is_db_conditional,
                 is_cache_reset_only,
+                has_deferred_teardown,
                 local_import_targets,
             });
             return;
         }
 
+        if class_name.is_some() && is_shared_class_hook_name(name.as_str()) {
+            self.current_class_has_shared_hook = true;
+        }
+        if class_name.is_none() && is_shared_module_hook_name(name.as_str()) {
+            self.has_shared_module_hook = true;
+        }
         if class_name.is_none()
             && (name.starts_with("pytest_")
                 || has_hookimpl
-                || matches!(
-                    name.as_str(),
-                    "setup_module" | "teardown_module" | "setup_function" | "teardown_function"
-                ))
+                || is_shared_module_hook_name(name.as_str())
+                || matches!(name.as_str(), "setup_function" | "teardown_function"))
         {
             self.hook_symbols.insert(name.to_string());
         }
@@ -7204,6 +7328,20 @@ impl ExtractCtx<'_> {
                 }
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
                 let aliases = extract_import_from_aliases(&imp.names);
+                if !is_local {
+                    if self.in_class_body {
+                        if import_from_binds_any(&names, &aliases, is_shared_class_hook_name) {
+                            self.current_class_has_shared_hook = true;
+                        }
+                    } else if import_from_binds_any(&names, &aliases, is_shared_module_hook_name) {
+                        self.has_shared_module_hook = true;
+                        for bound in import_from_bound_names(&names, &aliases) {
+                            if is_shared_module_hook_name(bound) {
+                                self.hook_symbols.insert(bound.to_owned());
+                            }
+                        }
+                    }
+                }
                 let is_wildcard = names.iter().any(|n| n == "*");
                 let level = imp.level as usize;
                 self.check_import_signals(module.as_deref(), &names);
@@ -7221,9 +7359,50 @@ impl ExtractCtx<'_> {
                 });
             }
             Stmt::FunctionDef(f) => {
+                let mut cond_fixture_meta: Option<(String, bool, Option<String>)> = None;
+                let mut cond_markers = Vec::new();
+                let mut cond_usefixtures = Vec::new();
+                let mut cond_header_taints = Vec::new();
                 for d in &f.decorator_list {
+                    if !is_local {
+                        extract_markers_from_expr(
+                            &d.expression,
+                            self.provenance,
+                            &mut cond_markers,
+                        );
+                        extract_usefixtures_from_expr(
+                            &d.expression,
+                            self.provenance,
+                            &mut cond_usefixtures,
+                        );
+                        if let Some(meta) = extract_fixture_decorator(
+                            &d.expression,
+                            self.provenance,
+                            self.nested_rebindings,
+                        ) {
+                            cond_fixture_meta = Some(meta);
+                        }
+                    }
                     self.current_reflect_range = Some(d.expression.range());
-                    self.visit_expr(&d.expression, taints);
+                    if cond_fixture_meta.is_some() || !is_local {
+                        let start_len = cond_header_taints.len();
+                        self.visit_expr(&d.expression, &mut cond_header_taints);
+                        for r in &cond_header_taints[start_len..] {
+                            if !taints.contains(r) {
+                                taints.push(r.clone());
+                            }
+                        }
+                    } else {
+                        self.visit_expr(&d.expression, taints);
+                    }
+                }
+                if !is_local && cond_fixture_meta.is_none() {
+                    if self.in_class_body && is_shared_class_hook_name(f.name.as_str()) {
+                        self.current_class_has_shared_hook = true;
+                    } else if !self.in_class_body && is_shared_module_hook_name(f.name.as_str()) {
+                        self.has_shared_module_hook = true;
+                        self.hook_symbols.insert(f.name.to_string());
+                    }
                 }
                 let body_enclosing = if is_local {
                     enclosing_symbol
@@ -7247,13 +7426,19 @@ impl ExtractCtx<'_> {
                         }
                     }
                 } else {
+                    let start_len = cond_header_taints.len();
                     self.visit_function_header_split(
                         &f.parameters,
                         f.returns.as_deref(),
                         f.type_params.as_deref(),
-                        taints,
+                        &mut cond_header_taints,
                         Some((split_sym, f.range(), &mut default_escape_taints)),
                     );
+                    for r in &cond_header_taints[start_len..] {
+                        if !taints.contains(r) {
+                            taints.push(r.clone());
+                        }
+                    }
                 }
                 self.current_reflect_range = None;
                 let fn_enclosing = if is_local {
@@ -7280,6 +7465,15 @@ impl ExtractCtx<'_> {
                 let prev_call_aliases = self.local_callable_aliases.clone();
                 let prev_refl_fns = self.reflective_returning_fns.clone();
                 self.prescan_local_reflective_returning_fns(&f.body);
+                let prev_import_len = self.imports.len();
+                let prev_explicit_refs: BTreeSet<String> = if cond_fixture_meta.is_some() {
+                    self.explicit_module_refs
+                        .iter()
+                        .map(|(s, _)| s.clone())
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
                 let allow_getattr = !is_local && self.can_use_unshadowed_scoped_getattr();
@@ -7309,6 +7503,10 @@ impl ExtractCtx<'_> {
                     local_fn_became_reflective =
                         self.reflective_returning_fns.contains(f.name.as_str());
                 } else {
+                    let prev_gfv_out = std::mem::replace(
+                        &mut self.current_fixture_params_out,
+                        cond_fixture_meta.is_some().then(Vec::new),
+                    );
                     let mut lazy_taints = default_escape_taints;
                     for s in &f.body {
                         self.visit_stmt_deep(
@@ -7320,6 +7518,104 @@ impl ExtractCtx<'_> {
                             fn_enclosing,
                             &mut lazy_taints,
                         );
+                    }
+                    let cond_gfv_params =
+                        std::mem::replace(&mut self.current_fixture_params_out, prev_gfv_out);
+                    if let Some((scope, autouse, explicit_name)) = cond_fixture_meta {
+                        let mut params = extract_param_names(&f.parameters);
+                        for uf in cond_usefixtures {
+                            if !params.contains(&uf) {
+                                params.push(uf);
+                            }
+                        }
+                        if let Some(gfv_params) = cond_gfv_params {
+                            for gfv in gfv_params {
+                                if !params.contains(&gfv) {
+                                    params.push(gfv);
+                                }
+                            }
+                        }
+                        let mut fn_taints = cond_header_taints;
+                        for r in &lazy_taints {
+                            if !fn_taints.contains(r) {
+                                fn_taints.push(r.clone());
+                            }
+                        }
+                        fn_taints.sort();
+                        fn_taints.dedup();
+                        cond_markers.sort();
+                        cond_markers.dedup();
+                        let mut local_import_targets = Vec::new();
+                        for imp in &self.imports[prev_import_len..] {
+                            let dots = ".".repeat(imp.level);
+                            if let Some(ref m) = imp.module {
+                                let base = format!("{dots}{m}");
+                                local_import_targets.push(base.clone());
+                                for n in &imp.names {
+                                    if n != "*" && !n.is_empty() {
+                                        local_import_targets.push(format!("{base}.{n}"));
+                                    }
+                                }
+                            } else {
+                                for n in &imp.names {
+                                    if n != "*" && !n.is_empty() {
+                                        local_import_targets.push(format!("{dots}{n}"));
+                                    }
+                                }
+                            }
+                        }
+                        for (sref, _) in &self.explicit_module_refs {
+                            if !prev_explicit_refs.contains(sref)
+                                && !local_import_targets.contains(sref)
+                            {
+                                local_import_targets.push(sref.clone());
+                            }
+                        }
+                        let mut fx_refs = BTreeSet::new();
+                        collect_stmt_name_refs(stmt, &mut fx_refs);
+                        fx_refs.remove(f.name.as_str());
+                        let fx_reg_name = explicit_name.as_deref().unwrap_or(f.name.as_str());
+                        let fx_cache_reset =
+                            self.is_conftest && is_cache_reset_fixture_body(&f.body);
+                        let fx_pure_guard = self.is_conftest
+                            && self
+                                .config
+                                .pure_autouse_guards
+                                .iter()
+                                .any(|g| g == f.name.as_str() || g == fx_reg_name);
+                        let fx_db_cond = self.is_conftest
+                            && autouse
+                            && (is_db_conditional_fixture_body(
+                                &f.body,
+                                &f.parameters,
+                                self.provenance,
+                            ) || fx_pure_guard);
+                        let has_deferred_teardown = fixture_stmt_has_deferred_teardown(
+                            stmt,
+                            &params,
+                            self.provenance,
+                            self.nested_rebindings,
+                        );
+                        self.fixtures.push(FixtureDef {
+                            name: explicit_name.unwrap_or_else(|| f.name.to_string()),
+                            def_name: split_sym.to_owned(),
+                            method_name: f.name.to_string(),
+                            class_name: self
+                                .in_class_body
+                                .then(|| body_target_symbol.map(ToOwned::to_owned))
+                                .flatten(),
+                            scope,
+                            autouse,
+                            params,
+                            markers: cond_markers,
+                            taint_reasons: fn_taints,
+                            uses_checkout_location: false,
+                            referenced_names: fx_refs,
+                            is_db_conditional: fx_db_cond,
+                            is_cache_reset_only: fx_cache_reset,
+                            has_deferred_teardown,
+                            local_import_targets,
+                        });
                     }
                     if !lazy_taints.is_empty() {
                         self.symbol_taint_reasons
@@ -7369,6 +7665,8 @@ impl ExtractCtx<'_> {
                     Some(body_target_symbol.unwrap_or(c.name.as_str()))
                 };
                 let prev_in_class_body = std::mem::replace(&mut self.in_class_body, true);
+                let prev_class_shared_hook =
+                    std::mem::replace(&mut self.current_class_has_shared_hook, false);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
                 let prev_scoped_reg = std::mem::take(&mut self.scoped_module_registry_attrs);
@@ -7386,6 +7684,7 @@ impl ExtractCtx<'_> {
                 self.scoped_module_registry_attrs = prev_scoped_reg;
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
+                self.current_class_has_shared_hook = prev_class_shared_hook;
                 self.in_class_body = prev_in_class_body;
             }
             Stmt::Return(r) => {
@@ -7478,6 +7777,9 @@ impl ExtractCtx<'_> {
                     return;
                 }
                 for t in &a.targets {
+                    if !is_local {
+                        self.record_shared_hook_target_binding(t);
+                    }
                     let is_name = matches!(t, Expr::Name(_));
                     if self.in_class_body || !is_local || !is_name {
                         self.push_escaped_module_expr_taint(&a.value, taints);
@@ -7506,6 +7808,9 @@ impl ExtractCtx<'_> {
                 let tracked_loader_alias = a.value.as_ref().is_some_and(|v| {
                     self.record_loader_assign(std::slice::from_ref(a.target.as_ref()), v, is_local)
                 });
+                if !is_local {
+                    self.record_shared_hook_target_binding(&a.target);
+                }
                 let is_name = matches!(a.target.as_ref(), Expr::Name(_));
                 if (self.in_class_body || !is_local || !is_name)
                     && let Some(v) = &a.value
@@ -7633,6 +7938,10 @@ impl ExtractCtx<'_> {
                         let saved_mod_esc_dyn = self.module_escaped_dyn_reflect;
                         let saved_sym_esc_dyn = self.symbol_escaped_dyn_reflect.clone();
                         let saved_invoked_ret_len = self.invoked_return_callees.len();
+                        let saved_fixtures_len = self.fixtures.len();
+                        let saved_hook_symbols = self.hook_symbols.clone();
+                        let saved_shared_mod_hook = self.has_shared_module_hook;
+                        let saved_class_shared_hook = self.current_class_has_shared_hook;
                         for s in body {
                             self.visit_stmt_deep(
                                 s,
@@ -7661,6 +7970,10 @@ impl ExtractCtx<'_> {
                         self.module_escaped_dyn_reflect = saved_mod_esc_dyn;
                         self.symbol_escaped_dyn_reflect = saved_sym_esc_dyn;
                         self.invoked_return_callees.truncate(saved_invoked_ret_len);
+                        self.fixtures.truncate(saved_fixtures_len);
+                        self.hook_symbols = saved_hook_symbols;
+                        self.has_shared_module_hook = saved_shared_mod_hook;
+                        self.current_class_has_shared_hook = saved_class_shared_hook;
                     } else {
                         for s in body {
                             self.visit_stmt_deep(
@@ -8730,10 +9043,31 @@ impl ExtractCtx<'_> {
                     || callee.ends_with(".assertLogs")
                     || callee == "assertNoLogs"
                     || callee.ends_with(".assertNoLogs");
+                let mut resolved_lit_gfv = false;
+                if let Expr::Attribute(a) = call.func.as_ref()
+                    && a.attr.as_str() == "getfixturevalue"
+                {
+                    if call_args.len() == 1
+                        && call_keywords.is_empty()
+                        && let Some(fx_lit) = expr_as_str(&call_args[0])
+                        && !fx_lit.is_empty()
+                        && let Some(ref mut out) = self.current_fixture_params_out
+                    {
+                        if !out.iter().any(|existing| existing == fx_lit) {
+                            out.push(fx_lit.to_owned());
+                        }
+                    } else {
+                        self.push_taint_unique(taints, "call:reflect.getfixturevalue".to_owned());
+                    }
+                    resolved_lit_gfv = true;
+                }
                 if canonical_loader_callee.is_none() && literal_getattr_attr.is_none() {
                     let prev_resolved = self.in_resolved_reflected_io_callee;
+                    let prev_resolved_gfv = self.in_resolved_gfv_func;
                     self.in_resolved_reflected_io_callee = resolved_reflected_io_callee;
+                    self.in_resolved_gfv_func = resolved_lit_gfv;
                     self.visit_callee_or_attr_base(&call.func, taints);
+                    self.in_resolved_gfv_func = prev_resolved_gfv;
                     self.in_resolved_reflected_io_callee = prev_resolved;
                 }
                 for (idx, arg) in call_args.iter().enumerate() {
@@ -8843,6 +9177,10 @@ impl ExtractCtx<'_> {
             | Expr::EllipsisLiteral(_)
             | Expr::IpyEscapeCommand(_) => {}
             Expr::Attribute(a) => {
+                let suppress_gfv = std::mem::replace(&mut self.in_resolved_gfv_func, false);
+                if a.attr.as_str() == "getfixturevalue" && !suppress_gfv {
+                    self.push_taint_unique(taints, "call:reflect.getfixturevalue".to_owned());
+                }
                 let builtin_reflection = is_reflection_builtin(a.attr.as_str())
                     && dotted_expr_name(&a.value)
                         .and_then(|name| self.resolve_loader_module(&name))
@@ -11779,6 +12117,23 @@ impl ExtractCtx<'_> {
         }
     }
 
+    fn record_shared_hook_target_binding(&mut self, target: &Expr) {
+        let mut names = Vec::new();
+        collect_assign_target_names_rec(target, &mut names);
+        if self.in_class_body {
+            if names.iter().any(|n| is_shared_class_hook_name(n)) {
+                self.current_class_has_shared_hook = true;
+            }
+        } else {
+            for n in names {
+                if is_shared_module_hook_name(n) {
+                    self.has_shared_module_hook = true;
+                    self.hook_symbols.insert(n.to_owned());
+                }
+            }
+        }
+    }
+
     fn record_current_reflect_span(&mut self) {
         let Some(sym) = self.current_enclosing_symbol.clone() else {
             return;
@@ -11876,6 +12231,9 @@ impl ExtractCtx<'_> {
             self.dynamic_import_reasons
                 .insert(format!("reflected_io:{attr_name}"));
             self.push_taint_unique(taints, "call:reflect.defaults".to_owned());
+        }
+        if attr_name == "getfixturevalue" {
+            self.push_taint_unique(taints, "call:reflect.getfixturevalue".to_owned());
         }
         if matches!(attr_name, "getfullargspec" | "getargspec" | "getcallargs")
             || (cand_bases
@@ -14486,17 +14844,24 @@ fn extract_fixture_decorator(
                 .iter()
                 .any(|a| matches!(a, Expr::Starred(_)));
             let mut explicit_name = None;
-            if let Some(s) = c.arguments.args.first().and_then(expr_as_str) {
-                scope = s.to_owned();
+            if let Some(first_arg) = c.arguments.args.first() {
+                if let Some(s) = expr_as_str(first_arg) {
+                    scope = s.to_owned();
+                } else {
+                    scope = "dynamic".to_owned();
+                }
             }
             for kw in &c.arguments.keywords {
                 let Some(ref arg) = kw.arg else {
                     autouse = true;
+                    scope = "dynamic".to_owned();
                     continue;
                 };
                 if arg.as_str() == "scope" {
                     if let Some(s) = expr_as_str(&kw.value) {
                         scope = s.to_owned();
+                    } else {
+                        scope = "dynamic".to_owned();
                     }
                 } else if arg.as_str() == "autouse" {
                     match &kw.value {
@@ -14514,6 +14879,152 @@ fn extract_fixture_decorator(
         }
         _ => None,
     }
+}
+
+fn fixture_stmt_has_deferred_teardown(
+    stmt: &Stmt,
+    params: &[String],
+    prov: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> bool {
+    use ruff_python_ast::visitor::{self, Visitor};
+
+    let Stmt::FunctionDef(func) = stmt else {
+        return true;
+    };
+    for dec in &func.decorator_list {
+        let is_fixture_dec = extract_fixture_decorator(&dec.expression, prov, rebindings).is_some();
+        let is_method_kind = matches!(
+            &dec.expression,
+            Expr::Name(n) if matches!(n.id.as_str(), "staticmethod" | "classmethod")
+        );
+        if !is_fixture_dec && !is_method_kind {
+            return true;
+        }
+    }
+
+    struct DeferredTeardownVisitor {
+        in_root_frame: bool,
+        check_request: bool,
+        check_pytestconfig: bool,
+        found: bool,
+    }
+
+    impl<'a> Visitor<'a> for DeferredTeardownVisitor {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found {
+                return;
+            }
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+                    let prev = self.in_root_frame;
+                    self.in_root_frame = false;
+                    visitor::walk_stmt(self, stmt);
+                    self.in_root_frame = prev;
+                }
+                Stmt::Import(imp) => {
+                    if imp.names.iter().any(|a| {
+                        a.name.as_str() == "atexit" || a.name.as_str().starts_with("atexit.")
+                    }) {
+                        self.found = true;
+                    }
+                }
+                Stmt::ImportFrom(imp) => {
+                    if imp.module.as_ref().is_some_and(|m| {
+                        m.as_str() == "atexit" || m.as_str().starts_with("atexit.")
+                    }) {
+                        self.found = true;
+                    }
+                }
+                _ => visitor::walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            match expr {
+                Expr::Yield(_) | Expr::YieldFrom(_) if self.in_root_frame => {
+                    self.found = true;
+                }
+                Expr::Lambda(_) => {
+                    let prev = self.in_root_frame;
+                    self.in_root_frame = false;
+                    visitor::walk_expr(self, expr);
+                    self.in_root_frame = prev;
+                }
+                Expr::Attribute(a) => {
+                    let attr = a.attr.as_str();
+                    if matches!(
+                        attr,
+                        "addfinalizer" | "add_cleanup" | "_cleanup" | "_setupstate" | "finalize"
+                    ) {
+                        self.found = true;
+                        return;
+                    }
+                    if self.check_request
+                        && matches!(unwrap_named_expr(&a.value), Expr::Name(n) if n.id.as_str() == "request")
+                        && matches!(
+                            attr,
+                            "param"
+                                | "param_index"
+                                | "fixturename"
+                                | "fixturenames"
+                                | "scope"
+                                | "fspath"
+                                | "path"
+                                | "keywords"
+                        )
+                    {
+                        return;
+                    }
+                    if self.check_pytestconfig
+                        && matches!(unwrap_named_expr(&a.value), Expr::Name(n) if n.id.as_str() == "pytestconfig")
+                        && matches!(
+                            attr,
+                            "getoption" | "getini" | "rootpath" | "rootdir" | "inipath" | "option"
+                        )
+                    {
+                        return;
+                    }
+                    visitor::walk_expr(self, expr);
+                }
+                Expr::StringLiteral(s) => {
+                    if matches!(
+                        s.value.to_str(),
+                        "addfinalizer" | "add_cleanup" | "_cleanup" | "_setupstate"
+                    ) {
+                        self.found = true;
+                    }
+                }
+                Expr::Name(n) => {
+                    let id = n.id.as_str();
+                    if id == "atexit"
+                        || (self.check_request && id == "request")
+                        || (self.check_pytestconfig && id == "pytestconfig")
+                    {
+                        self.found = true;
+                    }
+                }
+                _ => visitor::walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut v = DeferredTeardownVisitor {
+        in_root_frame: true,
+        check_request: params.iter().any(|p| p == "request"),
+        check_pytestconfig: params.iter().any(|p| p == "pytestconfig"),
+        found: false,
+    };
+    for s in &func.body {
+        v.visit_stmt(s);
+        if v.found {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_string_literals(expr: &Expr, out: &mut Vec<String>) {
