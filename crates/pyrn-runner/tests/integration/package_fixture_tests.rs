@@ -1931,6 +1931,61 @@ def pytest_configure(config) -> None:
     _rebind()
 "#,
     );
+    write_repo_file(
+        repo,
+        "plugs/inspect_alias_helper.py",
+        r#"import inspect as ins
+
+gm_alias = ins.getmodule
+ga_alias = getattr
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/inspect_stack_helper.py",
+        r#"import inspect as ins
+
+def _inner_stack(m):
+    return m.stack()
+
+def grab_stack():
+    return _inner_stack(ins)
+
+def call_getmodule(fn):
+    return ins.getmodule(fn)
+
+def clean_helper():
+    return 7
+"#,
+    );
+    write_repo_file(
+        repo,
+        "plugs/builtins_ga_helper.py",
+        "from builtins import getattr as ga\n\ndef clean_fn():\n    return 1\n",
+    );
+    write_repo_file(
+        repo,
+        "plugs/patch_helper.py",
+        r#"from pytest import MonkeyPatch as MP
+from unittest import mock as um
+from unittest.mock import patch as upatch
+
+def install_mp(target, val):
+    MP().setattr(target, val, raising=False)
+
+def install_patch(target, val):
+    upatch(target, val, create=True).start()
+
+def _inner_patch(m, target, val):
+    m.patch(target, val, create=True).start()
+
+def install_split_mock_patch(target, val):
+    _inner_patch(um, target, val)
+
+def clean_fn():
+    return 9
+"#,
+    );
 
     let parallel_cases: &[(&str, &str)] = &[
         (
@@ -2049,6 +2104,58 @@ def pytest_configure(config):
         (
             "pm_get_plugin_if_cmp_and_fstring_is_none",
             "import pytest\nfrom builtins import bool\n_K: pytest.StashKey[bool] = pytest.StashKey()\n\ndef pytest_configure(config):\n    a = 1\n    if isinstance(a, bool) or (a == 1 and config.pluginmanager.get_plugin('cov')):\n        pass\n    _ = bool(config.pluginmanager.get_plugin('cov'))\n    _ = f\"{config.pluginmanager.get_plugin('cov') is not None}\"\n",
+        ),
+        (
+            "inspect_benign_getsource_signature_getmodulename",
+            "import inspect\n\ndef _sample():\n    return 1\n\ndef pytest_configure(config):\n    _ = inspect.getsource(_sample)\n    _ = inspect.signature(_sample)\n    _ = inspect.isfunction(_sample)\n    _ = inspect.getmodulename(__file__)\n",
+        ),
+        (
+            "from_inspect_signature_benign",
+            "from inspect import signature\n\ndef pytest_configure(config):\n    _ = signature(pytest_configure)\n",
+        ),
+        (
+            "non_inspect_stack_trace_reload_resolve",
+            "from pathlib import Path\n\nclass _Obj:\n    def stack(self): return 1\n    def trace(self, msg): return msg\n    def reload(self): return 1\n\ndef pytest_configure(config):\n    o = _Obj()\n    o.stack()\n    o.trace('ok')\n    o.reload()\n    _ = Path('.').resolve()\n",
+        ),
+        (
+            "importlib_util_find_spec",
+            "import importlib.util\n\ndef pytest_configure(config):\n    _ = importlib.util.find_spec('json')\n",
+        ),
+        (
+            "sys_modules_membership_and_benign_getattr",
+            "import sys\n\ndef pytest_configure(config):\n    if 'django' in sys.modules or 'flask' not in sys.modules:\n        pass\n    for k in sys.modules:\n        _ = k\n    _ = getattr(config.option, 'verbose', 0)\n    _ = getattr(pytest_configure, '__name__', '')\n",
+        ),
+        (
+            "sys_modules_get_pure_presence_variants",
+            "import sys\n\ndef pytest_configure(config):\n    present = sys.modules.get('django') is not None\n    if not sys.modules.get('flask'):\n        _ = present\n",
+        ),
+        (
+            "clean_symbol_from_inspect_helper",
+            "from plugs.inspect_stack_helper import clean_helper\n\ndef pytest_configure(config):\n    assert clean_helper() == 7\n",
+        ),
+        (
+            "clean_symbol_from_builtins_ga_helper",
+            "from plugs.builtins_ga_helper import clean_fn\n\ndef pytest_configure(config):\n    assert clean_fn() == 1\n",
+        ),
+        (
+            "clean_symbol_from_patch_helper",
+            "from plugs.patch_helper import clean_fn\n\ndef pytest_configure(config):\n    assert clean_fn() == 9\n",
+        ),
+        (
+            "fixture_only_monkeypatch_setattr_and_context",
+            "import pytest\nfrom pytest import MonkeyPatch\n\ndef pytest_configure(config):\n    config.addinivalue_line('markers', 'unit: unit')\n\n@pytest.fixture\ndef _fx_mp(monkeypatch):\n    monkeypatch.setattr('os.name', 'posix')\n\n@pytest.fixture\ndef _fx_ctx():\n    with MonkeyPatch.context() as mp:\n        mp.setattr('os.name', 'posix')\n        yield\n",
+        ),
+        (
+            "fixture_only_unittest_mock_patch",
+            "import pytest\nimport unittest.mock as um\nfrom unittest.mock import patch\n\ndef pytest_configure(config):\n    config.addinivalue_line('markers', 'unit: unit')\n\n@pytest.fixture\ndef _fx_patch():\n    with patch('os.getcwd', return_value='/'):\n        with um.patch.dict({}, {'k': 'v'}):\n            yield\n",
+        ),
+        (
+            "unittest_mock_magicmock_without_patch",
+            "from unittest import mock\nfrom unittest.mock import MagicMock\n\ndef pytest_configure(config):\n    _ = MagicMock()\n    _ = mock.MagicMock()\n",
+        ),
+        (
+            "non_mock_client_patch_method",
+            "class _Client:\n    def patch(self, path):\n        return path\n\ndef pytest_configure(config):\n    _Client().patch('/items')\n",
         ),
     ];
 
@@ -2484,6 +2591,522 @@ def pytest_configure(config):
         (
             "sys_modules_values_loop_write",
             "import sys\n\ndef pytest_configure(config):\n    for m in sys.modules.values():\n        m.resource = object()\n",
+        ),
+        (
+            "inspect_getmodule_direct",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect.getmodule(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getmodule_aliased_module",
+            "import inspect as ins\n\ndef pytest_configure(config):\n    ins.getmodule(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getmodule_spaced_dot",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect . getmodule(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getmodule_from_import_alias",
+            "from inspect import getmodule as gm\n\ndef pytest_configure(config):\n    gm(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getmodule_post_def_import",
+            "def _h():\n    gm(pytest_configure).resource = object()\n\nfrom inspect import getmodule as gm\n\ndef pytest_configure(config):\n    _h()\n",
+        ),
+        (
+            "inspect_getmodule_indirect_alias",
+            "import inspect as ins\n\ndef pytest_configure(config):\n    f = ins.getmodule\n    f(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getmodule_fstring",
+            "import inspect\n\ndef pytest_configure(config):\n    _ = f\"{inspect.getmodule(pytest_configure).__setattr__('resource', object())}\"\n",
+        ),
+        (
+            "inspect_getmodule_tstring",
+            "import inspect\n\ndef pytest_configure(config):\n    _ = t\"{inspect.getmodule(pytest_configure)}\"\n",
+        ),
+        (
+            "inspect_getmodule_local_helper",
+            "import inspect\n\ndef _h():\n    inspect.getmodule(_h).resource = object()\n\ndef pytest_configure(config):\n    _h()\n",
+        ),
+        (
+            "inspect_getmodule_local_import",
+            "def pytest_configure(config):\n    from inspect import getmodule as gm\n    gm(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getmodule_module_level",
+            "import inspect\n\ndef pytest_configure(config):\n    pass\n\ninspect.getmodule(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getmodule_from_helper_mod_alias",
+            "from plugs.inspect_alias_helper import gm_alias\n\ndef pytest_configure(config):\n    gm_alias(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getattr_from_helper_mod_alias",
+            "from plugs.inspect_alias_helper import ga_alias\n\ndef pytest_configure(config):\n    ga_alias(pytest_configure, '__globals__')['resource'] = object()\n",
+        ),
+        (
+            "inspect_getmodule_from_helper_mod_fn",
+            "from plugs.inspect_stack_helper import call_getmodule\n\ndef pytest_configure(config):\n    call_getmodule(pytest_configure).resource = object()\n",
+        ),
+        (
+            "builtins_getattr_from_helper_mod_import",
+            "from plugs.builtins_ga_helper import ga\n\ndef pytest_configure(config):\n    ga(pytest_configure, '__globals__')['resource'] = object()\n",
+        ),
+        (
+            "inspect_stack_from_helper_mod_split_dfs",
+            "from plugs.inspect_stack_helper import grab_stack\n\ndef pytest_configure(config):\n    grab_stack()\n",
+        ),
+        (
+            "inspect_getmodule_comment_apostrophe",
+            "import inspect\n\ndef pytest_configure(config):\n    (\n        # don't hide the next line\n        inspect.getmodule(pytest_configure)\n    ).resource = object()\n",
+        ),
+        (
+            "inspect_getmodule_triple_quote_odd_quote",
+            "import inspect\n\ndef pytest_configure(config):\n    _ = \"\"\"odd \" quote\"\"\"; inspect.getmodule(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getattr_literal",
+            "import inspect as ins\n\ndef pytest_configure(config):\n    getattr(ins, 'getmodule')(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getattr_concat_literal",
+            "import inspect as ins\n\ndef pytest_configure(config):\n    getattr(ins, 'get' 'module')(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getattr_dynamic_key",
+            "import inspect as ins\n\ndef pytest_configure(config):\n    k = 'get' + 'module'\n    getattr(ins, k)(pytest_configure).resource = object()\n",
+        ),
+        (
+            "inspect_getattr_bare_alias",
+            "import inspect as ins\n\ndef pytest_configure(config):\n    g = getattr\n    g(ins, 'getmodule')(pytest_configure).resource = object()\n",
+        ),
+        (
+            "fn_getattr_dunder_globals",
+            "def pytest_configure(config):\n    getattr(pytest_configure, '__globals__')['resource'] = object()\n",
+        ),
+        (
+            "inspect_currentframe",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect.currentframe()\n",
+        ),
+        (
+            "inspect_stack_direct",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect.stack()\n",
+        ),
+        (
+            "inspect_stack_aliased",
+            "import inspect as ins\n\ndef pytest_configure(config):\n    ins.stack()\n",
+        ),
+        (
+            "inspect_stack_post_def_alias",
+            "def _h():\n    ins.stack()\n\nimport inspect as ins\n\ndef pytest_configure(config):\n    _h()\n",
+        ),
+        (
+            "inspect_stack_local_alias",
+            "def pytest_configure(config):\n    import inspect as ins\n    ins.stack()\n",
+        ),
+        (
+            "inspect_stack_split_helper",
+            "import inspect as ins\n\ndef _inner(m):\n    return m.stack()\n\ndef pytest_configure(config):\n    _inner(ins)\n",
+        ),
+        (
+            "inspect_trace_aliased",
+            "import inspect as ins\n\ndef pytest_configure(config):\n    ins.trace()\n",
+        ),
+        (
+            "inspect_getouterframes",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect.getouterframes(None)\n",
+        ),
+        (
+            "inspect_getinnerframes",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect.getinnerframes(None)\n",
+        ),
+        (
+            "inspect_getmembers",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect.getmembers(pytest_configure)\n",
+        ),
+        (
+            "inspect_getmembers_static",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect.getmembers_static(pytest_configure)\n",
+        ),
+        (
+            "inspect_getattr_static",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect.getattr_static(pytest_configure, '__globals__')\n",
+        ),
+        (
+            "inspect_getclosurevars",
+            "import inspect\n\ndef pytest_configure(config):\n    inspect.getclosurevars(pytest_configure)\n",
+        ),
+        (
+            "inspect_wildcard_import",
+            "from inspect import *\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "sys_getframe",
+            "import sys\n\ndef pytest_configure(config):\n    sys._getframe(0)\n",
+        ),
+        (
+            "sys_current_frames",
+            "import sys\n\ndef pytest_configure(config):\n    sys._current_frames()\n",
+        ),
+        (
+            "sys_current_exceptions",
+            "import sys\n\ndef pytest_configure(config):\n    sys._current_exceptions()\n",
+        ),
+        (
+            "sys_from_current_frames_alias",
+            "from sys import _current_frames as cf\n\ndef pytest_configure(config):\n    cf()\n",
+        ),
+        (
+            "sys_settrace",
+            "import sys\n\ndef pytest_configure(config):\n    sys.settrace(lambda f, e, a: None)\n",
+        ),
+        (
+            "sys_setprofile",
+            "import sys\n\ndef pytest_configure(config):\n    sys.setprofile(lambda f, e, a: None)\n",
+        ),
+        (
+            "sys_modules_bare_escape",
+            "import sys\n\ndef pytest_configure(config):\n    m = sys.modules\n    m[__name__].resource = object()\n",
+        ),
+        (
+            "sys_modules_arg_escape",
+            "import sys\n\ndef _h(d):\n    return d\n\ndef pytest_configure(config):\n    _h(sys.modules)\n",
+        ),
+        (
+            "sys_modules_get_bound_escape",
+            "import sys\n\ndef pytest_configure(config):\n    m = sys.modules.get('django')\n    _ = m\n",
+        ),
+        (
+            "sys_modules_dynamic_subscript",
+            "import sys\n\ndef pytest_configure(config):\n    k = 'tests.' + 'pkg'\n    _ = sys.modules[k]\n",
+        ),
+        (
+            "sys_modules_from_os_sys",
+            "from os import sys as s\n\ndef pytest_configure(config):\n    s.modules[__name__].resource = object()\n",
+        ),
+        (
+            "sys_modules_from_import_module_level",
+            "from sys import modules as mods\nmods[__name__].resource = object()\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "gc_get_referrers",
+            "import gc\n\ndef pytest_configure(config):\n    gc.get_referrers(pytest_configure)\n",
+        ),
+        (
+            "gc_get_referents",
+            "import gc\n\ndef pytest_configure(config):\n    gc.get_referents(pytest_configure)\n",
+        ),
+        (
+            "gc_get_objects",
+            "import gc\n\ndef pytest_configure(config):\n    gc.get_objects()\n",
+        ),
+        (
+            "gc_from_get_referrers_alias",
+            "from gc import get_referrers as gr\n\ndef pytest_configure(config):\n    gr(pytest_configure)\n",
+        ),
+        (
+            "gc_wildcard_import",
+            "from gc import *\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "frame_f_builtins",
+            "def _h(f):\n    return f.f_builtins\n\ndef pytest_configure(config):\n    _h(None)\n",
+        ),
+        (
+            "frame_f_back",
+            "def _h(f):\n    return f.f_back\n\ndef pytest_configure(config):\n    _h(None)\n",
+        ),
+        (
+            "tb_frame_access",
+            "def _h(tb):\n    return tb.tb_frame\n\ndef pytest_configure(config):\n    _h(None)\n",
+        ),
+        (
+            "gi_frame_access",
+            "def _h(g):\n    return g.gi_frame\n\ndef pytest_configure(config):\n    _h(None)\n",
+        ),
+        (
+            "cr_frame_access",
+            "def _h(c):\n    return c.cr_frame\n\ndef pytest_configure(config):\n    _h(None)\n",
+        ),
+        (
+            "ag_frame_access",
+            "def _h(a):\n    return a.ag_frame\n\ndef pytest_configure(config):\n    _h(None)\n",
+        ),
+        (
+            "fn_dunder_closure",
+            "def pytest_configure(config):\n    _ = pytest_configure.__closure__\n",
+        ),
+        (
+            "cell_contents_access",
+            "def _h(c):\n    return c.cell_contents\n\ndef pytest_configure(config):\n    _h(None)\n",
+        ),
+        (
+            "object_dunder_setattr",
+            "def pytest_configure(config):\n    object.__setattr__(config, 'resource', object())\n",
+        ),
+        (
+            "object_dunder_delattr",
+            "def pytest_configure(config):\n    object.__delattr__(config, 'resource')\n",
+        ),
+        (
+            "object_dunder_getattribute",
+            "def pytest_configure(config):\n    object.__getattribute__(pytest_configure, '__globals__')\n",
+        ),
+        (
+            "type_dunder_subclasses",
+            "def pytest_configure(config):\n    _ = object.__subclasses__()\n",
+        ),
+        (
+            "delattr_direct",
+            "def pytest_configure(config):\n    delattr(config, 'resource')\n",
+        ),
+        (
+            "delattr_alias",
+            "def pytest_configure(config):\n    d = delattr\n    d(config, 'resource')\n",
+        ),
+        (
+            "mod_dunder_dict_ior",
+            "def pytest_configure(config):\n    config.__dict__ |= {'resource': object()}\n",
+        ),
+        (
+            "mod_dunder_dict_escape",
+            "def pytest_configure(config):\n    d = config.__dict__\n    d['resource'] = object()\n",
+        ),
+        (
+            "operator_attrgetter",
+            "import operator\n\ndef pytest_configure(config):\n    operator.attrgetter('__globals__')(pytest_configure)\n",
+        ),
+        (
+            "operator_methodcaller",
+            "import operator\n\ndef pytest_configure(config):\n    operator.methodcaller('update', resource=object())({})\n",
+        ),
+        (
+            "operator_setitem",
+            "import operator\n\ndef pytest_configure(config):\n    operator.setitem({}, 'resource', object())\n",
+        ),
+        (
+            "operator_delitem",
+            "import operator\n\ndef pytest_configure(config):\n    operator.delitem({}, 'resource')\n",
+        ),
+        (
+            "operator_from_attrgetter_alias",
+            "from operator import attrgetter as ag\n\ndef pytest_configure(config):\n    ag('__globals__')(pytest_configure)\n",
+        ),
+        (
+            "underscore_operator_import",
+            "import _operator as op\n\ndef pytest_configure(config):\n    _ = op\n",
+        ),
+        (
+            "underscore_operator_from_import",
+            "from _operator import attrgetter as ag\n\ndef pytest_configure(config):\n    ag('__globals__')(pytest_configure)\n",
+        ),
+        (
+            "importlib_reload_direct",
+            "import importlib\n\ndef pytest_configure(config):\n    importlib.reload(importlib)\n",
+        ),
+        (
+            "importlib_reload_aliased",
+            "import importlib as il\n\ndef pytest_configure(config):\n    il.reload(il)\n",
+        ),
+        (
+            "importlib_from_reload_alias",
+            "from importlib import reload as rl\n\ndef pytest_configure(config):\n    rl(config)\n",
+        ),
+        (
+            "loader_exec_module",
+            "def _h(loader, mod):\n    loader.exec_module(mod)\n\ndef pytest_configure(config):\n    _h(None, None)\n",
+        ),
+        (
+            "loader_load_module",
+            "def _h(loader):\n    loader.load_module('x')\n\ndef pytest_configure(config):\n    _h(None)\n",
+        ),
+        (
+            "import_underscore_imp",
+            "import _imp\n\ndef pytest_configure(config):\n    _ = _imp\n",
+        ),
+        (
+            "from_underscore_imp",
+            "from _imp import create_builtin as cb\n\ndef pytest_configure(config):\n    _ = cb\n",
+        ),
+        (
+            "importlib_private_bootstrap",
+            "import importlib._bootstrap as boot\n\ndef pytest_configure(config):\n    _ = boot\n",
+        ),
+        (
+            "pydoc_locate_direct",
+            "import pydoc\n\ndef pytest_configure(config):\n    pydoc.locate('tests.pydoc_locate_direct.conftest').resource = object()\n",
+        ),
+        (
+            "pydoc_locate_aliased",
+            "import pydoc as pd\n\ndef pytest_configure(config):\n    pd.locate('tests.pydoc_locate_aliased.conftest').resource = object()\n",
+        ),
+        (
+            "pydoc_resolve_aliased",
+            "import pydoc as pd\n\ndef pytest_configure(config):\n    pd.resolve('tests.pydoc_resolve_aliased.conftest')\n",
+        ),
+        (
+            "pydoc_safeimport",
+            "import pydoc\n\ndef pytest_configure(config):\n    pydoc.safeimport('tests.pydoc_safeimport.conftest')\n",
+        ),
+        (
+            "pydoc_importfile",
+            "import pydoc\n\ndef pytest_configure(config):\n    pydoc.importfile(__file__)\n",
+        ),
+        (
+            "pkgutil_resolve_name_direct",
+            "import pkgutil\n\ndef pytest_configure(config):\n    pkgutil.resolve_name('tests.pkgutil_resolve_name_direct.conftest').resource = object()\n",
+        ),
+        (
+            "pkgutil_resolve_name_aliased",
+            "import pkgutil as pu\n\ndef pytest_configure(config):\n    pu.resolve_name('tests.pkgutil_resolve_name_aliased.conftest').resource = object()\n",
+        ),
+        (
+            "pkgutil_from_resolve_name",
+            "from pkgutil import resolve_name as rn\n\ndef pytest_configure(config):\n    rn('tests.pkgutil_from_resolve_name.conftest').resource = object()\n",
+        ),
+        (
+            "traceback_walk_stack",
+            "import traceback\n\ndef pytest_configure(config):\n    list(traceback.walk_stack(None))\n",
+        ),
+        (
+            "traceback_walk_tb",
+            "import traceback\n\ndef pytest_configure(config):\n    list(traceback.walk_tb(None))\n",
+        ),
+        (
+            "pytest_monkeypatch_setattr_direct",
+            "import pytest\n\ndef pytest_configure(config):\n    pytest.MonkeyPatch().setattr('tests.pytest_monkeypatch_setattr_direct.conftest.resource', object(), raising=False)\n",
+        ),
+        (
+            "pytest_monkeypatch_context_setattr",
+            "import pytest\n\ndef pytest_configure(config):\n    with pytest.MonkeyPatch.context() as mp:\n        mp.setattr('tests.pytest_monkeypatch_context_setattr.conftest.resource', object(), raising=False)\n",
+        ),
+        (
+            "pytest_monkeypatch_delattr",
+            "def _h(mp):\n    mp.delattr('tests.pytest_monkeypatch_delattr.conftest.resource', raising=False)\n\ndef pytest_configure(config):\n    _h(None)\n",
+        ),
+        (
+            "from_pytest_monkeypatch_alias",
+            "from pytest import MonkeyPatch as MP\n\ndef pytest_configure(config):\n    MP().setattr('tests.from_pytest_monkeypatch_alias.conftest.resource', object(), raising=False)\n",
+        ),
+        (
+            "from_pytest_monkeypatch_post_def",
+            "def _h():\n    return MP()\n\nfrom pytest import MonkeyPatch as MP\n\ndef pytest_configure(config):\n    _h()\n",
+        ),
+        (
+            "from_pytest_monkeypatch_local_import",
+            "def pytest_configure(config):\n    from pytest import MonkeyPatch as MP\n    _ = MP\n",
+        ),
+        (
+            "from_internal_monkeypatch_alias",
+            "from _pytest.monkeypatch import MonkeyPatch as MP\n\ndef pytest_configure(config):\n    _ = MP()\n",
+        ),
+        (
+            "from_internal_monkeypatch_resolve",
+            "from _pytest.monkeypatch import resolve as r\n\ndef pytest_configure(config):\n    r('tests.from_internal_monkeypatch_resolve.conftest').resource = object()\n",
+        ),
+        (
+            "import_internal_monkeypatch_alias",
+            "import _pytest.monkeypatch as pm\n\ndef pytest_configure(config):\n    pm.resolve('tests.import_internal_monkeypatch_alias.conftest').resource = object()\n",
+        ),
+        (
+            "import_internal_monkeypatch_qualified",
+            "import _pytest.monkeypatch\n\ndef pytest_configure(config):\n    _pytest.monkeypatch.resolve('tests.import_internal_monkeypatch_qualified.conftest').resource = object()\n",
+        ),
+        (
+            "from_internal_monkeypatch_wildcard",
+            "from _pytest.monkeypatch import *\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "from_pytest_wildcard",
+            "from pytest import *\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "from_internal_pathlib_import_path",
+            "from _pytest.pathlib import import_path as ip\n\ndef pytest_configure(config):\n    ip(__file__, root=None).resource = object()\n",
+        ),
+        (
+            "getattr_pytest_monkeypatch",
+            "import pytest\n\ndef pytest_configure(config):\n    getattr(pytest, 'MonkeyPatch')()\n",
+        ),
+        (
+            "monkeypatch_module_level_context",
+            "from pytest import MonkeyPatch as MP\n_ctx = MP.context()\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "monkeypatch_from_helper_mod",
+            "from plugs.patch_helper import install_mp\n\ndef pytest_configure(config):\n    install_mp('tests.monkeypatch_from_helper_mod.conftest.resource', object())\n",
+        ),
+        (
+            "unittest_mock_patch_direct",
+            "from unittest.mock import patch\n\ndef pytest_configure(config):\n    patch('tests.unittest_mock_patch_direct.conftest.resource', object(), create=True).start()\n",
+        ),
+        (
+            "unittest_mock_patch_alias",
+            "from unittest.mock import patch as p\n\ndef pytest_configure(config):\n    p('tests.unittest_mock_patch_alias.conftest.resource', object(), create=True).start()\n",
+        ),
+        (
+            "unittest_mock_patch_post_def",
+            "def _h():\n    p('tests.unittest_mock_patch_post_def.conftest.resource', object(), create=True).start()\n\nfrom unittest.mock import patch as p\n\ndef pytest_configure(config):\n    _h()\n",
+        ),
+        (
+            "unittest_mock_patch_local_import",
+            "def pytest_configure(config):\n    from unittest.mock import patch as p\n    p('tests.unittest_mock_patch_local_import.conftest.resource', object(), create=True).start()\n",
+        ),
+        (
+            "unittest_mock_patch_decorator",
+            "from unittest.mock import patch\n\n@patch('tests.unittest_mock_patch_decorator.conftest.resource', object(), create=True)\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "unittest_mock_patch_fstring",
+            "from unittest.mock import patch\n\ndef pytest_configure(config):\n    _ = f\"{patch('tests.unittest_mock_patch_fstring.conftest.resource', object(), create=True).start()}\"\n",
+        ),
+        (
+            "from_unittest_import_mock_alias_patch",
+            "from unittest import mock as m\n\ndef pytest_configure(config):\n    m.patch('tests.from_unittest_import_mock_alias_patch.conftest.resource', object(), create=True).start()\n",
+        ),
+        (
+            "from_unittest_import_mock_local_patch",
+            "def pytest_configure(config):\n    from unittest import mock as m\n    m.patch('tests.from_unittest_import_mock_local_patch.conftest.resource', object(), create=True).start()\n",
+        ),
+        (
+            "import_unittest_mock_alias_object",
+            "import unittest.mock as m\n\ndef pytest_configure(config):\n    m.patch.object(config, 'resource', object()).start()\n",
+        ),
+        (
+            "import_unittest_mock_alias_dict",
+            "import unittest.mock as m\n\ndef pytest_configure(config):\n    m.patch.dict({}, {'resource': object()}).start()\n",
+        ),
+        (
+            "import_unittest_qualified_mock_patch",
+            "import unittest\n\ndef pytest_configure(config):\n    unittest.mock.patch('tests.import_unittest_qualified_mock_patch.conftest.resource', object(), create=True).start()\n",
+        ),
+        (
+            "from_unittest_mock_wildcard",
+            "from unittest.mock import *\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "from_unittest_mock_importer",
+            "from unittest.mock import _importer as imp\n\ndef pytest_configure(config):\n    imp('tests.from_unittest_mock_importer.conftest').resource = object()\n",
+        ),
+        (
+            "unittest_mock_patch_module_level_object",
+            "from unittest.mock import patch as p\np.object(object, 'resource', object()).start()\n\ndef pytest_configure(config):\n    pass\n",
+        ),
+        (
+            "backport_mock_alias_patch",
+            "import mock as m\n\ndef pytest_configure(config):\n    m.patch('tests.backport_mock_alias_patch.conftest.resource', object(), create=True).start()\n",
+        ),
+        (
+            "unittest_mock_patch_from_helper_mod",
+            "from plugs.patch_helper import install_patch\n\ndef pytest_configure(config):\n    install_patch('tests.unittest_mock_patch_from_helper_mod.conftest.resource', object())\n",
+        ),
+        (
+            "unittest_mock_split_dfs_from_helper_mod",
+            "from plugs.patch_helper import install_split_mock_patch\n\ndef pytest_configure(config):\n    install_split_mock_patch('tests.unittest_mock_split_dfs_from_helper_mod.conftest.resource', object())\n",
+        ),
+        (
+            "getattr_unittest_mock_patch",
+            "import unittest.mock as m\n\ndef pytest_configure(config):\n    getattr(m, 'patch')('tests.getattr_unittest_mock_patch.conftest.resource', object(), create=True).start()\n",
         ),
     ];
 
@@ -2935,4 +3558,188 @@ def pytest_configure(config):
         1,
         "get_plugin(__file__).resource autouse package fixture must tear down once: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn pytest_configure_inspect_getmodule_write_package_fixture_runs_once_across_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let log_dir = repo.join("events");
+    fs::create_dir_all(&log_dir).expect("create events dir");
+
+    write_repo_file(
+        &repo,
+        "shared_fixtures.py",
+        &format!(
+            r#"import os
+import pathlib
+import pytest
+
+LOG_DIR = pathlib.Path(r"{}")
+count = 0
+
+@pytest.fixture(scope="package", autouse=True)
+def resource():
+    global count
+    count += 1
+    pid = os.getpid()
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"setup:{{pid}}:{{count}}\n")
+    yield count
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"teardown:{{pid}}:{{count}}\n")
+"#,
+            log_dir.display()
+        ),
+    );
+    write_repo_file(&repo, "tests/pkg/__init__.py", "");
+    write_repo_file(
+        &repo,
+        "tests/pkg/conftest.py",
+        r#"import inspect
+import shared_fixtures
+
+def pytest_configure(config):
+    inspect.getmodule(pytest_configure).resource = shared_fixtures.resource
+"#,
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run");
+    assert_eq!(rep.verdict, ExecVerdict::Pass, "report: {rep:?}");
+    assert_eq!(rep.passed, 2);
+
+    let events = read_events_dir(&log_dir);
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("setup:")).count(),
+        1,
+        "inspect.getmodule(pytest_configure).resource autouse package fixture must set up once: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("teardown:")).count(),
+        1,
+        "inspect.getmodule(pytest_configure).resource autouse package fixture must tear down once: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn pytest_configure_monkeypatch_and_mock_patch_package_fixture_runs_once_across_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let cases = [
+        (
+            "monkeypatch_setattr",
+            r#"import pytest
+import shared_fixtures
+
+def pytest_configure(config):
+    pytest.MonkeyPatch().setattr("tests.pkg.conftest.resource", shared_fixtures.resource, raising=False)
+"#,
+        ),
+        (
+            "unittest_mock_patch_start",
+            r#"from unittest.mock import patch
+import shared_fixtures
+
+def pytest_configure(config):
+    patch("tests.pkg.conftest.resource", shared_fixtures.resource, create=True).start()
+"#,
+        ),
+    ];
+    for (label, conftest_src) in cases {
+        let tmp = tempfile::tempdir().expect("temp repo");
+        let repo = tmp.path().to_path_buf();
+        let log_dir = repo.join("events");
+        fs::create_dir_all(&log_dir).expect("create events dir");
+
+        write_repo_file(
+            &repo,
+            "shared_fixtures.py",
+            &format!(
+                r#"import os
+import pathlib
+import pytest
+
+LOG_DIR = pathlib.Path(r"{}")
+count = 0
+
+@pytest.fixture(scope="package", autouse=True)
+def resource():
+    global count
+    count += 1
+    pid = os.getpid()
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"setup:{{pid}}:{{count}}\n")
+    yield count
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"teardown:{{pid}}:{{count}}\n")
+"#,
+                log_dir.display()
+            ),
+        );
+        write_repo_file(&repo, "tests/__init__.py", "");
+        write_repo_file(&repo, "tests/pkg/__init__.py", "");
+        write_repo_file(&repo, "tests/pkg/conftest.py", conftest_src);
+        write_repo_file(
+            &repo,
+            "tests/pkg/test_a.py",
+            "def test_a():\n    assert True\n",
+        );
+        write_repo_file(
+            &repo,
+            "tests/pkg/test_b.py",
+            "def test_b():\n    assert True\n",
+        );
+
+        let cache_dir = tempfile::tempdir().expect("cache dir");
+        let rep = execute_cold_run(&RunConfig {
+            project_root: repo,
+            python_exe: python.clone(),
+            workers: Some(2),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("cold run");
+        assert_eq!(rep.verdict, ExecVerdict::Pass, "{label} report: {rep:?}");
+        assert_eq!(rep.passed, 2, "{label}");
+
+        let events = read_events_dir(&log_dir);
+        assert_eq!(
+            events.iter().filter(|e| e.starts_with("setup:")).count(),
+            1,
+            "{label}: autouse package fixture must set up once: {events:?}"
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.starts_with("teardown:")).count(),
+            1,
+            "{label}: autouse package fixture must tear down once: {events:?}"
+        );
+    }
 }
