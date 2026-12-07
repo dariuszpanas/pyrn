@@ -206,7 +206,8 @@ impl DependencyGraph {
                 let (closure_len, use_sym) = if let Some(indexed) =
                     self.dependency_closure_indexed(tf, symbol_aware && !uses_raw)
                 {
-                    uses_raw = uses_raw || indexed.source_introspection;
+                    uses_raw =
+                        uses_raw || indexed.source_introspection || indexed.has_unresolved_ns;
                     let use_sym = symbol_aware && !uses_raw && !indexed.has_unresolved_ns;
                     hasher.update(if uses_raw {
                         b"raw\0"

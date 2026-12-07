@@ -62,7 +62,8 @@ _DIRECT_TAINT_AUDIT_EVENTS = frozenset(
         "poplib.putline",
         "nntplib.connect",
         "nntplib.putline",
-        "telnetlib.open",
+        "telnetlib.Telnet.open",
+        "telnetlib.Telnet.write",
         "syslog.openlog",
         "syslog.syslog",
         "syslog.setlogmask",
@@ -79,7 +80,17 @@ _DIRECT_TAINT_AUDIT_EVENTS = frozenset(
     }
 )
 _AUDIT_EVENTS = (
-    frozenset({"open", "os.listdir", "os.scandir", "subprocess.Popen"})
+    frozenset(
+        {
+            "open",
+            "os.listdir",
+            "os.scandir",
+            "sqlite3.connect",
+            "glob.glob",
+            "glob.glob/2",
+            "subprocess.Popen",
+        }
+    )
     | _SOCKETPAIR_EXEMPT_EVENTS
     | _CTYPES_INIT_EXEMPT_EVENTS
     | _DIRECT_TAINT_AUDIT_EVENTS
@@ -569,6 +580,162 @@ _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
 
 
+def _unquote_file_uri(s: str) -> str:
+    if "%" not in s:
+        return s
+    out = bytearray()
+    raw = s.encode("utf-8", errors="surrogateescape")
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == 0x25 and i + 2 < n:
+            try:
+                out.append(int(raw[i + 1 : i + 3], 16))
+                i += 3
+                continue
+            except ValueError:
+                pass
+        out.append(raw[i])
+        i += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
+def _resolve_sqlite_connect_target(db_arg: object) -> tuple[str | None, bool]:
+    if db_arg is None or not isinstance(db_arg, (str, bytes, os.PathLike)):
+        return None, False
+    try:
+        raw = os.fsdecode(db_arg)
+    except (TypeError, ValueError):
+        return None, True
+    if not raw or raw == ":memory:":
+        return None, False
+    if raw.startswith("file:"):
+        uri_body = raw[5:].partition("#")[0]
+        uri_path, sep, query = uri_body.partition("?")
+        if sep:
+            last_mode: str | None = None
+            for part in query.split("&"):
+                if not part:
+                    continue
+                k, eq, v = part.partition("=")
+                if not eq:
+                    continue
+                if _unquote_file_uri(k) == "mode":
+                    last_mode = _unquote_file_uri(v)
+            if last_mode == "memory":
+                return (raw, False) if os.path.exists(raw) else (None, False)
+        if uri_path.startswith("//"):
+            rest = uri_path[2:]
+            slash = rest.find("/")
+            if slash < 0:
+                return None, True
+            authority = rest[:slash].lower()
+            if authority not in ("", "localhost"):
+                return None, True
+            path_part = _unquote_file_uri(rest[slash:])
+        else:
+            path_part = _unquote_file_uri(uri_path)
+        if (
+            sys.platform == "win32"
+            and len(path_part) >= 3
+            and path_part[0] == "/"
+            and path_part[1].isalpha()
+            and path_part[2] == ":"
+        ):
+            path_part = path_part[1:]
+        if not path_part or path_part == ":memory:":
+            return None, False
+        return path_part, False
+    return raw, False
+
+
+def _record_audit_external_taint(
+    tracer: _PyrnTracer,
+    cap: _TestCapture | None,
+    col_cap: _CollectionCapture | None,
+) -> None:
+    if cap is not None:
+        tracer._add_cap_taint(cap, "dynamic:external_file_read")
+    elif col_cap is not None:
+        caller_rel = _repo_caller_rel(
+            tracer.root_str,
+            tracer.root_lower,
+            tracer.real_root_str,
+            tracer.real_root_lower,
+            tracer.raw_root_str,
+            tracer.raw_root_lower,
+        )
+        if caller_rel is not None:
+            col_cap.taint_reasons.add("dynamic:external_file_read")
+            tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
+
+
+def _record_audit_asset_path(
+    tracer: _PyrnTracer,
+    cap: _TestCapture | None,
+    col_cap: _CollectionCapture | None,
+    path_arg: str | os.PathLike[str],
+) -> None:
+    if cap is not None:
+        rel, is_symlink = _normalize_trace_repo_rel(
+            path_arg,
+            tracer.root_str,
+            tracer.root_lower,
+            tracer.real_root_str,
+            tracer.real_root_lower,
+            tracer.raw_root_str,
+            tracer.raw_root_lower,
+        )
+        if rel is not None:
+            if not rel.endswith(".pyc"):
+                tracer._add_cap_asset(cap, rel)
+                if is_symlink:
+                    tracer._add_cap_taint(cap, "dynamic:symlink_read")
+        elif not _is_benign_external_path(
+            path_arg,
+            tracer.root_str,
+            tracer.root_lower,
+            tracer.benign_external_prefixes,
+            tracer.non_benign_venv_src_prefixes,
+        ):
+            tracer._add_cap_taint(cap, "dynamic:external_file_read")
+    elif col_cap is not None:
+        caller_rel = _repo_caller_rel(
+            tracer.root_str,
+            tracer.root_lower,
+            tracer.real_root_str,
+            tracer.real_root_lower,
+            tracer.raw_root_str,
+            tracer.raw_root_lower,
+        )
+        if caller_rel is not None:
+            rel, is_symlink = _normalize_trace_repo_rel(
+                path_arg,
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+            )
+            if rel is not None:
+                if not rel.endswith(".pyc"):
+                    col_cap.read_assets.add(rel)
+                    tracer.record_import_asset(caller_rel, rel)
+                    if is_symlink:
+                        col_cap.taint_reasons.add("dynamic:symlink_read")
+                        tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+            elif not _is_benign_external_path(
+                path_arg,
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.benign_external_prefixes,
+                tracer.non_benign_venv_src_prefixes,
+            ):
+                col_cap.taint_reasons.add("dynamic:external_file_read")
+                tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
+
+
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     tracer = _ACTIVE_TRACER
     if tracer is None or event not in _AUDIT_EVENTS:
@@ -594,9 +761,9 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 )
                 if rel is not None:
                     if not rel.endswith(".pyc"):
-                        cap.read_assets.add(rel)
+                        tracer._add_cap_asset(cap, rel)
                         if is_symlink:
-                            cap.taint_reasons.add("dynamic:symlink_read")
+                            tracer._add_cap_taint(cap, "dynamic:symlink_read")
                 elif not _is_benign_external_path(
                     path_arg,
                     tracer.root_str,
@@ -604,7 +771,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     tracer.benign_external_prefixes,
                     tracer.non_benign_venv_src_prefixes,
                 ):
-                    cap.taint_reasons.add("dynamic:external_file_read")
+                    tracer._add_cap_taint(cap, "dynamic:external_file_read")
             elif col_cap is not None:
                 caller_rel = _repo_caller_rel(
                     tracer.root_str,
@@ -654,9 +821,9 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 allow_root=True,
             )
             if rel is not None:
-                cap.listed_dirs.add(rel)
+                tracer._add_cap_dir(cap, rel)
                 if is_symlink:
-                    cap.taint_reasons.add("dynamic:symlink_read")
+                    tracer._add_cap_taint(cap, "dynamic:symlink_read")
         elif col_cap is not None:
             caller_rel = _repo_caller_rel(
                 tracer.root_str,
@@ -683,9 +850,110 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     if is_symlink:
                         col_cap.taint_reasons.add("dynamic:symlink_read")
                         tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+    elif event == "sqlite3.connect":
+        db_target, force_external = _resolve_sqlite_connect_target(args[0] if args else None)
+        if force_external:
+            _record_audit_external_taint(tracer, cap, col_cap)
+        elif db_target is not None:
+            _record_audit_asset_path(tracer, cap, col_cap, db_target)
+    elif event == "glob.glob/2" or (event == "glob.glob" and sys.version_info < (3, 10)):
+        path_arg = args[0] if args else None
+        root_dir = args[2] if (event == "glob.glob/2" and len(args) > 2) else None
+        dir_fd = args[3] if (event == "glob.glob/2" and len(args) > 3) else None
+        if dir_fd is not None:
+            _record_audit_external_taint(tracer, cap, col_cap)
+            return
+        if not isinstance(path_arg, (str, bytes, os.PathLike)):
+            return
+        try:
+            pat_raw = os.fsdecode(path_arg)
+            if root_dir is not None:
+                if not isinstance(root_dir, (str, bytes, os.PathLike)):
+                    _record_audit_external_taint(tracer, cap, col_cap)
+                    return
+                target_path = os.path.join(os.fsdecode(root_dir), pat_raw)
+            else:
+                target_path = pat_raw
+        except (TypeError, ValueError):
+            _record_audit_external_taint(tracer, cap, col_cap)
+            return
+        if not pat_raw:
+            return
+        if any(ch in pat_raw for ch in "*?["):
+            parts = target_path.replace("\\", "/").split("/")
+            prefix_parts: list[str] = []
+            for seg in parts:
+                if any(ch in seg for ch in "*?["):
+                    break
+                prefix_parts.append(seg)
+            dir_probe = "/".join(prefix_parts) or "."
+            if len(dir_probe) == 2 and dir_probe[1] == ":" and dir_probe[0].isalpha():
+                dir_probe += "/"
+            elif target_path.startswith("/") and not dir_probe.startswith("/"):
+                dir_probe = "/" + dir_probe
+            if cap is not None:
+                rel, is_symlink = _normalize_trace_repo_rel(
+                    dir_probe,
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.real_root_str,
+                    tracer.real_root_lower,
+                    tracer.raw_root_str,
+                    tracer.raw_root_lower,
+                    allow_root=True,
+                )
+                if rel is not None:
+                    tracer._add_cap_dir(cap, rel)
+                    if is_symlink:
+                        tracer._add_cap_taint(cap, "dynamic:symlink_read")
+                elif not _is_benign_external_path(
+                    dir_probe,
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.benign_external_prefixes,
+                    tracer.non_benign_venv_src_prefixes,
+                ):
+                    tracer._add_cap_taint(cap, "dynamic:external_file_read")
+            elif col_cap is not None:
+                caller_rel = _repo_caller_rel(
+                    tracer.root_str,
+                    tracer.root_lower,
+                    tracer.real_root_str,
+                    tracer.real_root_lower,
+                    tracer.raw_root_str,
+                    tracer.raw_root_lower,
+                )
+                if caller_rel is not None:
+                    rel, is_symlink = _normalize_trace_repo_rel(
+                        dir_probe,
+                        tracer.root_str,
+                        tracer.root_lower,
+                        tracer.real_root_str,
+                        tracer.real_root_lower,
+                        tracer.raw_root_str,
+                        tracer.raw_root_lower,
+                        allow_root=True,
+                    )
+                    if rel is not None:
+                        col_cap.listed_dirs.add(rel)
+                        tracer.record_import_dir(caller_rel, rel)
+                        if is_symlink:
+                            col_cap.taint_reasons.add("dynamic:symlink_read")
+                            tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+                    elif not _is_benign_external_path(
+                        dir_probe,
+                        tracer.root_str,
+                        tracer.root_lower,
+                        tracer.benign_external_prefixes,
+                        tracer.non_benign_venv_src_prefixes,
+                    ):
+                        col_cap.taint_reasons.add("dynamic:external_file_read")
+                        tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
+        else:
+            _record_audit_asset_path(tracer, cap, col_cap, target_path)
     elif event == "subprocess.Popen":
         if cap is not None:
-            cap.taint_reasons.add("dynamic:subprocess.Popen")
+            tracer._add_cap_taint(cap, "dynamic:subprocess.Popen")
             argv = args[1] if len(args) > 1 else ()
             if isinstance(argv, (list, tuple)):
                 for part in argv:
@@ -699,7 +967,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         tracer.raw_root_lower,
                     )
                     if rel is not None:
-                        cap.read_assets.add(rel)
+                        tracer._add_cap_asset(cap, rel)
         elif col_cap is not None:
             caller_rel = _repo_caller_rel(
                 tracer.root_str,
@@ -732,7 +1000,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             return
         reason = f"dynamic:{event}"
         if cap is not None:
-            cap.taint_reasons.add(reason)
+            tracer._add_cap_taint(cap, reason)
         elif col_cap is not None:
             caller_rel = _repo_caller_rel(
                 tracer.root_str,
@@ -750,7 +1018,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             return
         reason = f"dynamic:{event}"
         if cap is not None:
-            cap.taint_reasons.add(reason)
+            tracer._add_cap_taint(cap, reason)
         elif col_cap is not None:
             caller_rel = _repo_caller_rel(
                 tracer.root_str,
@@ -767,7 +1035,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         norm_event = "os.startfile" if event == "os.startfile/2" else event
         reason = f"dynamic:{norm_event}"
         if cap is not None:
-            cap.taint_reasons.add(reason)
+            tracer._add_cap_taint(cap, reason)
         elif col_cap is not None:
             caller_rel = _repo_caller_rel(
                 tracer.root_str,
@@ -798,7 +1066,7 @@ def _install_environ_read_proxy() -> None:
     def _record_taint(tracer: _PyrnTracer, reason: str) -> None:
         cap = tracer.active
         if cap is not None:
-            cap.taint_reasons.add(reason)
+            tracer._add_cap_taint(cap, reason)
             return
         col_cap = tracer.collect_cap
         if col_cap is not None:
@@ -819,7 +1087,7 @@ def _install_environ_read_proxy() -> None:
             return
         cap = tracer.active
         if cap is not None:
-            cap.env_vars_read.add(norm_key)
+            tracer._add_cap_env(cap, norm_key)
             return
         col_cap = tracer.collect_cap
         if col_cap is not None:
@@ -888,16 +1156,57 @@ def _install_environ_read_proxy() -> None:
     _ENVIRON_HOOK_INSTALLED = True
 
 
+def _top_sym_from_qualname(qualname: str) -> str:
+    if not qualname:
+        return "<module>"
+    return qualname.split(".", 1)[0]
+
+
+def _expand_reflect_symbol_lines(raw: Any) -> dict[str, frozenset[int]] | None:
+    if raw is None or not isinstance(raw, dict):
+        return None
+    out: dict[str, frozenset[int]] = {}
+    for sym_key, spans in raw.items():
+        if not isinstance(sym_key, str) or not isinstance(spans, list):
+            continue
+        lines: set[int] = set()
+        for span in spans:
+            if isinstance(span, (list, tuple)) and len(span) == 2:
+                try:
+                    s, e = int(span[0]), int(span[1])
+                except (TypeError, ValueError):
+                    continue
+                if s > e:
+                    s, e = e, s
+                lines.update(range(s, e + 1))
+        if lines:
+            out[sym_key] = frozenset(lines)
+    return out
+
+
+def _code_overlaps_lines(code: Any, lines: frozenset[int]) -> bool:
+    if not lines:
+        return True
+    try:
+        for _start, _end, ln in code.co_lines():
+            if ln is not None and ln in lines:
+                return True
+        return False
+    except Exception:
+        return True
+
+
 class _PyrnTracer:
     def __init__(
         self,
         root: Path,
         out_path: Path,
         granularity: str = "file",
-        capture_symbols: bool = False,
+        capture_symbols: bool = True,
         enable_audit: bool = True,
         tainted_markers: frozenset[str] = _DEFAULT_TAINTED_MARKERS,
         tainted_fixtures: frozenset[str] = _DEFAULT_TAINTED_FIXTURES,
+        reflect_symbol_lines: dict[str, Any] | None = None,
     ) -> None:
         self.root = root.resolve()
         root_s = str(self.root)
@@ -929,6 +1238,14 @@ class _PyrnTracer:
         self._import_assets_by_file: dict[str, set[str]] = {}
         self._import_dirs_by_file: dict[str, set[str]] = {}
         self._import_taints_by_file: dict[str, set[str]] = {}
+        self._import_syms_by_file: dict[str, set[str]] = {}
+        self._reflect_lines: dict[str, frozenset[int]] | None = _expand_reflect_symbol_lines(
+            reflect_symbol_lines
+        )
+        self._line_armed_codes: dict[int, tuple[Any, str, str, frozenset[int]]] = {}
+        self._fixture_capture_stack: list[dict[str, set[str]]] = []
+        self._cached_fixture_caps: dict[Any, dict[str, set[str]]] = {}
+        self._active_item: Any = None
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
         self.file_sym_accum: set[str] = set()
@@ -958,21 +1275,116 @@ class _PyrnTracer:
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
         self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
 
+    def _add_cap_asset(self, cap: _ActiveTestCapture, rel: str) -> None:
+        cap.read_assets.add(rel)
+        if self._fixture_capture_stack:
+            for frame in self._fixture_capture_stack:
+                frame["assets"].add(rel)
+
+    def _add_cap_dir(self, cap: _ActiveTestCapture, rel: str) -> None:
+        cap.listed_dirs.add(rel)
+        if self._fixture_capture_stack:
+            for frame in self._fixture_capture_stack:
+                frame["dirs"].add(rel)
+
+    def _add_cap_env(self, cap: _ActiveTestCapture, key: str) -> None:
+        cap.env_vars_read.add(key)
+        if self._fixture_capture_stack:
+            for frame in self._fixture_capture_stack:
+                frame["env"].add(key)
+
+    def _add_cap_taint(self, cap: _ActiveTestCapture, reason: str) -> None:
+        cap.taint_reasons.add(reason)
+        if self._fixture_capture_stack:
+            for frame in self._fixture_capture_stack:
+                frame["taint"].add(reason)
+
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
         if self.tool_id is None:
             cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
+        exec_py = cap.executed_py_files
         for src_rel, env_keys in self._import_env_by_file.items():
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.env_vars_read.update(env_keys)
         for src_rel, assets in self._import_assets_by_file.items():
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.read_assets.update(assets)
         for src_rel, dirs in self._import_dirs_by_file.items():
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.listed_dirs.update(dirs)
         for src_rel, taints in self._import_taints_by_file.items():
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel):
+            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.taint_reasons.update(taints)
+        if self.capture_symbols:
+            for src_rel, syms in self._import_syms_by_file.items():
+                if (
+                    src_rel == cap.file_path
+                    or not _looks_like_test_rel(src_rel)
+                    or src_rel in exec_py
+                ):
+                    cap.executed_symbols.update(syms)
+
+    def _format_backend(self) -> str:
+        audit_suffix = "+audit+environ" if self.enable_audit else "+environ"
+        if self.tool_id is None:
+            return f"no-sys-monitoring{audit_suffix}"
+        mode = "LOCAL" if self.repo_tool_id is not None else "DISABLE"
+        sym_suffix = "+symbols" if self.capture_symbols else ""
+        line_suffix = (
+            "+reflect_lines" if (self.capture_symbols and self._reflect_lines is not None) else ""
+        )
+        return (
+            f"sys.monitoring.PY_START+{mode}({self.granularity}){audit_suffix}"
+            f"{sym_suffix}{line_suffix}"
+        )
+
+    def _emit_reflect_line_taint(self, rel: str, sym_key: str) -> None:
+        tag = f"dynamic:reflect_line:{sym_key}"
+        cap = self.active
+        if cap is not None:
+            cap.taint_reasons.add(tag)
+            if self.granularity == "file":
+                self.file_taint_accum.add(tag)
+            for frame in self._fixture_capture_stack:
+                frame["taint"].add(tag)
+        else:
+            self._import_taints_by_file.setdefault(rel, set()).add(tag)
+            if self.collect_cap is not None:
+                self.collect_cap.taint_reasons.add(tag)
+
+    def _arm_reflect_line_if_needed(self, code: Any, rel: str, is_active: bool) -> bool:
+        if self._reflect_lines is None:
+            return False
+        sym_key = f"{rel}::{_top_sym_from_qualname(code.co_qualname)}"
+        tainted_lines = self._reflect_lines.get(sym_key)
+        if tainted_lines is None:
+            return False
+        if not _code_overlaps_lines(code, tainted_lines):
+            return False
+        repo_tid = self.repo_tool_id
+        if repo_tid is None or not hasattr(sys, "monitoring"):
+            self._emit_reflect_line_taint(rel, sym_key)
+            return False
+        mon = sys.monitoring
+        self._line_armed_codes[id(code)] = (code, rel, sym_key, tainted_lines)
+        ev = mon.events.LINE if is_active else (mon.events.PY_START | mon.events.LINE)
+        try:
+            mon.set_local_events(repo_tid, code, ev)
+            return True
+        except Exception:
+            self._line_armed_codes.pop(id(code), None)
+            self._emit_reflect_line_taint(rel, sym_key)
+            return False
+
+    def _on_repo_line(self, code: Any, lineno: int | None) -> Any:
+        entry = self._line_armed_codes.get(id(code))
+        if entry is None:
+            return sys.monitoring.DISABLE
+        _, rel, sym_key, tainted_lines = entry
+        if lineno is not None and lineno not in tainted_lines:
+            return sys.monitoring.DISABLE
+        self._emit_reflect_line_taint(rel, sym_key)
+        return None
 
     def _rel_cached(self, filename: str) -> tuple[str | None, bool]:
         cached = self._filename_cache.get(filename)
@@ -1009,27 +1421,21 @@ class _PyrnTracer:
                         break
                 except ValueError:
                     continue
-            audit_suffix = "+audit+environ" if self.enable_audit else "+environ"
             if len(claimed) == 2:
                 self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
-                self.backend = f"sys.monitoring.PY_START+LOCAL({self.granularity}){audit_suffix}"
                 mon.register_callback(
                     self.tool_id, mon.events.PY_START, self._on_discover_py_start
                 )
                 mon.register_callback(
                     self.repo_tool_id, mon.events.PY_START, self._on_repo_py_start
                 )
+                mon.register_callback(self.repo_tool_id, mon.events.LINE, self._on_repo_line)
                 mon.set_events(self.tool_id, mon.events.PY_START)
             elif len(claimed) == 1:
                 self.tool_id = claimed[0]
-                self.backend = f"sys.monitoring.PY_START+DISABLE({self.granularity}){audit_suffix}"
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
                 mon.set_events(self.tool_id, mon.events.PY_START)
-            else:
-                self.backend = f"no-sys-monitoring{audit_suffix}"
-        else:
-            audit_suffix = "+audit+environ" if self.enable_audit else "+environ"
-            self.backend = f"no-sys-monitoring{audit_suffix}"
+        self.backend = self._format_backend()
 
         if self.enable_audit and not _AUDIT_HOOK_INSTALLED:
             sys.addaudithook(_audit_hook)
@@ -1055,6 +1461,7 @@ class _PyrnTracer:
                             mon.set_local_events(self.repo_tool_id, code, 0)
                     mon.set_events(self.repo_tool_id, 0)
                     mon.register_callback(self.repo_tool_id, mon.events.PY_START, None)
+                    mon.register_callback(self.repo_tool_id, mon.events.LINE, None)
                     mon.free_tool_id(self.repo_tool_id)
                 self.repo_tool_id = None
             if self.tool_id is not None:
@@ -1065,6 +1472,15 @@ class _PyrnTracer:
                 self.tool_id = None
         self._repo_code_rels.clear()
         self._fired_repo_codes.clear()
+        self._line_armed_codes.clear()
+
+    def _record_import_code_hit(
+        self, rel: str, code: Any, is_symlink: bool = False
+    ) -> None:
+        if self.capture_symbols:
+            self._import_syms_by_file.setdefault(rel, set()).add(f"{rel}::{code.co_qualname}")
+        if is_symlink:
+            self._import_taints_by_file.setdefault(rel, set()).add("dynamic:symlink_code")
 
     def _record_repo_hit(
         self, cap: _ActiveTestCapture, rel: str, code: Any, is_symlink: bool = False
@@ -1076,11 +1492,142 @@ class _PyrnTracer:
             cap.taint_reasons.add("dynamic:symlink_code")
             if self.granularity == "file":
                 self.file_taint_accum.add("dynamic:symlink_code")
+        sym: str | None = None
         if self.capture_symbols:
             sym = f"{rel}::{code.co_qualname}"
             cap.executed_symbols.add(sym)
             if self.granularity == "file":
                 self.file_sym_accum.add(sym)
+        if self._fixture_capture_stack:
+            for frame in self._fixture_capture_stack:
+                frame["py"].add(rel)
+                if is_symlink:
+                    frame["taint"].add("dynamic:symlink_code")
+                if sym is not None:
+                    frame["sym"].add(sym)
+
+    def _rearm_fired_repo_codes(self, count_restart: bool = False) -> None:
+        if self.tool_id is None or not hasattr(sys, "monitoring"):
+            return
+        mon = sys.monitoring
+        if self.repo_tool_id is not None:
+            if self._fired_repo_codes:
+                py_start = mon.events.PY_START
+                line_ev = mon.events.LINE
+                repo_tid = self.repo_tool_id
+                armed = self._line_armed_codes
+                for cid, code in self._fired_repo_codes.items():
+                    mon.set_local_events(
+                        repo_tid, code, (py_start | line_ev) if cid in armed else py_start
+                    )
+                self._fired_repo_codes.clear()
+                if count_restart:
+                    self.restart_count += 1
+        else:
+            mon.restart_events()
+            if count_restart:
+                self.restart_count += 1
+
+    def begin_fixture_setup(self, fixturedef: Any) -> Any:
+        if getattr(fixturedef, "scope", "function") == "function":
+            return None
+        self._rearm_fired_repo_codes(count_restart=False)
+        frame: dict[str, set[str]] = {
+            "py": set(),
+            "sym": set(),
+            "taint": set(),
+            "assets": set(),
+            "dirs": set(),
+            "env": set(),
+        }
+        self._fixture_capture_stack.append(frame)
+        return frame
+
+    def end_fixture_setup(self, fixturedef: Any, token: Any) -> None:
+        if token is None:
+            return
+        frame = token
+        if self._fixture_capture_stack and self._fixture_capture_stack[-1] is frame:
+            self._fixture_capture_stack.pop()
+        elif frame in self._fixture_capture_stack:
+            self._fixture_capture_stack.remove(frame)
+        for outer in self._fixture_capture_stack:
+            for k, vals in frame.items():
+                outer[k].update(vals)
+        fid = id(fixturedef)
+        fkey = (
+            str(getattr(fixturedef, "argname", "")),
+            str(getattr(fixturedef, "baseid", "")),
+            str(getattr(fixturedef, "scope", "")),
+        )
+        self._cached_fixture_caps[fid] = frame
+        self._cached_fixture_caps[fkey] = frame
+        addfin = getattr(fixturedef, "addfinalizer", None)
+        if callable(addfin):
+
+            def _drop_cached(
+                _fid: int = fid,
+                _fkey: tuple[str, str, str] = fkey,
+                _frame: dict[str, set[str]] = frame,
+            ) -> None:
+                active_cap = self.active
+                if active_cap is not None:
+                    self._merge_cached_fixtures(active_cap)
+                if self._cached_fixture_caps.get(_fid) is _frame:
+                    self._cached_fixture_caps.pop(_fid, None)
+                if self._cached_fixture_caps.get(_fkey) is _frame:
+                    self._cached_fixture_caps.pop(_fkey, None)
+
+            with contextlib.suppress(Exception):
+                addfin(_drop_cached)
+
+    def _merge_cached_fixtures(self, cap: _ActiveTestCapture) -> None:
+        item = self._active_item
+        if item is None or not self._cached_fixture_caps:
+            return
+        seen_frames: set[int] = set()
+        fnames = set(cap.fixtures)
+        fnames.update(getattr(item, "fixturenames", ()))
+        maps: list[Any] = []
+        finfo = getattr(item, "_fixtureinfo", None)
+        if finfo is not None:
+            n2f = getattr(finfo, "name2fixturedefs", None)
+            if isinstance(n2f, dict):
+                maps.append(n2f)
+        req = getattr(item, "_request", None)
+        if req is not None:
+            a2f = getattr(req, "_arg2fixturedefs", None)
+            if isinstance(a2f, dict):
+                maps.append(a2f)
+        for mapping in maps:
+            for fname in fnames:
+                fdefs = mapping.get(fname)
+                if not fdefs:
+                    continue
+                for fdef in fdefs:
+                    if getattr(fdef, "scope", "function") == "function":
+                        continue
+                    fcap = self._cached_fixture_caps.get(id(fdef))
+                    if fcap is None and getattr(fdef, "cached_result", None) is not None:
+                        fkey = (
+                            str(getattr(fdef, "argname", "")),
+                            str(getattr(fdef, "baseid", "")),
+                            str(getattr(fdef, "scope", "")),
+                        )
+                        fcap = self._cached_fixture_caps.get(fkey)
+                    if fcap is None or id(fcap) in seen_frames:
+                        continue
+                    seen_frames.add(id(fcap))
+                    cap.executed_py_files.update(fcap["py"])
+                    cap.executed_symbols.update(fcap["sym"])
+                    cap.taint_reasons.update(fcap["taint"])
+                    cap.read_assets.update(fcap["assets"])
+                    cap.listed_dirs.update(fcap["dirs"])
+                    cap.env_vars_read.update(fcap["env"])
+                    if self.granularity == "file":
+                        self.file_py_accum.update(fcap["py"])
+                        self.file_sym_accum.update(fcap["sym"])
+                        self.file_taint_accum.update(fcap["taint"])
 
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
@@ -1092,24 +1639,20 @@ class _PyrnTracer:
             if cap is not None:
                 self._fired_repo_codes[cid] = code
                 self._record_repo_hit(cap, rel, code, is_symlink)
+                self._arm_reflect_line_if_needed(code, rel, is_active=True)
             else:
-                repo_tid = self.repo_tool_id
-                if repo_tid is not None:
-                    sys.monitoring.set_local_events(
-                        repo_tid, code, sys.monitoring.events.PY_START
-                    )
+                self._record_import_code_hit(rel, code, is_symlink)
+                if not self._arm_reflect_line_if_needed(code, rel, is_active=False):
+                    repo_tid = self.repo_tool_id
+                    if repo_tid is not None:
+                        sys.monitoring.set_local_events(
+                            repo_tid, code, sys.monitoring.events.PY_START
+                        )
         return sys.monitoring.DISABLE
 
     def _on_repo_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
-        cap = self.active
-        if cap is None:
-            return None
-        repo_tid = self.repo_tool_id
-        if repo_tid is not None:
-            sys.monitoring.set_local_events(repo_tid, code, 0)
         cid = id(code)
-        self._fired_repo_codes[cid] = code
         entry = self._repo_code_rels.get(cid)
         if entry is not None:
             rel, is_symlink = entry[1], entry[2]
@@ -1117,18 +1660,31 @@ class _PyrnTracer:
             rel, is_symlink = self._rel_cached(code.co_filename)
             if rel is not None:
                 self._repo_code_rels[cid] = (code, rel, is_symlink)
+        cap = self.active
+        if cap is None:
+            if rel is not None:
+                self._record_import_code_hit(rel, code, is_symlink)
+            return None
+        repo_tid = self.repo_tool_id
+        if repo_tid is not None:
+            keep_ev = sys.monitoring.events.LINE if cid in self._line_armed_codes else 0
+            sys.monitoring.set_local_events(repo_tid, code, keep_ev)
+        self._fired_repo_codes[cid] = code
         if rel is not None:
             self._record_repo_hit(cap, rel, code, is_symlink)
         return None
 
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
-        cap = self.active
-        if cap is None:
-            return sys.monitoring.DISABLE
         rel, is_symlink = self._rel_cached(code.co_filename)
         if rel is not None:
-            self._record_repo_hit(cap, rel, code, is_symlink)
+            cap = self.active
+            if cap is not None:
+                self._record_repo_hit(cap, rel, code, is_symlink)
+                self._arm_reflect_line_if_needed(code, rel, is_active=True)
+            else:
+                self._record_import_code_hit(rel, code, is_symlink)
+                self._arm_reflect_line_if_needed(code, rel, is_active=False)
         return sys.monitoring.DISABLE
 
     def begin_test(self, item: pytest.Item) -> None:
@@ -1150,6 +1706,7 @@ class _PyrnTracer:
             self.file_sym_accum.clear()
             self.file_taint_accum.clear()
 
+        self._active_item = item
         self.active = _ActiveTestCapture(
             nodeid=item.nodeid,
             file_path=rel_file,
@@ -1159,25 +1716,17 @@ class _PyrnTracer:
             start_ns=time.perf_counter_ns(),
         )
 
-        if should_restart and self.tool_id is not None and hasattr(sys, "monitoring"):
-            mon = sys.monitoring
-            if self.repo_tool_id is not None:
-                if self._fired_repo_codes:
-                    py_start = mon.events.PY_START
-                    repo_tid = self.repo_tool_id
-                    for code in self._fired_repo_codes.values():
-                        mon.set_local_events(repo_tid, code, py_start)
-                    self._fired_repo_codes.clear()
-                    self.restart_count += 1
-            else:
-                mon.restart_events()
-                self.restart_count += 1
+        if should_restart:
+            self._rearm_fired_repo_codes(count_restart=True)
 
     def end_test(self, outcome: str) -> None:
         cap = self.active
         self.active = None
         if cap is None:
+            self._active_item = None
             return
+        self._merge_cached_fixtures(cap)
+        self._active_item = None
         self._merge_collection_capture(cap)
         cap.duration_ms = (time.perf_counter_ns() - cap.start_ns) / 1_000_000.0
         cap.outcome = outcome
@@ -1307,8 +1856,19 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--pyrn-trace-symbols",
         action="store_true",
+        default=True,
+        help="Record per-code-object qualnames (enabled by default for +symbols attestation)",
+    )
+    group.addoption(
+        "--pyrn-no-trace-symbols",
+        action="store_true",
         default=False,
-        help="Also record per-code-object qualnames",
+        help="Disable per-code-object qualname recording (omits +symbols; fails closed on reflect taints)",
+    )
+    group.addoption(
+        "--pyrn-reflect-lines",
+        default=None,
+        help="Optional JSON file mapping 'rel::top_sym' to [[start_line, end_line], ...] spans for targeted local LINE tracing",
     )
     group.addoption(
         "--pyrn-no-audit",
@@ -1344,14 +1904,22 @@ def pytest_configure(config: pytest.Config) -> None:
     tainted_fixtures = _parse_csv_option(
         config.getoption("pyrn_tainted_fixtures"), _DEFAULT_TAINTED_FIXTURES
     )
+    reflect_lines_opt = config.getoption("pyrn_reflect_lines")
+    reflect_lines_data: dict[str, Any] | None = None
+    if reflect_lines_opt:
+        reflect_lines_data = json.loads(Path(str(reflect_lines_opt)).read_text(encoding="utf-8"))
+    capture_symbols = bool(config.getoption("pyrn_trace_symbols")) and not bool(
+        config.getoption("pyrn_no_trace_symbols")
+    )
     tracer = _PyrnTracer(
         root=Path(str(config.rootpath)),
         out_path=Path(out),
         granularity=str(config.getoption("pyrn_granularity")),
-        capture_symbols=bool(config.getoption("pyrn_trace_symbols")),
+        capture_symbols=capture_symbols,
         enable_audit=not bool(config.getoption("pyrn_no_audit")),
         tainted_markers=tainted_markers,
         tainted_fixtures=tainted_fixtures,
+        reflect_symbol_lines=reflect_lines_data,
     )
     tracer.install()
     config.stash[_TRACER_KEY] = tracer
@@ -1362,6 +1930,17 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     if tracer is not None:
         tracer.uninstall()
         tracer.flush()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(fixturedef: Any, request: Any) -> Any:
+    tracer = request.config.stash.get(_TRACER_KEY, None)
+    token = tracer.begin_fixture_setup(fixturedef) if tracer is not None else None
+    try:
+        yield
+    finally:
+        if tracer is not None and token is not None:
+            tracer.end_fixture_setup(fixturedef, token)
 
 
 @pytest.hookimpl(hookwrapper=True)

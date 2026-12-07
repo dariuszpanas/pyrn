@@ -33,6 +33,7 @@ pub use config::{ConftestPolicy, DEFAULT_NORECURSEDIRS, PyrnConfig, UnknownPathP
 pub use dynamic::{
     AggregatedDynamicDeps, DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, SharedFileTrace,
     TRACE_SCHEMA_VERSION_V2, base_nodeid, is_verified_pep669_audit_backend,
+    is_verified_reflect_lines_backend, is_verified_symbol_backend,
 };
 pub use graph::{
     BuildTimings, CacheSafety, ChangedFileSpec, DJANGO_HUB_PREFIX, DependencyGraph,

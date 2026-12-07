@@ -4192,7 +4192,7 @@ fn reflected_stat_and_metadata_readers_preserve_tia_and_cas_invalidation() {
     );
     benign.insert(
         "tests/test_blob_exists.py",
-        b"class Blob:\n    def exists(self):\n        return True\ndef test_b():\n    fn = getattr(Blob(), 'exists', None)\n    assert callable(fn) and fn()\n".to_vec(),
+        b"class Blob:\n    def exists(self):\n        return True\ndef test_b():\n    b = Blob()\n    assert callable(getattr(b, 'exists', None))\n    assert getattr(b, 'exists', None) is not None\n".to_vec(),
     );
     let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&benign));
     let verified = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
@@ -4224,4 +4224,1337 @@ fn reflected_stat_and_metadata_readers_preserve_tia_and_cas_invalidation() {
         plan(&benign, &benign_cand, ConfidenceTier::StrictImpacted, None).selected_files,
         ["tests/test_direct_version.py"]
     );
+}
+
+#[test]
+fn computed_reflective_calls_metadata_and_defaults_fail_closed_with_exact_spans() {
+    // 1. Static fail-closed reflect taints (Codex PRRT_kwDOV9gUg87Adp2i + #358 items).
+    let tainted_cases: &[(&str, &str, &str, bool)] = &[
+        (
+            "getattr_dyn_call",
+            "def probe(fs, method):\n    return getattr(fs, method)('VERSION').st_size\ndef test_t():\n    import os\n    assert probe(os, 'stat') >= 0\n",
+            "call:reflect.dynamic_call",
+            true,
+        ),
+        (
+            "getattr_dyn_deferred",
+            "def probe(fs, method):\n    fn = getattr(fs, method)\n    return fn('VERSION').st_size\ndef test_t():\n    import os\n    assert probe(os, 'stat') >= 0\n",
+            "call:reflect.dynamic_call",
+            true,
+        ),
+        (
+            "dunder_dict_dyn_call",
+            "def probe(obj, method):\n    return obj.__dict__[method]('VERSION')\ndef test_t():\n    assert probe(object, 'x') is None\n",
+            "call:reflect.dynamic_call",
+            true,
+        ),
+        (
+            "globals_dyn_call_cas_only",
+            "def f():\n    return 1\ndef test_t():\n    k = 'f'\n    assert globals()[k]() == 1\n",
+            "call:reflect.dynamic_call",
+            false,
+        ),
+        (
+            "exists_3arg_deferred_call",
+            "def test_t(p):\n    fn = getattr(p, 'exists', None)\n    return fn()\n",
+            "call:reflect.fs.exists",
+            true,
+        ),
+        (
+            "exists_3arg_conditional_call",
+            "def fallback():\n    return False\ndef test_t(p, cond):\n    return (getattr(p, 'exists', None) if cond else fallback)()\n",
+            "call:reflect.fs.exists",
+            true,
+        ),
+        (
+            "exists_3arg_escape_return",
+            "def leak(p):\n    return getattr(p, 'exists', None)\ndef test_t(p):\n    assert leak(p) is not None\n",
+            "call:reflect.fs.exists",
+            true,
+        ),
+        (
+            "path_resolve_dynamic",
+            "def test_t(p):\n    return getattr(p, 'resolve')(strict=True)\n",
+            "call:reflect.fs.resolve",
+            true,
+        ),
+        (
+            "filecmp_cmp_dynamic",
+            "import filecmp\ndef test_t(a):\n    return filecmp.cmp(a, 'VERSION')\n",
+            "call:reflect.fs.cmp",
+            true,
+        ),
+        (
+            "filecmp_cmpfiles",
+            "import filecmp\ndef test_t():\n    return filecmp.cmpfiles('a', 'b', ['VERSION'])\n",
+            "call:reflect.fs.cmpfiles",
+            true,
+        ),
+        (
+            "direct_os_stat_var",
+            "import os\ndef test_t(p):\n    return os.stat(p).st_size\n",
+            "call:reflect.fs.stat",
+            true,
+        ),
+        (
+            "direct_path_var_exists",
+            "from pathlib import Path\ndef test_t(p):\n    return Path(p).exists()\n",
+            "call:reflect.fs.exists",
+            true,
+        ),
+        (
+            "param_os_path_exists_var",
+            "def helper(fs, p):\n    return fs.path.exists(p)\ndef test_t():\n    import os\n    assert helper(os, 'VERSION')\n",
+            "call:reflect.fs.exists",
+            true,
+        ),
+        (
+            "param_os_stat_var",
+            "def helper(fs, p):\n    return fs.stat(p).st_size\ndef test_t():\n    import os\n    assert helper(os, 'VERSION') >= 0\n",
+            "call:reflect.fs.stat",
+            true,
+        ),
+        (
+            "shadowed_dunder_file_resolve",
+            "from pathlib import Path\ndef test_t(dyn):\n    __file__ = dyn\n    return Path(__file__).resolve()\n",
+            "call:reflect.fs.resolve",
+            true,
+        ),
+        (
+            "shadowed_path_ctor_resolve",
+            "def Path(x):\n    return x\ndef test_t():\n    return Path(__file__).resolve()\n",
+            "call:reflect.fs.resolve",
+            true,
+        ),
+        (
+            "param_os_stat_aliased_var",
+            "def helper(fs, p):\n    fn = fs.stat\n    return fn(p).st_size\ndef test_t():\n    import os\n    assert helper(os, 'VERSION') >= 0\n",
+            "call:reflect.fs.stat",
+            true,
+        ),
+        (
+            "param_os_stat_partial_escape",
+            "import functools\ndef helper(fs):\n    return functools.partial(fs.stat, 'VERSION')().st_size\ndef test_t():\n    import os\n    assert helper(os) >= 0\n",
+            "call:reflect.fs.stat",
+            true,
+        ),
+        (
+            "param_os_stat_map_escape",
+            "def helper(fs):\n    return list(map(fs.stat, ['VERSION']))\ndef test_t():\n    import os\n    assert helper(os)\n",
+            "call:reflect.fs.stat",
+            true,
+        ),
+        (
+            "param_os_path_aliased_exists_var",
+            "def helper(fs, p):\n    osp = fs.path\n    return osp.exists(p)\ndef test_t():\n    import os\n    assert helper(os, 'VERSION')\n",
+            "call:reflect.fs.exists",
+            true,
+        ),
+        (
+            "escaped_os_stat_partial",
+            "import functools, os\ndef test_t():\n    return functools.partial(os.stat, 'VERSION')()\n",
+            "call:reflect.fs.os.stat",
+            true,
+        ),
+        (
+            "escaped_os_stat_map",
+            "import os\ndef test_t():\n    return list(map(os.stat, ['VERSION']))\n",
+            "call:reflect.fs.os.stat",
+            true,
+        ),
+        (
+            "fn_dunder_defaults",
+            "def f(x=1):\n    return x\ndef test_t():\n    return f.__defaults__\n",
+            "call:reflect.defaults",
+            true,
+        ),
+        (
+            "fn_dunder_kwdefaults",
+            "def f(*, x=1):\n    return x\ndef test_t():\n    return f.__kwdefaults__\n",
+            "call:reflect.defaults",
+            true,
+        ),
+    ];
+    for &(label, src, expected_tag, expect_unres_io) in tainted_cases {
+        let mut tree = InMemoryTree::default();
+        tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        let path = format!("tests/test_{label}.py");
+        tree.insert(&path, src.as_bytes().to_vec());
+        let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&tree));
+        let legacy_verified = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ".to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: format!("{path}::test_t"),
+                file_path: path.clone(),
+                outcome: "passed".to_owned(),
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&tree, Some(&legacy_verified), cfg);
+        assert_eq!(
+            g.py_files[&path].uses_unresolvable_asset_io, expect_unres_io,
+            "case {label} uses_unresolvable_asset_io mismatch"
+        );
+        let idx = g
+            .tests
+            .iter()
+            .position(|t| t.nodeid == format!("{path}::test_t"))
+            .unwrap();
+        assert!(
+            matches!(
+                &g.test_safety[idx],
+                CacheSafety::TaintedAlwaysRun { reasons } if reasons.iter().any(|r| r == expected_tag)
+            ),
+            "case {label} must keep {expected_tag} under legacy trace, got {:?}",
+            g.test_safety[idx]
+        );
+    }
+
+    // 2. `sys.modules[io_mod]` fails closed for all unaudited FS/DB modules.
+    for mod_name in [
+        "os", "os.path", "pathlib", "shutil", "glob", "sqlite3", "filecmp",
+    ] {
+        let mut tree = InMemoryTree::default();
+        tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        let src =
+            format!("import sys\ndef test_t():\n    m = sys.modules['{mod_name}']\n    return m\n");
+        tree.insert("tests/test_sm.py", src.into_bytes());
+        let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&tree));
+        let g = pyrn_core::DependencyGraph::build(&tree, None, cfg);
+        assert!(
+            matches!(
+                &g.test_safety[0],
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r.starts_with("call:reflect."))
+            ),
+            "sys.modules['{mod_name}'] must fail closed with call:reflect.*, got {:?}",
+            g.test_safety[0]
+        );
+    }
+
+    // 3. Literal Path.resolve / filecmp.cmp / __file__ anchors / param literal metadata stay clean.
+    let mut clean = InMemoryTree::default();
+    clean.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    clean.insert("VERSION", b"1\n".to_vec());
+    clean.insert("OTHER.txt", b"1\n".to_vec());
+    clean.insert(
+        "tests/test_clean_io.py",
+        concat!(
+            "import filecmp, os\n",
+            "from pathlib import Path\n",
+            "BASE = Path(__file__).resolve().parent\n",
+            "REAL = os.path.realpath(__file__)\n",
+            "ABSP = os.path.abspath(__file__)\n",
+            "def p_exists(fs):\n",
+            "    return fs.path.exists('VERSION') and fs.stat('VERSION').st_size >= 0\n",
+            "def test_ok():\n",
+            "    _ = getattr(Path('VERSION'), 'resolve')(strict=True)\n",
+            "    assert filecmp.cmp('VERSION', 'OTHER.txt')\n",
+            "    assert p_exists(os) and BASE and REAL and ABSP\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&clean));
+    let g_clean = pyrn_core::DependencyGraph::build(&clean, None, cfg);
+    let py = &g_clean.py_files["tests/test_clean_io.py"];
+    assert!(
+        !py.uses_unresolvable_asset_io,
+        "clean literal/anchor IO must not set uses_unresolvable_asset_io: {:?}",
+        py.dynamic_import_reasons
+    );
+    assert!(py.module_taint_reasons.is_empty());
+    assert_eq!(g_clean.test_safety[0], CacheSafety::DeterministicCacheable);
+    assert!(py.asset_path_refs.iter().any(|p| p == "VERSION"));
+    assert!(py.asset_path_refs.iter().any(|p| p == "OTHER.txt"));
+
+    // 4. Invariant 1: lazy default escape routes into symbol body span (NOT module_taint_reasons),
+    //    while eager default call stays in module_taint_reasons; class method records exact span.
+    let mut inv = InMemoryTree::default();
+    inv.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    inv.insert(
+        "pkg/lazy_mod.py",
+        concat!(
+            "import os\n",
+            "def helper(p, normpath_fn=os.path.realpath):\n",
+            "    return p\n",
+            "class Proxy:\n",
+            "    tag = 1\n",
+            "    def dispatch(self, k):\n",
+            "        return getattr(self, k)()\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    inv.insert(
+        "pkg/eager_mod.py",
+        concat!(
+            "import os\n",
+            "def probe(fs, m):\n",
+            "    return getattr(fs, m)('VERSION')\n",
+            "def eager_default(x=probe(os, 'stat')):\n",
+            "    return x\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    inv.insert(
+        "tests/test_inv.py",
+        b"import pkg.lazy_mod, pkg.eager_mod\ndef test_i():\n    assert pkg.lazy_mod.Proxy.tag == 1\n"
+            .to_vec(),
+    );
+    let g_inv = pyrn_core::DependencyGraph::build(
+        &inv,
+        None,
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&inv)),
+    );
+    let lazy_py = &g_inv.py_files["pkg/lazy_mod.py"];
+    assert!(
+        lazy_py.module_taint_reasons.is_empty(),
+        "lazy default escape must stay out of module_taint_reasons: {:?}",
+        lazy_py.module_taint_reasons
+    );
+    assert!(
+        lazy_py.symbols["helper"]
+            .taint_reasons
+            .iter()
+            .any(|r| r == "call:reflect.fs.os.path.realpath")
+    );
+    assert_eq!(
+        lazy_py.symbol_reflect_lines.get("helper"),
+        Some(&vec![(2, 3)])
+    );
+    assert_eq!(
+        lazy_py.symbol_reflect_lines.get("Proxy"),
+        Some(&vec![(7, 7)])
+    );
+    let eager_py = &g_inv.py_files["pkg/eager_mod.py"];
+    assert!(
+        eager_py
+            .module_taint_reasons
+            .iter()
+            .any(|r| r == "call:reflect.dynamic_call")
+            || eager_py.symbols["probe"]
+                .taint_reasons
+                .iter()
+                .any(|r| r == "call:reflect.dynamic_call")
+    );
+    let mut eager_stat = InMemoryTree::default();
+    eager_stat.insert(
+        "pkg/e.py",
+        b"import os\nP = 'VERSION'\ndef f(x=os.stat(P)):\n    return x\n".to_vec(),
+    );
+    let g_es =
+        pyrn_core::DependencyGraph::build(&eager_stat, None, pyrn_core::GraphConfig::default());
+    assert!(
+        g_es.py_files["pkg/e.py"]
+            .module_taint_reasons
+            .iter()
+            .any(|r| r == "call:reflect.fs.stat"),
+        "eager default call os.stat(P) must land in module_taint_reasons: {:?}",
+        g_es.py_files["pkg/e.py"].module_taint_reasons
+    );
+}
+
+#[test]
+fn b2_symbol_and_reflect_line_trace_refinement_and_fixture_safety_net() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    tree.insert(
+        "pkg/helpers.py",
+        concat!(
+            "def outer(obj, k):\n",
+            "    def inner():\n",
+            "        return getattr(obj, k)()\n",
+            "    return inner()\n",
+            "class Runner:\n",
+            "    def ok(self):\n",
+            "        return 1\n",
+            "    def dyn(self, k):\n",
+            "        return getattr(self, k)()\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/conftest.py",
+        concat!(
+            "import pytest\n",
+            "from pkg.helpers import outer\n",
+            "@pytest.fixture(scope='session')\n",
+            "def sess_fx():\n",
+            "    return 1\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/test_b2.py",
+        concat!(
+            "from pkg.helpers import Runner, outer\n",
+            "def test_clean():\n",
+            "    assert Runner().ok() == 1\n",
+            "def test_nested():\n",
+            "    assert outer(Runner(), 'ok') == 1\n",
+            "def test_method():\n",
+            "    assert Runner().dyn('ok') == 1\n",
+            "def test_with_sess(sess_fx):\n",
+            "    assert sess_fx == 1\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&tree));
+    let safety_for = |backend: &str,
+                      traces: Vec<DynamicTestTrace>|
+     -> std::collections::BTreeMap<String, CacheSafety> {
+        let idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: backend.to_owned(),
+            tests: traces,
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&tree, Some(&idx), cfg.clone());
+        g.tests
+            .iter()
+            .zip(g.test_safety.iter())
+            .map(|(t, s)| (t.symbol_name.clone(), s.clone()))
+            .collect()
+    };
+    let mk_trace = |name: &str, syms: &[&str], taints: &[&str]| DynamicTestTrace {
+        nodeid: format!("tests/test_b2.py::{name}"),
+        file_path: "tests/test_b2.py".to_owned(),
+        outcome: "passed".to_owned(),
+        executed_py_files: vec!["pkg/helpers.py".to_owned(), "tests/test_b2.py".to_owned()],
+        executed_symbols: syms.iter().map(|s| (*s).to_owned()).collect(),
+        taint_reasons: taints.iter().map(|s| (*s).to_owned()).collect(),
+        ..DynamicTestTrace::default()
+    };
+
+    // Legacy backend (no +symbols): all fail closed on static call:reflect.dynamic_call.
+    let s_legacy = safety_for(
+        "pyrn-worker.sys.monitoring+audit+environ",
+        vec![mk_trace(
+            "test_clean",
+            &["tests/test_b2.py::test_clean"],
+            &[],
+        )],
+    );
+    assert!(s_legacy["test_clean"].is_tainted());
+
+    // +symbols (no +reflect_lines): clears unexecuted symbol, retains executed foo.<locals>.inner
+    // and Runner.dyn, and fails closed when session fixture lacks a traced executed symbol.
+    let s_sym = safety_for(
+        "pyrn-worker.sys.monitoring+audit+environ+symbols",
+        vec![
+            mk_trace("test_clean", &["tests/test_b2.py::test_clean"], &[]),
+            mk_trace(
+                "test_nested",
+                &[
+                    "tests/test_b2.py::test_nested",
+                    "pkg/helpers.py::outer.<locals>.inner",
+                ],
+                &[],
+            ),
+            mk_trace(
+                "test_method",
+                &[
+                    "tests/test_b2.py::test_method",
+                    "pkg/helpers.py::Runner.dyn",
+                ],
+                &[],
+            ),
+            mk_trace("test_with_sess", &["tests/test_b2.py::test_with_sess"], &[]),
+        ],
+    );
+    assert_eq!(s_sym["test_clean"], CacheSafety::DeterministicCacheable);
+    assert!(s_sym["test_nested"].is_tainted());
+    assert!(s_sym["test_method"].is_tainted());
+    assert!(
+        s_sym["test_with_sess"].is_tainted(),
+        "untraced session fixture must fail closed"
+    );
+
+    // +symbols+reflect_lines: executing Runner.ok (class body + clean method) stays cacheable
+    // unless dynamic:reflect_line:pkg/helpers.py::Runner is emitted; traced session fixture clears.
+    let s_lines = safety_for(
+        "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines",
+        vec![
+            mk_trace(
+                "test_clean",
+                &[
+                    "tests/test_b2.py::test_clean",
+                    "pkg/helpers.py::Runner",
+                    "pkg/helpers.py::Runner.ok",
+                ],
+                &[],
+            ),
+            mk_trace(
+                "test_method",
+                &[
+                    "tests/test_b2.py::test_method",
+                    "pkg/helpers.py::Runner.dyn",
+                ],
+                &["dynamic:reflect_line:pkg/helpers.py::Runner"],
+            ),
+            mk_trace(
+                "test_with_sess",
+                &[
+                    "tests/test_b2.py::test_with_sess",
+                    "tests/conftest.py::sess_fx",
+                ],
+                &[],
+            ),
+        ],
+    );
+    assert_eq!(s_lines["test_clean"], CacheSafety::DeterministicCacheable);
+    assert!(s_lines["test_method"].is_tainted());
+    assert_eq!(
+        s_lines["test_with_sess"],
+        CacheSafety::DeterministicCacheable
+    );
+}
+
+#[test]
+fn sys_modules_chained_submodules_line_offset_readers_and_unresolved_ns_comment_edits() {
+    // 1. sys.modules["pkg"].sub.leaf.calc() (both aliased and direct).
+    let mut base = InMemoryTree::default();
+    base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    base.insert("pkg/__init__.py", b"".to_vec());
+    base.insert("pkg/sub/__init__.py", b"".to_vec());
+    base.insert("pkg/sub/leaf.py", b"def calc():\n    return 1\n".to_vec());
+    base.insert(
+        "tests/test_aliased_chain.py",
+        b"import sys\ndef test_a():\n    m = sys.modules['pkg']\n    assert m.sub.leaf.calc() == 1\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_direct_chain.py",
+        b"import sys\ndef test_d():\n    assert sys.modules['pkg'].sub.leaf.calc() == 1\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_other.py",
+        b"def test_o():\n    assert True\n".to_vec(),
+    );
+    let mut cand = base.clone();
+    cand.insert("pkg/sub/leaf.py", b"def calc():\n    return 2\n".to_vec());
+    let sel = plan(&base, &cand, ConfidenceTier::StrictImpacted, None).selected_files;
+    assert!(
+        sel.contains(&"tests/test_aliased_chain.py".to_owned()),
+        "aliased sys.modules chain must select test_aliased_chain.py: {sel:?}"
+    );
+    assert!(
+        sel.contains(&"tests/test_direct_chain.py".to_owned()),
+        "direct sys.modules chain must select test_direct_chain.py: {sel:?}"
+    );
+    assert!(!sel.contains(&"tests/test_other.py".to_owned()));
+
+    // 2. Line-offset readers (co_firstlineno, co_lines, co_positions, linecache.getline) +
+    //    unresolved-namespace dynamic importer comment-only edit rotates CAS key & selects TIA.
+    let reader_cases: &[(&str, &str)] = &[
+        (
+            "co_firstlineno",
+            "from target import fn\ndef test_r():\n    assert fn.__code__.co_firstlineno == 1\n",
+        ),
+        (
+            "co_lines",
+            "from target import fn\ndef test_r():\n    assert list(fn.__code__.co_lines())\n",
+        ),
+        (
+            "co_positions",
+            "from target import fn\ndef test_r():\n    assert list(fn.__code__.co_positions())\n",
+        ),
+        (
+            "linecache_getline",
+            "from linecache import getline\nimport target\ndef test_r():\n    assert getline(target.__file__, 1)\n",
+        ),
+        (
+            "unresolved_ns_dyn_import",
+            "import importlib\ndef test_r():\n    name = 'target'\n    attr = 'fn'\n    m = importlib.import_module(name)\n    assert getattr(m, attr)() == 1\n",
+        ),
+    ];
+    for &(label, src) in reader_cases {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        b.insert("target.py", b"def fn():\n    return 1\n".to_vec());
+        b.insert("tests/test_r.py", src.as_bytes().to_vec());
+        b.insert(
+            "tests/test_plain.py",
+            b"def test_p():\n    assert 1\n".to_vec(),
+        );
+        let mut c = b.clone();
+        c.insert(
+            "target.py",
+            b"# shifted header comment\ndef fn():\n    return 1\n".to_vec(),
+        );
+        let p = plan(&b, &c, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            p.selected_files.contains(&"tests/test_r.py".to_owned()),
+            "comment/line-shift edit must select {label}: {:?}",
+            p.selected_files
+        );
+        assert!(!p.selected_files.contains(&"tests/test_plain.py".to_owned()));
+
+        let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&b));
+        let trace_for = || {
+            DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+                schema_version: 2,
+                python_version: "3.12".to_owned(),
+                monitoring_backend:
+                    "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines".to_owned(),
+                tests: vec![DynamicTestTrace {
+                    nodeid: "tests/test_r.py::test_r".to_owned(),
+                    file_path: "tests/test_r.py".to_owned(),
+                    outcome: "passed".to_owned(),
+                    executed_py_files: vec!["target.py".to_owned(), "tests/test_r.py".to_owned()],
+                    executed_symbols: vec![
+                        "tests/test_r.py::test_r".to_owned(),
+                        "target.py::fn".to_owned(),
+                    ],
+                    ..DynamicTestTrace::default()
+                }],
+                ..DynamicTraceFile::default()
+            })
+        };
+        let env = std::collections::BTreeMap::new();
+        let gb = pyrn_core::DependencyGraph::build(&b, Some(&trace_for()), cfg.clone());
+        let gc = pyrn_core::DependencyGraph::build(&c, Some(&trace_for()), cfg);
+        let kb = gb
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_r.py::test_r")
+            .unwrap()
+            .cache_key;
+        let kc = gc
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_r.py::test_r")
+            .unwrap()
+            .cache_key;
+        assert_ne!(
+            kb, kc,
+            "comment/line-shift edit in target.py must rotate raw CAS key for {label}"
+        );
+    }
+}
+
+#[test]
+fn review_373_374_conditional_defs_class_fixture_os_di_inspect_and_reflect_escapes() {
+    let env = std::collections::BTreeMap::new();
+    let cfg_of = |t: &InMemoryTree| {
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(t))
+    };
+    let make_trace = |backend: &str, nodeid: &str, file: &str, py_files: &[&str], syms: &[&str]| {
+        DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: backend.to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: nodeid.to_owned(),
+                file_path: file.to_owned(),
+                outcome: "passed".to_owned(),
+                executed_py_files: py_files.iter().map(|s| (*s).to_owned()).collect(),
+                executed_symbols: syms.iter().map(|s| (*s).to_owned()).collect(),
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        })
+    };
+    let sym_backend = "pyrn-worker.sys.monitoring+audit+environ+symbols";
+    let line_backend = "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines";
+
+    // 1. Conditional / redefined top-level `def` preserves `symbol_reflect_lines` across BOTH defs
+    //    and retains taint for purely conditional `if True: def f(...)`.
+    {
+        let mut t = InMemoryTree::default();
+        t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        t.insert(
+            "mod_redef.py",
+            b"import os\nCOND = True\ndef f(p):\n    return os.stat(p).st_size\nif COND:\n    def f(p):\n        return os.stat(p).st_size\nif COND:\n    def only_cond(p):\n        return os.stat(p).st_size\n".to_vec(),
+        );
+        t.insert(
+            "tests/test_cond.py",
+            b"from mod_redef import f, only_cond\ndef test_both():\n    return f('VERSION')\ndef test_only_cond():\n    return only_cond('VERSION')\n".to_vec(),
+        );
+        let g = pyrn_core::DependencyGraph::build(&t, None, cfg_of(&t));
+        let p = g.py_files.get("mod_redef.py").expect("parsed mod_redef");
+        let f_spans = p
+            .symbol_reflect_lines
+            .get("f")
+            .expect("symbol_reflect_lines for redefined f");
+        assert!(
+            f_spans.iter().any(|&(s, e)| s <= 4 && 4 <= e)
+                && f_spans.iter().any(|&(s, e)| s <= 7 && 7 <= e),
+            "redefined conditional def f must include BOTH line 4 and line 7: {f_spans:?}"
+        );
+        let oc_spans = p
+            .symbol_reflect_lines
+            .get("only_cond")
+            .expect("symbol_reflect_lines for purely conditional def");
+        assert!(
+            oc_spans.iter().any(|&(s, e)| s <= 10 && 10 <= e),
+            "purely conditional def must include line 10: {oc_spans:?}"
+        );
+        assert!(
+            p.conditional_symbol_taint_reasons
+                .get("only_cond")
+                .is_some_and(|rs| rs.iter().any(|r| r.starts_with("call:reflect.fs."))),
+            "purely conditional def taint missing: {:?}",
+            p.conditional_symbol_taint_reasons
+        );
+        let rec_untraced = g
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_cond.py::test_only_cond")
+            .unwrap();
+        assert!(matches!(
+            rec_untraced.safety,
+            CacheSafety::TaintedAlwaysRun { .. }
+        ));
+        let tr_sym = make_trace(
+            sym_backend,
+            "tests/test_cond.py::test_only_cond",
+            "tests/test_cond.py",
+            &["tests/test_cond.py", "mod_redef.py"],
+            &[
+                "tests/test_cond.py::test_only_cond",
+                "mod_redef.py::only_cond",
+            ],
+        );
+        let g_sym = pyrn_core::DependencyGraph::build(&t, Some(&tr_sym), cfg_of(&t));
+        let rec_sym = g_sym
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_cond.py::test_only_cond")
+            .unwrap();
+        assert!(matches!(
+            rec_sym.safety,
+            CacheSafety::TaintedAlwaysRun { .. }
+        ));
+    }
+
+    // 2. Conditional top-level `class` keys method taints & spans under the class name, not method.
+    {
+        let mut t = InMemoryTree::default();
+        t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        t.insert(
+            "mod_cls.py",
+            b"if True:\n    class Helper:\n        def unsafe(self, fs, m):\n            return getattr(fs, m)('VERSION').st_size\n        def safe(self):\n            return 1\n".to_vec(),
+        );
+        t.insert(
+            "tests/test_cls.py",
+            b"import os\nfrom mod_cls import Helper\ndef test_u():\n    return Helper().unsafe(os, 'stat')\n".to_vec(),
+        );
+        let g = pyrn_core::DependencyGraph::build(&t, None, cfg_of(&t));
+        let p = g.py_files.get("mod_cls.py").expect("parsed mod_cls");
+        assert!(
+            p.conditional_symbol_taint_reasons
+                .get("Helper")
+                .is_some_and(|rs| rs.iter().any(|r| r == "call:reflect.dynamic_call")),
+            "conditional class method taint must be keyed under Helper: {:?}",
+            p.conditional_symbol_taint_reasons
+        );
+        assert!(!p.conditional_symbol_taint_reasons.contains_key("unsafe"));
+        let spans = p
+            .symbol_reflect_lines
+            .get("Helper")
+            .expect("symbol_reflect_lines for Helper");
+        assert!(
+            spans.iter().any(|&(s, e)| s <= 4 && 4 <= e),
+            "Helper span must cover line 4: {spans:?}"
+        );
+        assert!(
+            !spans.iter().any(|&(s, e)| s <= 6 && 6 <= e),
+            "Helper span must not cover safe() line 6: {spans:?}"
+        );
+        let tr_sym = make_trace(
+            sym_backend,
+            "tests/test_cls.py::test_u",
+            "tests/test_cls.py",
+            &["tests/test_cls.py", "mod_cls.py"],
+            &["tests/test_cls.py::test_u", "mod_cls.py::Helper.unsafe"],
+        );
+        let g_sym = pyrn_core::DependencyGraph::build(&t, Some(&tr_sym), cfg_of(&t));
+        let rec = g_sym
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_cls.py::test_u")
+            .unwrap();
+        assert!(matches!(rec.safety, CacheSafety::TaintedAlwaysRun { .. }));
+    }
+
+    // 3. Class-scoped renamed fixture is NOT satisfied by executing a sibling helper method.
+    {
+        let mut t = InMemoryTree::default();
+        t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        t.insert(
+            "dep.py",
+            b"def dyn_call(obj, m):\n    return getattr(obj, m)('VERSION')\n".to_vec(),
+        );
+        t.insert(
+            "tests/test_cfx.py",
+            b"import pytest\nfrom dep import dyn_call\nclass TestCls:\n    @pytest.fixture(scope='class', name='fx_alias')\n    def _setup_fx(self):\n        return 1\n    def helper(self):\n        return 2\n    def test_one(self, fx_alias):\n        assert fx_alias + self.helper() == 3\n".to_vec(),
+        );
+        let tr_sibling = make_trace(
+            line_backend,
+            "tests/test_cfx.py::TestCls::test_one",
+            "tests/test_cfx.py",
+            &["tests/test_cfx.py"],
+            &[
+                "tests/test_cfx.py::TestCls.test_one",
+                "tests/test_cfx.py::TestCls.helper",
+            ],
+        );
+        let g_sib = pyrn_core::DependencyGraph::build(&t, Some(&tr_sibling), cfg_of(&t));
+        let rec_sib = g_sib
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_cfx.py::TestCls::test_one")
+            .unwrap();
+        assert!(
+            matches!(rec_sib.safety, CacheSafety::TaintedAlwaysRun { .. }),
+            "sibling helper must NOT mark untraced class-scoped fixture as traced: {:?}",
+            rec_sib.safety
+        );
+
+        let tr_fx = make_trace(
+            line_backend,
+            "tests/test_cfx.py::TestCls::test_one",
+            "tests/test_cfx.py",
+            &["tests/test_cfx.py"],
+            &[
+                "tests/test_cfx.py::TestCls.test_one",
+                "tests/test_cfx.py::TestCls.helper",
+                "tests/test_cfx.py::TestCls._setup_fx",
+            ],
+        );
+        let g_fx = pyrn_core::DependencyGraph::build(&t, Some(&tr_fx), cfg_of(&t));
+        let rec_fx = g_fx
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_cfx.py::TestCls::test_one")
+            .unwrap();
+        assert_eq!(rec_fx.safety, CacheSafety::DeterministicCacheable);
+    }
+
+    // 4. Bare `os` DI escape gaps (`fs.access`, `fs.path.abspath`, partial).
+    let di_cases = [
+        (
+            "alias_access",
+            "import os\ndef h(fs, p):\n    fn = fs.access\n    return fn(p, 0)\ndef test_p():\n    return h(os, 'VERSION')\n",
+        ),
+        (
+            "partial_access",
+            "import functools, os\ndef h(fs):\n    return functools.partial(fs.access, 'VERSION', 0)()\ndef test_p():\n    return h(os)\n",
+        ),
+        (
+            "alias_path_abspath",
+            "import os\ndef h(fs, p):\n    fn = fs.path.abspath\n    return fn(p)\ndef test_p():\n    return h(os, 'VERSION')\n",
+        ),
+        (
+            "partial_path_abspath",
+            "import functools, os\ndef h(fs):\n    return functools.partial(fs.path.abspath, 'VERSION')()\ndef test_p():\n    return h(os)\n",
+        ),
+    ];
+    for &(label, src) in &di_cases {
+        let mut t = InMemoryTree::default();
+        t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        t.insert("VERSION", b"1\n".to_vec());
+        t.insert("tests/test_p.py", src.as_bytes().to_vec());
+        let g = pyrn_core::DependencyGraph::build(&t, None, cfg_of(&t));
+        assert!(
+            g.py_files["tests/test_p.py"].uses_unresolvable_asset_io,
+            "{label} must set uses_unresolvable_asset_io"
+        );
+        let rec = g
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_p.py::test_p")
+            .unwrap();
+        assert!(
+            matches!(rec.safety, CacheSafety::TaintedAlwaysRun { ref reasons } if reasons.iter().any(|r| r.starts_with("call:reflect.fs."))),
+            "{label} must be tainted with call:reflect.fs.*, got {:?}",
+            rec.safety
+        );
+    }
+
+    // 5. `inspect.{signature,getfullargspec,getargspec,getcallargs,Signature.from_callable}` gated on lazy default escape.
+    for &(label, call_expr) in &[
+        (
+            "signature",
+            "inspect.signature(h).parameters['fn'].default('VERSION')",
+        ),
+        (
+            "getfullargspec",
+            "inspect.getfullargspec(h).defaults[0]('VERSION')",
+        ),
+        ("getcallargs", "inspect.getcallargs(h)['fn']('VERSION')"),
+        (
+            "from_callable",
+            "inspect.Signature.from_callable(h).parameters['fn'].default('VERSION')",
+        ),
+    ] {
+        let mut t = InMemoryTree::default();
+        t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        t.insert(
+            "lazy_mod.py",
+            b"import os\ndef h(fn=os.path.realpath):\n    return fn('VERSION')\n".to_vec(),
+        );
+        t.insert(
+            "tests/test_sig.py",
+            format!(
+                "import inspect\nfrom lazy_mod import h\ndef test_sig():\n    return {call_expr}\ndef test_clean():\n    return 1\n"
+            )
+            .into_bytes(),
+        );
+        let tr = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: line_backend.to_owned(),
+            tests: vec![
+                DynamicTestTrace {
+                    nodeid: "tests/test_sig.py::test_sig".to_owned(),
+                    file_path: "tests/test_sig.py".to_owned(),
+                    outcome: "passed".to_owned(),
+                    executed_py_files: vec!["tests/test_sig.py".to_owned()],
+                    executed_symbols: vec!["tests/test_sig.py::test_sig".to_owned()],
+                    ..DynamicTestTrace::default()
+                },
+                DynamicTestTrace {
+                    nodeid: "tests/test_sig.py::test_clean".to_owned(),
+                    file_path: "tests/test_sig.py".to_owned(),
+                    outcome: "passed".to_owned(),
+                    executed_py_files: vec!["tests/test_sig.py".to_owned()],
+                    executed_symbols: vec!["tests/test_sig.py::test_clean".to_owned()],
+                    ..DynamicTestTrace::default()
+                },
+            ],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&t, Some(&tr), cfg_of(&t));
+        let keys = g.compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted);
+        let sig_rec = keys
+            .iter()
+            .find(|k| k.nodeid == "tests/test_sig.py::test_sig")
+            .unwrap();
+        assert!(
+            matches!(sig_rec.safety, CacheSafety::TaintedAlwaysRun { ref reasons } if reasons.iter().any(|r| r == "call:reflect.defaults.inspect")),
+            "{label} must taint test_sig when closure has lazy default escape: {:?}",
+            sig_rec.safety
+        );
+        let clean_rec = keys
+            .iter()
+            .find(|k| k.nodeid == "tests/test_sig.py::test_clean")
+            .unwrap();
+        assert_eq!(clean_rec.safety, CacheSafety::DeterministicCacheable);
+    }
+    // Control: `inspect.signature` without any lazy default escape in closure stays cacheable.
+    {
+        let mut t = InMemoryTree::default();
+        t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        t.insert(
+            "tests/test_sig_ok.py",
+            b"import inspect\ndef plain(x=1):\n    return x\ndef test_ok():\n    assert 'x' in inspect.signature(plain).parameters\n".to_vec(),
+        );
+        let tr = make_trace(
+            line_backend,
+            "tests/test_sig_ok.py::test_ok",
+            "tests/test_sig_ok.py",
+            &["tests/test_sig_ok.py"],
+            &["tests/test_sig_ok.py::test_ok"],
+        );
+        let g = pyrn_core::DependencyGraph::build(&t, Some(&tr), cfg_of(&t));
+        let rec = g
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_sig_ok.py::test_ok")
+            .unwrap();
+        assert_eq!(rec.safety, CacheSafety::DeterministicCacheable);
+    }
+
+    // 6. Module-level and local rebinding of `Path` disables `__file__` anchor exemption (note a).
+    {
+        let mut t = InMemoryTree::default();
+        t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        t.insert(
+            "rebound_mod.py",
+            b"from pathlib import Path\nPath = lambda p: p\nBASE = Path(__file__).resolve()\n"
+                .to_vec(),
+        );
+        t.insert(
+            "rebound_local.py",
+            b"from pathlib import Path\ndef get_base():\n    Path = lambda p: p\n    return Path(__file__).resolve()\n".to_vec(),
+        );
+        t.insert(
+            "clean_mod.py",
+            b"from pathlib import Path\nBASE = Path(__file__).resolve().parent\n".to_vec(),
+        );
+        let g = pyrn_core::DependencyGraph::build(&t, None, cfg_of(&t));
+        assert!(
+            g.py_files["rebound_mod.py"]
+                .module_taint_reasons
+                .iter()
+                .any(|r| r.starts_with("call:reflect.fs.")),
+            "module-level Path rebinding must stay tainted: {:?}",
+            g.py_files["rebound_mod.py"].module_taint_reasons
+        );
+        assert!(
+            g.py_files["rebound_local.py"].symbols["get_base"]
+                .taint_reasons
+                .iter()
+                .any(|r| r.starts_with("call:reflect.fs.")),
+            "local Path rebinding must stay tainted: {:?}",
+            g.py_files["rebound_local.py"].symbols["get_base"].taint_reasons
+        );
+        assert!(g.py_files["clean_mod.py"].module_taint_reasons.is_empty());
+    }
+
+    // 7. Forward, lambda, call-arg, and cross-module escapes of uncalled `getattr(obj, dynamic)`.
+    let same_file_cases = [
+        (
+            "forward_def",
+            "import os\ndef test_t():\n    return get_reader(os, 'stat')('VERSION').st_size\ndef get_reader(m, k):\n    return getattr(m, k)\n",
+        ),
+        (
+            "forward_multihop",
+            "import os\ndef test_t():\n    return a(os, 'stat')('VERSION').st_size\ndef a(m, k):\n    return b(m, k)\ndef b(m, k):\n    return getattr(m, k)\n",
+        ),
+        (
+            "nested_local_def",
+            "import os\ndef test_t():\n    def inner(m, k):\n        return getattr(m, k)\n    return inner(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "immediate_lambda",
+            "import os\ndef test_t():\n    return (lambda m, k: getattr(m, k))(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "aliased_lambda",
+            "import os\ndef test_t():\n    g = lambda m, k: getattr(m, k)\n    fn = g(os, 'stat')\n    return fn('VERSION').st_size\n",
+        ),
+        (
+            "call_arg_escape",
+            "import os\ndef apply(fn, p):\n    return fn(p)\ndef test_t(k='stat'):\n    return apply(getattr(os, k), 'VERSION').st_size\n",
+        ),
+        (
+            "call_arg_alias_escape",
+            "import os\ndef apply(fn, p):\n    return fn(p)\ndef test_t(k='stat'):\n    fn = getattr(os, k)\n    return apply(fn, 'VERSION').st_size\n",
+        ),
+        (
+            "param_receiver_call_arg_escape",
+            "import os\ndef apply(fn, p):\n    return fn(p)\ndef wrap(m, k):\n    return apply(getattr(m, k), 'VERSION').st_size\ndef test_t():\n    return wrap(os, 'stat')\n",
+        ),
+        (
+            "path_return_getattr_escape",
+            "from pathlib import Path\ndef apply(fn):\n    return fn()\ndef get_pm(p, k):\n    return getattr(Path(p), k)\ndef test_t():\n    return apply(get_pm('VERSION', 'exists'))\n",
+        ),
+        (
+            "path_return_local_var_getattr_escape",
+            "from pathlib import Path\ndef apply(fn):\n    return fn()\ndef get_pm(p, k):\n    fn = getattr(Path(p), k)\n    return fn\ndef test_t():\n    return apply(get_pm('VERSION', 'exists'))\n",
+        ),
+        (
+            "path_param_receiver_call_arg_escape",
+            "from pathlib import Path\ndef apply(fn):\n    return fn()\ndef probe(p, k):\n    return apply(getattr(p, k))\ndef test_t(name='VERSION'):\n    return probe(Path(name), 'exists')\n",
+        ),
+        (
+            "map_escape",
+            "import os\ndef test_t(k='stat'):\n    return list(map(getattr(os, k), ['VERSION']))\n",
+        ),
+        (
+            "lambda_arg_escape",
+            "import os\ndef apply(fn, m, k):\n    return fn(m, k)('VERSION')\ndef test_t():\n    return apply(lambda m, k: getattr(m, k), os, 'stat')\n",
+        ),
+    ];
+    for &(label, src) in &same_file_cases {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        b.insert("VERSION", b"v1\n".to_vec());
+        b.insert("tests/test_t.py", src.as_bytes().to_vec());
+        let g = pyrn_core::DependencyGraph::build(&b, None, cfg_of(&b));
+        assert!(
+            g.py_files["tests/test_t.py"].uses_unresolvable_asset_io,
+            "{label} must set uses_unresolvable_asset_io"
+        );
+        let rec = g
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_t.py::test_t")
+            .unwrap();
+        assert!(
+            matches!(rec.safety, CacheSafety::TaintedAlwaysRun { ref reasons } if reasons.iter().any(|r| r == "call:reflect.dynamic_call")),
+            "{label} must have call:reflect.dynamic_call, got {:?}",
+            rec.safety
+        );
+        let mut c = b.clone();
+        c.insert("VERSION", b"v2\n".to_vec());
+        let p = plan(&b, &c, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            p.selected_files.contains(&"tests/test_t.py".to_owned()),
+            "{label} must be selected on VERSION edit: {:?}",
+            p.selected_files
+        );
+    }
+
+    // Cross-module variants (direct chain, local var call, alias import, module alias, re-export,
+    // forwarding wrapper, local import, call-arg escape) + uncalled benign control.
+    let cross_cases = [
+        (
+            "cross_var_call",
+            "import os\nfrom helpers import get_reader\ndef test_t():\n    fn = get_reader(os, 'stat')\n    return fn('VERSION').st_size\n",
+        ),
+        (
+            "cross_direct_chain",
+            "import os\nfrom helpers import get_reader as gr\ndef test_t():\n    return gr(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "cross_mod_alias",
+            "import os\nimport helpers as h\ndef test_t():\n    return h.get_reader(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "cross_reexport",
+            "import os\nfrom reexp import get_reader\ndef test_t():\n    return get_reader(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "cross_forwarding",
+            "import os\nfrom fwd import wrap\ndef test_t():\n    fn = wrap(os, 'stat')\n    return fn('VERSION').st_size\n",
+        ),
+        (
+            "cross_local_import",
+            "import os\ndef test_t():\n    from helpers import get_reader\n    fn = get_reader(os, 'stat')\n    return fn('VERSION').st_size\n",
+        ),
+        (
+            "cross_call_arg_result",
+            "import os\nfrom helpers import get_reader\ndef apply(fn, p):\n    return fn(p)\ndef test_t():\n    return apply(get_reader(os, 'stat'), 'VERSION').st_size\n",
+        ),
+        (
+            "cross_call_arg_helper",
+            "import os\nfrom helpers import get_reader\ndef run_with(getter):\n    return getter(os, 'stat')('VERSION').st_size\ndef test_t():\n    return run_with(get_reader)\n",
+        ),
+        (
+            "cross_path_var_call_arg_escape",
+            "from pathlib import Path\nfrom helpers import get_reader\ndef apply(fn):\n    return fn()\ndef test_t(name='VERSION'):\n    fn = get_reader(Path(name), 'exists')\n    return apply(fn)\n",
+        ),
+        (
+            "cross_wildcard_caller_escape",
+            "import os\nfrom helpers import *\ndef test_t():\n    return get_reader(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "cross_whole_module_reexport_escape",
+            "import os\nimport reexp_whole\ndef test_t():\n    return reexp_whole.helpers.get_reader(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "cross_whole_module_alias_reexport_escape",
+            "import os\nfrom reexp_alias import h\ndef test_t():\n    return h.get_reader(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "cross_whole_module_alias_attr_reexport_escape",
+            "import os\nimport reexp_alias as ra\ndef test_t():\n    return ra.h.get_reader(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "cross_whole_module_wildcard_reexport_escape",
+            "import os\nfrom reexp_alias import *\ndef test_t():\n    return h.get_reader(os, 'stat')('VERSION').st_size\n",
+        ),
+        (
+            "cross_reexported_os_getattr_escape",
+            "import some_mod\ndef apply(fn, p):\n    return fn(p)\ndef test_t(k='stat'):\n    return apply(getattr(some_mod.os, k), 'VERSION').st_size\n",
+        ),
+        (
+            "cross_reexported_os_alias_getattr_escape",
+            "import some_mod\ndef apply(fn, p):\n    return fn(p)\ndef test_t(k='stat'):\n    m = some_mod.os\n    return apply(getattr(m, k), 'VERSION').st_size\n",
+        ),
+        (
+            "cross_reexported_os_helper_escape",
+            "import some_mod\nfrom helpers import get_reader\ndef apply(fn, p):\n    return fn(p)\ndef test_t():\n    return apply(get_reader(some_mod.os, 'stat'), 'VERSION').st_size\n",
+        ),
+        (
+            "cross_cycle_reexport_escape",
+            "import os\nimport cyc_a\ndef test_t():\n    return cyc_a.cyc_b.helpers.get_reader(os, 'stat')('VERSION').st_size\n",
+        ),
+    ];
+    for &(label, src) in &cross_cases {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        b.insert("VERSION", b"v1\n".to_vec());
+        b.insert(
+            "helpers.py",
+            b"def get_reader(m, k):\n    return getattr(m, k)\n".to_vec(),
+        );
+        b.insert("some_mod.py", b"import os\nimport shutil\n".to_vec());
+        b.insert("reexp.py", b"from helpers import get_reader\n".to_vec());
+        b.insert("reexp_whole.py", b"import helpers\n".to_vec());
+        b.insert("reexp_alias.py", b"import helpers as h\n".to_vec());
+        b.insert("cyc_a.py", b"import cyc_b\n".to_vec());
+        b.insert("cyc_b.py", b"import cyc_a\nimport helpers\n".to_vec());
+        b.insert(
+            "fwd.py",
+            b"from helpers import get_reader\ndef wrap(m, k):\n    return get_reader(m, k)\n"
+                .to_vec(),
+        );
+        b.insert("tests/test_t.py", src.as_bytes().to_vec());
+        b.insert(
+            "tests/test_uncalled.py",
+            b"from helpers import get_reader\ndef test_u():\n    assert get_reader(object(), '__class__') is not None\n".to_vec(),
+        );
+        let g = pyrn_core::DependencyGraph::build(&b, None, cfg_of(&b));
+        assert!(
+            !g.py_files["helpers.py"].uses_unresolvable_asset_io,
+            "{label}: helpers.py itself must not set uses_unresolvable_asset_io"
+        );
+        assert!(
+            !g.py_files["tests/test_uncalled.py"].uses_unresolvable_asset_io,
+            "{label}: uncalled get_reader(object(), '__class__') control must stay clean"
+        );
+        assert!(
+            g.py_files["tests/test_t.py"].uses_unresolvable_asset_io,
+            "{label} must set uses_unresolvable_asset_io on caller"
+        );
+        assert!(
+            g.py_files["tests/test_t.py"]
+                .symbol_reflect_lines
+                .contains_key("test_t"),
+            "{label} must populate symbol_reflect_lines[test_t]"
+        );
+        let rec = g
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_t.py::test_t")
+            .unwrap();
+        assert!(
+            matches!(rec.safety, CacheSafety::TaintedAlwaysRun { ref reasons } if reasons.iter().any(|r| r == "call:reflect.dynamic_call")),
+            "{label} must taint caller with call:reflect.dynamic_call: {:?}",
+            rec.safety
+        );
+        let mut c = b.clone();
+        c.insert("VERSION", b"v2\n".to_vec());
+        let p = plan(&b, &c, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            p.selected_files.contains(&"tests/test_t.py".to_owned()),
+            "{label} must be selected on VERSION edit: {:?}",
+            p.selected_files
+        );
+    }
+
+    // Re-exported `<imported_mod>.os` parameter wrap and `<imported_mod>.shutil` escape.
+    for (label, src, expected_reason) in [
+        (
+            "reexported_os_param_wrap",
+            "import some_mod\ndef apply(fn, p):\n    return fn(p)\ndef wrap(m, k):\n    return apply(getattr(m, k), 'VERSION').st_size\ndef test_t():\n    return wrap(some_mod.os, 'stat')\n",
+            "call:reflect.dynamic_call",
+        ),
+        (
+            "reexported_shutil_escape",
+            "import some_mod\ndef apply(m, p):\n    return m.which(p)\ndef test_t():\n    return apply(some_mod.shutil, 'VERSION')\n",
+            "call:reflect.fs.some_mod.shutil",
+        ),
+    ] {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        b.insert("VERSION", b"v1\n".to_vec());
+        b.insert("some_mod.py", b"import os\nimport shutil\n".to_vec());
+        b.insert("tests/test_t.py", src.as_bytes().to_vec());
+        let g = pyrn_core::DependencyGraph::build(&b, None, cfg_of(&b));
+        assert!(
+            !g.py_files["some_mod.py"].has_bare_os_escape,
+            "{label}: plain import os/shutil must not mark some_mod.py as bare_os_escape"
+        );
+        assert!(
+            g.py_files["tests/test_t.py"].uses_unresolvable_asset_io,
+            "{label} must mark test_t.py uses_unresolvable_asset_io"
+        );
+        let rec = g
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_t.py::test_t")
+            .unwrap();
+        assert!(
+            matches!(rec.safety, CacheSafety::TaintedAlwaysRun { ref reasons } if reasons.iter().any(|r| r == expected_reason)),
+            "{label} must taint with {expected_reason}: {:?}",
+            rec.safety
+        );
+        let mut c = b.clone();
+        c.insert("VERSION", b"v2\n".to_vec());
+        let p = plan(&b, &c, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            p.selected_files.contains(&"tests/test_t.py".to_owned()),
+            "{label} must be selected on VERSION edit: {:?}",
+            p.selected_files
+        );
+    }
+
+    // Symbol-scoped bare-os / Path escape under verified `+symbols+reflect_lines` trace:
+    // test executing `Path(...)` stays tainted while sibling avoiding `Path(...)` stays cacheable.
+    {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        b.insert("VERSION", b"v1\n".to_vec());
+        b.insert(
+            "util.py",
+            b"from pathlib import Path\ndef unused_path(v):\n    return Path(v)\ndef apply(fn):\n    return fn()\ndef probe(p, k):\n    return apply(getattr(p, k))\n".to_vec(),
+        );
+        b.insert(
+            "tests/test_scoped.py",
+            b"from pathlib import Path\nimport util\ndef test_path():\n    return util.probe(Path('VERSION'), 'exists')\ndef test_clean():\n    return util.probe(object(), '__str__')\n".to_vec(),
+        );
+        let tr = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: line_backend.to_owned(),
+            tests: vec![
+                DynamicTestTrace {
+                    nodeid: "tests/test_scoped.py::test_path".to_owned(),
+                    file_path: "tests/test_scoped.py".to_owned(),
+                    outcome: "passed".to_owned(),
+                    executed_py_files: vec![
+                        "tests/test_scoped.py".to_owned(),
+                        "util.py".to_owned(),
+                    ],
+                    executed_symbols: vec![
+                        "tests/test_scoped.py::test_path".to_owned(),
+                        "util.py::apply".to_owned(),
+                        "util.py::probe".to_owned(),
+                    ],
+                    ..DynamicTestTrace::default()
+                },
+                DynamicTestTrace {
+                    nodeid: "tests/test_scoped.py::test_clean".to_owned(),
+                    file_path: "tests/test_scoped.py".to_owned(),
+                    outcome: "passed".to_owned(),
+                    executed_py_files: vec![
+                        "tests/test_scoped.py".to_owned(),
+                        "util.py".to_owned(),
+                    ],
+                    executed_symbols: vec![
+                        "tests/test_scoped.py::test_clean".to_owned(),
+                        "util.py::apply".to_owned(),
+                        "util.py::probe".to_owned(),
+                    ],
+                    ..DynamicTestTrace::default()
+                },
+            ],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&b, Some(&tr), cfg_of(&b));
+        let keys = g.compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted);
+        let rec_path = keys
+            .iter()
+            .find(|k| k.nodeid == "tests/test_scoped.py::test_path")
+            .unwrap();
+        assert!(
+            matches!(rec_path.safety, CacheSafety::TaintedAlwaysRun { ref reasons } if reasons.iter().any(|r| r == "call:reflect.dynamic_call")),
+            "test_path executing Path(...) must remain tainted under +symbols trace: {:?}",
+            rec_path.safety
+        );
+        let rec_clean = keys
+            .iter()
+            .find(|k| k.nodeid == "tests/test_scoped.py::test_clean")
+            .unwrap();
+        assert!(
+            matches!(rec_clean.safety, CacheSafety::DeterministicCacheable),
+            "test_clean avoiding Path(...) must stay DeterministicCacheable despite unused_path: {:?}",
+            rec_clean.safety
+        );
+    }
 }

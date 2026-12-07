@@ -516,7 +516,14 @@ pub async fn execute_unified_run_with_env(
                 &executed_full,
             );
             let py_ver = resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
-            let backend = merged_traces_backend(loaded_trace_in.as_ref(), &merged, &report.traces);
+            let backend = merged_traces_backend(
+                loaded_trace_in.as_ref(),
+                &merged,
+                &report.traces,
+                report.trace_symbols_verified,
+                report.trace_reflect_lines_verified,
+                false,
+            );
             write_trace_file(
                 trace_out,
                 &merged,
@@ -576,7 +583,14 @@ pub async fn execute_unified_run_with_env(
                     );
                     let py_ver =
                         resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
-                    let backend = merged_traces_backend(loaded_trace_in.as_ref(), &merged, &[]);
+                    let backend = merged_traces_backend(
+                        loaded_trace_in.as_ref(),
+                        &merged,
+                        &[],
+                        false,
+                        false,
+                        false,
+                    );
                     write_trace_file(trace_out, &merged, wall_ms as f64, &py_ver, backend, false)?;
                 }
                 return Ok(UnifiedRunOutcome {
@@ -803,9 +817,45 @@ pub async fn execute_unified_run_with_env(
             .flatten();
         match (local_opt, shared_opt) {
             (Some(local), Some(shared)) => {
-                let both_verified = local.is_all_backend_verified()
-                    && shared.is_all_backend_verified()
-                    && (!local.by_base_nodeid.is_empty() || !shared.by_base_nodeid.is_empty());
+                let non_empty =
+                    !local.by_base_nodeid.is_empty() || !shared.by_base_nodeid.is_empty();
+                let check_combined_tier = |all_ok: fn(&DynamicTraceIndex) -> bool,
+                                           base_ok: fn(&DynamicTraceIndex, &str) -> bool|
+                 -> bool {
+                    if !non_empty {
+                        return false;
+                    }
+                    if all_ok(&local) && all_ok(&shared) {
+                        return true;
+                    }
+                    local
+                        .by_nodeid
+                        .keys()
+                        .all(|nid| base_ok(&local, &base_nodeid(nid)))
+                        && shared
+                            .by_nodeid
+                            .keys()
+                            .filter(|nid| !local.by_nodeid.contains_key(*nid))
+                            .all(|nid| base_ok(&shared, &base_nodeid(nid)))
+                };
+                let backend = if !check_combined_tier(
+                    DynamicTraceIndex::is_all_backend_verified,
+                    DynamicTraceIndex::has_verified_backend_base_trace,
+                ) {
+                    String::new()
+                } else if !check_combined_tier(
+                    DynamicTraceIndex::is_all_symbols_backend_verified,
+                    DynamicTraceIndex::has_verified_symbols_backend_base_trace,
+                ) {
+                    "pyrn-worker.sys.monitoring+audit+environ".to_owned()
+                } else if check_combined_tier(
+                    DynamicTraceIndex::is_all_reflect_lines_backend_verified,
+                    DynamicTraceIndex::has_verified_reflect_lines_backend_base_trace,
+                ) {
+                    "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines".to_owned()
+                } else {
+                    "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned()
+                };
                 let mut combined = shared.by_nodeid;
                 for (nid, tr) in local.by_nodeid {
                     combined.insert(nid, tr);
@@ -813,11 +863,7 @@ pub async fn execute_unified_run_with_env(
                 DynamicTraceIndex::from_trace_file(DynamicTraceFile {
                     schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
                     python_version: String::new(),
-                    monitoring_backend: if both_verified {
-                        "pyrn-worker.sys.monitoring+audit+environ".to_owned()
-                    } else {
-                        String::new()
-                    },
+                    monitoring_backend: backend,
                     total_wall_ms: 0.0,
                     file_shared: BTreeMap::new(),
                     tests: combined.into_values().collect(),
@@ -1488,10 +1534,16 @@ pub async fn execute_unified_run_with_env(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         });
-        // Automatically enable PEP 669 + PEP 578 + os.environ tracing when caching is active so
-        // dynamic taints (subprocess.Popen/socket.connect), non-static nodeids, & env reads guard cache seeding!
+        // Automatically enable PEP 669 + PEP 578 + os.environ + symbol + targeted reflect-line
+        // tracing when caching is active so dynamic taints (subprocess.Popen/socket.connect),
+        // executed-symbol/line reflective-call refinement, non-static nodeids, & env reads guard
+        // cache seeding without false-tainting unexecuted helpers!
         if cas_opt.is_some() {
             exec_cfg.trace = true;
+            exec_cfg.trace_symbols = true;
+            exec_cfg.reflect_symbol_lines = Some(graph.collect_reflect_symbol_lines());
+        } else if exec_cfg.trace && exec_cfg.trace_symbols {
+            exec_cfg.reflect_symbol_lines = Some(graph.collect_reflect_symbol_lines());
         }
         let can_stream_cold_live =
             emit_ndjson_after && !use_daemon && cached_count == 0 && empty_cached_count == 0;
@@ -1752,8 +1804,15 @@ pub async fn execute_unified_run_with_env(
         // graph inputs are unchanged and `tiers_share_graph_config(run_cfg.tier, effective_tier)`.
         let mut updated_graph_opt: Option<DependencyGraph> = None;
         let mut traces_changed_graph_inputs = false;
+        let incoming_has_symbols = report.trace_symbols_verified;
+        let incoming_has_reflect_lines = report.trace_reflect_lines_verified;
         if !report.traces.is_empty() {
-            traces_changed_graph_inputs = trace_graph_inputs_changed(&dynamic_idx, &report.traces);
+            traces_changed_graph_inputs = trace_graph_inputs_changed(
+                &dynamic_idx,
+                &report.traces,
+                incoming_has_symbols,
+                incoming_has_reflect_lines,
+            );
             let graph_inputs_changed = !tiers_share_graph_config(run_cfg.tier, effective_tier)
                 || traces_changed_graph_inputs;
             let persisted_py_ver = probed_py_ver
@@ -1772,8 +1831,14 @@ pub async fn execute_unified_run_with_env(
                 &project_root,
                 &executed_full_files,
             );
-            let local_backend =
-                merged_traces_backend(Some(&dynamic_idx), &merged_list, &report.traces);
+            let local_backend = merged_traces_backend(
+                Some(&dynamic_idx),
+                &merged_list,
+                &report.traces,
+                incoming_has_symbols,
+                incoming_has_reflect_lines,
+                false,
+            );
             let _ = write_trace_file(
                 &persisted_trace_path,
                 &merged_list,
@@ -1789,8 +1854,14 @@ pub async fn execute_unified_run_with_env(
                     .flatten();
                 let shared_merged =
                     merge_traces_union_non_destructive(existing_shared.as_ref(), &report.traces);
-                let shared_backend =
-                    merged_traces_backend(existing_shared.as_ref(), &shared_merged, &report.traces);
+                let shared_backend = merged_traces_backend(
+                    existing_shared.as_ref(),
+                    &shared_merged,
+                    &report.traces,
+                    incoming_has_symbols,
+                    incoming_has_reflect_lines,
+                    true,
+                );
                 let _ = write_trace_file(
                     &shared_trace_path,
                     &shared_merged,
@@ -2204,7 +2275,16 @@ pub async fn execute_unified_run_with_env(
                 runtime_fp_opt.as_ref(),
             )
         });
-        let backend = merged_traces_backend(export_base, &merged, &report.traces);
+        let export_has_symbols = report.trace_symbols_verified;
+        let export_has_reflect_lines = report.trace_reflect_lines_verified;
+        let backend = merged_traces_backend(
+            export_base,
+            &merged,
+            &report.traces,
+            export_has_symbols,
+            export_has_reflect_lines,
+            false,
+        );
         write_trace_file(
             trace_out,
             &merged,
@@ -3263,12 +3343,22 @@ fn discover_test_paths_without_reread(
     (paths, spec_custom, unindexed_alias_targets)
 }
 
-fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, incoming: &[DynamicTestTrace]) -> bool {
+fn trace_graph_inputs_changed(
+    existing: &DynamicTraceIndex,
+    incoming: &[DynamicTestTrace],
+    incoming_has_symbols: bool,
+    incoming_has_reflect_lines: bool,
+) -> bool {
     for tr in incoming {
         let Some(prev) = existing.by_nodeid.get(&tr.nodeid) else {
             return true;
         };
-        if !existing.has_verified_backend_base_trace(&base_nodeid(&tr.nodeid)) {
+        let base = base_nodeid(&tr.nodeid);
+        if !existing.has_verified_backend_base_trace(&base)
+            || (incoming_has_symbols && !existing.has_verified_symbols_backend_base_trace(&base))
+            || (incoming_has_reflect_lines
+                && !existing.has_verified_reflect_lines_backend_base_trace(&base))
+        {
             return true;
         }
         if normalize_rel_path(&prev.file_path) != normalize_rel_path(&tr.file_path)
@@ -4352,23 +4442,62 @@ fn merged_traces_backend(
     existing: Option<&DynamicTraceIndex>,
     merged: &[DynamicTestTrace],
     incoming: &[DynamicTestTrace],
+    incoming_has_symbols: bool,
+    incoming_has_reflect_lines: bool,
+    is_union: bool,
 ) -> &'static str {
-    let all_verified = match existing {
-        None => true,
-        Some(prev) if prev.is_all_backend_verified() => true,
-        Some(prev) => {
-            let incoming_nodeids: BTreeSet<&str> =
-                incoming.iter().map(|t| t.nodeid.as_str()).collect();
-            merged.iter().all(|tr| {
-                incoming_nodeids.contains(tr.nodeid.as_str())
-                    || prev.has_verified_backend_base_trace(&base_nodeid(&tr.nodeid))
-            })
+    let incoming_nodeids: BTreeSet<&str> = incoming.iter().map(|t| t.nodeid.as_str()).collect();
+    let incoming_has_reflect_lines = incoming_has_symbols && incoming_has_reflect_lines;
+    let check_tier = |incoming_ok: bool,
+                      all_prev_ok: fn(&DynamicTraceIndex) -> bool,
+                      prev_base_ok: fn(&DynamicTraceIndex, &str) -> bool|
+     -> bool {
+        if !incoming_ok && !incoming.is_empty() {
+            return false;
+        }
+        if merged.is_empty() {
+            return incoming_ok;
+        }
+        match existing {
+            None => incoming_ok,
+            Some(prev) if incoming_ok && all_prev_ok(prev) => true,
+            Some(prev) => merged.iter().all(|tr| {
+                if incoming_nodeids.contains(tr.nodeid.as_str()) {
+                    incoming_ok
+                        && (!is_union
+                            || !prev.by_nodeid.contains_key(&tr.nodeid)
+                            || prev_base_ok(prev, &base_nodeid(&tr.nodeid)))
+                } else {
+                    prev_base_ok(prev, &base_nodeid(&tr.nodeid))
+                }
+            }),
         }
     };
-    if all_verified {
-        "pyrn-worker.sys.monitoring+audit+environ"
+    let all_verified = check_tier(
+        true,
+        DynamicTraceIndex::is_all_backend_verified,
+        DynamicTraceIndex::has_verified_backend_base_trace,
+    );
+    if !all_verified {
+        return "";
+    }
+    let all_symbols = check_tier(
+        incoming_has_symbols,
+        DynamicTraceIndex::is_all_symbols_backend_verified,
+        DynamicTraceIndex::has_verified_symbols_backend_base_trace,
+    );
+    if !all_symbols {
+        return "pyrn-worker.sys.monitoring+audit+environ";
+    }
+    let all_reflect_lines = check_tier(
+        incoming_has_reflect_lines,
+        DynamicTraceIndex::is_all_reflect_lines_backend_verified,
+        DynamicTraceIndex::has_verified_reflect_lines_backend_base_trace,
+    );
+    if all_reflect_lines {
+        "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines"
     } else {
-        ""
+        "pyrn-worker.sys.monitoring+audit+environ+symbols"
     }
 }
 
@@ -5032,6 +5161,25 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
 
     let mut worker_stats = pass1.worker_stats;
     worker_stats.extend(pass2.worker_stats);
+    let (trace_symbols_verified, trace_reflect_lines_verified) =
+        match (pass1.traces.is_empty(), pass2.traces.is_empty()) {
+            (true, true) => (
+                pass1.trace_symbols_verified && pass2.trace_symbols_verified,
+                pass1.trace_reflect_lines_verified && pass2.trace_reflect_lines_verified,
+            ),
+            (true, false) => (
+                pass2.trace_symbols_verified,
+                pass2.trace_reflect_lines_verified,
+            ),
+            (false, true) => (
+                pass1.trace_symbols_verified,
+                pass1.trace_reflect_lines_verified,
+            ),
+            (false, false) => (
+                pass1.trace_symbols_verified && pass2.trace_symbols_verified,
+                pass1.trace_reflect_lines_verified && pass2.trace_reflect_lines_verified,
+            ),
+        };
     let mut traces = pass1.traces;
     traces.extend(pass2.traces);
 
@@ -5085,6 +5233,8 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         zero_test_files: pass2.zero_test_files,
         empty_collection_cached: 0,
         dynamic_plugin_registered: true,
+        trace_symbols_verified,
+        trace_reflect_lines_verified,
         session_finalization_required: match (
             pass1.session_finalization_required,
             pass2.session_finalization_required,

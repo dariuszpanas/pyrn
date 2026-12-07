@@ -98,6 +98,8 @@ pub struct FixtureDef {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub def_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub method_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_name: Option<String>,
     pub scope: String,
@@ -239,6 +241,58 @@ pub struct ParsedPyFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_import_reasons: Vec<String>,
     pub module_taint_reasons: Vec<String>,
+    /// Taint reasons for conditional top-level `def`/`class` symbols (e.g. inside `if`/`try`)
+    /// that have no standalone `symbols` table entry because their enclosing statement is hashed
+    /// into `module_preamble_hash`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub conditional_symbol_taint_reasons: BTreeMap<String, Vec<String>>,
+    /// Merged, sorted 1-based inclusive `(start_line, end_line)` spans containing static
+    /// `:reflect.` taint sites for each top-level symbol (used by PEP 669 targeted local `LINE`
+    /// tracing). Omitted symbols fail closed on `PY_START`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_reflect_lines: BTreeMap<String, Vec<(u32, u32)>>,
+    /// Top-level symbols whose static `:reflect.` sites lacked a reliable statement line span
+    /// (must fail closed on `PY_START` even if cross-module propagation adds other spans).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbol_reflect_lines_incomplete: BTreeSet<String>,
+    /// True when any function/method in this file has a lazy default-parameter escape (e.g.
+    /// `def h(fn=os.path.realpath):`) routed out of `module_taint_reasons` into `body_taints`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_lazy_default_escape: bool,
+    /// True when module-level code calls or escapes `inspect.{signature,getfullargspec,getargspec,getcallargs}`
+    /// or `inspect.Signature.from_callable` (which can extract lazy default escapes without calling `h`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_calls_signature_introspection: bool,
+    /// Top-level symbols that call or escape `inspect` signature/default-introspection helpers.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbol_signature_introspection: BTreeSet<String>,
+    /// True when any expression in this file escapes bare `os` or a non-`__file__` `Path(...)` instance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_bare_os_escape: bool,
+    /// True when module-level code escapes bare `os` or a non-`__file__` `Path(...)` instance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_bare_os_escape: bool,
+    /// Top-level symbols that escape bare `os` or a non-`__file__` `Path(...)` instance.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbol_bare_os_escape: BTreeSet<String>,
+    /// True when module-level code escapes an uninvoked dynamic reflective lookup on an unknown
+    /// (parameter/arbitrary) receiver (gated on `has_bare_os_escape` in `DependencyGraph::build`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_escaped_dyn_reflect: bool,
+    /// Top-level symbols that escape an uninvoked dynamic reflective lookup on an unknown receiver.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbol_escaped_dyn_reflect: BTreeSet<String>,
+    /// Exported top-level symbol names (or `Class.method` pairs) that return an uninvoked dynamic
+    /// reflective lookup (e.g. `def get_reader(m, k): return getattr(m, k)`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reflective_returning_symbols: BTreeSet<String>,
+    /// Top-level symbols whose `return` forwards the result of another call (`sym -> {raw_callee}`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forwarded_return_callees: BTreeMap<String, BTreeSet<String>>,
+    /// Cross-module candidate callees whose return value is called or escaped, or that escape as a
+    /// callable value: `(raw_callee, enclosing_top_sym, start_line, end_line, requires_bare_os)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invoked_return_callees: Vec<(String, Option<String>, u32, u32, bool)>,
     /// True when module-level code, module-scoped hooks (`pytest_*`, `setup_module`, etc.), or
     /// source introspection may observe the checkout's filesystem path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -299,6 +353,43 @@ impl ParsedPyFile {
                 for r in &def.referenced_names {
                     if self.symbols.contains_key(r) && visited.insert(r.clone()) {
                         queue.push_back(r.clone());
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    /// Compute the intra-file forward symbol closure of `seed_names` for static taint BFS,
+    /// returning borrowed `&str` keys into `self.symbols` with zero `String` allocations.
+    #[must_use]
+    pub fn intra_taint_symbol_deps_borrowed<'a>(
+        &'a self,
+        seed_names: impl IntoIterator<Item = &'a str>,
+    ) -> std::collections::HashSet<&'a str> {
+        let mut visited: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+        if self.uses_unresolved_namespace {
+            visited.reserve(self.symbols.len());
+            for k in self.symbols.keys() {
+                visited.insert(k.as_str());
+            }
+            return visited;
+        }
+        let mut stack: Vec<&'a str> = Vec::new();
+        for name in seed_names {
+            if let Some((k, _)) = self.symbols.get_key_value(name)
+                && visited.insert(k.as_str())
+            {
+                stack.push(k.as_str());
+            }
+        }
+        while let Some(curr) = stack.pop() {
+            if let Some(def) = self.symbols.get(curr) {
+                for r in &def.taint_referenced_names {
+                    if let Some((k, _)) = self.symbols.get_key_value(r.as_str())
+                        && visited.insert(k.as_str())
+                    {
+                        stack.push(k.as_str());
                     }
                 }
             }
@@ -626,6 +717,10 @@ pub fn parse_python_file(
         &module_bound_names,
         "builtins",
     );
+    let dunder_file_shadowed = source.contains("__file__")
+        && (nested_rebindings.contains("__file__")
+            || module_bound_names.contains("__file__")
+            || suite_binds_ident_anywhere(&suite, "__file__"));
     let mut ctx = ExtractCtx {
         rel_path: rel_path.to_string(),
         source,
@@ -634,6 +729,7 @@ pub fn parse_python_file(
         nested_rebindings: &nested_rebindings,
         namespace_bindings: &module_bound_names,
         verified_builtins_aliases,
+        dunder_file_shadowed,
         is_conftest: rel_path == "conftest.py" || rel_path.ends_with("/conftest.py"),
         imports: Vec::new(),
         type_checking_imports: Vec::new(),
@@ -654,6 +750,10 @@ pub fn parse_python_file(
         module_usefixtures: Vec::new(),
         module_taint_reasons: BTreeSet::new(),
         symbol_taint_reasons: BTreeMap::new(),
+        current_reflect_range: None,
+        symbol_reflect_lines: BTreeMap::new(),
+        symbol_reflect_lines_incomplete: BTreeSet::new(),
+        line_starts: Vec::new(),
         imports_django: false,
         unittest_testcase_aliases: BTreeSet::new(),
         django_call_command_aliases: BTreeSet::new(),
@@ -672,7 +772,24 @@ pub fn parse_python_file(
         in_type_annotation_or_check: false,
         uses_unresolvable_dynamic_import: false,
         dynamic_import_reasons: BTreeSet::new(),
+        has_lazy_default_escape: false,
+        module_calls_signature_introspection: false,
+        symbol_signature_introspection: BTreeSet::new(),
+        has_bare_os_escape: false,
+        module_bare_os_escape: false,
+        symbol_bare_os_escape: BTreeSet::new(),
+        module_escaped_dyn_reflect: false,
+        symbol_escaped_dyn_reflect: BTreeSet::new(),
         reflective_returning_fns: BTreeSet::new(),
+        top_level_reflective_returning: BTreeSet::new(),
+        forwarded_return_callees: BTreeMap::new(),
+        invoked_return_callees: Vec::new(),
+        imported_symbol_bindings: BTreeSet::new(),
+        local_callable_aliases: BTreeMap::new(),
+        local_call_result_origins: BTreeMap::new(),
+        local_io_call_result_origins: BTreeMap::new(),
+        local_bound_names: BTreeSet::new(),
+        current_local_fn_name: None,
         loader_module_aliases: BTreeMap::new(),
         loader_fn_aliases: BTreeMap::new(),
         scoped_module_registry_attrs: BTreeMap::new(),
@@ -684,10 +801,13 @@ pub fn parse_python_file(
     for stmt in &suite {
         ctx.scan_top_level_metadata(stmt);
     }
+    ctx.prescan_reflective_returning_fns(&suite);
     for stmt in &suite {
         ctx.visit_top_stmt(stmt);
     }
 
+    let mut conditional_symbol_taint_reasons: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut conditional_checkout_loc_syms: BTreeSet<String> = BTreeSet::new();
     for (sym_name, tset) in &ctx.symbol_taint_reasons {
         if let Some(sym_def) = symbols.get_mut(sym_name) {
             for r in tset {
@@ -698,6 +818,22 @@ pub fn parse_python_file(
                 }
             }
             sym_def.taint_reasons.sort();
+        } else {
+            let entry = conditional_symbol_taint_reasons
+                .entry(sym_name.clone())
+                .or_default();
+            for r in tset {
+                if r == INTERNAL_CHECKOUT_LOC_TAG {
+                    conditional_checkout_loc_syms.insert(sym_name.clone());
+                } else if !entry.contains(r) {
+                    entry.push(r.clone());
+                }
+            }
+            if entry.is_empty() {
+                conditional_symbol_taint_reasons.remove(sym_name);
+            } else {
+                entry.sort();
+            }
         }
     }
 
@@ -705,7 +841,9 @@ pub fn parse_python_file(
     let mut mod_uses_checkout_location = ctx.uses_source_introspection
         || ctx.module_taint_reasons.contains(INTERNAL_CHECKOUT_LOC_TAG);
     for hook in &ctx.hook_symbols {
-        if symbols.get(hook).is_some_and(|s| s.uses_checkout_location) {
+        if symbols.get(hook).is_some_and(|s| s.uses_checkout_location)
+            || conditional_checkout_loc_syms.contains(hook)
+        {
             mod_uses_checkout_location = true;
         }
     }
@@ -764,6 +902,16 @@ pub fn parse_python_file(
         let mut seen_syms = BTreeSet::from([root_sym.to_owned()]);
         let mut sym_queue = VecDeque::from([root_sym.to_owned()]);
         while let Some(curr) = sym_queue.pop_front() {
+            if conditional_checkout_loc_syms.contains(&curr) {
+                t.uses_checkout_location = true;
+            }
+            if let Some(cond_taints) = conditional_symbol_taint_reasons.get(&curr) {
+                for r in cond_taints {
+                    if !t.taint_reasons.contains(r) {
+                        t.taint_reasons.push(r.clone());
+                    }
+                }
+            }
             if let Some(sdef) = symbols.get(&curr) {
                 if sdef.uses_checkout_location {
                     t.uses_checkout_location = true;
@@ -774,7 +922,11 @@ pub fn parse_python_file(
                     }
                 }
                 for next in &sdef.taint_referenced_names {
-                    if symbols.contains_key(next) && seen_syms.insert(next.clone()) {
+                    if (symbols.contains_key(next)
+                        || conditional_symbol_taint_reasons.contains_key(next)
+                        || conditional_checkout_loc_syms.contains(next))
+                        && seen_syms.insert(next.clone())
+                    {
                         sym_queue.push_back(next.clone());
                     }
                 }
@@ -807,11 +959,25 @@ pub fn parse_python_file(
             }
         }
         for rname in &fx.referenced_names {
-            if symbols.contains_key(rname) && seen_syms.insert(rname.clone()) {
+            if (symbols.contains_key(rname)
+                || conditional_symbol_taint_reasons.contains_key(rname)
+                || conditional_checkout_loc_syms.contains(rname))
+                && seen_syms.insert(rname.clone())
+            {
                 sym_queue.push_back(rname.clone());
             }
         }
         while let Some(curr) = sym_queue.pop_front() {
+            if conditional_checkout_loc_syms.contains(&curr) {
+                fx.uses_checkout_location = true;
+            }
+            if let Some(cond_taints) = conditional_symbol_taint_reasons.get(&curr) {
+                for r in cond_taints {
+                    if !fx.taint_reasons.contains(r) {
+                        fx.taint_reasons.push(r.clone());
+                    }
+                }
+            }
             if let Some(sdef) = symbols.get(&curr) {
                 if sdef.uses_checkout_location {
                     fx.uses_checkout_location = true;
@@ -822,7 +988,11 @@ pub fn parse_python_file(
                     }
                 }
                 for next in &sdef.taint_referenced_names {
-                    if symbols.contains_key(next) && seen_syms.insert(next.clone()) {
+                    if (symbols.contains_key(next)
+                        || conditional_symbol_taint_reasons.contains_key(next)
+                        || conditional_checkout_loc_syms.contains(next))
+                        && seen_syms.insert(next.clone())
+                    {
                         sym_queue.push_back(next.clone());
                     }
                 }
@@ -830,6 +1000,17 @@ pub fn parse_python_file(
         }
         fx.taint_reasons.sort();
         fx.taint_reasons.dedup();
+    }
+
+    let mut symbol_reflect_lines: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+    for (sym, spans) in ctx.symbol_reflect_lines {
+        if ctx.symbol_reflect_lines_incomplete.contains(&sym) {
+            continue;
+        }
+        let merged = merge_line_spans(spans);
+        if !merged.is_empty() {
+            symbol_reflect_lines.insert(sym, merged);
+        }
     }
 
     ParsedPyFile {
@@ -867,6 +1048,20 @@ pub fn parse_python_file(
         uses_unresolvable_dynamic_import: ctx.uses_unresolvable_dynamic_import,
         dynamic_import_reasons: ctx.dynamic_import_reasons.into_iter().collect(),
         module_taint_reasons: mod_taints,
+        conditional_symbol_taint_reasons,
+        symbol_reflect_lines,
+        symbol_reflect_lines_incomplete: ctx.symbol_reflect_lines_incomplete,
+        has_lazy_default_escape: ctx.has_lazy_default_escape,
+        module_calls_signature_introspection: ctx.module_calls_signature_introspection,
+        symbol_signature_introspection: ctx.symbol_signature_introspection,
+        has_bare_os_escape: ctx.has_bare_os_escape,
+        module_bare_os_escape: ctx.module_bare_os_escape,
+        symbol_bare_os_escape: ctx.symbol_bare_os_escape,
+        module_escaped_dyn_reflect: ctx.module_escaped_dyn_reflect,
+        symbol_escaped_dyn_reflect: ctx.symbol_escaped_dyn_reflect,
+        reflective_returning_symbols: ctx.top_level_reflective_returning,
+        forwarded_return_callees: ctx.forwarded_return_callees,
+        invoked_return_callees: ctx.invoked_return_callees,
         module_uses_checkout_location: mod_uses_checkout_location,
         bare_value_names: ctx.bare_value_names,
         has_pure_static_collection_surface: pure_surface.has_pure_static_collection_surface,
@@ -4192,8 +4387,36 @@ fn collect_verified_whole_module_aliases(
 fn is_reflective_dunder_attr(name: &str) -> bool {
     matches!(
         name,
-        "__subclasses__" | "__code__" | "__closure__" | "__import__"
+        "__subclasses__"
+            | "__code__"
+            | "__closure__"
+            | "__import__"
+            | "__defaults__"
+            | "__kwdefaults__"
     )
+}
+
+/// True for static reflective / metadata CAS taint tags that can be refined under a verified
+/// PEP 669 `+symbols` (and optional `+reflect_lines`) execution trace.
+#[must_use]
+pub(crate) fn is_reflect_taint_reason(reason: &str) -> bool {
+    reason.starts_with("call:reflect.") || reason.starts_with("network:reflect.")
+}
+
+pub(crate) fn merge_line_spans(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    spans.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        let (s, e) = if s <= e { (s, e) } else { (e, s) };
+        if let Some(last) = out.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(e);
+        } else {
+            out.push((s, e));
+        }
+    }
+    out
 }
 
 fn is_reflection_builtin(name: &str) -> bool {
@@ -4457,17 +4680,33 @@ fn collect_scoped_module_registry_attrs(
                     state.cands.clear();
                     return;
                 }
-                if let Expr::Name(n) = a.value.as_ref()
+                let mut segs: Vec<&str> = Vec::new();
+                let mut has_dunder = false;
+                let mut cur: &Expr = expr;
+                while let Expr::Attribute(inner_a) = cur {
+                    let seg = inner_a.attr.as_str();
+                    if is_frame_attr(seg) {
+                        state.cands.clear();
+                        return;
+                    }
+                    if seg.starts_with("__") {
+                        has_dunder = true;
+                    }
+                    segs.push(seg);
+                    cur = inner_a.value.as_ref();
+                }
+                if let Expr::Name(n) = cur
                     && let Some(cand) = state.cands.get_mut(n.id.as_str())
                 {
                     if cur_idx > cand.bind_idx
                         && matches!(a.ctx, ast::ExprContext::Load | ast::ExprContext::Store)
-                        && !a.attr.as_str().starts_with("__")
+                        && !has_dunder
                     {
                         if matches!(a.ctx, ast::ExprContext::Store) {
                             cand.has_store = true;
                         }
-                        cand.attrs.insert(a.attr.to_string());
+                        segs.reverse();
+                        cand.attrs.insert(segs.join("."));
                     } else {
                         state.cands.remove(n.id.as_str());
                     }
@@ -5718,6 +5957,20 @@ fn fallback_parsed(
         uses_unresolvable_dynamic_import: true,
         dynamic_import_reasons: vec!["parse_fallback".to_string()],
         module_taint_reasons: vec!["parse_fallback".to_string()],
+        conditional_symbol_taint_reasons: BTreeMap::new(),
+        symbol_reflect_lines: BTreeMap::new(),
+        symbol_reflect_lines_incomplete: BTreeSet::new(),
+        has_lazy_default_escape: false,
+        module_calls_signature_introspection: false,
+        symbol_signature_introspection: BTreeSet::new(),
+        has_bare_os_escape: false,
+        module_bare_os_escape: false,
+        symbol_bare_os_escape: BTreeSet::new(),
+        module_escaped_dyn_reflect: false,
+        symbol_escaped_dyn_reflect: BTreeSet::new(),
+        reflective_returning_symbols: BTreeSet::new(),
+        forwarded_return_callees: BTreeMap::new(),
+        invoked_return_callees: Vec::new(),
         module_uses_checkout_location: true,
         bare_value_names: BTreeSet::new(),
         has_pure_static_collection_surface: false,
@@ -5741,6 +5994,8 @@ struct ExtractCtx<'a> {
     /// escaped outside direct read-only attribute access (`alias.<attr>` in `Load` ctx with
     /// non-dunder `<attr>`), or rebound anywhere in the file.
     verified_builtins_aliases: BTreeSet<String>,
+    /// True when `__file__` is bound, rebound, deleted, or declared as a parameter anywhere in the file.
+    dunder_file_shadowed: bool,
     is_conftest: bool,
     imports: Vec<ImportRef>,
     type_checking_imports: Vec<ImportRef>,
@@ -5761,6 +6016,10 @@ struct ExtractCtx<'a> {
     module_usefixtures: Vec<String>,
     module_taint_reasons: BTreeSet<String>,
     symbol_taint_reasons: BTreeMap<String, BTreeSet<String>>,
+    current_reflect_range: Option<ruff_text_size::TextRange>,
+    symbol_reflect_lines: BTreeMap<String, Vec<(u32, u32)>>,
+    symbol_reflect_lines_incomplete: BTreeSet<String>,
+    line_starts: Vec<u32>,
     imports_django: bool,
     unittest_testcase_aliases: BTreeSet<String>,
     django_call_command_aliases: BTreeSet<String>,
@@ -5779,8 +6038,34 @@ struct ExtractCtx<'a> {
     in_type_annotation_or_check: bool,
     uses_unresolvable_dynamic_import: bool,
     dynamic_import_reasons: BTreeSet<String>,
-    /// Function/symbol names in this module that return a dynamic reflective attribute lookup.
+    has_lazy_default_escape: bool,
+    module_calls_signature_introspection: bool,
+    symbol_signature_introspection: BTreeSet<String>,
+    has_bare_os_escape: bool,
+    module_bare_os_escape: bool,
+    symbol_bare_os_escape: BTreeSet<String>,
+    module_escaped_dyn_reflect: bool,
+    symbol_escaped_dyn_reflect: BTreeSet<String>,
+    /// Function/symbol names visible in the current scope that return a dynamic reflective lookup.
     reflective_returning_fns: BTreeSet<String>,
+    /// Top-level/class-method symbol names exported as returning a dynamic reflective lookup.
+    top_level_reflective_returning: BTreeSet<String>,
+    /// Top-level symbol names forwarding `return callee(...)` to an imported/unresolved callee.
+    forwarded_return_callees: BTreeMap<String, BTreeSet<String>>,
+    /// Imported candidate callees whose return value is called/escaped, or that escape as values.
+    invoked_return_callees: Vec<(String, Option<String>, u32, u32, bool)>,
+    /// Local names bound directly to imported symbols via `from mod import name [as alias]`.
+    imported_symbol_bindings: BTreeSet<String>,
+    /// Local variable -> imported callable alias (`gr = get_reader`).
+    local_callable_aliases: BTreeMap<String, BTreeSet<String>>,
+    /// Local variable -> imported callee names whose return value was assigned to it.
+    local_call_result_origins: BTreeMap<String, BTreeSet<String>>,
+    /// Subset of `local_call_result_origins` where the call received an I/O-module or `Path`-like arg.
+    local_io_call_result_origins: BTreeMap<String, BTreeSet<String>>,
+    /// Names bound inside the currently visited function scope (params + shallow assignments).
+    local_bound_names: BTreeSet<String>,
+    /// Simple name of the innermost nested `def` currently visited (if `is_local`).
+    current_local_fn_name: Option<String>,
     /// Local alias -> canonical dynamic loader module (e.g. `"il" -> "importlib"`).
     loader_module_aliases: BTreeMap<String, String>,
     /// Local alias -> canonical dynamic loader callable (e.g. `"load" -> "importlib.import_module"`).
@@ -5892,7 +6177,15 @@ fn is_checkout_location_module(mod_name: &str) -> bool {
 fn is_source_reader_name(name: &str) -> bool {
     matches!(
         name,
-        "getsource" | "getsourcelines" | "findsource" | "getcomments"
+        "getsource"
+            | "getsourcelines"
+            | "findsource"
+            | "getcomments"
+            | "co_firstlineno"
+            | "co_lines"
+            | "co_positions"
+            | "getline"
+            | "getlines"
     )
 }
 
@@ -5999,7 +6292,7 @@ impl ExtractCtx<'_> {
         // Imported source readers can escape under any alias or be re-exported without
         // a direct call here. Conservatively retain raw source without treating them as
         // dynamic import loaders.
-        if mod_name == "inspect"
+        if matches!(mod_name, "inspect" | "linecache")
             && imp.names.iter().any(|alias| {
                 alias.name.as_str() == "*" || is_source_reader_name(alias.name.as_str())
             })
@@ -6283,6 +6576,7 @@ impl ExtractCtx<'_> {
         match stmt {
             Stmt::Import(imp) => {
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
+                let aliases = extract_import_from_aliases(&imp.names);
                 self.check_import_signals(None, &names);
                 self.imports.push(ImportRef {
                     module: None,
@@ -6294,7 +6588,7 @@ impl ExtractCtx<'_> {
                     is_cache_reset_only: false,
                     in_fixture_scope_filtered: false,
                     enclosing_symbol: None,
-                    aliases: BTreeMap::new(),
+                    aliases,
                 });
             }
             Stmt::ImportFrom(imp) => {
@@ -6565,23 +6859,28 @@ impl ExtractCtx<'_> {
                 .map(|(_, autouse, _)| !autouse || is_db_conditional || is_cache_reset_only)
                 .unwrap_or(false);
 
-        // Function/method headers (default arguments, annotations, type_params) execute eagerly
-        // at definition/import time with `current_enclosing_symbol = None`; only the body runs
-        // lazily under `Some(enclosing_sym)`.
+        let enclosing_sym = class_name.unwrap_or(name.as_str());
+        // Function/method headers (annotations, type_params, and eager expressions inside defaults)
+        // execute eagerly at definition/import time with `current_enclosing_symbol = None`
+        // (`module_taint_reasons`). Lazy default-parameter escapes (`def f(fn=os.path.realpath):`)
+        // bind `fn` for `f`'s body rather than invoking it at import time, so they route into
+        // `body_taints` with `full_stmt.range()` covering all body lines (`E.LINE` fires on body
+        // lines when `f` is called, never on the `def` header line).
+        let mut default_escape_taints = Vec::new();
         if let Stmt::FunctionDef(f) = full_stmt {
-            self.visit_function_header(
+            self.visit_function_header_split(
                 &f.parameters,
                 f.returns.as_deref(),
                 f.type_params.as_deref(),
                 &mut header_taints,
+                Some((enclosing_sym, full_stmt.range(), &mut default_escape_taints)),
             );
         }
         self.module_taint_reasons
             .extend(header_taints.iter().cloned());
 
         let mut fn_taints = header_taints;
-        let mut body_taints = Vec::new();
-        let enclosing_sym = class_name.unwrap_or(name.as_str());
+        let mut body_taints = default_escape_taints;
         let body_taint_sym = match (class_name, fixture_meta.is_some()) {
             (Some(cls), true) => format!("{cls}::__fixture__::{name}"),
             _ => enclosing_sym.to_owned(),
@@ -6589,6 +6888,19 @@ impl ExtractCtx<'_> {
         let prev_enclosing = self
             .current_enclosing_symbol
             .replace(enclosing_sym.to_owned());
+        let prev_local_fn = self.current_local_fn_name.take();
+        let prev_local_bounds = self.local_bound_names.clone();
+        for p in extract_param_names(args) {
+            self.local_bound_names.insert(p);
+        }
+        for s in body {
+            collect_stmt_bound_names_shallow(s, &mut self.local_bound_names);
+        }
+        let prev_call_origins = self.local_call_result_origins.clone();
+        let prev_io_call_origins = self.local_io_call_result_origins.clone();
+        let prev_call_aliases = self.local_callable_aliases.clone();
+        let prev_refl_fns = self.reflective_returning_fns.clone();
+        self.prescan_local_reflective_returning_fns(body);
         let prev_import_len = self.imports.len();
         let prev_explicit_refs: BTreeSet<String> = self
             .explicit_module_refs
@@ -6617,6 +6929,12 @@ impl ExtractCtx<'_> {
         self.scoped_module_registry_attrs = prev_scoped_reg;
         self.loader_module_aliases = prev_mod_aliases;
         self.loader_fn_aliases = prev_fn_aliases;
+        self.reflective_returning_fns = prev_refl_fns;
+        self.local_callable_aliases = prev_call_aliases;
+        self.local_io_call_result_origins = prev_io_call_origins;
+        self.local_call_result_origins = prev_call_origins;
+        self.local_bound_names = prev_local_bounds;
+        self.current_local_fn_name = prev_local_fn;
         self.current_enclosing_symbol = prev_enclosing;
         for r in &body_taints {
             if !fn_taints.contains(r) {
@@ -6660,6 +6978,7 @@ impl ExtractCtx<'_> {
             self.fixtures.push(FixtureDef {
                 name: explicit_name.unwrap_or_else(|| name.to_string()),
                 def_name: enclosing_sym.to_owned(),
+                method_name: name.to_string(),
                 class_name: class_name.map(ToOwned::to_owned),
                 scope,
                 autouse,
@@ -6759,6 +7078,45 @@ impl ExtractCtx<'_> {
         body_target_symbol: Option<&str>,
         taints: &mut Vec<String>,
     ) {
+        let prev_range = self.current_reflect_range;
+        self.current_reflect_range = if matches!(
+            stmt,
+            Stmt::FunctionDef(_)
+                | Stmt::ClassDef(_)
+                | Stmt::For(_)
+                | Stmt::While(_)
+                | Stmt::If(_)
+                | Stmt::With(_)
+                | Stmt::Try(_)
+                | Stmt::Match(_)
+        ) {
+            None
+        } else {
+            Some(stmt.range())
+        };
+        self.visit_stmt_deep_inner(
+            stmt,
+            is_local,
+            is_cache_reset_only,
+            in_fixture_scope_filtered,
+            enclosing_symbol,
+            body_target_symbol,
+            taints,
+        );
+        self.current_reflect_range = prev_range;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_stmt_deep_inner(
+        &mut self,
+        stmt: &Stmt,
+        is_local: bool,
+        is_cache_reset_only: bool,
+        in_fixture_scope_filtered: bool,
+        enclosing_symbol: Option<&str>,
+        body_target_symbol: Option<&str>,
+        taints: &mut Vec<String>,
+    ) {
         let mut bound_names = BTreeSet::new();
         collect_stmt_bound_names_shallow(stmt, &mut bound_names);
         if bound_names
@@ -6785,6 +7143,7 @@ impl ExtractCtx<'_> {
                     }
                 }
                 let names: Vec<String> = imp.names.iter().map(|a| a.name.to_string()).collect();
+                let aliases = extract_import_from_aliases(&imp.names);
                 self.check_import_signals(None, &names);
                 self.imports.push(ImportRef {
                     module: None,
@@ -6796,7 +7155,7 @@ impl ExtractCtx<'_> {
                     is_cache_reset_only,
                     in_fixture_scope_filtered,
                     enclosing_symbol: enclosing_symbol.map(ToOwned::to_owned),
-                    aliases: BTreeMap::new(),
+                    aliases,
                 });
             }
             Stmt::ImportFrom(imp) => {
@@ -6808,6 +7167,12 @@ impl ExtractCtx<'_> {
                 }
                 for alias in &imp.names {
                     let orig = alias.name.as_str();
+                    if orig != "*" {
+                        let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
+                        if !bound.is_empty() {
+                            self.imported_symbol_bindings.insert(bound.to_owned());
+                        }
+                    }
                     if is_checkout_location_name(orig)
                         || (imp.module.as_deref() == Some("sys") && (orig == "path" || orig == "*"))
                         || (matches!(
@@ -6857,21 +7222,64 @@ impl ExtractCtx<'_> {
             }
             Stmt::FunctionDef(f) => {
                 for d in &f.decorator_list {
+                    self.current_reflect_range = Some(d.expression.range());
                     self.visit_expr(&d.expression, taints);
                 }
-                self.visit_function_header(
-                    &f.parameters,
-                    f.returns.as_deref(),
-                    f.type_params.as_deref(),
-                    taints,
-                );
                 let body_enclosing = if is_local {
                     enclosing_symbol
                 } else {
                     body_target_symbol
                 };
+                let mut default_escape_taints = Vec::new();
+                let split_sym = body_enclosing.unwrap_or(f.name.as_str());
+                self.current_reflect_range = Some(f.range());
+                if is_local {
+                    self.visit_function_header_split(
+                        &f.parameters,
+                        f.returns.as_deref(),
+                        f.type_params.as_deref(),
+                        taints,
+                        body_enclosing.map(|s| (s, f.range(), &mut default_escape_taints)),
+                    );
+                    for r in default_escape_taints.drain(..) {
+                        if !taints.contains(&r) {
+                            taints.push(r);
+                        }
+                    }
+                } else {
+                    self.visit_function_header_split(
+                        &f.parameters,
+                        f.returns.as_deref(),
+                        f.type_params.as_deref(),
+                        taints,
+                        Some((split_sym, f.range(), &mut default_escape_taints)),
+                    );
+                }
+                self.current_reflect_range = None;
+                let fn_enclosing = if is_local {
+                    body_enclosing
+                } else {
+                    Some(split_sym)
+                };
                 let prev_enclosing = self.current_enclosing_symbol.clone();
-                self.current_enclosing_symbol = body_enclosing.map(ToOwned::to_owned);
+                self.current_enclosing_symbol = fn_enclosing.map(ToOwned::to_owned);
+                let prev_local_fn = if is_local {
+                    self.current_local_fn_name.replace(f.name.to_string())
+                } else {
+                    self.current_local_fn_name.take()
+                };
+                let prev_local_bounds = self.local_bound_names.clone();
+                for p in extract_param_names(&f.parameters) {
+                    self.local_bound_names.insert(p);
+                }
+                for s in &f.body {
+                    collect_stmt_bound_names_shallow(s, &mut self.local_bound_names);
+                }
+                let prev_call_origins = self.local_call_result_origins.clone();
+                let prev_io_call_origins = self.local_io_call_result_origins.clone();
+                let prev_call_aliases = self.local_callable_aliases.clone();
+                let prev_refl_fns = self.reflective_returning_fns.clone();
+                self.prescan_local_reflective_returning_fns(&f.body);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
                 let allow_getattr = !is_local && self.can_use_unshadowed_scoped_getattr();
@@ -6885,6 +7293,7 @@ impl ExtractCtx<'_> {
                         stack_may_be_inspect,
                     ),
                 );
+                let mut local_fn_became_reflective = false;
                 if is_local {
                     for s in &f.body {
                         self.visit_stmt_deep(
@@ -6892,28 +7301,29 @@ impl ExtractCtx<'_> {
                             true,
                             is_cache_reset_only,
                             in_fixture_scope_filtered,
-                            body_enclosing,
-                            body_enclosing,
+                            fn_enclosing,
+                            fn_enclosing,
                             taints,
                         );
                     }
+                    local_fn_became_reflective =
+                        self.reflective_returning_fns.contains(f.name.as_str());
                 } else {
-                    let mut lazy_taints = Vec::new();
+                    let mut lazy_taints = default_escape_taints;
                     for s in &f.body {
                         self.visit_stmt_deep(
                             s,
                             true,
                             is_cache_reset_only,
                             in_fixture_scope_filtered,
-                            body_enclosing,
-                            body_enclosing,
+                            fn_enclosing,
+                            fn_enclosing,
                             &mut lazy_taints,
                         );
                     }
                     if !lazy_taints.is_empty() {
-                        let sym = body_enclosing.unwrap_or(f.name.as_str());
                         self.symbol_taint_reasons
-                            .entry(sym.to_owned())
+                            .entry(split_sym.to_owned())
                             .or_default()
                             .extend(lazy_taints);
                     }
@@ -6921,19 +7331,43 @@ impl ExtractCtx<'_> {
                 self.scoped_module_registry_attrs = prev_scoped_reg;
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
+                self.reflective_returning_fns = prev_refl_fns;
+                if local_fn_became_reflective
+                    || (!is_local
+                        && self
+                            .top_level_reflective_returning
+                            .contains(f.name.as_str()))
+                {
+                    self.reflective_returning_fns.insert(f.name.to_string());
+                }
+                self.local_callable_aliases = prev_call_aliases;
+                self.local_io_call_result_origins = prev_io_call_origins;
+                self.local_call_result_origins = prev_call_origins;
+                self.local_bound_names = prev_local_bounds;
+                self.current_local_fn_name = prev_local_fn;
                 self.current_enclosing_symbol = prev_enclosing;
             }
             Stmt::ClassDef(c) => {
+                self.current_reflect_range = Some(c.range());
                 self.visit_type_params(c.type_params.as_deref(), taints);
                 for keyword in c.keywords() {
+                    self.current_reflect_range = Some(keyword.value.range());
                     self.visit_expr(&keyword.value, taints);
                 }
                 for d in &c.decorator_list {
+                    self.current_reflect_range = Some(d.expression.range());
                     self.visit_expr(&d.expression, taints);
                 }
                 for b in c.bases() {
+                    self.current_reflect_range = Some(b.range());
                     self.visit_expr(b, taints);
                 }
+                self.current_reflect_range = None;
+                let cls_target = if is_local {
+                    body_target_symbol
+                } else {
+                    Some(body_target_symbol.unwrap_or(c.name.as_str()))
+                };
                 let prev_in_class_body = std::mem::replace(&mut self.in_class_body, true);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
@@ -6945,7 +7379,7 @@ impl ExtractCtx<'_> {
                         is_cache_reset_only,
                         in_fixture_scope_filtered,
                         enclosing_symbol,
-                        body_target_symbol,
+                        cls_target,
                         taints,
                     );
                 }
@@ -6956,12 +7390,28 @@ impl ExtractCtx<'_> {
             }
             Stmt::Return(r) => {
                 if let Some(v) = &r.value {
-                    if self.is_dynamic_reflective_expr_or_alias(v)
+                    if self.is_dynamic_reflective_expr_or_alias(v) {
+                        if let Some(local_fn) = self.current_local_fn_name.clone() {
+                            self.reflective_returning_fns.insert(local_fn);
+                        } else if !self.in_class_body
+                            && let Some(sym) = self.current_enclosing_symbol.clone()
+                        {
+                            self.reflective_returning_fns.insert(sym.clone());
+                            self.top_level_reflective_returning.insert(sym);
+                        }
+                    } else if self.current_local_fn_name.is_none()
+                        && !self.in_class_body
                         && let Some(sym) = self.current_enclosing_symbol.clone()
                     {
-                        self.reflective_returning_fns.insert(sym);
+                        let origins = self.resolve_call_result_origins(v);
+                        if !origins.is_empty() {
+                            self.forwarded_return_callees
+                                .entry(sym)
+                                .or_default()
+                                .extend(origins);
+                        }
                     }
-                    self.push_escaped_module_expr_taint(v, taints);
+                    self.push_escaped_module_expr_taint_inner(v, taints, false);
                     self.visit_expr(v, taints);
                 }
             }
@@ -7000,8 +7450,9 @@ impl ExtractCtx<'_> {
                         && is_http_client_module
                         && !attrs.is_empty()
                         && attrs.iter().all(|attr| {
+                            let top = attr.split('.').next().unwrap_or(attr.as_str());
                             matches!(
-                                attr.as_str(),
+                                top,
                                 "exceptions"
                                     | "HTTPError"
                                     | "RequestException"
@@ -7075,8 +7526,11 @@ impl ExtractCtx<'_> {
                 if self.is_dynamic_reflective_expr_or_alias(&f.iter) {
                     self.tag_target_names_reflective(&f.target);
                 }
+                self.current_reflect_range = Some(f.target.range());
                 self.visit_expr(&f.target, taints);
+                self.current_reflect_range = Some(f.iter.range());
                 self.visit_expr(&f.iter, taints);
+                self.current_reflect_range = None;
                 for s in &f.body {
                     self.visit_stmt_deep(
                         s,
@@ -7101,7 +7555,9 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::While(w) => {
+                self.current_reflect_range = Some(w.test.range());
                 self.visit_expr(&w.test, taints);
+                self.current_reflect_range = None;
                 for s in &w.body {
                     self.visit_stmt_deep(
                         s,
@@ -7128,7 +7584,9 @@ impl ExtractCtx<'_> {
             Stmt::If(i) => {
                 let mut visit_if_branch = |test: Option<&Expr>, body: &[Stmt]| {
                     if let Some(t) = test {
+                        self.current_reflect_range = Some(t.range());
                         self.visit_expr(t, taints);
+                        self.current_reflect_range = None;
                     }
                     // Only treat `if TYPE_CHECKING:` / `if <typing_alias>.TYPE_CHECKING:` as
                     // non-executing when provenance proves it comes from unmodified `typing` or
@@ -7163,6 +7621,18 @@ impl ExtractCtx<'_> {
                         let saved_dyn_import = self.uses_unresolvable_dynamic_import;
                         let saved_dyn_reasons = self.dynamic_import_reasons.clone();
                         let saved_unresolved_ns = self.uses_unresolved_namespace;
+                        let saved_reflect_lines = self.symbol_reflect_lines.clone();
+                        let saved_reflect_inc = self.symbol_reflect_lines_incomplete.clone();
+                        let saved_sym_taints = self.symbol_taint_reasons.clone();
+                        let saved_lazy_def = self.has_lazy_default_escape;
+                        let saved_mod_sig = self.module_calls_signature_introspection;
+                        let saved_sym_sig = self.symbol_signature_introspection.clone();
+                        let saved_bare_os = self.has_bare_os_escape;
+                        let saved_mod_bare_os = self.module_bare_os_escape;
+                        let saved_sym_bare_os = self.symbol_bare_os_escape.clone();
+                        let saved_mod_esc_dyn = self.module_escaped_dyn_reflect;
+                        let saved_sym_esc_dyn = self.symbol_escaped_dyn_reflect.clone();
+                        let saved_invoked_ret_len = self.invoked_return_callees.len();
                         for s in body {
                             self.visit_stmt_deep(
                                 s,
@@ -7179,6 +7649,18 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_dynamic_import = saved_dyn_import;
                         self.dynamic_import_reasons = saved_dyn_reasons;
                         self.uses_unresolved_namespace = saved_unresolved_ns;
+                        self.symbol_reflect_lines = saved_reflect_lines;
+                        self.symbol_reflect_lines_incomplete = saved_reflect_inc;
+                        self.symbol_taint_reasons = saved_sym_taints;
+                        self.has_lazy_default_escape = saved_lazy_def;
+                        self.module_calls_signature_introspection = saved_mod_sig;
+                        self.symbol_signature_introspection = saved_sym_sig;
+                        self.has_bare_os_escape = saved_bare_os;
+                        self.module_bare_os_escape = saved_mod_bare_os;
+                        self.symbol_bare_os_escape = saved_sym_bare_os;
+                        self.module_escaped_dyn_reflect = saved_mod_esc_dyn;
+                        self.symbol_escaped_dyn_reflect = saved_sym_esc_dyn;
+                        self.invoked_return_callees.truncate(saved_invoked_ret_len);
                     } else {
                         for s in body {
                             self.visit_stmt_deep(
@@ -7200,11 +7682,14 @@ impl ExtractCtx<'_> {
             }
             Stmt::With(w) => {
                 for item in &w.items {
+                    self.current_reflect_range = Some(item.context_expr.range());
                     self.visit_expr(&item.context_expr, taints);
                     if let Some(target) = &item.optional_vars {
+                        self.current_reflect_range = Some(target.range());
                         self.visit_expr(target, taints);
                     }
                 }
+                self.current_reflect_range = None;
                 for s in &w.body {
                     self.visit_stmt_deep(
                         s,
@@ -7232,7 +7717,9 @@ impl ExtractCtx<'_> {
                 for h in &t.handlers {
                     let ExceptHandler::ExceptHandler(eh) = h;
                     if let Some(exception) = &eh.type_ {
+                        self.current_reflect_range = Some(exception.range());
                         self.visit_expr(exception, taints);
+                        self.current_reflect_range = None;
                     }
                     if eh.name.as_ref().is_some_and(|name| {
                         is_shadowable_constant_reflection_builtin(name.as_str())
@@ -7275,9 +7762,11 @@ impl ExtractCtx<'_> {
                 }
             }
             Stmt::Match(m) => {
+                self.current_reflect_range = Some(m.subject.range());
                 self.visit_expr(&m.subject, taints);
                 for case in &m.cases {
                     let mut namespace_binding = false;
+                    self.current_reflect_range = Some(case.pattern.range());
                     walk_pattern_parts(
                         &case.pattern,
                         &mut |expr| self.visit_expr(expr, taints),
@@ -7287,8 +7776,10 @@ impl ExtractCtx<'_> {
                     );
                     self.uses_unresolved_namespace |= namespace_binding;
                     if let Some(g) = &case.guard {
+                        self.current_reflect_range = Some(g.range());
                         self.visit_expr(g, taints);
                     }
+                    self.current_reflect_range = None;
                     for s in &case.body {
                         self.visit_stmt_deep(
                             s,
@@ -7369,6 +7860,17 @@ impl ExtractCtx<'_> {
         params: Option<&ast::TypeParams>,
         taints: &mut Vec<String>,
     ) {
+        self.visit_function_header_split(args, returns, params, taints, None);
+    }
+
+    fn visit_function_header_split(
+        &mut self,
+        args: &Parameters,
+        returns: Option<&Expr>,
+        params: Option<&ast::TypeParams>,
+        header_taints: &mut Vec<String>,
+        mut default_escape_target: Option<(&str, ruff_text_size::TextRange, &mut Vec<String>)>,
+    ) {
         if extract_param_names(args)
             .iter()
             .any(|name| is_shadowable_constant_reflection_builtin(name))
@@ -7384,12 +7886,28 @@ impl ExtractCtx<'_> {
             if let Some(annotation) = &arg.parameter.annotation {
                 let prev_type_ctx = self.in_type_annotation_or_check;
                 self.in_type_annotation_or_check = true;
-                self.visit_expr(annotation, taints);
+                self.visit_expr(annotation, header_taints);
                 self.in_type_annotation_or_check = prev_type_ctx;
             }
             if let Some(default) = &arg.default {
-                self.push_escaped_module_expr_taint(default, taints);
-                self.visit_expr(default, taints);
+                if let Some((sym, fn_range, ref mut default_taints)) = default_escape_target {
+                    let prev_sym = self.current_enclosing_symbol.replace(sym.to_owned());
+                    let prev_range = self.current_reflect_range.replace(fn_range);
+                    let prev_in_cls = std::mem::replace(&mut self.in_class_body, false);
+                    let before_len = default_taints.len();
+                    self.push_escaped_module_expr_taint(default, default_taints);
+                    if default_taints.len() > before_len {
+                        self.has_lazy_default_escape = true;
+                    }
+                    self.in_class_body = prev_in_cls;
+                    self.current_reflect_range = prev_range;
+                    self.current_enclosing_symbol = prev_sym;
+                } else {
+                    self.push_escaped_module_expr_taint(default, header_taints);
+                }
+                let prev_range = self.current_reflect_range.replace(default.range());
+                self.visit_expr(default, header_taints);
+                self.current_reflect_range = prev_range;
             }
         }
         for arg in args.vararg.iter().chain(args.kwarg.iter()) {
@@ -7398,17 +7916,17 @@ impl ExtractCtx<'_> {
             if let Some(annotation) = &arg.annotation {
                 let prev_type_ctx = self.in_type_annotation_or_check;
                 self.in_type_annotation_or_check = true;
-                self.visit_expr(annotation, taints);
+                self.visit_expr(annotation, header_taints);
                 self.in_type_annotation_or_check = prev_type_ctx;
             }
         }
         if let Some(returns) = returns {
             let prev_type_ctx = self.in_type_annotation_or_check;
             self.in_type_annotation_or_check = true;
-            self.visit_expr(returns, taints);
+            self.visit_expr(returns, header_taints);
             self.in_type_annotation_or_check = prev_type_ctx;
         }
-        self.visit_type_params(params, taints);
+        self.visit_type_params(params, header_taints);
     }
 
     fn visit_interpolated_elements(
@@ -7591,19 +8109,39 @@ impl ExtractCtx<'_> {
                                 }
                                 for seg in s.split('.') {
                                     if matches!(seg, "__builtins__" | "f_builtins") {
-                                        Self::push_taint_unique(
+                                        self.push_taint_unique(
                                             taints,
                                             "call:reflect.builtins".to_owned(),
                                         );
                                     }
+                                    if matches!(seg, "__defaults__" | "__kwdefaults__") {
+                                        self.uses_unresolved_namespace = true;
+                                        self.uses_unresolvable_asset_io = true;
+                                        self.dynamic_import_reasons
+                                            .insert(format!("reflected_io:attrgetter.{seg}"));
+                                        self.push_taint_unique(
+                                            taints,
+                                            "call:reflect.defaults".to_owned(),
+                                        );
+                                    }
+                                    if matches!(
+                                        seg,
+                                        "signature"
+                                            | "getfullargspec"
+                                            | "getargspec"
+                                            | "getcallargs"
+                                            | "from_callable"
+                                    ) {
+                                        self.record_signature_introspection();
+                                    }
                                     if is_unaudited_fs_metadata_attr(seg) || seg == "exists" {
-                                        Self::push_taint_unique(
+                                        self.push_taint_unique(
                                             taints,
                                             format!("call:reflect.fs.{seg}"),
                                         );
                                     }
                                     if is_unaudited_exec_attr(seg) {
-                                        Self::push_taint_unique(
+                                        self.push_taint_unique(
                                             taints,
                                             format!("call:getattr.{seg}"),
                                         );
@@ -7639,13 +8177,30 @@ impl ExtractCtx<'_> {
                                     .insert("reflected_io:methodcaller".to_owned());
                             }
                             if is_unaudited_fs_metadata_attr(s) || s == "exists" {
-                                Self::push_taint_unique(taints, format!("call:reflect.fs.{s}"));
+                                self.push_taint_unique(taints, format!("call:reflect.fs.{s}"));
                             }
                             if matches!(s, "__builtins__" | "f_builtins") {
-                                Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                                self.push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                            }
+                            if matches!(s, "__defaults__" | "__kwdefaults__") {
+                                self.uses_unresolved_namespace = true;
+                                self.uses_unresolvable_asset_io = true;
+                                self.dynamic_import_reasons
+                                    .insert(format!("reflected_io:methodcaller.{s}"));
+                                self.push_taint_unique(taints, "call:reflect.defaults".to_owned());
+                            }
+                            if matches!(
+                                s,
+                                "signature"
+                                    | "getfullargspec"
+                                    | "getargspec"
+                                    | "getcallargs"
+                                    | "from_callable"
+                            ) {
+                                self.record_signature_introspection();
                             }
                             if is_unaudited_exec_attr(s) {
-                                Self::push_taint_unique(taints, format!("call:getattr.{s}"));
+                                self.push_taint_unique(taints, format!("call:getattr.{s}"));
                                 self.uses_dynamic_file_exec = true;
                                 self.uses_unresolved_namespace = true;
                                 self.dynamic_import_reasons
@@ -7738,6 +8293,7 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
                             .insert("reflected_io:getattr(<dynamic>)(...)".to_owned());
+                        self.push_taint_unique(taints, "call:reflect.dynamic_call".to_owned());
                     }
                 } else if let Some((_, ns_key)) = constant_namespace_lookup(&call.func)
                     && self.namespace_key_is_io_reader(ns_key)
@@ -7810,6 +8366,20 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
                             .insert(format!("reflected_io:{kind}(<dynamic>)(...)"));
+                        self.push_taint_unique(taints, "call:reflect.dynamic_call".to_owned());
+                    }
+                } else if self.is_three_arg_exists_expr_or_alias(call.func.as_ref()) {
+                    self.uses_unresolvable_asset_io = true;
+                    self.uses_unresolved_namespace = true;
+                    self.dynamic_import_reasons
+                        .insert("reflected_io:getattr.exists_3arg(<call>)".to_owned());
+                    self.push_taint_unique(taints, "call:reflect.fs.exists".to_owned());
+                } else if self.is_zero_arg_dynamic_namespace_lookup(call.func.as_ref()) {
+                    self.push_taint_unique(taints, "call:reflect.dynamic_call".to_owned());
+                } else {
+                    let invoked_origins = self.resolve_call_result_origins(call.func.as_ref());
+                    for origin in invoked_origins {
+                        self.record_invoked_return_callee(origin, call.range(), false);
                     }
                 }
 
@@ -7852,6 +8422,7 @@ impl ExtractCtx<'_> {
                         }
                     }
                 }
+                self.check_direct_dynamic_fs_metadata_call(callee, &io_callee, call, taints);
 
                 if (callee == "call_command"
                     || callee.ends_with(".call_command")
@@ -7946,7 +8517,7 @@ impl ExtractCtx<'_> {
                         .filter_map(dotted_expr_name)
                         .any(|r| self.expand_literal_getattr_bases(&r).contains("builtins"))
                 {
-                    Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                    self.push_taint_unique(taints, "call:reflect.builtins".to_owned());
                 }
                 if !io_callee.is_empty() {
                     if self
@@ -7957,23 +8528,53 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
                             .insert("reflected_io:dyn_attr_call".to_owned());
+                        self.push_taint_unique(taints, "call:reflect.dynamic_call".to_owned());
+                    }
+                    if self
+                        .module_import_aliases
+                        .get(&io_callee)
+                        .is_some_and(|s| s.contains("__pyrn_reflect__.exists_3arg"))
+                    {
+                        self.uses_unresolvable_asset_io = true;
+                        self.uses_unresolved_namespace = true;
+                        self.dynamic_import_reasons
+                            .insert("reflected_io:getattr.exists_3arg(<call>)".to_owned());
+                        self.push_taint_unique(taints, "call:reflect.fs.exists".to_owned());
                     }
                     let expanded_bases = self.expand_literal_getattr_bases(&io_callee);
                     for expanded in &expanded_bases {
+                        if is_signature_introspection_callee(expanded) {
+                            self.record_signature_introspection();
+                        }
                         if expanded == "__pyrn_builtins__.dyn_attr" {
-                            Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                            self.push_taint_unique(taints, "call:reflect.builtins".to_owned());
                         } else if expanded == "__pyrn_reflect__.dyn_attr" {
                             self.uses_unresolvable_asset_io = true;
                             self.dynamic_import_reasons
                                 .insert("reflected_io:dyn_attr_call".to_owned());
+                            self.push_taint_unique(taints, "call:reflect.dynamic_call".to_owned());
+                        } else if expanded == "__pyrn_reflect__.exists_3arg" {
+                            self.uses_unresolvable_asset_io = true;
+                            self.uses_unresolved_namespace = true;
+                            self.dynamic_import_reasons
+                                .insert("reflected_io:getattr.exists_3arg(<call>)".to_owned());
+                            self.push_taint_unique(taints, "call:reflect.fs.exists".to_owned());
                         } else if is_direct_unaudited_process_callee(expanded) {
-                            Self::push_taint_unique(taints, format!("call:{expanded}"));
+                            self.push_taint_unique(taints, format!("call:{expanded}"));
                             self.uses_dynamic_file_exec = true;
                             self.dynamic_import_reasons.insert(expanded.clone());
                         } else if is_direct_network_callee(expanded) {
-                            Self::push_taint_unique(taints, format!("network:{expanded}"));
+                            self.push_taint_unique(taints, format!("network:{expanded}"));
                         }
                     }
+                }
+                if let Expr::Attribute(attr_fn) = unwrap_named_expr(call.func.as_ref())
+                    && matches!(
+                        attr_fn.attr.as_str(),
+                        "getfullargspec" | "getargspec" | "getcallargs"
+                    )
+                {
+                    self.record_signature_introspection();
                 }
                 if let Expr::Attribute(attr_fn) = unwrap_named_expr(call.func.as_ref())
                     && matches!(attr_fn.attr.as_str(), "get" | "pop" | "setdefault")
@@ -8052,7 +8653,7 @@ impl ExtractCtx<'_> {
                     self.dynamic_import_reasons.insert(callee.to_owned());
                 }
                 if is_direct_network_callee(callee) {
-                    Self::push_taint_unique(taints, format!("network:{callee}"));
+                    self.push_taint_unique(taints, format!("network:{callee}"));
                 }
                 let is_safe_arg0_mod_callee = !raw_callee.is_empty()
                     && self
@@ -8282,7 +8883,14 @@ impl ExtractCtx<'_> {
                     self.uses_unresolvable_asset_io = true;
                     self.dynamic_import_reasons
                         .insert(format!("reflected_io:{}", a.attr.as_str()));
-                    Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                    self.push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                }
+                if matches!(a.attr.as_str(), "__defaults__" | "__kwdefaults__") {
+                    self.uses_unresolved_namespace = true;
+                    self.uses_unresolvable_asset_io = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("reflected_io:{}", a.attr.as_str()));
+                    self.push_taint_unique(taints, "call:reflect.defaults".to_owned());
                 }
                 if builtin_reflection && matches!(a.attr.as_str(), "eval" | "exec") {
                     self.uses_dynamic_file_exec = true;
@@ -8304,6 +8912,24 @@ impl ExtractCtx<'_> {
                     self.dynamic_import_reasons
                         .insert(format!("loader_ref:{canon}"));
                 }
+                {
+                    let mut segs: Vec<&str> = Vec::new();
+                    let mut cur: &Expr = expr;
+                    while let Expr::Attribute(inner_a) = cur {
+                        segs.push(inner_a.attr.as_str());
+                        cur = inner_a.value.as_ref();
+                    }
+                    if let Some((_, mod_key)) = extract_literal_module_registry_lookup(cur)
+                        && is_exact_module_registry_value_key(mod_key)
+                        && !segs.is_empty()
+                    {
+                        segs.reverse();
+                        self.explicit_module_refs.insert((
+                            format!("{mod_key}:{}", segs.join(".")),
+                            self.current_enclosing_symbol.clone(),
+                        ));
+                    }
+                }
                 self.visit_callee_or_attr_base(&a.value, taints);
             }
             Expr::BoolOp(b) => {
@@ -8323,7 +8949,7 @@ impl ExtractCtx<'_> {
                 if let Some(ref params) = l.parameters {
                     self.visit_function_header(params, None, None, taints);
                 }
-                self.push_escaped_module_expr_taint(&l.body, taints);
+                self.push_escaped_module_expr_taint_inner(&l.body, taints, false);
                 self.visit_expr(&l.body, taints);
             }
             Expr::If(i) => {
@@ -8534,13 +9160,16 @@ impl ExtractCtx<'_> {
                 .insert(format!("sys.modules[{key}]"));
         }
         if is_unaudited_process_or_ffi_module(key) || key == "builtins" {
-            Self::push_taint_unique(taints, format!("call:reflect.{key}"));
+            self.push_taint_unique(taints, format!("call:reflect.{key}"));
+        } else if is_unaudited_fs_io_module(key) {
+            self.push_taint_unique(taints, format!("call:reflect.fs.{key}"));
         } else if emit_network_taint && is_unaudited_network_module(key) {
-            Self::push_taint_unique(taints, format!("network:reflect.{key}"));
+            self.push_taint_unique(taints, format!("network:reflect.{key}"));
         }
     }
 
     fn push_reflective_module_taint(
+        &mut self,
         mod_name: &str,
         include_builtins: bool,
         taints: &mut Vec<String>,
@@ -8548,11 +9177,15 @@ impl ExtractCtx<'_> {
         if is_unaudited_process_or_ffi_module(mod_name)
             || (include_builtins && mod_name == "builtins")
         {
-            Self::push_taint_unique(taints, format!("call:reflect.{mod_name}"));
+            self.push_taint_unique(taints, format!("call:reflect.{mod_name}"));
+            return true;
+        }
+        if is_unaudited_fs_io_module(mod_name) {
+            self.push_taint_unique(taints, format!("call:reflect.fs.{mod_name}"));
             return true;
         }
         if is_unaudited_network_module(mod_name) {
-            Self::push_taint_unique(taints, format!("network:reflect.{mod_name}"));
+            self.push_taint_unique(taints, format!("network:reflect.{mod_name}"));
             return true;
         }
         false
@@ -8567,24 +9200,95 @@ impl ExtractCtx<'_> {
     }
 
     fn push_escaped_module_expr_taint(&mut self, expr: &Expr, taints: &mut Vec<String>) {
+        self.push_escaped_module_expr_taint_inner(expr, taints, true);
+    }
+
+    fn push_escaped_module_expr_taint_inner(
+        &mut self,
+        expr: &Expr,
+        taints: &mut Vec<String>,
+        check_dyn_reflect: bool,
+    ) {
         match unwrap_named_expr(expr) {
             Expr::If(if_expr) => {
-                self.push_escaped_module_expr_taint(&if_expr.body, taints);
-                self.push_escaped_module_expr_taint(&if_expr.orelse, taints);
+                self.push_escaped_module_expr_taint_inner(&if_expr.body, taints, check_dyn_reflect);
+                self.push_escaped_module_expr_taint_inner(
+                    &if_expr.orelse,
+                    taints,
+                    check_dyn_reflect,
+                );
             }
             Expr::BoolOp(bool_op) => {
                 for value in &bool_op.values {
-                    self.push_escaped_module_expr_taint(value, taints);
+                    self.push_escaped_module_expr_taint_inner(value, taints, check_dyn_reflect);
                 }
             }
-            Expr::Starred(s) => self.push_escaped_module_expr_taint(&s.value, taints),
+            Expr::Starred(s) => {
+                self.push_escaped_module_expr_taint_inner(&s.value, taints, check_dyn_reflect);
+            }
             inner => {
+                if self.is_three_arg_exists_expr_or_alias(inner) {
+                    self.uses_unresolvable_asset_io = true;
+                    self.uses_unresolved_namespace = true;
+                    self.dynamic_import_reasons
+                        .insert("reflected_io:escape(getattr.exists_3arg)".to_owned());
+                    self.push_taint_unique(taints, "call:reflect.fs.exists".to_owned());
+                    return;
+                }
+                if !check_dyn_reflect && self.dynamic_reflective_has_fs_or_path_receiver(inner) {
+                    self.uses_unresolvable_asset_io = true;
+                    self.dynamic_import_reasons
+                        .insert("reflected_io:return(fs_dyn_attr)".to_owned());
+                    self.push_taint_unique(taints, "call:reflect.dynamic_call".to_owned());
+                    return;
+                }
+                if !self.in_type_annotation_or_check
+                    && self.is_path_like_expr(inner)
+                    && !self.is_dunder_file_anchor_expr(inner)
+                {
+                    self.record_bare_os_or_path_escape();
+                }
+                if check_dyn_reflect {
+                    if self.dynamic_reflective_has_io_or_path_receiver(inner) {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert("reflected_io:escape(dyn_attr)".to_owned());
+                        self.push_taint_unique(taints, "call:reflect.dynamic_call".to_owned());
+                        return;
+                    }
+                    if self.is_dynamic_reflective_expr_or_alias(inner) {
+                        self.record_unknown_receiver_dyn_reflect_escape();
+                    }
+                    if let Expr::Lambda(l) = inner
+                        && self.is_dynamic_reflective_expr_or_alias(&l.body)
+                    {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert("reflected_io:escape(lambda_dyn_attr)".to_owned());
+                        self.push_taint_unique(taints, "call:reflect.dynamic_call".to_owned());
+                        return;
+                    }
+                    if let Some(raw) = dotted_expr_name(inner)
+                        && (self.reflective_returning_fns.contains(&raw)
+                            || self
+                                .expand_literal_getattr_bases(&raw)
+                                .iter()
+                                .any(|b| b == "__pyrn_reflect__.returning_fn"))
+                    {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("reflected_io:escape(helper.{raw})"));
+                        self.push_taint_unique(taints, "call:reflect.dynamic_call".to_owned());
+                        return;
+                    }
+                    self.record_escaped_call_result_origin(inner);
+                }
                 if let Some(raw) = dotted_expr_name(inner) {
                     if raw == "__builtins__"
                         || raw.ends_with(".__builtins__")
                         || raw.ends_with(".f_builtins")
                     {
-                        Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                        self.push_taint_unique(taints, "call:reflect.builtins".to_owned());
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
                             .insert("reflected_io:escape(__builtins__)".to_owned());
@@ -8593,7 +9297,7 @@ impl ExtractCtx<'_> {
                     if matches!(raw.as_str(), "eval" | "exec" | "__import__")
                         && !self.namespace_bindings.contains(raw.as_str())
                     {
-                        Self::push_taint_unique(taints, format!("call:reflect.builtins.{raw}"));
+                        self.push_taint_unique(taints, format!("call:reflect.builtins.{raw}"));
                         self.uses_unresolvable_asset_io = true;
                         self.dynamic_import_reasons
                             .insert(format!("reflected_io:escape(builtins.{raw})"));
@@ -8609,22 +9313,44 @@ impl ExtractCtx<'_> {
                     }
                     if self.is_imported_or_aliased_module_head(&raw) {
                         for cand in self.expand_literal_getattr_bases(&raw) {
+                            let mod_eff = if is_io_asset_module(&cand)
+                                || matches!(cand.as_str(), "sys" | "importlib")
+                            {
+                                cand.as_str()
+                            } else if let Some(tail) = trailing_io_asset_module(&cand) {
+                                tail
+                            } else if cand.ends_with(".sys") {
+                                "sys"
+                            } else if cand.ends_with(".importlib") {
+                                "importlib"
+                            } else {
+                                cand.as_str()
+                            };
+                            if is_signature_introspection_callee(&cand)
+                                || matches!(cand.as_str(), "inspect" | "inspect.Signature")
+                            {
+                                self.record_signature_introspection();
+                            }
+                            if mod_eff == "os" {
+                                self.record_bare_os_or_path_escape();
+                            }
                             if is_escapable_process_or_ffi_module(&cand)
                                 || is_direct_unaudited_process_callee(&cand)
                                 || is_escapable_dynamic_exec_callee(&cand)
                             {
-                                Self::push_taint_unique(taints, format!("call:reflect.{cand}"));
+                                self.push_taint_unique(taints, format!("call:reflect.{cand}"));
                             } else if is_escapable_network_module(&cand)
                                 || is_direct_network_callee(&cand)
                             {
-                                Self::push_taint_unique(taints, format!("network:reflect.{cand}"));
+                                self.push_taint_unique(taints, format!("network:reflect.{cand}"));
                             }
-                            let is_io_esc_mod = is_escapable_io_asset_module(&cand);
-                            let is_io_esc_attr = cand
-                                .rsplit_once('.')
-                                .is_some_and(|(m, a)| is_known_io_module_attr(m, a))
-                                && !(self.in_type_annotation_or_check
-                                    && is_io_asset_type_class(&cand));
+                            let is_io_esc_mod = is_escapable_io_asset_module(mod_eff);
+                            let is_io_esc_attr = cand.rsplit_once('.').is_some_and(|(m, a)| {
+                                is_known_io_module_attr(m, a)
+                                    || trailing_io_asset_module(m)
+                                        .is_some_and(|tm| is_known_io_module_attr(tm, a))
+                            }) && !(self.in_type_annotation_or_check
+                                && is_io_asset_type_class(&cand));
                             if is_io_esc_mod
                                 || is_io_esc_attr
                                 || is_escapable_dynamic_exec_callee(&cand)
@@ -8633,6 +9359,35 @@ impl ExtractCtx<'_> {
                                 self.dynamic_import_reasons
                                     .insert(format!("reflected_io:escape({cand})"));
                             }
+                            if is_io_esc_mod && is_unaudited_fs_io_module(mod_eff) {
+                                self.push_taint_unique(taints, format!("call:reflect.fs.{cand}"));
+                            } else if is_io_esc_attr && let Some((m, a)) = cand.rsplit_once('.') {
+                                let eff_m = trailing_io_asset_module(m).unwrap_or(m);
+                                if is_unaudited_fs_metadata_attr(a)
+                                    || a == "exists"
+                                    || (matches!(eff_m, "os" | "posix" | "nt") && a == "path")
+                                    || (eff_m == "sqlite3" && a == "connect")
+                                {
+                                    self.push_taint_unique(
+                                        taints,
+                                        format!("call:reflect.fs.{cand}"),
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Expr::Attribute(a) = inner {
+                        let attr = a.attr.as_str();
+                        if matches!(attr, "getfullargspec" | "getargspec" | "getcallargs") {
+                            self.record_signature_introspection();
+                        }
+                        if is_unambiguous_fs_meta_escape_attr(attr)
+                            || ((is_unaudited_fs_metadata_attr(attr) || attr == "exists")
+                                && self.is_os_path_like_expr(&a.value))
+                        {
+                            self.uses_unresolvable_asset_io = true;
+                            self.dynamic_import_reasons
+                                .insert(format!("reflected_io:escape(attr.{attr})"));
+                            self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
                         }
                     }
                 }
@@ -8676,7 +9431,14 @@ impl ExtractCtx<'_> {
                 .insert(format!("reflected_io:{source_label}.{attr}"));
         }
         if is_unaudited_fs_metadata_attr(attr) || attr == "exists" {
-            Self::push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
+            self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
+        }
+        if matches!(attr, "__defaults__" | "__kwdefaults__") {
+            self.uses_unresolved_namespace = true;
+            self.uses_unresolvable_asset_io = true;
+            self.dynamic_import_reasons
+                .insert(format!("reflected_io:{source_label}.{attr}"));
+            self.push_taint_unique(taints, "call:reflect.defaults".to_owned());
         }
     }
 
@@ -8714,8 +9476,447 @@ impl ExtractCtx<'_> {
                             | "Config"
                             | "__dict__"
                             | "__getattribute__"
+                            | "__defaults__"
+                            | "__kwdefaults__"
                     )
             }
+        }
+    }
+
+    fn is_zero_arg_namespace_dict_expr(&self, expr: &Expr) -> bool {
+        let Expr::Call(ns_call) = unwrap_named_expr(expr) else {
+            return false;
+        };
+        if !ns_call.arguments.args.is_empty() || !ns_call.arguments.keywords.is_empty() {
+            return false;
+        }
+        match ns_call.func.as_ref() {
+            Expr::Name(n) => {
+                (is_namespace_builtin(n.id.as_str())
+                    && !self.namespace_bindings.contains(n.id.as_str()))
+                    || self
+                        .expand_literal_getattr_bases(n.id.as_str())
+                        .iter()
+                        .any(|c| {
+                            matches!(
+                                c.as_str(),
+                                "builtins.globals" | "builtins.locals" | "builtins.vars"
+                            )
+                        })
+            }
+            Expr::Attribute(a) if is_namespace_builtin(a.attr.as_str()) => {
+                dotted_expr_name(&a.value)
+                    .and_then(|raw| self.resolve_loader_module(&raw))
+                    .as_deref()
+                    == Some("builtins")
+            }
+            _ => false,
+        }
+    }
+
+    fn is_three_arg_exists_expr_or_alias(&self, expr: &Expr) -> bool {
+        match unwrap_named_expr(expr) {
+            Expr::If(i) => {
+                self.is_three_arg_exists_expr_or_alias(&i.body)
+                    || self.is_three_arg_exists_expr_or_alias(&i.orelse)
+            }
+            Expr::BoolOp(b) => b
+                .values
+                .iter()
+                .any(|v| self.is_three_arg_exists_expr_or_alias(v)),
+            Expr::Call(c) => {
+                c.arguments.args.len() == 3
+                    && self
+                        .extract_literal_getattr_any(c)
+                        .is_some_and(|(_, attr)| attr == "exists")
+            }
+            Expr::List(l) => l
+                .elts
+                .iter()
+                .any(|e| self.is_three_arg_exists_expr_or_alias(e)),
+            Expr::Tuple(t) => t
+                .elts
+                .iter()
+                .any(|e| self.is_three_arg_exists_expr_or_alias(e)),
+            Expr::Set(s) => s
+                .elts
+                .iter()
+                .any(|e| self.is_three_arg_exists_expr_or_alias(e)),
+            Expr::Dict(d) => d
+                .items
+                .iter()
+                .any(|item| self.is_three_arg_exists_expr_or_alias(&item.value)),
+            inner => dotted_expr_name(inner).is_some_and(|raw| {
+                self.module_import_aliases
+                    .get(&raw)
+                    .is_some_and(|s| s.contains("__pyrn_reflect__.exists_3arg"))
+                    || self
+                        .expand_literal_getattr_bases(&raw)
+                        .contains("__pyrn_reflect__.exists_3arg")
+            }),
+        }
+    }
+
+    fn is_zero_arg_dynamic_namespace_lookup(&self, expr: &Expr) -> bool {
+        match unwrap_named_expr(expr) {
+            Expr::If(i) => {
+                self.is_zero_arg_dynamic_namespace_lookup(&i.body)
+                    || self.is_zero_arg_dynamic_namespace_lookup(&i.orelse)
+            }
+            Expr::BoolOp(b) => b
+                .values
+                .iter()
+                .any(|v| self.is_zero_arg_dynamic_namespace_lookup(v)),
+            Expr::Subscript(s) => {
+                self.is_zero_arg_namespace_dict_expr(&s.value) && expr_as_str(&s.slice).is_none()
+            }
+            Expr::Call(c) => {
+                if let Expr::Attribute(a) = unwrap_named_expr(&c.func)
+                    && matches!(a.attr.as_str(), "get" | "pop" | "setdefault")
+                    && self.is_zero_arg_namespace_dict_expr(&a.value)
+                {
+                    c.arguments
+                        .args
+                        .first()
+                        .is_none_or(|k| expr_as_str(k).is_none())
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_path_like_expr(&self, expr: &Expr) -> bool {
+        match unwrap_named_expr(expr) {
+            Expr::Call(c) => dotted_expr_name(&c.func).is_some_and(|raw| {
+                self.expand_literal_getattr_bases(&raw).iter().any(|cand| {
+                    matches!(
+                        cand.as_str(),
+                        "Path"
+                            | "pathlib.Path"
+                            | "PurePath"
+                            | "pathlib.PurePath"
+                            | "PurePosixPath"
+                            | "pathlib.PurePosixPath"
+                            | "PureWindowsPath"
+                            | "pathlib.PureWindowsPath"
+                            | "PosixPath"
+                            | "pathlib.PosixPath"
+                            | "WindowsPath"
+                            | "pathlib.WindowsPath"
+                    )
+                })
+            }),
+            Expr::BinOp(b) if matches!(b.op, Operator::Div) => self.is_path_like_expr(&b.left),
+            inner => dotted_expr_name(inner).is_some_and(|raw| {
+                self.module_import_aliases
+                    .get(&raw)
+                    .is_some_and(|s| s.contains("__pyrn_path__.instance"))
+                    || self
+                        .expand_literal_getattr_bases(&raw)
+                        .contains("__pyrn_path__.instance")
+            }),
+        }
+    }
+
+    fn is_os_path_like_expr(&self, expr: &Expr) -> bool {
+        match unwrap_named_expr(expr) {
+            Expr::Attribute(a) if a.attr.as_str() == "path" => true,
+            other => dotted_expr_name(other).is_some_and(|raw| {
+                self.module_import_aliases
+                    .get(&raw)
+                    .is_some_and(|s| s.contains("__pyrn_os_path__.alias"))
+                    || self.expand_literal_getattr_bases(&raw).iter().any(|c| {
+                        matches!(
+                            c.as_str(),
+                            "__pyrn_os_path__.alias" | "os.path" | "posixpath" | "ntpath"
+                        )
+                    })
+            }),
+        }
+    }
+
+    fn is_dunder_file_anchor_expr(&self, expr: &Expr) -> bool {
+        if self.dunder_file_shadowed {
+            return false;
+        }
+        match unwrap_named_expr(expr) {
+            Expr::Name(n) => n.id.as_str() == "__file__",
+            Expr::Attribute(a) if a.attr.as_str() == "parent" => {
+                self.is_dunder_file_anchor_expr(&a.value)
+            }
+            Expr::Subscript(s) => {
+                matches!(
+                    unwrap_named_expr(&s.value),
+                    Expr::Attribute(a) if a.attr.as_str() == "parents"
+                        && self.is_dunder_file_anchor_expr(&a.value)
+                ) && matches!(
+                    unwrap_named_expr(&s.slice),
+                    Expr::NumberLiteral(n) if matches!(n.value, ast::Number::Int(_))
+                )
+            }
+            Expr::Call(c) => {
+                let has_unpack = c
+                    .arguments
+                    .args
+                    .iter()
+                    .any(|a| matches!(a, Expr::Starred(_)))
+                    || c.arguments.keywords.iter().any(|kw| kw.arg.is_none());
+                if has_unpack {
+                    return false;
+                }
+                if let Expr::Attribute(a) = unwrap_named_expr(&c.func)
+                    && a.attr.as_str() == "resolve"
+                    && c.arguments.args.is_empty()
+                    && Self::is_optional_bool_strict_kwargs(c)
+                {
+                    return self.is_dunder_file_anchor_expr(&a.value);
+                }
+                if c.arguments.args.len() != 1 || !c.arguments.keywords.is_empty() {
+                    return false;
+                }
+                let Some(raw) = dotted_expr_name(&c.func) else {
+                    return false;
+                };
+                let (head, tail) = match raw.split_once('.') {
+                    Some((h, t)) => (h, Some(t)),
+                    None => (raw.as_str(), None),
+                };
+                if self.nested_rebindings.contains(head)
+                    || self.nested_rebindings.contains("*")
+                    || self.namespace_bindings.contains("*")
+                    || self.local_bound_names.contains(head)
+                    || self.provenance.binding_counts.get(head) != Some(&1)
+                    || !self.provenance.is_import_available_at(&c.func)
+                {
+                    return false;
+                }
+                let Some(origin) = self.provenance.imports.get(head) else {
+                    return false;
+                };
+                let canon = match origin {
+                    ImportOrigin::WholeModule(m) => match tail {
+                        Some(t) => format!("{m}.{t}"),
+                        None => m.clone(),
+                    },
+                    ImportOrigin::From { module, orig_name } => match tail {
+                        Some(t) => format!("{module}.{orig_name}.{t}"),
+                        None => format!("{module}.{orig_name}"),
+                    },
+                };
+                matches!(
+                    canon.as_str(),
+                    "pathlib.Path"
+                        | "pathlib.PurePath"
+                        | "pathlib.PurePosixPath"
+                        | "pathlib.PureWindowsPath"
+                        | "pathlib.PosixPath"
+                        | "pathlib.WindowsPath"
+                        | "os.path.dirname"
+                        | "posixpath.dirname"
+                        | "ntpath.dirname"
+                        | "os.path.abspath"
+                        | "posixpath.abspath"
+                        | "ntpath.abspath"
+                        | "os.path.realpath"
+                        | "posixpath.realpath"
+                        | "ntpath.realpath"
+                ) && self.is_dunder_file_anchor_expr(&c.arguments.args[0])
+            }
+            _ => false,
+        }
+    }
+
+    fn is_optional_bool_strict_kwargs(call: &ast::ExprCall) -> bool {
+        call.arguments.keywords.is_empty()
+            || (call.arguments.keywords.len() == 1
+                && call.arguments.keywords[0].arg.as_deref() == Some("strict")
+                && matches!(
+                    unwrap_named_expr(&call.arguments.keywords[0].value),
+                    Expr::BooleanLiteral(_)
+                ))
+    }
+
+    fn check_direct_dynamic_fs_metadata_call(
+        &mut self,
+        callee: &str,
+        io_callee: &str,
+        call: &ast::ExprCall,
+        taints: &mut Vec<String>,
+    ) {
+        let mut cands: BTreeSet<String> = BTreeSet::new();
+        if !callee.is_empty() {
+            cands.insert(callee.to_owned());
+        }
+        if !io_callee.is_empty() {
+            cands.extend(self.expand_literal_getattr_bases(io_callee));
+        }
+        let mut handled_mod_meta = false;
+        for cand in &cands {
+            if let Some((m, attr)) = cand.rsplit_once('.')
+                && is_unaudited_fs_io_module(m)
+                && (is_unaudited_fs_metadata_attr(attr) || attr == "exists")
+            {
+                handled_mod_meta = true;
+                if matches!(attr, "realpath" | "abspath")
+                    && call.arguments.args.len() == 1
+                    && call.arguments.keywords.is_empty()
+                    && self.is_dunder_file_anchor_expr(&call.arguments.args[0])
+                {
+                    continue;
+                }
+                let (matched, all_lit) =
+                    extract_io_call_asset_paths_status(cand, call, None, &mut self.asset_path_refs);
+                if !matched || !all_lit {
+                    self.uses_unresolvable_asset_io = true;
+                    self.dynamic_import_reasons
+                        .insert(format!("reflected_io:direct.{cand}(<dynamic>)"));
+                    // Direct `glob.glob`/`glob.iglob` are subscribed in both PEP 578 tracers
+                    // (`glob.glob/2`), so retain static TIA (`uses_unresolvable_asset_io`) while
+                    // letting verified traces record exact `read_assets`/`listed_dirs`.
+                    if !matches!(attr, "glob" | "iglob") {
+                        self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
+                    }
+                }
+            }
+        }
+        if handled_mod_meta {
+            return;
+        }
+        let Expr::Attribute(attr_expr) = unwrap_named_expr(call.func.as_ref()) else {
+            return;
+        };
+        let attr = attr_expr.attr.as_str();
+        let is_unambiguous_method = matches!(
+            attr,
+            "stat"
+                | "lstat"
+                | "access"
+                | "is_file"
+                | "is_dir"
+                | "is_symlink"
+                | "is_junction"
+                | "is_mount"
+                | "is_fifo"
+                | "is_socket"
+                | "is_block_device"
+                | "is_char_device"
+                | "readlink"
+                | "statvfs"
+                | "samefile"
+                | "sameopenfile"
+                | "lexists"
+                | "isfile"
+                | "isdir"
+                | "islink"
+                | "ismount"
+                | "isjunction"
+                | "getsize"
+                | "getmtime"
+                | "getatime"
+                | "getctime"
+                | "realpath"
+                | "disk_usage"
+                | "cmpfiles"
+        );
+        let is_os_path_attr_chain = self.is_os_path_like_expr(&attr_expr.value)
+            && (is_unaudited_fs_metadata_attr(attr) || attr == "exists");
+        let is_path_soft_method =
+            matches!(attr, "exists" | "resolve") && self.is_path_like_expr(&attr_expr.value);
+        if !is_unambiguous_method && !is_os_path_attr_chain && !is_path_soft_method {
+            return;
+        }
+        let has_dir_fd = call
+            .arguments
+            .keywords
+            .iter()
+            .any(|kw| kw.arg.as_deref() == Some("dir_fd"));
+        let has_unpack = call
+            .arguments
+            .args
+            .iter()
+            .any(|a| matches!(a, Expr::Starred(_)))
+            || call.arguments.keywords.iter().any(|kw| kw.arg.is_none());
+        let mut resolved = false;
+        if !has_dir_fd && !has_unpack {
+            let is_dunder_file_resolve = attr == "resolve"
+                && call.arguments.args.is_empty()
+                && Self::is_optional_bool_strict_kwargs(call)
+                && self.is_dunder_file_anchor_expr(&attr_expr.value);
+            let is_dunder_file_os_norm = matches!(attr, "realpath" | "abspath")
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+                && self.is_dunder_file_anchor_expr(&call.arguments.args[0]);
+            if is_dunder_file_resolve || is_dunder_file_os_norm {
+                resolved = true;
+            } else if attr == "samefile"
+                && call.arguments.args.len() == 1
+                && call.arguments.keywords.is_empty()
+            {
+                let mut probe = BTreeSet::new();
+                if self.extract_literal_path_receiver(&attr_expr.value, &mut probe)
+                    && collect_io_path_arg(&call.arguments.args[0], &mut probe)
+                {
+                    self.asset_path_refs.extend(probe);
+                    resolved = true;
+                }
+            } else if call.arguments.args.is_empty()
+                && !call
+                    .arguments
+                    .keywords
+                    .iter()
+                    .any(|kw| matches!(kw.arg.as_deref(), Some("path" | "f1" | "f2")))
+            {
+                let mut probe = BTreeSet::new();
+                if self.extract_literal_path_receiver(&attr_expr.value, &mut probe) {
+                    self.asset_path_refs.extend(probe);
+                    resolved = true;
+                }
+            } else if !is_path_soft_method || is_os_path_attr_chain {
+                // Parameterized module-like receiver call (e.g. `def size(fs): fs.stat('VERSION')`
+                // or `fs.path.exists('VERSION')`).
+                let synth_callee = if is_os_path_attr_chain
+                    || matches!(
+                        attr,
+                        "lexists"
+                            | "isfile"
+                            | "isdir"
+                            | "islink"
+                            | "ismount"
+                            | "isjunction"
+                            | "getsize"
+                            | "getmtime"
+                            | "getatime"
+                            | "getctime"
+                            | "realpath"
+                            | "abspath"
+                            | "samefile"
+                    ) {
+                    format!("os.path.{attr}")
+                } else if attr == "disk_usage" {
+                    "shutil.disk_usage".to_owned()
+                } else if attr == "cmpfiles" {
+                    "filecmp.cmpfiles".to_owned()
+                } else {
+                    format!("os.{attr}")
+                };
+                let (m, lit) = extract_io_call_asset_paths_status(
+                    &synth_callee,
+                    call,
+                    Some(&attr_expr.value),
+                    &mut self.asset_path_refs,
+                );
+                if m && lit {
+                    resolved = true;
+                }
+            }
+        }
+        if !resolved {
+            self.uses_unresolvable_asset_io = true;
+            self.dynamic_import_reasons
+                .insert(format!("reflected_io:direct_attr.{attr}(<dynamic>)"));
+            self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
         }
     }
 
@@ -8811,6 +10012,11 @@ impl ExtractCtx<'_> {
                 {
                     return Some(k);
                 }
+                if let Expr::Lambda(l) = unwrap_named_expr(&c.func)
+                    && self.is_dynamic_reflective_expr_or_alias(&l.body)
+                {
+                    return Some("lambda_return");
+                }
                 if let Some(dotted) = dotted_expr_name(&c.func) {
                     let expanded = self.expand_literal_getattr_bases(&dotted);
                     if expanded.iter().any(|b| {
@@ -8826,7 +10032,11 @@ impl ExtractCtx<'_> {
                     {
                         return Some("wrapper");
                     }
-                    if self.reflective_returning_fns.contains(&dotted) {
+                    if self.reflective_returning_fns.contains(&dotted)
+                        || expanded
+                            .iter()
+                            .any(|b| b == "__pyrn_reflect__.returning_fn")
+                    {
                         return Some("helper_return");
                     }
                 }
@@ -8915,36 +10125,69 @@ impl ExtractCtx<'_> {
         }
     }
 
-    fn record_non_name_reflective_target(&mut self, target: &Expr, value: &Expr) {
-        if !self.is_dynamic_reflective_expr_or_alias(value) {
-            return;
-        }
+    fn tag_target_names_with_sentinel(&mut self, target: &Expr, sentinel: &str) {
         match target {
-            Expr::Attribute(_) => {
-                if let Some(dotted) = dotted_expr_name(target) {
-                    self.module_import_aliases
-                        .entry(dotted)
-                        .or_default()
-                        .insert("__pyrn_reflect__.dyn_attr".to_owned());
+            Expr::Name(n) => {
+                self.module_import_aliases
+                    .entry(n.id.as_str().to_owned())
+                    .or_default()
+                    .insert(sentinel.to_owned());
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elts {
+                    self.tag_target_names_with_sentinel(e, sentinel);
                 }
             }
-            Expr::Subscript(s) => {
-                if let Some(dotted) = dotted_expr_name(&s.value) {
-                    self.module_import_aliases
-                        .entry(dotted)
-                        .or_default()
-                        .insert("__pyrn_reflect__.dyn_attr".to_owned());
+            Expr::List(l) => {
+                for e in &l.elts {
+                    self.tag_target_names_with_sentinel(e, sentinel);
                 }
             }
-            Expr::Tuple(_) | Expr::List(_) | Expr::Starred(_) => {
-                self.tag_target_names_reflective(target);
-            }
+            Expr::Starred(s) => self.tag_target_names_with_sentinel(&s.value, sentinel),
             _ => {}
         }
     }
 
+    fn record_non_name_reflective_target(&mut self, target: &Expr, value: &Expr) {
+        let is_dyn = self.is_dynamic_reflective_expr_or_alias(value);
+        let is_exists3 = self.is_three_arg_exists_expr_or_alias(value);
+        if !is_dyn && !is_exists3 {
+            return;
+        }
+        for (cond, sentinel) in [
+            (is_dyn, "__pyrn_reflect__.dyn_attr"),
+            (is_exists3, "__pyrn_reflect__.exists_3arg"),
+        ] {
+            if !cond {
+                continue;
+            }
+            match target {
+                Expr::Attribute(_) => {
+                    if let Some(dotted) = dotted_expr_name(target) {
+                        self.module_import_aliases
+                            .entry(dotted)
+                            .or_default()
+                            .insert(sentinel.to_owned());
+                    }
+                }
+                Expr::Subscript(s) => {
+                    if let Some(dotted) = dotted_expr_name(&s.value) {
+                        self.module_import_aliases
+                            .entry(dotted)
+                            .or_default()
+                            .insert(sentinel.to_owned());
+                    }
+                }
+                Expr::Tuple(_) | Expr::List(_) | Expr::Starred(_) => {
+                    self.tag_target_names_with_sentinel(target, sentinel);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn expr_bases_push_reflective_taints(
-        &self,
+        &mut self,
         raw: &str,
         include_callable_aliases: bool,
         include_builtins: bool,
@@ -8952,16 +10195,16 @@ impl ExtractCtx<'_> {
     ) -> bool {
         let mut pushed = false;
         for cand in self.expand_literal_getattr_bases(raw) {
-            if Self::push_reflective_module_taint(&cand, include_builtins, taints) {
+            if self.push_reflective_module_taint(&cand, include_builtins, taints) {
                 pushed = true;
             } else if include_callable_aliases && cand == "__pyrn_builtins__.dyn_attr" {
-                Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+                self.push_taint_unique(taints, "call:reflect.builtins".to_owned());
                 pushed = true;
             } else if include_callable_aliases && is_direct_unaudited_process_callee(&cand) {
-                Self::push_taint_unique(taints, format!("call:reflect.{cand}"));
+                self.push_taint_unique(taints, format!("call:reflect.{cand}"));
                 pushed = true;
             } else if include_callable_aliases && is_direct_network_callee(&cand) {
-                Self::push_taint_unique(taints, format!("network:reflect.{cand}"));
+                self.push_taint_unique(taints, format!("network:reflect.{cand}"));
                 pushed = true;
             }
         }
@@ -9013,11 +10256,109 @@ impl ExtractCtx<'_> {
             return;
         }
         if self.is_dynamic_reflective_expr_or_alias(inner_val) {
+            let is_io_recv = self.dynamic_reflective_has_io_or_path_receiver(inner_val);
+            let is_fs_recv = self.dynamic_reflective_has_fs_or_path_receiver(inner_val);
+            for name in names {
+                let ent = self
+                    .module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default();
+                ent.insert("__pyrn_reflect__.dyn_attr".to_owned());
+                if is_io_recv {
+                    ent.insert("__pyrn_reflect__.io_dyn_attr".to_owned());
+                }
+                if is_fs_recv {
+                    ent.insert("__pyrn_reflect__.fs_dyn_attr".to_owned());
+                }
+            }
+        }
+        if let Expr::Lambda(l) = inner_val
+            && self.is_dynamic_reflective_expr_or_alias(&l.body)
+        {
             for name in names {
                 self.module_import_aliases
                     .entry((*name).to_owned())
                     .or_default()
-                    .insert("__pyrn_reflect__.dyn_attr".to_owned());
+                    .insert("__pyrn_reflect__.returning_fn".to_owned());
+            }
+        } else if let Some(rhs_d) = dotted_expr_name(inner_val)
+            && self.reflective_returning_fns.contains(&rhs_d)
+        {
+            for name in names {
+                self.module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .insert("__pyrn_reflect__.returning_fn".to_owned());
+            }
+        }
+        if let Some(rhs_d) = dotted_expr_name(inner_val) {
+            if let Some(existing) = self.local_callable_aliases.get(&rhs_d).cloned() {
+                for name in names {
+                    self.local_callable_aliases
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .extend(existing.iter().cloned());
+                }
+            } else if self.is_candidate_imported_callee(&rhs_d) {
+                for name in names {
+                    self.local_callable_aliases
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .insert(rhs_d.clone());
+                }
+            }
+        }
+        let call_origins = self.resolve_call_result_origins(inner_val);
+        if !call_origins.is_empty() {
+            let io_call_origins = self.resolve_io_call_result_origins(inner_val);
+            for name in names {
+                self.local_call_result_origins
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .extend(call_origins.iter().cloned());
+                if !io_call_origins.is_empty() {
+                    self.local_io_call_result_origins
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .extend(io_call_origins.iter().cloned());
+                }
+            }
+        }
+        if self.is_three_arg_exists_expr_or_alias(inner_val) {
+            for name in names {
+                self.module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .insert("__pyrn_reflect__.exists_3arg".to_owned());
+            }
+        }
+        if self.is_path_like_expr(inner_val) {
+            for name in names {
+                self.module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .insert("__pyrn_path__.instance".to_owned());
+            }
+        }
+        if let Expr::Attribute(a) = inner_val {
+            let attr = a.attr.as_str();
+            let is_os_path = self.is_os_path_like_expr(&a.value);
+            let alias_tag = if attr == "path" {
+                Some("__pyrn_os_path__.alias".to_owned())
+            } else if is_unambiguous_fs_meta_escape_attr(attr)
+                || ((is_unaudited_fs_metadata_attr(attr) || attr == "exists") && is_os_path)
+            {
+                Some(synth_fs_metadata_callee(attr, is_os_path))
+            } else {
+                None
+            };
+            if let Some(tag) = alias_tag {
+                for name in names {
+                    self.module_import_aliases
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .insert(tag.clone());
+                }
             }
         }
         let Some(rhs_dotted) = dotted_expr_name(inner_val) else {
@@ -9051,7 +10392,13 @@ impl ExtractCtx<'_> {
                     .insert(format!("builtins.{rhs_dotted}"));
             }
         }
+        let rhs_is_mod_head = self.is_imported_or_aliased_module_head(&rhs_dotted);
         for cand in self.expand_literal_getattr_bases(&rhs_dotted) {
+            let trailing_io = if rhs_is_mod_head && !is_io_asset_module(&cand) {
+                trailing_io_asset_module(&cand)
+            } else {
+                None
+            };
             let is_tracked_alias = is_io_asset_module(&cand)
                 || is_unaudited_process_or_ffi_module(&cand)
                 || is_escapable_process_or_ffi_module(&cand)
@@ -9061,6 +10408,11 @@ impl ExtractCtx<'_> {
                 || is_direct_network_callee(&cand)
                 || cand == "__pyrn_builtins__.dyn_attr"
                 || cand == "__pyrn_reflect__.dyn_attr"
+                || cand == "__pyrn_reflect__.io_dyn_attr"
+                || cand == "__pyrn_reflect__.fs_dyn_attr"
+                || cand == "__pyrn_reflect__.exists_3arg"
+                || cand == "__pyrn_path__.instance"
+                || cand == "__pyrn_os_path__.alias"
                 || cand == "__pyrn_operator__.attrgetter_dyn"
                 || cand
                     .rsplit_once('.')
@@ -9071,6 +10423,13 @@ impl ExtractCtx<'_> {
                         .entry((*name).to_owned())
                         .or_default()
                         .insert(cand.clone());
+                }
+            } else if let Some(tail_mod) = trailing_io {
+                for name in names {
+                    self.module_import_aliases
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .insert(tail_mod.to_owned());
                 }
             }
         }
@@ -9083,9 +10442,19 @@ impl ExtractCtx<'_> {
     }
 
     fn expr_bases_first_io_module(&self, raw: &str) -> Option<String> {
-        self.expand_literal_getattr_bases(raw)
-            .into_iter()
-            .find(|b| is_io_asset_module(b))
+        let is_mod_head = self.is_imported_or_aliased_module_head(raw);
+        let bases = self.expand_literal_getattr_bases(raw);
+        if let Some(exact) = bases.iter().find(|b| is_io_asset_module(b)) {
+            return Some(exact.clone());
+        }
+        if is_mod_head {
+            for b in &bases {
+                if let Some(tail) = trailing_io_asset_module(b) {
+                    return Some(tail.to_owned());
+                }
+            }
+        }
+        None
     }
 
     fn extract_any_constant_namespace_key<'b>(&self, expr: &'b Expr) -> Option<&'b str> {
@@ -9149,16 +10518,16 @@ impl ExtractCtx<'_> {
             })
     }
 
-    fn push_namespace_key_metadata_taints(&self, key: &str, taints: &mut Vec<String>) {
+    fn push_namespace_key_metadata_taints(&mut self, key: &str, taints: &mut Vec<String>) {
         if is_unaudited_fs_metadata_attr(key) || key == "exists" {
-            Self::push_taint_unique(taints, format!("call:reflect.fs.{key}"));
+            self.push_taint_unique(taints, format!("call:reflect.fs.{key}"));
         }
         for cand in self.expand_literal_getattr_bases(key) {
             if let Some((m, attr)) = cand.rsplit_once('.')
                 && is_io_asset_module(m)
                 && (is_unaudited_fs_metadata_attr(attr) || attr == "exists")
             {
-                Self::push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
+                self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
             }
         }
     }
@@ -9378,7 +10747,7 @@ impl ExtractCtx<'_> {
                 self.dynamic_import_reasons
                     .insert(format!("reflected_io:getattr.{attr_name}(<dynamic>)"));
                 if is_unaudited_fs_metadata_attr(attr_name) || attr_name == "exists" {
-                    Self::push_taint_unique(taints, format!("call:reflect.fs.{attr_name}"));
+                    self.push_taint_unique(taints, format!("call:reflect.fs.{attr_name}"));
                 }
             }
             false
@@ -9482,7 +10851,869 @@ impl ExtractCtx<'_> {
         bases
     }
 
-    fn push_taint_unique(taints: &mut Vec<String>, tag: String) {
+    fn byte_offset_to_line_1based(&mut self, offset: u32) -> u32 {
+        if self.line_starts.is_empty() {
+            self.line_starts.push(0);
+            for (idx, &b) in self.source.as_bytes().iter().enumerate() {
+                if b == b'\n' {
+                    self.line_starts.push((idx + 1) as u32);
+                }
+            }
+        }
+        match self.line_starts.binary_search(&offset) {
+            Ok(i) => (i + 1) as u32,
+            Err(i) => i.max(1) as u32,
+        }
+    }
+
+    fn record_bare_os_or_path_escape(&mut self) {
+        self.has_bare_os_escape = true;
+        if let Some(ref sym) = self.current_enclosing_symbol {
+            self.symbol_bare_os_escape.insert(sym.clone());
+        } else {
+            self.module_bare_os_escape = true;
+        }
+    }
+
+    fn is_fs_or_path_receiver_expr(&self, expr: &Expr) -> bool {
+        let inner = unwrap_named_expr(expr);
+        self.is_path_like_expr(inner)
+            || self.is_os_path_like_expr(inner)
+            || dotted_expr_name(inner)
+                .and_then(|raw| self.expr_bases_first_io_module(&raw))
+                .is_some_and(|m| is_unaudited_fs_io_module(&m))
+    }
+
+    fn dynamic_reflective_has_fs_or_path_receiver(&self, expr: &Expr) -> bool {
+        let inner = unwrap_named_expr(expr);
+        match inner {
+            Expr::If(i) => {
+                self.dynamic_reflective_has_fs_or_path_receiver(&i.body)
+                    || self.dynamic_reflective_has_fs_or_path_receiver(&i.orelse)
+            }
+            Expr::BoolOp(b) => b
+                .values
+                .iter()
+                .any(|v| self.dynamic_reflective_has_fs_or_path_receiver(v)),
+            Expr::List(l) => l
+                .elts
+                .iter()
+                .any(|e| self.dynamic_reflective_has_fs_or_path_receiver(e)),
+            Expr::Tuple(t) => t
+                .elts
+                .iter()
+                .any(|e| self.dynamic_reflective_has_fs_or_path_receiver(e)),
+            Expr::Set(s) => s
+                .elts
+                .iter()
+                .any(|e| self.dynamic_reflective_has_fs_or_path_receiver(e)),
+            Expr::Dict(d) => d
+                .items
+                .iter()
+                .any(|item| self.dynamic_reflective_has_fs_or_path_receiver(&item.value)),
+            Expr::Subscript(s) => match unwrap_named_expr(&s.value) {
+                Expr::Attribute(a) if a.attr.as_str() == "__dict__" => {
+                    self.is_fs_or_path_receiver_expr(&a.value)
+                        && Self::is_reflective_io_key_or_dynamic(&s.slice)
+                }
+                Expr::Call(c)
+                    if self.resolve_sys_reflective_callee(&c.func) == Some("builtins.vars") =>
+                {
+                    c.arguments
+                        .args
+                        .first()
+                        .is_some_and(|a| self.is_fs_or_path_receiver_expr(a))
+                        && Self::is_reflective_io_key_or_dynamic(&s.slice)
+                }
+                _ => self.dynamic_reflective_has_fs_or_path_receiver(&s.value),
+            },
+            Expr::Call(c) => {
+                if let Some(kind) = self.resolve_sys_reflective_callee(&c.func) {
+                    let args = &c.arguments.args;
+                    match kind {
+                        "builtins.getattr" => {
+                            self.extract_literal_getattr_any(c).is_none()
+                                && args
+                                    .first()
+                                    .is_some_and(|a| self.is_fs_or_path_receiver_expr(a))
+                        }
+                        "object.__getattribute__" => {
+                            self.dynamic_reflective_lookup_kind(inner).is_some()
+                                && (args
+                                    .first()
+                                    .is_some_and(|a| self.is_fs_or_path_receiver_expr(a))
+                                    || matches!(
+                                        unwrap_named_expr(&c.func),
+                                        Expr::Attribute(a)
+                                            if self.is_fs_or_path_receiver_expr(&a.value)
+                                    ))
+                        }
+                        "inspect.getattr_static"
+                        | "inspect.getmembers"
+                        | "inspect.getmembers_static" => {
+                            self.dynamic_reflective_lookup_kind(inner).is_some()
+                                && args
+                                    .first()
+                                    .is_some_and(|a| self.is_fs_or_path_receiver_expr(a))
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            other => dotted_expr_name(other).is_some_and(|raw| {
+                self.module_import_aliases
+                    .get(&raw)
+                    .is_some_and(|s| s.contains("__pyrn_reflect__.fs_dyn_attr"))
+                    || self
+                        .expand_literal_getattr_bases(&raw)
+                        .contains("__pyrn_reflect__.fs_dyn_attr")
+            }),
+        }
+    }
+
+    fn record_unknown_receiver_dyn_reflect_escape(&mut self) {
+        if let Some(ref sym) = self.current_enclosing_symbol {
+            self.symbol_escaped_dyn_reflect.insert(sym.clone());
+        } else {
+            self.module_escaped_dyn_reflect = true;
+        }
+    }
+
+    fn is_io_or_path_receiver_expr(&self, expr: &Expr) -> bool {
+        let inner = unwrap_named_expr(expr);
+        self.is_path_like_expr(inner)
+            || self.is_os_path_like_expr(inner)
+            || dotted_expr_name(inner)
+                .and_then(|raw| self.expr_bases_first_io_module(&raw))
+                .is_some()
+            || self.reflective_dict_has_io_module_receiver(inner)
+    }
+
+    fn dynamic_reflective_has_io_or_path_receiver(&self, expr: &Expr) -> bool {
+        let inner = unwrap_named_expr(expr);
+        match inner {
+            Expr::If(i) => {
+                self.dynamic_reflective_has_io_or_path_receiver(&i.body)
+                    || self.dynamic_reflective_has_io_or_path_receiver(&i.orelse)
+            }
+            Expr::BoolOp(b) => b
+                .values
+                .iter()
+                .any(|v| self.dynamic_reflective_has_io_or_path_receiver(v)),
+            Expr::List(l) => l
+                .elts
+                .iter()
+                .any(|e| self.dynamic_reflective_has_io_or_path_receiver(e)),
+            Expr::Tuple(t) => t
+                .elts
+                .iter()
+                .any(|e| self.dynamic_reflective_has_io_or_path_receiver(e)),
+            Expr::Set(s) => s
+                .elts
+                .iter()
+                .any(|e| self.dynamic_reflective_has_io_or_path_receiver(e)),
+            Expr::Dict(d) => d
+                .items
+                .iter()
+                .any(|item| self.dynamic_reflective_has_io_or_path_receiver(&item.value)),
+            Expr::Subscript(s) => {
+                self.reflective_dict_has_io_module_receiver(&s.value)
+                    && Self::is_reflective_io_key_or_dynamic(&s.slice)
+                    || self.dynamic_reflective_has_io_or_path_receiver(&s.value)
+            }
+            Expr::Attribute(a) if a.attr.as_str() == "__dict__" => {
+                self.is_io_or_path_receiver_expr(&a.value)
+            }
+            Expr::Call(c) => {
+                if let Some(kind) = self.resolve_sys_reflective_callee(&c.func) {
+                    let args = &c.arguments.args;
+                    match kind {
+                        "builtins.getattr" => {
+                            self.extract_literal_getattr_any(c).is_none()
+                                && args
+                                    .first()
+                                    .is_some_and(|a| self.is_io_or_path_receiver_expr(a))
+                        }
+                        "builtins.vars" => args
+                            .first()
+                            .is_some_and(|a| self.is_io_or_path_receiver_expr(a)),
+                        "object.__getattribute__" => {
+                            self.dynamic_reflective_lookup_kind(inner).is_some()
+                                && (args
+                                    .first()
+                                    .is_some_and(|a| self.is_io_or_path_receiver_expr(a))
+                                    || matches!(
+                                        unwrap_named_expr(&c.func),
+                                        Expr::Attribute(a)
+                                            if self.is_io_or_path_receiver_expr(&a.value)
+                                    ))
+                        }
+                        "inspect.getattr_static"
+                        | "inspect.getmembers"
+                        | "inspect.getmembers_static" => {
+                            self.dynamic_reflective_lookup_kind(inner).is_some()
+                                && args
+                                    .first()
+                                    .is_some_and(|a| self.is_io_or_path_receiver_expr(a))
+                        }
+                        "operator.attrgetter" | "operator.methodcaller" => {
+                            self.dynamic_reflective_lookup_kind(inner).is_some()
+                        }
+                        _ => false,
+                    }
+                } else if let Expr::Attribute(a) = unwrap_named_expr(&c.func)
+                    && matches!(
+                        a.attr.as_str(),
+                        "get" | "pop" | "setdefault" | "values" | "items"
+                    )
+                {
+                    self.reflective_dict_has_io_module_receiver(&a.value)
+                        || self.dynamic_reflective_has_io_or_path_receiver(&a.value)
+                } else if let Some(dotted) = dotted_expr_name(&c.func) {
+                    let expanded = self.expand_literal_getattr_bases(&dotted);
+                    if expanded.iter().any(|b| {
+                        matches!(
+                            b.as_str(),
+                            "dict" | "builtins.dict" | "partial" | "functools.partial"
+                        )
+                    }) {
+                        c.arguments
+                            .args
+                            .first()
+                            .is_some_and(|a| self.dynamic_reflective_has_io_or_path_receiver(a))
+                    } else if self.reflective_returning_fns.contains(&dotted)
+                        || expanded
+                            .iter()
+                            .any(|b| b == "__pyrn_reflect__.returning_fn")
+                    {
+                        c.arguments
+                            .args
+                            .iter()
+                            .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
+                            .any(|a| self.is_io_or_path_receiver_expr(a))
+                    } else {
+                        false
+                    }
+                } else if let Expr::Lambda(l) = unwrap_named_expr(&c.func) {
+                    self.is_dynamic_reflective_expr_or_alias(&l.body)
+                        && c.arguments
+                            .args
+                            .iter()
+                            .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
+                            .any(|a| self.is_io_or_path_receiver_expr(a))
+                } else {
+                    false
+                }
+            }
+            other => dotted_expr_name(other).is_some_and(|raw| {
+                self.module_import_aliases
+                    .get(&raw)
+                    .is_some_and(|s| s.contains("__pyrn_reflect__.io_dyn_attr"))
+                    || self
+                        .expand_literal_getattr_bases(&raw)
+                        .contains("__pyrn_reflect__.io_dyn_attr")
+            }),
+        }
+    }
+
+    fn record_signature_introspection(&mut self) {
+        if let Some(ref sym) = self.current_enclosing_symbol {
+            self.symbol_signature_introspection.insert(sym.clone());
+        } else {
+            self.module_calls_signature_introspection = true;
+        }
+    }
+
+    fn is_candidate_imported_callee(&self, raw: &str) -> bool {
+        let head = raw.split('.').next().unwrap_or("");
+        if head.is_empty() {
+            return false;
+        }
+        if self.imported_symbol_bindings.contains(head)
+            || self.imported_module_bindings.contains(head)
+        {
+            return true;
+        }
+        !self.local_bound_names.contains(head)
+            && (self.provenance.imports.contains_key(head)
+                || self.module_import_aliases.contains_key(head)
+                || self.namespace_bindings.contains("*"))
+    }
+
+    fn resolve_call_result_origins(&self, expr: &Expr) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        match unwrap_named_expr(expr) {
+            Expr::If(i) => {
+                out.extend(self.resolve_call_result_origins(&i.body));
+                out.extend(self.resolve_call_result_origins(&i.orelse));
+            }
+            Expr::BoolOp(b) => {
+                for v in &b.values {
+                    out.extend(self.resolve_call_result_origins(v));
+                }
+            }
+            Expr::List(l) => {
+                for e in &l.elts {
+                    out.extend(self.resolve_call_result_origins(e));
+                }
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elts {
+                    out.extend(self.resolve_call_result_origins(e));
+                }
+            }
+            Expr::Set(s) => {
+                for e in &s.elts {
+                    out.extend(self.resolve_call_result_origins(e));
+                }
+            }
+            Expr::Dict(d) => {
+                for item in &d.items {
+                    out.extend(self.resolve_call_result_origins(&item.value));
+                }
+            }
+            Expr::Call(c) => {
+                if let Some(raw) = dotted_expr_name(&c.func) {
+                    if let Some((head, tail)) = raw.split_once('.')
+                        && let Some(head_origins) = self.local_call_result_origins.get(head)
+                    {
+                        for ho in head_origins {
+                            out.insert(format!("{ho}.{tail}"));
+                        }
+                    }
+                    if let Some(aliased) = self.local_callable_aliases.get(&raw) {
+                        out.extend(aliased.iter().cloned());
+                    }
+                    if self.is_candidate_imported_callee(&raw) {
+                        out.insert(raw);
+                    }
+                } else if let Expr::Attribute(a) = unwrap_named_expr(&c.func) {
+                    for base_origin in self.resolve_call_result_origins(&a.value) {
+                        out.insert(format!("{base_origin}.{}", a.attr.as_str()));
+                    }
+                }
+            }
+            other => {
+                if let Some(raw) = dotted_expr_name(other)
+                    && let Some(origins) = self.local_call_result_origins.get(&raw)
+                {
+                    out.extend(origins.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+
+    fn record_invoked_return_callee(
+        &mut self,
+        callee: String,
+        range: ruff_text_size::TextRange,
+        requires_bare_os: bool,
+    ) {
+        let effective = self.current_reflect_range.unwrap_or(range);
+        let start_off: u32 = effective.start().into();
+        let raw_end: u32 = effective.end().into();
+        let end_off = if raw_end > start_off {
+            raw_end - 1
+        } else {
+            start_off
+        };
+        let start_line = self.byte_offset_to_line_1based(start_off);
+        let end_line = self.byte_offset_to_line_1based(end_off);
+        let mut cands = self.expand_literal_getattr_bases(&callee);
+        cands.insert(callee);
+        for cand in cands {
+            if cand.starts_with("__pyrn_") {
+                continue;
+            }
+            let entry = (
+                cand,
+                self.current_enclosing_symbol.clone(),
+                start_line,
+                end_line,
+                requires_bare_os,
+            );
+            if !self.invoked_return_callees.contains(&entry) {
+                self.invoked_return_callees.push(entry);
+            }
+        }
+    }
+
+    fn call_has_io_or_path_arg(&self, expr: &Expr) -> bool {
+        match unwrap_named_expr(expr) {
+            Expr::Call(c) => c
+                .arguments
+                .args
+                .iter()
+                .chain(c.arguments.keywords.iter().map(|kw| &kw.value))
+                .any(|a| self.is_io_or_path_receiver_expr(a)),
+            _ => false,
+        }
+    }
+
+    fn resolve_io_call_result_origins(&self, expr: &Expr) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        match unwrap_named_expr(expr) {
+            Expr::If(i) => {
+                out.extend(self.resolve_io_call_result_origins(&i.body));
+                out.extend(self.resolve_io_call_result_origins(&i.orelse));
+            }
+            Expr::BoolOp(b) => {
+                for v in &b.values {
+                    out.extend(self.resolve_io_call_result_origins(v));
+                }
+            }
+            Expr::List(l) => {
+                for e in &l.elts {
+                    out.extend(self.resolve_io_call_result_origins(e));
+                }
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elts {
+                    out.extend(self.resolve_io_call_result_origins(e));
+                }
+            }
+            Expr::Set(s) => {
+                for e in &s.elts {
+                    out.extend(self.resolve_io_call_result_origins(e));
+                }
+            }
+            Expr::Dict(d) => {
+                for item in &d.items {
+                    out.extend(self.resolve_io_call_result_origins(&item.value));
+                }
+            }
+            call_expr @ Expr::Call(_) => {
+                if self.call_has_io_or_path_arg(call_expr) {
+                    out.extend(self.resolve_call_result_origins(call_expr));
+                }
+            }
+            other => {
+                if let Some(raw) = dotted_expr_name(other)
+                    && let Some(origins) = self.local_io_call_result_origins.get(&raw)
+                {
+                    out.extend(origins.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+
+    fn record_escaped_call_result_origin(&mut self, expr: &Expr) {
+        let io_origins = self.resolve_io_call_result_origins(expr);
+        let origins = self.resolve_call_result_origins(expr);
+        for origin in origins {
+            let requires_bare_os = !io_origins.contains(&origin);
+            self.record_invoked_return_callee(origin, expr.range(), requires_bare_os);
+        }
+        match unwrap_named_expr(expr) {
+            Expr::List(l) => {
+                for e in &l.elts {
+                    self.record_escaped_call_result_origin(e);
+                }
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elts {
+                    self.record_escaped_call_result_origin(e);
+                }
+            }
+            Expr::Set(s) => {
+                for e in &s.elts {
+                    self.record_escaped_call_result_origin(e);
+                }
+            }
+            Expr::Dict(d) => {
+                for item in &d.items {
+                    self.record_escaped_call_result_origin(&item.value);
+                }
+            }
+            Expr::Lambda(l) => {
+                self.record_escaped_call_result_origin(&l.body);
+            }
+            inner => {
+                if let Some(raw) = dotted_expr_name(inner) {
+                    if let Some(aliased) = self.local_callable_aliases.get(&raw).cloned() {
+                        for a in aliased {
+                            self.record_invoked_return_callee(a, inner.range(), true);
+                        }
+                    }
+                    if self.is_candidate_imported_callee(&raw) {
+                        self.record_invoked_return_callee(raw, inner.range(), true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn expr_returns_dynamic_reflective(&self, expr: &Expr, local_refl: &BTreeSet<String>) -> bool {
+        if self.is_dynamic_reflective_expr_or_alias(expr) {
+            return true;
+        }
+        match unwrap_named_expr(expr) {
+            Expr::If(i) => {
+                self.expr_returns_dynamic_reflective(&i.body, local_refl)
+                    || self.expr_returns_dynamic_reflective(&i.orelse, local_refl)
+            }
+            Expr::BoolOp(b) => b
+                .values
+                .iter()
+                .any(|v| self.expr_returns_dynamic_reflective(v, local_refl)),
+            Expr::Lambda(l) => self.expr_returns_dynamic_reflective(&l.body, local_refl),
+            Expr::Name(n) => local_refl.contains(n.id.as_str()),
+            _ => false,
+        }
+    }
+
+    fn prescan_fn_body_returns(
+        &self,
+        body: &[Stmt],
+        direct_refl: &mut bool,
+        forwarded_callees: &mut BTreeSet<String>,
+    ) {
+        let mut local_refl: BTreeSet<String> = BTreeSet::new();
+        let mut local_call_var: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut stmts_stack: Vec<&Stmt> = body.iter().collect();
+        let mut all_stmts: Vec<&Stmt> = Vec::new();
+        while let Some(st) = stmts_stack.pop() {
+            all_stmts.push(st);
+            match st {
+                Stmt::If(i) => {
+                    stmts_stack.extend(i.body.iter());
+                    for cl in &i.elif_else_clauses {
+                        stmts_stack.extend(cl.body.iter());
+                    }
+                }
+                Stmt::For(f) => {
+                    stmts_stack.extend(f.body.iter());
+                    stmts_stack.extend(f.orelse.iter());
+                }
+                Stmt::While(w) => {
+                    stmts_stack.extend(w.body.iter());
+                    stmts_stack.extend(w.orelse.iter());
+                }
+                Stmt::With(w) => stmts_stack.extend(w.body.iter()),
+                Stmt::Try(t) => {
+                    stmts_stack.extend(t.body.iter());
+                    for h in &t.handlers {
+                        let ast::ExceptHandler::ExceptHandler(eh) = h;
+                        stmts_stack.extend(eh.body.iter());
+                    }
+                    stmts_stack.extend(t.orelse.iter());
+                    stmts_stack.extend(t.finalbody.iter());
+                }
+                Stmt::Match(m) => {
+                    for case in &m.cases {
+                        stmts_stack.extend(case.body.iter());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Small fixed-point over local aliases (`a = getattr(m, k); b = a; return b`).
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for st in &all_stmts {
+                let assign_pair: Option<(Vec<&str>, &Expr)> = match st {
+                    Stmt::Assign(a) => {
+                        let ns: Vec<&str> = a
+                            .targets
+                            .iter()
+                            .filter_map(|t| match t {
+                                Expr::Name(n) => Some(n.id.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        (!ns.is_empty()).then_some((ns, &a.value))
+                    }
+                    Stmt::AnnAssign(a) => match (a.target.as_ref(), a.value.as_deref()) {
+                        (Expr::Name(n), Some(v)) => Some((vec![n.id.as_str()], v)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((ns, val)) = assign_pair {
+                    if self.expr_returns_dynamic_reflective(val, &local_refl) {
+                        for n in &ns {
+                            if local_refl.insert((*n).to_owned()) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    let inner = unwrap_named_expr(val);
+                    if let Expr::Call(c) = inner
+                        && let Some(raw) = dotted_expr_name(&c.func)
+                    {
+                        for n in &ns {
+                            if local_call_var
+                                .entry((*n).to_owned())
+                                .or_default()
+                                .insert(raw.clone())
+                            {
+                                changed = true;
+                            }
+                        }
+                    } else if let Expr::Name(rn) = inner
+                        && let Some(prev) = local_call_var.get(rn.id.as_str()).cloned()
+                    {
+                        for n in &ns {
+                            let ent = local_call_var.entry((*n).to_owned()).or_default();
+                            for item in &prev {
+                                if ent.insert(item.clone()) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for st in &all_stmts {
+            if let Stmt::Return(r) = st
+                && let Some(v) = &r.value
+            {
+                if self.expr_returns_dynamic_reflective(v, &local_refl) {
+                    *direct_refl = true;
+                }
+                let inner = unwrap_named_expr(v);
+                if let Expr::Call(c) = inner
+                    && let Some(raw) = dotted_expr_name(&c.func)
+                {
+                    forwarded_callees.insert(raw);
+                } else if let Expr::Name(rn) = inner
+                    && let Some(prev) = local_call_var.get(rn.id.as_str())
+                {
+                    forwarded_callees.extend(prev.iter().cloned());
+                }
+            }
+        }
+    }
+
+    fn prescan_reflective_returning_fns(&mut self, suite: &[Stmt]) {
+        let mut forwards: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut defined_names: BTreeSet<String> = BTreeSet::new();
+        let mut stack: Vec<(Option<String>, &Stmt)> = suite.iter().map(|s| (None, s)).collect();
+        while let Some((cls_prefix, st)) = stack.pop() {
+            match st {
+                Stmt::FunctionDef(f) => {
+                    let key = match &cls_prefix {
+                        Some(cls) => format!("{cls}.{}", f.name.as_str()),
+                        None => f.name.to_string(),
+                    };
+                    defined_names.insert(key.clone());
+                    let mut is_refl = false;
+                    let mut fwds = BTreeSet::new();
+                    self.prescan_fn_body_returns(&f.body, &mut is_refl, &mut fwds);
+                    if is_refl {
+                        self.reflective_returning_fns.insert(key.clone());
+                        self.top_level_reflective_returning.insert(key.clone());
+                        if let Some(cls) = &cls_prefix
+                            && matches!(f.name.as_str(), "__new__" | "__call__")
+                        {
+                            self.reflective_returning_fns.insert(cls.clone());
+                            self.top_level_reflective_returning.insert(cls.clone());
+                        }
+                    }
+                    if !fwds.is_empty() {
+                        forwards.entry(key).or_default().extend(fwds);
+                    }
+                }
+                Stmt::ClassDef(c) if cls_prefix.is_none() => {
+                    let cname = c.name.to_string();
+                    for inner in &c.body {
+                        if matches!(
+                            inner,
+                            Stmt::FunctionDef(_)
+                                | Stmt::If(_)
+                                | Stmt::Try(_)
+                                | Stmt::With(_)
+                                | Stmt::Match(_)
+                        ) {
+                            stack.push((Some(cname.clone()), inner));
+                        }
+                    }
+                }
+                Stmt::Assign(a) if cls_prefix.is_none() => {
+                    if let Expr::Lambda(l) = unwrap_named_expr(&a.value)
+                        && self.is_dynamic_reflective_expr_or_alias(&l.body)
+                    {
+                        for t in &a.targets {
+                            if let Expr::Name(n) = t {
+                                self.reflective_returning_fns.insert(n.id.to_string());
+                                self.top_level_reflective_returning.insert(n.id.to_string());
+                            }
+                        }
+                    }
+                }
+                Stmt::AnnAssign(a) if cls_prefix.is_none() => {
+                    if let (Expr::Name(n), Some(v)) = (a.target.as_ref(), a.value.as_deref())
+                        && let Expr::Lambda(l) = unwrap_named_expr(v)
+                        && self.is_dynamic_reflective_expr_or_alias(&l.body)
+                    {
+                        self.reflective_returning_fns.insert(n.id.to_string());
+                        self.top_level_reflective_returning.insert(n.id.to_string());
+                    }
+                }
+                Stmt::If(i) => {
+                    let skip_branch = |test: Option<&Expr>| -> bool {
+                        cls_prefix.is_none()
+                            && test.is_some_and(|t| {
+                                is_strictly_verified_type_checking(
+                                    t,
+                                    self.provenance,
+                                    self.nested_rebindings,
+                                ) || (is_verified_dunder_main_body_guard(t, self.provenance)
+                                    && !self.nested_rebindings.contains("__name__")
+                                    && !self.namespace_bindings.contains("*"))
+                            })
+                    };
+                    if !skip_branch(Some(&i.test)) {
+                        for inner in &i.body {
+                            stack.push((cls_prefix.clone(), inner));
+                        }
+                    }
+                    for cl in &i.elif_else_clauses {
+                        if !skip_branch(cl.test.as_ref()) {
+                            for inner in &cl.body {
+                                stack.push((cls_prefix.clone(), inner));
+                            }
+                        }
+                    }
+                }
+                Stmt::Try(t) => {
+                    for inner in t
+                        .body
+                        .iter()
+                        .chain(t.orelse.iter())
+                        .chain(t.finalbody.iter())
+                    {
+                        stack.push((cls_prefix.clone(), inner));
+                    }
+                    for h in &t.handlers {
+                        let ast::ExceptHandler::ExceptHandler(eh) = h;
+                        for inner in &eh.body {
+                            stack.push((cls_prefix.clone(), inner));
+                        }
+                    }
+                }
+                Stmt::With(w) => {
+                    for inner in &w.body {
+                        stack.push((cls_prefix.clone(), inner));
+                    }
+                }
+                Stmt::For(f) => {
+                    for inner in f.body.iter().chain(f.orelse.iter()) {
+                        stack.push((cls_prefix.clone(), inner));
+                    }
+                }
+                Stmt::While(w) => {
+                    for inner in w.body.iter().chain(w.orelse.iter()) {
+                        stack.push((cls_prefix.clone(), inner));
+                    }
+                }
+                Stmt::Match(m) => {
+                    for case in &m.cases {
+                        for inner in &case.body {
+                            stack.push((cls_prefix.clone(), inner));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (sym, targets) in &forwards {
+                if self.top_level_reflective_returning.contains(sym) {
+                    continue;
+                }
+                if targets
+                    .iter()
+                    .any(|t| self.reflective_returning_fns.contains(t))
+                {
+                    self.reflective_returning_fns.insert(sym.clone());
+                    self.top_level_reflective_returning.insert(sym.clone());
+                    changed = true;
+                }
+            }
+        }
+        for (sym, targets) in forwards {
+            if self.top_level_reflective_returning.contains(&sym) {
+                continue;
+            }
+            for t in targets {
+                if !defined_names.contains(&t) && self.is_candidate_imported_callee(&t) {
+                    self.forwarded_return_callees
+                        .entry(sym.clone())
+                        .or_default()
+                        .insert(t);
+                }
+            }
+        }
+    }
+
+    fn prescan_local_reflective_returning_fns(&mut self, body: &[Stmt]) {
+        let mut forwards: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for st in body {
+            if let Stmt::FunctionDef(f) = st {
+                let mut is_refl = false;
+                let mut fwds = BTreeSet::new();
+                self.prescan_fn_body_returns(&f.body, &mut is_refl, &mut fwds);
+                if is_refl {
+                    self.reflective_returning_fns.insert(f.name.to_string());
+                } else if !fwds.is_empty() {
+                    forwards.insert(f.name.to_string(), fwds);
+                }
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (sym, targets) in &forwards {
+                if self.reflective_returning_fns.contains(sym) {
+                    continue;
+                }
+                if targets
+                    .iter()
+                    .any(|t| self.reflective_returning_fns.contains(t))
+                {
+                    self.reflective_returning_fns.insert(sym.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    fn record_current_reflect_span(&mut self) {
+        let Some(sym) = self.current_enclosing_symbol.clone() else {
+            return;
+        };
+        if let Some(range) = self.current_reflect_range {
+            let start_off: u32 = range.start().into();
+            let raw_end: u32 = range.end().into();
+            let end_off = if raw_end > start_off {
+                raw_end - 1
+            } else {
+                start_off
+            };
+            let start_line = self.byte_offset_to_line_1based(start_off);
+            let end_line = self.byte_offset_to_line_1based(end_off);
+            self.symbol_reflect_lines
+                .entry(sym)
+                .or_default()
+                .push((start_line, end_line));
+        } else {
+            self.symbol_reflect_lines_incomplete.insert(sym);
+        }
+    }
+
+    fn push_taint_unique(&mut self, taints: &mut Vec<String>, tag: String) {
+        if is_reflect_taint_reason(&tag) {
+            self.record_current_reflect_span();
+        }
         if !taints.contains(&tag) {
             taints.push(tag);
         }
@@ -9538,14 +11769,29 @@ impl ExtractCtx<'_> {
                     .insert(format!("reflected_io:{io_mod}.{attr_name}"));
             }
             for base in &cand_bases {
-                Self::push_reflective_module_taint(base, true, taints);
+                self.push_reflective_module_taint(base, true, taints);
             }
         }
         if matches!(attr_name, "__builtins__" | "f_builtins") {
             self.uses_unresolvable_asset_io = true;
             self.dynamic_import_reasons
                 .insert(format!("reflected_io:{attr_name}"));
-            Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+            self.push_taint_unique(taints, "call:reflect.builtins".to_owned());
+        }
+        if matches!(attr_name, "__defaults__" | "__kwdefaults__") {
+            self.uses_unresolved_namespace = true;
+            self.uses_unresolvable_asset_io = true;
+            self.dynamic_import_reasons
+                .insert(format!("reflected_io:{attr_name}"));
+            self.push_taint_unique(taints, "call:reflect.defaults".to_owned());
+        }
+        if matches!(attr_name, "getfullargspec" | "getargspec" | "getcallargs")
+            || (cand_bases
+                .iter()
+                .any(|b| matches!(b.as_str(), "inspect" | "inspect.Signature"))
+                && matches!(attr_name, "signature" | "from_callable"))
+        {
+            self.record_signature_introspection();
         }
         let known_mod_io = cand_bases
             .iter()
@@ -9562,7 +11808,7 @@ impl ExtractCtx<'_> {
             self.dynamic_import_reasons
                 .insert(format!("reflected_io:getattr.{attr_name}"));
             if is_unaudited_fs_metadata_attr(attr_name) || reflect_exists {
-                Self::push_taint_unique(taints, format!("call:reflect.fs.{attr_name}"));
+                self.push_taint_unique(taints, format!("call:reflect.fs.{attr_name}"));
             }
         }
         if is_checkout_location_attr(attr_name) {
@@ -9599,7 +11845,7 @@ impl ExtractCtx<'_> {
                 || synthetic.ends_with(".create_subprocess_exec")
                 || synthetic.ends_with(".create_subprocess_shell");
             if is_subprocess_or_exec_call {
-                Self::push_taint_unique(taints, format!("call:{synthetic}"));
+                self.push_taint_unique(taints, format!("call:{synthetic}"));
                 self.uses_dynamic_file_exec = true;
                 self.dynamic_import_reasons.insert(synthetic.clone());
                 emitted_call_taint = true;
@@ -9620,7 +11866,7 @@ impl ExtractCtx<'_> {
                 self.dynamic_import_reasons.insert(synthetic.clone());
             }
             if is_direct_network_callee(&synthetic) {
-                Self::push_taint_unique(taints, format!("network:{synthetic}"));
+                self.push_taint_unique(taints, format!("network:{synthetic}"));
                 emitted_network_taint = true;
             }
             if matches!(synthetic.as_str(), "ast.parse" | "tokenize.generate_tokens") {
@@ -9654,7 +11900,7 @@ impl ExtractCtx<'_> {
         // emits `call:getattr.system`.
         if is_unaudited_exec_attr(attr_name) {
             if !emitted_call_taint {
-                Self::push_taint_unique(taints, format!("call:getattr.{attr_name}"));
+                self.push_taint_unique(taints, format!("call:getattr.{attr_name}"));
             }
             self.uses_dynamic_file_exec = true;
             self.dynamic_import_reasons
@@ -9671,7 +11917,7 @@ impl ExtractCtx<'_> {
                 _ => None,
             };
             if let Some(callee) = audited_fallback {
-                Self::push_taint_unique(taints, format!("call:{callee}"));
+                self.push_taint_unique(taints, format!("call:{callee}"));
                 self.uses_dynamic_file_exec = true;
                 self.dynamic_import_reasons.insert(callee.to_owned());
             }
@@ -9679,18 +11925,18 @@ impl ExtractCtx<'_> {
         if !emitted_network_taint {
             match attr_name {
                 "create_connection" => {
-                    Self::push_taint_unique(taints, "network:socket.create_connection".to_owned());
+                    self.push_taint_unique(taints, "network:socket.create_connection".to_owned());
                 }
                 "urlopen" => {
-                    Self::push_taint_unique(taints, "network:urllib.request.urlopen".to_owned());
+                    self.push_taint_unique(taints, "network:urllib.request.urlopen".to_owned());
                 }
                 "getaddrinfo" | "getnameinfo" | "gethostbyname" | "gethostbyname_ex"
                 | "gethostbyaddr" | "getfqdn" | "getservbyname" | "getservbyport"
                 | "getprotobyname" | "sethostname" | "create_server" => {
-                    Self::push_taint_unique(taints, format!("network:socket.{attr_name}"));
+                    self.push_taint_unique(taints, format!("network:socket.{attr_name}"));
                 }
                 "get" | "post" | "put" | "delete" | "patch" | "request" => {
-                    Self::push_taint_unique(taints, format!("network:getattr.{attr_name}"));
+                    self.push_taint_unique(taints, format!("network:getattr.{attr_name}"));
                 }
                 _ => {}
             }
@@ -9765,7 +12011,7 @@ impl ExtractCtx<'_> {
             self.uses_unresolvable_asset_io = true;
             self.dynamic_import_reasons
                 .insert("reflected_io:__builtins__".to_owned());
-            Self::push_taint_unique(taints, "call:reflect.builtins".to_owned());
+            self.push_taint_unique(taints, "call:reflect.builtins".to_owned());
         }
         if is_annotation_evaluator(n.id.as_str()) {
             self.uses_unresolvable_dynamic_import = true;
@@ -10394,11 +12640,183 @@ fn is_path_taking_open_module(mod_name: &str) -> bool {
     )
 }
 
+fn suite_binds_ident_anywhere(stmts: &[Stmt], target: &str) -> bool {
+    use ruff_python_ast::visitor::{self, Visitor};
+    struct BindFinder<'a> {
+        target: &'a str,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for BindFinder<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found {
+                return;
+            }
+            match stmt {
+                Stmt::FunctionDef(f) if f.name.as_str() == self.target => self.found = true,
+                Stmt::ClassDef(c) if c.name.as_str() == self.target => self.found = true,
+                Stmt::Global(g) if g.names.iter().any(|n| n.as_str() == self.target) => {
+                    self.found = true;
+                }
+                Stmt::Nonlocal(nl) if nl.names.iter().any(|n| n.as_str() == self.target) => {
+                    self.found = true;
+                }
+                _ => visitor::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Name(n) = expr
+                && n.id.as_str() == self.target
+                && !matches!(n.ctx, ast::ExprContext::Load)
+            {
+                self.found = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+        fn visit_parameter(&mut self, parameter: &'a ast::Parameter) {
+            if parameter.name.as_str() == self.target {
+                self.found = true;
+            }
+        }
+        fn visit_alias(&mut self, alias: &'a ast::Alias) {
+            let bound = alias.asname.as_ref().map_or_else(
+                || alias.name.split('.').next().unwrap_or(""),
+                |a| a.as_str(),
+            );
+            if bound == self.target {
+                self.found = true;
+            }
+        }
+        fn visit_except_handler(&mut self, eh: &'a ast::ExceptHandler) {
+            if let ast::ExceptHandler::ExceptHandler(h) = eh
+                && h.name.as_ref().is_some_and(|n| n.as_str() == self.target)
+            {
+                self.found = true;
+                return;
+            }
+            visitor::walk_except_handler(self, eh);
+        }
+        fn visit_pattern(&mut self, pattern: &'a ast::Pattern) {
+            if self.found {
+                return;
+            }
+            match pattern {
+                ast::Pattern::MatchAs(m)
+                    if m.name.as_ref().is_some_and(|n| n.as_str() == self.target) =>
+                {
+                    self.found = true;
+                }
+                ast::Pattern::MatchStar(m)
+                    if m.name.as_ref().is_some_and(|n| n.as_str() == self.target) =>
+                {
+                    self.found = true;
+                }
+                ast::Pattern::MatchMapping(m)
+                    if m.rest.as_ref().is_some_and(|n| n.as_str() == self.target) =>
+                {
+                    self.found = true;
+                }
+                _ => visitor::walk_pattern(self, pattern),
+            }
+        }
+    }
+    let mut finder = BindFinder {
+        target,
+        found: false,
+    };
+    finder.visit_body(stmts);
+    finder.found
+}
+
+fn is_signature_introspection_callee(cand: &str) -> bool {
+    matches!(
+        cand,
+        "inspect.signature"
+            | "inspect.getfullargspec"
+            | "inspect.getargspec"
+            | "inspect.getcallargs"
+            | "inspect.Signature.from_callable"
+    )
+}
+
+fn is_unambiguous_fs_meta_escape_attr(attr: &str) -> bool {
+    matches!(
+        attr,
+        "stat"
+            | "lstat"
+            | "access"
+            | "statvfs"
+            | "fwalk"
+            | "pathconf"
+            | "listxattr"
+            | "getxattr"
+            | "readlink"
+            | "samefile"
+            | "sameopenfile"
+            | "lexists"
+            | "isfile"
+            | "isdir"
+            | "islink"
+            | "ismount"
+            | "isjunction"
+            | "getsize"
+            | "getmtime"
+            | "getatime"
+            | "getctime"
+            | "realpath"
+            | "is_file"
+            | "is_dir"
+            | "is_symlink"
+            | "is_junction"
+            | "is_mount"
+            | "is_fifo"
+            | "is_socket"
+            | "is_block_device"
+            | "is_char_device"
+            | "disk_usage"
+            | "cmpfiles"
+    )
+}
+
+fn synth_fs_metadata_callee(attr: &str, is_os_path: bool) -> String {
+    if is_os_path
+        || matches!(
+            attr,
+            "lexists"
+                | "isfile"
+                | "isdir"
+                | "islink"
+                | "ismount"
+                | "isjunction"
+                | "getsize"
+                | "getmtime"
+                | "getatime"
+                | "getctime"
+                | "realpath"
+                | "abspath"
+                | "samefile"
+        )
+    {
+        format!("os.path.{attr}")
+    } else if attr == "disk_usage" {
+        "shutil.disk_usage".to_owned()
+    } else if attr == "cmpfiles" {
+        "filecmp.cmpfiles".to_owned()
+    } else {
+        format!("os.{attr}")
+    }
+}
+
 fn is_escapable_io_asset_module(mod_name: &str) -> bool {
     // Same exact-module discipline as `is_escapable_process_or_ffi_module`: excludes bare `os`
-    // because benign filesystem DI (`os_module=os`) is widespread in production code (direct
-    // `os.open` / `os.listdir` / `os.scandir` / `os.stat` / `os.path` escapes remain caught via
-    // `is_known_io_module_attr`), while including `sys` and `importlib` meta-modules.
+    // because benign filesystem DI (`os_module=os`, `size(os)`) is widespread in production code
+    // (direct `os.open` / `os.listdir` / `os.scandir` / `os.stat` / `os.path` escapes remain caught
+    // via `is_known_io_module_attr`, `sys.modules["os"]` stays caught via
+    // `is_unaudited_fs_io_module`, and callee-side `fs.stat(...)` / `fs.path.<meta>(...)` /
+    // `getattr(fs, method)(...)` are all caught directly), while including `sys` and `importlib`.
     (is_io_asset_module(mod_name) && mod_name != "os") || matches!(mod_name, "sys" | "importlib")
 }
 
@@ -10422,6 +12840,23 @@ fn is_io_asset_type_class(cand: &str) -> bool {
     )
 }
 
+fn trailing_io_asset_module(cand: &str) -> Option<&str> {
+    for suffix in [
+        "os.path",
+        "logging.config",
+        "alembic.config",
+        "importlib.resources",
+    ] {
+        if let Some(prefix) = cand.strip_suffix(suffix)
+            && prefix.ends_with('.')
+        {
+            return Some(suffix);
+        }
+    }
+    let (_, tail) = cand.rsplit_once('.')?;
+    is_io_asset_module(tail).then_some(tail)
+}
+
 fn is_io_asset_module(mod_name: &str) -> bool {
     matches!(
         mod_name,
@@ -10437,6 +12872,7 @@ fn is_io_asset_module(mod_name: &str) -> bool {
             | "codecs"
             | "_codecs"
             | "fileinput"
+            | "filecmp"
             | "shutil"
             | "glob"
             | "sqlite3"
@@ -10446,6 +12882,22 @@ fn is_io_asset_module(mod_name: &str) -> bool {
             | "alembic.config"
             | "importlib.resources"
             | "pkgutil"
+    )
+}
+
+fn is_unaudited_fs_io_module(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "os" | "posix"
+            | "nt"
+            | "os.path"
+            | "posixpath"
+            | "ntpath"
+            | "pathlib"
+            | "shutil"
+            | "glob"
+            | "sqlite3"
+            | "filecmp"
     )
 }
 
@@ -10495,6 +12947,9 @@ fn is_unaudited_fs_metadata_attr(attr: &str) -> bool {
             | "which"
             | "glob"
             | "iglob"
+            | "resolve"
+            | "cmp"
+            | "cmpfiles"
     )
 }
 
@@ -10507,6 +12962,7 @@ fn is_receiver_path_io_attr(attr: &str) -> bool {
             | "stat"
             | "lstat"
             | "exists"
+            | "resolve"
             | "is_file"
             | "is_dir"
             | "is_symlink"
@@ -10628,6 +13084,7 @@ fn is_known_io_module_attr(base: &str, attr: &str) -> bool {
                     | "WindowsPath"
             )
             | ("fileinput", "input" | "FileInput")
+            | ("filecmp", "cmp" | "cmpfiles")
             | (
                 "shutil",
                 "copy" | "copyfile" | "copy2" | "copytree" | "disk_usage" | "which"
@@ -10797,7 +13254,12 @@ fn extract_io_call_asset_paths_status(
 
     if matches!(
         callee,
-        "os.path.samefile" | "posixpath.samefile" | "ntpath.samefile" | "samefile"
+        "os.path.samefile"
+            | "posixpath.samefile"
+            | "ntpath.samefile"
+            | "samefile"
+            | "filecmp.cmp"
+            | "cmp"
     ) {
         let f1 = call_args.first().or_else(|| {
             call_keywords
@@ -10814,6 +13276,25 @@ fn extract_io_call_asset_paths_status(
         let ok1 = f1.is_some_and(|e| collect_io_path_arg(e, out));
         let ok2 = f2.is_some_and(|e| collect_io_path_arg(e, out));
         return (true, !has_unpack && ok1 && ok2);
+    }
+    if matches!(callee, "filecmp.cmpfiles" | "cmpfiles") {
+        if let Some(a) = call_args.first().or_else(|| {
+            call_keywords
+                .iter()
+                .find(|kw| kw.arg.as_deref() == Some("a"))
+                .map(|kw| &kw.value)
+        }) {
+            let _ = collect_io_path_arg(a, out);
+        }
+        if let Some(b) = call_args.get(1).or_else(|| {
+            call_keywords
+                .iter()
+                .find(|kw| kw.arg.as_deref() == Some("b"))
+                .map(|kw| &kw.value)
+        }) {
+            let _ = collect_io_path_arg(b, out);
+        }
+        return (true, false);
     }
 
     // 3. Single-path IO / config / template / DB calls (including extensionless root files like

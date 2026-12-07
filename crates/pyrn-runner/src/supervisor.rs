@@ -137,6 +137,10 @@ pub struct RunConfig {
     pub trace: bool,
     pub trace_granularity: String,
     pub trace_symbols: bool,
+    /// Optional map from `rel_path::top_symbol` to 1-based inclusive `(start, end)` line spans
+    /// carrying static `:reflect.` taints, enabling targeted PEP 669 local `LINE` monitoring
+    /// (`+reflect_lines`) inside workers.
+    pub reflect_symbol_lines: Option<BTreeMap<String, Vec<(u32, u32)>>>,
     pub cov_sysmon: bool,
     pub cov_branch: bool,
     pub cov_append: bool,
@@ -214,7 +218,8 @@ impl Default for RunConfig {
             passthrough_stdout: false,
             trace: false,
             trace_granularity: "file".to_owned(),
-            trace_symbols: false,
+            trace_symbols: true,
+            reflect_symbol_lines: None,
             cov_sysmon: false,
             cov_branch: false,
             cov_append: false,
@@ -319,14 +324,73 @@ pub struct LiveWorker {
     pub loaded_subdir_conftests: BTreeSet<PathBuf>,
     /// True once this worker registered a dynamic pytest plugin during unit collection/execution.
     pub tainted_dynamic_plugin: bool,
+    /// True when this worker confirmed loading its boot `reflect_symbol_lines` table in `Hello`.
+    pub reflect_lines_loaded: bool,
 }
 
 struct AuthenticatedWorkerHello {
     worker_id: String,
     boot_ms: f64,
     pid: u32,
+    reflect_lines_loaded: bool,
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
+}
+
+/// Monotone worst-case tracker over worker-reported active trace backends (`UnitDone.trace_backend`).
+struct TraceBackendTracker {
+    saw_traced_unit: AtomicBool,
+    all_symbols: AtomicBool,
+    all_reflect_lines: AtomicBool,
+}
+
+impl TraceBackendTracker {
+    fn new() -> Self {
+        Self {
+            saw_traced_unit: AtomicBool::new(false),
+            all_symbols: AtomicBool::new(true),
+            all_reflect_lines: AtomicBool::new(true),
+        }
+    }
+
+    fn record(&self, backend: Option<&str>) {
+        self.saw_traced_unit.store(true, Ordering::Release);
+        match backend {
+            Some(b) => {
+                if !pyrn_core::is_verified_symbol_backend(b) {
+                    self.all_symbols.store(false, Ordering::Release);
+                    self.all_reflect_lines.store(false, Ordering::Release);
+                } else if !pyrn_core::is_verified_reflect_lines_backend(b) {
+                    self.all_reflect_lines.store(false, Ordering::Release);
+                }
+            }
+            None => {
+                self.all_symbols.store(false, Ordering::Release);
+                self.all_reflect_lines.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn flags(&self) -> (bool, bool) {
+        if !self.saw_traced_unit.load(Ordering::Acquire) {
+            return (false, false);
+        }
+        let sym = self.all_symbols.load(Ordering::Acquire);
+        let rl = sym && self.all_reflect_lines.load(Ordering::Acquire);
+        (sym, rl)
+    }
+}
+
+fn boot_reflect_lines_match(
+    worker: &LiveWorker,
+    spawn_spec: &WorkerSpawnSpec,
+    run_lines: Option<&crate::protocol::ReflectSymbolLinesMap>,
+) -> bool {
+    match (&spawn_spec.reflect_symbol_lines, run_lines) {
+        (Some(boot_map), Some(run_map)) => worker.reflect_lines_loaded && boot_map == run_map,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
@@ -374,6 +438,7 @@ async fn authenticate_worker_hello(
         worker_id,
         pid,
         boot_ms,
+        reflect_lines_loaded,
         ..
     }) = serde_json::from_str::<WorkerEvent>(line.trim_end())
     else {
@@ -386,6 +451,7 @@ async fn authenticate_worker_hello(
         worker_id,
         boot_ms,
         pid,
+        reflect_lines_loaded,
         reader,
         writer: write_half,
     })
@@ -606,6 +672,9 @@ pub struct WorkerSpawnSpec {
     /// config/conftest boot (required for `--cache`, `--trace`, and warm `--daemon` workers;
     /// disabled on non-tracing one-shot cold runs to eliminate per-import boot hook overhead).
     pub capture_boot_trace: bool,
+    /// Optional `rel_path::top_symbol` -> `[(start_line, end_line), ...]` map passed to workers
+    /// at boot so targeted PEP 669 local `LINE` monitoring covers import/conftest execution too.
+    pub reflect_symbol_lines: Option<BTreeMap<String, Vec<(u32, u32)>>>,
     pub env_overrides: BTreeMap<String, String>,
     pub passthrough_stdout: bool,
     pub host: String,
@@ -746,7 +815,7 @@ pub async fn spawn_worker_with_generation(
         pycache_prefix,
     )?;
 
-    let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox);
+    let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox)?;
     let mut cmd = build_worker_command(spec, &sandbox, &cfg_json, use_selective_pycache);
 
     let mut child = cmd
@@ -788,6 +857,7 @@ pub async fn spawn_worker_with_generation(
         warm_files: HashSet::new(),
         loaded_subdir_conftests: BTreeSet::new(),
         tainted_dynamic_plugin: false,
+        reflect_lines_loaded: hello.reflect_lines_loaded,
     })
 }
 
@@ -796,7 +866,7 @@ fn build_worker_boot_json(
     worker_id: &str,
     lane: ResourceLane,
     sandbox: &WorkerSandbox,
-) -> String {
+) -> Result<String> {
     // When `conftest_seed_dir` is `None` (no shared ancestor `conftest.py` and no non-conftest
     // regular anchor file in `start_dir..=project_root`), pass a 0-byte anchor file inside the
     // worker's ephemeral sandbox so pytest never falls back to `testpaths` or globs unrelated
@@ -819,7 +889,25 @@ fn build_worker_boot_json(
         .and_then(|p| p.parent())
         .filter(|dir| crate::is_trusted_ephemeral_config_dir(dir))
         .map(|dir| dir.to_string_lossy().into_owned());
-    json!({
+    // Spill `reflect_symbol_lines` into the worker's ephemeral sandbox directory instead of
+    // inlining it in `sys.argv[1]` so large repositories never trip Windows's 32 KiB
+    // `CreateProcess` command-line limit (Windows os error 206).
+    let reflect_lines_file = match spec.reflect_symbol_lines.as_ref() {
+        Some(map) => {
+            let path = sandbox.tmp_dir.join("_reflect_lines.json");
+            let bytes =
+                serde_json::to_vec(map).context("serialize reflect_symbol_lines boot config")?;
+            std::fs::write(&path, bytes).with_context(|| {
+                format!(
+                    "write reflect_symbol_lines boot config file {}",
+                    path.display()
+                )
+            })?;
+            Some(path.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+    Ok(json!({
         "host": spec.host,
         "port": spec.port,
         "auth_token": spec.auth_token,
@@ -850,8 +938,9 @@ fn build_worker_boot_json(
         "extra_pytest_args": spec.extra_pytest_args,
         "env_addopts_forwarded": spec.env_addopts_forwarded,
         "capture_boot_trace": spec.capture_boot_trace,
+        "reflect_symbol_lines_file": reflect_lines_file,
     })
-    .to_string()
+    .to_string())
 }
 
 struct StderrPipeCapture {
@@ -1017,7 +1106,7 @@ fn spawn_single_worker_slot(
         spec.cov_shard_dir.as_deref(),
         pycache_prefix,
     )?;
-    let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox);
+    let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox)?;
     let mut cmd = build_worker_command(spec, &sandbox, &cfg_json, use_selective_pycache);
 
     let child = cmd
@@ -1271,6 +1360,7 @@ pub async fn spawn_worker_pool(
             warm_files: HashSet::new(),
             loaded_subdir_conftests: BTreeSet::new(),
             tainted_dynamic_plugin: false,
+            reflect_lines_loaded: hello.reflect_lines_loaded,
         });
     }
 
@@ -1853,6 +1943,7 @@ async fn execute_cold_run_inner(
         },
         env_addopts_forwarded: true,
         capture_boot_trace: cfg.trace,
+        reflect_symbol_lines: cfg.reflect_symbol_lines.clone(),
         env_overrides: cfg.env_overrides.clone(),
         passthrough_stdout: cfg.passthrough_stdout,
         host: "127.0.0.1".to_owned(),
@@ -2092,6 +2183,7 @@ struct PoolExecState {
     shared_zero_test_files: Arc<Mutex<BTreeSet<String>>>,
     shared_dynamic_plugin: Arc<AtomicBool>,
     shared_session_finalization: Arc<AtomicBool>,
+    shared_trace_backend: Arc<TraceBackendTracker>,
     shared_deselected: Arc<AtomicUsize>,
     shared_failures: Arc<AtomicUsize>,
     next_recovery_id: Arc<AtomicUsize>,
@@ -2185,6 +2277,7 @@ impl PoolExecState {
             shared_zero_test_files: Arc::new(Mutex::new(BTreeSet::new())),
             shared_dynamic_plugin: Arc::new(AtomicBool::new(false)),
             shared_session_finalization: Arc::new(AtomicBool::new(false)),
+            shared_trace_backend: Arc::new(TraceBackendTracker::new()),
             shared_deselected: Arc::new(AtomicUsize::new(0)),
             shared_failures: Arc::new(AtomicUsize::new(0)),
             next_recovery_id: Arc::new(AtomicUsize::new(1)),
@@ -2226,6 +2319,7 @@ impl PoolExecState {
         let zero_test_files_store = Arc::clone(&self.shared_zero_test_files);
         let dyn_plugin_flag = Arc::clone(&self.shared_dynamic_plugin);
         let session_finalization_flag = Arc::clone(&self.shared_session_finalization);
+        let trace_backend_tracker = Arc::clone(&self.shared_trace_backend);
         let desel = Arc::clone(&self.shared_deselected);
         let fail_cnt = Arc::clone(&self.shared_failures);
         let rec_seq = Arc::clone(&self.next_recovery_id);
@@ -2245,6 +2339,7 @@ impl PoolExecState {
         let trace = cfg.trace;
         let trace_granularity = cfg.trace_granularity.clone();
         let trace_symbols = cfg.trace_symbols;
+        let reflect_symbol_lines = cfg.reflect_symbol_lines.clone().map(Arc::new);
         let changed = changed_paths.to_vec();
         let run_cov_dir = run_cov_shard_dir.map(Path::to_path_buf);
         let cov_filters = self.cov_filters.clone();
@@ -2268,6 +2363,7 @@ impl PoolExecState {
                 zero_test_files_store,
                 dyn_plugin_flag,
                 session_finalization_flag,
+                trace_backend_tracker,
                 desel,
                 fail_cnt,
                 abort_flag,
@@ -2289,6 +2385,7 @@ impl PoolExecState {
                 trace,
                 trace_granularity,
                 trace_symbols,
+                reflect_symbol_lines,
                 run_cov_dir,
                 cov_filters,
                 ndjson_emitted,
@@ -2673,6 +2770,7 @@ impl PoolExecState {
                                         cfg.trace,
                                         &cfg.trace_granularity,
                                         cfg.trace_symbols,
+                                        cfg.reflect_symbol_lines.as_ref(),
                                         unit_cov_file,
                                         &self.cov_filters,
                                         rerun_init_paths.as_deref(),
@@ -2700,6 +2798,7 @@ impl PoolExecState {
                                     cfg.trace,
                                     &cfg.trace_granularity,
                                     cfg.trace_symbols,
+                                    cfg.reflect_symbol_lines.as_ref(),
                                     unit_cov_file,
                                     &self.cov_filters,
                                     rerun_init_paths.as_deref(),
@@ -2731,6 +2830,10 @@ impl PoolExecState {
                                         rec.outcome = TestOutcome::Flaky;
                                     }
                                 }
+                            }
+                            if cfg.trace && !rerun.traces.is_empty() {
+                                self.shared_trace_backend
+                                    .record(rerun.trace_backend.as_deref());
                             }
                             all_traces.extend(rerun.traces);
 
@@ -2914,6 +3017,8 @@ impl PoolExecState {
             std::mem::take(&mut *g).into_iter().collect()
         };
         let dynamic_plugin_registered = self.shared_dynamic_plugin.load(Ordering::Acquire);
+        let (trace_symbols_verified, trace_reflect_lines_verified) =
+            self.shared_trace_backend.flags();
         let wall_ms = t_start.elapsed().as_millis() as u64;
         let schedule_diagnostics = {
             let g = self.shared_queue.lock().await;
@@ -2989,6 +3094,8 @@ impl PoolExecState {
             zero_test_files,
             empty_collection_cached: 0,
             dynamic_plugin_registered,
+            trace_symbols_verified,
+            trace_reflect_lines_verified,
             session_finalization_required: Some(
                 self.shared_session_finalization.load(Ordering::Acquire),
             ),
@@ -3198,6 +3305,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         warm_files: HashSet::new(),
                         loaded_subdir_conftests: BTreeSet::new(),
                         tainted_dynamic_plugin: false,
+                        reflect_lines_loaded: hello.reflect_lines_loaded,
                     };
                     handles.push(state.spawn_worker_task(
                         live,
@@ -3251,6 +3359,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     warm_files: HashSet::new(),
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
+                    reflect_lines_loaded: hello.reflect_lines_loaded,
                 };
                 handles.push(state.spawn_worker_task(
                     live,
@@ -3310,6 +3419,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     warm_files: HashSet::new(),
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
+                    reflect_lines_loaded: hello.reflect_lines_loaded,
                 };
                 handles.push(state.spawn_worker_task(
                     live,
@@ -3504,6 +3614,7 @@ async fn run_worker_loop(
     zero_test_files_store: Arc<Mutex<BTreeSet<String>>>,
     dynamic_plugin_flag: Arc<AtomicBool>,
     session_finalization_flag: Arc<AtomicBool>,
+    trace_backend_tracker: Arc<TraceBackendTracker>,
     deselected_counter: Arc<AtomicUsize>,
     failure_count: Arc<AtomicUsize>,
     abort_flag: Arc<AtomicBool>,
@@ -3525,6 +3636,7 @@ async fn run_worker_loop(
     trace: bool,
     trace_granularity: String,
     trace_symbols: bool,
+    reflect_symbol_lines: Option<Arc<crate::protocol::ReflectSymbolLinesMap>>,
     run_cov_shard_dir: Option<PathBuf>,
     cov_filters: CoverageFilterOptions,
     ndjson_emitted: Arc<Mutex<HashSet<String>>>,
@@ -3542,6 +3654,8 @@ async fn run_worker_loop(
     let mut worker_alive = true;
     let active_t0 = Instant::now();
     let mut did_work = false;
+    let mut sent_reflect_lines = is_initial_boot
+        && boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
     let mut boot_guard = BootSlotGuard {
         active: is_initial_boot && worker.lane != ResourceLane::SerialExternal,
         booting_general: Arc::clone(&booting_general),
@@ -3662,6 +3776,12 @@ async fn run_worker_loop(
         } else {
             None
         };
+        let unit_reflect_lines = if !sent_reflect_lines || !changed_to_send.is_empty() {
+            sent_reflect_lines = true;
+            reflect_symbol_lines.as_deref().cloned().map(Box::new)
+        } else {
+            None
+        };
         let cmd = WorkerCommand::RunUnit {
             unit_id: unit.unit_id.clone(),
             paths: unit.paths.clone(),
@@ -3676,6 +3796,7 @@ async fn run_worker_loop(
             trace,
             trace_granularity: trace_granularity.clone(),
             trace_symbols,
+            reflect_symbol_lines: unit_reflect_lines,
             cov_data_file: unit_cov.map(Box::new),
             cov_filters: Box::new(cov_filters.clone()),
             maxfail: unit_maxfail,
@@ -3704,6 +3825,8 @@ async fn run_worker_loop(
                 queue.lock().await.unregister_worker_slot(worker.slot_index);
                 break;
             }
+            sent_reflect_lines =
+                boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
             queue.lock().await.register_worker_slot(
                 worker.slot_index,
                 worker.lane,
@@ -3715,6 +3838,7 @@ async fn run_worker_loop(
 
         let mut collected_nodeids: Vec<String> = Vec::new();
         let mut completed_nodeids: HashSet<String> = HashSet::new();
+        let mut unit_emitted_trace = false;
         let mut unit_failures_to_verify: Vec<String> = Vec::new();
         let mut current_test: Option<String> = None;
         let mut unit_finished = false;
@@ -3844,6 +3968,7 @@ async fn run_worker_loop(
                             stats.fast_path_tests += 1;
                         }
                         if let Some(tr) = maybe_trace {
+                            unit_emitted_trace = true;
                             traces.lock().await.push(*tr);
                         }
                         progress.on_test_finished(outcome, &nodeid);
@@ -3892,8 +4017,12 @@ async fn run_worker_loop(
                         db_template_hit,
                         db_template_hits,
                         dynamic_plugin_registered,
+                        trace_backend,
                         ..
                     } => {
+                        if trace && unit_emitted_trace {
+                            trace_backend_tracker.record(trace_backend.as_deref());
+                        }
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
                             worker.tainted_dynamic_plugin = true;
@@ -3975,6 +4104,10 @@ async fn run_worker_loop(
                     break;
                 }
             }
+        }
+
+        if trace && unit_emitted_trace && !unit_finished {
+            trace_backend_tracker.record(None);
         }
 
         if cancelled_by_sibling {
@@ -4149,6 +4282,8 @@ async fn run_worker_loop(
                 }
                 break;
             }
+            sent_reflect_lines =
+                boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
             queue.lock().await.register_worker_slot(
                 worker.slot_index,
                 worker.lane,
@@ -4248,6 +4383,7 @@ async fn run_worker_loop(
                             trace,
                             &trace_granularity,
                             trace_symbols,
+                            reflect_symbol_lines.as_deref(),
                             rerun_cov_file,
                             &cov_filters,
                             explicit_init_paths.as_deref().map(Vec::as_slice),
@@ -4285,6 +4421,9 @@ async fn run_worker_loop(
                             }
                         }
                         if !rerun.traces.is_empty() {
+                            if trace {
+                                trace_backend_tracker.record(rerun.trace_backend.as_deref());
+                            }
                             traces.lock().await.extend(rerun.traces);
                         }
 
@@ -4334,6 +4473,11 @@ async fn run_worker_loop(
                                 queue.lock().await.unregister_worker_slot(worker.slot_index);
                                 break;
                             }
+                            sent_reflect_lines = boot_reflect_lines_match(
+                                &worker,
+                                &spawn_spec,
+                                reflect_symbol_lines.as_deref(),
+                            );
                             queue.lock().await.register_worker_slot(
                                 worker.slot_index,
                                 worker.lane,
@@ -4535,6 +4679,7 @@ struct FlakeRerunResult {
     blamed_nodeid: Option<String>,
     dynamic_plugin_registered: bool,
     session_finalization_required: bool,
+    trace_backend: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4548,6 +4693,7 @@ async fn run_single_unit_for_flake(
     trace: bool,
     trace_granularity: &str,
     trace_symbols: bool,
+    reflect_symbol_lines: Option<&BTreeMap<String, Vec<(u32, u32)>>>,
     cov_data_file: Option<String>,
     cov_filters: &CoverageFilterOptions,
     explicit_init_paths: Option<&[String]>,
@@ -4561,6 +4707,7 @@ async fn run_single_unit_for_flake(
         blamed_nodeid: None,
         dynamic_plugin_registered: false,
         session_finalization_required: false,
+        trace_backend: None,
     };
     let cmd = WorkerCommand::RunUnit {
         unit_id: unit.unit_id.clone(),
@@ -4576,6 +4723,7 @@ async fn run_single_unit_for_flake(
         trace,
         trace_granularity: trace_granularity.to_owned(),
         trace_symbols,
+        reflect_symbol_lines: reflect_symbol_lines.cloned().map(Box::new),
         cov_data_file: cov_data_file.map(Box::new),
         cov_filters: Box::new(cov_filters.clone()),
         maxfail: None,
@@ -4623,9 +4771,16 @@ async fn run_single_unit_for_flake(
                 }
                 WorkerEvent::UnitDone {
                     dynamic_plugin_registered,
+                    trace_backend,
                     ..
+                } => {
+                    if dynamic_plugin_registered {
+                        res.dynamic_plugin_registered = true;
+                    }
+                    res.trace_backend = trace_backend;
+                    break;
                 }
-                | WorkerEvent::UnitCollectError {
+                WorkerEvent::UnitCollectError {
                     dynamic_plugin_registered,
                     ..
                 } => {
@@ -4903,6 +5058,8 @@ pub fn empty_report(
         zero_test_files: Vec::new(),
         empty_collection_cached: 0,
         dynamic_plugin_registered: false,
+        trace_symbols_verified: false,
+        trace_reflect_lines_verified: false,
         session_finalization_required: Some(false),
         schedule_diagnostics: None,
         bottlenecks: Vec::new(),
@@ -5123,6 +5280,7 @@ mod tests {
             extra_pytest_args: Vec::new(),
             env_addopts_forwarded: false,
             capture_boot_trace: false,
+            reflect_symbol_lines: None,
             env_overrides: BTreeMap::new(),
             passthrough_stdout: false,
         };
@@ -5309,6 +5467,7 @@ mod tests {
                 extra_pytest_args: Vec::new(),
                 env_addopts_forwarded: false,
                 capture_boot_trace: false,
+                reflect_symbol_lines: None,
                 env_overrides,
                 passthrough_stdout: false,
                 host: "127.0.0.1".to_owned(),

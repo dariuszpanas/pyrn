@@ -56,6 +56,8 @@ pub struct DaemonRunOverrides {
     pub speculative_custom_files: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_init_paths: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflect_symbol_lines: Option<BTreeMap<String, Vec<(u32, u32)>>>,
 }
 
 /// Optional per-run coverage filter overrides serialized flat onto wire commands.
@@ -87,9 +89,14 @@ impl CoverageFilterOptions {
     }
 }
 
+/// 1-based inclusive `(start_line, end_line)` spans per `rel_path::top_symbol` carrying static
+/// `:reflect.` taints, used for targeted PEP 669 local `LINE` monitoring (`+reflect_lines`).
+pub type ReflectSymbolLinesMap = BTreeMap<String, Vec<(u32, u32)>>;
+
 /// Commands sent from Rust supervisor -> Python worker over loopback NDJSON.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum WorkerCommand {
     RunUnit {
         unit_id: String,
@@ -107,8 +114,10 @@ pub enum WorkerCommand {
         trace: bool,
         #[serde(default = "default_trace_granularity")]
         trace_granularity: String,
-        #[serde(default)]
+        #[serde(default = "default_true")]
         trace_symbols: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reflect_symbol_lines: Option<Box<ReflectSymbolLinesMap>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cov_data_file: Option<Box<String>>,
         #[serde(default, flatten)]
@@ -133,6 +142,10 @@ fn default_trace_granularity() -> String {
     "file".to_owned()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// One test file observed by a worker to collect zero items cleanly under the active selector.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmptyCollectedFile {
@@ -152,6 +165,8 @@ pub enum WorkerEvent {
         pid: u32,
         lane: ResourceLane,
         boot_ms: f64,
+        #[serde(default)]
+        reflect_lines_loaded: bool,
     },
     Pong {
         worker_id: String,
@@ -202,6 +217,8 @@ pub enum WorkerEvent {
         db_template_hits: u32,
         #[serde(default)]
         dynamic_plugin_registered: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_backend: Option<String>,
     },
     WorkerError {
         message: String,
@@ -407,6 +424,12 @@ pub struct RunReport {
     /// True when any worker observed a dynamic non-conftest plugin registration during collection.
     #[serde(default)]
     pub dynamic_plugin_registered: bool,
+    /// True when every traced unit in this run reported a verified `+symbols` backend.
+    #[serde(default)]
+    pub trace_symbols_verified: bool,
+    /// True when every traced unit in this run reported a verified `+symbols+reflect_lines` backend.
+    #[serde(default)]
+    pub trace_reflect_lines_verified: bool,
     /// Project/plugin completion hooks were active; these sessions cannot seed cached passes.
     /// `None` identifies older daemons without the completion contract.
     #[serde(default)]
@@ -442,7 +465,7 @@ pub enum DaemonRequest {
         trace: bool,
         #[serde(default = "default_trace_granularity")]
         trace_granularity: String,
-        #[serde(default)]
+        #[serde(default = "default_true")]
         trace_symbols: bool,
         #[serde(default)]
         cov_sysmon: bool,
