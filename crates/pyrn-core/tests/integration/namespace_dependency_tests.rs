@@ -5715,4 +5715,465 @@ fn review_373_374_conditional_defs_class_fixture_os_di_inspect_and_reflect_escap
             p.selected_files
         );
     }
+
+    // Shared-fixture deferred teardown (`session`/`package`/`module`/`class`/`dynamic` scope
+    // with `yield`, `addfinalizer`, helper-passed `request`, `pytestconfig.add_cleanup`, wrapper
+    // decorator, or helper module call) must retain `call:subprocess.*`, `call:reflect.*`, and
+    // `unresolved_namespace:*` even under verified `+symbols+reflect_lines` traces; plain `return`
+    // and clean `yield` shared fixtures stay cacheable.
+    for (label, cf_src, helper_src, test_src, expected_prefix) in [
+        (
+            "session_yield_subprocess",
+            "import pytest, subprocess\n@pytest.fixture(scope='session')\ndef sfx():\n    yield\n    subprocess.run(['true'], check=True)\n",
+            "",
+            "def test_1(sfx):\n    assert True\ndef test_2(sfx):\n    assert True\n",
+            "call:subprocess.run",
+        ),
+        (
+            "session_yield_helper_subprocess",
+            "import pytest\nfrom helper import run_check\n@pytest.fixture(scope='session', autouse=True)\ndef sfx():\n    yield\n    run_check()\n",
+            "import subprocess\ndef run_check():\n    subprocess.run(['true'], check=True)\n",
+            "def test_1():\n    assert True\ndef test_2():\n    assert True\n",
+            "call:subprocess.run",
+        ),
+        (
+            "package_addfinalizer_subprocess",
+            "import pytest, subprocess\n@pytest.fixture(scope='package')\ndef pfx(request):\n    request.addfinalizer(lambda: subprocess.run(['true'], check=True))\n    return 1\n",
+            "",
+            "def test_1(pfx):\n    assert pfx == 1\ndef test_2(pfx):\n    assert pfx == 1\n",
+            "call:subprocess.run",
+        ),
+        (
+            "module_request_helper_subprocess",
+            "import pytest\nfrom helper import reg\n@pytest.fixture(scope='module')\ndef mfx(request):\n    reg(request)\n    return 1\n",
+            "import subprocess\ndef reg(req):\n    req.addfinalizer(lambda: subprocess.run(['true'], check=True))\n",
+            "def test_1(mfx):\n    assert mfx == 1\ndef test_2(mfx):\n    assert mfx == 1\n",
+            "call:subprocess.run",
+        ),
+        (
+            "module_yield_reflect",
+            "import os, pytest\n@pytest.fixture(scope='module')\ndef mfx():\n    yield\n    m = 'stat'\n    getattr(os, m)('VERSION')\n",
+            "",
+            "def test_1(mfx):\n    assert True\ndef test_2(mfx):\n    assert True\n",
+            "call:reflect.dynamic_call",
+        ),
+        (
+            "session_yield_unresolved_ns",
+            "import pytest\n@pytest.fixture(scope='session')\ndef sfx():\n    yield\n    eval('1 + 1')\n",
+            "",
+            "def test_1(sfx):\n    assert True\ndef test_2(sfx):\n    assert True\n",
+            "unresolved_namespace:tests/conftest.py",
+        ),
+        (
+            "dynamic_scope_yield_subprocess",
+            "import pytest, subprocess\ndef pick():\n    return 'session'\n@pytest.fixture(scope=pick)\ndef dfx():\n    yield\n    subprocess.run(['true'], check=True)\n",
+            "",
+            "def test_1(dfx):\n    assert True\ndef test_2(dfx):\n    assert True\n",
+            "call:subprocess.run",
+        ),
+        (
+            "class_yield_subprocess",
+            "",
+            "",
+            "import pytest, subprocess\nclass TestSuite:\n    @pytest.fixture(scope='class')\n    def cfx(self):\n        yield\n        subprocess.run(['true'], check=True)\n    def test_1(self, cfx):\n        assert True\n    def test_2(self, cfx):\n        assert True\n",
+            "call:subprocess.run",
+        ),
+        (
+            "wrapped_session_fixture_subprocess",
+            "import pytest, subprocess\ndef wrap(fn):\n    return fn\n@pytest.fixture(scope='session')\n@wrap\ndef wfx():\n    subprocess.run(['true'], check=True)\n    return 1\n",
+            "",
+            "def test_1(wfx):\n    assert wfx == 1\ndef test_2(wfx):\n    assert wfx == 1\n",
+            "call:subprocess.run",
+        ),
+    ] {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        if !helper_src.is_empty() {
+            b.insert("helper.py", helper_src.as_bytes().to_vec());
+        }
+        if !cf_src.is_empty() {
+            b.insert("tests/conftest.py", cf_src.as_bytes().to_vec());
+        }
+        b.insert("tests/test_td.py", test_src.as_bytes().to_vec());
+        let g_pre = pyrn_core::DependencyGraph::build(&b, None, cfg_of(&b));
+        let trace_tests: Vec<DynamicTestTrace> = g_pre
+            .tests
+            .iter()
+            .map(|t| DynamicTestTrace {
+                nodeid: t.nodeid.clone(),
+                file_path: t.file_path.clone(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec!["tests/test_td.py".to_owned()],
+                executed_symbols: vec![
+                    format!("tests/test_td.py::{}", t.symbol_name),
+                    "tests/conftest.py::sfx".to_owned(),
+                    "tests/conftest.py::pfx".to_owned(),
+                    "tests/conftest.py::mfx".to_owned(),
+                    "tests/conftest.py::dfx".to_owned(),
+                    "tests/conftest.py::wfx".to_owned(),
+                    "tests/test_td.py::TestSuite.cfx".to_owned(),
+                ],
+                ..DynamicTestTrace::default()
+            })
+            .collect();
+        let tr = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: line_backend.to_owned(),
+            tests: trace_tests,
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&b, Some(&tr), cfg_of(&b));
+        for (i, t) in g.tests.iter().enumerate() {
+            assert!(
+                matches!(
+                    &g.test_safety[i],
+                    CacheSafety::TaintedAlwaysRun { reasons }
+                        if reasons.iter().any(|r| r.starts_with(expected_prefix))
+                ),
+                "{label} ({}) must retain {expected_prefix} under verified trace, got {:?}",
+                t.nodeid,
+                g.test_safety[i]
+            );
+        }
+    }
+
+    // Controls: plain `return` shared fixture (traced during setup) and clean `yield` shared
+    // fixture (no static taints) remain `DeterministicCacheable` under verified trace.
+    for (label, cf_src) in [
+        (
+            "plain_return_mocked_subprocess",
+            "import pytest, subprocess\n@pytest.fixture(scope='session')\ndef sfx():\n    subprocess.run(['true'], check=True)\n    return 1\n",
+        ),
+        (
+            "clean_session_yield",
+            "import pytest\n@pytest.fixture(scope='session')\ndef sfx():\n    yield 1\n",
+        ),
+        (
+            "readonly_request_param_return",
+            "import pytest, subprocess\n@pytest.fixture(scope='session', params=[1])\ndef sfx(request):\n    subprocess.run(['true'], check=True)\n    return request.param\n",
+        ),
+    ] {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        b.insert("tests/conftest.py", cf_src.as_bytes().to_vec());
+        b.insert(
+            "tests/test_ctrl.py",
+            b"def test_ok(sfx):\n    assert sfx == 1\n".to_vec(),
+        );
+        let tr = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: line_backend.to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: "tests/test_ctrl.py::test_ok".to_owned(),
+                file_path: "tests/test_ctrl.py".to_owned(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec![
+                    "tests/test_ctrl.py".to_owned(),
+                    "tests/conftest.py".to_owned(),
+                ],
+                executed_symbols: vec![
+                    "tests/test_ctrl.py::test_ok".to_owned(),
+                    "tests/conftest.py::sfx".to_owned(),
+                ],
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&b, Some(&tr), cfg_of(&b));
+        assert_eq!(
+            g.test_safety[0],
+            CacheSafety::DeterministicCacheable,
+            "{label} control must remain DeterministicCacheable"
+        );
+    }
+
+    // #436 #1-#3: `request.getfixturevalue`, xunit/`unittest` shared module/class teardowns,
+    // and conditional / call-form / factory / aliased-import shared fixtures.
+    type DeferredTeardownCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+    let extra_cases: &[DeferredTeardownCase<'_>] = &[
+        (
+            "gfv_literal_session_yield_subprocess",
+            &[
+                (
+                    "tests/conftest.py",
+                    "import pytest, subprocess\n@pytest.fixture(scope='session')\ndef sfx():\n    yield 'ready'\n    subprocess.run(['true'], check=True)\n",
+                ),
+                (
+                    "tests/test_td.py",
+                    "def test_1(request):\n    assert request.getfixturevalue('sfx') == 'ready'\n",
+                ),
+            ],
+            "call:subprocess.run",
+        ),
+        (
+            "gfv_dynamic_arg",
+            &[(
+                "tests/test_td.py",
+                "def test_1(request):\n    name = 'sfx'\n    return request.getfixturevalue(name)\n",
+            )],
+            "call:reflect.getfixturevalue",
+        ),
+        (
+            "gfv_uncalled_escape",
+            &[(
+                "tests/test_td.py",
+                "def test_1(request):\n    fn = request.getfixturevalue\n    assert callable(fn)\n",
+            )],
+            "call:reflect.getfixturevalue",
+        ),
+        (
+            "gfv_getattr_escape",
+            &[(
+                "tests/test_td.py",
+                "def test_1(request):\n    assert callable(getattr(request, 'getfixturevalue'))\n",
+            )],
+            "call:reflect.getfixturevalue",
+        ),
+        (
+            "xunit_teardown_module",
+            &[(
+                "tests/test_td.py",
+                "import subprocess\ndef teardown_module():\n    subprocess.run(['true'], check=True)\ndef test_1():\n    assert True\ndef test_2():\n    assert True\n",
+            )],
+            "call:subprocess.run",
+        ),
+        (
+            "unittest_tearDownModule",
+            &[(
+                "tests/test_td.py",
+                "import subprocess\ndef tearDownModule():\n    subprocess.run(['true'], check=True)\ndef test_1():\n    assert True\ndef test_2():\n    assert True\n",
+            )],
+            "call:subprocess.run",
+        ),
+        (
+            "xunit_conditional_teardown_module",
+            &[(
+                "tests/test_td.py",
+                "import subprocess, sys\nif sys.platform != 'emscripten':\n    def teardown_module():\n        subprocess.run(['true'], check=True)\ndef test_1():\n    assert True\n",
+            )],
+            "call:subprocess.run",
+        ),
+        (
+            "xunit_teardown_class",
+            &[(
+                "tests/test_td.py",
+                "import subprocess\nclass TestSuite:\n    @classmethod\n    def teardown_class(cls):\n        subprocess.run(['true'], check=True)\n    def test_1(self):\n        assert True\n    def test_2(self):\n        assert True\n",
+            )],
+            "call:subprocess.run",
+        ),
+        (
+            "unittest_inherited_tearDownClass",
+            &[
+                (
+                    "tests/base_suite.py",
+                    "import subprocess, unittest\nclass BaseSuite(unittest.TestCase):\n    @classmethod\n    def tearDownClass(cls):\n        subprocess.run(['true'], check=True)\n",
+                ),
+                (
+                    "tests/test_td.py",
+                    "from tests.base_suite import BaseSuite\nclass TestChild(BaseSuite):\n    def test_1(self):\n        assert True\n    def test_2(self):\n        assert True\n",
+                ),
+            ],
+            "call:subprocess.run",
+        ),
+        (
+            "conditional_session_fixture",
+            &[
+                (
+                    "tests/conftest.py",
+                    "import pytest, subprocess, sys\nif sys.platform != 'emscripten':\n    @pytest.fixture(scope='session')\n    def server():\n        yield 'ok'\n        subprocess.run(['true'], check=True)\n",
+                ),
+                (
+                    "tests/test_td.py",
+                    "def test_1(server):\n    assert server == 'ok'\n",
+                ),
+            ],
+            "call:subprocess.run",
+        ),
+        (
+            "conditional_autouse_session_fixture",
+            &[
+                (
+                    "tests/conftest.py",
+                    "import pytest, subprocess, sys\nif sys.platform != 'emscripten':\n    @pytest.fixture(scope='session', autouse=True)\n    def server():\n        yield 'ok'\n        subprocess.run(['true'], check=True)\n",
+                ),
+                ("tests/test_td.py", "def test_1():\n    assert True\n"),
+            ],
+            "call:subprocess.run",
+        ),
+        (
+            "call_form_session_fixture",
+            &[
+                (
+                    "tests/conftest.py",
+                    "import pytest, subprocess\ndef _make_server():\n    yield 'ok'\n    subprocess.run(['true'], check=True)\nserver = pytest.fixture(scope='session')(_make_server)\n",
+                ),
+                (
+                    "tests/test_td.py",
+                    "def test_1(server):\n    assert server == 'ok'\n",
+                ),
+            ],
+            "call:subprocess.run",
+        ),
+        (
+            "aliased_import_session_fixture",
+            &[
+                (
+                    "tests/fixtures_lib.py",
+                    "import pytest, subprocess\n@pytest.fixture(scope='session')\ndef _server():\n    yield 'ok'\n    subprocess.run(['true'], check=True)\n",
+                ),
+                (
+                    "tests/conftest.py",
+                    "from tests.fixtures_lib import _server as server\n",
+                ),
+                (
+                    "tests/test_td.py",
+                    "def test_1(server):\n    assert server == 'ok'\n",
+                ),
+            ],
+            "call:subprocess.run",
+        ),
+        (
+            "aliased_import_call_form_fixture",
+            &[
+                (
+                    "tests/fixtures_lib.py",
+                    "import pytest, subprocess\ndef _raw():\n    yield 'ok'\n    subprocess.run(['true'], check=True)\n_server = pytest.fixture(scope='session')(_raw)\n",
+                ),
+                (
+                    "tests/conftest.py",
+                    "from tests.fixtures_lib import _server as server\n",
+                ),
+                (
+                    "tests/test_td.py",
+                    "def test_1(server):\n    assert server == 'ok'\n",
+                ),
+            ],
+            "call:subprocess.run",
+        ),
+    ];
+    for &(label, files, expected_prefix) in extra_cases {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        for &(path, src) in files {
+            b.insert(path, src.as_bytes().to_vec());
+        }
+        let g_pre = pyrn_core::DependencyGraph::build(&b, None, cfg_of(&b));
+        assert!(!g_pre.tests.is_empty(), "{label} must discover tests");
+        // For `call:reflect.getfixturevalue`, verify exact symbol_reflect_lines span exists
+        // and use verified symbols backend (without reflect_lines) to prove retention when executed.
+        let backend = if expected_prefix == "call:reflect.getfixturevalue" {
+            let td_py = &g_pre.py_files["tests/test_td.py"];
+            assert!(
+                td_py.symbol_reflect_lines.contains_key("test_1"),
+                "{label} must record targeted reflect line span for test_1"
+            );
+            "pep669+audit+symbols"
+        } else {
+            line_backend
+        };
+        let trace_tests: Vec<DynamicTestTrace> = g_pre
+            .tests
+            .iter()
+            .map(|t| DynamicTestTrace {
+                nodeid: t.nodeid.clone(),
+                file_path: t.file_path.clone(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec!["tests/test_td.py".to_owned()],
+                executed_symbols: vec![format!("tests/test_td.py::{}", t.symbol_name)],
+                ..DynamicTestTrace::default()
+            })
+            .collect();
+        let tr = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: backend.to_owned(),
+            tests: trace_tests,
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&b, Some(&tr), cfg_of(&b));
+        for (i, t) in g.tests.iter().enumerate() {
+            assert!(
+                matches!(
+                    &g.test_safety[i],
+                    CacheSafety::TaintedAlwaysRun { reasons }
+                        if reasons.iter().any(|r| r.starts_with(expected_prefix))
+                ),
+                "{label} ({}) must retain {expected_prefix}, got {:?}",
+                t.nodeid,
+                g.test_safety[i]
+            );
+        }
+    }
+
+    // Controls for #436 #1-#3: clean literal `getfixturevalue`, clean `teardown_module`,
+    // unexecuted helper containing `getfixturevalue`, and builtin `monkeypatch`/`tmp_path`
+    // stay `DeterministicCacheable`.
+    let extra_controls: &[(&str, &[(&str, &str)])] = &[
+        (
+            "gfv_literal_clean_yield",
+            &[
+                (
+                    "tests/conftest.py",
+                    "import pytest\n@pytest.fixture(scope='session')\ndef sfx():\n    yield 'clean'\n",
+                ),
+                (
+                    "tests/test_ctrl.py",
+                    "def test_ok(request):\n    assert request.getfixturevalue('sfx') == 'clean'\n",
+                ),
+            ],
+        ),
+        (
+            "gfv_unexecuted_helper",
+            &[(
+                "tests/test_ctrl.py",
+                "def _helper(req):\n    return req.getfixturevalue('sfx')\ndef test_ok():\n    assert True\n",
+            )],
+        ),
+        (
+            "clean_teardown_module",
+            &[(
+                "tests/test_ctrl.py",
+                "def teardown_module():\n    pass\ndef test_ok():\n    assert True\n",
+            )],
+        ),
+        (
+            "builtin_and_external_fixtures_mocked_subprocess",
+            &[
+                ("tests/conftest.py", "from external_plugin import mocker\n"),
+                (
+                    "tests/test_ctrl.py",
+                    "import subprocess\ndef test_ok(monkeypatch, tmp_path, mocker):\n    subprocess.run(['true'], check=True)\n    assert True\n",
+                ),
+            ],
+        ),
+    ];
+    for &(label, files) in extra_controls {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        for &(path, src) in files {
+            b.insert(path, src.as_bytes().to_vec());
+        }
+        let tr = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: line_backend.to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: "tests/test_ctrl.py::test_ok".to_owned(),
+                file_path: "tests/test_ctrl.py".to_owned(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec!["tests/test_ctrl.py".to_owned()],
+                executed_symbols: vec!["tests/test_ctrl.py::test_ok".to_owned()],
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&b, Some(&tr), cfg_of(&b));
+        assert_eq!(
+            g.test_safety[0],
+            CacheSafety::DeterministicCacheable,
+            "{label} control must remain DeterministicCacheable"
+        );
+    }
 }

@@ -763,6 +763,113 @@ pub struct DependencyGraph {
 
 type ClassAncestorMap = BTreeMap<(String, String), BTreeSet<(String, String)>>;
 
+fn class_has_shared_lifecycle_hook(
+    file_path: &str,
+    class_name: &str,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+    class_ancestors: &ClassAncestorMap,
+) -> bool {
+    let direct = py_files.get(file_path).is_some_and(|p| {
+        p.classes
+            .iter()
+            .any(|c| c.name == class_name && c.has_shared_class_hook)
+    });
+    if direct {
+        return true;
+    }
+    class_ancestors
+        .get(&(file_path.to_owned(), class_name.to_owned()))
+        .is_some_and(|ancestors| {
+            ancestors.iter().any(|(base_file, base_cls)| {
+                py_files.get(base_file).is_some_and(|p| {
+                    p.classes
+                        .iter()
+                        .any(|c| c.name == *base_cls && c.has_shared_class_hook)
+                })
+            })
+        })
+}
+
+fn has_in_repo_fixture_binding(parsed: &ParsedPyFile, name: &str) -> bool {
+    if let Some(sym) = parsed.symbols.get(name)
+        && !matches!(
+            sym.kind,
+            SymbolKind::ImportedName | SymbolKind::StdlibImport
+        )
+    {
+        return true;
+    }
+    if parsed.conditional_symbol_taint_reasons.contains_key(name) {
+        return true;
+    }
+    if parsed.top_level_runtime_bound_names.contains(name) {
+        let is_import_only = parsed.imports.iter().any(|imp| {
+            !imp.is_local
+                && imp.names.iter().any(|orig| {
+                    if let Some(aliases) = imp.aliases.get(orig)
+                        && !aliases.is_empty()
+                    {
+                        aliases.iter().any(|a| a == name)
+                    } else if imp.is_whole_module {
+                        orig.split('.').next() == Some(name)
+                    } else {
+                        orig == name
+                    }
+                })
+        });
+        return !is_import_only;
+    }
+    false
+}
+
+fn resolve_from_import_symbol_aliases(
+    src_py: &ParsedPyFile,
+    src_path: &str,
+    src_mod: &str,
+    src_is_pkg_init: bool,
+    local_name: &str,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for imp in &src_py.imports {
+        if imp.is_local || imp.is_whole_module {
+            continue;
+        }
+        let mut matched_origs: Vec<&str> = Vec::new();
+        for orig in &imp.names {
+            if orig == "*" {
+                matched_origs.push(local_name);
+            } else if let Some(aliases) = imp.aliases.get(orig)
+                && !aliases.is_empty()
+            {
+                if aliases.iter().any(|a| a == local_name) {
+                    matched_origs.push(orig.as_str());
+                }
+            } else if orig == local_name {
+                matched_origs.push(orig.as_str());
+            }
+        }
+        if matched_origs.is_empty() {
+            continue;
+        }
+        let targets = resolve_import_targets_with_symbols(
+            imp,
+            src_path,
+            src_mod,
+            src_is_pkg_init,
+            module_to_all_paths,
+            py_files,
+        );
+        for (tgt_path, _) in targets {
+            for orig in &matched_origs {
+                out.push((tgt_path.clone(), (*orig).to_owned()));
+            }
+        }
+    }
+    out
+}
+
 fn fixture_applies_to_test(
     fx_file: &str,
     fx_owner_class: Option<&str>,
@@ -1230,6 +1337,7 @@ impl DependencyGraph {
             markers: Vec<String>,
             taint_reasons: Vec<String>,
             is_cache_reset_only: bool,
+            has_deferred_non_fn_teardown: bool,
             local_import_targets: Vec<String>,
         }
         // Index fixtures across all parsed Python files (not only `conftest.py`) so fixtures
@@ -1247,6 +1355,8 @@ impl DependencyGraph {
                         markers: f.markers.clone(),
                         taint_reasons: f.taint_reasons.clone(),
                         is_cache_reset_only: f.is_cache_reset_only,
+                        has_deferred_non_fn_teardown: f.scope != "function"
+                            && f.has_deferred_teardown,
                         local_import_targets: f.local_import_targets.clone(),
                     });
             }
@@ -1685,6 +1795,7 @@ impl DependencyGraph {
         // 6. Wire test files to conftest hierarchy, fixtures, and Django semantic dependencies
         let mut tests = Vec::new();
         let mut per_test_active_fixtures: Vec<BTreeSet<String>> = Vec::new();
+        let mut per_test_deferred_non_fn_teardown: Vec<bool> = Vec::new();
         let mut per_test_provider_files: Vec<BTreeSet<String>> = Vec::new();
         let mut per_test_fixture_targets: Vec<Vec<(String, SymbolFilter)>> = Vec::new();
         let mut tests_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -2013,6 +2124,34 @@ impl DependencyGraph {
                 let mut t_fx_targets: Vec<(String, SymbolFilter)> = Vec::new();
                 let mut t_fx_queue: VecDeque<String> = VecDeque::new();
                 let mut t_uses_db = t_node.uses_django_db;
+                let mut t_has_deferred_non_fn_teardown = parsed.has_shared_module_hook
+                    || t_node.class_name.as_deref().is_some_and(|cls| {
+                        class_has_shared_lifecycle_hook(rel, cls, &py_files, &class_ancestors)
+                    });
+                if parsed.has_shared_module_hook {
+                    let mut hook_seeds = BTreeSet::new();
+                    for hook in &parsed.hook_symbols {
+                        if matches!(
+                            hook.as_str(),
+                            "setup_module" | "teardown_module" | "setUpModule" | "tearDownModule"
+                        ) {
+                            if parsed.symbols.contains_key(hook) {
+                                hook_seeds.insert(hook.clone());
+                            }
+                            if let Some(cond_rs) = parsed.conditional_symbol_taint_reasons.get(hook)
+                            {
+                                for r in cond_rs {
+                                    if !t_node.taint_reasons.contains(r) {
+                                        t_node.taint_reasons.push(r.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !hook_seeds.is_empty() {
+                        t_fx_targets.push((rel.clone(), SymbolFilter::Named(hook_seeds)));
+                    }
+                }
 
                 for fx in &t_node.fixture_params {
                     if t_seen_fx.insert(fx.clone()) {
@@ -2119,6 +2258,7 @@ impl DependencyGraph {
                             }
                         }
 
+                        let mut matched_fixture_def = false;
                         for local_fx in &parsed.fixtures {
                             if local_fx.name == fx_n
                                 && fixture_applies_to_test(
@@ -2129,6 +2269,10 @@ impl DependencyGraph {
                                     &class_ancestors,
                                 )
                             {
+                                matched_fixture_def = true;
+                                if local_fx.scope != "function" && local_fx.has_deferred_teardown {
+                                    t_has_deferred_non_fn_teardown = true;
+                                }
                                 if local_fx.markers.iter().any(|m| m == "django_db") {
                                     t_uses_db = true;
                                 }
@@ -2189,6 +2333,10 @@ impl DependencyGraph {
                                 {
                                     continue;
                                 }
+                                matched_fixture_def = true;
+                                if provider.has_deferred_non_fn_teardown {
+                                    t_has_deferred_non_fn_teardown = true;
+                                }
                                 if provider.markers.iter().any(|m| m == "django_db") {
                                     t_uses_db = true;
                                 }
@@ -2238,6 +2386,209 @@ impl DependencyGraph {
                                 }
                             }
                         }
+
+                        // Resolve aliased/re-exported fixtures (`from mod import _server as server`
+                        // or multi-hop re-exports) across `parsed` and `in_scope_fixture_providers`.
+                        let mut alias_queue: VecDeque<(String, String)> = VecDeque::new();
+                        let mut alias_seen: BTreeSet<(String, String)> = BTreeSet::new();
+                        for src_path in
+                            std::iter::once(rel).chain(in_scope_fixture_providers.iter())
+                        {
+                            let Some(src_py) = py_files.get(src_path) else {
+                                continue;
+                            };
+                            let src_mod = path_to_module
+                                .get(src_path)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let src_is_pkg_init =
+                                src_path.ends_with("/__init__.py") || src_path == "__init__.py";
+                            for (tgt_path, orig_name) in resolve_from_import_symbol_aliases(
+                                src_py,
+                                src_path,
+                                src_mod,
+                                src_is_pkg_init,
+                                &fx_n,
+                                &module_to_all_paths,
+                                &py_files,
+                            ) {
+                                if alias_seen.insert((tgt_path.clone(), orig_name.clone())) {
+                                    alias_queue.push_back((tgt_path, orig_name));
+                                }
+                            }
+                        }
+                        while let Some((tgt_path, orig_name)) = alias_queue.pop_front() {
+                            let Some(tgt_py) = py_files.get(&tgt_path) else {
+                                continue;
+                            };
+                            let mut hit_fx_in_tgt = false;
+                            for tgt_fx in &tgt_py.fixtures {
+                                if (tgt_fx.name == orig_name
+                                    || tgt_fx.def_symbol_name() == orig_name)
+                                    && fixture_applies_to_test(
+                                        &tgt_path,
+                                        tgt_fx.class_name.as_deref(),
+                                        rel,
+                                        t_node.class_name.as_deref(),
+                                        &class_ancestors,
+                                    )
+                                {
+                                    hit_fx_in_tgt = true;
+                                    matched_fixture_def = true;
+                                    if tgt_fx.scope != "function" && tgt_fx.has_deferred_teardown {
+                                        t_has_deferred_non_fn_teardown = true;
+                                    }
+                                    if tgt_fx.markers.iter().any(|m| m == "django_db") {
+                                        t_uses_db = true;
+                                    }
+                                    for m in &tgt_fx.markers {
+                                        if config.project.tainted_markers.iter().any(|tm| tm == m) {
+                                            let tag = format!("marker:{m}");
+                                            if !t_node.taint_reasons.contains(&tag) {
+                                                t_node.taint_reasons.push(tag);
+                                            }
+                                        }
+                                    }
+                                    for r in &tgt_fx.taint_reasons {
+                                        if !t_node.taint_reasons.contains(r) {
+                                            t_node.taint_reasons.push(r.clone());
+                                        }
+                                    }
+                                    if !tgt_fx.is_cache_reset_only {
+                                        if tgt_path != *rel {
+                                            t_prov_files.insert(tgt_path.clone());
+                                        }
+                                        let mut seeds = BTreeSet::new();
+                                        let def_sym = tgt_fx.def_symbol_name();
+                                        if tgt_py.symbols.contains_key(def_sym) {
+                                            seeds.insert(def_sym.to_owned());
+                                        }
+                                        for rname in &tgt_fx.referenced_names {
+                                            if tgt_py.symbols.contains_key(rname) {
+                                                seeds.insert(rname.clone());
+                                            }
+                                        }
+                                        if !seeds.is_empty() {
+                                            t_fx_targets.push((
+                                                tgt_path.clone(),
+                                                SymbolFilter::Named(seeds),
+                                            ));
+                                        }
+                                        let tgt_mod = path_to_module
+                                            .get(&tgt_path)
+                                            .map(String::as_str)
+                                            .unwrap_or("");
+                                        for m in &tgt_fx.local_import_targets {
+                                            for target in resolve_fixture_local_target(
+                                                m,
+                                                &tgt_path,
+                                                tgt_mod,
+                                                &module_to_all_paths,
+                                                &py_files,
+                                            ) {
+                                                let filt = fixture_local_target_filter(
+                                                    m, &target, &py_files,
+                                                );
+                                                t_fx_targets.push((target.clone(), filt));
+                                                for init_path in
+                                                    package_init_ancestors(&target, &py_files)
+                                                {
+                                                    t_fx_targets.push((
+                                                        init_path,
+                                                        SymbolFilter::PreambleOnly,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for dep_p in &tgt_fx.params {
+                                        if t_seen_fx.insert(dep_p.clone()) {
+                                            t_fx_queue.push_back(dep_p.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            if !hit_fx_in_tgt {
+                                let tgt_mod = path_to_module
+                                    .get(&tgt_path)
+                                    .map(String::as_str)
+                                    .unwrap_or("");
+                                let tgt_is_pkg_init =
+                                    tgt_path.ends_with("/__init__.py") || tgt_path == "__init__.py";
+                                for (next_path, next_orig) in resolve_from_import_symbol_aliases(
+                                    tgt_py,
+                                    &tgt_path,
+                                    tgt_mod,
+                                    tgt_is_pkg_init,
+                                    &orig_name,
+                                    &module_to_all_paths,
+                                    &py_files,
+                                ) {
+                                    if alias_seen.insert((next_path.clone(), next_orig.clone())) {
+                                        alias_queue.push_back((next_path, next_orig));
+                                    }
+                                }
+                                if has_in_repo_fixture_binding(tgt_py, &orig_name) {
+                                    matched_fixture_def = true;
+                                    t_has_deferred_non_fn_teardown = true;
+                                    if tgt_path != *rel {
+                                        t_prov_files.insert(tgt_path.clone());
+                                    }
+                                    if tgt_py.symbols.contains_key(&orig_name) {
+                                        t_fx_targets.push((
+                                            tgt_path.clone(),
+                                            SymbolFilter::Named(BTreeSet::from(
+                                                [orig_name.clone()],
+                                            )),
+                                        ));
+                                    }
+                                    if let Some(cond_rs) =
+                                        tgt_py.conditional_symbol_taint_reasons.get(&orig_name)
+                                    {
+                                        for r in cond_rs {
+                                            if !t_node.taint_reasons.contains(r) {
+                                                t_node.taint_reasons.push(r.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Call-form or factory fixtures (`server = pytest.fixture(...)(fn)`):
+                        // if an active fixture name has no extracted `FixtureDef` yet matches a
+                        // local non-import binding in `parsed` or an in-scope provider, fail closed
+                        // on deferred teardown while leaving external/builtin fixtures untouched.
+                        if !matched_fixture_def {
+                            for src_path in
+                                std::iter::once(rel).chain(in_scope_fixture_providers.iter())
+                            {
+                                let Some(src_py) = py_files.get(src_path) else {
+                                    continue;
+                                };
+                                if has_in_repo_fixture_binding(src_py, &fx_n) {
+                                    t_has_deferred_non_fn_teardown = true;
+                                    if src_path != rel {
+                                        t_prov_files.insert(src_path.clone());
+                                    }
+                                    if src_py.symbols.contains_key(&fx_n) {
+                                        t_fx_targets.push((
+                                            src_path.clone(),
+                                            SymbolFilter::Named(BTreeSet::from([fx_n.clone()])),
+                                        ));
+                                    }
+                                    if let Some(cond_rs) =
+                                        src_py.conditional_symbol_taint_reasons.get(&fx_n)
+                                    {
+                                        for r in cond_rs {
+                                            if !t_node.taint_reasons.contains(r) {
+                                                t_node.taint_reasons.push(r.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     if t_uses_db == prev_db && t_fx_queue.is_empty() {
@@ -2254,6 +2605,7 @@ impl DependencyGraph {
                 let idx = tests.len();
                 tests.push(t_node);
                 per_test_active_fixtures.push(t_seen_fx);
+                per_test_deferred_non_fn_teardown.push(t_has_deferred_non_fn_teardown);
                 per_test_provider_files.push(t_prov_files);
                 per_test_fixture_targets.push(t_fx_targets);
                 tests_by_file.entry(rel.clone()).or_default().push(idx);
@@ -2745,7 +3097,9 @@ impl DependencyGraph {
         let (test_safety, verified_trace_flags): (Vec<CacheSafety>, Vec<(bool, bool, bool)>) =
             tests
                 .par_iter()
-                .map(|t| {
+                .enumerate()
+                .map(|(idx, t)| {
+                    let deferred_teardown = per_test_deferred_non_fn_teardown[idx];
                     let base = base_nodeid(&t.nodeid);
                     let has_verified_trace =
                         dynamic.is_some_and(|dyn_idx| dyn_idx.has_verified_base_trace(&base));
@@ -2788,13 +3142,17 @@ impl DependencyGraph {
                     let self_top_sym = t.class_name.as_deref().unwrap_or(&t.symbol_name);
                     let self_py = py_files.get(&t.file_path);
                     let self_covered_by_reflect_lines = has_verified_reflect_lines
+                        && !deferred_teardown
                         && self_py
                             .is_some_and(|p| p.symbol_reflect_lines.contains_key(self_top_sym));
                     let mut taint_reasons: BTreeSet<String> = t
                         .taint_reasons
                         .iter()
                         .filter(|r| {
-                            if has_verified_trace && is_pep578_audited_static_taint(r) {
+                            if has_verified_trace
+                                && !deferred_teardown
+                                && is_pep578_audited_static_taint(r)
+                            {
                                 return false;
                             }
                             if self_covered_by_reflect_lines
@@ -2931,6 +3289,9 @@ impl DependencyGraph {
             .map(|(idx, test)| {
                 if !verified_trace_flags[idx].1 {
                     return false;
+                }
+                if per_test_deferred_non_fn_teardown[idx] {
+                    return true;
                 }
                 let base = base_nodeid(&test.nodeid);
                 let Some(d) = dynamic.and_then(|dyn_idx| dyn_idx.by_base_nodeid.get(&base)) else {
@@ -3359,10 +3720,11 @@ impl DependencyGraph {
                 let test = &tests_ref[idx];
                 let (has_verified_trace, has_verified_symbols, has_verified_reflect_lines) =
                     verified_trace_flags[idx];
+                let deferred_teardown = per_test_deferred_non_fn_teardown[idx];
                 let prune_static_reflect =
                     has_verified_symbols && !test_has_untraced_non_fn_fixture[idx];
                 let tf_base = node_index_ref.get(&test.file_path).and_then(|&nid| {
-                    if has_verified_trace {
+                    if has_verified_trace && !deferred_teardown {
                         file_traced_fb_reasons[nid as usize].as_ref()
                     } else {
                         file_untraced_reasons[nid as usize].as_ref()
@@ -3605,7 +3967,7 @@ impl DependencyGraph {
                 }
                 if let Some(bits) = dep_bits {
                     for bit in bits.iter_ones() {
-                        if (has_verified_trace && taint_vocab_audited[bit])
+                        if (has_verified_trace && !deferred_teardown && taint_vocab_audited[bit])
                             || (prune_static_reflect && taint_vocab_reflect[bit])
                         {
                             continue;
@@ -3876,7 +4238,9 @@ impl DependencyGraph {
         }
         let mut seeds = BTreeSet::new();
         for hook in &parsed.hook_symbols {
-            if parsed.symbols.contains_key(hook) {
+            if parsed.symbols.contains_key(hook)
+                || parsed.conditional_symbol_taint_reasons.contains_key(hook)
+            {
                 seeds.insert(hook.clone());
             }
         }
