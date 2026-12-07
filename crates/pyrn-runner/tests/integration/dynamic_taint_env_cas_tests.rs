@@ -733,6 +733,49 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
         ),
     );
     write_text(
+        &repo.join("tests/test_opaque_socket_dns.py"),
+        concat!(
+            "import socket\n",
+            "from pkg.dispatch import invoke\n",
+            "def test_opaque_socket_getaddrinfo():\n",
+            "    try:\n",
+            "        invoke(socket, 'getaddr' + 'info', 'localhost', 80)\n",
+            "    except OSError:\n",
+            "        pass\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_user_socket_bind.py"),
+        concat!(
+            "import socket\n",
+            "def test_user_socket_bind():\n",
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "    try:\n",
+            "        s.bind(('127.0.0.1', 0))\n",
+            "    finally:\n",
+            "        s.close()\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_ctypes_dlopen.py"),
+        concat!(
+            "import ctypes\n",
+            "def test_ctypes_dlopen_tainted():\n",
+            "    try:\n",
+            "        ctypes.CDLL('__nonexistent_pyrn_probe_lib__')\n",
+            "    except OSError:\n",
+            "        pass\n",
+        ),
+    );
+    write_text(
+        &repo.join("tests/test_benign_ctypes_import.py"),
+        concat!(
+            "def test_benign_ctypes_import_caches():\n",
+            "    import ctypes\n",
+            "    assert ctypes.c_int(7).value == 7\n",
+        ),
+    );
+    write_text(
         &repo.join("tests/test_benign_getattr.py"),
         concat!(
             "from pkg.dispatch import invoke\n",
@@ -765,10 +808,10 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
         .await
         .expect("cold run 1");
     assert_eq!(out1.report.exit_code, 0);
-    assert_eq!(out1.report.passed, 4);
+    assert_eq!(out1.report.passed, 8);
     assert_eq!(
-        out1.cache_seeded, 1,
-        "only the benign computed getattr test should be seeded into CAS, got {}",
+        out1.cache_seeded, 2,
+        "only the benign computed getattr and plain ctypes import tests should be seeded into CAS, got {}",
         out1.cache_seeded
     );
 
@@ -782,7 +825,12 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
     for (suffix, expected_taint) in [
         ("::test_computed_getattr_os_system", "dynamic:os.system"),
         ("::test_opaque_helper_os_system", "dynamic:os.system"),
-        ("::test_computed_getattr_os_spawnv", "dynamic:os.spawn"),
+        (
+            "::test_opaque_socket_getaddrinfo",
+            "dynamic:socket.getaddrinfo",
+        ),
+        ("::test_user_socket_bind", "dynamic:socket.bind"),
+        ("::test_ctypes_dlopen_tainted", "dynamic:ctypes.dlopen"),
     ] {
         let tr = trace_of(suffix);
         assert!(
@@ -791,6 +839,27 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
             tr.taint_reasons
         );
     }
+    // Windows `os.spawnv` emits `os.spawn`; POSIX implements `os.spawnv` via `fork()` + `execv()`,
+    // emitting `os.fork` in the parent process.
+    let spawn_tr = trace_of("::test_computed_getattr_os_spawnv");
+    #[cfg(windows)]
+    assert!(
+        spawn_tr
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:os.spawn"),
+        "expected dynamic:os.spawn on Windows, got {:?}",
+        spawn_tr.taint_reasons
+    );
+    #[cfg(not(windows))]
+    assert!(
+        spawn_tr.taint_reasons.iter().any(|r| matches!(
+            r.as_str(),
+            "dynamic:os.fork" | "dynamic:os.spawn" | "dynamic:os.exec" | "dynamic:os.posix_spawn"
+        )),
+        "expected process spawn/fork audit taint on POSIX, got {:?}",
+        spawn_tr.taint_reasons
+    );
 
     let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
         .await
@@ -804,20 +873,78 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
             .map(|r| r.outcome)
             .unwrap_or_else(|| panic!("missing result for {suffix}"))
     };
-    assert_eq!(
-        outcome_of("::test_computed_getattr_os_system"),
-        TestOutcome::Passed
-    );
-    assert_eq!(
-        outcome_of("::test_opaque_helper_os_system"),
-        TestOutcome::Passed
-    );
-    assert_eq!(
-        outcome_of("::test_computed_getattr_os_spawnv"),
-        TestOutcome::Passed
-    );
+    for uncached in [
+        "::test_computed_getattr_os_system",
+        "::test_opaque_helper_os_system",
+        "::test_computed_getattr_os_spawnv",
+        "::test_opaque_socket_getaddrinfo",
+        "::test_user_socket_bind",
+        "::test_ctypes_dlopen_tainted",
+    ] {
+        assert_eq!(
+            outcome_of(uncached),
+            TestOutcome::Passed,
+            "{uncached} must remain uncached on warm run 2"
+        );
+    }
     assert_eq!(
         outcome_of("::test_benign_computed_getattr_caches"),
         TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome_of("::test_benign_ctypes_import_caches"),
+        TestOutcome::Cached
+    );
+
+    // Also verify standalone `pytest_pyrn_trace.py` records `dynamic:socket.getaddrinfo` for the
+    // opaque parameter-receiver helper `invoke(socket, 'getaddrinfo', 'localhost', 80)` and keeps
+    // the benign computed-getattr test clean.
+    let trace_out = tmp.path().join("standalone_trace.json");
+    let py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    let st = Command::new(&python)
+        .current_dir(&repo)
+        .env("PYTHONPATH", &py_dir)
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            trace_out.to_str().expect("utf8 trace path"),
+            "tests/test_opaque_socket_dns.py",
+            "tests/test_benign_getattr.py",
+        ])
+        .status()
+        .expect("run standalone pytest_pyrn_trace");
+    assert!(st.success(), "standalone tracer pytest run failed");
+    let parsed_trace = serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+        &fs::read_to_string(&trace_out).expect("read standalone trace"),
+    )
+    .expect("parse standalone trace")
+    .into_expanded();
+    let dns_tr = parsed_trace
+        .tests
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_opaque_socket_getaddrinfo"))
+        .expect("standalone dns trace");
+    assert!(
+        dns_tr
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:socket.getaddrinfo"),
+        "standalone tracer must record dynamic:socket.getaddrinfo, got {:?}",
+        dns_tr.taint_reasons
+    );
+    let benign_tr = parsed_trace
+        .tests
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_benign_computed_getattr_caches"))
+        .expect("standalone benign trace");
+    assert!(
+        benign_tr.taint_reasons.is_empty(),
+        "standalone tracer must keep benign getattr untainted, got {:?}",
+        benign_tr.taint_reasons
     );
 }

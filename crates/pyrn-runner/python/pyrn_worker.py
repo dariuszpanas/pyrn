@@ -71,6 +71,8 @@ _UNSAFE_FAST_PATH_MODULE_TOKENS = (
 
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
+_CTYPES_INIT_EXEMPT_EVENTS = frozenset({"ctypes.dlopen", "ctypes.dlsym"})
+_SOCKETPAIR_EXEMPT_EVENTS = frozenset({"socket.connect", "socket.bind"})
 _DIRECT_TAINT_AUDIT_EVENTS = frozenset(
     {
         "os.system",
@@ -89,11 +91,46 @@ _DIRECT_TAINT_AUDIT_EVENTS = frozenset(
         "webbrowser.open",
         "socket.sendto",
         "socket.sendmsg",
+        "socket.getaddrinfo",
+        "socket.getnameinfo",
+        "socket.gethostbyname",
+        "socket.gethostbyaddr",
+        "socket.getservbyname",
+        "socket.getservbyport",
+        "socket.sethostname",
+        "urllib.Request",
         "http.client.connect",
+        "http.client.send",
+        "ftplib.connect",
+        "ftplib.sendcmd",
+        "smtplib.connect",
+        "smtplib.send",
+        "imaplib.open",
+        "imaplib.send",
+        "poplib.connect",
+        "poplib.putline",
+        "nntplib.connect",
+        "nntplib.putline",
+        "telnetlib.open",
+        "syslog.openlog",
+        "syslog.syslog",
+        "syslog.setlogmask",
+        "fcntl.ioctl",
+        "ctypes.dlsym/handle",
+        "ctypes.call_function",
+        "winreg.OpenKey",
+        "winreg.CreateKey",
+        "winreg.DeleteKey",
+        "winreg.DeleteValue",
+        "winreg.SetValue",
+        "winreg.LoadKey",
+        "winreg.SaveKey",
     }
 )
 _AUDIT_EVENTS = (
-    frozenset({"open", "os.listdir", "os.scandir", "subprocess.Popen", "socket.connect"})
+    frozenset({"open", "os.listdir", "os.scandir", "subprocess.Popen"})
+    | _SOCKETPAIR_EXEMPT_EVENTS
+    | _CTYPES_INIT_EXEMPT_EVENTS
     | _DIRECT_TAINT_AUDIT_EVENTS
 )
 
@@ -514,6 +551,35 @@ def _is_stdlib_socketpair_connect(args: tuple[Any, ...]) -> bool:
     return norm_f.startswith(_STDLIB_DIR_NORM) or norm_f.startswith(_STDLIB_DIR_REAL_NORM)
 
 
+_CTYPES_INIT_SUFFIX = os.sep + "ctypes" + os.sep + "__init__.py"
+
+
+def _is_stdlib_ctypes_init() -> bool:
+    """Return True iff a `ctypes.dlopen` / `ctypes.dlsym` audit event originates from CPython stdlib `ctypes/__init__.py` module initialization."""
+    try:
+        frame = sys._getframe(2)
+    except ValueError:
+        return False
+    depth = 0
+    while frame is not None and depth < 8:
+        code = frame.f_code
+        fname = code.co_filename
+        if fname and not fname.startswith("<"):
+            norm_f = os.path.normcase(os.path.normpath(fname))
+            if norm_f.endswith(_CTYPES_INIT_SUFFIX) and (
+                norm_f.startswith(_STDLIB_DIR_NORM) or norm_f.startswith(_STDLIB_DIR_REAL_NORM)
+            ):
+                if code.co_name == "<module>":
+                    return True
+                frame = frame.f_back
+                depth += 1
+                continue
+            return False
+        frame = frame.f_back
+        depth += 1
+    return False
+
+
 _WORKER_SELF_FILE = os.path.normcase(os.path.normpath(os.path.abspath(__file__)))
 _CALLER_CACHE_MISS: Any = object()
 
@@ -825,11 +891,12 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         if rel is not None:
                             col_cap.read_assets.add(rel)
                             tracer.record_import_asset(caller_rel, rel)
-    elif event == "socket.connect":
+    elif event in _SOCKETPAIR_EXEMPT_EVENTS:
         if _is_stdlib_socketpair_connect(args):
             return
+        reason = f"dynamic:{event}"
         if cap is not None:
-            cap.taint_reasons.add("dynamic:socket.connect")
+            cap.taint_reasons.add(reason)
         elif col_cap is not None:
             caller_rel = _repo_caller_rel(
                 tracer.root_str,
@@ -841,8 +908,27 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 tracer._caller_filename_cache,
             )
             if caller_rel is not None:
-                col_cap.taint_reasons.add("dynamic:socket.connect")
-                tracer.record_import_taint(caller_rel, "dynamic:socket.connect")
+                col_cap.taint_reasons.add(reason)
+                tracer.record_import_taint(caller_rel, reason)
+    elif event in _CTYPES_INIT_EXEMPT_EVENTS:
+        if _is_stdlib_ctypes_init():
+            return
+        reason = f"dynamic:{event}"
+        if cap is not None:
+            cap.taint_reasons.add(reason)
+        elif col_cap is not None:
+            caller_rel = _repo_caller_rel(
+                tracer.root_str,
+                tracer.root_lower,
+                tracer.real_root_str,
+                tracer.real_root_lower,
+                tracer.raw_root_str,
+                tracer.raw_root_lower,
+                tracer._caller_filename_cache,
+            )
+            if caller_rel is not None:
+                col_cap.taint_reasons.add(reason)
+                tracer.record_import_taint(caller_rel, reason)
     elif event in _DIRECT_TAINT_AUDIT_EVENTS:
         norm_event = "os.startfile" if event == "os.startfile/2" else event
         reason = f"dynamic:{norm_event}"

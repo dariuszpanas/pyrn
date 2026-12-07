@@ -2950,6 +2950,141 @@ fn computed_reflection_on_unaudited_process_and_network_modules_stays_tainted_un
             "import requests.api\ndef test_p(k='get'):\n    getattr(requests.api, k)('https://example.com')\n",
             "network:reflect.requests.api",
         ),
+        (
+            "param_receiver_escape_socket_lookup",
+            "import socket\ndef lookup(client, method):\n    return getattr(client, method)('localhost', 80)\ndef test_p():\n    return lookup(socket, 'getaddrinfo')\n",
+            "network:reflect.socket",
+        ),
+        (
+            "param_receiver_escape_ctypes",
+            "import ctypes\ndef call_mod(m, k):\n    return getattr(m, k)('libc')\ndef test_p():\n    return call_mod(ctypes, 'CDLL')\n",
+            "call:reflect.ctypes",
+        ),
+        (
+            "container_escape_socket",
+            "import socket\ndef test_p():\n    box = [socket]\n    return getattr(box[0], 'getprotobyname')('tcp')\n",
+            "network:reflect.socket",
+        ),
+        (
+            "dict_escape_winreg",
+            "import winreg\ndef test_p():\n    return {'r': winreg}\n",
+            "call:reflect.winreg",
+        ),
+        (
+            "direct_socket_getaddrinfo",
+            "import socket\ndef test_p():\n    return socket.getaddrinfo('localhost', 80)\n",
+            "network:socket.getaddrinfo",
+        ),
+        (
+            "aliased_socket_getprotobyname",
+            "from socket import getprotobyname as gp\ndef test_p():\n    return gp('tcp')\n",
+            "network:socket.getprotobyname",
+        ),
+        (
+            "literal_getattr_socket_getaddrinfo",
+            "import socket\ndef test_p():\n    return getattr(socket, 'getaddrinfo')('localhost', 80)\n",
+            "network:socket.getaddrinfo",
+        ),
+        (
+            "computed_getattr_ftplib",
+            "import ftplib\ndef test_p(k='FTP'):\n    return getattr(ftplib, k)('example.com')\n",
+            "network:reflect.ftplib",
+        ),
+        (
+            "aliased_param_escape_socket",
+            "import socket\ndef lookup(client, method):\n    return getattr(client, method)('localhost', 80)\ndef test_p():\n    s = socket\n    return lookup(s, 'getaddrinfo')\n",
+            "network:reflect.socket",
+        ),
+        (
+            "boolop_escape_socket",
+            "import socket\ndef lookup(client, method):\n    return getattr(client, method)('localhost', 80)\ndef test_p(x=None):\n    return lookup(x or socket, 'getaddrinfo')\n",
+            "network:reflect.socket",
+        ),
+        (
+            "yield_escape_socket",
+            "import socket\ndef gen():\n    yield socket\ndef test_p():\n    return next(gen())\n",
+            "network:reflect.socket",
+        ),
+        (
+            "callable_escape_socket_getprotobyname",
+            "import socket\ndef invoke(fn, arg):\n    return fn(arg)\ndef test_p():\n    return invoke(socket.getprotobyname, 'tcp')\n",
+            "network:reflect.socket.getprotobyname",
+        ),
+        (
+            "callable_escape_os_system",
+            "import os\ndef invoke(fn, arg):\n    return fn(arg)\ndef test_p():\n    return invoke(os.system, 'true')\n",
+            "call:reflect.os.system",
+        ),
+        (
+            "loader_escape_ctypes_windll",
+            "import ctypes\ndef helper(loader):\n    return loader\ndef test_p():\n    return helper(ctypes.windll)\n",
+            "call:reflect.ctypes.windll",
+        ),
+        (
+            "param_escape_builtins_eval",
+            "import builtins\ndef invoke(obj, attr, code):\n    return getattr(obj, attr)(code)\ndef test_p():\n    return invoke(builtins, 'ev' + 'al', \"__import__('socket').getprotobyname('tcp')\")\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "param_escape_dunder_builtins",
+            "def invoke(obj, attr, code):\n    return getattr(obj, attr)(code)\ndef test_p():\n    return invoke(__builtins__, 'ev' + 'al', '1')\n",
+            "call:reflect.builtins",
+        ),
+        (
+            "param_escape_importlib",
+            "import importlib\ndef invoke(obj, attr, mod):\n    return getattr(obj, attr)(mod)\ndef test_p():\n    return invoke(importlib, 'import_' + 'module', 'socket').getprotobyname('tcp')\n",
+            "call:reflect.importlib",
+        ),
+        (
+            "param_escape_sys_modules_lookup",
+            "import sys\ndef get_attr(obj, attr):\n    return getattr(obj, attr)\ndef test_p():\n    return get_attr(sys, 'mod' + 'ules')['socket'].getprotobyname('tcp')\n",
+            "call:reflect.sys",
+        ),
+        (
+            "callable_escape_builtins_eval",
+            "import builtins\ndef invoke(fn, code):\n    return fn(code)\ndef test_p():\n    return invoke(builtins.eval, '1')\n",
+            "call:reflect.builtins.eval",
+        ),
+        (
+            "callable_escape_bare_eval",
+            "def invoke(fn, code):\n    return fn(code)\ndef test_p():\n    return invoke(eval, '1')\n",
+            "call:reflect.builtins.eval",
+        ),
+        (
+            "callable_escape_aliased_bare_exec",
+            "def invoke(fn, code):\n    return fn(code)\ndef test_p():\n    runner = exec\n    return invoke(runner, 'pass')\n",
+            "call:reflect.builtins.exec",
+        ),
+        (
+            "callable_escape_builtins_dunder_import",
+            "import builtins\ndef invoke(fn, name):\n    return fn(name)\ndef test_p():\n    return invoke(builtins.__import__, 'socket')\n",
+            "call:reflect.builtins.__import__",
+        ),
+        (
+            "callable_escape_bare_dunder_import",
+            "def invoke(fn, name):\n    return fn(name)\ndef test_p():\n    return invoke(__import__, 'socket')\n",
+            "call:reflect.builtins.__import__",
+        ),
+        (
+            "default_param_escape_socket",
+            "import socket\ndef with_default(k, c=socket):\n    return getattr(c, k)('tcp')\ndef test_p():\n    return with_default('getproto' + 'byname')\n",
+            "network:reflect.socket",
+        ),
+        (
+            "class_attr_escape_socket",
+            "import socket\nclass Box:\n    c = socket\ndef test_p():\n    return getattr(Box.c, 'getproto' + 'byname')('tcp')\n",
+            "network:reflect.socket",
+        ),
+        (
+            "class_ann_attr_escape_socket",
+            "import socket\nfrom typing import Any\nclass Box:\n    c: Any = socket\ndef test_p():\n    return getattr(Box.c, 'getproto' + 'byname')('tcp')\n",
+            "network:reflect.socket",
+        ),
+        (
+            "module_level_reexport_escape_socket",
+            "import socket\nCLIENT = socket\ndef test_p():\n    return getattr(CLIENT, 'getproto' + 'byname')('tcp')\n",
+            "network:reflect.socket",
+        ),
     ];
 
     let mut files: Vec<(String, String)> = Vec::new();
@@ -2964,7 +3099,7 @@ fn computed_reflection_on_unaudited_process_and_network_modules_stays_tainted_un
         ),
         (
             "non_called_builtins_exc_lookup",
-            "import builtins\ndef test_p(name='ValueError'):\n    assert getattr(builtins, name, None) is ValueError\n",
+            "import builtins\ndef resolve(name):\n    cand = getattr(builtins, name, None)\n    if isinstance(cand, type) and issubclass(cand, BaseException):\n        return cand\n    return None\ndef test_p(name='ValueError'):\n    assert resolve(name) is ValueError\n",
         ),
         (
             "signal_constant_lookup",
@@ -2981,6 +3116,30 @@ fn computed_reflection_on_unaudited_process_and_network_modules_stays_tainted_un
         (
             "sys_modules_requests_readonly_exceptions_lookup",
             "import sys\ndef test_p():\n    requests_mod = sys.modules.get('requests')\n    err_cls = getattr(getattr(requests_mod, 'exceptions', None), 'HTTPError', None)\n    stack = [1]\n    while stack:\n        stack.pop()\n    assert err_cls is None or isinstance(err_cls, type)\n",
+        ),
+        (
+            "patch_object_on_socket_stays_clean",
+            "import socket\nfrom unittest.mock import patch\ndef test_p():\n    with patch.object(socket, 'AF_INET', 2):\n        assert socket.AF_INET == 2\n",
+        ),
+        (
+            "unimported_param_named_socket_stays_clean",
+            "def helper(x):\n    return x\ndef test_p(socket=1):\n    assert helper(socket) == 1\n",
+        ),
+        (
+            "subprocess_pipe_and_ctypes_wintypes_constants_stay_clean",
+            "import ctypes.wintypes\nimport subprocess\ndef helper(*args):\n    return args\ndef test_p(exc=None):\n    assert helper(subprocess.PIPE, subprocess.DEVNULL, ctypes.wintypes.BOOL)\n    assert not isinstance(exc, (subprocess.SubprocessError, subprocess.TimeoutExpired))\n",
+        ),
+        (
+            "requests_exceptions_and_module_di_stay_clean",
+            "import os\nimport requests\ndef helper(*, os_module=None, requests_mod=None):\n    return (os_module, requests_mod)\ndef test_p(exc=None):\n    assert helper(os_module=os, requests_mod=requests)\n    assert not isinstance(exc, (requests.exceptions.HTTPError, requests.exceptions.Timeout))\n",
+        ),
+        (
+            "monkeypatch_setitem_sys_modules_and_setattr_sys_stay_clean",
+            "import sys\ndef test_p(monkeypatch):\n    monkeypatch.setattr(sys, 'platform', 'linux')\n    assert isinstance(sys.stdout, object)\n    def fake_setitem(d, k, v):\n        return (d, k, v)\n    assert fake_setitem(sys.modules, '_x', 1)\n",
+        ),
+        (
+            "importlib_import_module_di_stays_clean",
+            "import importlib\n_ORIG = importlib.import_module\ndef helper(import_module_fn=importlib.import_module):\n    return import_module_fn is _ORIG\ndef test_p():\n    assert helper(import_module_fn=importlib.import_module)\n",
         ),
     ];
     for (label, src) in clean_cases {
