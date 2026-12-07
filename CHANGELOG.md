@@ -19,6 +19,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- Pin all repository YAGA actions to the verified v0.7.2 release commit (`213c7dc`), adding
+  tiered bounded `gh` stdout limits (`8 MiB` collection pages, `32 MiB` inline review-comment
+  pages) so multi-round PR review checks do not hit the 512 KiB output cap.
 - Migrate `pyrn-core` Python AST parsing and canonical BLAKE3 AST encoding from legacy
   `rustpython-parser 0.4` to `ruff_python_parser 0.0.23` (`#![forbid(unsafe_code)]` and zero-FFI
   `--no-default-features` preserved) with native Python 3.12–3.14 syntax support (`PEP 695` generics

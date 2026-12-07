@@ -219,8 +219,9 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 
 ## Repository review automation
 
-This repository's workflows pin YAGA to the verified v0.7.1 release commit, including both
-review actions and the receipt compatibility fix. An authenticated, unedited clean Codex
+This repository's workflows pin YAGA to the verified v0.7.2 release commit, including both
+review actions, tiered bounded `gh` stdout limits for paginated review/triage pages, and the
+receipt compatibility fix. An authenticated, unedited clean Codex
 security receipt is neutral evidence:
 it cannot approve code, clear a finding, or advance the review's completion time. Required
 current-head code-review evidence and the existing admission policies still determine the
