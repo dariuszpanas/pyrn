@@ -211,6 +211,10 @@ def test_first_sees_plugin(request):
     .expect("run 1");
     assert_eq!(rep1.exit_code, 0, "{rep1:?}");
     assert_eq!(rep1.passed, 2, "{rep1:?}");
+    assert_eq!(
+        rep1.pool_ready_ms, 0,
+        "expected default tests/conftest.py pre-seeded at daemon boot: {rep1:?}"
+    );
     assert!(rep1.collection_errors.is_empty(), "{rep1:?}");
     let pids1 = read_pid_set(&pid_dir);
     assert_eq!(pids1.len(), 1);
@@ -536,6 +540,112 @@ async fn warm_daemon_boots_when_broken_subdir_conftest_declares_pytest_plugins()
     assert_eq!(rep.exit_code, 0, "{rep:?}");
     assert_eq!(rep.passed, 1, "{rep:?}");
     assert_eq!(rep.pool_ready_ms, 0, "{rep:?}");
+
+    stop_daemon(&repo, &cache, &python, handle).await;
+}
+
+#[tokio::test]
+async fn warm_daemon_reuses_pool_across_addoption_boot_and_hypothesis_storage_writes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let pid_dir = tmp.path().join("pids");
+    fs::create_dir_all(&pid_dir).expect("pid dir");
+
+    write_rel(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_rel(
+        &repo,
+        "tests/conftest.py",
+        r#"def pytest_addoption(parser):
+    parser.addoption("--custom-opt", action="store_true", default=False)
+"#,
+    );
+    write_rel(&repo, "data/marker.txt", "v1\n");
+    let pid_dir_lit = pid_dir.to_string_lossy().replace('\\', "\\\\");
+    write_rel(
+        &repo,
+        "tests/test_hyp_churn.py",
+        &format!(
+            r#"import os
+import secrets
+from pathlib import Path
+
+def test_writes_hypothesis_runtime_artifacts(request):
+    assert request.config.getoption("custom_opt") is False
+    tmp_dir = Path(".hypothesis") / "tmp"
+    const_dir = Path(".hypothesis") / "constants"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    const_dir.mkdir(parents=True, exist_ok=True)
+    # Mirror Hypothesis charmap/constants cache churn on every run.
+    (tmp_dir / f"tmp_{{secrets.token_hex(4)}}").write_bytes(b"codec-interval")
+    (const_dir / f"c_{{secrets.token_hex(4)}}").write_bytes(b"ast-constants")
+    Path("{pid_dir_lit}").joinpath("worker.pid").write_text(str(os.getpid()), encoding="utf-8")
+"#
+        ),
+    );
+
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+
+    let mut first_pids = BTreeSet::new();
+    for run_idx in 1..=3 {
+        let rep = execute_via_daemon(&RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            targets: Vec::new(),
+            workers: Some(1),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        })
+        .await
+        .expect("daemon run");
+        assert_eq!(rep.exit_code, 0, "run {run_idx}: {rep:?}");
+        assert_eq!(rep.passed, 1, "run {run_idx}: {rep:?}");
+        assert_eq!(
+            rep.pool_ready_ms, 0,
+            "run {run_idx} unexpectedly recycled warm pool: {rep:?}"
+        );
+        let pids = read_pid_set(&pid_dir);
+        assert_eq!(pids.len(), 1, "run {run_idx}: expected 1 worker PID");
+        if run_idx == 1 {
+            first_pids = pids;
+        } else {
+            assert_eq!(
+                pids, first_pids,
+                "run {run_idx} must reuse the same warm worker PID across .hypothesis writes"
+            );
+        }
+    }
+
+    // Editing a real repository file still triggers a full pool recycle (new worker PID).
+    write_rel(&repo, "data/marker.txt", "v2-updated\n");
+    let rep_after_edit = execute_via_daemon(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: Vec::new(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("daemon run after repo edit");
+    assert_eq!(rep_after_edit.exit_code, 0, "{rep_after_edit:?}");
+    let pids_after_edit = read_pid_set(&pid_dir);
+    assert_eq!(pids_after_edit.len(), 1);
+    assert_ne!(
+        pids_after_edit, first_pids,
+        "editing a real repo file must still recycle the warm worker pool"
+    );
 
     stop_daemon(&repo, &cache, &python, handle).await;
 }

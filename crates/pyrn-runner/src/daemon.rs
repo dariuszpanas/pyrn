@@ -119,9 +119,12 @@ fn absolutize_runtime_path(path: &Path) -> PathBuf {
 
 /// Collect `pyrn`-owned runtime/state directories (configured `cache_dir`, resolved
 /// `CacheLayout` project/runtime directories, worker sandbox root, and effective
-/// `PYRN_CACHE_DIR` / `PYTHONPYCACHEPREFIX`) so `scan_repo_fingerprint_excluding` ignores them
-/// whenever they lie strictly inside the repository (while `normalize_excluded_repo_rel_paths`
-/// guarantees the repository root itself is never excluded).
+/// `PYRN_CACHE_DIR` / `PYTHONPYCACHEPREFIX`) plus Hypothesis's runtime storage directory
+/// (`.hypothesis` and effective `HYPOTHESIS_STORAGE_DIRECTORY`, which Hypothesis writes to during
+/// normal test runs via `constants/`, `examples/`, `tmp/`, `unicode_data/`, and `patches/`) so
+/// `scan_repo_fingerprint_excluding` ignores them whenever they lie strictly inside the repository
+/// (while `normalize_excluded_repo_rel_paths` guarantees the repository root itself is never
+/// excluded).
 fn collect_pyrn_runtime_excluded_paths(
     cache_dir: Option<&Path>,
     cache: &CacheLayout,
@@ -143,6 +146,23 @@ fn collect_pyrn_runtime_excluded_paths(
         push_unique(absolutize_runtime_path(cas_parent));
     }
     push_unique(absolutize_runtime_path(sandbox_parent));
+    // Default Hypothesis storage dir under worker CWD (`project_root/.hypothesis`).
+    // Relative entries resolve strictly against `root_canon` in `normalize_excluded_repo_rel_paths`.
+    push_unique(PathBuf::from(".hypothesis"));
+    if let Some(raw) = env_fp::env_get(env_map, "HYPOTHESIS_STORAGE_DIRECTORY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                push_unique(clean_canonical_path(p.to_path_buf()));
+            } else {
+                // Hypothesis resolves relative `HYPOTHESIS_STORAGE_DIRECTORY` against worker CWD
+                // (`project_root`), never daemon CWD; avoid `absolutize_runtime_path` so `.`
+                // started from a repo subdirectory cannot exclude that subdirectory.
+                push_unique(p.to_path_buf());
+            }
+        }
+    }
     for env_key in ["PYRN_CACHE_DIR", "PYTHONPYCACHEPREFIX"] {
         if let Some(raw) = env_fp::env_get(env_map, env_key) {
             let trimmed = raw.trim();
@@ -564,6 +584,56 @@ fn collect_required_initial_conftests(query: &InitialConftestQuery<'_>) -> Vec<P
         .collect()
 }
 
+/// Compute default initial subdirectory `conftest.py` anchors for `daemon start` so the first
+/// default or in-tree warm run does not recycle a freshly booted pool when `testpaths` contains a
+/// `conftest.py` declaring `pytest_plugins` or pre-collection startup hooks (`pytest_addoption`).
+///
+/// Returns empty when `--noconftest` is active or configured `testpaths` contain glob patterns
+/// (which require discovered file paths and stay lazily seeded on the first run).
+fn collect_default_boot_initial_conftests(
+    project_root: &Path,
+    canon_root: &Path,
+    pyrn_cfg: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts: Option<&str>,
+    worker_args: &[String],
+) -> Vec<PathBuf> {
+    if has_noconftest_arg(worker_args) {
+        return Vec::new();
+    }
+    let effective = resolve_effective_discovery_for_root(
+        project_root,
+        pyrn_cfg,
+        config_file,
+        extra_pytest_args,
+        env_addopts,
+        false,
+    );
+    if effective.explicit_testpaths
+        && effective
+            .config
+            .testpaths
+            .iter()
+            .any(|tp| tp.contains(['*', '?', '[']))
+    {
+        return Vec::new();
+    }
+    collect_required_initial_conftests(&InitialConftestQuery {
+        project_root,
+        canon_root,
+        raw_targets: &[],
+        effective_pyrn_cfg: pyrn_cfg,
+        effective_config_file: config_file,
+        effective_raw_extra_args: extra_pytest_args,
+        effective_env_addopts: env_addopts,
+        effective_worker_args: worker_args,
+        norm_ignores: &[],
+        ignore_globs: &[],
+        discovered_files: &[],
+    })
+}
+
 fn is_volatile_daemon_env_key(key: &str) -> bool {
     const VOLATILE: &[&str] = &[
         "_",
@@ -883,13 +953,10 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
 
     let worker_listener = TcpListener::bind("127.0.0.1:0").await?;
     let worker_port = worker_listener.local_addr()?.port();
-    let worker_listener = Arc::new(Mutex::new(worker_listener));
+    let mut worker_listener = Arc::new(Mutex::new(worker_listener));
     let worker_token = generate_auth_token();
 
-    // Seed ONLY a repo-root `conftest.py` or non-conftest root anchor (never unconditionally
-    // `tests/conftest.py`!) so targeting sibling directories or booting with broken `tests/conftest.py`
-    // stays isolated.
-    let conftest_seed_dir = find_daemon_root_seed_anchor(&cfg.project_root);
+    let root_seed_anchor = find_daemon_root_seed_anchor(&cfg.project_root);
 
     let daemon_base_env = collect_raw_env_filtered();
     let active_env_canon = canonicalize_env_for_compare(&daemon_base_env);
@@ -935,17 +1002,37 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         initial_env_addopts,
     );
 
+    // Pre-seed default initial subdirectory `conftest.py` anchors declaring `pytest_plugins` or
+    // early startup hooks (e.g. `pytest_addoption`) so the first default/in-tree warm run avoids
+    // an immediate full-pool recycle. If pre-seeding fails (e.g. broken `tests/conftest.py`),
+    // fall back to `root_seed_anchor` so daemon boot and unrelated sibling targets stay unblocked.
+    let default_initial_conftests = collect_default_boot_initial_conftests(
+        &cfg.project_root,
+        &canon_root,
+        &pyrn_cfg,
+        config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        initial_env_addopts,
+        &initial_worker_args,
+    );
+    let (conftest_seed_dir, extra_conftest_seeds) =
+        if let Some((first_seed, rest_seeds)) = default_initial_conftests.split_first() {
+            (Some(first_seed.clone()), rest_seeds.to_vec())
+        } else {
+            (root_seed_anchor.clone(), Vec::new())
+        };
+
     // Keep `spawn_spec.markers = None` so `pyrn_worker.py` preserves `pyproject.toml` `addopts -m`
     // as `default_markexpr`; `cfg.markers` is applied per run as the fallback when requests omit `-m`.
     // Keep `cov_sysmon: true` so `apply_env_with_cov_branch` preserves explicit `COVERAGE_CORE`
     // overrides on all Python versions while injecting default `sysmon` only on Python >= 3.12.
-    let spawn_spec = WorkerSpawnSpec {
+    let mut spawn_spec = WorkerSpawnSpec {
         project_root: cfg.project_root.clone(),
         python_exe: resolved_python,
         worker_script: cache.worker_script.clone(),
         config_file: config_file.clone(),
         conftest_seed_dir,
-        extra_conftest_seeds: Vec::new(),
+        extra_conftest_seeds,
         markers: None,
         sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
@@ -973,7 +1060,33 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
     };
 
     let t_boot = Instant::now();
-    let pool = spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await?;
+    let (pool, active_initial_conftests) = if default_initial_conftests.is_empty() {
+        (
+            spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await?,
+            Vec::new(),
+        )
+    } else {
+        match spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await {
+            Ok(pool) => (pool, default_initial_conftests),
+            Err(err) => {
+                eprintln!(
+                    "[pyrn daemon] default initial conftest pre-seed failed (falling back to root anchor): {err}"
+                );
+                // Rebind listener and rotate auth token so late connections from aborted pre-seed
+                // workers can never race into the root-anchor fallback pool.
+                let fallback_listener = TcpListener::bind("127.0.0.1:0").await?;
+                spawn_spec.port = fallback_listener.local_addr()?.port();
+                spawn_spec.auth_token = generate_auth_token();
+                spawn_spec.conftest_seed_dir = root_seed_anchor;
+                spawn_spec.extra_conftest_seeds.clear();
+                worker_listener = Arc::new(Mutex::new(fallback_listener));
+                (
+                    spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await?,
+                    Vec::new(),
+                )
+            }
+        }
+    };
     let initial_env_addopts = env_fp::env_get(&active_env_normalized, "PYTEST_ADDOPTS");
     let initial_env_cov_file = env_fp::env_get(&active_env_normalized, "COVERAGE_FILE");
     let initial_runtime_exclusions = collect_pyrn_runtime_excluded_paths(
@@ -1051,7 +1164,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         active_config_file: config_file,
         active_extra_pytest_args,
         active_passthrough_stdout: false,
-        active_initial_conftests: Vec::new(),
+        active_initial_conftests,
         excluded_report_outputs,
         pool_has_executed_runs: false,
     };
@@ -2773,6 +2886,10 @@ mod tests {
             root.join(".pyrn-pycache").to_string_lossy().into_owned(),
         );
         env_map.insert("PYRN_CACHE_DIR".to_owned(), "env-cache".to_owned());
+        env_map.insert(
+            "HYPOTHESIS_STORAGE_DIRECTORY".to_owned(),
+            "custom-hyp".to_owned(),
+        );
 
         let excluded = collect_pyrn_runtime_excluded_paths(
             Some(&in_repo_cache),
@@ -2782,7 +2899,7 @@ mod tests {
         );
         let fp0 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
 
-        // Simulate daemon state + timings + last_failed + CAS + pycache writes inside the repo.
+        // Simulate daemon state + timings + last_failed + CAS + pycache + Hypothesis writes inside the repo.
         fs::write(&layout.daemon_state_path, "{\"pid\": 1}\n").unwrap();
         fs::write(&layout.timings_path, "{\"tests/test_ok.py\": 12.5}\n").unwrap();
         fs::write(&layout.last_failed_path, "[]\n").unwrap();
@@ -2791,15 +2908,21 @@ mod tests {
         fs::write(root.join(".pyrn-pycache/mod.dat"), b"cache").unwrap();
         fs::create_dir_all(root.join("env-cache")).unwrap();
         fs::write(root.join("env-cache/state.json"), "{}\n").unwrap();
+        fs::create_dir_all(root.join(".hypothesis/tmp")).unwrap();
+        fs::create_dir_all(root.join(".hypothesis/constants")).unwrap();
+        fs::write(root.join(".hypothesis/tmp/tmp_codec_1"), b"gzip-bytes").unwrap();
+        fs::write(root.join(".hypothesis/constants/abc123"), b"const-bytes").unwrap();
+        fs::create_dir_all(root.join("custom-hyp/tmp")).unwrap();
+        fs::write(root.join("custom-hyp/tmp/tmp_codec_2"), b"gzip-bytes").unwrap();
 
         let fp1 = scan_repo_fingerprint_excluding(root, &cfg, &excluded);
         assert_eq!(
             fp1.core_epoch, fp0.core_epoch,
-            "writes inside in-repo cache_dir / PYRN_CACHE_DIR / PYTHONPYCACHEPREFIX must not change core_epoch"
+            "writes inside in-repo cache_dir / PYRN_CACHE_DIR / PYTHONPYCACHEPREFIX / .hypothesis / HYPOTHESIS_STORAGE_DIRECTORY must not change core_epoch"
         );
 
-        // Even if someone passes `cache_dir = Some(repo_root)` itself, repo root MUST NOT be
-        // excluded: only `layout.project_dir` is excluded while unrelated repo files remain tracked.
+        // Even if someone passes `cache_dir = Some(repo_root)` or `HYPOTHESIS_STORAGE_DIRECTORY=.`,
+        // repo root MUST NOT be excluded: unrelated repo files remain tracked.
         let root_layout = CacheLayout::prepare(
             Some(root),
             SlotRole::Agent,
@@ -2808,11 +2931,13 @@ mod tests {
             "0000000000000000",
         )
         .expect("prepare repo-root cache layout");
+        let mut dot_hyp_env = BTreeMap::new();
+        dot_hyp_env.insert("HYPOTHESIS_STORAGE_DIRECTORY".to_owned(), ".".to_owned());
         let root_excluded = collect_pyrn_runtime_excluded_paths(
             Some(root),
             &root_layout,
             &short_sandbox_root(),
-            &BTreeMap::new(),
+            &dot_hyp_env,
         );
         let fp_root0 = scan_repo_fingerprint_excluding(root, &cfg, &root_excluded);
         fs::write(&root_layout.timings_path, "{\"v\": 2}\n").unwrap();
