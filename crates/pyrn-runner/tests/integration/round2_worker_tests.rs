@@ -2344,11 +2344,16 @@ def test_file_symlink_read():
         "standalone pytest_pyrn_trace failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let trace_doc: Value =
+    let trace_doc: pyrn_core::DynamicTraceFile =
         serde_json::from_str(&fs::read_to_string(&trace_out).expect("read trace json"))
             .expect("parse trace json");
-    let standalone_tests = trace_doc["tests"].as_array().expect("tests array");
-    assert_symlink_traces("pytest_pyrn_trace", standalone_tests);
+    let expanded_doc = trace_doc.into_expanded();
+    let standalone_tests: Vec<Value> = expanded_doc
+        .tests
+        .iter()
+        .map(|t| serde_json::to_value(t).expect("serialize expanded trace"))
+        .collect();
+    assert_symlink_traces("pytest_pyrn_trace", &standalone_tests);
 
     // 3. E2E CAS cache soundness: retargeting active.json -> b.json and active_dir -> dir_b
     // without modifying a.json or dir_a/* MUST NOT serve stale passing CAS hits!

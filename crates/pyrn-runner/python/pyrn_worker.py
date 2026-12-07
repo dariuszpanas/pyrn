@@ -1652,7 +1652,7 @@ class _WorkerTracer:
         if new_map is None:
             return
         if self._boot_unlined_syms:
-            for sym_key in self._boot_unlined_syms:
+            for sym_key in list(self._boot_unlined_syms):
                 if sym_key in new_map:
                     rel = sym_key.split("::", 1)[0]
                     self._import_taints_by_file.setdefault(rel, set()).add(
@@ -1670,7 +1670,7 @@ class _WorkerTracer:
         self._line_armed_codes.clear()
         self._reflect_lines = new_map
         self._stale_reflect_files.clear()
-        for cid, (code, rel, _) in self._repo_code_rels.items():
+        for cid, (code, rel, _) in list(self._repo_code_rels.items()):
             self._arm_reflect_line_if_needed(code, rel, is_active=(cid in self._fired_repo_codes))
         self.backend = self._format_backend()
 
@@ -1786,7 +1786,7 @@ class _WorkerTracer:
             mon = sys.monitoring
             if self.repo_tool_id is not None:
                 with contextlib.suppress(Exception):
-                    for code, _, _ in self._repo_code_rels.values():
+                    for code, _, _ in list(self._repo_code_rels.values()):
                         with contextlib.suppress(Exception):
                             mon.set_local_events(self.repo_tool_id, code, 0)
                     mon.set_events(self.repo_tool_id, 0)
@@ -1843,7 +1843,7 @@ class _WorkerTracer:
             self._cached_fixture_caps.pop(fk, None)
         stale_items = [
             (cid, code)
-            for cid, (code, rel, _) in self._repo_code_rels.items()
+            for cid, (code, rel, _) in list(self._repo_code_rels.items())
             if rel in changed_rels
         ]
         if stale_items:
@@ -1911,7 +1911,7 @@ class _WorkerTracer:
                 line_ev = mon.events.LINE
                 repo_tid = self.repo_tool_id
                 armed = self._line_armed_codes
-                for cid, code in self._fired_repo_codes.items():
+                for cid, code in list(self._fired_repo_codes.items()):
                     mon.set_local_events(
                         repo_tid, code, (py_start | line_ev) if cid in armed else py_start
                     )
@@ -2096,20 +2096,20 @@ class _WorkerTracer:
         # any imported non-test repository modules, and any sibling test module actually executed
         # by this test (e.g. `test_b.py` calling a helper imported from `test_a.py`).
         exec_py = cap.executed_py_files
-        for src_rel, env_keys in self._import_env_by_file.items():
+        for src_rel, env_keys in list(self._import_env_by_file.items()):
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.env_vars_read.update(env_keys)
-        for src_rel, assets in self._import_assets_by_file.items():
+        for src_rel, assets in list(self._import_assets_by_file.items()):
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.read_assets.update(assets)
-        for src_rel, dirs in self._import_dirs_by_file.items():
+        for src_rel, dirs in list(self._import_dirs_by_file.items()):
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.listed_dirs.update(dirs)
-        for src_rel, taints in self._import_taints_by_file.items():
+        for src_rel, taints in list(self._import_taints_by_file.items()):
             if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
                 cap.taint_reasons.update(taints)
         if self.capture_symbols:
-            for src_rel, syms in self._import_syms_by_file.items():
+            for src_rel, syms in list(self._import_syms_by_file.items()):
                 if (
                     src_rel == cap.file_path
                     or not _looks_like_test_rel(src_rel)
