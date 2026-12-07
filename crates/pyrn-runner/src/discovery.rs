@@ -7930,19 +7930,841 @@ fn pytest_configure_stmt_is_dynamic(code: &str, cfg_param: &str) -> bool {
         .all(|part| is_provably_benign_pytest_configure_simple_stmt(part, cfg_param))
 }
 
+/// Find the byte index of the closing `)` matching `code.as_bytes()[open_idx] == b'('`,
+/// handling single/triple-quoted string literals, backslash escapes, and `#` comments to `\n`.
+fn find_matching_paren_strict(code: &str, open_idx: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = open_idx + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (b == b')').then_some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn starts_with_py_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    s.strip_prefix(kw)
+        .filter(|rest| !rest.chars().next().is_some_and(is_py_ident_char))
+}
+
+fn ends_with_py_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    s.strip_suffix(kw).filter(|left| {
+        !left
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_py_ident_char(c) || c == '.')
+    })
+}
+
+fn skip_ws_and_comments_forward(mut s: &str, inside_delims: bool) -> &str {
+    loop {
+        if inside_delims {
+            s = s.trim_start_matches([' ', '\t', '\r', '\n']);
+            if let Some(after_hash) = s.strip_prefix('#') {
+                match after_hash.find('\n') {
+                    Some(nl) => s = &after_hash[nl + 1..],
+                    None => return "",
+                }
+                continue;
+            }
+        } else {
+            s = s.trim_start_matches([' ', '\t']);
+        }
+        if let Some(after_bs) = s.strip_prefix("\\\r\n") {
+            s = after_bs;
+            continue;
+        }
+        if let Some(after_bs) = s.strip_prefix("\\\n") {
+            s = after_bs;
+            continue;
+        }
+        return s;
+    }
+}
+
+fn is_clean_bool_expr_end(s: &str, inside_delims: bool) -> bool {
+    if inside_delims {
+        s.starts_with([':', ';', ',', ')', ']', '}'])
+            || starts_with_py_keyword(s, "and").is_some()
+            || starts_with_py_keyword(s, "or").is_some()
+            || starts_with_py_keyword(s, "if").is_some()
+            || starts_with_py_keyword(s, "else").is_some()
+    } else {
+        s.is_empty()
+            || s.starts_with([':', ';', '#', ',', ')', ']', '}', '\n', '\r'])
+            || starts_with_py_keyword(s, "and").is_some()
+            || starts_with_py_keyword(s, "or").is_some()
+            || starts_with_py_keyword(s, "if").is_some()
+            || starts_with_py_keyword(s, "else").is_some()
+    }
+}
+
+fn is_clean_before_identity_cmp(before: &str) -> bool {
+    if before.is_empty() {
+        return true;
+    }
+    if before.ends_with(":=") {
+        return false;
+    }
+    if before.ends_with(['(', '[', '{', ',', ':', ';', '\n', '\r']) {
+        return true;
+    }
+    if before.ends_with('=')
+        && !before[..before.len() - 1].ends_with([
+            '=', '!', '<', '>', ':', '+', '-', '*', '/', '@', '%', '&', '|', '^', '~',
+        ])
+    {
+        return true;
+    }
+    [
+        "if", "elif", "while", "assert", "not", "and", "or", "return", "yield", "else",
+    ]
+    .iter()
+    .any(|kw| ends_with_py_keyword(before, kw).is_some())
+}
+
+fn trailing_ident_is_call_callee(before_paren: &str) -> bool {
+    let trimmed = before_paren.trim_end();
+    let Some(last) = trimmed.chars().next_back() else {
+        return false;
+    };
+    if matches!(last, ')' | ']') {
+        return true;
+    }
+    if !is_py_ident_char(last) {
+        return false;
+    }
+    let start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|&(_, ch)| is_py_ident_char(ch))
+        .last()
+        .map_or(0, |(idx, _)| idx);
+    !is_python_keyword_or_bool(&trimmed[start..])
+}
+
+/// Return `(stmt_start, open_delim_depth)` at byte offset `limit` inside `code`, tracking
+/// single/triple-quoted strings, `#` comments, balanced `()`/`[]`/`{}`, and `\` continuations.
+fn find_stmt_start_and_depth_before(code: &str, limit: usize) -> (usize, usize) {
+    let bytes = &code.as_bytes()[..limit];
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut depth = 0usize;
+    let mut stmt_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                if depth == 0 {
+                    stmt_start = i + 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\\' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                i += 3;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'\n' | b';' if depth == 0 => stmt_start = i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (stmt_start, depth)
+}
+
+/// Strip `#...` comments outside single/double/triple-quoted strings while preserving `\n` line
+/// breaks so neither backward (`l_trim`/`before`) nor forward (`after`) token checks can be
+/// spoofed by comment text in raw multi-line file inputs. Borrows `code` when no `#` is present.
+fn strip_py_comments_outside_strings(code: &str) -> std::borrow::Cow<'_, str> {
+    if !code.contains('#') {
+        return std::borrow::Cow::Borrowed(code);
+    }
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            out.push_str(&code[seg_start..i]);
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            seg_start = i;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&code[seg_start..]);
+    std::borrow::Cow::Owned(out)
+}
+
+fn plain_seg_potentially_shadows_bool(seg: &str) -> bool {
+    if !seg.contains("bool") {
+        return false;
+    }
+    let stripped = strip_py_comments_outside_strings(seg);
+    let seg = stripped.as_ref();
+    if !seg.contains("bool") {
+        return false;
+    }
+    // Soft keyword `case` can bind `bool` in sequence/class/mapping patterns such as
+    // `case [bool]:` or `case isinstance(1, bool):`.
+    if starts_with_py_keyword(seg.trim_start(), "case").is_some() {
+        return true;
+    }
+    let bytes = seg.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut delim_stack: Vec<(u8, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        if matches!(b, b'(' | b'[' | b'{') {
+            delim_stack.push((b, i));
+            i += 1;
+            continue;
+        }
+        if matches!(b, b')' | b']' | b'}') {
+            delim_stack.pop();
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"bool") {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after_idx = i + 4;
+            let after_ok = after_idx >= bytes.len()
+                || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
+            if before_ok && after_ok {
+                let in_delims = !delim_stack.is_empty();
+                let before_tok = seg[..i].trim_end();
+                let after_tok = skip_ws_and_comments_forward(&seg[after_idx..], in_delims);
+
+                // Allowlist strictly non-binding `bool` uses; every other occurrence fails closed
+                // (covering `def bool`, `class bool`, `builtins.bool =`, f-string walrus
+                // `f"{(bool := ...)}"`, `for a, bool, c in`, comprehensions, `with ... as (a, bool)`,
+                // `lambda x, bool, y:`, `case (bool, x):`, `case {1: bool}:`, `import os, bool`,
+                // tuple unpacking, parameter names, etc.).
+                let is_plain_call = after_tok.starts_with('(')
+                    && !before_tok.ends_with('.')
+                    && ["def", "class", "case"]
+                        .iter()
+                        .all(|kw| ends_with_py_keyword(before_tok, kw).is_none());
+
+                let is_return_ann = before_tok.ends_with("->")
+                    && !after_tok.starts_with(":=")
+                    && !after_tok.starts_with('=');
+
+                let is_type_ann = if before_tok.ends_with(':') && !before_tok.ends_with(":=") {
+                    let colon_pos = before_tok.len() - 1;
+                    let before_colon = before_tok[..colon_pos].trim_end();
+                    let valid_ann_owner = if delim_stack.last().is_some_and(|&(d, _)| d == b'(') {
+                        before_colon
+                            .chars()
+                            .next_back()
+                            .is_some_and(is_py_ident_char)
+                            && [
+                                "if", "elif", "else", "try", "except", "finally", "for", "while",
+                                "with", "def", "class", "match", "case", "lambda",
+                            ]
+                            .iter()
+                            .all(|kw| ends_with_py_keyword(before_colon, kw).is_none())
+                    } else if delim_stack.is_empty() {
+                        let (st, _) = find_stmt_start_and_depth_before(seg, colon_pos);
+                        let owner = seg[st..colon_pos].trim();
+                        !owner.is_empty()
+                            && owner.chars().all(is_py_ident_char)
+                            && !is_python_keyword_or_bool(owner)
+                    } else {
+                        false
+                    };
+                    let valid_after_ann = after_tok.starts_with([',', ')', ']', '|', ';'])
+                        || (!in_delims
+                            && (after_tok.is_empty() || after_tok.starts_with(['#', '\n', '\r'])))
+                        || (after_tok.starts_with('=') && !after_tok.starts_with("=="));
+                    valid_ann_owner && valid_after_ann
+                } else {
+                    false
+                };
+
+                let is_generic_arg = delim_stack.last().is_some_and(|&(d, open_pos)| {
+                    d == b'['
+                        && before_tok.ends_with('[')
+                        && ends_with_py_keyword(seg[..open_pos].trim_end(), "case").is_none()
+                        && trailing_ident_is_call_callee(&seg[..open_pos])
+                        && after_tok.starts_with(']')
+                });
+
+                let is_isinstance_arg = before_tok.ends_with(',')
+                    && after_tok.starts_with(')')
+                    && delim_stack.last().is_some_and(|&(d, open_pos)| {
+                        d == b'('
+                            && ["isinstance", "issubclass"].iter().any(|fn_name| {
+                                ends_with_py_keyword(seg[..open_pos].trim_end(), fn_name).is_some()
+                            })
+                    });
+
+                if !(is_plain_call
+                    || is_return_ann
+                    || is_type_ann
+                    || is_generic_arg
+                    || is_isinstance_arg)
+                {
+                    return true;
+                }
+            }
+            i = after_idx;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Conservative allowlist check for whether a Python module could bind or shadow builtin `bool`
+/// anywhere, including inside f/t-string interpolations (only run lazily when a file mentions both
+/// `bool` and `get_plugin`/`getplugin`).
+fn content_potentially_shadows_bool(logical_lines: &[(usize, String)]) -> bool {
+    for (_indent, raw_stmt) in logical_lines {
+        let stmt = raw_stmt.trim();
+        if stmt.is_empty() || stmt.starts_with('#') {
+            continue;
+        }
+        let inline_body = extract_header_inline_suite(stmt).unwrap_or(stmt);
+        let mut all_safe_from_builtins = true;
+        let parts = split_top_level_semicolons(inline_body);
+        for raw_part in &parts {
+            let part = raw_part.trim();
+            if let Some((dots, mod_name, items)) = parse_from_import_stmt(part) {
+                match items {
+                    ParsedFromImportItems::Wildcard => return true,
+                    ParsedFromImportItems::Named(pairs) => {
+                        if pairs.iter().any(|(orig, alias)| {
+                            alias == "bool"
+                                && !(dots == 0 && mod_name == "builtins" && orig == "bool")
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                all_safe_from_builtins = false;
+            }
+        }
+        if !stmt.contains("bool") {
+            continue;
+        }
+        if all_safe_from_builtins && inline_body.len() == stmt.len() {
+            continue;
+        }
+        if let Some(segs) = split_executable_code_with_fstrings(stmt) {
+            if segs
+                .iter()
+                .any(|seg| plain_seg_potentially_shadows_bool(seg))
+            {
+                return true;
+            }
+        } else if plain_seg_potentially_shadows_bool(stmt) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` only when `<recv>.pluginmanager.get_plugin(...)` (or `getplugin(...)`) is used
+/// strictly as a pure boolean presence or `None`-identity check so the returned plugin object
+/// cannot be mutated, subscripted, called, bound, returned, or passed to an unverified callee.
+fn is_pure_presence_plugin_getter_call(
+    code: &str,
+    pm_ident_start: usize,
+    open_idx: usize,
+    allow_bool_wrapper: bool,
+) -> bool {
+    let Some(close_idx) = find_matching_paren_strict(code, open_idx) else {
+        return false;
+    };
+    let mut expr_start = pm_ident_start;
+    loop {
+        let before_ws = code[..expr_start].trim_end();
+        let Some(before_dot) = before_ws.strip_suffix('.') else {
+            break;
+        };
+        let before_ident = before_dot.trim_end();
+        let ident_start = before_ident
+            .char_indices()
+            .rev()
+            .take_while(|&(_, ch)| is_py_ident_char(ch))
+            .last()
+            .map(|(idx, _)| idx);
+        let Some(start) = ident_start else {
+            return false;
+        };
+        expr_start = start;
+    }
+
+    // Strip tightly matching grouping parentheses `((...))`, stopping before any call `fn(...)`.
+    let mut left = expr_start;
+    let mut right = close_idx + 1;
+    loop {
+        let l_trim = code[..left].trim_end();
+        let r_trim = skip_ws_and_comments_forward(&code[right..], true);
+        if l_trim.ends_with('(') && r_trim.starts_with(')') {
+            let before_paren = &l_trim[..l_trim.len() - 1];
+            if trailing_ident_is_call_callee(before_paren) {
+                break;
+            }
+            left = l_trim.len() - 1;
+            right = code.len() - r_trim.len() + 1;
+        } else {
+            break;
+        }
+    }
+
+    let (stmt_start, outer_depth) = find_stmt_start_and_depth_before(code, left);
+    let in_delims = outer_depth > 0;
+    let before = code[..left].trim_end();
+    let after = skip_ws_and_comments_forward(&code[right..], in_delims);
+
+    // Any chained postfix access/call/subscript immediately escapes or mutates the plugin object.
+    if after.starts_with(['.', '[', '(']) {
+        return false;
+    }
+
+    // Form A: `<call> is None` / `<call> is not None`.
+    if let Some(after_is) = starts_with_py_keyword(after, "is") {
+        let r = skip_ws_and_comments_forward(after_is, in_delims);
+        let after_none = if let Some(after_not) = starts_with_py_keyword(r, "not") {
+            starts_with_py_keyword(skip_ws_and_comments_forward(after_not, in_delims), "None")
+        } else {
+            starts_with_py_keyword(r, "None")
+        };
+        if let Some(tail) = after_none
+            && is_clean_bool_expr_end(skip_ws_and_comments_forward(tail, in_delims), in_delims)
+            && is_clean_before_identity_cmp(before)
+        {
+            return true;
+        }
+    }
+
+    // Form B: `None is <call>` / `None is not <call>`.
+    if is_clean_bool_expr_end(after, in_delims) {
+        let before_is = if let Some(b_not) = ends_with_py_keyword(before, "not") {
+            ends_with_py_keyword(b_not.trim_end(), "is")
+        } else {
+            ends_with_py_keyword(before, "is")
+        };
+        if let Some(b_none) = before_is.and_then(|s| ends_with_py_keyword(s.trim_end(), "None"))
+            && is_clean_before_identity_cmp(b_none.trim_end())
+        {
+            return true;
+        }
+    }
+
+    // Form C: unshadowed `bool(<call>)`.
+    if allow_bool_wrapper
+        && before.ends_with('(')
+        && after.starts_with(')')
+        && ends_with_py_keyword(before[..before.len() - 1].trim_end(), "bool").is_some()
+    {
+        return true;
+    }
+
+    // Form D: unary `not <call>` (cannot be shadowed; always yields `bool`).
+    if is_clean_bool_expr_end(after, in_delims)
+        && let Some(before_not) = ends_with_py_keyword(before, "not")
+        && ends_with_py_keyword(before_not.trim_end(), "is").is_none()
+    {
+        return true;
+    }
+
+    // Form E: bare boolean condition of `if` / `elif` / `assert` with only pure grouping parens.
+    let stmt_prefix = &code[stmt_start..left];
+    let trimmed_prefix = stmt_prefix.trim_start();
+    let (kw_len, is_assert) = if starts_with_py_keyword(trimmed_prefix, "if").is_some() {
+        (2usize, false)
+    } else if starts_with_py_keyword(trimmed_prefix, "elif").is_some() {
+        (4usize, false)
+    } else if starts_with_py_keyword(trimmed_prefix, "assert").is_some() {
+        (6usize, true)
+    } else {
+        return false;
+    };
+    let cond_start = left - trimmed_prefix.len() + kw_len;
+    let mut open_stack: Vec<(u8, usize, bool)> = Vec::new();
+    let bytes = code.as_bytes();
+    let mut quote: Option<(u8, bool)> = None;
+    let mut escape = false;
+    let mut i = cond_start;
+    while i < left {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if triple {
+                if i + 2 < left && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < left && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < left {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let triple = i + 2 < left && bytes[i + 1] == b && bytes[i + 2] == b;
+            quote = Some((b, triple));
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        match b {
+            b'(' => {
+                let is_call = trailing_ident_is_call_callee(&code[cond_start..i]);
+                open_stack.push((b'(', i, is_call));
+            }
+            b'[' | b'{' => open_stack.push((b, i, true)),
+            b')' | b']' | b'}' => {
+                open_stack.pop();
+            }
+            b':' => {
+                if i + 1 < left && bytes[i + 1] == b'=' {
+                    if open_stack.is_empty() {
+                        return false;
+                    }
+                    if let Some(top) = open_stack.last_mut() {
+                        top.2 = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if open_stack.is_empty() {
+                    return false;
+                }
+            }
+            b';' | b',' => {
+                if open_stack.is_empty() {
+                    return false;
+                }
+                if let Some(top) = open_stack.last_mut() {
+                    top.2 = true;
+                }
+            }
+            b'=' => {
+                let prev = i.checked_sub(1).and_then(|k| bytes.get(k)).copied();
+                let next = bytes.get(i + 1).copied();
+                let is_cmp =
+                    next == Some(b'=') || matches!(prev, Some(b'=' | b'!' | b'<' | b'>' | b':'));
+                if !is_cmp && open_stack.is_empty() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if open_stack
+        .iter()
+        .any(|&(delim, _, tainted)| delim != b'(' || tainted)
+    {
+        return false;
+    }
+    let before_grouping = before.trim_end_matches(['(', ' ', '\t', '\r', '\n']);
+    let valid_connector_before = ["if", "elif", "assert", "and", "or", "not"]
+        .iter()
+        .any(|kw| ends_with_py_keyword(before_grouping, kw).is_some());
+    if !valid_connector_before {
+        return false;
+    }
+    let is_valid_cond_after = |tail: &str, inside: bool| -> bool {
+        if is_assert {
+            tail.starts_with([',', ';'])
+                || (!inside && (tail.is_empty() || tail.starts_with(['#', '\n', '\r'])))
+                || starts_with_py_keyword(tail, "and").is_some()
+                || starts_with_py_keyword(tail, "or").is_some()
+        } else {
+            tail.starts_with(':')
+                || starts_with_py_keyword(tail, "and").is_some()
+                || starts_with_py_keyword(tail, "or").is_some()
+        }
+    };
+    let mut after_grouping = after;
+    let mut closed = 0usize;
+    while closed < open_stack.len() && after_grouping.starts_with(')') {
+        closed += 1;
+        let rem_inside = closed < open_stack.len();
+        after_grouping = skip_ws_and_comments_forward(&after_grouping[1..], rem_inside);
+    }
+    if !is_valid_cond_after(after_grouping, closed < open_stack.len()) {
+        return false;
+    }
+    // Also ensure none of the enclosing grouping `(...)` ends with postfix `.`/`[`/`(` or `==`
+    // (e.g. `if (config.pluginmanager.get_plugin(__file__) or fallback).resource:`), skipping `#`
+    // comments across parenthesized lines and `\` continuations.
+    for (idx, &(_, paren_idx, _)) in open_stack.iter().enumerate() {
+        let Some(p_close) = find_matching_paren_strict(code, paren_idx) else {
+            return false;
+        };
+        let p_inside = idx > 0;
+        let p_after = skip_ws_and_comments_forward(&code[p_close + 1..], p_inside);
+        if !(p_after.starts_with(')') || is_valid_cond_after(p_after, p_inside)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_safe_pluginmanager_readonly_call(
+    code: &str,
+    pm_ident_start: usize,
+    after_dot: &str,
+    allow_bool_wrapper: bool,
+) -> bool {
+    let is_scalar_readonly = [
+        "has_plugin",
+        "hasplugin",
+        "is_blocked",
+        "is_registered",
+        "get_canonical_name",
+        "get_name",
+    ]
+    .iter()
+    .any(|m| {
+        after_dot
+            .strip_prefix(m)
+            .is_some_and(|r| r.trim_start().starts_with('('))
+    });
+    if is_scalar_readonly {
+        return true;
+    }
+    for getter in ["get_plugin", "getplugin"] {
+        if let Some(rest) = after_dot
+            .strip_prefix(getter)
+            .map(str::trim_start)
+            .filter(|r| r.starts_with('('))
+        {
+            let open_idx = code.len() - rest.len();
+            return is_pure_presence_plugin_getter_call(
+                code,
+                pm_ident_start,
+                open_idx,
+                allow_bool_wrapper,
+            );
+        }
+    }
+    false
+}
+
 fn contains_non_readonly_pluginmanager_access(code: &str) -> bool {
+    contains_non_readonly_pluginmanager_access_with_bool(code, false)
+}
+
+fn contains_non_readonly_pluginmanager_access_with_bool(
+    code: &str,
+    allow_bool_wrapper: bool,
+) -> bool {
     if !code.contains("pluginmanager") {
         return false;
     }
     if let Some(segs) = split_executable_code_with_fstrings(code) {
         return segs
             .iter()
-            .any(|seg| contains_non_readonly_pluginmanager_access_plain(seg));
+            .any(|seg| contains_non_readonly_pluginmanager_access_plain(seg, allow_bool_wrapper));
     }
-    contains_non_readonly_pluginmanager_access_plain(code)
+    contains_non_readonly_pluginmanager_access_plain(code, allow_bool_wrapper)
 }
 
-fn contains_non_readonly_pluginmanager_access_plain(code: &str) -> bool {
+fn contains_non_readonly_pluginmanager_access_plain(code: &str, allow_bool_wrapper: bool) -> bool {
+    if !code.contains("pluginmanager") {
+        return false;
+    }
+    let stripped = strip_py_comments_outside_strings(code);
+    let code = stripped.as_ref();
     if !code.contains("pluginmanager") {
         return false;
     }
@@ -7999,18 +8821,10 @@ fn contains_non_readonly_pluginmanager_access_plain(code: &str) -> bool {
                 || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
             if before_ok && after_ok {
                 let trimmed = code[after_idx..].trim_start();
-                let is_readonly_method = [
-                    ".has_plugin(",
-                    ".hasplugin(",
-                    ".get_plugin(",
-                    ".getplugin(",
-                    ".is_blocked(",
-                    ".get_plugins(",
-                    ".list_name_plugin(",
-                ]
-                .iter()
-                .any(|m| trimmed.starts_with(m));
-                if !is_readonly_method {
+                let Some(after_dot) = trimmed.strip_prefix('.').map(str::trim_start) else {
+                    return true;
+                };
+                if !is_safe_pluginmanager_readonly_call(code, i, after_dot, allow_bool_wrapper) {
                     return true;
                 }
             }
@@ -8091,27 +8905,42 @@ fn is_non_conftest_pluginmanager_register_call(code: &str, open_idx: usize) -> b
 }
 
 /// Return `true` if `code` accesses `pluginmanager` in a way that could register a `conftest.py`
-/// plugin (binding fixtures to a `Package` collector node) or references `_fixturemanager` /
-/// `parsefactories` directly outside strings and comments.
-fn contains_conftest_pluginmanager_access(code: &str) -> bool {
+/// plugin (binding fixtures to a `Package` collector node), escape/mutate a returned plugin object,
+/// or reference `_fixturemanager` / `parsefactories` / `get_hookimpls` / `_hookimpls` directly
+/// outside strings and comments.
+fn contains_conftest_pluginmanager_access(code: &str, allow_bool_wrapper: bool) -> bool {
     if !code.contains("pluginmanager")
         && !code.contains("_fixturemanager")
         && !code.contains("parsefactories")
+        && !code.contains("get_hookimpls")
+        && !code.contains("_hookimpls")
     {
         return false;
     }
     if let Some(segs) = split_executable_code_with_fstrings(code) {
         return segs
             .iter()
-            .any(|seg| contains_conftest_pluginmanager_access_plain(seg));
+            .any(|seg| contains_conftest_pluginmanager_access_plain(seg, allow_bool_wrapper));
     }
-    contains_conftest_pluginmanager_access_plain(code)
+    contains_conftest_pluginmanager_access_plain(code, allow_bool_wrapper)
 }
 
-fn contains_conftest_pluginmanager_access_plain(code: &str) -> bool {
+fn contains_conftest_pluginmanager_access_plain(code: &str, allow_bool_wrapper: bool) -> bool {
     if !code.contains("pluginmanager")
         && !code.contains("_fixturemanager")
         && !code.contains("parsefactories")
+        && !code.contains("get_hookimpls")
+        && !code.contains("_hookimpls")
+    {
+        return false;
+    }
+    let stripped = strip_py_comments_outside_strings(code);
+    let code = stripped.as_ref();
+    if !code.contains("pluginmanager")
+        && !code.contains("_fixturemanager")
+        && !code.contains("parsefactories")
+        && !code.contains("get_hookimpls")
+        && !code.contains("_hookimpls")
     {
         return false;
     }
@@ -8161,7 +8990,12 @@ fn contains_conftest_pluginmanager_access_plain(code: &str) -> bool {
         }
         let before_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
         if before_ok {
-            for direct in [b"_fixturemanager".as_slice(), b"parsefactories".as_slice()] {
+            for direct in [
+                b"_fixturemanager".as_slice(),
+                b"parsefactories".as_slice(),
+                b"get_hookimpls".as_slice(),
+                b"_hookimpls".as_slice(),
+            ] {
                 if bytes[i..].starts_with(direct) {
                     let after_idx = i + direct.len();
                     let after_ok = after_idx >= bytes.len()
@@ -8181,22 +9015,8 @@ fn contains_conftest_pluginmanager_access_plain(code: &str) -> bool {
                     let Some(after_dot) = trimmed.strip_prefix('.').map(str::trim_start) else {
                         return true;
                     };
-                    let is_readonly_method = [
-                        "has_plugin",
-                        "hasplugin",
-                        "get_plugin",
-                        "getplugin",
-                        "is_blocked",
-                        "get_plugins",
-                        "list_name_plugin",
-                    ]
-                    .iter()
-                    .any(|m| {
-                        after_dot
-                            .strip_prefix(m)
-                            .is_some_and(|r| r.trim_start().starts_with('('))
-                    });
-                    if !is_readonly_method {
+                    if !is_safe_pluginmanager_readonly_call(code, i, after_dot, allow_bool_wrapper)
+                    {
                         let is_safe_register = after_dot
                             .strip_prefix("register")
                             .map(str::trim_start)
@@ -8233,6 +9053,8 @@ fn contains_dynamic_namespace_mutation_plain(
         || contains_py_call_outside_strings(code, "eval")
         || contains_py_call_outside_strings(code, "__import__")
         || contains_token_outside_strings(code, ".__dict__[")
+        || contains_token_outside_strings(code, ".__globals__")
+        || contains_token_outside_strings(code, ".__builtins__")
         || contains_py_call_outside_strings(code, "__dict__.update")
         || contains_py_call_outside_strings(code, "__dict__.setdefault")
     {
@@ -8841,6 +9663,13 @@ fn record_local_symbol_expr_facts_from_segments(
             || contains_py_call_outside_strings(seg, "_getframe")
             || contains_token_outside_strings(seg, ".f_globals")
             || contains_token_outside_strings(seg, ".f_locals")
+            || contains_token_outside_strings(seg, ".__globals__")
+            || contains_token_outside_strings(seg, ".__builtins__")
+            || contains_token_outside_strings(seg, ".modules.values(")
+            || contains_token_outside_strings(seg, ".modules.items(")
+            || contains_token_outside_strings(seg, ".modules.pop(")
+            || contains_token_outside_strings(seg, ".modules.setdefault(")
+            || contains_token_outside_strings(seg, ".modules.update(")
             || walrus_assigns_mutating_builtin(seg)
         {
             facts.has_namespace_mutation = true;
@@ -10188,8 +11017,9 @@ fn site_plugin_expr_has_unverified_call(
                                 | "pluginmanager.get_plugin"
                                 | "pluginmanager.getplugin"
                                 | "pluginmanager.is_blocked"
-                                | "pluginmanager.get_plugins"
-                                | "pluginmanager.list_name_plugin"
+                                | "pluginmanager.is_registered"
+                                | "pluginmanager.get_canonical_name"
+                                | "pluginmanager.get_name"
                         )
                 }
                 "pytest_addoption" => {
@@ -10632,6 +11462,9 @@ fn scan_module_level_fixture_bindings(
     let mut pending_decorator_indent: Option<usize> = None;
     let mut pending_decorators: Vec<String> = Vec::new();
     let track_local_helpers = strict_conftest_mode && !site_plugin_mode && track_helpers_requested;
+    let allow_bool_pm_getter = !(content.contains("bool")
+        && (content.contains("get_plugin") || content.contains("getplugin"))
+        && content_potentially_shadows_bool(&logical_lines));
 
     for (indent, stmt) in logical_lines {
         let code = stmt.trim();
@@ -10660,13 +11493,15 @@ fn scan_module_level_fixture_bindings(
         // `config.pluginmanager` into a helper variable) can appear inside `pytest_configure`
         // or any helper/hook body, so detect it everywhere outside `if TYPE_CHECKING:`.
         if contains_pluginmanager_register(code)
-            || contains_non_readonly_pluginmanager_access(code)
+            || contains_non_readonly_pluginmanager_access_with_bool(code, allow_bool_pm_getter)
             || (site_plugin_mode && site_plugin_config_mutation_is_dynamic(code))
         {
             summary.dynamic_module_scope = true;
             summary.has_unresolved_wildcard_or_plugin = true;
         }
-        if strict_conftest_mode && contains_conftest_pluginmanager_access(code) {
+        if strict_conftest_mode
+            && contains_conftest_pluginmanager_access(code, allow_bool_pm_getter)
+        {
             summary.has_unresolved_package_fixture = true;
             summary.has_conftest_plugin_registration = true;
         }
@@ -11014,7 +11849,7 @@ fn scan_module_level_fixture_bindings(
                 ) {
                     summary.has_unresolved_package_fixture = true;
                 }
-                if contains_conftest_pluginmanager_access(part) {
+                if contains_conftest_pluginmanager_access(part, allow_bool_pm_getter) {
                     summary.has_unresolved_package_fixture = true;
                     summary.has_conftest_plugin_registration = true;
                 }
@@ -21855,5 +22690,50 @@ mod tests {
         .expect("discover with PYTHONPATH");
         let found: Vec<String> = files.into_iter().map(|f| f.rel_path).collect();
         assert_eq!(found, vec!["src/pkg/test_mod.py"]);
+    }
+
+    #[test]
+    fn raw_multiline_comment_plugin_getter_continuations_fail_closed() {
+        let unsafe_cases = [
+            "_ = (\n    not config.pluginmanager.get_plugin(__file__)  # c\n    .install()\n)\n",
+            "_ = (\n    None is not config.pluginmanager.get_plugin(__file__)  # c\n    .install()\n)\n",
+            "_ = (\n    config.pluginmanager.get_plugin(__file__) is not None  # c\n    == evil\n)\n",
+            "assert (\n    config.pluginmanager.get_plugin(__file__)  # c\n    .install()\n)\n",
+            "if (\n    (\n        config.pluginmanager.get_plugin(__file__) or fallback\n    )  # c\n    .install()\n):\n    pass\n",
+            "not config.pluginmanager.get_plugin(__file__) \\\n    .install()\n",
+            "config.pluginmanager.get_plugin(__file__) is not None \\\n    == evil\n",
+            "p = (\n    # not\n    config.pluginmanager.get_plugin(__file__)\n)\n",
+            "p = (\n    # None is not\n    config.pluginmanager.get_plugin(__file__)\n)\n",
+            "p = (\n    # bool(\n    config.pluginmanager.get_plugin(__file__)\n)\n",
+            "ok = (\n    evil ==  # =\n    config.pluginmanager.get_plugin(__file__) is not None\n)\n",
+            "p = (x :=  # (\n    config.pluginmanager.get_plugin(__file__)\n) is not None\n",
+        ];
+        for src in unsafe_cases {
+            assert!(
+                contains_non_readonly_pluginmanager_access(src),
+                "raw multi-line comment/continuation must fail closed:\n{src}"
+            );
+            assert!(
+                contains_conftest_pluginmanager_access(src, true),
+                "conftest scanner must fail closed:\n{src}"
+            );
+        }
+
+        let safe_cases = [
+            "missing = not config.pluginmanager.get_plugin('cov')  # check cov\nnext_line = 1\n",
+            "missing = (\n    not config.pluginmanager.get_plugin('cov')  # check cov\n)\n",
+            "if (\n    config.pluginmanager.get_plugin('cov')  # check cov\n):\n    pass\n",
+            "ok = (\n    config.pluginmanager.get_plugin('cov') is  # c\n    not None  # c\n)\n",
+        ];
+        for src in safe_cases {
+            assert!(
+                !contains_non_readonly_pluginmanager_access(src),
+                "benign presence check with comment must stay read-only:\n{src}"
+            );
+            assert!(
+                !contains_conftest_pluginmanager_access(src, true),
+                "benign presence check must stay parallel:\n{src}"
+            );
+        }
     }
 }
