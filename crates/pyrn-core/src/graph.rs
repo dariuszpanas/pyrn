@@ -6207,7 +6207,9 @@ impl DependencyGraph {
             let Some(parsed) = parsed_opt else {
                 continue;
             };
-            let is_asset_exec = parsed.uses_dynamic_file_exec || parsed.parse_fallback;
+            let is_asset_exec = parsed.uses_dynamic_file_exec
+                || parsed.uses_unresolvable_asset_io
+                || parsed.parse_fallback;
             if !parsed.uses_unresolvable_dynamic_import && !is_asset_exec {
                 continue;
             }
@@ -6296,6 +6298,8 @@ impl DependencyGraph {
                     reasons.push("parse_fallback".to_string());
                 } else if parsed.uses_dynamic_file_exec {
                     reasons.push("dynamic_file_exec".to_string());
+                } else if parsed.uses_unresolvable_asset_io {
+                    reasons.push("unresolvable_asset_io".to_string());
                 } else {
                     reasons.push("dynamic_import".to_string());
                 }

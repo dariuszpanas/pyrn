@@ -3392,6 +3392,7 @@ fn parsed_file_top_level_uses_checkout_location(
         || p.uses_source_introspection
         || p.uses_unresolved_namespace
         || p.uses_dynamic_file_exec
+        || p.uses_unresolvable_asset_io
         || p.uses_unresolvable_dynamic_import
     {
         return true;

@@ -2094,3 +2094,535 @@ fn call_based_and_indirect_mutations_disqualify_builtins_and_getattr_system() {
         );
     }
 }
+
+#[test]
+fn reflected_file_and_asset_readers_track_literal_paths_and_fail_closed_when_dynamic() {
+    // 1. Direct literal-path reflected readers (`getattr(io, "open")("VERSION").read()`, etc.)
+    //    MUST extract exact asset edges onto extensionless `VERSION` (selecting the reader on
+    //    edit & deletion even when another test directly opens `VERSION` so unmapped-file fallback
+    //    does NOT fire!), without setting `uses_unresolvable_asset_io` or fanning out onto an
+    //    unrelated asset `OTHER_ASSET`.
+    let literal_cases: &[(&str, &str)] = &[
+        (
+            "getattr_io_open",
+            "import io\ndef test_r():\n    assert getattr(io, 'open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "getattr_io_open_kwarg",
+            "import io\ndef test_r():\n    assert getattr(io, 'open')(file='VERSION', mode='r').read() == '1'\n",
+        ),
+        (
+            "builtins_getattr_io_open",
+            "import builtins, io\ndef test_r():\n    assert builtins.getattr(io, 'open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "aliased_io_getattr_open",
+            "import io as my_io\ndef test_r():\n    assert getattr(my_io, 'open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "local_io_alias_getattr_open",
+            "import io\ndef test_r():\n    m = io\n    assert getattr(m, 'open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "getattr_builtins_open",
+            "import builtins\ndef test_r():\n    assert getattr(builtins, 'open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "direct_builtins_open",
+            "import builtins\ndef test_r():\n    assert builtins.open('VERSION').read() == '1'\n",
+        ),
+        (
+            "getattr_os_open",
+            "import os\ndef test_r():\n    assert getattr(os, 'open')('VERSION', 0) >= 0\n",
+        ),
+        (
+            "getattr_codecs_open",
+            "import codecs\ndef test_r():\n    assert getattr(codecs, 'open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "getattr_pathlib_path",
+            "import pathlib\ndef test_r():\n    assert getattr(pathlib, 'Path')('VERSION').read_text() == '1'\n",
+        ),
+        (
+            "getattr_path_read_text",
+            "from pathlib import Path\ndef test_r():\n    assert getattr(Path('VERSION'), 'read_text')() == '1'\n",
+        ),
+        (
+            "getattr_path_open_zero_arg",
+            "from pathlib import Path\ndef test_r():\n    assert getattr(Path('VERSION'), 'open')().read() == '1'\n",
+        ),
+        (
+            "getattr_os_path_join_literal",
+            "import os\ndef test_r():\n    assert getattr(os.path, 'join')('VERSION') == 'VERSION'\n",
+        ),
+        (
+            "globals_open_literal",
+            "from io import open\ndef test_r():\n    assert globals()['open']('VERSION').read() == '1'\n",
+        ),
+        (
+            "aliased_from_io_open",
+            "from io import open as rd\ndef test_r():\n    assert rd('VERSION').read() == '1'\n",
+        ),
+        (
+            "getattr_path_open_mode_arg",
+            "from pathlib import Path\ndef test_r():\n    assert getattr(Path('VERSION'), 'open')('r').read() == '1'\n",
+        ),
+        (
+            "getattr_path_open_mode_kwargs",
+            "from pathlib import Path\ndef test_r():\n    assert getattr(Path('VERSION'), 'open')(mode='r', encoding='utf-8').read() == '1'\n",
+        ),
+        (
+            "getattr_div_path_open_mode_arg",
+            "from pathlib import Path\nROOT = Path('.')\ndef test_r():\n    assert getattr(ROOT / 'VERSION', 'open')('r').read() == '1'\n",
+        ),
+        (
+            "getattr_c_stdlib_io_open",
+            "import _io\ndef test_r():\n    assert getattr(_io, 'open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "getattr_c_stdlib_posix_open",
+            "import posix\ndef test_r():\n    assert getattr(posix, 'open')('VERSION', 0) >= 0\n",
+        ),
+        (
+            "getattr_c_stdlib_nt_open",
+            "import nt\ndef test_r():\n    assert getattr(nt, 'open')('VERSION', 0) >= 0\n",
+        ),
+        (
+            "getattr_c_stdlib_codecs_open",
+            "import _codecs\ndef test_r():\n    assert getattr(_codecs, 'open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "getattr_importlib_resources_read_text",
+            "import importlib.resources\ndef test_r():\n    assert importlib.resources.read_text and getattr(importlib.resources, 'read_text')('pkg', 'VERSION') == '1'\n",
+        ),
+        (
+            "getattr_importlib_resources_open_text",
+            "from importlib import resources\ndef test_r():\n    assert getattr(resources, 'open_text')('pkg', 'VERSION').read() == '1'\n",
+        ),
+        (
+            "walrus_io_open_immediate",
+            "import io\ndef test_r():\n    assert (f := io.open)('VERSION').read() == '1'\n",
+        ),
+        (
+            "walrus_io_open_deferred",
+            "import io\ndef test_r():\n    if (f := io.open):\n        assert f('VERSION').read() == '1'\n",
+        ),
+    ];
+
+    for (label, reader_src) in literal_cases {
+        let mut base = InMemoryTree::default();
+        base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        base.insert("VERSION", b"1\n".to_vec());
+        base.insert("OTHER_ASSET", b"a\n".to_vec());
+        base.insert(
+            "tests/test_direct_version.py",
+            b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+        );
+        base.insert(
+            "tests/test_direct_other.py",
+            b"def test_do():\n    assert open('OTHER_ASSET').read() == 'a\\n'\n".to_vec(),
+        );
+        base.insert("tests/test_reader.py", reader_src.as_bytes().to_vec());
+
+        let g = pyrn_core::DependencyGraph::build(
+            &base,
+            None,
+            pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&base)),
+        );
+        assert!(
+            !g.py_files["tests/test_reader.py"].uses_unresolvable_asset_io,
+            "literal case {label} should resolve exact path without uses_unresolvable_asset_io, got {:?}",
+            g.py_files["tests/test_reader.py"].dynamic_import_reasons
+        );
+        assert!(
+            !g.py_files["tests/test_reader.py"].uses_dynamic_file_exec,
+            "literal case {label} must not set uses_dynamic_file_exec"
+        );
+
+        // Editing `VERSION` selects both `test_direct_version` and `test_reader` (StrictImpacted).
+        let mut edit_ver = base.clone();
+        edit_ver.insert("VERSION", b"2\n".to_vec());
+        let p_ver = plan(&base, &edit_ver, ConfidenceTier::StrictImpacted, None);
+        assert_eq!(p_ver.impact.effective_tier, ConfidenceTier::StrictImpacted);
+        assert_eq!(
+            p_ver.selected_files,
+            ["tests/test_direct_version.py", "tests/test_reader.py"],
+            "literal case {label} must be selected when VERSION changes"
+        );
+
+        // Deleting `VERSION` also selects `test_reader`.
+        let mut del_ver = base.clone();
+        del_ver.remove("VERSION");
+        let p_del = plan(&base, &del_ver, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            p_del
+                .selected_files
+                .iter()
+                .any(|f| f == "tests/test_reader.py"),
+            "literal case {label} must be selected when VERSION is deleted, got {:?}",
+            p_del.selected_files
+        );
+
+        // Editing unrelated `OTHER_ASSET` selects ONLY `test_direct_other`.
+        let mut edit_other = base.clone();
+        edit_other.insert("OTHER_ASSET", b"b\n".to_vec());
+        let p_other = plan(&base, &edit_other, ConfidenceTier::StrictImpacted, None);
+        assert_eq!(
+            p_other.selected_files,
+            ["tests/test_direct_other.py"],
+            "literal case {label} must NOT fan out onto unrelated OTHER_ASSET"
+        );
+    }
+
+    // 2. Unresolvable reflected I/O (escaped `f = getattr(io, "open")`, dynamic key
+    //    `getattr(io, k)`, dynamic path `getattr(io, "open")(var)`, starred/kwargs unpack,
+    //    `vars(io)`, `io.__dict__`, `io.__getattribute__`, `object.__getattribute__(io, ...)`,
+    //    `attrgetter("open")`, `attrgetter(k)(io)`, `__builtins__`, opaque `getattr(get_io(), k)(...)`,
+    //    or escaped `globals()["open"]`) MUST retain conservative off-closure asset invalidation
+    //    without marking `.py` asset literals as executed Python imports, and MUST honor
+    //    `exempt_dynamic_imports`.
+    let dynamic_cases: &[(&str, &str)] = &[
+        (
+            "escaped_getattr_io_open",
+            "import io\ndef test_r():\n    f = getattr(io, 'open')\n    assert f('VERSION').read() == '1'\n",
+        ),
+        (
+            "escaped_getattr_builtins_open",
+            "import builtins\ndef test_r():\n    f = getattr(builtins, 'open')\n    assert f('VERSION').read() == '1'\n",
+        ),
+        (
+            "escaped_getattr_os_open",
+            "import os\ndef test_r():\n    f = getattr(os, 'open')\n    assert f('VERSION', 0) >= 0\n",
+        ),
+        (
+            "escaped_getattr_codecs_open",
+            "import codecs\ndef test_r():\n    f = getattr(codecs, 'open')\n    assert f('VERSION').read() == '1'\n",
+        ),
+        (
+            "escaped_getattr_unknown_open",
+            "def read_with(mod):\n    f = getattr(mod, 'open')\n    return f('VERSION').read()\ndef test_r():\n    assert callable(read_with)\n",
+        ),
+        (
+            "dynamic_attr_on_io",
+            "import io\ndef test_r():\n    k = 'op' + 'en'\n    assert getattr(io, k)('VERSION').read() == '1'\n",
+        ),
+        (
+            "dynamic_attr_on_local_io_alias",
+            "import io\ndef test_r():\n    m = io\n    k = 'op' + 'en'\n    assert getattr(m, k)('VERSION').read() == '1'\n",
+        ),
+        (
+            "dynamic_path_arg_in_getattr_io_open",
+            "import io\ndef test_r():\n    p = 'VER' + 'SION'\n    assert getattr(io, 'open')(p).read() == '1'\n",
+        ),
+        (
+            "starred_path_arg_in_getattr_io_open",
+            "import io\ndef test_r():\n    args = ('VERSION',)\n    assert getattr(io, 'open')(*args).read() == '1'\n",
+        ),
+        (
+            "kwargs_unpack_in_getattr_io_open",
+            "import io\ndef test_r():\n    kw = {'file': 'VERSION'}\n    assert getattr(io, 'open')(**kw).read() == '1'\n",
+        ),
+        (
+            "vars_io_open",
+            "import io\ndef test_r():\n    assert vars(io)['open']('VERSION').read() == '1'\n",
+        ),
+        (
+            "io_dunder_dict_open",
+            "import io\ndef test_r():\n    assert io.__dict__['open']('VERSION').read() == '1'\n",
+        ),
+        (
+            "io_getattribute_open",
+            "import io\ndef test_r():\n    assert io.__getattribute__('open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "object_getattribute_io",
+            "import io\ndef test_r():\n    assert object.__getattribute__(io, 'open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "attrgetter_open",
+            "import io, operator\ndef test_r():\n    assert operator.attrgetter('open')(io)('VERSION').read() == '1'\n",
+        ),
+        (
+            "attrgetter_dynamic_io",
+            "import io, operator\ndef test_r():\n    k = 'op' + 'en'\n    assert operator.attrgetter(k)(io)('VERSION').read() == '1'\n",
+        ),
+        (
+            "dunder_builtins_open",
+            "def test_r():\n    assert __builtins__['open']('VERSION').read() == '1'\n",
+        ),
+        (
+            "opaque_receiver_dynamic_getattr_call",
+            "def get_mod():\n    return None\ndef test_r(k='open'):\n    assert getattr(get_mod(), k)('VERSION').read() == '1'\n",
+        ),
+        (
+            "escaped_globals_open",
+            "from io import open\ndef test_r():\n    f = globals()['open']\n    assert f('VERSION').read() == '1'\n",
+        ),
+        (
+            "dynamic_path_in_globals_open",
+            "from io import open\ndef test_r():\n    p = 'VER' + 'SION'\n    assert globals()['open'](p).read() == '1'\n",
+        ),
+        (
+            "sys_modules_subscript_io",
+            "import sys\ndef test_r():\n    assert sys.modules['io'].open('VERSION').read() == '1'\n",
+        ),
+        (
+            "sys_modules_get_io",
+            "import sys\ndef test_r():\n    assert sys.modules.get('io').open('VERSION').read() == '1'\n",
+        ),
+        (
+            "sys_modules_scoped_local_io",
+            "import sys\ndef test_r():\n    m = sys.modules['io']\n    assert m.open('VERSION').read() == '1'\n",
+        ),
+        (
+            "sys_modules_os_path",
+            "import sys\ndef test_r():\n    assert sys.modules['os.path'].exists('VERSION')\n",
+        ),
+        (
+            "sys_modules_builtins",
+            "import sys\ndef test_r():\n    assert sys.modules['builtins'].open('VERSION').read() == '1'\n",
+        ),
+        (
+            "sys_modules_pkgutil",
+            "import sys\ndef test_r():\n    assert sys.modules['pkgutil'].get_data('pkg', 'VERSION')\n",
+        ),
+        (
+            "globals_io_module_open",
+            "import io\ndef test_r():\n    assert globals()['io'].open('VERSION').read() == '1'\n",
+        ),
+        (
+            "locals_aliased_io_module_open",
+            "def test_r():\n    import io as my_io\n    assert locals()['my_io'].open('VERSION').read() == '1'\n",
+        ),
+        (
+            "vars_io_module_open",
+            "import io\ndef test_r():\n    assert vars()['io'].open('VERSION').read() == '1'\n",
+        ),
+        (
+            "globals_pop_io_module_open",
+            "import io\ndef test_r():\n    assert globals().pop('io').open('VERSION').read() == '1'\n",
+        ),
+        (
+            "builtins_globals_io_module_open",
+            "import builtins, io\ndef test_r():\n    assert builtins.globals()['io'].open('VERSION').read() == '1'\n",
+        ),
+        (
+            "getattr_dynamic_path_var_open_mode",
+            "from pathlib import Path\ndef test_r():\n    p = Path('VER' + 'SION')\n    assert getattr(p, 'open')('r').read() == '1'\n",
+        ),
+        (
+            "getattr_dynamic_path_ctor_open_mode",
+            "from pathlib import Path\ndef test_r():\n    assert getattr(Path('VER' + 'SION'), 'open')('r').read() == '1'\n",
+        ),
+        (
+            "locals_shadowed_path_open_mode",
+            "from pathlib import Path\ndef test_r():\n    p = Path('VER' + 'SION')\n    open = p.open\n    assert locals()['open']('r').read() == '1'\n",
+        ),
+        (
+            "operator_methodcaller_open",
+            "import io, operator\ndef test_r():\n    assert operator.methodcaller('open', 'VERSION')(io).read() == '1'\n",
+        ),
+        (
+            "escaped_attrgetter_dynamic_io",
+            "import io, operator\ndef test_r(k='open'):\n    g = operator.attrgetter(k)\n    assert g(io)('VERSION').read() == '1'\n",
+        ),
+        (
+            "chained_escaped_attrgetter_dynamic_io",
+            "import io, operator\ndef test_r(k='open'):\n    ag = operator.attrgetter\n    g = ag(k)\n    h = g\n    assert h(io)('VERSION').read() == '1'\n",
+        ),
+        (
+            "escaped_methodcaller_dynamic_io",
+            "import io, operator\ndef test_r(k='open'):\n    mc = operator.methodcaller(k, 'VERSION')\n    assert mc(io).read() == '1'\n",
+        ),
+        (
+            "inspect_getattr_static_kwarg_io",
+            "import inspect, io\ndef test_r():\n    assert inspect.getattr_static(obj=io, attr='open')('VERSION').read() == '1'\n",
+        ),
+        (
+            "inspect_getmembers_kwarg_io",
+            "import inspect, io\ndef test_r():\n    assert dict(inspect.getmembers(object=io))['open']('VERSION').read() == '1'\n",
+        ),
+        (
+            "dynamic_attr_on_c_stdlib_io",
+            "import _io\ndef test_r(k='open'):\n    assert getattr(_io, k)('VERSION').read() == '1'\n",
+        ),
+        (
+            "dynamic_attr_on_c_stdlib_posix",
+            "import posix\ndef test_r(k='open'):\n    assert getattr(posix, k)('VERSION', 0) >= 0\n",
+        ),
+        (
+            "getattr_os_path_submodule_join",
+            "import os\ndef test_r():\n    assert getattr(os, 'path').join('VERSION') == 'VERSION'\n",
+        ),
+        (
+            "getattr_importlib_resources_submodule",
+            "import importlib\ndef test_r():\n    assert getattr(importlib, 'resources').read_text('pkg', 'VERSION') == '1'\n",
+        ),
+        (
+            "opaque_getattr_read_text_args",
+            "def read_res(r):\n    return getattr(r, 'read_text')('pkg', 'VERSION')\ndef test_r():\n    assert callable(read_res)\n",
+        ),
+        (
+            "escaped_getattr_read_text",
+            "def read_res(r):\n    f = getattr(r, 'read_text')\n    return f('pkg', 'VERSION')\ndef test_r():\n    assert callable(read_res)\n",
+        ),
+        (
+            "opaque_getattr_path_read_text_encoding",
+            "from pathlib import Path\ndef test_r():\n    p = Path('VER' + 'SION')\n    assert getattr(p, 'read_text')('utf-8', 'strict') == '1'\n",
+        ),
+        (
+            "opaque_getattr_open_text_args",
+            "def read_res(r):\n    return getattr(r, 'open_text')('pkg', 'VERSION').read()\ndef test_r():\n    assert callable(read_res)\n",
+        ),
+        (
+            "non_collapsing_path_parent_escape",
+            "import pathlib\ndef test_r():\n    assert getattr(pathlib, 'Path')('a', '..')\n",
+        ),
+        (
+            "non_collapsing_send_from_directory",
+            "import flask\ndef test_r():\n    assert getattr(flask, 'send_from_directory')('a', '..')\n",
+        ),
+    ];
+
+    for (label, reader_src) in dynamic_cases {
+        let mut base = InMemoryTree::default();
+        base.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        base.insert("VERSION", b"1\n".to_vec());
+        base.insert(
+            "tests/test_direct_version.py",
+            b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+        );
+        base.insert("tests/test_reader.py", reader_src.as_bytes().to_vec());
+
+        let g = pyrn_core::DependencyGraph::build(
+            &base,
+            None,
+            pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&base)),
+        );
+        let parsed = &g.py_files["tests/test_reader.py"];
+        assert!(
+            parsed.uses_unresolvable_asset_io,
+            "dynamic case {label} must set uses_unresolvable_asset_io"
+        );
+        assert!(
+            !parsed.uses_dynamic_file_exec,
+            "dynamic case {label} must NOT set uses_dynamic_file_exec (keeps non-exec .py asset isolation)"
+        );
+
+        let mut edit_ver = base.clone();
+        edit_ver.insert("VERSION", b"2\n".to_vec());
+        let p_ver = plan(&base, &edit_ver, ConfidenceTier::StrictImpacted, None);
+        assert_eq!(p_ver.impact.effective_tier, ConfidenceTier::StrictImpacted);
+        assert_eq!(
+            p_ver.selected_files,
+            ["tests/test_direct_version.py", "tests/test_reader.py"],
+            "dynamic case {label} must select reflected reader on VERSION edit"
+        );
+
+        let mut del_ver = base.clone();
+        del_ver.remove("VERSION");
+        let p_del = plan(&base, &del_ver, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            p_del
+                .selected_files
+                .iter()
+                .any(|f| f == "tests/test_reader.py"),
+            "dynamic case {label} must select reflected reader on VERSION delete"
+        );
+    }
+
+    // 3. `exempt_dynamic_imports` opts out `uses_unresolvable_asset_io` cleanly.
+    let mut ex_base = InMemoryTree::default();
+    ex_base.insert(
+        ".pyrn.toml",
+        b"testpaths = [\"tests\"]\nexempt_dynamic_imports = [\"tests/test_reader.py\"]\n".to_vec(),
+    );
+    ex_base.insert("VERSION", b"1\n".to_vec());
+    ex_base.insert(
+        "tests/test_direct_version.py",
+        b"def test_dv():\n    assert open('VERSION').read() == '1\\n'\n".to_vec(),
+    );
+    ex_base.insert(
+        "tests/test_reader.py",
+        b"import io\ndef test_r():\n    f = getattr(io, 'open')\n    assert f('VERSION').read() == '1'\n"
+            .to_vec(),
+    );
+    let mut ex_cand = ex_base.clone();
+    ex_cand.insert("VERSION", b"2\n".to_vec());
+    assert_eq!(
+        plan(&ex_base, &ex_cand, ConfidenceTier::StrictImpacted, None).selected_files,
+        ["tests/test_direct_version.py"]
+    );
+
+    // 4. Verify fake mode string `'r'` is NOT recorded as an asset path on `getattr(p, 'open')('r')`,
+    //    `sys.modules['subprocess']` / `sys.modules['runpy']` set `uses_dynamic_file_exec`,
+    //    `'io' in sys.modules` and `getattr(item, 'path', None)` stay clean, and escaped
+    //    `attrgetter(k)(sys)` / kwarg `getattr_static(obj=sys, ...)` / `globals()['sys']` set
+    //    `uses_unresolvable_dynamic_import`.
+    let t_extra = tree(&[
+        (
+            "tests/test_mode_not_asset.py",
+            "from pathlib import Path\ndef test_m():\n    p = Path('VER' + 'SION')\n    return getattr(p, 'open')('r').read()\n",
+        ),
+        (
+            "tests/test_sys_mod_subprocess.py",
+            "import sys\ndef test_s():\n    return sys.modules['subprocess'].run(['true'])\n",
+        ),
+        (
+            "tests/test_sys_mod_runpy.py",
+            "import sys\ndef test_s():\n    return sys.modules['runpy'].run_path('x.py')\n",
+        ),
+        (
+            "tests/test_sys_mod_membership.py",
+            "import sys\ndef test_m():\n    assert ('io' in sys.modules) and ('subprocess' not in sys.modules or True)\n",
+        ),
+        (
+            "tests/test_item_path_attr.py",
+            "def test_p(item=None):\n    return getattr(item, 'path', None)\n",
+        ),
+        (
+            "tests/test_globals_sys.py",
+            "import sys\ndef test_g():\n    return globals()['sys'].__dict__\n",
+        ),
+        (
+            "tests/test_locals_aliased_sys.py",
+            "def test_g():\n    import sys as s\n    return locals()['s'].__dict__\n",
+        ),
+        (
+            "tests/test_escaped_attrgetter_sys.py",
+            "import operator, sys\ndef test_g(k='modules'):\n    g = operator.attrgetter(k)\n    return g(sys)\n",
+        ),
+        (
+            "tests/test_getattr_static_kwarg_sys.py",
+            "import inspect, sys\ndef test_g():\n    return inspect.getattr_static(obj=sys, attr='modules')\n",
+        ),
+    ]);
+    let g_extra = pyrn_core::DependencyGraph::build(
+        &t_extra,
+        None,
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t_extra)),
+    );
+    let mode_parsed = &g_extra.py_files["tests/test_mode_not_asset.py"];
+    assert!(mode_parsed.uses_unresolvable_asset_io);
+    assert!(mode_parsed.uses_unresolved_namespace);
+    assert!(
+        !mode_parsed.asset_path_refs.iter().any(|p| p == "r"),
+        "mode arg 'r' must not be recorded as a fake asset path, got {:?}",
+        mode_parsed.asset_path_refs
+    );
+    assert!(g_extra.py_files["tests/test_sys_mod_subprocess.py"].uses_dynamic_file_exec);
+    assert!(g_extra.py_files["tests/test_sys_mod_runpy.py"].uses_dynamic_file_exec);
+    assert!(!g_extra.py_files["tests/test_sys_mod_membership.py"].uses_unresolvable_asset_io);
+    assert!(!g_extra.py_files["tests/test_sys_mod_membership.py"].uses_dynamic_file_exec);
+    assert!(!g_extra.py_files["tests/test_item_path_attr.py"].uses_unresolvable_asset_io);
+    assert!(!g_extra.py_files["tests/test_item_path_attr.py"].uses_unresolved_namespace);
+    assert!(g_extra.py_files["tests/test_globals_sys.py"].uses_unresolvable_dynamic_import);
+    assert!(g_extra.py_files["tests/test_globals_sys.py"].uses_unresolved_namespace);
+    assert!(g_extra.py_files["tests/test_locals_aliased_sys.py"].uses_unresolvable_dynamic_import);
+    assert!(
+        g_extra.py_files["tests/test_escaped_attrgetter_sys.py"].uses_unresolvable_dynamic_import
+    );
+    assert!(
+        g_extra.py_files["tests/test_getattr_static_kwarg_sys.py"].uses_unresolvable_dynamic_import
+    );
+}
