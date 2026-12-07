@@ -2034,6 +2034,22 @@ def pytest_configure(config):
             "pm_register_plain_concat_session_plugin",
             "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='my_' 'session_plugin')\n",
         ),
+        (
+            "pm_scalar_readonly_queries",
+            "def pytest_configure(config):\n    if config.pluginmanager.hasplugin('xdist'):\n        pass\n    _ = config.pluginmanager.has_plugin('cov')\n    _ = config.pluginmanager.is_blocked('cov')\n    _ = config.pluginmanager.is_registered(object())\n    _ = config.pluginmanager.get_canonical_name(object())\n    _ = config.pluginmanager.get_name(object())\n",
+        ),
+        (
+            "pm_get_plugin_is_not_none",
+            "def pytest_configure(config):\n    has_cov: bool = config.pluginmanager.get_plugin('cov') is not None\n    if config.pluginmanager.getplugin('xdist') is None:\n        pass\n    if None is not config.pluginmanager.get_plugin('cov'):\n        assert has_cov or True\n",
+        ),
+        (
+            "pm_get_plugin_bool_and_not_and_if",
+            "def pytest_configure(config, flag: bool = False) -> bool:\n    if config.pluginmanager.get_plugin('cov'):\n        pass\n    elif flag and (config.pluginmanager.get_plugin('xdist')):\n        pass\n    missing = not config.pluginmanager.get_plugin('cov')\n    present = bool(config.pluginmanager.get_plugin('cov'))\n    return present or missing\n",
+        ),
+        (
+            "pm_get_plugin_if_cmp_and_fstring_is_none",
+            "import pytest\nfrom builtins import bool\n_K: pytest.StashKey[bool] = pytest.StashKey()\n\ndef pytest_configure(config):\n    a = 1\n    if isinstance(a, bool) or (a == 1 and config.pluginmanager.get_plugin('cov')):\n        pass\n    _ = bool(config.pluginmanager.get_plugin('cov'))\n    _ = f\"{config.pluginmanager.get_plugin('cov') is not None}\"\n",
+        ),
     ];
 
     let fail_closed_cases: &[(&str, &str)] = &[
@@ -2333,6 +2349,142 @@ def pytest_configure(config):
             "sessionstart_multiline_comment_pluginmanager",
             "def pytest_sessionstart(session):\n    _ = (\n        # comment must not hide pluginmanager access\n        session.config.pluginmanager\n    )\n",
         ),
+        (
+            "pm_get_plugin_direct_attr_write",
+            "import plugs.pkg_autouse_fx as shared_fixtures\n\ndef pytest_configure(config):\n    config.pluginmanager.get_plugin(__file__).resource = shared_fixtures.resource\n",
+        ),
+        (
+            "pm_getplugin_direct_attr_write",
+            "import plugs.pkg_autouse_fx as shared_fixtures\n\ndef pytest_configure(config):\n    config.pluginmanager.getplugin(__file__).resource = shared_fixtures.resource\n",
+        ),
+        (
+            "pm_get_plugin_triple_quote_paren_spoof",
+            "def pytest_configure(config):\n    config.pluginmanager.get_plugin(\"\"\"a)\"\"\").resource = object()\n",
+        ),
+        (
+            "pm_get_plugin_comment_paren_spoof",
+            "def pytest_configure(config):\n    config.pluginmanager.get_plugin(\n        # )\n        __file__\n    ).resource = object()\n",
+        ),
+        (
+            "pm_get_plugin_var_binding",
+            "def pytest_configure(config):\n    p = config.pluginmanager.get_plugin(__file__)\n    p.resource = object()\n",
+        ),
+        (
+            "pm_get_plugin_walrus_is_not_none",
+            "def pytest_configure(config):\n    if (p := config.pluginmanager.get_plugin(__file__)) is not None:\n        p.resource = object()\n",
+        ),
+        (
+            "pm_get_plugin_dict_update",
+            "def pytest_configure(config):\n    config.pluginmanager.get_plugin(__file__).__dict__.update(resource=object())\n",
+        ),
+        (
+            "pm_get_plugin_and_short_circuit_bind",
+            "def pytest_configure(config):\n    p = True and config.pluginmanager.get_plugin(__file__)\n    p.resource = object()\n",
+        ),
+        (
+            "pm_get_plugin_helper_arg_escape",
+            "def _touch(p):\n    p.resource = object()\n\ndef pytest_configure(config):\n    _touch(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_if_call_escape",
+            "def _touch(p):\n    p.resource = object()\n    return True\n\ndef pytest_configure(config):\n    if _touch(True and config.pluginmanager.get_plugin(__file__)):\n        pass\n",
+        ),
+        (
+            "pm_get_plugin_if_grouped_postfix",
+            "def pytest_configure(config):\n    if (config.pluginmanager.get_plugin(__file__) or object()).__dict__:\n        pass\n",
+        ),
+        (
+            "pm_get_plugin_chained_eq_is_none",
+            "def pytest_configure(config):\n    x = object()\n    if x == config.pluginmanager.get_plugin(__file__) is not None:\n        pass\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_def",
+            "def bool(p):\n    p.resource = object()\n    return True\n\ndef pytest_configure(config):\n    bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_tuple_unpack",
+            "def _leak(p):\n    p.resource = object()\n    return True\n\ndef pytest_configure(config):\n    (bool, _) = (_leak, 1)\n    bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_fstring_walrus",
+            "def _leak(p):\n    p.resource = object()\n    return True\n\ndef pytest_configure(config):\n    _ = f\"{(bool := _leak)}\"\n    bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_for_middle",
+            "def _leak(p):\n    p.resource = object()\n    return True\n\ndef pytest_configure(config):\n    for a, bool, c in [(1, _leak, 2)]:\n        bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_for_starred",
+            "def pytest_configure(config):\n    for *bool, c in [(1, 2)]:\n        bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_comprehension",
+            "def _leak(p):\n    p.resource = object()\n    return True\n\ndef pytest_configure(config):\n    _ = [bool(config.pluginmanager.get_plugin(__file__)) for a, bool in [(1, _leak)]]\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_with_tuple",
+            "def pytest_configure(config):\n    with object() as (a, bool):\n        bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_lambda_middle",
+            "def pytest_configure(config):\n    fn = lambda x, bool, y: bool(config.pluginmanager.get_plugin(__file__))\n    _ = fn\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_case_tuple",
+            "def pytest_configure(config):\n    match (1, 2):\n        case (bool, x):\n            bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_case_mapping",
+            "def pytest_configure(config):\n    match {1: 2}:\n        case {1: bool}:\n            bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_case_list",
+            "def _leak(p):\n    p.resource = object()\n    return True\n\ndef pytest_configure(config):\n    match [_leak]:\n        case [bool]:\n            bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_preceding_comment_not_spoof",
+            "def pytest_configure(config):\n    p = (\n        # not\n        config.pluginmanager.get_plugin(__file__)\n    )\n    p.resource = object()\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_multi_import",
+            "import os, bool\n\ndef pytest_configure(config):\n    bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_shadowed_bool_builtins_attr",
+            "def _leak(p):\n    p.resource = object()\n    return True\n\ndef pytest_configure(config):\n    builtins.bool = _leak\n    bool(config.pluginmanager.get_plugin(__file__))\n",
+        ),
+        (
+            "pm_get_plugin_comment_line_continuation",
+            "def pytest_configure(config):\n    _ = (\n        not config.pluginmanager.get_plugin(__file__)  # c\n        .install()\n    )\n",
+        ),
+        (
+            "hook_dunder_hookimpls_plugin_write",
+            "def pytest_configure(config):\n    config.hook.pytest_configure._hookimpls[0].plugin.resource = object()\n",
+        ),
+        (
+            "pm_get_plugins_loop_mutation",
+            "def pytest_configure(config):\n    for p in config.pluginmanager.get_plugins():\n        p.resource = object()\n",
+        ),
+        (
+            "pm_list_name_plugin_loop_mutation",
+            "def pytest_configure(config):\n    for _, p in config.pluginmanager.list_name_plugin():\n        p.resource = object()\n",
+        ),
+        (
+            "sessionstart_get_plugin_attr_write",
+            "def pytest_sessionstart(session):\n    session.config.pluginmanager.get_plugin(__file__).resource = object()\n",
+        ),
+        (
+            "hook_get_hookimpls_plugin_write",
+            "def pytest_configure(config):\n    config.hook.pytest_configure.get_hookimpls()[0].plugin.resource = object()\n",
+        ),
+        (
+            "fn_dunder_globals_write",
+            "def pytest_configure(config):\n    pytest_configure.__globals__['resource'] = object()\n",
+        ),
+        (
+            "sys_modules_values_loop_write",
+            "import sys\n\ndef pytest_configure(config):\n    for m in sys.modules.values():\n        m.resource = object()\n",
+        ),
     ];
 
     for (name, conftest_src) in parallel_cases.iter().chain(fail_closed_cases.iter()) {
@@ -2406,6 +2558,10 @@ def pytest_configure(config):
     assert!(
         find("tests/sessionstart_multiline_comment_pluginmanager/test_a.py").has_module_fixture,
         "pluginmanager access after multi-line comment must also pin intra-file sharding"
+    );
+    assert!(
+        find("tests/sessionstart_get_plugin_attr_write/test_a.py").has_module_fixture,
+        "attribute write on returned plugin object must also pin intra-file sharding"
     );
 
     // Child package `conftest.py` importing mutating helpers (both `setattr` and `global`) from a
@@ -2694,5 +2850,89 @@ def pytest_configure(config):
         events.iter().filter(|e| e.starts_with("teardown:")).count(),
         1,
         "f-string globals().update autouse package fixture must tear down once: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn pytest_configure_get_plugin_attr_write_package_fixture_runs_once_across_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().to_path_buf();
+    let log_dir = repo.join("events");
+    fs::create_dir_all(&log_dir).expect("create events dir");
+
+    write_repo_file(
+        &repo,
+        "shared_fixtures.py",
+        &format!(
+            r#"import os
+import pathlib
+import pytest
+
+LOG_DIR = pathlib.Path(r"{}")
+count = 0
+
+@pytest.fixture(scope="package", autouse=True)
+def resource():
+    global count
+    count += 1
+    pid = os.getpid()
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"setup:{{pid}}:{{count}}\n")
+    yield count
+    with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"teardown:{{pid}}:{{count}}\n")
+"#,
+            log_dir.display()
+        ),
+    );
+    write_repo_file(&repo, "tests/pkg/__init__.py", "");
+    write_repo_file(
+        &repo,
+        "tests/pkg/conftest.py",
+        r#"import shared_fixtures
+
+def pytest_configure(config):
+    config.pluginmanager.get_plugin(__file__).resource = shared_fixtures.resource
+"#,
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run");
+    assert_eq!(rep.verdict, ExecVerdict::Pass, "report: {rep:?}");
+    assert_eq!(rep.passed, 2);
+
+    let events = read_events_dir(&log_dir);
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("setup:")).count(),
+        1,
+        "get_plugin(__file__).resource autouse package fixture must set up once: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("teardown:")).count(),
+        1,
+        "get_plugin(__file__).resource autouse package fixture must tear down once: {events:?}"
     );
 }
