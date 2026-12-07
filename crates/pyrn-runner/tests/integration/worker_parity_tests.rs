@@ -2259,10 +2259,177 @@ assert tracker._unundone_count == 1, "must not double-decrement when guard alrea
 assert not tracker.orphaned_ops, "explicit undo after guard.__del__ must drop own queued ops"
 assert ext.val == "orig"
 
-live_mp.undo()
-assert tracker._unundone_count == 0
+# Per-slot undo-interval pruning while session-scoped MonkeyPatch instances remain alive:
+# (a) 100 leak-and-invalidate cycles on an unrelated slot (2 ops/cycle so `undo_seq > min_seq + 1`
+#     exercises real interval recording + pruning rather than adjacent-seq short-circuiting).
+prune_other = SimpleNamespace(val="orig")
+for i in range(100):
+    def _leak_unrelated(idx=i):
+        m = MonkeyPatch()
+        m.setattr(prune_other, "val", f"a-{idx}")
+        m.setattr(prune_other, "val", f"b-{idx}")
+    _leak_unrelated()
+    tracker.undo_orphaned()
+    assert prune_other.val == "orig"
+    assert len(tracker._undo_intervals) == 0, f"retained unrelated intervals at {i}: {tracker._undo_intervals}"
+assert tracker._unundone_count == 1 and len(tracker._live_guards) == 1
+
+# (b) 100 leak-and-invalidate cycles on the SAME slot as an older live session patch (`op_seq`
+#     precedes every leak's `(min_seq, unwind_seq)` interval).
+prune_same = SimpleNamespace(val="orig")
+same_sess = MonkeyPatch()
+same_sess.setattr(prune_same, "val", "sess")
+for i in range(100):
+    def _leak_same(idx=i):
+        m = MonkeyPatch()
+        m.setattr(prune_same, "val", f"x-{idx}")
+        m.setattr(prune_same, "val", f"y-{idx}")
+    _leak_same()
+    tracker.undo_orphaned()
+    assert prune_same.val == "sess"
+    assert len(tracker._undo_intervals) == 0, f"retained obsolete same-slot intervals at {i}: {tracker._undo_intervals}"
+
+# (c) 100 interleaved explicit undo pairs within a single run (no `undo_orphaned` call yet) must
+#     not retain stale intervals mid-run while unrelated/older session patches remain alive.
+for i in range(100):
+    m1 = MonkeyPatch()
+    m2 = MonkeyPatch()
+    m1.setattr(prune_other, "val", f"e1-{i}")
+    m2.setattr(prune_other, "val", f"e2-{i}")
+    m1.undo()
+    assert len(tracker._undo_intervals.get(("sa", id(prune_other), "val"), ())) == 1
+    m2.undo()
+    assert len(tracker._undo_intervals) == 0, f"explicit undo leaked interval at {i}: {tracker._undo_intervals}"
+assert prune_other.val == "e1-99"  # expected LIFO semantics when m1 undoes before m2
+prune_other.val = "orig"
+
+# (d) Newer same-slot live patch (`min_seq < op_seq < unwind_seq`) retains ONLY its single
+#     superseding interval across 100 subsequent leak cycles and drops it cleanly once undone
+#     (even while unrelated `live_mp` and `same_sess` stay alive!).
+cov_box = SimpleNamespace(val="orig")
+cov_skey = ("sa", id(cov_box), "val")
+outer_mp = MonkeyPatch()
+outer_mp.setattr(cov_box, "val", "outer")
+inner_live = MonkeyPatch()
+inner_live.setattr(cov_box, "val", "inner")
+outer_mp.undo()
+assert cov_box.val == "orig"
+assert len(tracker._undo_intervals.get(cov_skey, ())) == 1
+for i in range(100):
+    def _leak_after_cov(idx=i):
+        m = MonkeyPatch()
+        m.setattr(cov_box, "val", f"c1-{idx}")
+        m.setattr(cov_box, "val", f"c2-{idx}")
+    _leak_after_cov()
+    tracker.undo_orphaned()
+    assert cov_box.val == "orig"
+    assert len(tracker._undo_intervals) == 1 and len(tracker._undo_intervals[cov_skey]) == 1, (
+        f"expected single retained superseding interval at {i}, got {tracker._undo_intervals}"
+    )
+# Explicit undo of `inner_live` releases the interval immediately even before `undo_orphaned()`.
+inner_live.undo()
+assert len(tracker._undo_intervals) == 0, f"interval survived inner_live.undo(): {tracker._undo_intervals}"
+cov_box.val = "orig"
+
+# (e) Two live ops inside one merged interval: undoing the first keeps the interval for the second;
+#     leaking the second marks it superseded (does not overwrite `cov_box.val`) and clears history.
+o1 = MonkeyPatch()
+o1.setattr(cov_box, "val", "o1")
+i1 = MonkeyPatch()
+i1.setattr(cov_box, "val", "i1")
+o2 = MonkeyPatch()
+o2.setattr(cov_box, "val", "o2")
+i2 = MonkeyPatch()
+i2.setattr(cov_box, "val", "i2")
+o1.undo()
+o2.undo()  # strictly overlaps o1's interval -> merged into 1 interval
+cov_box.val = "orig"
+assert len(tracker._undo_intervals.get(cov_skey, ())) == 1
+i1.undo()
+assert len(tracker._undo_intervals.get(cov_skey, ())) == 1, "must retain interval while i2 still live"
+cov_box.val = "orig"
+del i2
 tracker.undo_orphaned()
+assert cov_box.val == "orig", "superseded i2 must not clobber restored value"
+assert len(tracker._undo_intervals) == 0
+
+# (f) Self-referential dict-key cycle is GC-collected (weak guard tracking holds zero strong
+#     refs to dict keys), AND an external dict key used in a leaked patch is released once
+#     `_prune_undo_intervals()` drops its `skey` from `_undo_intervals`.
+class _KeyCycle:
+    def __init__(self):
+        self.bag = {}
+        self.mp = MonkeyPatch()
+        self.mp.setitem(self.bag, self, "v1")
+        self.mp.setitem(self.bag, self, "v2")
+kc = _KeyCycle()
+rkc = weakref.ref(kc)
+del kc
+tracker.undo_orphaned()
+assert rkc() is None, "self-referential dict-key MonkeyPatch cycle leaked"
+assert len(tracker._undo_intervals) == 0
+
+ext_bag = {}
+class _ExtKey:
+    pass
+ek = _ExtKey()
+rek = weakref.ref(ek)
+mp_ek = MonkeyPatch()
+mp_ek.setitem(ext_bag, ek, "v1")
+mp_ek.setitem(ext_bag, ek, "v2")
+del mp_ek, ek
+tracker.undo_orphaned()
+assert ext_bag == {} and rek() is None, "dict key stayed pinned in _undo_intervals"
+assert len(tracker._undo_intervals) == 0
+
+# (g) Cyclic GC mid-finalization guard (both allocation orders): a peer `__del__` calling
+#     `.undo()` on the same slot after weakrefs clear and before `guard.__del__` runs must
+#     NOT drop a superseding interval.
+for peer_first in (False, True):
+    mid_gc_box = SimpleNamespace(val="orig")
+    def _setup_mid_gc_race(pf=peer_first):
+        m_outer = MonkeyPatch()
+        m_outer.setattr(mid_gc_box, "val", "outer")
+        m_peer_holder = []
+        class _PeerDel:
+            def __del__(self):
+                if m_peer_holder:
+                    m_peer_holder[0].undo()
+        class _CyclicLeaker:
+            def __init__(self):
+                self.mp = MonkeyPatch()
+                self.mp.setattr(mid_gc_box, "val", "stale_inner")
+                self.mp.setattr(self, "pin", 1, raising=False)
+        if pf:
+            p = _PeerDel()
+            pb = [p]
+            pb.append(pb)
+            leaker = _CyclicLeaker()
+        else:
+            leaker = _CyclicLeaker()
+            p = _PeerDel()
+            pb = [p]
+            pb.append(pb)
+        m_outer.undo()
+        assert mid_gc_box.val == "orig"
+        m_peer = MonkeyPatch()
+        m_peer.setattr(mid_gc_box, "val", "peer_tmp")
+        m_peer_holder.append(m_peer)
+        del leaker, p, pb, m_peer
+    _setup_mid_gc_race()
+    tracker.undo_orphaned()
+    assert mid_gc_box.val == "orig", (
+        f"mid-GC undo (peer_first={peer_first}) dropped superseding interval: {mid_gc_box.val!r}"
+    )
+    assert len(tracker._undo_intervals) == 0
+
+same_sess.undo()
+assert prune_same.val == "orig"
+live_mp.undo()
+assert tracker._unundone_count == 0 and len(tracker._live_guards) == 0
 assert not tracker._undo_intervals, "undo intervals must clear once no dirty instances remain"
+tracker.undo_orphaned()
+assert not tracker._undo_intervals
 print("CYCLE_OK")
 "#;
     let cycle_out = Command::new(&python)

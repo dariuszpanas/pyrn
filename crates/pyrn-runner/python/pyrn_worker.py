@@ -2690,7 +2690,7 @@ class _MonkeyPatchLeakGuard:
     `self.mp.setattr(self, "flag", value)`).
     """
 
-    __slots__ = ("tracker", "ops", "_is_finalizing")
+    __slots__ = ("tracker", "ops", "_wref", "_is_finalizing", "__weakref__")
 
     def __init__(
         self,
@@ -2699,21 +2699,32 @@ class _MonkeyPatchLeakGuard:
     ) -> None:
         self.tracker: "_MonkeyPatchLeakTracker | None" = tracker
         self.ops: list[tuple[int, str, Any]] | None = ops
+        self._wref: Any = None
         self._is_finalizing = sys.is_finalizing
 
     def disarm(self) -> bool:
-        was_armed = self.tracker is not None
+        tracker = self.tracker
+        wref = self._wref
         self.tracker = None
         self.ops = None
-        return was_armed
+        self._wref = None
+        if tracker is None:
+            return False
+        if wref is not None:
+            tracker._live_guards.discard(wref)
+        return True
 
     def __del__(self) -> None:
         tracker = self.tracker
         ops = self.ops
+        wref = self._wref
         self.tracker = None
         self.ops = None
+        self._wref = None
         if tracker is None or self._is_finalizing():
             return
+        if wref is not None:
+            tracker._live_guards.discard(wref)
         tracker._unundone_count = max(0, tracker._unundone_count - 1)
         if ops:
             tracker.orphaned_ops.extend(ops)
@@ -2731,6 +2742,7 @@ class _MonkeyPatchLeakTracker:
 
     def __init__(self) -> None:
         self.orphaned_ops: list[tuple[int, str, Any]] = []
+        self._live_guards: set[Any] = set()
         self._unundone_count: int = 0
         self._next_seq: int = 0
         self._undo_intervals: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
@@ -2756,24 +2768,107 @@ class _MonkeyPatchLeakTracker:
         return None
 
     def _record_undo_interval(self, skey: tuple[Any, ...], min_seq: int, undo_seq: int) -> None:
-        # Because the target was strongly retained throughout [min_seq, undo_seq], no
-        # freed-and-reallocated object can share `id(target)` at any seq in (min_seq, undo_seq).
+        # Open interval `(min_seq, undo_seq)` has no integer members unless `undo_seq > min_seq + 1`.
+        if undo_seq <= min_seq + 1:
+            return
+        # Because the target was strongly retained throughout `[min_seq, undo_seq]`, no
+        # freed-and-reallocated object can share `id(target)` at any seq in `(min_seq, undo_seq)`.
+        # Merge only strictly overlapping intervals (`a < new_b` and `new_a < b`): both preserve
+        # open-interval exactness and share a live seq proving continuous target lifetime.
         existing = self._undo_intervals.get(skey)
-        if existing is None:
+        if not existing:
             self._undo_intervals[skey] = [(min_seq, undo_seq)]
-        else:
-            kept = [(a, b) for (a, b) in existing if not (min_seq <= a and b <= undo_seq)]
-            kept.append((min_seq, undo_seq))
-            self._undo_intervals[skey] = kept
+            return
+        merged: list[tuple[int, int]] = []
+        new_a, new_b = min_seq, undo_seq
+        inserted = False
+        for a, b in existing:
+            if b <= new_a:
+                merged.append((a, b))
+            elif new_b <= a:
+                if not inserted:
+                    merged.append((new_a, new_b))
+                    inserted = True
+                merged.append((a, b))
+            else:
+                if a < new_a:
+                    new_a = a
+                if b > new_b:
+                    new_b = b
+        if not inserted:
+            merged.append((new_a, new_b))
+        self._undo_intervals[skey] = merged
 
-    def _record_explicit_undo(self, ops: list[tuple[int, str, Any]]) -> None:
-        # Fast path: if no other MonkeyPatch performed any mutation during this instance's
-        # lifetime, no external op can fall inside (min_op_seq, undo_seq).
-        min_mp_seq = ops[0][0]
-        if self._next_seq - min_mp_seq + 1 == len(ops):
+    def _prune_undo_intervals(self, candidate_slots: Any = None) -> None:
+        """Drop per-slot undo intervals that no longer cover any live or orphaned op."""
+        if not self._undo_intervals:
             return
         if self._unundone_count == 0 and not self.orphaned_ops:
+            self._undo_intervals.clear()
             return
+        if candidate_slots is None:
+            target_slots: set[tuple[Any, ...]] = set(self._undo_intervals.keys())
+        else:
+            target_slots = {s for s in candidate_slots if s in self._undo_intervals}
+            if not target_slots:
+                return
+        active_seqs_by_slot: dict[tuple[Any, ...], list[int]] = {}
+        seen_live = 0
+        for wref in list(self._live_guards):
+            guard = wref()
+            if guard is None:
+                self._live_guards.discard(wref)
+                continue
+            if guard.tracker is not self:
+                continue
+            seen_live += 1
+            g_ops = guard.ops
+            if not g_ops:
+                continue
+            for op_seq, kind, payload in g_ops:
+                skey = self._slot_key(kind, payload)
+                if skey is not None and skey in target_slots:
+                    active_seqs_by_slot.setdefault(skey, []).append(op_seq)
+        # During cyclic GC, CPython clears weakrefs before PEP 442 `__del__` queues `guard.ops`
+        # into `self.orphaned_ops`. Bail out safely whenever any armed guard is mid-finalization.
+        if seen_live < self._unundone_count:
+            return
+        for op_seq, kind, payload in self.orphaned_ops:
+            skey = self._slot_key(kind, payload)
+            if skey is not None and skey in target_slots:
+                active_seqs_by_slot.setdefault(skey, []).append(op_seq)
+        for skey in target_slots:
+            ivs = self._undo_intervals.get(skey)
+            if not ivs:
+                self._undo_intervals.pop(skey, None)
+                continue
+            seqs = active_seqs_by_slot.get(skey)
+            if not seqs:
+                self._undo_intervals.pop(skey, None)
+                continue
+            seqs.sort()
+            kept: list[tuple[int, int]] = []
+            idx = 0
+            n_seqs = len(seqs)
+            for a, b in ivs:
+                while idx < n_seqs and seqs[idx] <= a:
+                    idx += 1
+                if idx < n_seqs and seqs[idx] < b:
+                    kept.append((a, b))
+            if kept:
+                self._undo_intervals[skey] = kept
+            else:
+                self._undo_intervals.pop(skey, None)
+
+    def _record_explicit_undo(self, ops: list[tuple[int, str, Any]]) -> bool:
+        if self._unundone_count == 0 and not self.orphaned_ops:
+            self._undo_intervals.clear()
+            return True
+        # Fast path: if no other MonkeyPatch performed any mutation during this instance's
+        # lifetime, no external op can fall inside `(min_op_seq, undo_seq)`.
+        min_mp_seq = ops[0][0]
+        if self._next_seq - min_mp_seq + 1 == len(ops):
+            return False
         self._next_seq += 1
         undo_seq = self._next_seq
         min_by_slot: dict[tuple[Any, ...], int] = {}
@@ -2786,6 +2881,9 @@ class _MonkeyPatchLeakTracker:
                 min_by_slot[skey] = op_seq
         for skey, min_seq in min_by_slot.items():
             self._record_undo_interval(skey, min_seq, undo_seq)
+        if min_by_slot:
+            self._prune_undo_intervals(min_by_slot.keys())
+        return True
 
     def _is_superseded_by_undo(self, op_seq: int, kind: str, payload: Any) -> bool:
         if not self._undo_intervals:
@@ -2796,7 +2894,13 @@ class _MonkeyPatchLeakTracker:
         intervals = self._undo_intervals.get(skey)
         if not intervals:
             return False
-        return any(min_seq < op_seq < undo_seq for min_seq, undo_seq in intervals)
+        import bisect
+
+        idx = bisect.bisect_left(intervals, (op_seq, op_seq))
+        if idx > 0:
+            min_seq, undo_seq = intervals[idx - 1]
+            return min_seq < op_seq < undo_seq
+        return False
 
     def install(self) -> None:
         if self._installed:
@@ -2820,6 +2924,8 @@ class _MonkeyPatchLeakTracker:
         self._notset = notset_sentinel
         tracker = self
 
+        import weakref
+
         def _ensure_ops(mp: Any) -> list[tuple[int, str, Any]]:
             ops = mp.__dict__.get("_pyrn_mp_ops")
             if ops is None:
@@ -2828,7 +2934,11 @@ class _MonkeyPatchLeakTracker:
             if not mp.__dict__.get("_pyrn_mp_dirty"):
                 mp.__dict__["_pyrn_mp_dirty"] = True
                 tracker._unundone_count += 1
-                mp.__dict__["_pyrn_mp_guard"] = _MonkeyPatchLeakGuard(tracker, ops)
+                guard = _MonkeyPatchLeakGuard(tracker, ops)
+                wref = weakref.ref(guard, tracker._live_guards.discard)
+                guard._wref = wref
+                tracker._live_guards.add(wref)
+                mp.__dict__["_pyrn_mp_guard"] = guard
             return ops
 
         def _record_op(mp: Any, kind: str, payload: Any) -> None:
@@ -2903,13 +3013,23 @@ class _MonkeyPatchLeakTracker:
                 was_dirty = self.__dict__.pop("_pyrn_mp_dirty", False)
                 if was_dirty and (guard is None or disarmed_guard):
                     tracker._unundone_count = max(0, tracker._unundone_count - 1)
+                pruned_slots = False
                 if undo_ok and isinstance(ops, list) and ops:
                     if guard is not None and not disarmed_guard and tracker.orphaned_ops:
                         own_seqs = {entry[0] for entry in ops}
                         tracker.orphaned_ops[:] = [
                             e for e in tracker.orphaned_ops if e[0] not in own_seqs
                         ]
-                    tracker._record_explicit_undo(ops)
+                    pruned_slots = tracker._record_explicit_undo(ops)
+                if not pruned_slots and tracker._undo_intervals and isinstance(ops, list) and ops:
+                    touched = {
+                        skey
+                        for _seq, kind, payload in ops
+                        if (skey := tracker._slot_key(kind, payload)) is not None
+                        and skey in tracker._undo_intervals
+                    }
+                    if touched:
+                        tracker._prune_undo_intervals(touched)
                 if isinstance(ops, list):
                     ops.clear()
 
@@ -2983,15 +3103,20 @@ class _MonkeyPatchLeakTracker:
             # temporarily resurrected by `_MonkeyPatchLeakGuard.__del__`) and reclaim now-finalized
             # cycles immediately.
             pending = []
+            pass_restored_min.clear()
+            skey = None
             payload = None
             obj = None
+            key = None
             value = None
             dictionary = None
+            # Prune obsolete intervals before `gc.collect()` so evicted/cyclic dict keys in
+            # `skey` are unpinned and reclaimed during this pass (including on Py 3.15 GC).
+            self._prune_undo_intervals()
             gc.collect()
             if not self.orphaned_ops:
                 break
-        if self._unundone_count == 0 and not self.orphaned_ops:
-            self._undo_intervals.clear()
+        self._prune_undo_intervals()
 
 
 def _safe_instance_dict(obj: Any) -> dict[str, Any] | None:
