@@ -1341,3 +1341,270 @@ fn dense_cyclic_package_with_repeated_imports_completes_fast_and_fails_closed() 
         "shared vs unshared discovery snapshots must match"
     );
 }
+
+/// Regression test for #215: deep diamond in-repo DAGs with lazy function-body import cycles
+/// stay bounded, share parsed module lines across depths without leaking non-conftest cache
+/// entries into `conftest.py` scans, preserve fail-closed `pytest_collect_file` hook detection,
+/// and reuse persistent `pytest11` entry-point / plugin caches across identical repeated runs.
+#[test]
+fn test_file_imports_skip_conftest_reg_and_reuse_caches_across_runs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let site_dir = tmp.path().join("site_packages");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("src/app_pkg")).unwrap();
+    fs::create_dir_all(repo.join("tests/plain")).unwrap();
+    fs::create_dir_all(repo.join("tests/pkg_conftest")).unwrap();
+    fs::create_dir_all(site_dir.join("demo_ext-1.0.dist-info")).unwrap();
+
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\"src\"]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+
+    // External pytest11 plugin for verifying warm cross-run cache hits on identical inputs.
+    fs::write(
+        site_dir.join("demo_ext-1.0.dist-info/entry_points.txt"),
+        "[pytest11]\ndemo_ext = demo_ext_plugin\n",
+    )
+    .unwrap();
+    fs::write(
+        site_dir.join("demo_ext_plugin.py"),
+        "import pytest\n@pytest.fixture\ndef ext_fn_fixture():\n    return 1\n",
+    )
+    .unwrap();
+
+    // Acyclic 10-layer top-level diamond DAG with lazy function-body back-edges + mutation.
+    fs::write(repo.join("src/app_pkg/__init__.py"), "").unwrap();
+    for i in 0..10 {
+        let mut src = String::from("\"\"\"Module scope helper docstring.\"\"\"\n");
+        if i + 1 < 10 {
+            src.push_str(&format!("from app_pkg.layer{} import VAL as V1\n", i + 1));
+        }
+        if i + 2 < 10 {
+            src.push_str(&format!("from app_pkg.layer{} import VAL as V2\n", i + 2));
+        }
+        src.push_str(&format!("VAL = {i}\n"));
+        src.push_str(&format!(
+            "def lazy_fn_{i}():\n    from app_pkg.layer0 import VAL as root_v\n    return root_v\n"
+        ));
+        if i == 3 {
+            src.push_str(
+                "def lazy_mut():\n    from app_pkg.layer9 import do_mut\n    return do_mut()\n",
+            );
+        }
+        if i == 9 {
+            src.push_str("def do_mut():\n    globals()['injected'] = 1\n");
+        }
+        fs::write(repo.join(format!("src/app_pkg/layer{i}.py")), src).unwrap();
+    }
+
+    // Helper with a pre-collection hook calling an imported pure function: even under
+    // `track_conftest_registration = false`, Step 1 must fail closed instead of marking
+    // un-scanned imported helpers clean.
+    fs::write(
+        repo.join("src/app_pkg/pure_helper.py"),
+        "def pure_fn():\n    return None\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app_pkg/hook_mod.py"),
+        concat!(
+            "from app_pkg.pure_helper import pure_fn\n",
+            "def pytest_collect_file(file_path, parent):\n",
+            "    return pure_fn()\n",
+        ),
+    )
+    .unwrap();
+
+    // Clean module with same-file base-class inheritance (must remain parallel-safe).
+    fs::write(
+        repo.join("src/app_pkg/clean_bases.py"),
+        concat!(
+            "import unittest\n",
+            "class Base(unittest.TestCase):\n",
+            "    pass\n",
+            "class Mid(Base):\n",
+            "    flag = True\n",
+            "class Stateless(unittest.TestCase):\n",
+            "    def val(self):\n",
+            "        return 7\n",
+        ),
+    )
+    .unwrap();
+
+    // Class-body imports inside modules imported by test files: `scan_class_body_import_part`
+    // uses `scan_imported_module_for_conftest_reg` to set `dynamic_module_scope`, so transitive
+    // `import leaf` and Step-1b module-level helper mutations must still fail closed while clean
+    // class-body imports stay parallel-safe.
+    fs::write(repo.join("src/app_pkg/leaf_mut.py"), "globals()['x'] = 1\n").unwrap();
+    fs::write(
+        repo.join("src/app_pkg/mid_imp.py"),
+        "import app_pkg.leaf_mut\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app_pkg/holder_chain.py"),
+        "class Holder:\n    import app_pkg.mid_imp\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app_pkg/mut_step1b.py"),
+        "def _inj():\n    globals()['x'] = 1\n_inj()\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app_pkg/holder_step1b.py"),
+        "class Holder:\n    import app_pkg.mut_step1b\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/app_pkg/clean_leaf.py"), "CONST = 42\n").unwrap();
+    fs::write(
+        repo.join("src/app_pkg/holder_clean.py"),
+        "class Holder:\n    import app_pkg.clean_leaf\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("tests/plain/test_00_dag_a.py"),
+        "from app_pkg.layer0 import VAL\nfrom app_pkg.layer3 import lazy_mut\ndef test_a(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/plain/test_01_dag_b.py"),
+        "from app_pkg.layer1 import VAL\nfrom app_pkg.layer2 import VAL as V\ndef test_b(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/plain/test_02_hook_mod.py"),
+        "from app_pkg.hook_mod import pytest_collect_file\ndef test_hm(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/plain/test_03_clean.py"),
+        "from app_pkg.clean_bases import Stateless\nclass TestClean(Stateless):\n    def test_c(self): pass\n",
+    )
+    .unwrap();
+    // Seed `SharedDiscoveryCache` with `track_conftest_registration = false` entries for
+    // `mid_imp` and `mut_step1b` before the `holder_*` class-body import tests run.
+    fs::write(
+        repo.join("tests/plain/test_03b_seed_false.py"),
+        "from app_pkg.mid_imp import leaf_mut\nfrom app_pkg.mut_step1b import _inj\ndef test_sf(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/plain/test_04_cls_chain.py"),
+        "from app_pkg.holder_chain import *\ndef test_cc(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/plain/test_05_cls_step1b.py"),
+        "from app_pkg.holder_step1b import *\ndef test_cs(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/plain/test_06_cls_clean.py"),
+        "from app_pkg.holder_clean import *\ndef test_cl(): pass\n",
+    )
+    .unwrap();
+
+    // Package conftest importing `lazy_mut` from `layer3`: `SharedDiscoveryCache` entry created
+    // with `track_conftest_registration = false` must never bleed into `conftest.py` (`true`).
+    fs::write(repo.join("tests/pkg_conftest/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("tests/pkg_conftest/conftest.py"),
+        "from app_pkg.layer3 import lazy_mut\ndef pytest_configure(config):\n    lazy_mut()\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pkg_conftest/test_pkg.py"),
+        "def test_p(): pass\n",
+    )
+    .unwrap();
+
+    let cfg = PyrnConfig::load_from_dir(&repo);
+    let pp = join_pythonpath(&[&site_dir]);
+    let run = |disable_shared: bool| {
+        let start = std::time::Instant::now();
+        let report = discover_test_files_with_cache_report(
+            &repo,
+            &[],
+            None,
+            &cfg,
+            &DiscoveryOptions::default(),
+            &ExplicitDiscoveryEnv {
+                pythonpath: Some(&pp),
+                cache_dir: Some(&cache_dir),
+                disable_plugin_autoload: false,
+                disable_plugin_cache: false,
+                disable_shared_discovery_cache: disable_shared,
+                ..ExplicitDiscoveryEnv::default()
+            },
+        )
+        .expect("discover #215 fixture");
+        (report, start.elapsed())
+    };
+
+    let (cold, cold_elapsed) = run(false);
+    let (warm, warm_elapsed) = run(false);
+    let (unshared, unshared_elapsed) = run(true);
+    for (label, elapsed) in [
+        ("cold", cold_elapsed),
+        ("warm", warm_elapsed),
+        ("unshared", unshared_elapsed),
+    ] {
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{label} discovery exceeded bound: {elapsed:?}"
+        );
+    }
+
+    assert_eq!(cold.cache_counters.ep_misses, 1);
+    assert_eq!(cold.cache_counters.ep_hits, 0);
+    assert_eq!(cold.cache_counters.plugin_misses, 1);
+    assert_eq!(cold.cache_counters.plugin_hits, 0);
+    assert_eq!(warm.cache_counters.ep_hits, 1);
+    assert_eq!(warm.cache_counters.ep_misses, 0);
+    assert_eq!(warm.cache_counters.plugin_hits, 1);
+    assert_eq!(warm.cache_counters.plugin_misses, 0);
+
+    assert_eq!(snapshot_files(&cold.files), snapshot_files(&warm.files));
+    assert_eq!(snapshot_files(&cold.files), snapshot_files(&unshared.files));
+
+    let by_rel = |rel: &str| {
+        cold.files
+            .iter()
+            .find(|f| f.rel_path == rel)
+            .unwrap_or_else(|| panic!("missing {rel}"))
+    };
+    assert!(
+        by_rel("tests/plain/test_00_dag_a.py").has_module_fixture,
+        "10-layer DAG hits depth >= 8 cutoff and must fail closed"
+    );
+    assert!(
+        by_rel("tests/plain/test_02_hook_mod.py").has_module_fixture,
+        "imported module with pytest_collect_file calling un-scanned helper must fail closed"
+    );
+    assert!(
+        !by_rel("tests/plain/test_03_clean.py").has_module_fixture,
+        "same-file unittest base classes must stay parallel-safe"
+    );
+    assert!(
+        by_rel("tests/plain/test_04_cls_chain.py").has_module_fixture,
+        "class-body import of transitive `import leaf_mut` must fail closed"
+    );
+    assert!(
+        by_rel("tests/plain/test_05_cls_step1b.py").has_module_fixture,
+        "class-body import of Step-1b mutating helper must fail closed"
+    );
+    assert!(
+        !by_rel("tests/plain/test_06_cls_clean.py").has_module_fixture,
+        "class-body import of clean module must stay parallel-safe"
+    );
+    assert_eq!(
+        by_rel("tests/pkg_conftest/test_pkg.py").package_fixture_roots,
+        vec!["tests/pkg_conftest".to_owned()],
+        "conftest.py lazy-import mutation via layer3 must still fail closed on package root"
+    );
+}
