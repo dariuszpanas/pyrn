@@ -109,8 +109,11 @@ lookups resolved directly to that module), without triggering global fan-out on 
 documentation edits outside their closure. Computed or escaped `sys.modules` lookups (such as
 `sys.modules[name]`, `sys.modules.get(name)`, `sys.modules.values()`, `from sys import modules`, or
 `sys.__dict__`) and annotation evaluators (`get_type_hints`, `get_annotations`, etc.) additionally
-retain conservative off-closure `uses_unresolvable_dynamic_import` TIA fan-out by default (opt-out
-via `--exempt-dynamic-import` / `[tia].exempt_dynamic_imports`). Without an exact
+retain conservative off-closure `uses_unresolvable_dynamic_import` TIA fan-out by default, while
+reflected file/asset readers extract literal path arguments (e.g. `getattr(io, "open")("VERSION")`)
+and retain conservative off-closure asset invalidation (`uses_unresolvable_asset_io`) whenever the
+reader or path cannot be resolved statically (opt-out via `--exempt-dynamic-import` /
+`[tia].exempt_dynamic_imports`). Without an exact
 per-test (`by_base_nodeid`) verified PEP 669 (`sys.monitoring`) + PEP 578 (`sys.addaudithook`) +
 `os.environ` proxy trace—or an explicit `--exempt-dynamic-import` / `[tia].exempt_dynamic_imports`
 exemption on the reflective module—those tests receive `unresolved_namespace:<path>` safety reasons

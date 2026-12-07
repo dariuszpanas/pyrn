@@ -222,6 +222,12 @@ pub struct ParsedPyFile {
     /// keeping `RepoAssetLiteral`/`RepoAssetDirPrefix` edges transitively expanded.
     #[serde(default)]
     pub uses_dynamic_file_exec: bool,
+    /// True when the file accesses a file/asset reader reflectively without statically resolved
+    /// literal path arguments (e.g. `f = getattr(io, "open")`, `getattr(io, k)("VERSION")`,
+    /// `getattr(io, "open")(path_var)`, `vars(io)["open"]`, `io.__dict__`), preserving off-closure
+    /// asset invalidation without treating `.py` asset literals as executed Python imports.
+    #[serde(default)]
+    pub uses_unresolvable_asset_io: bool,
     /// True when the file invokes a dynamic module loader (`import_module`, `__import__`,
     /// `import_string`, `from_object`, `spec_from_file_location`, etc.) with a non-literal or
     /// unresolvable target expression.
@@ -661,6 +667,8 @@ pub fn parse_python_file(
         uses_source_introspection: false,
         uses_unresolved_namespace: false,
         uses_dynamic_file_exec: false,
+        uses_unresolvable_asset_io: false,
+        in_resolved_reflected_io_callee: false,
         uses_unresolvable_dynamic_import: false,
         dynamic_import_reasons: BTreeSet::new(),
         loader_module_aliases: BTreeMap::new(),
@@ -853,6 +861,7 @@ pub fn parse_python_file(
         uses_source_introspection: ctx.uses_source_introspection,
         uses_unresolved_namespace: ctx.uses_unresolved_namespace,
         uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
+        uses_unresolvable_asset_io: ctx.uses_unresolvable_asset_io,
         uses_unresolvable_dynamic_import: ctx.uses_unresolvable_dynamic_import,
         dynamic_import_reasons: ctx.dynamic_import_reasons.into_iter().collect(),
         module_taint_reasons: mod_taints,
@@ -5634,6 +5643,7 @@ fn fallback_parsed(
         uses_source_introspection: true,
         uses_unresolved_namespace: false,
         uses_dynamic_file_exec: true,
+        uses_unresolvable_asset_io: false,
         uses_unresolvable_dynamic_import: true,
         dynamic_import_reasons: vec!["parse_fallback".to_string()],
         module_taint_reasons: vec!["parse_fallback".to_string()],
@@ -5693,6 +5703,8 @@ struct ExtractCtx<'a> {
     uses_source_introspection: bool,
     uses_unresolved_namespace: bool,
     uses_dynamic_file_exec: bool,
+    uses_unresolvable_asset_io: bool,
+    in_resolved_reflected_io_callee: bool,
     uses_unresolvable_dynamic_import: bool,
     dynamic_import_reasons: BTreeSet<String>,
     /// Local alias -> canonical dynamic loader module (e.g. `"il" -> "importlib"`).
@@ -6027,22 +6039,11 @@ impl ExtractCtx<'_> {
                         .insert(name.to_owned(), canon_mod.clone());
                 }
                 return true;
-            } else if all_simple && self.expr_bases_include_sys(&rhs_dotted) {
-                for name in &simple_names {
-                    self.module_import_aliases
-                        .entry((*name).to_owned())
-                        .or_default()
-                        .insert("sys".to_owned());
-                }
-            } else if all_simple && let Some(canon_refl) = self.resolve_sys_reflective_callee(value)
-            {
-                for name in &simple_names {
-                    self.module_import_aliases
-                        .entry((*name).to_owned())
-                        .or_default()
-                        .insert(canon_refl.to_owned());
-                }
+            } else if all_simple {
+                self.record_monotone_expr_aliases(&simple_names, value);
             }
+        } else if all_simple {
+            self.record_monotone_expr_aliases(&simple_names, value);
         }
         if allow_erase {
             for name in simple_names {
@@ -6902,6 +6903,7 @@ impl ExtractCtx<'_> {
                         extract_literal_module_registry_lookup(&a.value)
                     && rhs_key == mod_key
                 {
+                    self.record_literal_module_registry_value_side_effects(rhs_key);
                     self.uses_unresolved_namespace = true;
                     for attr in attrs {
                         self.explicit_module_refs.insert((
@@ -7024,6 +7026,7 @@ impl ExtractCtx<'_> {
                         // recording static imports for script-graph completeness.
                         let mut ignored_main_taints = Vec::new();
                         let saved_dyn_exec = self.uses_dynamic_file_exec;
+                        let saved_asset_io = self.uses_unresolvable_asset_io;
                         let saved_dyn_import = self.uses_unresolvable_dynamic_import;
                         let saved_dyn_reasons = self.dynamic_import_reasons.clone();
                         let saved_unresolved_ns = self.uses_unresolved_namespace;
@@ -7039,6 +7042,7 @@ impl ExtractCtx<'_> {
                             );
                         }
                         self.uses_dynamic_file_exec = saved_dyn_exec;
+                        self.uses_unresolvable_asset_io = saved_asset_io;
                         self.uses_unresolvable_dynamic_import = saved_dyn_import;
                         self.dynamic_import_reasons = saved_dyn_reasons;
                         self.uses_unresolved_namespace = saved_unresolved_ns;
@@ -7285,6 +7289,21 @@ impl ExtractCtx<'_> {
     }
 
     fn visit_expr(&mut self, expr: &Expr, taints: &mut Vec<String>) {
+        let is_resolved_direct_io = std::mem::take(&mut self.in_resolved_reflected_io_callee);
+        if let Some(key) = self.extract_any_constant_namespace_key(expr) {
+            if !is_resolved_direct_io && self.namespace_key_is_io_reader(key) {
+                self.uses_unresolvable_asset_io = true;
+                self.uses_unresolved_namespace = true;
+                self.dynamic_import_reasons
+                    .insert(format!("reflected_io:namespace.{key}"));
+            }
+            if self.expr_bases_include_sys(key) {
+                self.uses_unresolvable_dynamic_import = true;
+                self.uses_unresolved_namespace = true;
+                self.dynamic_import_reasons
+                    .insert(format!("module_registry:namespace.{key}"));
+            }
+        }
         if let Some((builtin, key)) = constant_namespace_lookup(expr)
             && !self.namespace_bindings.contains(builtin)
             && !self.namespace_bindings.contains("*")
@@ -7315,16 +7334,18 @@ impl ExtractCtx<'_> {
                     && (1..=2).contains(&call_args.len())
                     && !call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
                     && let Some(key) = expr_as_str(&call_args[0])
-                    && is_exact_module_registry_value_key(key)
                 {
-                    self.uses_unresolved_namespace = true;
-                    self.explicit_module_refs
-                        .insert((key.to_owned(), self.current_enclosing_symbol.clone()));
-                    self.visit_callee_or_attr_base(reg_base, taints);
-                    if let Some(default_arg) = call_args.get(1) {
-                        self.visit_expr(default_arg, taints);
+                    self.record_literal_module_registry_value_side_effects(key);
+                    if is_exact_module_registry_value_key(key) {
+                        self.uses_unresolved_namespace = true;
+                        self.explicit_module_refs
+                            .insert((key.to_owned(), self.current_enclosing_symbol.clone()));
+                        self.visit_callee_or_attr_base(reg_base, taints);
+                        if let Some(default_arg) = call_args.get(1) {
+                            self.visit_expr(default_arg, taints);
+                        }
+                        return;
                     }
-                    return;
                 }
                 let raw_callee = dotted_expr_name(&call.func).unwrap_or_default();
                 let canonical_loader_callee = self.resolve_loader_callee(&raw_callee);
@@ -7341,59 +7362,201 @@ impl ExtractCtx<'_> {
                 let literal_getattr_attr: Option<&str> =
                     self.extract_unshadowed_literal_getattr(call);
                 if let Some(attr_name) = literal_getattr_attr {
-                    self.apply_literal_getattr_effects(&call_args[0], attr_name, taints);
+                    self.apply_literal_getattr_effects(
+                        &call_args[0],
+                        attr_name,
+                        is_resolved_direct_io,
+                        taints,
+                    );
                 } else if self.is_builtin_getattr_callee(&call.func) {
                     if (2..=3).contains(&call_args.len())
                         && call_keywords.is_empty()
                         && !call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
                         && let Some(attr_name) = expr_as_str(&call_args[1])
                     {
-                        // Preserve static `call:*` / `network:*` / loader / source-reader signals
-                        // even when `getattr` is shadowed or a `builtins` alias was disqualified.
-                        self.apply_literal_getattr_effects(&call_args[0], attr_name, taints);
-                    } else if call_args
-                        .first()
-                        .and_then(dotted_expr_name)
-                        .is_some_and(|raw| self.expr_bases_include_sys(&raw))
-                    {
-                        self.uses_unresolvable_dynamic_import = true;
-                        self.dynamic_import_reasons
-                            .insert("module_registry:getattr(sys)".to_owned());
-                    }
-                }
-                let call_has_sys_arg = call_args
-                    .iter()
-                    .filter_map(dotted_expr_name)
-                    .any(|raw| self.expr_bases_include_sys(&raw));
-                if let Some(refl_kind) = self.resolve_sys_reflective_callee(&call.func) {
-                    if refl_kind == "operator.attrgetter" {
-                        if call_args.iter().any(|arg| {
-                            expr_as_str(arg).is_some_and(|s| {
-                                s.split('.').any(|seg| {
-                                    matches!(seg, "modules" | "__dict__" | "__getattribute__")
-                                })
-                            })
-                        }) {
+                        // Preserve static `call:*` / `network:*` / loader / source-reader /
+                        // reflected-I/O signals even when `getattr` is shadowed or a `builtins`
+                        // alias was disqualified.
+                        self.apply_literal_getattr_effects(
+                            &call_args[0],
+                            attr_name,
+                            is_resolved_direct_io,
+                            taints,
+                        );
+                    } else if let Some(first_raw) = call_args.first().and_then(dotted_expr_name) {
+                        if self.expr_bases_include_sys(&first_raw) {
                             self.uses_unresolvable_dynamic_import = true;
                             self.dynamic_import_reasons
-                                .insert("module_registry:attrgetter".to_owned());
+                                .insert("module_registry:getattr(sys)".to_owned());
                         }
-                    } else if call_has_sys_arg
-                        && (refl_kind != "builtins.getattr" || literal_getattr_attr.is_none())
-                    {
+                        if let Some(io_mod) = self.expr_bases_first_io_module(&first_raw) {
+                            self.uses_unresolvable_asset_io = true;
+                            self.dynamic_import_reasons
+                                .insert(format!("reflected_io:getattr({io_mod})"));
+                        }
+                    }
+                }
+                let all_arg_exprs = || {
+                    call_args
+                        .iter()
+                        .chain(call_keywords.iter().map(|kw| &kw.value))
+                };
+                let call_has_sys_arg = all_arg_exprs()
+                    .filter_map(dotted_expr_name)
+                    .any(|raw| self.expr_bases_include_sys(&raw));
+                let call_io_mod_arg = all_arg_exprs()
+                    .filter_map(dotted_expr_name)
+                    .find_map(|raw| self.expr_bases_first_io_module(&raw));
+                if let Some(refl_kind) = self.resolve_sys_reflective_callee(&call.func) {
+                    if refl_kind == "operator.attrgetter" {
+                        for arg in call_args {
+                            if let Some(s) = expr_as_str(arg) {
+                                if s.split('.').any(|seg| {
+                                    matches!(seg, "modules" | "__dict__" | "__getattribute__")
+                                }) {
+                                    self.uses_unresolvable_dynamic_import = true;
+                                    self.dynamic_import_reasons
+                                        .insert("module_registry:attrgetter".to_owned());
+                                }
+                                if s.split('.').any(|seg| {
+                                    is_unambiguous_reflected_io_attr(seg)
+                                        || matches!(
+                                            seg,
+                                            "read_text"
+                                                | "read_binary"
+                                                | "__dict__"
+                                                | "__getattribute__"
+                                        )
+                                }) {
+                                    self.uses_unresolvable_asset_io = true;
+                                    self.dynamic_import_reasons
+                                        .insert("reflected_io:attrgetter".to_owned());
+                                }
+                            }
+                        }
+                    } else if refl_kind == "operator.methodcaller" {
+                        if let Some(s) = call_args.first().and_then(expr_as_str) {
+                            if matches!(s, "modules" | "__dict__" | "__getattribute__") {
+                                self.uses_unresolvable_dynamic_import = true;
+                                self.dynamic_import_reasons
+                                    .insert("module_registry:methodcaller".to_owned());
+                            }
+                            if is_unambiguous_reflected_io_attr(s)
+                                || matches!(
+                                    s,
+                                    "read_text" | "read_binary" | "__dict__" | "__getattribute__"
+                                )
+                            {
+                                self.uses_unresolvable_asset_io = true;
+                                self.dynamic_import_reasons
+                                    .insert("reflected_io:methodcaller".to_owned());
+                            }
+                        }
+                    } else if refl_kind != "builtins.getattr" || literal_getattr_attr.is_none() {
                         let short = refl_kind.rsplit('.').next().unwrap_or(refl_kind);
+                        if call_has_sys_arg {
+                            self.uses_unresolvable_dynamic_import = true;
+                            self.dynamic_import_reasons
+                                .insert(format!("module_registry:{short}(sys)"));
+                        }
+                        if let Some(io_mod) = call_io_mod_arg.as_deref()
+                            && !(refl_kind == "builtins.getattr"
+                                && (2..=3).contains(&call_args.len())
+                                && call_keywords.is_empty()
+                                && !call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                                && expr_as_str(&call_args[1]).is_some())
+                        {
+                            self.uses_unresolvable_asset_io = true;
+                            self.dynamic_import_reasons
+                                .insert(format!("reflected_io:{short}({io_mod})"));
+                        }
+                    }
+                } else if let Expr::Call(inner) = unwrap_named_expr(call.func.as_ref())
+                    && let Some(inner_kind) = self.resolve_sys_reflective_callee(&inner.func)
+                    && matches!(inner_kind, "operator.attrgetter" | "operator.methodcaller")
+                {
+                    let short = inner_kind.rsplit('.').next().unwrap_or(inner_kind);
+                    if call_has_sys_arg {
                         self.uses_unresolvable_dynamic_import = true;
                         self.dynamic_import_reasons
                             .insert(format!("module_registry:{short}(sys)"));
                     }
-                } else if call_has_sys_arg
-                    && let Expr::Call(inner) = call.func.as_ref()
-                    && self.resolve_sys_reflective_callee(&inner.func)
-                        == Some("operator.attrgetter")
+                    if let Some(io_mod) = call_io_mod_arg.as_deref() {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("reflected_io:{short}({io_mod})"));
+                    }
+                }
+
+                // Synthesize and extract asset arguments passed through immediate reflective
+                // calls such as `getattr(io, "open")("VERSION")`, `getattr(pathlib, "Path")("VERSION")`,
+                // `getattr(os, "listdir")("data")`, or `globals()["open"]("VERSION")`. Retain
+                // conservative off-closure asset invalidation when path arguments are dynamic,
+                // starred, missing, or when a dynamic `getattr(expr, var)(arg, ...)` is invoked.
+                let mut resolved_reflected_io_callee = false;
+                if let Expr::Call(inner) = call.func.as_ref()
+                    && self.is_builtin_getattr_callee(&inner.func)
                 {
-                    self.uses_unresolvable_dynamic_import = true;
-                    self.dynamic_import_reasons
-                        .insert("module_registry:attrgetter(sys)".to_owned());
+                    if let Some((inner_base, attr_name)) = self.extract_literal_getattr_any(inner) {
+                        resolved_reflected_io_callee =
+                            self.extract_reflected_getattr_io_call(inner_base, attr_name, call);
+                    } else if !call_args.is_empty() || !call_keywords.is_empty() {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert("reflected_io:getattr(<dynamic>)(...)".to_owned());
+                    }
+                } else if let Some((_, ns_key)) = constant_namespace_lookup(&call.func)
+                    && self.namespace_key_is_io_reader(ns_key)
+                {
+                    let is_open_family = matches!(ns_key, "open" | "open_code" | "FileIO");
+                    let is_pkg_resource_attr = matches!(
+                        ns_key,
+                        "open_text" | "open_binary" | "read_text" | "read_binary" | "get_data"
+                    );
+                    let mut all_literal = true;
+                    let mut matched = false;
+                    for cand in self.expand_literal_getattr_bases(ns_key) {
+                        if is_open_family
+                            && !cand
+                                .rsplit_once('.')
+                                .is_some_and(|(m, _)| is_path_taking_open_module(m))
+                        {
+                            continue;
+                        }
+                        if is_pkg_resource_attr && !cand.contains('.') {
+                            continue;
+                        }
+                        let (m, lit) = extract_io_call_asset_paths_status(
+                            &cand,
+                            call,
+                            None,
+                            &mut self.asset_path_refs,
+                        );
+                        if m {
+                            matched = true;
+                            all_literal &= lit;
+                        }
+                    }
+                    if !is_open_family && !is_pkg_resource_attr {
+                        let synthetic = format!("_.{ns_key}");
+                        let (m, lit) = extract_io_call_asset_paths_status(
+                            &synthetic,
+                            call,
+                            None,
+                            &mut self.asset_path_refs,
+                        );
+                        if m {
+                            matched = true;
+                            all_literal &= lit;
+                        }
+                    }
+                    if matched && all_literal {
+                        resolved_reflected_io_callee = true;
+                    } else {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("reflected_io:namespace.{ns_key}(<dynamic>)"));
+                    }
                 }
 
                 if (raw_callee == "getattr" || raw_callee == "builtins.getattr")
@@ -7422,7 +7585,19 @@ impl ExtractCtx<'_> {
                     &mut self.dynamic_import_reasons,
                 );
 
+                let io_callee = if raw_callee.is_empty() {
+                    dotted_expr_name(unwrap_named_expr(call.func.as_ref())).unwrap_or_default()
+                } else {
+                    raw_callee.clone()
+                };
                 extract_io_call_asset_paths(callee, call, &mut self.asset_path_refs);
+                if !io_callee.is_empty() {
+                    for expanded in self.expand_literal_getattr_bases(&io_callee) {
+                        if expanded != callee {
+                            extract_io_call_asset_paths(&expanded, call, &mut self.asset_path_refs);
+                        }
+                    }
+                }
 
                 if (callee == "call_command"
                     || callee.ends_with(".call_command")
@@ -7602,7 +7777,10 @@ impl ExtractCtx<'_> {
                     || callee == "assertNoLogs"
                     || callee.ends_with(".assertNoLogs");
                 if canonical_loader_callee.is_none() && literal_getattr_attr.is_none() {
+                    let prev_resolved = self.in_resolved_reflected_io_callee;
+                    self.in_resolved_reflected_io_callee = resolved_reflected_io_callee;
                     self.visit_callee_or_attr_base(&call.func, taints);
+                    self.in_resolved_reflected_io_callee = prev_resolved;
                 }
                 for (idx, arg) in call_args.iter().enumerate() {
                     if literal_getattr_attr.is_some() {
@@ -7655,13 +7833,15 @@ impl ExtractCtx<'_> {
             Expr::Subscript(sub) => {
                 if let Some(reg_base) = module_registry_attr_base(&sub.value)
                     && let Some(key) = expr_as_str(&sub.slice)
-                    && is_exact_module_registry_value_key(key)
                 {
-                    self.uses_unresolved_namespace = true;
-                    self.explicit_module_refs
-                        .insert((key.to_owned(), self.current_enclosing_symbol.clone()));
-                    self.visit_callee_or_attr_base(reg_base, taints);
-                    return;
+                    self.record_literal_module_registry_value_side_effects(key);
+                    if is_exact_module_registry_value_key(key) {
+                        self.uses_unresolved_namespace = true;
+                        self.explicit_module_refs
+                            .insert((key.to_owned(), self.current_enclosing_symbol.clone()));
+                        self.visit_callee_or_attr_base(reg_base, taints);
+                        return;
+                    }
                 }
                 let base = dotted_expr_name(&sub.value).unwrap_or_default();
                 if (base == "os.environ" || base == "environ")
@@ -7714,12 +7894,23 @@ impl ExtractCtx<'_> {
                         .insert("module_registry:sys.modules".to_owned());
                 }
                 if matches!(a.attr.as_str(), "__dict__" | "__getattribute__")
-                    && dotted_expr_name(&a.value)
-                        .is_some_and(|raw| self.expr_bases_include_sys(&raw))
+                    && let Some(raw_base) = dotted_expr_name(&a.value)
                 {
-                    self.uses_unresolvable_dynamic_import = true;
+                    if self.expr_bases_include_sys(&raw_base) {
+                        self.uses_unresolvable_dynamic_import = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("module_registry:sys.{}", a.attr.as_str()));
+                    }
+                    if let Some(io_mod) = self.expr_bases_first_io_module(&raw_base) {
+                        self.uses_unresolvable_asset_io = true;
+                        self.dynamic_import_reasons
+                            .insert(format!("reflected_io:{io_mod}.{}", a.attr.as_str()));
+                    }
+                }
+                if matches!(a.attr.as_str(), "__builtins__" | "f_builtins") {
+                    self.uses_unresolvable_asset_io = true;
                     self.dynamic_import_reasons
-                        .insert(format!("module_registry:sys.{}", a.attr.as_str()));
+                        .insert(format!("reflected_io:{}", a.attr.as_str()));
                 }
                 if builtin_reflection && matches!(a.attr.as_str(), "eval" | "exec") {
                     self.uses_dynamic_file_exec = true;
@@ -7749,14 +7940,8 @@ impl ExtractCtx<'_> {
                 }
             }
             Expr::Named(n) => {
-                if let Expr::Name(target_name) = n.target.as_ref()
-                    && let Some(rhs_dotted) = dotted_expr_name(&n.value)
-                    && self.expr_bases_include_sys(&rhs_dotted)
-                {
-                    self.module_import_aliases
-                        .entry(target_name.id.to_string())
-                        .or_default()
-                        .insert("sys".to_owned());
+                if let Expr::Name(target_name) = n.target.as_ref() {
+                    self.record_monotone_expr_aliases(&[target_name.id.as_str()], &n.value);
                 }
                 self.visit_expr(&n.target, taints);
                 self.visit_expr(&n.value, taints);
@@ -7907,10 +8092,305 @@ impl ExtractCtx<'_> {
         }
     }
 
+    fn record_literal_module_registry_value_side_effects(&mut self, key: &str) {
+        if is_io_asset_module(key) {
+            self.uses_unresolvable_asset_io = true;
+            self.dynamic_import_reasons
+                .insert(format!("reflected_io:sys.modules[{key}]"));
+        }
+        if key == "subprocess"
+            || key.starts_with("subprocess.")
+            || key == "runpy"
+            || key.starts_with("runpy.")
+            || key == "pty"
+        {
+            self.uses_dynamic_file_exec = true;
+            self.dynamic_import_reasons
+                .insert(format!("sys.modules[{key}]"));
+        }
+    }
+
+    fn record_monotone_expr_aliases(&mut self, names: &[&str], value: &Expr) {
+        if names.is_empty() {
+            return;
+        }
+        let inner_val = unwrap_named_expr(value);
+        if let Expr::Call(inner_call) = inner_val
+            && let Some(bound_sentinel) = match self.resolve_sys_reflective_callee(&inner_call.func)
+            {
+                Some("operator.attrgetter") => Some("__pyrn_operator__.attrgetter_bound"),
+                Some("operator.methodcaller") => Some("__pyrn_operator__.methodcaller_bound"),
+                _ => None,
+            }
+        {
+            for name in names {
+                self.module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .insert(bound_sentinel.to_owned());
+            }
+            return;
+        }
+        let Some(rhs_dotted) = dotted_expr_name(inner_val) else {
+            return;
+        };
+        if self.expr_bases_include_sys(&rhs_dotted) {
+            for name in names {
+                self.module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .insert("sys".to_owned());
+            }
+        }
+        if let Some(canon_refl) = self.resolve_sys_reflective_callee(inner_val) {
+            for name in names {
+                self.module_import_aliases
+                    .entry((*name).to_owned())
+                    .or_default()
+                    .insert(canon_refl.to_owned());
+            }
+        }
+        for cand in self.expand_literal_getattr_bases(&rhs_dotted) {
+            let is_io_alias = is_io_asset_module(&cand)
+                || cand
+                    .rsplit_once('.')
+                    .is_some_and(|(m, a)| is_known_io_module_attr(m, a));
+            if is_io_alias {
+                for name in names {
+                    self.module_import_aliases
+                        .entry((*name).to_owned())
+                        .or_default()
+                        .insert(cand.clone());
+                }
+            }
+        }
+    }
+
     fn expr_bases_include_sys(&self, raw: &str) -> bool {
         self.expand_literal_getattr_bases(raw)
             .iter()
             .any(|b| b == "sys" || b.ends_with(".sys"))
+    }
+
+    fn expr_bases_first_io_module(&self, raw: &str) -> Option<String> {
+        self.expand_literal_getattr_bases(raw)
+            .into_iter()
+            .find(|b| is_io_asset_module(b))
+    }
+
+    fn extract_any_constant_namespace_key<'b>(&self, expr: &'b Expr) -> Option<&'b str> {
+        let (namespace, key_expr) = match expr {
+            Expr::Subscript(sub) if matches!(sub.ctx, ast::ExprContext::Load) => {
+                (sub.value.as_ref(), sub.slice.as_ref())
+            }
+            Expr::Call(call)
+                if call.arguments.keywords.is_empty()
+                    && (1..=2).contains(&call.arguments.args.len()) =>
+            {
+                let Expr::Attribute(attr) = call.func.as_ref() else {
+                    return None;
+                };
+                if !matches!(attr.attr.as_str(), "get" | "pop" | "setdefault") {
+                    return None;
+                }
+                (attr.value.as_ref(), &call.arguments.args[0])
+            }
+            _ => return None,
+        };
+        let Expr::Call(ns_call) = namespace else {
+            return None;
+        };
+        if !ns_call.arguments.args.is_empty() || !ns_call.arguments.keywords.is_empty() {
+            return None;
+        }
+        let is_ns_producer = match ns_call.func.as_ref() {
+            Expr::Name(n) => {
+                (is_namespace_builtin(n.id.as_str())
+                    && !self.namespace_bindings.contains(n.id.as_str()))
+                    || self
+                        .expand_literal_getattr_bases(n.id.as_str())
+                        .iter()
+                        .any(|c| {
+                            matches!(
+                                c.as_str(),
+                                "builtins.globals" | "builtins.locals" | "builtins.vars"
+                            )
+                        })
+            }
+            Expr::Attribute(a) if is_namespace_builtin(a.attr.as_str()) => {
+                dotted_expr_name(&a.value)
+                    .and_then(|raw| self.resolve_loader_module(&raw))
+                    .as_deref()
+                    == Some("builtins")
+            }
+            _ => false,
+        };
+        is_ns_producer.then(|| expr_as_str(key_expr)).flatten()
+    }
+
+    fn namespace_key_is_io_reader(&self, key: &str) -> bool {
+        is_unambiguous_reflected_io_attr(key)
+            || matches!(key, "read_text" | "read_binary")
+            || self.expand_literal_getattr_bases(key).iter().any(|cand| {
+                is_io_asset_module(cand)
+                    || cand
+                        .rsplit_once('.')
+                        .is_some_and(|(m, a)| is_known_io_module_attr(m, a))
+            })
+    }
+
+    fn extract_literal_path_receiver(
+        &self,
+        inner_base: &Expr,
+        probe: &mut BTreeSet<String>,
+    ) -> bool {
+        match inner_base {
+            Expr::Call(recv_call) => {
+                let Some(recv_raw) = dotted_expr_name(&recv_call.func) else {
+                    return false;
+                };
+                let mut recv_matched = false;
+                let mut recv_all_literal = true;
+                for cand in self.expand_literal_getattr_bases(&recv_raw) {
+                    if matches!(
+                        cand.as_str(),
+                        "Path"
+                            | "pathlib.Path"
+                            | "PurePath"
+                            | "pathlib.PurePath"
+                            | "PurePosixPath"
+                            | "pathlib.PurePosixPath"
+                            | "PureWindowsPath"
+                            | "pathlib.PureWindowsPath"
+                            | "PosixPath"
+                            | "pathlib.PosixPath"
+                            | "WindowsPath"
+                            | "pathlib.WindowsPath"
+                    ) || cand.ends_with(".joinpath")
+                    {
+                        let (m, lit) =
+                            extract_io_call_asset_paths_status(&cand, recv_call, None, probe);
+                        if m {
+                            recv_matched = true;
+                            recv_all_literal &= lit;
+                        }
+                    }
+                }
+                recv_matched && recv_all_literal
+            }
+            Expr::BinOp(binop) if matches!(binop.op, Operator::Div) => {
+                extract_path_div_chain(inner_base)
+                    .is_some_and(|(joined, _)| record_io_asset_path_valid(&joined, probe))
+            }
+            _ => false,
+        }
+    }
+
+    fn extract_literal_getattr_any<'b>(
+        &self,
+        call: &'b ast::ExprCall,
+    ) -> Option<(&'b Expr, &'b str)> {
+        let args = &call.arguments.args;
+        if !call.arguments.keywords.is_empty()
+            || !(2..=3).contains(&args.len())
+            || args.iter().any(|a| matches!(a, Expr::Starred(_)))
+            || !self.is_builtin_getattr_callee(&call.func)
+        {
+            return None;
+        }
+        let attr = expr_as_str(&args[1])?;
+        Some((&args[0], attr))
+    }
+
+    fn extract_reflected_getattr_io_call(
+        &mut self,
+        inner_base: &Expr,
+        attr_name: &str,
+        outer_call: &ast::ExprCall,
+    ) -> bool {
+        let cand_bases = dotted_expr_name(inner_base)
+            .map(|raw| self.expand_literal_getattr_bases(&raw))
+            .unwrap_or_default();
+        let known_mod_io = cand_bases
+            .iter()
+            .any(|b| is_known_io_module_attr(b, attr_name));
+        let is_unambiguous = is_unambiguous_reflected_io_attr(attr_name);
+        let is_read_resource_attr = matches!(attr_name, "read_text" | "read_binary");
+        let is_open_family = matches!(attr_name, "open" | "open_code" | "FileIO");
+        let is_pkg_resource_attr = matches!(
+            attr_name,
+            "open_text" | "open_binary" | "read_text" | "read_binary" | "get_data"
+        );
+        let is_soft_io_method = matches!(attr_name, "read" | "connect" | "Config");
+        if !known_mod_io && !is_unambiguous && !is_read_resource_attr && !is_soft_io_method {
+            return false;
+        }
+
+        let mut matched = false;
+        let mut all_literal = true;
+        for base in &cand_bases {
+            if is_open_family && !is_path_taking_open_module(base) {
+                continue;
+            }
+            let synthetic = format!("{base}.{attr_name}");
+            let (m, lit) = extract_io_call_asset_paths_status(
+                &synthetic,
+                outer_call,
+                Some(inner_base),
+                &mut self.asset_path_refs,
+            );
+            if m {
+                matched = true;
+                all_literal &= lit;
+            }
+        }
+        if !is_open_family && !is_pkg_resource_attr {
+            for fallback in [attr_name.to_owned(), format!("_.{attr_name}")] {
+                let (m, lit) = extract_io_call_asset_paths_status(
+                    &fallback,
+                    outer_call,
+                    Some(inner_base),
+                    &mut self.asset_path_refs,
+                );
+                if m {
+                    matched = true;
+                    all_literal &= lit;
+                }
+            }
+        }
+
+        // `getattr(Path("VERSION"), "open")("r")` / `getattr(ROOT / "VERSION", "open")(mode="r")`
+        // / `getattr(Path("VERSION"), "read_text")()`: `Path.open()` and `Path.read_text()` carry
+        // their path on the receiver expression, not `outer_call`'s mode/encoding args.
+        let has_path_or_resource_kwarg = outer_call.arguments.keywords.iter().any(|kw| {
+            matches!(
+                kw.arg.as_deref(),
+                Some("file" | "filename" | "files" | "path" | "package" | "resource")
+            )
+        });
+        if !matched
+            && matches!(attr_name, "open" | "read_text")
+            && !has_path_or_resource_kwarg
+            && !cand_bases.iter().any(|b| is_io_asset_module(b))
+        {
+            let mut probe = BTreeSet::new();
+            if self.extract_literal_path_receiver(inner_base, &mut probe) {
+                self.asset_path_refs.extend(probe);
+                matched = true;
+                all_literal = true;
+            }
+        }
+
+        if matched && all_literal {
+            true
+        } else {
+            if known_mod_io || is_unambiguous || is_read_resource_attr {
+                self.uses_unresolvable_asset_io = true;
+                self.dynamic_import_reasons
+                    .insert(format!("reflected_io:getattr.{attr_name}(<dynamic>)"));
+            }
+            false
+        }
     }
 
     fn resolve_sys_reflective_callee(&self, func: &Expr) -> Option<&'static str> {
@@ -7921,6 +8401,15 @@ impl ExtractCtx<'_> {
                 "vars" | "builtins.vars" => return Some("builtins.vars"),
                 "attrgetter" | "operator.attrgetter" | "_operator.attrgetter" => {
                     return Some("operator.attrgetter");
+                }
+                "methodcaller" | "operator.methodcaller" | "_operator.methodcaller" => {
+                    return Some("operator.methodcaller");
+                }
+                "__pyrn_operator__.attrgetter_bound" => {
+                    return Some("__pyrn_operator__.attrgetter_bound");
+                }
+                "__pyrn_operator__.methodcaller_bound" => {
+                    return Some("__pyrn_operator__.methodcaller_bound");
                 }
                 "getattr_static" | "inspect.getattr_static" => {
                     return Some("inspect.getattr_static");
@@ -8011,6 +8500,7 @@ impl ExtractCtx<'_> {
         &mut self,
         base_expr: &Expr,
         attr_name: &str,
+        is_resolved_direct_io: bool,
         taints: &mut Vec<String>,
     ) {
         let target_dotted = dotted_expr_name(base_expr);
@@ -8043,12 +8533,34 @@ impl ExtractCtx<'_> {
             self.dynamic_import_reasons
                 .insert("module_registry:sys.modules".to_owned());
         }
-        if matches!(attr_name, "__dict__" | "__getattribute__")
-            && cand_bases.iter().any(|b| b == "sys" || b.ends_with(".sys"))
-        {
-            self.uses_unresolvable_dynamic_import = true;
+        if matches!(attr_name, "__dict__" | "__getattribute__") {
+            if cand_bases.iter().any(|b| b == "sys" || b.ends_with(".sys")) {
+                self.uses_unresolvable_dynamic_import = true;
+                self.dynamic_import_reasons
+                    .insert(format!("module_registry:sys.{attr_name}"));
+            }
+            if let Some(io_mod) = cand_bases.iter().find(|b| is_io_asset_module(b)) {
+                self.uses_unresolvable_asset_io = true;
+                self.dynamic_import_reasons
+                    .insert(format!("reflected_io:{io_mod}.{attr_name}"));
+            }
+        }
+        if matches!(attr_name, "__builtins__" | "f_builtins") {
+            self.uses_unresolvable_asset_io = true;
             self.dynamic_import_reasons
-                .insert(format!("module_registry:sys.{attr_name}"));
+                .insert(format!("reflected_io:{attr_name}"));
+        }
+        if !is_resolved_direct_io
+            && (is_unambiguous_reflected_io_attr(attr_name)
+                || matches!(attr_name, "read_text" | "read_binary")
+                || cand_bases
+                    .iter()
+                    .any(|b| is_known_io_module_attr(b, attr_name)))
+        {
+            self.uses_unresolvable_asset_io = true;
+            self.uses_unresolved_namespace = true;
+            self.dynamic_import_reasons
+                .insert(format!("reflected_io:getattr.{attr_name}"));
         }
         if is_checkout_location_attr(attr_name) {
             push_checkout_loc_tag(taints);
@@ -8274,6 +8786,11 @@ impl ExtractCtx<'_> {
             || n.id.as_str() == "__builtins__"
         {
             self.uses_unresolved_namespace = true;
+        }
+        if n.id.as_str() == "__builtins__" {
+            self.uses_unresolvable_asset_io = true;
+            self.dynamic_import_reasons
+                .insert("reflected_io:__builtins__".to_owned());
         }
         if is_annotation_evaluator(n.id.as_str()) {
             self.uses_unresolvable_dynamic_import = true;
@@ -8591,44 +9108,209 @@ fn collapse_relative_path_segments(raw: &str) -> Option<(String, Option<String>)
     Some((collapsed, suffix))
 }
 
-fn record_io_asset_path(raw: &str, out: &mut BTreeSet<String>) {
-    if !is_valid_io_asset_path(raw) {
-        return;
+fn unwrap_named_expr(mut expr: &Expr) -> &Expr {
+    while let Expr::Named(named) = expr {
+        expr = named.value.as_ref();
     }
-    if let Some((collapsed, suffix)) = collapse_relative_path_segments(raw) {
-        if is_valid_io_asset_path(&collapsed) {
-            out.insert(collapsed);
-        }
-        if let Some(suf) = suffix
-            && is_valid_io_asset_path(&suf)
-        {
-            out.insert(suf);
-        }
-    }
+    expr
 }
 
-fn collect_io_path_arg(expr: &Expr, out: &mut BTreeSet<String>) {
+fn record_io_asset_path_valid(raw: &str, out: &mut BTreeSet<String>) -> bool {
+    if !is_valid_io_asset_path(raw) {
+        return false;
+    }
+    let Some((collapsed, suffix)) = collapse_relative_path_segments(raw) else {
+        return false;
+    };
+    let mut recorded = false;
+    if is_valid_io_asset_path(&collapsed) {
+        out.insert(collapsed);
+        recorded = true;
+    }
+    if let Some(suf) = suffix
+        && is_valid_io_asset_path(&suf)
+    {
+        out.insert(suf);
+        recorded = true;
+    }
+    recorded
+}
+
+fn record_io_asset_path(raw: &str, out: &mut BTreeSet<String>) {
+    let _ = record_io_asset_path_valid(raw, out);
+}
+
+fn is_path_taking_open_module(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "io" | "_io" | "builtins" | "codecs" | "_codecs" | "os" | "posix" | "nt"
+    )
+}
+
+fn is_io_asset_module(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "io" | "_io"
+            | "builtins"
+            | "os"
+            | "posix"
+            | "nt"
+            | "os.path"
+            | "posixpath"
+            | "ntpath"
+            | "pathlib"
+            | "codecs"
+            | "_codecs"
+            | "fileinput"
+            | "shutil"
+            | "glob"
+            | "sqlite3"
+            | "ctypes"
+            | "logging.config"
+            | "dotenv"
+            | "alembic.config"
+            | "importlib.resources"
+            | "pkgutil"
+    )
+}
+
+fn is_unambiguous_reflected_io_attr(attr: &str) -> bool {
+    matches!(
+        attr,
+        "open"
+            | "open_code"
+            | "FileIO"
+            | "FileInput"
+            | "open_resource"
+            | "open_instance_resource"
+            | "from_pyfile"
+            | "from_file"
+            | "from_toml"
+            | "from_json"
+            | "render_template"
+            | "get_template"
+            | "send_file"
+            | "send_from_directory"
+            | "read_file"
+            | "read_files"
+            | "fileConfig"
+            | "dotenv_values"
+            | "load_dotenv"
+            | "find_dotenv"
+            | "joinpath"
+            | "with_name"
+            | "listdir"
+            | "scandir"
+            | "iglob"
+            | "lstat"
+            | "copyfile"
+            | "copy2"
+            | "isfile"
+            | "isdir"
+            | "abspath"
+            | "realpath"
+            | "Path"
+            | "PurePath"
+            | "PurePosixPath"
+            | "PureWindowsPath"
+            | "PosixPath"
+            | "WindowsPath"
+            | "CDLL"
+            | "PyDLL"
+            | "WinDLL"
+            | "OleDLL"
+            | "LoadLibrary"
+            | "dlopen"
+            | "get_data"
+            | "open_text"
+            | "open_binary"
+    )
+}
+
+fn is_known_io_module_attr(base: &str, attr: &str) -> bool {
+    matches!(
+        (base, attr),
+        ("io" | "_io", "open" | "open_code" | "FileIO")
+            | ("builtins", "open")
+            | ("codecs" | "_codecs", "open")
+            | (
+                "os",
+                "open" | "stat" | "lstat" | "listdir" | "scandir" | "walk" | "path"
+            )
+            | (
+                "posix" | "nt",
+                "open" | "stat" | "lstat" | "listdir" | "scandir"
+            )
+            | (
+                "os.path" | "posixpath" | "ntpath",
+                "join" | "exists" | "isfile" | "isdir" | "abspath" | "realpath"
+            )
+            | (
+                "pathlib",
+                "Path"
+                    | "PurePath"
+                    | "PurePosixPath"
+                    | "PureWindowsPath"
+                    | "PosixPath"
+                    | "WindowsPath"
+            )
+            | ("fileinput", "input" | "FileInput")
+            | ("shutil", "copy" | "copyfile" | "copy2")
+            | ("glob", "glob" | "iglob")
+            | ("sqlite3", "connect")
+            | (
+                "ctypes",
+                "CDLL" | "PyDLL" | "WinDLL" | "OleDLL" | "cdll" | "pydll" | "windll" | "oledll"
+            )
+            | ("logging.config", "fileConfig")
+            | ("dotenv", "dotenv_values" | "load_dotenv" | "find_dotenv")
+            | ("alembic.config", "Config")
+            | ("pkgutil", "get_data")
+            | ("importlib", "resources")
+            | (
+                "importlib.resources",
+                "files" | "open_text" | "open_binary" | "read_text" | "read_binary" | "path"
+            )
+    )
+}
+
+fn collect_io_path_arg(expr: &Expr, out: &mut BTreeSet<String>) -> bool {
     match expr {
-        Expr::StringLiteral(s) => {
-            record_io_asset_path(s.value.to_str(), out);
-        }
+        Expr::StringLiteral(s) => record_io_asset_path_valid(s.value.to_str(), out),
         Expr::List(l) => {
-            for e in &l.elts {
-                collect_io_path_arg(e, out);
-            }
+            !l.elts.is_empty()
+                && l.elts.iter().fold(true, |acc, e| {
+                    let ok = collect_io_path_arg(e, out);
+                    acc && ok
+                })
         }
         Expr::Tuple(t) => {
-            for e in &t.elts {
-                collect_io_path_arg(e, out);
-            }
+            !t.elts.is_empty()
+                && t.elts.iter().fold(true, |acc, e| {
+                    let ok = collect_io_path_arg(e, out);
+                    acc && ok
+                })
         }
-        _ => {}
+        _ => false,
     }
 }
 
 fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTreeSet<String>) {
+    let _ = extract_io_call_asset_paths_status(callee, call, None, out);
+}
+
+/// Extract static asset path references from an I/O / config / template / DB call, returning
+/// `(matched_io_callee, all_path_args_statically_resolved)`.
+fn extract_io_call_asset_paths_status(
+    callee: &str,
+    call: &ast::ExprCall,
+    receiver_override: Option<&Expr>,
+    out: &mut BTreeSet<String>,
+) -> (bool, bool) {
     let call_args = &call.arguments.args;
     let call_keywords = &call.arguments.keywords;
+    let has_unpack = call_args.iter().any(|a| matches!(a, Expr::Starred(_)))
+        || call_keywords.iter().any(|kw| kw.arg.is_none());
     // 1. Multi-segment path constructors / joiners (`Path("a", "b")`, `os.path.join(ROOT, "VERSION")`,
     //    `ROOT.joinpath("config", "app.ini")`).
     let is_path_joiner = matches!(
@@ -8641,6 +9323,10 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
             | "pathlib.PurePosixPath"
             | "PureWindowsPath"
             | "pathlib.PureWindowsPath"
+            | "PosixPath"
+            | "pathlib.PosixPath"
+            | "WindowsPath"
+            | "pathlib.WindowsPath"
             | "os.path.join"
             | "path.join"
             | "posixpath.join"
@@ -8659,28 +9345,55 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
             }
             break;
         }
+        let mut recorded_valid = false;
+        let mut resolved_recv_pkg = false;
         if !tail_parts.is_empty() {
             tail_parts.reverse();
             let tail_joined = tail_parts.join("/");
             // Handle `importlib.resources.files("pkg.sub").joinpath("VERSION_TAG")`.
-            if callee.ends_with(".joinpath")
-                && let Expr::Attribute(attr) = call.func.as_ref()
-                && let Some(pkg_dir) = extract_resources_files_pkg_dir(&attr.value)
-            {
-                let full = format!("{pkg_dir}/{tail_joined}");
-                record_io_asset_path(&full, out);
+            if callee.ends_with(".joinpath") {
+                let recv = receiver_override.or_else(|| match call.func.as_ref() {
+                    Expr::Attribute(attr) => Some(attr.value.as_ref()),
+                    _ => None,
+                });
+                if let Some(recv_expr) = recv
+                    && let Some(pkg_dir) = extract_resources_files_pkg_dir(recv_expr)
+                {
+                    let full = format!("{pkg_dir}/{tail_joined}");
+                    if record_io_asset_path_valid(&full, out) {
+                        recorded_valid = true;
+                        resolved_recv_pkg = true;
+                    }
+                }
             }
-            record_io_asset_path(&tail_joined, out);
+            if record_io_asset_path_valid(&tail_joined, out) {
+                recorded_valid = true;
+            }
         }
-        return;
+        let all_args_literal = !has_unpack
+            && call_keywords.is_empty()
+            && !call_args.is_empty()
+            && tail_parts.len() == call_args.len()
+            && (!callee.ends_with(".joinpath") || resolved_recv_pkg);
+        return (true, recorded_valid && all_args_literal);
     }
 
     // 2. Two-argument directory+filename helpers (`send_from_directory("static", "app.js")`,
-    //    `pkgutil.get_data("myapp.sub", "data/rules.json")`).
-    let is_pkgutil_get_data = callee == "pkgutil.get_data" || callee == "get_data";
+    //    `pkgutil.get_data("myapp.sub", "data/rules.json")`,
+    //    `importlib.resources.open_text("myapp.sub", "VERSION")`).
+    let is_pkg_resource = matches!(
+        callee,
+        "pkgutil.get_data"
+            | "get_data"
+            | "importlib.resources.open_text"
+            | "importlib.resources.open_binary"
+            | "importlib.resources.read_text"
+            | "importlib.resources.read_binary"
+            | "importlib.resources.path"
+    );
     if callee == "send_from_directory"
         || callee.ends_with(".send_from_directory")
-        || is_pkgutil_get_data
+        || is_pkg_resource
     {
         let mut parts: Vec<&str> = Vec::new();
         for arg in call_args.iter().take(2) {
@@ -8691,25 +9404,43 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
             }
         }
         if parts.len() == 2 {
-            let base_dir = if is_pkgutil_get_data {
+            let base_dir = if is_pkg_resource {
                 parts[0].replace('.', "/")
             } else {
                 parts[0].to_owned()
             };
             let joined = format!("{}/{}", base_dir.trim_end_matches('/'), parts[1]);
-            record_io_asset_path(&joined, out);
+            let joined_valid = record_io_asset_path_valid(&joined, out);
             record_io_asset_path(parts[1], out);
+            return (true, !has_unpack && joined_valid);
         } else if let Some(&single) = parts.first() {
             record_io_asset_path(single, out);
         }
-        return;
+        return (true, false);
     }
 
     // 3. Single-path IO / config / template / DB calls (including extensionless root files like
     //    `open("VERSION")`, `from_pyfile("flask_settings.cfg")`, `render_template("index.html")`).
     let single_path_kwarg: Option<&[&str]> = if matches!(
         callee,
-        "open" | "io.open" | "codecs.open" | "os.open" | "fileinput.input"
+        "open"
+            | "builtins.open"
+            | "io.open"
+            | "_io.open"
+            | "io.open_code"
+            | "_io.open_code"
+            | "open_code"
+            | "io.FileIO"
+            | "_io.FileIO"
+            | "FileIO"
+            | "codecs.open"
+            | "_codecs.open"
+            | "os.open"
+            | "posix.open"
+            | "nt.open"
+            | "fileinput.input"
+            | "fileinput.FileInput"
+            | "FileInput"
     ) {
         Some(&["file", "filename", "files", "path"])
     } else if callee == "from_pyfile"
@@ -8776,16 +9507,44 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
             | "os.path.isdir"
             | "os.path.abspath"
             | "os.path.realpath"
+            | "posixpath.exists"
+            | "posixpath.isfile"
+            | "posixpath.isdir"
+            | "posixpath.abspath"
+            | "posixpath.realpath"
+            | "ntpath.exists"
+            | "ntpath.isfile"
+            | "ntpath.isdir"
+            | "ntpath.abspath"
+            | "ntpath.realpath"
             | "os.stat"
             | "os.lstat"
             | "os.listdir"
             | "os.scandir"
             | "os.walk"
+            | "posix.stat"
+            | "posix.lstat"
+            | "posix.listdir"
+            | "posix.scandir"
+            | "nt.stat"
+            | "nt.lstat"
+            | "nt.listdir"
+            | "nt.scandir"
             | "glob.glob"
             | "glob.iglob"
             | "shutil.copy"
             | "shutil.copyfile"
             | "shutil.copy2"
+            | "listdir"
+            | "scandir"
+            | "iglob"
+            | "lstat"
+            | "copyfile"
+            | "copy2"
+            | "isfile"
+            | "isdir"
+            | "abspath"
+            | "realpath"
     ) || callee.ends_with(".with_name")
     {
         Some(&["path", "pathname", "src", "name"])
@@ -8793,16 +9552,29 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
         None
     };
 
+    let mut matched = false;
+    let mut saw_path_slot = false;
+    let mut all_slots_literal = !has_unpack;
     if let Some(kw_names) = single_path_kwarg {
+        matched = true;
         if let Some(first) = call_args.first() {
-            collect_io_path_arg(first, out);
+            saw_path_slot = true;
+            if !collect_io_path_arg(first, out) {
+                all_slots_literal = false;
+            }
         }
         for kw in call_keywords {
             if let Some(ref arg_name) = kw.arg
                 && kw_names.contains(&arg_name.as_str())
             {
-                collect_io_path_arg(&kw.value, out);
+                saw_path_slot = true;
+                if !collect_io_path_arg(&kw.value, out) {
+                    all_slots_literal = false;
+                }
             }
+        }
+        if callee.ends_with(".with_name") {
+            all_slots_literal = false;
         }
     }
 
@@ -8812,9 +9584,10 @@ fn extract_io_call_asset_paths(callee: &str, call: &ast::ExprCall, out: &mut BTr
         if let Some(ref arg_name) = kw.arg
             && matches!(arg_name.as_str(), "template_folder" | "static_folder")
         {
-            collect_io_path_arg(&kw.value, out);
+            let _ = collect_io_path_arg(&kw.value, out);
         }
     }
+    (matched, matched && saw_path_slot && all_slots_literal)
 }
 
 /// Environment variables strictly controlled (overridden or stripped) by `WorkerSandbox`
