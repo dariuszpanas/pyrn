@@ -6,7 +6,8 @@ use std::fs;
 
 use pyrn_core::config::PyrnConfig;
 use pyrn_runner::discovery::{
-    DiscoveryOptions, apply_pytest_cli_overrides_with_env_addopts, discover_test_files,
+    DiscoveryOptions, apply_pytest_cli_overrides_with_env_addopts,
+    apply_pytest_cli_overrides_with_env_addopts_and_pythonpath, discover_test_files,
     discover_test_files_with_options, discover_test_files_with_options_and_env_addopts,
 };
 
@@ -860,4 +861,377 @@ fn runner_discovery_preserves_pytest_addopts_env_roots_and_ignores() {
         discover_env(&PyrnConfig::load_from_dir(root), &[], Some("--pyargs"))
             .contains(&"test_top.py".to_owned())
     );
+}
+
+#[test]
+fn runner_discovery_resolves_absolute_and_parent_escaping_addopts_targets() {
+    // `PRRT_kwDOV9gUg87AaPVp`: absolute, nodeid-suffixed, `..`-reentering, and symlinked targets
+    // in config `addopts`, `PYTEST_ADDOPTS`, passthrough `extra_pytest_args`, and `testpaths`
+    // exempt only the targeted in-repo subtree while outside targets & repo-root stay ignored.
+    let tmp = tempfile::tempdir().expect("tempdir abs runner");
+    let repo = tmp.path().join("myrepo");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(repo.join("tests/sub")).unwrap();
+    fs::create_dir_all(repo.join("docs_src")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(repo.join("test_root.py"), "def test_r(): assert True\n").unwrap();
+    fs::write(
+        repo.join("tests/test_ok.py"),
+        "def test_ok(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/sub/test_sub.py"),
+        "def test_sub(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("docs_src/test_doc.py"),
+        "def test_doc(): assert True\n",
+    )
+    .unwrap();
+    fs::write(outside.join("test_ext.py"), "def test_ext(): assert True\n").unwrap();
+
+    let repo_posix = repo.to_string_lossy().replace('\\', "/");
+    let outside_posix = outside.to_string_lossy().replace('\\', "/");
+    let discover_env = |base: &PyrnConfig, extra: &[String], env_addopts: Option<&str>| {
+        let (files, _) = discover_test_files_with_options_and_env_addopts(
+            &repo,
+            &[],
+            None,
+            base,
+            &DiscoveryOptions {
+                config_file: None,
+                extra_pytest_args: extra,
+                doctest_modules: false,
+            },
+            env_addopts,
+        )
+        .expect("discover abs");
+        rels(&files)
+    };
+
+    // 1. Config `addopts = --ignore=tests --ignore=tests/sub --ignore=docs_src '/repo/tests'`.
+    fs::write(
+        repo.join("pytest.ini"),
+        format!(
+            "[pytest]\naddopts = --ignore=tests --ignore=tests/sub --ignore=docs_src '{repo_posix}/tests'\n"
+        ),
+    )
+    .unwrap();
+    let loaded = PyrnConfig::load_from_dir(&repo);
+    for base in [&loaded, &PyrnConfig::default()] {
+        assert_eq!(
+            discover_env(base, &[], None),
+            vec!["test_root.py", "tests/test_ok.py"]
+        );
+    }
+
+    // 2. Absolute nested file target with `::nodeid` suffix descends through ignored `tests/sub`.
+    fs::write(
+        repo.join("pytest.ini"),
+        format!(
+            "[pytest]\naddopts = --ignore=tests --ignore=docs_src '{repo_posix}/tests/sub/test_sub.py::test_sub'\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        discover_env(&PyrnConfig::default(), &[], None),
+        vec!["test_root.py", "tests/sub/test_sub.py"]
+    );
+
+    // 3. `..`-reentering relative path `../myrepo/tests` exempts `tests` while keeping `docs_src`
+    //    and `tests/sub` ignored; bare `..`, repo root itself, and outside dir do NOT exempt.
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=tests --ignore=tests/sub --ignore=docs_src ../myrepo/tests\n",
+    )
+    .unwrap();
+    assert_eq!(
+        discover_env(&PyrnConfig::default(), &[], None),
+        vec!["test_root.py", "tests/test_ok.py"]
+    );
+    for non_exempt in [
+        "..".to_owned(),
+        format!("'{repo_posix}'"),
+        format!("'{outside_posix}'"),
+    ] {
+        fs::write(
+            repo.join("pytest.ini"),
+            format!("[pytest]\naddopts = --ignore=tests --ignore=docs_src {non_exempt}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            discover_env(&PyrnConfig::default(), &[], None),
+            vec!["test_root.py"],
+            "non_exempt={non_exempt}"
+        );
+    }
+
+    // 4. `PYTEST_ADDOPTS` and passthrough `extra_pytest_args` with absolute targets.
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore=tests --ignore=docs_src\n",
+    )
+    .unwrap();
+    let loaded_ign = PyrnConfig::load_from_dir(&repo);
+    let env_target = format!("'{repo_posix}/tests/test_ok.py::test_ok'");
+    assert_eq!(
+        discover_env(&loaded_ign, &[], Some(&env_target)),
+        vec!["test_root.py", "tests/test_ok.py"]
+    );
+    let extra_target = vec![format!("{repo_posix}/tests")];
+    assert_eq!(
+        discover_env(&loaded_ign, &extra_target, None),
+        vec!["test_root.py", "tests/sub/test_sub.py", "tests/test_ok.py"]
+    );
+
+    // 5. Absolute `testpaths = '/repo/tests'` and Windows case-folded drive/path forms.
+    fs::write(
+        repo.join("pytest.ini"),
+        format!("[pytest]\ntestpaths = '{repo_posix}/tests'\naddopts = --ignore=tests\n"),
+    )
+    .unwrap();
+    let (tp_cfg, _) =
+        apply_pytest_cli_overrides_with_env_addopts(&repo, &PyrnConfig::default(), None, &[], None);
+    assert!(!tp_cfg.is_collection_ignored("tests/test_ok.py"));
+
+    #[cfg(windows)]
+    {
+        fs::write(
+            repo.join("pytest.ini"),
+            format!(
+                "[pytest]\naddopts = --ignore=tests --ignore=docs_src '{}/TESTS'\n",
+                repo_posix.to_uppercase()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            discover_env(&PyrnConfig::default(), &[], None),
+            vec!["test_root.py", "tests/sub/test_sub.py", "tests/test_ok.py"]
+        );
+    }
+
+    // 6. Symlinked (or NTFS junction on Windows) repository alias (`/link_to_repo/tests` and
+    //    `/link_to_repo/tests/nonexistent/..` collapsing lexically like `os.path.abspath`).
+    let link_repo = tmp.path().join("link_to_repo");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&repo, &link_repo).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&repo, &link_repo).is_ok()
+        || std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_repo)
+            .arg(&repo)
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if linked {
+        let link_posix = link_repo.to_string_lossy().replace('\\', "/");
+        for target in [
+            format!("{link_posix}/tests"),
+            format!("{link_posix}/tests/nonexistent/.."),
+        ] {
+            fs::write(
+                repo.join("pytest.ini"),
+                format!("[pytest]\naddopts = --ignore=tests --ignore=docs_src '{target}'\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                discover_env(&PyrnConfig::default(), &[], None),
+                vec!["test_root.py", "tests/sub/test_sub.py", "tests/test_ok.py"],
+                "target={target}"
+            );
+        }
+        // `<link>/tests/nonexistent/../sub` exempts only `tests/sub`, leaving `tests/test_ok.py` ignored.
+        fs::write(
+            repo.join("pytest.ini"),
+            format!(
+                "[pytest]\naddopts = --ignore=tests --ignore=docs_src '{link_posix}/tests/nonexistent/../sub'\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            discover_env(&PyrnConfig::default(), &[], None),
+            vec!["test_root.py", "tests/sub/test_sub.py"]
+        );
+        // `<link>/nonexistent/..` collapses to repo root and does NOT exempt `tests/`.
+        fs::write(
+            repo.join("pytest.ini"),
+            format!("[pytest]\naddopts = --ignore=tests --ignore=docs_src '{link_posix}/nonexistent/..'\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            discover_env(&PyrnConfig::default(), &[], None),
+            vec!["test_root.py"]
+        );
+        let _ = fs::remove_dir(&link_repo);
+    }
+
+    // 7. Absolute parent-glob `testpaths` fails open; provably outside `testpaths` stays pruned.
+    let parent_posix = tmp.path().to_string_lossy().replace('\\', "/");
+    fs::write(
+        repo.join("pytest.ini"),
+        format!("[pytest]\ntestpaths = '{parent_posix}/*repo/tests'\naddopts = --ignore=tests\n"),
+    )
+    .unwrap();
+    let (glob_tp_cfg, _) =
+        apply_pytest_cli_overrides_with_env_addopts(&repo, &PyrnConfig::default(), None, &[], None);
+    assert!(!glob_tp_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert!(!glob_tp_cfg.is_collection_ignored("tests/test_ok.py"));
+
+    let outside_tp = tmp.path().join("outside_tp/tests");
+    fs::create_dir_all(&outside_tp).unwrap();
+    let outside_tp_posix = outside_tp.to_string_lossy().replace('\\', "/");
+    fs::write(
+        repo.join("pytest.ini"),
+        format!("[pytest]\ntestpaths = '{outside_tp_posix}'\naddopts = --ignore=tests\n"),
+    )
+    .unwrap();
+    let (out_tp_cfg, _) =
+        apply_pytest_cli_overrides_with_env_addopts(&repo, &PyrnConfig::default(), None, &[], None);
+    assert!(out_tp_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert!(out_tp_cfg.is_collection_ignored("tests/test_ok.py"));
+
+    // 8. `--pyargs` with relative `pythonpath`, `-o pythonpath=...`, `addopts -o pythonpath=...`,
+    //    cross-source `PYTEST_ADDOPTS`, and absolute `pythonpath = <repo>/src`.
+    fs::create_dir_all(repo.join("src/pkg")).unwrap();
+    fs::write(repo.join("src/pkg/__init__.py"), "").unwrap();
+    fs::write(repo.join("src/pkg/test_mod.py"), "def test_m(): pass\n").unwrap();
+    fs::write(repo.join("src/pkg/test_other.py"), "def test_o(): pass\n").unwrap();
+    fs::create_dir_all(repo.join("alt/pkg")).unwrap();
+    fs::write(repo.join("alt/pkg/__init__.py"), "").unwrap();
+    fs::write(repo.join("alt/pkg/test_mod.py"), "def test_m(): pass\n").unwrap();
+
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\npythonpath = src\naddopts = --pyargs --ignore=tests --ignore=docs_src --ignore=src/pkg --ignore=alt/pkg pkg.test_mod\n",
+    )
+    .unwrap();
+    assert_eq!(
+        discover_env(&PyrnConfig::default(), &[], None),
+        vec!["src/pkg/test_mod.py", "test_root.py"]
+    );
+
+    // Explicit `-o pythonpath=alt` switches the expanded `--pyargs` root from `src` to `alt`.
+    let alt_override = vec!["-o".to_owned(), "pythonpath=alt".to_owned()];
+    assert_eq!(
+        discover_env(&PyrnConfig::default(), &alt_override, None),
+        vec!["alt/pkg/test_mod.py", "test_root.py"]
+    );
+
+    // `PYTEST_ADDOPTS` enabling `--pyargs` with config `pythonpath = src`.
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\npythonpath = src\naddopts = --ignore=tests --ignore=docs_src --ignore=src/pkg --ignore=alt/pkg\n",
+    )
+    .unwrap();
+    assert_eq!(
+        discover_env(&PyrnConfig::default(), &[], Some("--pyargs pkg.test_mod")),
+        vec!["src/pkg/test_mod.py", "test_root.py"]
+    );
+
+    // Absolute `pythonpath = <repo>/src` resolves into `src/pkg/test_mod.py` without un-ignoring siblings.
+    fs::write(
+        repo.join("pytest.ini"),
+        format!(
+            "[pytest]\npythonpath = '{repo_posix}/src'\naddopts = --pyargs --ignore=tests --ignore=docs_src --ignore=src/pkg --ignore=alt/pkg pkg.test_mod\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        discover_env(&PyrnConfig::default(), &[], None),
+        vec!["src/pkg/test_mod.py", "test_root.py"]
+    );
+
+    // 9. `testpaths` + `--pyargs` with no positional args (with and without `pythonpath`),
+    //    prior unresolved `testpaths` inside `base.pytest_addopts_unresolved_roots`, and explicit
+    //    `PYTHONPATH` via `apply_pytest_cli_overrides_with_env_addopts_and_pythonpath`.
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\npythonpath = src\ntestpaths = pkg.test_mod\naddopts = --pyargs --ignore=src/pkg --ignore=docs_src\n",
+    )
+    .unwrap();
+    let (tp_pyargs_pp, _) =
+        apply_pytest_cli_overrides_with_env_addopts(&repo, &PyrnConfig::default(), None, &[], None);
+    assert!(!tp_pyargs_pp.is_collection_ignored("src/pkg/test_mod.py"));
+    assert!(tp_pyargs_pp.is_collection_ignored("src/pkg/test_other.py"));
+    assert!(tp_pyargs_pp.is_collection_ignored("docs_src/test_doc.py"));
+
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = pkg2.test_m2\naddopts = --pyargs --ignore=pkg2\n",
+    )
+    .unwrap();
+    let (tp_pyargs_root, _) =
+        apply_pytest_cli_overrides_with_env_addopts(&repo, &PyrnConfig::default(), None, &[], None);
+    assert!(!tp_pyargs_root.is_collection_ignored("pkg2/test_m2.py"));
+    assert!(tp_pyargs_root.is_collection_ignored("pkg2/test_other.py"));
+
+    // Prior unresolved `testpaths` entry in `base` (no `addopts` in `pytest.ini`, `--pyargs` from
+    // `PYTEST_ADDOPTS`) must NOT be mistaken for a positional target.
+    let prior_outside = format!("{outside_tp_posix}/missing_sub");
+    fs::write(
+        repo.join("pytest.ini"),
+        format!("[pytest]\npythonpath = src\ntestpaths = pkg.test_mod '{prior_outside}'\n"),
+    )
+    .unwrap();
+    let base_with_unresolved_tp = PyrnConfig {
+        testpaths: vec!["pkg.test_mod".to_owned(), prior_outside.clone()],
+        pytest_addopts_unresolved_roots: vec![prior_outside.clone()],
+        ..PyrnConfig::default()
+    };
+    let (tp_from_env_pyargs, _) = apply_pytest_cli_overrides_with_env_addopts(
+        &repo,
+        &base_with_unresolved_tp,
+        None,
+        &[],
+        Some("--pyargs --ignore=src/pkg --ignore=docs_src"),
+    );
+    assert!(
+        tp_from_env_pyargs
+            .pytest_addopts_unresolved_roots
+            .is_empty()
+    );
+    assert!(!tp_from_env_pyargs.is_collection_ignored("src/pkg/test_mod.py"));
+    assert!(tp_from_env_pyargs.is_collection_ignored("src/pkg/test_other.py"));
+    assert!(tp_from_env_pyargs.is_collection_ignored("docs_src/test_doc.py"));
+
+    // Replacing `base.testpaths` via `-o testpaths=pkg.test_mod` plus `PYTHONPATH=<repo>/src`.
+    fs::write(
+        repo.join("pytest.ini"),
+        format!("[pytest]\ntestpaths = '{prior_outside}'\n"),
+    )
+    .unwrap();
+    let abs_src = repo.join("src").to_string_lossy().into_owned();
+    let (tp_override_pp, _) = apply_pytest_cli_overrides_with_env_addopts_and_pythonpath(
+        &repo,
+        &base_with_unresolved_tp,
+        None,
+        &["-o".to_owned(), "testpaths=pkg.test_mod".to_owned()],
+        Some("--pyargs --ignore=src/pkg --ignore=docs_src"),
+        Some(&abs_src),
+    );
+    assert!(tp_override_pp.pytest_addopts_unresolved_roots.is_empty());
+    assert!(!tp_override_pp.is_collection_ignored("src/pkg/test_mod.py"));
+    assert!(tp_override_pp.is_collection_ignored("src/pkg/test_other.py"));
+    assert!(tp_override_pp.is_collection_ignored("docs_src/test_doc.py"));
+
+    // Positional `--pyargs` with `PYTHONPATH=<repo>/src` (and no `pythonpath` in `pytest.ini`).
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\naddopts = --pyargs --ignore=src/pkg --ignore=docs_src pkg.test_mod\n",
+    )
+    .unwrap();
+    let (env_pp_cfg, _) = apply_pytest_cli_overrides_with_env_addopts_and_pythonpath(
+        &repo,
+        &PyrnConfig::default(),
+        None,
+        &[],
+        None,
+        Some(&abs_src),
+    );
+    assert!(env_pp_cfg.pytest_addopts_unresolved_roots.is_empty());
+    assert!(!env_pp_cfg.is_collection_ignored("src/pkg/test_mod.py"));
+    assert!(env_pp_cfg.is_collection_ignored("src/pkg/test_other.py"));
+    assert!(env_pp_cfg.is_collection_ignored("docs_src/test_doc.py"));
 }
