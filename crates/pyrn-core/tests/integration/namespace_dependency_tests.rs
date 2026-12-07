@@ -3886,11 +3886,23 @@ fn reflected_stat_and_metadata_readers_preserve_tia_and_cas_invalidation() {
             .iter()
             .position(|t| t.nodeid == "tests/test_meta.py::test_m")
             .unwrap();
-        assert_eq!(
-            g.test_safety[idx],
-            CacheSafety::DeterministicCacheable,
-            "literal metadata case {label} should remain DeterministicCacheable under verified trace"
-        );
+        if *label == "path_receiver_getattr_read_bytes_zero_arg" {
+            assert_eq!(
+                g.test_safety[idx],
+                CacheSafety::DeterministicCacheable,
+                "pure byte-content reader {label} should remain DeterministicCacheable under verified trace"
+            );
+        } else {
+            assert!(
+                matches!(
+                    g.test_safety[idx],
+                    CacheSafety::TaintedAlwaysRun { ref reasons }
+                        if reasons.iter().any(|r| r.starts_with("call:reflect.fs."))
+                ),
+                "metadata-sensitive literal reader {label} must retain call:reflect.fs.* taint (byte hashes exclude mtime/mode/inode): {:?}",
+                g.test_safety[idx]
+            );
+        }
     }
 
     let dynamic_cases: &[(&str, &str, &str)] = &[
@@ -4435,7 +4447,9 @@ fn computed_reflective_calls_metadata_and_defaults_fail_closed_with_exact_spans(
         );
     }
 
-    // 3. Literal Path.resolve / filecmp.cmp / __file__ anchors / param literal metadata stay clean.
+    // 3. Verified `__file__` anchors / pure reflected byte reads stay clean while literal
+    //    reflected `Path.resolve` keeps exact `asset_path_refs` (`!uses_unresolvable_asset_io`)
+    //    and retains `call:reflect.fs.resolve` for CAS soundness.
     let mut clean = InMemoryTree::default();
     clean.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
     clean.insert("VERSION", b"1\n".to_vec());
@@ -4449,11 +4463,18 @@ fn computed_reflective_calls_metadata_and_defaults_fail_closed_with_exact_spans(
             "REAL = os.path.realpath(__file__)\n",
             "ABSP = os.path.abspath(__file__)\n",
             "def p_exists(fs):\n",
-            "    return fs.path.exists('VERSION') and fs.stat('VERSION').st_size >= 0\n",
+            "    return fs.path.exists('VERSION')\n",
+            "def p_stat(fs):\n",
+            "    return fs.stat('VERSION').st_size >= 0\n",
             "def test_ok():\n",
-            "    _ = getattr(Path('VERSION'), 'resolve')(strict=True)\n",
-            "    assert filecmp.cmp('VERSION', 'OTHER.txt')\n",
+            "    _ = getattr(Path('VERSION'), 'read_bytes')()\n",
             "    assert p_exists(os) and BASE and REAL and ABSP\n",
+            "def test_reflected_resolve():\n",
+            "    assert getattr(Path('VERSION'), 'resolve')(strict=True)\n",
+            "def test_param_stat():\n",
+            "    assert p_stat(os)\n",
+            "def test_filecmp_cmp():\n",
+            "    assert filecmp.cmp('VERSION', 'OTHER.txt')\n",
         )
         .as_bytes()
         .to_vec(),
@@ -4467,7 +4488,29 @@ fn computed_reflective_calls_metadata_and_defaults_fail_closed_with_exact_spans(
         py.dynamic_import_reasons
     );
     assert!(py.module_taint_reasons.is_empty());
-    assert_eq!(g_clean.test_safety[0], CacheSafety::DeterministicCacheable);
+    let safety_of = |name: &str| {
+        let idx = g_clean
+            .tests
+            .iter()
+            .position(|t| t.nodeid == format!("tests/test_clean_io.py::{name}"))
+            .unwrap();
+        &g_clean.test_safety[idx]
+    };
+    assert_eq!(*safety_of("test_ok"), CacheSafety::DeterministicCacheable);
+    for (tname, expected) in [
+        ("test_reflected_resolve", "call:reflect.fs.resolve"),
+        ("test_param_stat", "call:reflect.fs.stat"),
+        ("test_filecmp_cmp", "call:reflect.fs.cmp"),
+    ] {
+        assert!(
+            matches!(
+                safety_of(tname),
+                CacheSafety::TaintedAlwaysRun { reasons } if reasons.iter().any(|r| r == expected)
+            ),
+            "{tname} must retain {expected}: {:?}",
+            safety_of(tname)
+        );
+    }
     assert!(py.asset_path_refs.iter().any(|p| p == "VERSION"));
     assert!(py.asset_path_refs.iter().any(|p| p == "OTHER.txt"));
 
@@ -5555,6 +5598,121 @@ fn review_373_374_conditional_defs_class_fixture_os_di_inspect_and_reflect_escap
             matches!(rec_clean.safety, CacheSafety::DeterministicCacheable),
             "test_clean avoiding Path(...) must stay DeterministicCacheable despite unused_path: {:?}",
             rec_clean.safety
+        );
+    }
+
+    // #423 #1 & #2: direct/parameterized/reflected-submod literal non-content metadata readers
+    // keep exact `asset_path_refs` (`!uses_unresolvable_asset_io`) while retaining `call:reflect.fs.*`,
+    // and dynamic reflected `path` / `Path` chains stay fail-closed for both TIA and CAS.
+    for (label, src, expect_unres, expected_taint) in [
+        (
+            "getattr_os_path_getmtime_lit",
+            "import os\ndef test_t():\n    return getattr(os, 'path').getmtime('VERSION')\n",
+            true,
+            "call:reflect.fs.getmtime",
+        ),
+        (
+            "aliased_getattr_os_path_getmtime_lit",
+            "import os\ndef test_t():\n    osp = getattr(os, 'path')\n    return osp.getmtime('VERSION')\n",
+            true,
+            "call:reflect.fs.getmtime",
+        ),
+        (
+            "direct_os_path_getmtime_lit",
+            "import os\ndef test_t():\n    return os.path.getmtime('VERSION')\n",
+            false,
+            "call:reflect.fs.getmtime",
+        ),
+        (
+            "imported_getmtime_lit",
+            "from os.path import getmtime\ndef test_t():\n    return getmtime('VERSION')\n",
+            false,
+            "call:reflect.fs.getmtime",
+        ),
+        (
+            "direct_os_stat_lit",
+            "import os\ndef test_t():\n    return os.stat('VERSION').st_mtime\n",
+            false,
+            "call:reflect.fs.stat",
+        ),
+        (
+            "direct_os_access_lit",
+            "import os\ndef test_t():\n    return os.access('VERSION', 0)\n",
+            false,
+            "call:reflect.fs.access",
+        ),
+        (
+            "path_owner_lit",
+            "from pathlib import Path\ndef test_t():\n    return Path('VERSION').owner()\n",
+            false,
+            "call:reflect.fs.owner",
+        ),
+        (
+            "getattr_pathlib_path_stat_lit",
+            "import pathlib\ndef test_t():\n    return getattr(pathlib, 'Path')('VERSION').stat().st_mtime\n",
+            false,
+            "call:reflect.fs.stat",
+        ),
+        (
+            "getattr_os_path_exists_dyn",
+            "import os\ndef check(p):\n    return getattr(os, 'path').exists(p)\ndef test_t():\n    assert check('VERSION')\n",
+            true,
+            "call:reflect.fs.exists",
+        ),
+        (
+            "aliased_getattr_fs_path_exists_dyn",
+            "import os\ndef check(fs, p):\n    osp = getattr(fs, 'path')\n    return osp.exists(p)\ndef test_t():\n    assert check(os, 'VERSION')\n",
+            true,
+            "call:reflect.fs.exists",
+        ),
+        (
+            "attrgetter_path_exists_dyn",
+            "import os\nfrom operator import attrgetter\ndef check(fs, p):\n    return attrgetter('path')(fs).exists(p)\ndef test_t():\n    assert check(os, 'VERSION')\n",
+            true,
+            "call:reflect.fs.exists",
+        ),
+        (
+            "getattr_pathlib_path_exists_dyn",
+            "import pathlib\ndef check(p):\n    return getattr(pathlib, 'Path')(p).exists()\ndef test_t():\n    assert check('VERSION')\n",
+            true,
+            "call:reflect.fs.exists",
+        ),
+    ] {
+        let mut b = InMemoryTree::default();
+        b.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        b.insert("VERSION", b"v1\n".to_vec());
+        b.insert("tests/test_t.py", src.as_bytes().to_vec());
+        let g = pyrn_core::DependencyGraph::build(&b, None, cfg_of(&b));
+        let py = &g.py_files["tests/test_t.py"];
+        assert_eq!(
+            py.uses_unresolvable_asset_io, expect_unres,
+            "{label}: unexpected uses_unresolvable_asset_io ({:?})",
+            py.dynamic_import_reasons
+        );
+        if !expect_unres {
+            assert!(
+                py.asset_path_refs.iter().any(|p| p == "VERSION"),
+                "{label}: expected literal VERSION in asset_path_refs, got {:?}",
+                py.asset_path_refs
+            );
+        }
+        let rec = g
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|k| k.nodeid == "tests/test_t.py::test_t")
+            .unwrap();
+        assert!(
+            matches!(rec.safety, CacheSafety::TaintedAlwaysRun { ref reasons } if reasons.iter().any(|r| r == expected_taint)),
+            "{label} must retain {expected_taint}: {:?}",
+            rec.safety
+        );
+        let mut c = b.clone();
+        c.insert("VERSION", b"v2\n".to_vec());
+        let p = plan(&b, &c, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            p.selected_files.contains(&"tests/test_t.py".to_owned()),
+            "{label} must be selected on VERSION edit: {:?}",
+            p.selected_files
         );
     }
 }

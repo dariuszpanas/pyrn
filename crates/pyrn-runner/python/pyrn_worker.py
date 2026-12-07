@@ -1304,7 +1304,11 @@ def _install_environ_read_proxy() -> None:
     def _record_taint_for_active_or_collect(tracer: _WorkerTracer, reason: str) -> None:
         cap = tracer.active
         if cap is not None:
-            tracer._add_cap_taint(cap, reason)
+            add_taint = getattr(tracer, "_add_cap_taint", None)
+            if add_taint is not None:
+                add_taint(cap, reason)
+            else:
+                cap.taint_reasons.add(reason)
             return
         col_cap = tracer.collect_cap
         if col_cap is not None:
@@ -1326,7 +1330,11 @@ def _install_environ_read_proxy() -> None:
             return
         cap = tracer.active
         if cap is not None:
-            tracer._add_cap_env(cap, norm_key)
+            add_env = getattr(tracer, "_add_cap_env", None)
+            if add_env is not None:
+                add_env(cap, norm_key)
+            else:
+                cap.env_vars_read.add(norm_key)
             return
         col_cap = tracer.collect_cap
         if col_cap is not None:
