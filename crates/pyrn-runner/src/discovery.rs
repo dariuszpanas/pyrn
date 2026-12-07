@@ -5759,12 +5759,13 @@ pub(crate) struct ConftestFixtureSummary {
     /// Whether `mutating_helper_symbols` has been computed completely without hitting an active
     /// import cycle (done lazily when `depth > 0` so top-level `conftest.py` scans never traverse
     /// local imports of unrelated fixtures unless another module actually imports from that
-    /// `conftest.py`).
+    /// `conftest.py`). Local and shared caches still safely reuse cycle-aware entries whenever
+    /// `FixtureCacheKey::compute_mutating_helpers` and `FixtureScanOutcome` context guards match.
     mutating_helper_symbols_computed: bool,
     /// `true` only on the synthetic placeholder returned when breaking an active import cycle.
     is_cycle_placeholder: bool,
     /// `true` when scanning this module observed an active import cycle (directly or transitively),
-    /// preventing cycle-truncated `mutating_helper_symbols` from being memoized as complete.
+    /// disabling optimistic `clean_return_helper_methods` propagation across cyclic imports.
     hit_import_cycle: bool,
 }
 
@@ -7026,6 +7027,9 @@ struct FixtureScanOutcome {
     /// paths whose presence on a caller's `active_stack` could alter cycle vs cutoff ordering.
     blocked_nodes: HashSet<PathBuf>,
     hit_cycle: bool,
+    /// True if any transitive call hit `MAX_CONTEXT_FIXTURE_MEMO_VARIANTS` and returned the
+    /// fail-closed dense-cycle/cutoff summary.
+    hit_memo_cap: bool,
 }
 
 impl FixtureScanOutcome {
@@ -7034,6 +7038,7 @@ impl FixtureScanOutcome {
             .max_rel_depth
             .max(child.max_rel_depth.saturating_add(1));
         self.hit_depth_cutoff |= child.hit_depth_cutoff;
+        self.hit_memo_cap |= child.hit_memo_cap;
         if child.hit_cycle {
             self.hit_cycle = true;
             self.open_cycle_ancestors.extend(child.open_cycle_ancestors);
@@ -7075,6 +7080,7 @@ struct CachedFixtureEntry {
     max_subtree_depth: usize,
     blocked_nodes: Option<Arc<HashSet<PathBuf>>>,
     hit_cycle: bool,
+    hit_memo_cap: bool,
 }
 
 type LocalFixtureMemo =
@@ -7192,6 +7198,7 @@ impl SharedDiscoveryCache {
                     .map(|c| (**c).clone())
                     .unwrap_or_default(),
                 hit_cycle: entry.hit_cycle,
+                hit_memo_cap: entry.hit_memo_cap,
             };
             return Some(((*entry.summary).clone(), outcome));
         }
@@ -7212,6 +7219,7 @@ impl SharedDiscoveryCache {
                     .map(|c| (**c).clone())
                     .unwrap_or_default(),
                 hit_cycle: entry.hit_cycle,
+                hit_memo_cap: entry.hit_memo_cap,
             };
             return Some(((*entry.summary).clone(), outcome));
         }
@@ -7234,6 +7242,7 @@ impl SharedDiscoveryCache {
             blocked_nodes: (outcome.hit_cycle || outcome.hit_depth_cutoff)
                 .then(|| Arc::new(outcome.blocked_nodes.clone())),
             hit_cycle: outcome.hit_cycle,
+            hit_memo_cap: outcome.hit_memo_cap,
         };
         if outcome.hit_depth_cutoff {
             if let Ok(mut guard) = self.fixture_depth_cache.write() {
@@ -14263,7 +14272,9 @@ fn resolve_single_module_attr_binding(
                 summary.hit_import_cycle = true;
             }
             if !has_nested_obj
-                && (sub.is_cycle_placeholder || sub.mutating_helper_symbols.contains(leaf_attr))
+                && (sub.is_cycle_placeholder
+                    || sub.has_conftest_plugin_registration
+                    || sub.mutating_helper_symbols.contains(leaf_attr))
             {
                 summary.mutating_helper_symbols.insert(lhs.to_owned());
             }
@@ -15418,6 +15429,7 @@ fn scan_module_level_fixture_bindings(
     let mut pending_decorators: Vec<String> = Vec::new();
     let child_track_helpers = track_helpers_requested && !site_plugin_mode;
     let track_local_helpers = strict_conftest_mode && child_track_helpers;
+    let may_have_pytest_hook = content.contains("pytest_");
     let allow_bool_pm_getter = !(content.contains("bool")
         && (content.contains("get_plugin") || content.contains("getplugin"))
         && content_potentially_shadows_bool(&logical_lines));
@@ -15481,7 +15493,12 @@ fn scan_module_level_fixture_bindings(
             if indent <= sym_indent {
                 active_local_symbol = None;
                 active_local_nested_def_indent = None;
-            } else if track_local_helpers {
+            } else if track_local_helpers
+                && !(depth > 0
+                    && summary.has_conftest_plugin_registration
+                    && startup_hook_seeds.is_empty()
+                    && !may_have_pytest_hook)
+            {
                 if active_local_nested_def_indent.is_some_and(|di| indent <= di) {
                     active_local_nested_def_indent = None;
                 }
@@ -16531,6 +16548,7 @@ fn scan_module_level_fixture_bindings(
                         summary.has_conftest_plugin_registration = true;
                     }
                     if strict_conftest_mode
+                        && !summary.has_conftest_plugin_registration
                         && scan_imported_module_for_conftest_reg(
                             root_canon,
                             file_path,
@@ -16902,7 +16920,8 @@ fn scan_module_level_fixture_bindings(
                                 .known_non_fixture_values
                                 .extend(sub.known_non_fixture_values);
                             if track_local_helpers {
-                                if sub.is_cycle_placeholder {
+                                if sub.is_cycle_placeholder || sub.has_conftest_plugin_registration
+                                {
                                     has_cyclic_wildcard_import = true;
                                 }
                                 if sub.is_cycle_placeholder || sub.hit_import_cycle {
@@ -16935,6 +16954,7 @@ fn scan_module_level_fixture_bindings(
                                 imported_non_stdlib_aliases.insert(alias.clone());
                                 if track_local_helpers
                                     && (sub.is_cycle_placeholder
+                                        || sub.has_conftest_plugin_registration
                                         || sub.mutating_helper_symbols.contains(&orig))
                                 {
                                     imported_mutating_helpers.insert(alias.clone());
@@ -17007,6 +17027,7 @@ fn scan_module_level_fixture_bindings(
                                     .is_some()
                                     {
                                         if strict_conftest_mode
+                                            && !summary.has_conftest_plugin_registration
                                             && scan_imported_module_for_conftest_reg(
                                                 root_canon,
                                                 file_path,
@@ -18108,7 +18129,10 @@ fn scan_module_level_fixture_bindings(
         //    trigger recursive scans of app source trees; if a child `conftest.py` imports from a
         //    memoized `depth == 0` `conftest.py`, the memo upgrades via
         //    `mutating_helper_symbols_computed`.
-        if depth > 0 {
+        //    When `summary.has_conftest_plugin_registration` is already `true`, every caller treats
+        //    all exports from this module as fail-closed mutators and skips
+        //    `clean_return_helper_methods`, so per-symbol Step 2 body/import scanning is redundant.
+        if depth > 0 && !summary.has_conftest_plugin_registration {
             let is_conftest_file = file_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -18349,6 +18373,21 @@ fn scan_module_level_fixture_bindings(
     }
 }
 
+/// Upper bound on distinct context-dependent local memo variants (`hit_cycle`, or
+/// `hit_depth_cutoff` at the same `depth`) stored per `FixtureCacheKey` during a single recursive
+/// fixture scan. Acyclic subtrees accumulate zero cyclic variants and at most one `hit_depth_cutoff`
+/// variant per depth, and small cycles produce at most a handful, whereas dense mutually-recursive
+/// package graphs (such as `sqlalchemy.testing` / `sqlalchemy`) would otherwise enumerate
+/// exponentially many `(depth, active_stack)` simple paths. Beyond this cap we return a strictly
+/// fail-closed cutoff summary matching the `depth >= 8` safety boundary (also asserting
+/// package/class dynamic scopes and `hit_import_cycle`).
+const MAX_CONTEXT_FIXTURE_MEMO_VARIANTS: usize = 4;
+/// Upper bound on total context-dependent (`hit_cycle || hit_depth_cutoff`) local memo entries
+/// accumulated across a single recursive fixture scan before transitive calls at `depth >= 2`
+/// short-circuit to the same strictly fail-closed cutoff summary. Acyclic subtrees shallower than
+/// `depth == 8` accumulate zero entries and are never affected.
+const MAX_TOTAL_CONTEXT_FIXTURE_VARIANTS: usize = 64;
+
 #[allow(clippy::too_many_arguments)]
 fn parse_module_fixtures_recursive_inner(
     root_canon: &Path,
@@ -18362,9 +18401,10 @@ fn parse_module_fixtures_recursive_inner(
     track_local_helpers: bool,
 ) -> (ConftestFixtureSummary, FixtureScanOutcome) {
     if depth >= 8 {
-        let canon = canonicalize_with_cache(file_path, ctx.shared);
-        let mut blocked_nodes = HashSet::new();
-        blocked_nodes.insert(canon);
+        // Because `depth >= 8` triggers before `active_stack.contains(&canon)`, this cutoff leaf
+        // never depends on `active_stack`; leaving `blocked_nodes` empty prevents `depth == 7`
+        // callers from spuriously missing `reusable_for_local` when the cutoff target is an active
+        // ancestor (callers at `depth < 8` still record their own `canon` in `blocked_nodes`).
         return (
             ConftestFixtureSummary {
                 dynamic_module_scope: true,
@@ -18379,8 +18419,9 @@ fn parse_module_fixtures_recursive_inner(
                 max_rel_depth: 0,
                 hit_depth_cutoff: true,
                 open_cycle_ancestors: HashSet::new(),
-                blocked_nodes,
+                blocked_nodes: HashSet::new(),
                 hit_cycle: false,
+                hit_memo_cap: false,
             },
         );
     }
@@ -18408,21 +18449,74 @@ fn parse_module_fixtures_recursive_inner(
         track_local_helpers,
         compute_mutating_helpers,
     };
-    if let Some(entries) = memo.get(&cache_key)
-        && let Some((_, cached_sum, cached_out)) = entries.iter().find(|(d, s, o)| {
-            (!compute_mutating_helpers || s.mutating_helper_symbols_computed)
-                && o.reusable_for_local(*d, depth, active_stack)
-        })
-    {
-        return (cached_sum.clone(), cached_out.clone());
+    // `FixtureCacheKey` already separates `compute_mutating_helpers = false` (`depth == 0`) from
+    // `true` (`depth > 0`), and `reusable_for_local` / `SharedDiscoveryCache::lookup_fixture`
+    // enforce exact `(depth, open_cycle_ancestors, blocked_nodes)` equivalence, so cyclic entries
+    // whose step-2 helper scan completed under an equivalent stack are safe to reuse instead of
+    // re-scanning the entire cyclic subgraph on every repeated import (#214).
+    let mut context_variants = 0usize;
+    if let Some(entries) = memo.get(&cache_key) {
+        for (d, cached_sum, cached_out) in entries {
+            if cached_out.reusable_for_local(*d, depth, active_stack) {
+                return (cached_sum.clone(), cached_out.clone());
+            }
+            if cached_out.hit_cycle || (cached_out.hit_depth_cutoff && *d == depth) {
+                context_variants += 1;
+            }
+        }
     }
     if ctx.recorder.is_none()
         && let Some(shared) = ctx.shared
         && let Some(hit) = shared.lookup_fixture(&cache_key, depth, active_stack)
-        && (!compute_mutating_helpers || hit.0.mutating_helper_symbols_computed)
     {
         return hit;
     }
+    let over_total_context_cap = depth >= 2
+        && context_variants < MAX_CONTEXT_FIXTURE_MEMO_VARIANTS
+        && memo
+            .values()
+            .flat_map(|entries| entries.iter())
+            .filter(|(_, _, o)| o.hit_cycle || o.hit_depth_cutoff)
+            .take(MAX_TOTAL_CONTEXT_FIXTURE_VARIANTS)
+            .count()
+            >= MAX_TOTAL_CONTEXT_FIXTURE_VARIANTS;
+    if context_variants >= MAX_CONTEXT_FIXTURE_MEMO_VARIANTS || over_total_context_cap {
+        let mut blocked_nodes = HashSet::new();
+        blocked_nodes.insert(canon);
+        return (
+            ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                dynamic_package_scope: true,
+                local_dynamic_package_scope: true,
+                has_dynamic_scope: true,
+                local_has_dynamic_scope: true,
+                dynamic_class_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                has_unresolved_package_fixture: true,
+                has_conftest_plugin_registration: true,
+                has_dynamic_startup_hook: true,
+                mutating_helper_symbols_computed: false,
+                hit_import_cycle: true,
+                ..ConftestFixtureSummary::default()
+            },
+            FixtureScanOutcome {
+                max_rel_depth: 0,
+                hit_depth_cutoff: true,
+                open_cycle_ancestors: HashSet::new(),
+                blocked_nodes,
+                hit_cycle: true,
+                hit_memo_cap: true,
+            },
+        );
+    }
+    let memo_had_context = ctx.recorder.is_none()
+        && ctx.shared.is_some()
+        && depth <= 1
+        && memo.values().any(|entries| {
+            entries
+                .iter()
+                .any(|(_, _, o)| o.hit_cycle || o.hit_depth_cutoff)
+        });
     active_stack.insert(canon.clone());
     let content_opt = if let Some(rec) = ctx.recorder.as_deref_mut() {
         match read_file_with_proof(file_path, ctx.now_ns) {
@@ -18476,7 +18570,7 @@ fn parse_module_fixtures_recursive_inner(
         outcome.open_cycle_ancestors.remove(&cache_key.canon);
     }
     if ctx.recorder.is_none()
-        && (!compute_mutating_helpers || summary.mutating_helper_symbols_computed)
+        && (!outcome.hit_memo_cap || (depth <= 1 && !memo_had_context))
         && let Some(shared) = ctx.shared
     {
         shared.store_fixture(cache_key.clone(), depth, &summary, &outcome);
