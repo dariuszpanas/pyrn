@@ -2994,74 +2994,145 @@ class _MonkeyPatchLeakTracker:
             self._undo_intervals.clear()
 
 
-def _prune_evicted_django_signal_receivers(
-    evict_mods: set[str],
-    removed_models: set[type[Any]],
-) -> None:
-    """Disconnect non-weak signal receivers owned by evicted Django test modules."""
-    sig_modules = (
-        ("django.db.models.signals", (
-            "class_prepared",
-            "pre_init",
-            "post_init",
-            "pre_save",
-            "post_save",
-            "pre_delete",
-            "post_delete",
-            "m2m_changed",
-        )),
-        ("django.core.signals", ("setting_changed", "request_started", "request_finished")),
-    )
-    import weakref
+def _safe_instance_dict(obj: Any) -> dict[str, Any] | None:
+    """Return `obj.__dict__` without invoking custom `__getattribute__` or `__getattr__` hooks."""
+    try:
+        d = object.__getattribute__(obj, "__dict__")
+    except Exception:
+        return None
+    return d if isinstance(d, dict) else None
 
-    removed_ids = {id(m) for m in removed_models}
-    for mod_path, sig_names in sig_modules:
-        smod = sys.modules.get(mod_path)
-        if smod is None:
+
+def _safe_raw_attr(
+    obj: Any,
+    otype: type[Any],
+    odict: dict[str, Any] | None,
+    name: str,
+) -> Any:
+    """Read `name` from instance `__dict__` or a C `__slots__` member without side effects."""
+    import types
+
+    if odict is not None and name in odict:
+        return odict.get(name)
+    for base in otype.__mro__:
+        try:
+            bdict = object.__getattribute__(base, "__dict__")
+        except Exception:
             continue
-        for sname in sig_names:
-            sig = getattr(smod, sname, None)
-            receivers = getattr(sig, "receivers", None)
-            if not isinstance(receivers, list) or not receivers:
-                continue
-            lock = getattr(sig, "lock", None)
-            ctx = lock if lock is not None else contextlib.nullcontext()
-            with contextlib.suppress(Exception), ctx:
-                kept = []
-                changed = False
-                for entry in receivers:
-                    lookup_key = entry[0]
-                    recv = entry[1]
-                    sender_id = lookup_key[1] if isinstance(lookup_key, tuple) and len(lookup_key) >= 2 else None
-                    if sender_id in removed_ids:
-                        changed = True
-                        continue
-                    target = recv() if isinstance(recv, weakref.ReferenceType) else recv
-                    if target is not None and getattr(target, "__module__", None) in evict_mods:
-                        changed = True
-                        continue
-                    kept.append(entry)
-                if changed:
-                    sig.receivers[:] = kept
-                    cache = getattr(sig, "sender_receivers_cache", None)
-                    clear_fn = getattr(cache, "clear", None)
-                    if callable(clear_fn):
-                        clear_fn()
+        desc = bdict.get(name)
+        if desc is None:
+            continue
+        if type(desc) is types.MemberDescriptorType:
+            try:
+                return desc.__get__(obj, otype)
+            except AttributeError:
+                return None
+        # Subclass shadows the slot with a property or custom descriptor; never invoke it.
+        return None
+    return None
 
 
 def _ref_belongs_to_evicted(
     val: Any,
     evict_mods: set[str],
-    removed_model_ids: set[int],
+    removed_ids: set[int],
 ) -> bool:
-    if removed_model_ids:
-        if id(val) in removed_model_ids:
+    import types
+
+    vtype = type(val)
+    is_mod = issubclass(vtype, types.ModuleType)
+    vdict = None if issubclass(vtype, (str, bytes, int, float, bool)) else _safe_instance_dict(val)
+    if removed_ids:
+        if id(val) in removed_ids:
             return True
-        owner = _safe_getattr(val, "model")
-        if owner is not None and id(owner) in removed_model_ids:
+        if not is_mod:
+            owner = _safe_raw_attr(val, vtype, vdict, "model")
+            if owner is not None and id(owner) in removed_ids:
+                return True
+    if is_mod:
+        mname = vdict.get("__name__") if vdict is not None else getattr(val, "__name__", None)
+        return isinstance(mname, str) and mname in evict_mods
+    tmod = getattr(vtype, "__module__", None)
+    if isinstance(tmod, str) and tmod in evict_mods:
+        return True
+    if vdict is not None and "__module__" in vdict:
+        mod = vdict.get("__module__")
+        if isinstance(mod, str) and mod in evict_mods:
             return True
-    mod = _safe_getattr(val, "__module__")
-    return isinstance(mod, str) and mod in evict_mods
+    if issubclass(vtype, (type, types.FunctionType, types.MethodType)):
+        mod = _safe_getattr(val, "__module__")
+        if isinstance(mod, str) and mod in evict_mods:
+            return True
+    return False
+
+
+def _callable_belongs_to_evicted(
+    root: Any,
+    evict_mods: set[str],
+    removed_ids: set[int],
+) -> bool:
+    """Return True if a callback, wrapper chain, partial arg, or closure belongs to an evicted module."""
+    import functools
+    import types
+
+    work: list[Any] = [root]
+    seen: set[int] = set()
+    steps = 0
+    while work and steps < 64:
+        cur = work.pop()
+        if cur is None:
+            continue
+        ctype = type(cur)
+        if issubclass(ctype, (str, bytes, int, float, bool)):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        steps += 1
+        if _ref_belongs_to_evicted(cur, evict_mods, removed_ids):
+            return True
+        if issubclass(ctype, functools.partial):
+            # Push args/keywords before `cur.func` so LIFO pops the target callable first.
+            if cur.keywords:
+                work.extend(cur.keywords.values())
+            if cur.args:
+                work.extend(cur.args)
+            work.append(cur.func)
+        elif issubclass(ctype, types.MethodType):
+            work.append(cur.__self__)
+            work.append(cur.__func__)
+        elif issubclass(ctype, types.FunctionType):
+            closure = cur.__closure__
+            if closure:
+                for cell in closure:
+                    try:
+                        cval = cell.cell_contents
+                    except ValueError:
+                        continue
+                    if cval is not None:
+                        work.append(cval)
+            fdict = _safe_instance_dict(cur)
+            if fdict is not None:
+                wrapped = fdict.get("__wrapped__")
+                if wrapped is not None:
+                    work.append(wrapped)
+                nxt = fdict.get("func")
+                if nxt is not None:
+                    work.append(nxt)
+        else:
+            cdict = _safe_instance_dict(cur)
+            raw_kw = _safe_raw_attr(cur, ctype, cdict, "keywords")
+            if issubclass(type(raw_kw), dict):
+                work.extend(raw_kw.values())
+            raw_args = _safe_raw_attr(cur, ctype, cdict, "args")
+            if issubclass(type(raw_args), (tuple, list)):
+                work.extend(raw_args)
+            for attr in ("_mock_wraps", "_mock_side_effect", "awaitable", "__wrapped__", "func"):
+                nxt = _safe_raw_attr(cur, ctype, cdict, attr)
+                if nxt is not None:
+                    work.append(nxt)
+    return False
 
 
 def _pending_op_belongs_to_evicted(
@@ -3070,29 +3141,143 @@ def _pending_op_belongs_to_evicted(
     removed_model_ids: set[int],
 ) -> bool:
     """Return True if a Django `_pending_operations` entry belongs to an evicted module or model."""
-    cur: Any = op
-    seen: set[int] = set()
-    for _ in range(32):
-        if cur is None or id(cur) in seen:
-            break
-        seen.add(id(cur))
-        if _ref_belongs_to_evicted(cur, evict_mods, removed_model_ids):
-            return True
-        raw_args = _safe_getattr(cur, "args")
-        if isinstance(raw_args, (tuple, list)):
-            for arg in raw_args:
-                if _ref_belongs_to_evicted(arg, evict_mods, removed_model_ids):
-                    return True
-        raw_kw = _safe_getattr(cur, "keywords")
-        if isinstance(raw_kw, dict):
-            for val in raw_kw.values():
-                if _ref_belongs_to_evicted(val, evict_mods, removed_model_ids):
-                    return True
-        nxt = _safe_getattr(cur, "func")
-        if nxt is None:
-            nxt = _safe_getattr(cur, "__wrapped__")
-        cur = nxt
-    return False
+    return _callable_belongs_to_evicted(op, evict_mods, removed_model_ids)
+
+
+def _collect_live_django_signals() -> list[Any]:
+    """Return all live `django.dispatch.Signal` instances (plus duck-typed signals in core modules)."""
+    import gc
+
+    signals: list[Any] = []
+    seen_ids: set[int] = set()
+
+    sig_classes: list[type[Any]] = []
+    seen_cls: set[int] = set()
+    for mod_name in ("django.dispatch.dispatcher", "django.dispatch"):
+        dmod = sys.modules.get(mod_name)
+        ddict = _safe_instance_dict(dmod) if dmod is not None else None
+        scls = ddict.get("Signal") if ddict is not None else None
+        if isinstance(scls, type) and id(scls) not in seen_cls:
+            stack = [scls]
+            while stack:
+                cls = stack.pop()
+                if id(cls) in seen_cls:
+                    continue
+                seen_cls.add(id(cls))
+                sig_classes.append(cls)
+                with contextlib.suppress(Exception):
+                    stack.extend(cls.__subclasses__())
+
+    if sig_classes:
+        sig_cls_set = set(sig_classes)
+        for obj in gc.get_referrers(*sig_classes):
+            if type(obj) in sig_cls_set:
+                oid = id(obj)
+                if oid not in seen_ids:
+                    seen_ids.add(oid)
+                    signals.append(obj)
+
+    # Fallback for duck-typed/synthetic signals on loaded built-in Django signal modules
+    # (uses raw `__dict__` lookup so lazy module/proxy `__getattr__` hooks are never triggered).
+    for mod_path in (
+        "django.db.models.signals",
+        "django.core.signals",
+        "django.db.backends.signals",
+        "django.contrib.auth.signals",
+        "django.test.signals",
+        "django.core.cache",
+    ):
+        smod = sys.modules.get(mod_path)
+        mdict = _safe_instance_dict(smod) if smod is not None else None
+        if mdict is None:
+            continue
+        for val in list(mdict.values()):
+            vid = id(val)
+            if vid in seen_ids:
+                continue
+            vdict = _safe_instance_dict(val)
+            if (
+                vdict is not None
+                and isinstance(vdict.get("receivers"), list)
+                and "sender_receivers_cache" in vdict
+            ):
+                seen_ids.add(vid)
+                signals.append(val)
+
+    return signals
+
+
+def _prune_evicted_django_signal_receivers(
+    evict_mods: set[str],
+    removed_models: set[type[Any]],
+    extra_sender_ids: set[int] | None = None,
+) -> None:
+    """Disconnect signal receivers owned by or targeting evicted Django test modules."""
+    import weakref
+
+    removed_ids = {id(m) for m in removed_models}
+    if extra_sender_ids:
+        removed_ids.update(extra_sender_ids)
+    for sig in _collect_live_django_signals():
+        receivers = getattr(sig, "receivers", None)
+        if not isinstance(receivers, list) or not receivers:
+            continue
+        lock = getattr(sig, "lock", None)
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        dropped: list[Any] = []
+        with contextlib.suppress(Exception), ctx:
+            kept = []
+            changed = False
+            for entry in receivers:
+                if not isinstance(entry, tuple) or len(entry) < 2:
+                    kept.append(entry)
+                    continue
+                lookup_key = entry[0]
+                recv = entry[1]
+                sender_id = (
+                    lookup_key[1]
+                    if isinstance(lookup_key, tuple) and len(lookup_key) >= 2
+                    else None
+                )
+                if (isinstance(sender_id, int) and sender_id in removed_ids) or (
+                    isinstance(sender_id, tuple)
+                    and any(isinstance(x, int) and x in removed_ids for x in sender_id)
+                ):
+                    changed = True
+                    dropped.append(entry)
+                    continue
+                sender_obj = None
+                if len(entry) >= 3 and issubclass(type(entry[2]), weakref.ReferenceType):
+                    sender_obj = entry[2]()
+                    if sender_obj is not None and _ref_belongs_to_evicted(
+                        sender_obj, evict_mods, removed_ids
+                    ):
+                        changed = True
+                        dropped.append((entry, sender_obj))
+                        continue
+                target = recv() if issubclass(type(recv), weakref.ReferenceType) else recv
+                if target is not None and _callable_belongs_to_evicted(
+                    target, evict_mods, removed_ids
+                ):
+                    changed = True
+                    dropped.append((entry, target, sender_obj))
+                    continue
+                kept.append(entry)
+            if changed:
+                sig.receivers[:] = kept
+                cache = getattr(sig, "sender_receivers_cache", None)
+                clear_fn = getattr(cache, "clear", None)
+                if callable(clear_fn):
+                    with contextlib.suppress(Exception):
+                        dropped.extend(list(cache.values()))
+                    clear_fn()
+            entry = None
+            recv = None
+            sender_obj = None
+            target = None
+        # Release dropped receiver/cache refs outside `sig.lock` so a receiver `__del__`
+        # calling `sig.disconnect()` cannot deadlock on a non-reentrant `threading.Lock`.
+        dropped.clear()
 
 
 def _prune_evicted_fixturemanager_refs(
@@ -3400,7 +3585,24 @@ def _evict_django_test_modules(
             if removed_models:
                 apps_reg.clear_cache()
 
-    _prune_evicted_django_signal_receivers(evict_mods, removed_models)
+    import types
+
+    evict_sender_ids: set[int] = set()
+    for mn in evict_mods:
+        mobj = cand_mods.get(mn)
+        if mobj is None:
+            continue
+        evict_sender_ids.add(id(mobj))
+        mdict = _safe_instance_dict(mobj)
+        if mdict is not None:
+            for val in list(mdict.values()):
+                vtype = type(val)
+                if (
+                    issubclass(vtype, (type, types.FunctionType))
+                    and _safe_getattr(val, "__module__") in evict_mods
+                ) or getattr(vtype, "__module__", None) in evict_mods:
+                    evict_sender_ids.add(id(val))
+    _prune_evicted_django_signal_receivers(evict_mods, removed_models, evict_sender_ids)
 
     import importlib
 

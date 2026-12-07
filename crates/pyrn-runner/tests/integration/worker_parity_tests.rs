@@ -2375,8 +2375,9 @@ async fn warm_daemon_resets_django_locmem_urls_signals_and_test_modules_preservi
     fs::write(&probe_test_nomodel, "X = 1\n").unwrap();
 
     let probe_py = r#"
-import functools, importlib.util, os, sys, types, weakref
+import functools, importlib.util, os, sys, threading, types, weakref
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from _pytest.monkeypatch import MonkeyPatch
 
 worker_path, repo_dir, test_a_path, test_prot_path, test_nomodel_path = sys.argv[1:6]
@@ -2480,10 +2481,103 @@ dj_apps.apps = SimpleNamespace(
 dj_admin = types.ModuleType("django.contrib.admin")
 dj_admin.site = SimpleNamespace(_registry={_ModelA: object(), _KeepModel: object()})
 
+class _SynthSignal:
+    def __init__(self, use_caching=False):
+        self.receivers = []
+        self.sender_receivers_cache = weakref.WeakKeyDictionary() if use_caching else {}
+        self.lock = threading.Lock()
+
+class _SynthSubSignal(_SynthSignal):
+    pass
+
+dj_dispatch = types.ModuleType("django.dispatch")
+dj_dispatch.Signal = _SynthSignal
+
+class _LazyTrap:
+    def __getattribute__(self, name):
+        raise AssertionError(f"must not call __getattribute__({name!r}) on lazy proxy")
+
+class _SlottedLazyTrap:
+    __slots__ = ("_wrapped",)
+    def __getattribute__(self, name):
+        raise AssertionError(f"must not call __getattribute__({name!r}) on slotted lazy proxy")
+
+class _FakeAsyncToSync:
+    def __init__(self, awaitable):
+        self.awaitable = awaitable
+        self.force_new_loop = False
+
+class _SlottedWrapped:
+    __slots__ = ("__wrapped__",)
+    def __init__(self, fn):
+        self.__wrapped__ = fn
+
+class _SlottedFunc:
+    __slots__ = ("func",)
+    def __init__(self, fn):
+        self.func = fn
+
+class _SlottedAwaitable:
+    __slots__ = ("awaitable",)
+    def __init__(self, fn):
+        self.awaitable = fn
+
+class _SlottedShadowedProp(_SlottedFunc):
+    __slots__ = ()
+    def __init__(self, fn):
+        _SlottedFunc.func.__set__(self, fn)
+    @property
+    def func(self):
+        raise AssertionError("must not invoke property shadowing a __slots__ attribute")
+
+del_lock_results = []
+class _DelRelockReceiver:
+    __module__ = "tests.test_alpha"
+    def __init__(self, lock):
+        self._lock = lock
+    def __del__(self):
+        acquired = self._lock.acquire(blocking=False)
+        del_lock_results.append(acquired)
+        if acquired:
+            self._lock.release()
+
 def _recv_alpha(): pass
 _recv_alpha.__module__ = "tests.test_alpha"
 def _recv_keep(): pass
 _recv_keep.__module__ = "app.signals"
+def _wrap_unwrapped(fn):
+    def _inner(*args, **kwargs):
+        return fn(*args, **kwargs)
+    _inner.__module__ = "app.decorators"
+    return _inner
+
+class _AlphaHandler:
+    __module__ = "tests.test_alpha"
+    def on_event(self): pass
+    def __call__(self): pass
+_AlphaHandler.on_event.__module__ = "tests.test_alpha"
+_AlphaHandler.__call__.__module__ = "tests.test_alpha"
+
+class _AlphaSender:
+    __module__ = "tests.test_alpha"
+_alpha_sender_inst = _AlphaSender()
+
+class _Dj6Sender:
+    __module__ = "tests.test_alpha"
+_dj6_sender_obj = _Dj6Sender()
+
+retained_mock = MagicMock()
+retained_mock_keys_before = set(retained_mock._mock_children.keys())
+retained_lazy = _LazyTrap()
+retained_slotted_lazy = _SlottedLazyTrap()
+retained_shadowed_prop = _SlottedShadowedProp(_recv_keep)
+mock_side_effect_alpha = MagicMock(side_effect=_recv_alpha)
+mock_wraps_alpha = MagicMock(wraps=_recv_alpha)
+fake_a2s_alpha = _FakeAsyncToSync(_recv_alpha)
+slotted_wrapped_alpha = _SlottedWrapped(_recv_alpha)
+slotted_func_alpha = _SlottedFunc(_recv_alpha)
+slotted_awaitable_alpha = _SlottedAwaitable(_recv_alpha)
+
 sig_cache = weakref.WeakKeyDictionary()
 sig_cache[_KeepModel] = ([_recv_alpha, _recv_keep], [])
 assert not isinstance(sig_cache, dict)
@@ -2493,6 +2587,53 @@ dj_sigs.post_save = SimpleNamespace(
     sender_receivers_cache=sig_cache,
     lock=None,
 )
+dj_sigs.post_migrate = _SynthSignal(use_caching=True)
+dj_sigs.post_migrate.receivers = [
+    ((10, 0), _recv_alpha, False),
+    ((11, 0), _recv_keep, False),
+    ((12, 0), retained_mock, False),
+    ((13, 0), retained_lazy, False),
+    ((14, 0), retained_slotted_lazy, False),
+    ((15, 0), retained_shadowed_prop, False),
+    ((16, 0), mock_side_effect_alpha, False),
+    ((17, 0), mock_wraps_alpha, False),
+    ((18, 0), fake_a2s_alpha, False),
+    ((19, 0), slotted_wrapped_alpha, False),
+    ((191, 0), slotted_func_alpha, False),
+    ((192, 0), slotted_awaitable_alpha, False),
+]
+dj_sigs.post_migrate.sender_receivers_cache[_KeepModel] = ([_recv_alpha, _recv_keep], [])
+dj_sigs.pre_migrate = _SynthSignal()
+dj_sigs.pre_migrate.receivers = [
+    ((20, 0), functools.partial(_recv_alpha, *(object() for _ in range(70))), False),
+    ((21, 0), _recv_keep, False),
+]
+dj_core_sigs = types.ModuleType("django.core.signals")
+dj_core_sigs.got_request_exception = _SynthSignal()
+dj_core_sigs.got_request_exception.receivers = [
+    ((30, 0), _wrap_unwrapped(_recv_alpha), False),
+    ((31, 0), _recv_keep, False),
+]
+dj_backend_sigs = types.ModuleType("django.db.backends.signals")
+dj_backend_sigs.connection_created = _SynthSignal()
+_alpha_handler = _AlphaHandler()
+dj_backend_sigs.connection_created.receivers = [
+    ((40, 0), _alpha_handler.on_event, False),
+    ((41, 0), _recv_keep, False),
+]
+# Standalone custom Signal subclass NOT attached to any built-in Django signal module (discovered via gc.get_referrers).
+standalone_custom_sig = _SynthSubSignal(use_caching=True)
+standalone_custom_sig.receivers = [
+    ((50, 0), _alpha_handler, weakref.ref(_KeepModel), False),
+    ((51, id(_AlphaSender)), _recv_keep, False),
+    ((52, id(_alpha_sender_inst)), _recv_keep, False),
+    ((53, 999999999), _recv_keep, weakref.ref(_dj6_sender_obj), False),
+    ((54, 0), _recv_keep, weakref.ref(_KeepModel), False),
+    ((55, 0), _DelRelockReceiver(standalone_custom_sig.lock), False),
+]
+standalone_custom_sig.sender_receivers_cache[_KeepModel] = ([_alpha_handler, _recv_keep], [])
+# Ensure lazy proxy attached directly to a built-in signal module is never triggered during fallback scan.
+dj_cache.cache = _LazyTrap()
 
 # Verify interleaved local mp1 + class-stored cls.mp2 unwind in strict global LIFO once evicted.
 tracker = pw._MonkeyPatchLeakTracker()
@@ -2513,6 +2654,8 @@ _HolderA.__module__ = "tests.test_alpha"
 _HolderA.mp = MonkeyPatch()
 _HolderA.mp.setattr(shared_box, "val", "v2")
 mod_a._HolderA = _HolderA
+mod_a._AlphaSender = _AlphaSender
+mod_a._alpha_sender_inst = _alpha_sender_inst
 holder_a_inst = _HolderA()
 ref_mod_a = weakref.ref(mod_a)
 ref_holder_a = weakref.ref(_HolderA)
@@ -2541,7 +2684,10 @@ for name, m in [
     ("django.template", dj_tpl),
     ("django.apps", dj_apps),
     ("django.contrib.admin", dj_admin),
+    ("django.dispatch", dj_dispatch),
     ("django.db.models.signals", dj_sigs),
+    ("django.core.signals", dj_core_sigs),
+    ("django.db.backends.signals", dj_backend_sigs),
     ("tests", pkg_tests),
     ("tests.test_alpha", mod_a),
     ("tests.test_protected", mod_p),
@@ -2585,6 +2731,17 @@ assert dj_apps.apps._pending_operations == {
 }, f"unexpected pending_ops: {dj_apps.apps._pending_operations}"
 assert len(dj_sigs.post_save.receivers) == 1 and dj_sigs.post_save.receivers[0][0] == (3, 0)
 assert len(dj_sigs.post_save.sender_receivers_cache) == 0, "WeakKeyDictionary receiver cache must be cleared"
+assert [e[0] for e in dj_sigs.post_migrate.receivers] == [(11, 0), (12, 0), (13, 0), (14, 0), (15, 0)], dj_sigs.post_migrate.receivers
+assert len(dj_sigs.post_migrate.sender_receivers_cache) == 0
+assert set(retained_mock._mock_children.keys()) == retained_mock_keys_before, (
+    f"MagicMock receiver attrs were lazily touched: {retained_mock._mock_children}"
+)
+assert del_lock_results == [True], f"receiver __del__ ran while sig.lock was held: {del_lock_results}"
+assert [e[0] for e in dj_sigs.pre_migrate.receivers] == [(21, 0)], dj_sigs.pre_migrate.receivers
+assert [e[0] for e in dj_core_sigs.got_request_exception.receivers] == [(31, 0)], dj_core_sigs.got_request_exception.receivers
+assert [e[0] for e in dj_backend_sigs.connection_created.receivers] == [(41, 0)], dj_backend_sigs.connection_created.receivers
+assert [e[0] for e in standalone_custom_sig.receivers] == [(54, 0)], standalone_custom_sig.receivers
+assert len(standalone_custom_sig.sender_receivers_cache) == 0
 assert loc.data == {}
 assert ext.cleared is False, "non-LocMemCache backend must never be cleared"
 assert dj_mail.outbox == []
@@ -2927,7 +3084,7 @@ print("FM_PROBE_OK")
     .unwrap();
     fs::write(
         dj_repo.join("shared_state.py"),
-        "VAL = 'orig'\nCLS_VAL = 'orig'\nMOD_VAL = 'orig'\nSIGNAL_HITS = 0\nSESS_FX_RUNS = 0\nIMPORTED_SESS_FX_RUNS = 0\n",
+        "VAL = 'orig'\nCLS_VAL = 'orig'\nMOD_VAL = 'orig'\nSIGNAL_HITS = 0\nEXTRA_SIG_HITS = 0\nRETAINED_SIG_HITS = 0\nSESS_FX_RUNS = 0\nIMPORTED_SESS_FX_RUNS = 0\n",
     )
     .unwrap();
     fs::write(
@@ -2984,7 +3141,30 @@ if ROOT not in sys.path:
 def _retained_lazy_cb(model):
     pass
 
+def _retained_conftest_signal_receiver(sender, **kwargs):
+    import shared_state
+    shared_state.RETAINED_SIG_HITS += 1
+
+def _unwrapped_decorator(fn):
+    def _wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+    return _wrapper
+
+class _SlottedWrapper:
+    __slots__ = ("__wrapped__",)
+    def __init__(self, fn):
+        self.__wrapped__ = fn
+    def __call__(self, *args, **kwargs):
+        return self.__wrapped__(*args, **kwargs)
+
+CUSTOM_SIGNAL = None
+LAZY_SIGNAL = None
+LAZY_INITIALIZED = False
+RETAINED_MOCK = None
+RETAINED_MOCK_CHILDREN = set()
+
 def pytest_configure(config):
+    global CUSTOM_SIGNAL, LAZY_SIGNAL, RETAINED_MOCK, RETAINED_MOCK_CHILDREN
     if not settings.configured:
         settings.configure(
             SECRET_KEY="test-only",
@@ -2997,6 +3177,27 @@ def pytest_configure(config):
             USE_I18N=True,
         )
         django.setup()
+        import functools
+        from unittest.mock import MagicMock
+        from django.db.models.signals import post_migrate
+        from django.dispatch import Signal
+        from django.utils.functional import SimpleLazyObject
+        def _init_lazy():
+            global LAZY_INITIALIZED
+            LAZY_INITIALIZED = True
+            return object()
+        CUSTOM_SIGNAL = Signal(use_caching=True)
+        LAZY_SIGNAL = Signal()
+        RETAINED_MOCK = MagicMock()
+        post_migrate.connect(_retained_conftest_signal_receiver, weak=False)
+        CUSTOM_SIGNAL.connect(_retained_conftest_signal_receiver, weak=False)
+        LAZY_SIGNAL.connect(
+            functools.partial(_retained_conftest_signal_receiver, ctx=SimpleLazyObject(_init_lazy)),
+            weak=False,
+        )
+        LAZY_SIGNAL.connect(RETAINED_MOCK, weak=False)
+        RETAINED_MOCK_CHILDREN = set(RETAINED_MOCK._mock_children.keys())
+        assert LAZY_INITIALIZED is False
         apps.lazy_model_operation(_retained_lazy_cb, ("missing_app", "ghost"))
 "#,
     )
@@ -3004,16 +3205,22 @@ def pytest_configure(config):
     fs::write(dj_repo.join("tests/urls.py"), "urlpatterns = []\n").unwrap();
     fs::write(
         dj_repo.join("tests/test_repeat_state.py"),
-        r#"import unittest
+        r#"import functools
+import unittest
+from unittest.mock import MagicMock
+from asgiref.sync import async_to_sync
 from _pytest.monkeypatch import MonkeyPatch
 from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
+from django.core.signals import got_request_exception
 from django.db import models
-from django.db.models.signals import post_save
+from django.db.backends.signals import connection_created
+from django.db.models.signals import post_migrate, post_save, pre_migrate
 from django.urls import get_script_prefix, set_script_prefix
 from django.utils import translation
 import shared_state
+import tests.conftest as dj_conftest
 
 assert shared_state.MOD_VAL == "orig", f"leaked MOD_VAL={shared_state.MOD_VAL!r}"
 MOD_MP = MonkeyPatch()
@@ -3038,6 +3245,21 @@ apps.lazy_model_operation(_test_lazy_cb, ("missing_app", "ghost"))
 
 def _leaked_nonweak_receiver(sender, **kwargs):
     shared_state.SIGNAL_HITS += 1
+
+def _extra_sig_receiver(sender, tag=None, **kwargs):
+    shared_state.EXTRA_SIG_HITS += 1
+
+async def _async_sig_receiver(sender, **kwargs):
+    pass
+
+async def _async_counted_receiver(sender, **kwargs):
+    shared_state.EXTRA_SIG_HITS += 1
+
+class _LocalReceiverObj:
+    def on_event(self, sender, **kwargs):
+        shared_state.EXTRA_SIG_HITS += 1
+    def __call__(self, sender, **kwargs):
+        shared_state.EXTRA_SIG_HITS += 1
 
 def test_module_global_generator_class_attr_signals_lazy_ops_and_locmem():
     global STR_CALLED
@@ -3075,6 +3297,49 @@ def test_module_global_generator_class_attr_signals_lazy_ops_and_locmem():
     assert shared_state.SIGNAL_HITS == hits_before + 1, (
         f"expected exactly 1 signal hit, got {shared_state.SIGNAL_HITS - hits_before}"
     )
+
+    # All built-in and custom django.dispatch.Signal instances must prune evicted weak=False
+    # receivers (plain, partial, bound method, callable instance, unwrapped closure, async,
+    # async_to_sync, MagicMock side_effect/wraps, slotted wrapper) while leaving built-in
+    # Django and conftest-owned receivers (including SimpleLazyObject & plain MagicMock) intact.
+    extra_before = shared_state.EXTRA_SIG_HITS
+    retained_before = shared_state.RETAINED_SIG_HITS
+    handler = _LocalReceiverObj()
+    post_migrate.connect(_extra_sig_receiver, weak=False)
+    post_migrate.connect(async_to_sync(_async_counted_receiver), weak=False)
+    pre_migrate.connect(functools.partial(_extra_sig_receiver, tag="pre"), weak=False)
+    pre_migrate.connect(MagicMock(side_effect=_extra_sig_receiver), weak=False)
+    connection_created.connect(handler.on_event, weak=False)
+    connection_created.connect(MagicMock(wraps=_extra_sig_receiver), weak=False)
+    got_request_exception.connect(dj_conftest._unwrapped_decorator(_extra_sig_receiver), weak=False)
+    got_request_exception.connect(dj_conftest._SlottedWrapper(_extra_sig_receiver), weak=False)
+    dj_conftest.CUSTOM_SIGNAL.connect(handler, weak=False)
+    dj_conftest.CUSTOM_SIGNAL.connect(_async_sig_receiver, weak=False)
+    # Warm cached receiver list on custom Signal(use_caching=True) and send all 5 signals
+    # (`send_robust` on built-ins avoids TypeError from Django's own `create_contenttypes` receiver,
+    # which we also assert stays connected across warm runs).
+    pm_live = post_migrate._live_receivers(None)
+    pm_sync = pm_live[0] if isinstance(pm_live, tuple) else pm_live
+    assert any(getattr(fn, "__name__", None) == "create_contenttypes" for fn in pm_sync), (
+        f"built-in Django post_migrate receiver was unexpectedly pruned: {pm_sync}"
+    )
+    post_migrate.send_robust(sender=None)
+    pre_migrate.send_robust(sender=None)
+    connection_created.send_robust(sender=None)
+    got_request_exception.send_robust(sender=None)
+    dj_conftest.CUSTOM_SIGNAL.send(sender=ContentType)
+    assert shared_state.EXTRA_SIG_HITS == extra_before + 9, (
+        f"stale extra signal receiver fired: delta={shared_state.EXTRA_SIG_HITS - extra_before}"
+    )
+    assert shared_state.RETAINED_SIG_HITS == retained_before + 2, (
+        f"retained conftest receiver lost: delta={shared_state.RETAINED_SIG_HITS - retained_before}"
+    )
+    assert dj_conftest.LAZY_INITIALIZED is False, "SimpleLazyObject receiver was eagerly initialized"
+    assert len(dj_conftest.LAZY_SIGNAL.receivers) == 2
+    assert set(dj_conftest.RETAINED_MOCK._mock_children.keys()) == dj_conftest.RETAINED_MOCK_CHILDREN
+    custom_live = dj_conftest.CUSTOM_SIGNAL._live_receivers(ContentType)
+    if isinstance(custom_live, tuple):
+        assert len(custom_live[1]) == 1, f"stale async receiver accumulated: {custom_live[1]}"
 
     # Real Apps.lazy_model_operation + ForeignKey lazy ops must not accumulate across runs,
     # while the conftest-registered op stays intact (1 conftest + 1 RepeatModel FK + 1 _test_lazy_cb).
