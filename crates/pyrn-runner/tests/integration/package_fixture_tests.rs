@@ -2032,10 +2032,10 @@ def pytest_configure(config):
 "#,
         ),
         (
-            "drf_optional_dep_local_import",
+            "drf_allowlisted_optional_dep_local_import",
             r#"def pytest_configure(config):
     try:
-        import nonexistent_optional_dep
+        import django
     except ImportError:
         pass
 "#,
@@ -2166,6 +2166,14 @@ def pytest_configure(config):
         (
             "helper_before_configure",
             "def _install():\n    global resource\n    from shared_fixtures import resource\n\ndef pytest_configure(config):\n    _install()\n",
+        ),
+        (
+            "unresolved_optional_dep_local_import",
+            "def pytest_configure(config):\n    try:\n        import nonexistent_optional_dep\n    except ImportError:\n        pass\n",
+        ),
+        (
+            "unresolved_local_helper_from_import",
+            "def pytest_configure(config):\n    from fixture_installer import install\n    install(__name__)\n",
         ),
         (
             "helper_after_configure",
@@ -4560,6 +4568,658 @@ fn module_level_helper_calls_and_conftest_writes_fail_closed_across_plugins() {
                 ),
             ],
         ),
+        (
+            "conftest_hook_unresolved_local_from_import",
+            "",
+            &[(
+                "tests/pkg/conftest.py",
+                "def pytest_configure(config):\n    from fixture_installer import install\n    install(__name__)\n",
+            )],
+        ),
+        (
+            "conftest_hook_unresolved_local_plain_import",
+            "",
+            &[(
+                "tests/pkg/conftest.py",
+                "def pytest_configure(config):\n    import fixture_installer\n    fixture_installer.install(__name__)\n",
+            )],
+        ),
+        (
+            "cli_hook_unresolved_top_level_from_import",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from fixture_installer import install\ndef pytest_configure(config):\n    install('tests.pkg.conftest')\n",
+            )],
+        ),
+        (
+            "cli_hook_unresolved_top_level_plain_import",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import fixture_installer\ndef pytest_configure(config):\n    fixture_installer.install('tests.pkg.conftest')\n",
+            )],
+        ),
+        (
+            "root_conftest_hook_unresolved_top_level_from_import",
+            "",
+            &[(
+                "conftest.py",
+                "from fixture_installer import install\ndef pytest_configure(config):\n    install('tests.pkg.conftest')\n",
+            )],
+        ),
+        (
+            "conftest_hook_pytest_collection",
+            "",
+            &[(
+                "tests/pkg/conftest.py",
+                "def pytest_collection(session):\n    import importlib\n    importlib.import_module('tests.pkg.conftest').fx = object()\n",
+            )],
+        ),
+        (
+            "cli_hook_pytest_collectstart",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_collectstart(collector):\n    collector.obj.resource = object()\n",
+            )],
+        ),
+        (
+            "cli_hook_pytest_make_collect_report",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_make_collect_report(collector):\n    collector.obj.resource = object()\n",
+            )],
+        ),
+        (
+            "cli_hook_pytest_collect_directory",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_collect_directory(path, parent):\n    parent.session._fixturemanager.parsefactories(object(), nodeid='tests/pkg')\n",
+            )],
+        ),
+        (
+            "cli_hook_pytest_collect_file",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_collect_file(file_path, parent):\n    parent.obj.resource = object()\n",
+            )],
+        ),
+        (
+            "cli_hook_pytest_ignore_collect",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_ignore_collect(collection_path, config):\n    return False\n",
+            )],
+        ),
+        (
+            "cli_hook_pytest_pycollect_makemodule",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_pycollect_makemodule(module_path, parent):\n    parent.obj.resource = object()\n",
+            )],
+        ),
+        (
+            "cli_hook_pytest_plugin_registered_param_write",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_plugin_registered(plugin, manager):\n    plugin.resource = object()\n",
+            )],
+        ),
+        (
+            "cli_hook_pytest_itemcollected_usefixtures",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_itemcollected(item):\n    item.add_marker('usefixtures')\n",
+            )],
+        ),
+        (
+            "cli_hook_pytest_itemcollected_mark_usefixtures",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import pytest\ndef pytest_itemcollected(item):\n    item.add_marker(pytest.mark.usefixtures)\n",
+            )],
+        ),
+        (
+            "cli_hook_imported_module_attr_write",
+            "-p installer",
+            &[
+                ("holder.py", "cf = object()\n"),
+                (
+                    "installer.py",
+                    "import holder\ndef pytest_configure(config):\n    holder.cf.resource = object()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_hook_from_imported_attr_write",
+            "-p installer",
+            &[
+                ("holder.py", "cf = object()\n"),
+                (
+                    "installer.py",
+                    "from holder import cf\ndef pytest_configure(config):\n    cf.resource = object()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_hook_local_import_attr_write",
+            "-p installer",
+            &[
+                ("holder.py", "cf = object()\n"),
+                (
+                    "installer.py",
+                    "def pytest_configure(config):\n    import holder\n    holder.cf.resource = object()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_hook_post_def_import_attr_write",
+            "-p installer",
+            &[
+                ("holder.py", "cf = object()\n"),
+                (
+                    "installer.py",
+                    "def pytest_configure(config):\n    holder.cf.resource = object()\nimport holder\n",
+                ),
+            ],
+        ),
+        (
+            "cli_hook_logging_config_dictconfig",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import logging.config\ndef pytest_configure(config):\n    logging.config.dictConfig({'version': 1, 'handlers': {'h': {'()': 'installer.install'}}})\n",
+            )],
+        ),
+        (
+            "cli_module_logging_config_dictconfig",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import logging.config\nlogging.config.dictConfig({'version': 1})\n",
+            )],
+        ),
+        (
+            "cli_hook_logging_from_config_fileconfig",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from logging import config as lc\ndef pytest_configure(config):\n    lc.fileConfig('x.ini')\n",
+            )],
+        ),
+        (
+            "cli_hook_logging_reimport_dictconfig",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import logging.config\nimport logging\ndef pytest_configure(config):\n    logging.config.dictConfig({'version': 1})\n",
+            )],
+        ),
+        (
+            "cli_hook_django_import_string",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from django.utils.module_loading import import_string\ndef pytest_configure(config):\n    import_string('installer.install')()\n",
+            )],
+        ),
+        (
+            "cli_hook_werkzeug_import_string",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import werkzeug.utils\ndef pytest_configure(config):\n    werkzeug.utils.import_string('installer.install')()\n",
+            )],
+        ),
+        (
+            "cli_hook_timeit_local_import",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    import timeit\n    timeit.timeit('1')\n",
+            )],
+        ),
+        (
+            "cli_hook_config_internal_call",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    config.hook.pytest_sessionstart(session=None)\n",
+            )],
+        ),
+        (
+            "cli_hook_sys_meta_path_append",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import sys\ndef pytest_configure(config):\n    sys.meta_path.append(object())\n",
+            )],
+        ),
+        (
+            "cli_hook_dunder_subclasses",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    _ = object.__subclasses__()\n",
+            )],
+        ),
+        (
+            "cli_imported_helper_open_write",
+            "-p installer",
+            &[
+                (
+                    "helper.py",
+                    "def install():\n    with open('tests/pkg/conftest.py', 'w') as f:\n        f.write('x = 1\\n')\n",
+                ),
+                (
+                    "installer.py",
+                    "from helper import install\ndef pytest_configure(config):\n    install()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_imported_helper_path_write_text",
+            "-p installer",
+            &[
+                (
+                    "helper.py",
+                    "from pathlib import Path\ndef install():\n    Path('tests/pkg/conftest.py').write_text('x = 1\\n')\n",
+                ),
+                (
+                    "installer.py",
+                    "from helper import install\ndef pytest_configure(config):\n    install()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_imported_helper_config_hook_call",
+            "-p installer",
+            &[
+                (
+                    "helper.py",
+                    "def install(config):\n    config.hook.pytest_sessionstart(session=None)\n",
+                ),
+                (
+                    "installer.py",
+                    "from helper import install\ndef pytest_configure(config):\n    install(config)\n",
+                ),
+            ],
+        ),
+        (
+            "cli_imported_helper_lambda",
+            "-p installer",
+            &[
+                ("helper.py", "def install():\n    return (lambda x: x)(1)\n"),
+                (
+                    "installer.py",
+                    "from helper import install\ndef pytest_configure(config):\n    install()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_imported_helper_plugin_class_collectstart",
+            "-p installer",
+            &[
+                (
+                    "helper.py",
+                    "class MyPlugin:\n    def pytest_collectstart(self, collector):\n        pass\n",
+                ),
+                (
+                    "installer.py",
+                    "from helper import MyPlugin\ndef pytest_configure(config):\n    config.pluginmanager.register(MyPlugin(), name='p')\n",
+                ),
+            ],
+        ),
+        (
+            "cli_imported_helper_identity_return_method",
+            "-p installer",
+            &[
+                ("helper.py", "def identity(x):\n    return x\n"),
+                (
+                    "installer.py",
+                    "from helper import identity\ndef pytest_configure(config):\n    c = identity(config)\n    c.hook.pytest_sessionstart(session=None)\n",
+                ),
+            ],
+        ),
+        (
+            "cli_imported_helper_dataclass_callable_field",
+            "-p installer",
+            &[
+                (
+                    "helper.py",
+                    "from dataclasses import dataclass\n@dataclass\nclass Box:\n    fn: object\n",
+                ),
+                (
+                    "installer.py",
+                    "from helper import Box\ndef pytest_configure(config):\n    b = Box(object)\n    b.fn()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_hook_shutil_copyfile",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import shutil\ndef pytest_configure(config):\n    shutil.copyfile('tmpl.py', 'tests/pkg/conftest.py')\n",
+            )],
+        ),
+        (
+            "cli_module_shutil_copyfile",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import shutil\nshutil.copyfile('tmpl.py', 'tests/pkg/conftest.py')\n",
+            )],
+        ),
+        (
+            "cli_hook_subprocess_run",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import subprocess\ndef pytest_configure(config):\n    subprocess.run(['true'])\n",
+            )],
+        ),
+        (
+            "cli_hook_os_system",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import os\ndef pytest_configure(config):\n    os.system('true')\n",
+            )],
+        ),
+        (
+            "cli_hook_from_shutil_copyfile_alias",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from shutil import copyfile as cp\ndef pytest_configure(config):\n    cp('tmpl.py', 'tests/pkg/conftest.py')\n",
+            )],
+        ),
+        (
+            "cli_hook_from_io_open_alias",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from io import open as o\ndef pytest_configure(config):\n    o('tests/pkg/conftest.py', 'w')\n",
+            )],
+        ),
+        (
+            "cli_hook_from_subprocess_run_alias",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from subprocess import run as r\ndef pytest_configure(config):\n    r(['true'])\n",
+            )],
+        ),
+        (
+            "cli_hook_local_from_shutil_copyfile_alias",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    from shutil import copyfile as cp\n    cp('tmpl.py', 'tests/pkg/conftest.py')\n",
+            )],
+        ),
+        (
+            "cli_hook_from_sys_addaudithook",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from sys import addaudithook\ndef _noop(*a):\n    pass\ndef pytest_configure(config):\n    addaudithook(_noop)\n",
+            )],
+        ),
+        (
+            "cli_hook_path_replace_one_arg",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from pathlib import Path\ndef pytest_configure(config):\n    Path('tmpl.py').replace('tests/pkg/conftest.py')\n",
+            )],
+        ),
+        (
+            "cli_hook_path_var_replace_one_arg",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from pathlib import Path\ndef pytest_configure(config):\n    p = Path('tmpl.py')\n    p.replace('tests/pkg/conftest.py')\n",
+            )],
+        ),
+        (
+            "cli_hook_path_copy_one_arg",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from pathlib import Path\ndef pytest_configure(config):\n    Path('tmpl.py').copy('tests/pkg/conftest.py')\n",
+            )],
+        ),
+        (
+            "cli_hook_shadow_django_settings_param",
+            "-p installer",
+            &[(
+                "installer.py",
+                "if False:\n    from django.conf import settings as plugin\nclass MyPlugin:\n    def pytest_itemcollected(self, plugin):\n        plugin.resource = 1\ndef pytest_configure(config):\n    config.pluginmanager.register(MyPlugin(), name='p')\n",
+            )],
+        ),
+        (
+            "cli_hook_shadow_os_param_call",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import os\ndef _helper(os):\n    os.install()\ndef pytest_configure(config):\n    _helper(config)\n",
+            )],
+        ),
+        (
+            "cli_hook_shadow_os_local_assign_environ",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import os\ndef pytest_configure(config):\n    os = config\n    os.environ['X'] = '1'\n",
+            )],
+        ),
+        (
+            "cli_hook_shadow_os_comprehension",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import os\ndef pytest_configure(config):\n    _ = [os.install() for os in (config,)]\n",
+            )],
+        ),
+        (
+            "cli_hook_shadow_local_import_after_param",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def _helper(s):\n    if False:\n        from django.conf import settings as s\n    s.resource = 1\ndef pytest_configure(config):\n    _helper(config)\n",
+            )],
+        ),
+        (
+            "cli_module_helper_shadow_os_param",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import os\ndef _helper(os):\n    os.install()\n_helper(object())\n",
+            )],
+        ),
+        (
+            "cli_hook_semicolon_import_then_meta_path",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    import sys; sys.meta_path.insert(0, object())\n",
+            )],
+        ),
+        (
+            "cli_hook_semicolon_import_then_hook_call",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    import os; config.hook.pytest_sessionstart(session=None)\n",
+            )],
+        ),
+        (
+            "cli_hook_triple_quote_desync_call",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    (\"\"\" \" \"\"\", config.hook.pytest_sessionstart(session=None), \"\"\" \" \"\"\")\n",
+            )],
+        ),
+        (
+            "cli_module_triple_quote_desync_call",
+            "-p installer",
+            &[(
+                "installer.py",
+                "(\"\"\" \" \"\"\", open('tests/pkg/conftest.py', 'w'), \"\"\" \" \"\"\")\n",
+            )],
+        ),
+        (
+            "cli_hook_triple_quote_semicolon_call",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    \"\"\" \" \"\"\"; config.hook.pytest_sessionstart(session=None)\n",
+            )],
+        ),
+        (
+            "cli_hook_multiline_pep701_fstring_triple_quote_docstring",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    _ = f\"{ \"\"\"\n\"\"\" + str(__import__(\"tests.pkg.conftest\", fromlist=[\"*\"]).__setattr__(\"resource\", 1)) + \"\"\"\n\"\"\" }\"\n",
+            )],
+        ),
+        (
+            "cli_hook_multiline_triple_fstring_comment_line_then_interp",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    _ = f\"\"\"hello\n# not a comment closing line\n{open('tests/pkg/conftest.py', 'w')}\n\"\"\"\n",
+            )],
+        ),
+        (
+            "cli_hook_multiline_pep701_fstring_comment_in_expr",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    _ = f\"{ 1 # comment with } and \"\n + int(bool(open('tests/pkg/conftest.py', 'w'))) }\"\n",
+            )],
+        ),
+        (
+            "cli_hook_pep563_ret_triple_quote_inline_suite",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from __future__ import annotations\nimport pathlib\ndef pytest_configure(config) -> \"\"\" \" \"\"\": pathlib.Path(\"tests/pkg/conftest.py\").write_text(\"x=1\"); w = \"\"\" \" \"\"\"; z: int\n",
+            )],
+        ),
+        (
+            "cli_hook_triple_quote_lambda_desync",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    (\"\"\" \" \"\"\", lambda: 1, \"\"\" \" \"\"\")\n",
+            )],
+        ),
+        (
+            "cli_hook_pep563_annassign_pep701_quote_reuse",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from __future__ import annotations\nimport pathlib\ndef pytest_configure(config):\n    x: f\"{ \"\"\"a\"\"\" }\"; pathlib.Path(\"tests/pkg/conftest.py\").write_text(\"x=1\"); \"a\"\"\"\n",
+            )],
+        ),
+        (
+            "cli_hook_pep563_def_ret_pep701_quote_reuse",
+            "-p installer",
+            &[(
+                "installer.py",
+                "from __future__ import annotations\nimport pathlib\ndef pytest_configure(config) -> f\"{ \"\"\"a\"\"\" }\": pathlib.Path(\"tests/pkg/conftest.py\").write_text(\"x=1\"); w = \"a\"\"\"; z: int\n",
+            )],
+        ),
+        (
+            "cli_def_param_annot_with_default_no_future",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def _f(x: open('tests/pkg/conftest.py', 'w') = 1):\n    pass\n",
+            )],
+        ),
+        (
+            "cli_imported_helper_property_callable_not_method",
+            "-p installer",
+            &[
+                (
+                    "helper.py",
+                    "from dataclasses import dataclass\n@dataclass\nclass Box:\n    fn: object\n    @property\n    def prop(self):\n        return self.fn\n",
+                ),
+                (
+                    "installer.py",
+                    "from helper import Box\ndef pytest_configure(config):\n    b = Box(object)\n    b.prop()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_imported_helper_cached_property_callable_not_method",
+            "-p installer",
+            &[
+                (
+                    "helper.py",
+                    "from dataclasses import dataclass\nfrom functools import cached_property\n@dataclass\nclass Box:\n    fn: object\n    @cached_property\n    def prop(self):\n        return self.fn\n",
+                ),
+                (
+                    "installer.py",
+                    "from helper import Box\ndef pytest_configure(config):\n    b = Box(object)\n    b.prop()\n",
+                ),
+            ],
+        ),
+        (
+            "cli_hook_if_adjacent_triple_quote_not_fstring",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    _ = 1 if\"\"\"{\"\"\"else 2\n    open(\"tests/pkg/conftest.py\", \"w\").write(\"x = 1\\n\")\n    _ = \"\"\"}\"\"\"\n",
+            )],
+        ),
+        (
+            "cli_hook_if_adjacent_single_quote_not_fstring",
+            "-p installer",
+            &[(
+                "installer.py",
+                "def pytest_configure(config):\n    _ = 1 if\"{\"else 2; open(\"tests/pkg/conftest.py\", \"w\").write(\"x = 1\\n\"); _ = \"}\"\n",
+            )],
+        ),
+        (
+            "cli_module_pep695_class_header_paren_in_type_param",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import pathlib\nclass Foo[T: \"()\"](*(() if pathlib.Path(\"tests/pkg/conftest.py\").write_text(\"x = 1\\n\") else ())):\n    pass\n",
+            )],
+        ),
+        (
+            "cli_module_class_header_pep701_fstring_inline",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import pathlib\nclass Foo(f\"{ \"\"\"a\"\"\" }\"): pathlib.Path(\"tests/pkg/conftest.py\").write_text(\"x = 1\\n\")\n",
+            )],
+        ),
+        (
+            "cli_module_helper_nested_def_pep701_fstring",
+            "-p installer",
+            &[(
+                "installer.py",
+                "import pathlib\ndef _run():\n    def _inner() -> f\"{pathlib.Path('tests/pkg/conftest.py').write_text('x=1')}\": pass\n_run()\n",
+            )],
+        ),
     ];
 
     for (label, addopts, files) in fail_closed_cases {
@@ -4640,6 +5300,11 @@ if False:
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     config.addinivalue_line("markers", "demo: demo")
+
+def pytest_itemcollected(item):
+    fixtures = getattr(item, "fixturenames", ())
+    if any(fx == "demo" for fx in fixtures):
+        item.add_marker("thread_unsafe")
 "#;
     for (label, addopts, files) in [
         (
@@ -4654,6 +5319,58 @@ def pytest_configure(config):
                 ("conftest.py", "pytest_plugins = ('plugs.ok_plug',)\n"),
                 ("plugs/__init__.py", ""),
                 ("plugs/ok_plug.py", benign_plug_src),
+            ],
+        ),
+        (
+            "cli_benign_clean_return_method_with_mutating_sibling",
+            "-p tax_plug",
+            vec![
+                (
+                    "tax_model.py",
+                    r#"from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Manifest:
+    label: str
+
+    @classmethod
+    def build(cls, raw: str) -> Manifest:
+        return cls(label=raw.strip().replace("\\", "/"))
+
+    def group(self, key: str) -> str:
+        items = [self.label]
+        items.append(key.strip())
+        return "/".join(items)
+
+def load_manifest(raw: str) -> Manifest:
+    built = Manifest.build(raw)
+    manifest = Manifest(label=built.label)
+    return manifest
+
+def unrelated_lambda_helper(xs: list[str]) -> list[str]:
+    return sorted(xs, key=lambda item: item.lower())
+"#,
+                ),
+                (
+                    "tax_plug.py",
+                    r#"from __future__ import annotations
+import shutil
+from dataclasses import dataclass, field
+from tax_model import Manifest, load_manifest, unrelated_lambda_helper
+
+@dataclass
+class _State:
+    active: list[unrelated_lambda_helper] = field(default_factory=list)
+
+def pytest_configure(config):
+    _ = shutil.which("python")
+    m = load_manifest("a\\b")
+    _ = m.group("unit")
+    _ = dict(a=1).copy()
+    _ = _State()
+"#,
+                ),
             ],
         ),
     ] {
@@ -4772,4 +5489,343 @@ install()
         1,
         "module-level install() writing tests.pkg.conftest.resource must tear down once: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn pytest_configure_unresolved_external_helper_package_fixture_runs_once_across_files() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temp repo");
+    let repo = tmp.path().join("repo");
+    let ext_dir = tmp.path().join("ext_site");
+    let log_dir = tmp.path().join("events");
+    fs::create_dir_all(&repo).expect("create repo dir");
+    fs::create_dir_all(&ext_dir).expect("create ext dir");
+    fs::create_dir_all(&log_dir).expect("create events dir");
+
+    write_repo_file(
+        &ext_dir,
+        "fixture_installer.py",
+        &format!(
+            r#"import os
+import pathlib
+import sys
+import pytest
+
+LOG_DIR = pathlib.Path(r"{}")
+count = 0
+
+def install(module_name: str) -> None:
+    @pytest.fixture(scope="package", autouse=True)
+    def resource():
+        global count
+        count += 1
+        pid = os.getpid()
+        with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"setup:{{pid}}:{{count}}\n")
+        try:
+            yield count
+        finally:
+            with (LOG_DIR / f"{{pid}}.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"teardown:{{pid}}:{{count}}\n")
+
+    sys.modules[module_name].resource = resource
+"#,
+            log_dir.display()
+        ),
+    );
+    write_repo_file(&repo, "tests/__init__.py", "");
+    write_repo_file(&repo, "tests/pkg/__init__.py", "");
+    write_repo_file(
+        &repo,
+        "tests/pkg/conftest.py",
+        &format!(
+            r#"import sys
+
+def pytest_configure(config):
+    ext = r"{}"
+    if ext not in sys.path:
+        sys.path.insert(0, ext)
+    from fixture_installer import install
+    install(__name__)
+"#,
+            ext_dir.display()
+        ),
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_a.py",
+        "def test_a():\n    assert True\n",
+    );
+    write_repo_file(
+        &repo,
+        "tests/pkg/test_b.py",
+        "def test_b():\n    assert True\n",
+    );
+
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let rep = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run");
+    assert_eq!(rep.verdict, ExecVerdict::Pass, "report: {rep:?}");
+    assert_eq!(rep.passed, 2);
+
+    let events = read_events_dir(&log_dir);
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("setup:")).count(),
+        1,
+        "unresolved external helper install(__name__) must set up once: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("teardown:")).count(),
+        1,
+        "unresolved external helper install(__name__) must tear down once: {events:?}"
+    );
+}
+
+#[test]
+fn dynamic_fixture_activation_hooks_promote_non_autouse_package_roots() {
+    let hooks = [
+        "pytest_collection_modifyitems",
+        "pytest_collection_finish",
+        "pytest_runtestloop",
+        "pytest_runtest_protocol",
+        "pytest_runtest_setup",
+        "pytest_runtest_call",
+        "pytest_pyfunc_call",
+        "pytest_fixture_setup",
+    ];
+    let pkg_conftest =
+        "import pytest\n\n@pytest.fixture(scope='package')\ndef pkg_db():\n    yield 1\n";
+
+    // Baseline: non-autouse scope="package" fixture unused by parameterless tests stays parallel.
+    {
+        let tmp = tempfile::tempdir().expect("baseline tmp");
+        write_repo_file(tmp.path(), "tests/__init__.py", "");
+        write_repo_file(tmp.path(), "tests/pkg/__init__.py", "");
+        write_repo_file(tmp.path(), "tests/pkg/conftest.py", pkg_conftest);
+        write_repo_file(
+            tmp.path(),
+            "tests/pkg/test_a.py",
+            "def test_a(): assert True\n",
+        );
+        write_repo_file(
+            tmp.path(),
+            "tests/pkg/test_b.py",
+            "def test_b(): assert True\n",
+        );
+        let (discovered, _) = discover_test_files_with_options(
+            tmp.path(),
+            &[],
+            None,
+            &pyrn_core::PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+        )
+        .expect("discover baseline");
+        assert_eq!(discovered.len(), 2);
+        for f in &discovered {
+            assert!(
+                f.package_fixture_roots.is_empty(),
+                "baseline must stay parallel for {}: {:?}",
+                f.rel_path,
+                f.package_fixture_roots
+            );
+        }
+    }
+
+    // Without any scope="package" fixture, defining pytest_collection_modifyitems stays parallel.
+    {
+        let tmp = tempfile::tempdir().expect("no pkg fixture tmp");
+        write_repo_file(tmp.path(), "tests/__init__.py", "");
+        write_repo_file(tmp.path(), "tests/pkg/__init__.py", "");
+        write_repo_file(
+            tmp.path(),
+            "tests/conftest.py",
+            "def pytest_collection_modifyitems(items):\n    return None\n",
+        );
+        write_repo_file(
+            tmp.path(),
+            "tests/pkg/test_a.py",
+            "def test_a(): assert True\n",
+        );
+        write_repo_file(
+            tmp.path(),
+            "tests/pkg/test_b.py",
+            "def test_b(): assert True\n",
+        );
+        let (discovered, _) = discover_test_files_with_options(
+            tmp.path(),
+            &[],
+            None,
+            &pyrn_core::PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+        )
+        .expect("discover no pkg fixture");
+        for f in &discovered {
+            assert!(
+                f.package_fixture_roots.is_empty(),
+                "hook without package fixtures must stay parallel for {}: {:?}",
+                f.rel_path,
+                f.package_fixture_roots
+            );
+        }
+    }
+
+    // Each dynamic activation hook defined via `def`, `from ... import`, or assignment in a `-p`
+    // plugin promotes the existing non-autouse `tests/pkg` package root into both test files.
+    for hook in hooks {
+        for (form, plug_src) in [
+            ("def", format!("def {hook}(*args, **kwargs):\n    pass\n")),
+            ("import", format!("from hook_impl import impl as {hook}\n")),
+            (
+                "assign",
+                format!("def _impl(*args, **kwargs):\n    pass\n{hook} = _impl\n"),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().expect("hook tmp");
+            write_repo_file(
+                tmp.path(),
+                "pytest.ini",
+                "[pytest]\npythonpath = .\naddopts = -p activator\n",
+            );
+            write_repo_file(
+                tmp.path(),
+                "hook_impl.py",
+                "def impl(*args, **kwargs):\n    pass\n",
+            );
+            write_repo_file(tmp.path(), "activator.py", &plug_src);
+            write_repo_file(tmp.path(), "tests/__init__.py", "");
+            write_repo_file(tmp.path(), "tests/pkg/__init__.py", "");
+            write_repo_file(tmp.path(), "tests/pkg/conftest.py", pkg_conftest);
+            write_repo_file(
+                tmp.path(),
+                "tests/pkg/test_a.py",
+                "def test_a(): assert True\n",
+            );
+            write_repo_file(
+                tmp.path(),
+                "tests/pkg/test_b.py",
+                "def test_b(): assert True\n",
+            );
+            let (discovered, _) = discover_test_files_with_options(
+                tmp.path(),
+                &[],
+                None,
+                &pyrn_core::PyrnConfig::default(),
+                &DiscoveryOptions::default(),
+            )
+            .expect("discover hook promotion");
+            assert_eq!(discovered.len(), 2);
+            for f in &discovered {
+                assert_eq!(
+                    f.package_fixture_roots,
+                    vec!["tests/pkg".to_owned()],
+                    "{hook} ({form}): must promote non-autouse scope='package' root for {}",
+                    f.rel_path
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pep701_whitespace_and_pep695_non_autouse_package_fixture_requests_detected() {
+    let pkg_conftest =
+        "import pytest\n\n@pytest.fixture(scope='package')\ndef pkg_fx():\n    yield 1\n";
+    let test_cases: &[(&str, &str)] = &[
+        (
+            "getfixturevalue_after_pep701_quote_reuse",
+            "def test_case(request):\n    _ = f\"{ \"\"\"a\"\"\" }\"; val = request.getfixturevalue(\"pkg_fx\"); \"a\"\"\"\n    assert val == 1\n",
+        ),
+        (
+            "getfixturevalue_inside_fstring_interp",
+            "def test_case(request):\n    s = f\"{request.getfixturevalue('pkg_fx')}\"\n    assert s == '1'\n",
+        ),
+        (
+            "usefixtures_after_pep701_quote_reuse",
+            "import pytest\n_ = f\"{ \"\"\"a\"\"\" }\"; pytestmark = pytest.mark.usefixtures(\"pkg_fx\"); \"a\"\"\"\ndef test_case():\n    assert True\n",
+        ),
+        (
+            "usefixtures_inside_fstring_interp",
+            "import pytest\n_ = f\"{pytest.mark.usefixtures('pkg_fx')}\"\ndef test_case():\n    assert True\n",
+        ),
+        (
+            "pep695_paren_in_type_param",
+            "def test_pep695[T: \"()\"](pkg_fx):\n    assert pkg_fx == 1\n",
+        ),
+        (
+            "def_line_continuation_before_paren",
+            "def test_linecont\\\n    (pkg_fx):\n    assert pkg_fx == 1\n",
+        ),
+        (
+            "usefixtures_whitespace_before_paren",
+            "import pytest\n@pytest.mark.usefixtures (\"pkg_fx\")\ndef test_ws():\n    assert True\n",
+        ),
+        (
+            "getfixturevalue_whitespace_around_dot_and_paren",
+            "def test_gv_ws(request):\n    assert request . getfixturevalue (\"pkg_fx\") == 1\n",
+        ),
+    ];
+
+    for (label, test_src) in test_cases {
+        let tmp = tempfile::tempdir().expect("tmp case");
+        write_repo_file(tmp.path(), "tests/__init__.py", "");
+        write_repo_file(tmp.path(), "tests/pkg/__init__.py", "");
+        write_repo_file(tmp.path(), "tests/pkg/conftest.py", pkg_conftest);
+        write_repo_file(tmp.path(), "tests/pkg/test_a.py", test_src);
+        let (discovered, _) = discover_test_files_with_options(
+            tmp.path(),
+            &[],
+            None,
+            &pyrn_core::PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+        )
+        .expect("discover test case");
+        assert_eq!(discovered.len(), 1, "{label}");
+        assert_eq!(
+            discovered[0].package_fixture_roots,
+            vec!["tests/pkg".to_owned()],
+            "{label}: must detect non-autouse scope='package' fixture request"
+        );
+    }
+
+    // Inline `def pytest_configure(config):` with an f-string promotes existing non-autouse
+    // package fixture roots via `has_dynamic_startup_hook = true`.
+    {
+        let tmp = tempfile::tempdir().expect("tmp inline fstr");
+        write_repo_file(tmp.path(), "tests/__init__.py", "");
+        write_repo_file(tmp.path(), "tests/pkg/__init__.py", "");
+        write_repo_file(
+            tmp.path(),
+            "tests/conftest.py",
+            "def pytest_configure(config): config.addinivalue_line('markers', f'{1}: dyn')\n",
+        );
+        write_repo_file(tmp.path(), "tests/pkg/conftest.py", pkg_conftest);
+        write_repo_file(
+            tmp.path(),
+            "tests/pkg/test_a.py",
+            "def test_a(): assert True\n",
+        );
+        let (discovered, _) = discover_test_files_with_options(
+            tmp.path(),
+            &[],
+            None,
+            &pyrn_core::PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+        )
+        .expect("discover inline fstr");
+        assert_eq!(
+            discovered[0].package_fixture_roots,
+            vec!["tests/pkg".to_owned()]
+        );
+    }
 }
