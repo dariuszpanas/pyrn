@@ -4,7 +4,7 @@
 //! 1. In-process inside host services or library embedders directly over in-memory trees (zero checkout).
 //! 2. Locally via `pyrn-runner` and `pyrn-cli`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -300,43 +300,363 @@ impl FilterVisitScratch {
     }
 }
 
-/// Zero-allocation representation of active caller symbol sets during symbol-aware BFS walks.
-enum ActiveSyms<'a> {
-    /// No symbol restriction (`SymbolFilter::All`, parse fallback, `__getattr__`, or unknown name).
-    Unrestricted,
-    /// All top-level symbols defined in `p.symbols` (e.g. `uses_unresolved_namespace`), avoiding
-    /// cloning hundreds of symbol names per BFS pop.
-    AllDefined(&'a BTreeMap<String, crate::parser::SymbolDef>),
-    /// Empty symbol set (`PreambleOnly` with zero eager references into `p.symbols`).
-    Empty,
-    /// Exact intra-file symbol closure (borrowed slices into `ParsedPyFile::symbols`).
-    Subset(std::collections::HashSet<&'a str>),
+/// Compact dense symbol filter encoded against a target node's [`DenseNodeSyms`] vocabulary.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FastFilterOwned {
+    PreambleOnly,
+    Named(Vec<u64>),
+    All,
 }
 
-impl ActiveSyms<'_> {
-    #[inline]
-    fn contains(&self, name: &str) -> bool {
-        match self {
-            ActiveSyms::Unrestricted => true,
-            ActiveSyms::AllDefined(map) => map.contains_key(name),
-            ActiveSyms::Empty => false,
-            ActiveSyms::Subset(set) => set.contains(name),
+/// Precomputed per-file dense integer symbol table and intra-file taint-dependency adjacency
+/// so symbol-aware taint BFS performs pure bitwise integer operations with zero `String` clones.
+struct DenseNodeSyms<'a> {
+    sym_count: usize,
+    word_count: usize,
+    sym_to_id: HashMap<&'a str, u32>,
+    all_only: bool,
+    unresolved_ns: bool,
+    eager_closed_words: Vec<u64>,
+    sym_adj: Vec<Vec<u32>>,
+    sym_taints: Vec<Option<DenseBitSet>>,
+}
+
+impl<'a> DenseNodeSyms<'a> {
+    fn from_parsed(
+        p: &'a ParsedPyFile,
+        sym_taint_map: Option<&HashMap<&'a str, DenseBitSet>>,
+    ) -> Self {
+        let all_only = p.parse_fallback || p.defines_module_getattr;
+        let unresolved_ns = p.uses_unresolved_namespace;
+        if all_only {
+            return Self {
+                sym_count: 0,
+                word_count: 0,
+                sym_to_id: HashMap::new(),
+                all_only: true,
+                unresolved_ns,
+                eager_closed_words: Vec::new(),
+                sym_adj: Vec::new(),
+                sym_taints: Vec::new(),
+            };
+        }
+        let sym_count = p.symbols.len();
+        let word_count = sym_count.div_ceil(64);
+        let mut sym_to_id: HashMap<&'a str, u32> = HashMap::with_capacity(sym_count);
+        let mut sym_taints: Vec<Option<DenseBitSet>> = Vec::with_capacity(sym_count);
+        for (i, name) in p.symbols.keys().enumerate() {
+            sym_to_id.insert(name.as_str(), i as u32);
+            sym_taints.push(sym_taint_map.and_then(|m| m.get(name.as_str()).cloned()));
+        }
+        let mut sym_adj: Vec<Vec<u32>> = if unresolved_ns {
+            Vec::new()
+        } else {
+            let mut adj = Vec::with_capacity(sym_count);
+            for def in p.symbols.values() {
+                let mut outs = Vec::new();
+                for r in &def.taint_referenced_names {
+                    if let Some(&tid) = sym_to_id.get(r.as_str()) {
+                        outs.push(tid);
+                    }
+                }
+                adj.push(outs);
+            }
+            adj
+        };
+        let mut out = Self {
+            sym_count,
+            word_count,
+            sym_to_id,
+            all_only: false,
+            unresolved_ns,
+            eager_closed_words: Vec::new(),
+            sym_adj: std::mem::take(&mut sym_adj),
+            sym_taints,
+        };
+        if !unresolved_ns && sym_count > 0 {
+            let mut seed = vec![0u64; word_count];
+            let mut any_eager = false;
+            for pref in &p.eager_taint_referenced_names {
+                if let Some(&sid) = out.sym_to_id.get(pref.as_str()) {
+                    seed[(sid as usize) >> 6] |= 1u64 << (sid & 63);
+                    any_eager = true;
+                }
+            }
+            if any_eager {
+                let mut closed = Vec::new();
+                let mut stack = Vec::new();
+                out.close_bits(&seed, false, &mut closed, &mut stack);
+                out.eager_closed_words = closed;
+            }
+        }
+        out
+    }
+
+    fn encode_filter(&self, filt: &SymbolFilter) -> FastFilterOwned {
+        if self.all_only {
+            return FastFilterOwned::All;
+        }
+        match filt {
+            SymbolFilter::All => FastFilterOwned::All,
+            SymbolFilter::PreambleOnly => FastFilterOwned::PreambleOnly,
+            SymbolFilter::Named(names) => {
+                if names.is_empty() {
+                    return FastFilterOwned::PreambleOnly;
+                }
+                if self.unresolved_ns {
+                    if names
+                        .iter()
+                        .all(|nm| self.sym_to_id.contains_key(nm.as_str()))
+                    {
+                        return FastFilterOwned::PreambleOnly;
+                    }
+                    return FastFilterOwned::All;
+                }
+                let mut words = vec![0u64; self.word_count];
+                for nm in names {
+                    let Some(&sid) = self.sym_to_id.get(nm.as_str()) else {
+                        return FastFilterOwned::All;
+                    };
+                    words[(sid as usize) >> 6] |= 1u64 << (sid & 63);
+                }
+                FastFilterOwned::Named(words)
+            }
+        }
+    }
+
+    fn close_bits(
+        &self,
+        seed_words: &[u64],
+        include_eager: bool,
+        out_words: &mut Vec<u64>,
+        stack: &mut Vec<u32>,
+    ) {
+        out_words.clear();
+        out_words.resize(self.word_count, 0);
+        stack.clear();
+        if include_eager && !self.eager_closed_words.is_empty() {
+            for (dst, &src) in out_words.iter_mut().zip(&self.eager_closed_words) {
+                *dst |= src;
+            }
+        }
+        for (wi, &word) in seed_words.iter().enumerate() {
+            let mut newly = word & !out_words[wi];
+            if newly != 0 {
+                out_words[wi] |= newly;
+                let base = (wi << 6) as u32;
+                while newly != 0 {
+                    let tz = newly.trailing_zeros();
+                    stack.push(base + tz);
+                    newly &= newly - 1;
+                }
+            }
+        }
+        while let Some(curr) = stack.pop() {
+            for &nxt in &self.sym_adj[curr as usize] {
+                let wi = (nxt as usize) >> 6;
+                let mask = 1u64 << (nxt & 63);
+                if (out_words[wi] & mask) == 0 {
+                    out_words[wi] |= mask;
+                    stack.push(nxt);
+                }
+            }
+        }
+    }
+
+    fn fill_all_defined(&self, out_words: &mut Vec<u64>) {
+        out_words.clear();
+        out_words.resize(self.word_count, u64::MAX);
+        let rem = self.sym_count & 63;
+        if rem != 0
+            && let Some(last) = out_words.last_mut()
+        {
+            *last = (1u64 << rem) - 1;
+        }
+    }
+}
+
+struct FastNonFixtureEdge {
+    /// Pre-encoded `non_fixture_caller_symbols` mask (`Some(all_zeros)` when non-empty in AST but
+    /// disjoint from caller's `symbols`, matching `ActiveSyms::is_disjoint`).
+    caller_sym_mask: Option<Vec<u64>>,
+    /// Precomputed `(target_sym_id, caller_local_sym_id)` pairs for exact import narrowing.
+    narrow_pairs: Option<Vec<(u32, u32)>>,
+    /// Pre-encoded target filter when caller is unrestricted or narrowing does not apply.
+    unrestricted_filter: FastFilterOwned,
+}
+
+struct FastTaintEdge {
+    next_id: u32,
+    allows_restricted: bool,
+    only_settings: bool,
+    want_expand: bool,
+    has_conftest_or_plugin_kind: bool,
+    non_fixture: Option<FastNonFixtureEdge>,
+}
+
+const FAST_FILTER_PREAMBLE: u8 = 0;
+const FAST_FILTER_NAMED: u8 = 1;
+const FAST_FILTER_ALL: u8 = 2;
+
+/// Generation-stamped, allocation-reusing BFS scratch state for static taint propagation.
+/// Deduplicates queued node IDs via `in_queue` and skips shortcut-resolved nodes via `resolved`.
+struct FastTaintScratch {
+    epochs: Vec<u32>,
+    in_queue: Vec<u32>,
+    resolved: Vec<u32>,
+    slot_restricted: Vec<bool>,
+    slot_expanded: Vec<bool>,
+    slot_kind: Vec<u8>,
+    slot_words: Vec<Vec<u64>>,
+    epoch: u32,
+    touched: Vec<u32>,
+    queue: VecDeque<u32>,
+    active_words: Vec<u64>,
+    sym_stack: Vec<u32>,
+    tmp_next_words: Vec<u64>,
+}
+
+impl FastTaintScratch {
+    fn new(num_nodes: usize) -> Self {
+        Self {
+            epochs: vec![0u32; num_nodes],
+            in_queue: vec![0u32; num_nodes],
+            resolved: vec![0u32; num_nodes],
+            slot_restricted: vec![false; num_nodes],
+            slot_expanded: vec![false; num_nodes],
+            slot_kind: vec![FAST_FILTER_PREAMBLE; num_nodes],
+            slot_words: vec![Vec::new(); num_nodes],
+            epoch: 0,
+            touched: Vec::new(),
+            queue: VecDeque::new(),
+            active_words: Vec::new(),
+            sym_stack: Vec::new(),
+            tmp_next_words: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.touched.clear();
+        self.queue.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epochs.fill(0);
+            self.in_queue.fill(0);
+            self.resolved.fill(0);
+            self.epoch = 1;
         }
     }
 
     #[inline]
-    fn is_disjoint(&self, caller_syms: &BTreeSet<String>) -> bool {
-        match self {
-            ActiveSyms::Unrestricted => false,
-            ActiveSyms::AllDefined(map) => !caller_syms.iter().any(|s| map.contains_key(s)),
-            ActiveSyms::Empty => true,
-            ActiveSyms::Subset(set) => !caller_syms.iter().any(|s| set.contains(s.as_str())),
+    fn merge_slot_raw(
+        &mut self,
+        nid: u32,
+        next_restricted: bool,
+        want_expand: bool,
+        next_kind: u8,
+        next_words: &[u64],
+    ) -> bool {
+        let eff_kind = if next_kind == FAST_FILTER_NAMED && next_words.iter().all(|&w| w == 0) {
+            FAST_FILTER_PREAMBLE
+        } else {
+            next_kind
+        };
+        let i = nid as usize;
+        if self.epochs[i] != self.epoch {
+            self.epochs[i] = self.epoch;
+            self.resolved[i] = 0;
+            self.touched.push(nid);
+            self.slot_restricted[i] = next_restricted;
+            self.slot_expanded[i] = want_expand;
+            self.slot_kind[i] = eff_kind;
+            if eff_kind == FAST_FILTER_NAMED {
+                self.slot_words[i].clear();
+                self.slot_words[i].extend_from_slice(next_words);
+            }
+            return want_expand;
+        }
+        let mut changed = false;
+        if want_expand && !self.slot_expanded[i] {
+            self.slot_expanded[i] = true;
+            changed = true;
+        }
+        if self.slot_restricted[i] && !next_restricted {
+            self.slot_restricted[i] = false;
+            if self.slot_expanded[i] {
+                changed = true;
+            }
+        }
+        let cur_kind = self.slot_kind[i];
+        let filter_changed = match (cur_kind, eff_kind) {
+            (FAST_FILTER_ALL, _) | (_, FAST_FILTER_PREAMBLE) => false,
+            (_, FAST_FILTER_ALL) => {
+                self.slot_kind[i] = FAST_FILTER_ALL;
+                true
+            }
+            (FAST_FILTER_PREAMBLE, FAST_FILTER_NAMED) => {
+                self.slot_kind[i] = FAST_FILTER_NAMED;
+                self.slot_words[i].clear();
+                self.slot_words[i].extend_from_slice(next_words);
+                true
+            }
+            (FAST_FILTER_NAMED, FAST_FILTER_NAMED) => {
+                let dst = &mut self.slot_words[i];
+                if dst.len() < next_words.len() {
+                    dst.resize(next_words.len(), 0);
+                }
+                let mut grew = false;
+                for (d, &s) in dst.iter_mut().zip(next_words) {
+                    if (s & !*d) != 0 {
+                        *d |= s;
+                        grew = true;
+                    }
+                }
+                grew
+            }
+            _ => false,
+        };
+        if filter_changed && self.slot_expanded[i] {
+            changed = true;
+        }
+        if changed {
+            self.resolved[i] = 0;
+        }
+        changed
+    }
+
+    #[inline]
+    fn merge_slot_owned(
+        &mut self,
+        nid: u32,
+        next_restricted: bool,
+        want_expand: bool,
+        filt: &FastFilterOwned,
+    ) -> bool {
+        match filt {
+            FastFilterOwned::PreambleOnly => {
+                self.merge_slot_raw(nid, next_restricted, want_expand, FAST_FILTER_PREAMBLE, &[])
+            }
+            FastFilterOwned::All => {
+                self.merge_slot_raw(nid, next_restricted, want_expand, FAST_FILTER_ALL, &[])
+            }
+            FastFilterOwned::Named(words) => {
+                self.merge_slot_raw(nid, next_restricted, want_expand, FAST_FILTER_NAMED, words)
+            }
         }
     }
 
     #[inline]
-    fn is_restricted(&self) -> bool {
-        !matches!(self, ActiveSyms::Unrestricted)
+    fn push_unique(&mut self, nid: u32) {
+        let i = nid as usize;
+        if self.in_queue[i] != self.epoch {
+            self.in_queue[i] = self.epoch;
+            self.queue.push_back(nid);
+        }
+    }
+
+    #[inline]
+    fn mark_resolved(&mut self, nid: u32) {
+        self.resolved[nid as usize] = self.epoch;
     }
 }
 
@@ -345,11 +665,12 @@ struct StaticTaintMemo<'a> {
     vocab: Vec<String>,
     num_bits: usize,
     node_py: &'a [Option<&'a ParsedPyFile>],
+    node_syms: Vec<Option<DenseNodeSyms<'a>>>,
+    fast_adj: Vec<Vec<FastTaintEdge>>,
     can_affect_taint: Vec<bool>,
     node_mod_taints: Vec<Option<DenseBitSet>>,
     node_all_sym_taints: Vec<Option<DenseBitSet>>,
     node_preamble_taints: Vec<Option<DenseBitSet>>,
-    node_sym_taints: Vec<Option<HashMap<&'a str, DenseBitSet>>>,
     /// Over-approximate SCC taint bitset per `(nid, restricted)` (`(nid << 1) | r`) over ALL
     /// outgoing edges (including conftest and non-exec asset edges) for exact early pruning.
     upper_bits: Vec<DenseBitSet>,
@@ -1810,6 +2131,100 @@ impl DependencyGraph {
         let mut admin_tpl_hub_consumers: Vec<String> = Vec::new();
         let mut urls_tpl_hub_consumers: Vec<String> = Vec::new();
 
+        // Pre-index read-only repository fixture-alias and binding candidates once so per-test
+        // fixture expansion stays O(|matching providers|) instead of O(|tests| * |transitive imports|).
+        let s6_rels: Vec<&str> = py_files.keys().map(String::as_str).collect();
+        let s6_py: Vec<&ParsedPyFile> = py_files.values().collect();
+        let s6_id_by_rel: HashMap<&str, usize> =
+            s6_rels.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+        let mut from_alias_files_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut from_wildcard_files: Vec<usize> = Vec::new();
+        let mut fixture_binding_files_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (fid, &src_py) in s6_py.iter().enumerate() {
+            for imp in &src_py.imports {
+                if imp.is_local || imp.is_whole_module {
+                    continue;
+                }
+                for orig in &imp.names {
+                    if orig == "*" {
+                        if from_wildcard_files.last() != Some(&fid) {
+                            from_wildcard_files.push(fid);
+                        }
+                    } else if let Some(aliases) = imp.aliases.get(orig)
+                        && !aliases.is_empty()
+                    {
+                        for a in aliases {
+                            let v = from_alias_files_by_name.entry(a.as_str()).or_default();
+                            if v.last() != Some(&fid) {
+                                v.push(fid);
+                            }
+                        }
+                    } else {
+                        let v = from_alias_files_by_name.entry(orig.as_str()).or_default();
+                        if v.last() != Some(&fid) {
+                            v.push(fid);
+                        }
+                    }
+                }
+            }
+            for (nm, sym) in &src_py.symbols {
+                if !matches!(
+                    sym.kind,
+                    SymbolKind::ImportedName | SymbolKind::StdlibImport
+                ) {
+                    let v = fixture_binding_files_by_name
+                        .entry(nm.as_str())
+                        .or_default();
+                    if v.last() != Some(&fid) {
+                        v.push(fid);
+                    }
+                }
+            }
+            for nm in src_py.conditional_symbol_taint_reasons.keys() {
+                let v = fixture_binding_files_by_name
+                    .entry(nm.as_str())
+                    .or_default();
+                if v.last() != Some(&fid) {
+                    v.push(fid);
+                }
+            }
+            for nm in &src_py.top_level_runtime_bound_names {
+                let already = fixture_binding_files_by_name
+                    .get(nm.as_str())
+                    .is_some_and(|v| v.last() == Some(&fid));
+                if !already && has_in_repo_fixture_binding(src_py, nm) {
+                    fixture_binding_files_by_name
+                        .entry(nm.as_str())
+                        .or_default()
+                        .push(fid);
+                }
+            }
+        }
+        let mut resolved_alias_cache: Vec<HashMap<String, Vec<(String, String)>>> =
+            (0..s6_rels.len()).map(|_| HashMap::new()).collect();
+        let mut fx_local_targets_cache: Vec<HashMap<String, Vec<(String, SymbolFilter)>>> =
+            (0..s6_rels.len()).map(|_| HashMap::new()).collect();
+        // Dense adjacency for read-only `ConftestPlugin` / `ConftestTopImport` / `StaticImport`
+        // edges existing before Step 6 (`ConftestFile` / `FixtureDep` / `PackageInit` edges added
+        // inside the loop below are never traversed by the provider BFS).
+        let mut s6_static_adj: Vec<Vec<usize>> = (0..s6_rels.len()).map(|_| Vec::new()).collect();
+        for (fid, &src_rel) in s6_rels.iter().enumerate() {
+            if let Some(deps) = forward_deps.get(src_rel) {
+                let outs = &mut s6_static_adj[fid];
+                for (dep, detail) in deps {
+                    if (detail.kinds.contains(&EdgeKind::ConftestPlugin)
+                        || detail.kinds.contains(&EdgeKind::ConftestTopImport)
+                        || detail.kinds.contains(&EdgeKind::StaticImport))
+                        && let Some(&dep_id) = s6_id_by_rel.get(dep.as_str())
+                    {
+                        outs.push(dep_id);
+                    }
+                }
+            }
+        }
+        let mut in_scope_epoch: Vec<u32> = vec![0u32; s6_rels.len()];
+        let mut cur_scope_epoch: u32 = 0;
+
         for (rel, parsed) in &py_files {
             let in_testpaths = config.project.testpaths.is_empty()
                 || config.project.testpaths.iter().any(|tp| {
@@ -1833,8 +2248,14 @@ impl DependencyGraph {
             // (`compute_impact_with_symbols`, `plan_python_tests`) never silently drops them.
             tests_by_file.entry(rel.clone()).or_default();
 
-            let mut in_scope_fixture_providers: BTreeSet<String> = BTreeSet::new();
-            let mut provider_queue: VecDeque<String> = VecDeque::new();
+            let rel_id = s6_id_by_rel[rel.as_str()];
+            cur_scope_epoch = cur_scope_epoch.wrapping_add(1);
+            if cur_scope_epoch == 0 {
+                in_scope_epoch.fill(0);
+                cur_scope_epoch = 1;
+            }
+            let mut in_scope_ids: Vec<usize> = Vec::new();
+            let mut provider_queue: VecDeque<usize> = VecDeque::new();
             for cf in &conftest_files {
                 let cf_dir = parent_dir(cf);
                 if cf_dir.is_empty()
@@ -1849,29 +2270,50 @@ impl DependencyGraph {
                         SymbolFilter::All,
                         None,
                     );
-                    if in_scope_fixture_providers.insert(cf.clone()) {
-                        provider_queue.push_back(cf.clone());
+                    if let Some(&cf_id) = s6_id_by_rel.get(cf.as_str())
+                        && in_scope_epoch[cf_id] != cur_scope_epoch
+                    {
+                        in_scope_epoch[cf_id] = cur_scope_epoch;
+                        in_scope_ids.push(cf_id);
+                        provider_queue.push_back(cf_id);
                     }
                 }
             }
             // Also seed the test file itself so fixtures from `pytest_plugins` or imports
             // declared directly by the test file (or transitively from any ancestor `conftest.py`)
             // are recognized as in-scope fixture providers.
-            provider_queue.push_back(rel.clone());
-            while let Some(curr_prov) = provider_queue.pop_front() {
-                if let Some(deps) = forward_deps.get(&curr_prov) {
-                    for (dep, detail) in deps {
-                        if dep != rel
-                            && (detail.kinds.contains(&EdgeKind::ConftestPlugin)
-                                || detail.kinds.contains(&EdgeKind::ConftestTopImport)
-                                || detail.kinds.contains(&EdgeKind::StaticImport))
-                            && in_scope_fixture_providers.insert(dep.clone())
-                        {
-                            provider_queue.push_back(dep.clone());
-                        }
+            provider_queue.push_back(rel_id);
+            while let Some(curr_id) = provider_queue.pop_front() {
+                for &dep_id in &s6_static_adj[curr_id] {
+                    if dep_id != rel_id && in_scope_epoch[dep_id] != cur_scope_epoch {
+                        in_scope_epoch[dep_id] = cur_scope_epoch;
+                        in_scope_ids.push(dep_id);
+                        provider_queue.push_back(dep_id);
                     }
                 }
             }
+            in_scope_ids.sort_unstable();
+            let in_scope_autouse: Vec<(&str, &crate::parser::FixtureDef)> = in_scope_ids
+                .iter()
+                .flat_map(|&cid| {
+                    let cf_path = s6_rels[cid];
+                    s6_py[cid]
+                        .fixtures
+                        .iter()
+                        .filter(|fx| fx.autouse && !fx.is_cache_reset_only)
+                        .map(move |fx| (cf_path, fx))
+                })
+                .collect();
+            let local_autouse: Vec<&crate::parser::FixtureDef> = parsed
+                .fixtures
+                .iter()
+                .filter(|fx| fx.autouse && !fx.is_cache_reset_only)
+                .collect();
+            let in_scope_wildcards: Vec<usize> = from_wildcard_files
+                .iter()
+                .copied()
+                .filter(|&fid| fid == rel_id || in_scope_epoch[fid] == cur_scope_epoch)
+                .collect();
 
             let mut file_uses_db = parsed.uses_migration_executor || parsed.uses_django_db_module;
             let mut file_uses_admin = parsed.uses_django_admin;
@@ -1921,25 +2363,15 @@ impl DependencyGraph {
             // updates `file_uses_db`, `file_uses_admin`, `file_uses_urls_templates`, and unlocks
             // any `is_db_conditional` autouse fixtures in `in_scope_fixture_providers`.
             loop {
-                for cf_path in &in_scope_fixture_providers {
-                    if let Some(cf_parsed) = py_files.get(cf_path) {
-                        for fx in &cf_parsed.fixtures {
-                            if !fx.autouse || fx.is_cache_reset_only {
-                                continue;
-                            }
-                            if fx.is_db_conditional && !file_uses_db {
-                                continue;
-                            }
-                            if seen_fixtures.insert(fx.name.clone()) {
-                                fixture_queue.push_back(fx.name.clone());
-                            }
-                        }
-                    }
-                }
-                for fx in &parsed.fixtures {
-                    if !fx.autouse || fx.is_cache_reset_only {
+                for &(_cf_path, fx) in &in_scope_autouse {
+                    if fx.is_db_conditional && !file_uses_db {
                         continue;
                     }
+                    if seen_fixtures.insert(fx.name.clone()) {
+                        fixture_queue.push_back(fx.name.clone());
+                    }
+                }
+                for &fx in &local_autouse {
                     if fx.is_db_conditional && !file_uses_db {
                         continue;
                     }
@@ -2015,7 +2447,10 @@ impl DependencyGraph {
                     if let Some(providers) = fixture_providers.get(&fx_name) {
                         for provider in providers {
                             let cf_path = &provider.cf_path;
-                            if !in_scope_fixture_providers.contains(cf_path) {
+                            if !s6_id_by_rel
+                                .get(cf_path.as_str())
+                                .is_some_and(|&id| in_scope_epoch[id] == cur_scope_epoch)
+                            {
                                 continue;
                             }
                             add_edge(
@@ -2188,34 +2623,24 @@ impl DependencyGraph {
                 }
 
                 loop {
-                    for cf_path in &in_scope_fixture_providers {
-                        if let Some(cf_parsed) = py_files.get(cf_path) {
-                            for fx in &cf_parsed.fixtures {
-                                if !fx.autouse || fx.is_cache_reset_only {
-                                    continue;
-                                }
-                                if !fixture_applies_to_test(
-                                    cf_path,
-                                    fx.class_name.as_deref(),
-                                    rel,
-                                    t_node.class_name.as_deref(),
-                                    &class_ancestors,
-                                ) {
-                                    continue;
-                                }
-                                if fx.is_db_conditional && !t_uses_db {
-                                    continue;
-                                }
-                                if t_seen_fx.insert(fx.name.clone()) {
-                                    t_fx_queue.push_back(fx.name.clone());
-                                }
-                            }
-                        }
-                    }
-                    for fx in &parsed.fixtures {
-                        if !fx.autouse || fx.is_cache_reset_only {
+                    for &(cf_path, fx) in &in_scope_autouse {
+                        if !fixture_applies_to_test(
+                            cf_path,
+                            fx.class_name.as_deref(),
+                            rel,
+                            t_node.class_name.as_deref(),
+                            &class_ancestors,
+                        ) {
                             continue;
                         }
+                        if fx.is_db_conditional && !t_uses_db {
+                            continue;
+                        }
+                        if t_seen_fx.insert(fx.name.clone()) {
+                            t_fx_queue.push_back(fx.name.clone());
+                        }
+                    }
+                    for &fx in &local_autouse {
                         if !fixture_applies_to_test(
                             rel,
                             fx.class_name.as_deref(),
@@ -2293,6 +2718,13 @@ impl DependencyGraph {
                                     let local_mod =
                                         path_to_module.get(rel).map(String::as_str).unwrap_or("");
                                     for m in &local_fx.local_import_targets {
+                                        if let Some(expanded) =
+                                            fx_local_targets_cache[rel_id].get(m.as_str())
+                                        {
+                                            t_fx_targets.extend(expanded.iter().cloned());
+                                            continue;
+                                        }
+                                        let mut acc = Vec::new();
                                         for target in resolve_fixture_local_target(
                                             m,
                                             rel,
@@ -2302,14 +2734,14 @@ impl DependencyGraph {
                                         ) {
                                             let filt =
                                                 fixture_local_target_filter(m, &target, &py_files);
-                                            t_fx_targets.push((target.clone(), filt));
-                                            for init_path in
-                                                package_init_ancestors(&target, &py_files)
-                                            {
-                                                t_fx_targets
-                                                    .push((init_path, SymbolFilter::PreambleOnly));
+                                            let inits = package_init_ancestors(&target, &py_files);
+                                            acc.push((target, filt));
+                                            for init_path in inits {
+                                                acc.push((init_path, SymbolFilter::PreambleOnly));
                                             }
                                         }
+                                        t_fx_targets.extend(acc.iter().cloned());
+                                        fx_local_targets_cache[rel_id].insert(m.clone(), acc);
                                     }
                                 }
                                 for dep_p in &local_fx.params {
@@ -2322,7 +2754,11 @@ impl DependencyGraph {
 
                         if let Some(providers) = fixture_providers.get(&fx_n) {
                             for provider in providers {
-                                if !in_scope_fixture_providers.contains(&provider.cf_path)
+                                let Some(&prov_id) = s6_id_by_rel.get(provider.cf_path.as_str())
+                                else {
+                                    continue;
+                                };
+                                if in_scope_epoch[prov_id] != cur_scope_epoch
                                     || !fixture_applies_to_test(
                                         &provider.cf_path,
                                         provider.owner_class.as_deref(),
@@ -2360,6 +2796,13 @@ impl DependencyGraph {
                                         .map(String::as_str)
                                         .unwrap_or("");
                                     for m in &provider.local_import_targets {
+                                        if let Some(expanded) =
+                                            fx_local_targets_cache[prov_id].get(m.as_str())
+                                        {
+                                            t_fx_targets.extend(expanded.iter().cloned());
+                                            continue;
+                                        }
+                                        let mut acc = Vec::new();
                                         for target in resolve_fixture_local_target(
                                             m,
                                             &provider.cf_path,
@@ -2369,14 +2812,14 @@ impl DependencyGraph {
                                         ) {
                                             let filt =
                                                 fixture_local_target_filter(m, &target, &py_files);
-                                            t_fx_targets.push((target.clone(), filt));
-                                            for init_path in
-                                                package_init_ancestors(&target, &py_files)
-                                            {
-                                                t_fx_targets
-                                                    .push((init_path, SymbolFilter::PreambleOnly));
+                                            let inits = package_init_ancestors(&target, &py_files);
+                                            acc.push((target, filt));
+                                            for init_path in inits {
+                                                acc.push((init_path, SymbolFilter::PreambleOnly));
                                             }
                                         }
+                                        t_fx_targets.extend(acc.iter().cloned());
+                                        fx_local_targets_cache[prov_id].insert(m.clone(), acc);
                                     }
                                 }
                                 for dep_p in &provider.params {
@@ -2388,166 +2831,226 @@ impl DependencyGraph {
                         }
 
                         // Resolve aliased/re-exported fixtures (`from mod import _server as server`
-                        // or multi-hop re-exports) across `parsed` and `in_scope_fixture_providers`.
-                        let mut alias_queue: VecDeque<(String, String)> = VecDeque::new();
-                        let mut alias_seen: BTreeSet<(String, String)> = BTreeSet::new();
-                        for src_path in
-                            std::iter::once(rel).chain(in_scope_fixture_providers.iter())
-                        {
-                            let Some(src_py) = py_files.get(src_path) else {
-                                continue;
-                            };
-                            let src_mod = path_to_module
-                                .get(src_path)
-                                .map(String::as_str)
-                                .unwrap_or("");
-                            let src_is_pkg_init =
-                                src_path.ends_with("/__init__.py") || src_path == "__init__.py";
-                            for (tgt_path, orig_name) in resolve_from_import_symbol_aliases(
-                                src_py,
-                                src_path,
-                                src_mod,
-                                src_is_pkg_init,
-                                &fx_n,
-                                &module_to_all_paths,
-                                &py_files,
-                            ) {
-                                if alias_seen.insert((tgt_path.clone(), orig_name.clone())) {
-                                    alias_queue.push_back((tgt_path, orig_name));
+                        // or multi-hop re-exports) across `parsed` and `in_scope_fixture_providers`
+                        // using the pre-indexed candidate lists and lazy alias cache.
+                        let named_alias_srcs = from_alias_files_by_name
+                            .get(fx_n.as_str())
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if !named_alias_srcs.is_empty() || !in_scope_wildcards.is_empty() {
+                            let mut alias_queue: VecDeque<(String, String)> = VecDeque::new();
+                            let mut alias_seen: BTreeSet<(String, String)> = BTreeSet::new();
+                            let mut cand_fids: Vec<usize> = Vec::new();
+                            let mut rel_has_alias = false;
+                            for &fid in named_alias_srcs {
+                                if fid == rel_id {
+                                    rel_has_alias = true;
+                                } else if in_scope_epoch[fid] == cur_scope_epoch {
+                                    cand_fids.push(fid);
                                 }
                             }
-                        }
-                        while let Some((tgt_path, orig_name)) = alias_queue.pop_front() {
-                            let Some(tgt_py) = py_files.get(&tgt_path) else {
-                                continue;
-                            };
-                            let mut hit_fx_in_tgt = false;
-                            for tgt_fx in &tgt_py.fixtures {
-                                if (tgt_fx.name == orig_name
-                                    || tgt_fx.def_symbol_name() == orig_name)
-                                    && fixture_applies_to_test(
-                                        &tgt_path,
-                                        tgt_fx.class_name.as_deref(),
-                                        rel,
-                                        t_node.class_name.as_deref(),
-                                        &class_ancestors,
-                                    )
-                                {
-                                    hit_fx_in_tgt = true;
-                                    matched_fixture_def = true;
-                                    if tgt_fx.scope != "function" && tgt_fx.has_deferred_teardown {
-                                        t_has_deferred_non_fn_teardown = true;
+                            for &fid in &in_scope_wildcards {
+                                if fid == rel_id {
+                                    rel_has_alias = true;
+                                } else {
+                                    cand_fids.push(fid);
+                                }
+                            }
+                            if !in_scope_wildcards.is_empty() && !named_alias_srcs.is_empty() {
+                                cand_fids.sort_unstable();
+                                cand_fids.dedup();
+                            }
+                            let src_iter =
+                                rel_has_alias.then_some(rel_id).into_iter().chain(cand_fids);
+                            for src_id in src_iter {
+                                let src_path = s6_rels[src_id];
+                                let src_py = s6_py[src_id];
+                                if !resolved_alias_cache[src_id].contains_key(fx_n.as_str()) {
+                                    let src_mod = path_to_module
+                                        .get(src_path)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let src_is_pkg_init = src_path.ends_with("/__init__.py")
+                                        || src_path == "__init__.py";
+                                    let computed = resolve_from_import_symbol_aliases(
+                                        src_py,
+                                        src_path,
+                                        src_mod,
+                                        src_is_pkg_init,
+                                        &fx_n,
+                                        &module_to_all_paths,
+                                        &py_files,
+                                    );
+                                    resolved_alias_cache[src_id].insert(fx_n.clone(), computed);
+                                }
+                                for (tgt_path, orig_name) in &resolved_alias_cache[src_id][&fx_n] {
+                                    if alias_seen.insert((tgt_path.clone(), orig_name.clone())) {
+                                        alias_queue
+                                            .push_back((tgt_path.clone(), orig_name.clone()));
                                     }
-                                    if tgt_fx.markers.iter().any(|m| m == "django_db") {
-                                        t_uses_db = true;
-                                    }
-                                    for m in &tgt_fx.markers {
-                                        if config.project.tainted_markers.iter().any(|tm| tm == m) {
-                                            let tag = format!("marker:{m}");
-                                            if !t_node.taint_reasons.contains(&tag) {
-                                                t_node.taint_reasons.push(tag);
+                                }
+                            }
+                            while let Some((tgt_path, orig_name)) = alias_queue.pop_front() {
+                                let Some(&tgt_id) = s6_id_by_rel.get(tgt_path.as_str()) else {
+                                    continue;
+                                };
+                                let tgt_py = s6_py[tgt_id];
+                                let mut hit_fx_in_tgt = false;
+                                for tgt_fx in &tgt_py.fixtures {
+                                    if (tgt_fx.name == orig_name
+                                        || tgt_fx.def_symbol_name() == orig_name)
+                                        && fixture_applies_to_test(
+                                            &tgt_path,
+                                            tgt_fx.class_name.as_deref(),
+                                            rel,
+                                            t_node.class_name.as_deref(),
+                                            &class_ancestors,
+                                        )
+                                    {
+                                        hit_fx_in_tgt = true;
+                                        matched_fixture_def = true;
+                                        if tgt_fx.scope != "function"
+                                            && tgt_fx.has_deferred_teardown
+                                        {
+                                            t_has_deferred_non_fn_teardown = true;
+                                        }
+                                        if tgt_fx.markers.iter().any(|m| m == "django_db") {
+                                            t_uses_db = true;
+                                        }
+                                        for m in &tgt_fx.markers {
+                                            if config
+                                                .project
+                                                .tainted_markers
+                                                .iter()
+                                                .any(|tm| tm == m)
+                                            {
+                                                let tag = format!("marker:{m}");
+                                                if !t_node.taint_reasons.contains(&tag) {
+                                                    t_node.taint_reasons.push(tag);
+                                                }
+                                            }
+                                        }
+                                        for r in &tgt_fx.taint_reasons {
+                                            if !t_node.taint_reasons.contains(r) {
+                                                t_node.taint_reasons.push(r.clone());
+                                            }
+                                        }
+                                        if !tgt_fx.is_cache_reset_only {
+                                            if tgt_path != *rel {
+                                                t_prov_files.insert(tgt_path.clone());
+                                            }
+                                            let mut seeds = BTreeSet::new();
+                                            let def_sym = tgt_fx.def_symbol_name();
+                                            if tgt_py.symbols.contains_key(def_sym) {
+                                                seeds.insert(def_sym.to_owned());
+                                            }
+                                            for rname in &tgt_fx.referenced_names {
+                                                if tgt_py.symbols.contains_key(rname) {
+                                                    seeds.insert(rname.clone());
+                                                }
+                                            }
+                                            if !seeds.is_empty() {
+                                                t_fx_targets.push((
+                                                    tgt_path.clone(),
+                                                    SymbolFilter::Named(seeds),
+                                                ));
+                                            }
+                                            let tgt_mod = path_to_module
+                                                .get(&tgt_path)
+                                                .map(String::as_str)
+                                                .unwrap_or("");
+                                            for m in &tgt_fx.local_import_targets {
+                                                if let Some(expanded) =
+                                                    fx_local_targets_cache[tgt_id].get(m.as_str())
+                                                {
+                                                    t_fx_targets.extend(expanded.iter().cloned());
+                                                    continue;
+                                                }
+                                                let mut acc = Vec::new();
+                                                for target in resolve_fixture_local_target(
+                                                    m,
+                                                    &tgt_path,
+                                                    tgt_mod,
+                                                    &module_to_all_paths,
+                                                    &py_files,
+                                                ) {
+                                                    let filt = fixture_local_target_filter(
+                                                        m, &target, &py_files,
+                                                    );
+                                                    let inits =
+                                                        package_init_ancestors(&target, &py_files);
+                                                    acc.push((target, filt));
+                                                    for init_path in inits {
+                                                        acc.push((
+                                                            init_path,
+                                                            SymbolFilter::PreambleOnly,
+                                                        ));
+                                                    }
+                                                }
+                                                t_fx_targets.extend(acc.iter().cloned());
+                                                fx_local_targets_cache[tgt_id]
+                                                    .insert(m.clone(), acc);
+                                            }
+                                        }
+                                        for dep_p in &tgt_fx.params {
+                                            if t_seen_fx.insert(dep_p.clone()) {
+                                                t_fx_queue.push_back(dep_p.clone());
                                             }
                                         }
                                     }
-                                    for r in &tgt_fx.taint_reasons {
-                                        if !t_node.taint_reasons.contains(r) {
-                                            t_node.taint_reasons.push(r.clone());
-                                        }
-                                    }
-                                    if !tgt_fx.is_cache_reset_only {
-                                        if tgt_path != *rel {
-                                            t_prov_files.insert(tgt_path.clone());
-                                        }
-                                        let mut seeds = BTreeSet::new();
-                                        let def_sym = tgt_fx.def_symbol_name();
-                                        if tgt_py.symbols.contains_key(def_sym) {
-                                            seeds.insert(def_sym.to_owned());
-                                        }
-                                        for rname in &tgt_fx.referenced_names {
-                                            if tgt_py.symbols.contains_key(rname) {
-                                                seeds.insert(rname.clone());
-                                            }
-                                        }
-                                        if !seeds.is_empty() {
-                                            t_fx_targets.push((
-                                                tgt_path.clone(),
-                                                SymbolFilter::Named(seeds),
-                                            ));
-                                        }
+                                }
+                                if !hit_fx_in_tgt {
+                                    if !resolved_alias_cache[tgt_id]
+                                        .contains_key(orig_name.as_str())
+                                    {
                                         let tgt_mod = path_to_module
                                             .get(&tgt_path)
                                             .map(String::as_str)
                                             .unwrap_or("");
-                                        for m in &tgt_fx.local_import_targets {
-                                            for target in resolve_fixture_local_target(
-                                                m,
-                                                &tgt_path,
-                                                tgt_mod,
-                                                &module_to_all_paths,
-                                                &py_files,
-                                            ) {
-                                                let filt = fixture_local_target_filter(
-                                                    m, &target, &py_files,
-                                                );
-                                                t_fx_targets.push((target.clone(), filt));
-                                                for init_path in
-                                                    package_init_ancestors(&target, &py_files)
-                                                {
-                                                    t_fx_targets.push((
-                                                        init_path,
-                                                        SymbolFilter::PreambleOnly,
-                                                    ));
-                                                }
-                                            }
-                                        }
+                                        let tgt_is_pkg_init = tgt_path.ends_with("/__init__.py")
+                                            || tgt_path == "__init__.py";
+                                        let computed = resolve_from_import_symbol_aliases(
+                                            tgt_py,
+                                            &tgt_path,
+                                            tgt_mod,
+                                            tgt_is_pkg_init,
+                                            &orig_name,
+                                            &module_to_all_paths,
+                                            &py_files,
+                                        );
+                                        resolved_alias_cache[tgt_id]
+                                            .insert(orig_name.clone(), computed);
                                     }
-                                    for dep_p in &tgt_fx.params {
-                                        if t_seen_fx.insert(dep_p.clone()) {
-                                            t_fx_queue.push_back(dep_p.clone());
-                                        }
-                                    }
-                                }
-                            }
-                            if !hit_fx_in_tgt {
-                                let tgt_mod = path_to_module
-                                    .get(&tgt_path)
-                                    .map(String::as_str)
-                                    .unwrap_or("");
-                                let tgt_is_pkg_init =
-                                    tgt_path.ends_with("/__init__.py") || tgt_path == "__init__.py";
-                                for (next_path, next_orig) in resolve_from_import_symbol_aliases(
-                                    tgt_py,
-                                    &tgt_path,
-                                    tgt_mod,
-                                    tgt_is_pkg_init,
-                                    &orig_name,
-                                    &module_to_all_paths,
-                                    &py_files,
-                                ) {
-                                    if alias_seen.insert((next_path.clone(), next_orig.clone())) {
-                                        alias_queue.push_back((next_path, next_orig));
-                                    }
-                                }
-                                if has_in_repo_fixture_binding(tgt_py, &orig_name) {
-                                    matched_fixture_def = true;
-                                    t_has_deferred_non_fn_teardown = true;
-                                    if tgt_path != *rel {
-                                        t_prov_files.insert(tgt_path.clone());
-                                    }
-                                    if tgt_py.symbols.contains_key(&orig_name) {
-                                        t_fx_targets.push((
-                                            tgt_path.clone(),
-                                            SymbolFilter::Named(BTreeSet::from(
-                                                [orig_name.clone()],
-                                            )),
-                                        ));
-                                    }
-                                    if let Some(cond_rs) =
-                                        tgt_py.conditional_symbol_taint_reasons.get(&orig_name)
+                                    for (next_path, next_orig) in
+                                        &resolved_alias_cache[tgt_id][&orig_name]
                                     {
-                                        for r in cond_rs {
-                                            if !t_node.taint_reasons.contains(r) {
-                                                t_node.taint_reasons.push(r.clone());
+                                        if alias_seen.insert((next_path.clone(), next_orig.clone()))
+                                        {
+                                            alias_queue
+                                                .push_back((next_path.clone(), next_orig.clone()));
+                                        }
+                                    }
+                                    if has_in_repo_fixture_binding(tgt_py, &orig_name) {
+                                        matched_fixture_def = true;
+                                        t_has_deferred_non_fn_teardown = true;
+                                        if tgt_path != *rel {
+                                            t_prov_files.insert(tgt_path.clone());
+                                        }
+                                        if tgt_py.symbols.contains_key(&orig_name) {
+                                            t_fx_targets.push((
+                                                tgt_path.clone(),
+                                                SymbolFilter::Named(BTreeSet::from([
+                                                    orig_name.clone()
+                                                ])),
+                                            ));
+                                        }
+                                        if let Some(cond_rs) =
+                                            tgt_py.conditional_symbol_taint_reasons.get(&orig_name)
+                                        {
+                                            for r in cond_rs {
+                                                if !t_node.taint_reasons.contains(r) {
+                                                    t_node.taint_reasons.push(r.clone());
+                                                }
                                             }
                                         }
                                     }
@@ -2559,31 +3062,35 @@ impl DependencyGraph {
                         // if an active fixture name has no extracted `FixtureDef` yet matches a
                         // local non-import binding in `parsed` or an in-scope provider, fail closed
                         // on deferred teardown while leaving external/builtin fixtures untouched.
-                        if !matched_fixture_def {
-                            for src_path in
-                                std::iter::once(rel).chain(in_scope_fixture_providers.iter())
-                            {
-                                let Some(src_py) = py_files.get(src_path) else {
-                                    continue;
-                                };
-                                if has_in_repo_fixture_binding(src_py, &fx_n) {
-                                    t_has_deferred_non_fn_teardown = true;
-                                    if src_path != rel {
-                                        t_prov_files.insert(src_path.clone());
-                                    }
-                                    if src_py.symbols.contains_key(&fx_n) {
-                                        t_fx_targets.push((
-                                            src_path.clone(),
-                                            SymbolFilter::Named(BTreeSet::from([fx_n.clone()])),
-                                        ));
-                                    }
-                                    if let Some(cond_rs) =
-                                        src_py.conditional_symbol_taint_reasons.get(&fx_n)
-                                    {
-                                        for r in cond_rs {
-                                            if !t_node.taint_reasons.contains(r) {
-                                                t_node.taint_reasons.push(r.clone());
-                                            }
+                        if !matched_fixture_def
+                            && let Some(binding_fids) =
+                                fixture_binding_files_by_name.get(fx_n.as_str())
+                        {
+                            let rel_bound = binding_fids.binary_search(&rel_id).is_ok();
+                            let iter = rel_bound.then_some(rel_id).into_iter().chain(
+                                binding_fids.iter().copied().filter(|&fid| {
+                                    fid != rel_id && in_scope_epoch[fid] == cur_scope_epoch
+                                }),
+                            );
+                            for src_id in iter {
+                                let src_path = s6_rels[src_id];
+                                let src_py = s6_py[src_id];
+                                t_has_deferred_non_fn_teardown = true;
+                                if src_id != rel_id {
+                                    t_prov_files.insert(src_path.to_owned());
+                                }
+                                if src_py.symbols.contains_key(&fx_n) {
+                                    t_fx_targets.push((
+                                        src_path.to_owned(),
+                                        SymbolFilter::Named(BTreeSet::from([fx_n.clone()])),
+                                    ));
+                                }
+                                if let Some(cond_rs) =
+                                    src_py.conditional_symbol_taint_reasons.get(&fx_n)
+                                {
+                                    for r in cond_rs {
+                                        if !t_node.taint_reasons.contains(r) {
+                                            t_node.taint_reasons.push(r.clone());
                                         }
                                     }
                                 }
@@ -5121,6 +5628,124 @@ impl DependencyGraph {
         }
         let (_sccs, state_to_scc) = compute_sccs_bottom_up(num_pure_states, &pure_adj);
 
+        let mut node_syms: Vec<Option<DenseNodeSyms<'_>>> = (0..num_nodes).map(|_| None).collect();
+        for &nid_u32 in &upper_nodes {
+            let nid = nid_u32 as usize;
+            if !self.node_meta[nid].is_hub
+                && self.node_meta[nid].is_py
+                && let Some(p) = node_py[nid]
+            {
+                node_syms[nid] = Some(DenseNodeSyms::from_parsed(p, node_sym_taints[nid].as_ref()));
+            }
+        }
+        drop(node_sym_taints);
+
+        let mut fast_adj: Vec<Vec<FastTaintEdge>> = (0..num_nodes).map(|_| Vec::new()).collect();
+        for &nid_u32 in &upper_nodes {
+            let cid = nid_u32 as usize;
+            let meta = &self.node_meta[cid];
+            let curr_parsed = if !meta.is_hub && meta.is_py {
+                node_py[cid]
+            } else {
+                None
+            };
+            let curr_syms = node_syms[cid].as_ref();
+            let mut edges_out = Vec::new();
+            for edge in &self.fwd_adj[cid] {
+                let nid = edge.next_id as usize;
+                if !can_affect_taint[nid] {
+                    continue;
+                }
+                let next_meta = &self.node_meta[nid];
+                let want_expand =
+                    !(edge.only_repo_asset && !meta.can_exec_assets && next_meta.is_py);
+                let non_fixture = edge.non_fixture_symbols.as_ref().map(|imp_symbols| {
+                    let caller_sym_mask = edge
+                        .non_fixture_caller_symbols
+                        .as_ref()
+                        .filter(|cs| !cs.is_empty())
+                        .map(|cs| {
+                            if let Some(csyms) = curr_syms
+                                && !csyms.all_only
+                            {
+                                let mut words = vec![0u64; csyms.word_count];
+                                for s in cs {
+                                    if let Some(&sid) = csyms.sym_to_id.get(s.as_str()) {
+                                        words[(sid as usize) >> 6] |= 1u64 << (sid & 63);
+                                    }
+                                }
+                                words
+                            } else {
+                                Vec::new()
+                            }
+                        });
+                    let next_syms = node_syms[nid].as_ref();
+                    let unrestricted_filter = match next_syms {
+                        Some(ns) => ns.encode_filter(imp_symbols),
+                        None => match imp_symbols {
+                            SymbolFilter::PreambleOnly => FastFilterOwned::PreambleOnly,
+                            _ => FastFilterOwned::All,
+                        },
+                    };
+                    let narrow_pairs = if let (
+                        Some(curr_p),
+                        Some(csyms),
+                        Some(next_p),
+                        Some(nsyms),
+                        SymbolFilter::Named(imported_names),
+                    ) =
+                        (curr_parsed, curr_syms, node_py[nid], next_syms, imp_symbols)
+                        && !csyms.all_only
+                        && !nsyms.all_only
+                        && !nsyms.unresolved_ns
+                        && edge.non_fixture_caller_symbols.is_none()
+                        && !imported_names.is_empty()
+                        && edge.taint_pure_import_kinds
+                        && next_meta.is_py
+                        && !next_meta.parse_fallback
+                        && imported_names
+                            .iter()
+                            .all(|nm| next_p.symbols.contains_key(nm))
+                        && imported_names.iter().all(|nm| {
+                            edge.local_names_for(nm).iter().all(|ln| {
+                                matches!(
+                                    curr_p.symbols.get(*ln).map(|d| d.kind),
+                                    Some(SymbolKind::ImportedName)
+                                )
+                            })
+                        }) {
+                        let mut pairs = Vec::with_capacity(imported_names.len());
+                        for nm in imported_names {
+                            let tgt_sid = nsyms.sym_to_id[nm.as_str()];
+                            for ln in edge.local_names_for(nm) {
+                                let loc_sid = csyms.sym_to_id[ln];
+                                pairs.push((tgt_sid, loc_sid));
+                            }
+                        }
+                        Some(pairs)
+                    } else {
+                        None
+                    };
+                    FastNonFixtureEdge {
+                        caller_sym_mask,
+                        narrow_pairs,
+                        unrestricted_filter,
+                    }
+                });
+                if edge.has_conftest_or_plugin_kind || non_fixture.is_some() {
+                    edges_out.push(FastTaintEdge {
+                        next_id: edge.next_id,
+                        allows_restricted: edge.allows_restricted,
+                        only_settings: edge.only_settings,
+                        want_expand,
+                        has_conftest_or_plugin_kind: edge.has_conftest_or_plugin_kind,
+                        non_fixture,
+                    });
+                }
+            }
+            fast_adj[cid] = edges_out;
+        }
+
         let exact_all = (0..num_pure_states)
             .map(|_| std::sync::OnceLock::new())
             .collect();
@@ -5131,11 +5756,12 @@ impl DependencyGraph {
             vocab,
             num_bits,
             node_py,
+            node_syms,
+            fast_adj,
             can_affect_taint,
             node_mod_taints,
             node_all_sym_taints,
             node_preamble_taints,
-            node_sym_taints,
             upper_bits,
             pure_index,
             can_cross_restricted,
@@ -5154,7 +5780,7 @@ impl DependencyGraph {
             Collapsed,
             Projected {
                 local_words: Vec<u64>,
-                out_edges: Vec<(u32, SymbolFilter)>,
+                out_edges: Vec<(u32, FastFilterOwned)>,
             },
             Named(&'a str),
         }
@@ -5172,6 +5798,9 @@ impl DependencyGraph {
         let mut unique_reps: Vec<usize> = Vec::new();
         let mut test_to_rep: Vec<u32> = vec![u32::MAX; self.tests.len()];
         let mut sig_map: HashMap<TestTaintSig<'_>, u32> = HashMap::new();
+        let mut dedup_seed: Vec<u64> = Vec::new();
+        let mut dedup_reach: Vec<u64> = Vec::new();
+        let mut dedup_stack: Vec<u32> = Vec::new();
         for (idx, test) in self.tests.iter().enumerate() {
             let Some(&file_id) = self.node_index.get(&test.file_path) else {
                 continue;
@@ -5180,85 +5809,72 @@ impl DependencyGraph {
                 continue;
             }
             let fid = file_id as usize;
-            let collapse_root = memo.node_py[fid].is_none_or(|p| {
-                p.parse_fallback || p.defines_module_getattr || p.uses_unresolved_namespace
-            });
-            let root = if collapse_root {
-                RootSig::Collapsed
-            } else if let Some(tf_p) = memo.node_py[fid] {
-                let rsym = test.class_name.as_deref().unwrap_or(&test.symbol_name);
-                if tf_p.symbols.contains_key(rsym) {
-                    let reach = tf_p.intra_taint_symbol_deps_borrowed(std::iter::once(rsym));
-                    let mut local_bits = DenseBitSet::new(memo.num_bits);
-                    if let Some(ref sym_map) = memo.node_sym_taints[fid] {
-                        for &sym in &reach {
-                            if let Some(sb) = sym_map.get(sym) {
-                                local_bits.or_assign(sb);
+            let root = match memo.node_syms[fid].as_ref() {
+                Some(csyms) if !csyms.all_only && !csyms.unresolved_ns => {
+                    let rsym = test.class_name.as_deref().unwrap_or(&test.symbol_name);
+                    if let Some(&root_sid) = csyms.sym_to_id.get(rsym) {
+                        dedup_seed.clear();
+                        dedup_seed.resize(csyms.word_count, 0);
+                        dedup_seed[(root_sid as usize) >> 6] |= 1u64 << (root_sid & 63);
+                        csyms.close_bits(&dedup_seed, false, &mut dedup_reach, &mut dedup_stack);
+                        let mut local_bits = DenseBitSet::new(memo.num_bits);
+                        for (wi, &word) in dedup_reach.iter().enumerate() {
+                            let mut w = word;
+                            let base = wi << 6;
+                            while w != 0 {
+                                let tz = w.trailing_zeros() as usize;
+                                if let Some(ref sb) = csyms.sym_taints[base + tz] {
+                                    local_bits.or_assign(sb);
+                                }
+                                w &= w - 1;
                             }
                         }
-                    }
-                    let mut out_edges: Vec<(u32, SymbolFilter)> = Vec::new();
-                    for edge in &self.fwd_adj[fid] {
-                        let nid = edge.next_id as usize;
-                        if !memo.can_affect_taint[nid] {
-                            continue;
-                        }
-                        let Some(ref imp_symbols) = edge.non_fixture_symbols else {
-                            continue;
-                        };
-                        if let Some(ref caller_syms) = edge.non_fixture_caller_symbols
-                            && !caller_syms.is_empty()
-                            && !caller_syms.iter().any(|s| reach.contains(s.as_str()))
-                        {
-                            continue;
-                        }
-                        let next_meta = &self.node_meta[nid];
-                        let nf = if let SymbolFilter::Named(imported_names) = imp_symbols
-                            && edge.non_fixture_caller_symbols.is_none()
-                            && !imported_names.is_empty()
-                            && edge.taint_pure_import_kinds
-                            && next_meta.is_py
-                            && !next_meta.parse_fallback
-                            && let Some(next_p) = memo.node_py[nid]
-                            && imported_names
-                                .iter()
-                                .all(|nm| next_p.symbols.contains_key(nm))
-                            && imported_names.iter().all(|nm| {
-                                edge.local_names_for(nm).iter().all(|ln| {
-                                    matches!(
-                                        tf_p.symbols.get(*ln).map(|d| d.kind),
-                                        Some(SymbolKind::ImportedName)
-                                    )
-                                })
-                            }) {
-                            let used: BTreeSet<String> = imported_names
-                                .iter()
-                                .filter(|nm| {
-                                    edge.local_names_for(nm)
-                                        .iter()
-                                        .any(|ln| reach.contains(*ln))
-                                })
-                                .cloned()
-                                .collect();
-                            if used.is_empty() {
-                                SymbolFilter::PreambleOnly
+                        let mut out_edges: Vec<(u32, FastFilterOwned)> = Vec::new();
+                        for edge in &memo.fast_adj[fid] {
+                            let Some(ref nf_edge) = edge.non_fixture else {
+                                continue;
+                            };
+                            if let Some(ref mask) = nf_edge.caller_sym_mask
+                                && dedup_reach
+                                    .iter()
+                                    .zip(mask.iter())
+                                    .all(|(&a, &b)| (a & b) == 0)
+                            {
+                                continue;
+                            }
+                            let nf = if let Some(ref pairs) = nf_edge.narrow_pairs {
+                                let nwords = memo.node_syms[edge.next_id as usize]
+                                    .as_ref()
+                                    .map_or(0, |ns| ns.word_count);
+                                let mut used = vec![0u64; nwords];
+                                let mut any = false;
+                                for &(tgt_s, loc_s) in pairs {
+                                    if (dedup_reach[(loc_s as usize) >> 6] & (1u64 << (loc_s & 63)))
+                                        != 0
+                                    {
+                                        used[(tgt_s as usize) >> 6] |= 1u64 << (tgt_s & 63);
+                                        any = true;
+                                    }
+                                }
+                                if any {
+                                    FastFilterOwned::Named(used)
+                                } else {
+                                    FastFilterOwned::PreambleOnly
+                                }
                             } else {
-                                SymbolFilter::Named(used)
-                            }
-                        } else {
-                            imp_symbols.clone()
-                        };
-                        out_edges.push((edge.next_id, nf));
+                                nf_edge.unrestricted_filter.clone()
+                            };
+                            out_edges.push((edge.next_id, nf));
+                        }
+                        RootSig::Projected {
+                            local_words: local_bits.words,
+                            out_edges,
+                        }
+                    } else {
+                        RootSig::Named(rsym)
                     }
-                    RootSig::Projected {
-                        local_words: local_bits.words,
-                        out_edges,
-                    }
-                } else {
-                    RootSig::Named(rsym)
                 }
-            } else {
-                RootSig::Collapsed
+                _ => RootSig::Collapsed,
             };
             let sig = TestTaintSig {
                 file_id,
@@ -5277,8 +5893,8 @@ impl DependencyGraph {
         }
 
         struct WorkerTaintScratch {
-            caller: FilterVisitScratch,
-            eval: FilterVisitScratch,
+            caller: FastTaintScratch,
+            eval: FastTaintScratch,
             stack: Vec<(u32, bool, bool)>,
             missing: Vec<(u32, bool, bool)>,
         }
@@ -5287,8 +5903,8 @@ impl DependencyGraph {
             .par_iter()
             .map_init(
                 || WorkerTaintScratch {
-                    caller: FilterVisitScratch::new(num_nodes),
-                    eval: FilterVisitScratch::new(num_nodes),
+                    caller: FastTaintScratch::new(num_nodes),
+                    eval: FastTaintScratch::new(num_nodes),
                     stack: Vec::new(),
                     missing: Vec::new(),
                 },
@@ -5324,8 +5940,8 @@ impl DependencyGraph {
     fn add_node_filter_taints(
         &self,
         nid: usize,
-        sym_filter: &SymbolFilter,
-        active_syms: &ActiveSyms<'_>,
+        curr_kind: u8,
+        active_words: &[u64],
         memo: &StaticTaintMemo<'_>,
         out: &mut DenseBitSet,
     ) {
@@ -5338,37 +5954,41 @@ impl DependencyGraph {
         if all_bits.is_subset_of(out) {
             return;
         }
-        match sym_filter {
-            SymbolFilter::All => out.or_assign(all_bits),
-            SymbolFilter::PreambleOnly => {
+        match curr_kind {
+            FAST_FILTER_ALL => out.or_assign(all_bits),
+            FAST_FILTER_PREAMBLE => {
                 if let Some(ref pre) = memo.node_preamble_taints[nid] {
                     out.or_assign(pre);
                 }
             }
-            SymbolFilter::Named(_) => match active_syms {
-                ActiveSyms::Unrestricted | ActiveSyms::AllDefined(_) => out.or_assign(all_bits),
-                ActiveSyms::Empty => {
-                    if let Some(ref mod_bits) = memo.node_mod_taints[nid] {
-                        out.or_assign(mod_bits);
-                    }
+            _ => {
+                if let Some(ref mod_bits) = memo.node_mod_taints[nid] {
+                    out.or_assign(mod_bits);
                 }
-                ActiveSyms::Subset(reach) => {
-                    if let Some(ref mod_bits) = memo.node_mod_taints[nid] {
-                        out.or_assign(mod_bits);
-                    }
-                    if let Some(ref sym_map) = memo.node_sym_taints[nid] {
-                        for &sym in reach {
-                            if let Some(sb) = sym_map.get(sym) {
-                                out.or_assign(sb);
+                if let Some(ref syms) = memo.node_syms[nid] {
+                    if syms.all_only || syms.unresolved_ns {
+                        out.or_assign(all_bits);
+                    } else {
+                        for (wi, &word) in active_words.iter().enumerate() {
+                            let mut w = word;
+                            let base = wi << 6;
+                            while w != 0 {
+                                let tz = w.trailing_zeros() as usize;
+                                if let Some(ref sb) = syms.sym_taints[base + tz] {
+                                    out.or_assign(sb);
+                                }
+                                w &= w - 1;
                             }
                         }
                     }
+                } else {
+                    out.or_assign(all_bits);
                 }
-            },
+            }
         }
     }
 
-    /// Try to resolve an expanded node `(nid, restricted, merged_filter)` in O(1) via its sound
+    /// Try to resolve an expanded node `(nid, restricted, slot_kind)` in O(1) via its sound
     /// `upper_bits` bound or lazy deadlock-free `OnceLock` SCC memo. Returns `true` when resolved
     /// (or deferred onto `missing` during iterative bottom-up memo evaluation) without queueing `nid`.
     #[allow(clippy::too_many_arguments)]
@@ -5376,10 +5996,10 @@ impl DependencyGraph {
         &self,
         nid: u32,
         restricted: bool,
-        merged_filter: &SymbolFilter,
+        merged_kind: u8,
         caller_scc: Option<u32>,
         memo: &StaticTaintMemo<'_>,
-        eval_scratch: Option<&mut FilterVisitScratch>,
+        eval_scratch: Option<&mut FastTaintScratch>,
         stack: Option<&mut Vec<(u32, bool, bool)>>,
         missing: &mut Vec<(u32, bool, bool)>,
         out: &mut DenseBitSet,
@@ -5428,21 +6048,10 @@ impl DependencyGraph {
             }
         };
 
-        match merged_filter {
-            SymbolFilter::All => resolve_slot(&memo.exact_all[state], false, out),
-            SymbolFilter::PreambleOnly => resolve_slot(&memo.exact_preamble[state], true, out),
-            SymbolFilter::Named(names) => {
-                if let Some(p) = memo.node_py[i] {
-                    if p.parse_fallback
-                        || p.defines_module_getattr
-                        || !names.iter().all(|nm| p.symbols.contains_key(nm))
-                    {
-                        return resolve_slot(&memo.exact_all[state], false, out);
-                    }
-                    if p.uses_unresolved_namespace {
-                        return resolve_slot(&memo.exact_preamble[state], true, out);
-                    }
-                }
+        match merged_kind {
+            FAST_FILTER_ALL => resolve_slot(&memo.exact_all[state], false, out),
+            FAST_FILTER_PREAMBLE => resolve_slot(&memo.exact_preamble[state], true, out),
+            _ => {
                 if let Some(all_bits) = memo.exact_all[state].get() {
                     if all_bits.is_subset_of(out) {
                         return true;
@@ -5469,7 +6078,7 @@ impl DependencyGraph {
         root_restricted: bool,
         root_is_preamble: bool,
         memo: &'m StaticTaintMemo<'_>,
-        eval_scratch: &mut FilterVisitScratch,
+        eval_scratch: &mut FastTaintScratch,
         stack: &mut Vec<(u32, bool, bool)>,
         missing: &mut Vec<(u32, bool, bool)>,
     ) -> &'m DenseBitSet {
@@ -5494,16 +6103,14 @@ impl DependencyGraph {
                 continue;
             }
             let own_scc = memo.state_to_scc[state];
-            let start_filter = if is_preamble {
-                SymbolFilter::PreambleOnly
+            let start_kind = if is_preamble {
+                FAST_FILTER_PREAMBLE
             } else {
-                SymbolFilter::All
+                FAST_FILTER_ALL
             };
             eval_scratch.reset();
-            eval_scratch.merge_slot(nid, restricted, true, start_filter.clone());
-            eval_scratch
-                .queue
-                .push_back((nid, restricted, start_filter));
+            eval_scratch.merge_slot_raw(nid, restricted, true, start_kind, &[]);
+            eval_scratch.push_unique(nid);
             let mut out = DenseBitSet::new(memo.num_bits);
             missing.clear();
             self.drain_taint_queue(
@@ -5545,8 +6152,8 @@ impl DependencyGraph {
         prov_files: &BTreeSet<String>,
         fx_targets: &[(String, SymbolFilter)],
         memo: &StaticTaintMemo<'_>,
-        scratch: &mut FilterVisitScratch,
-        eval_scratch: &mut FilterVisitScratch,
+        scratch: &mut FastTaintScratch,
+        eval_scratch: &mut FastTaintScratch,
         stack: &mut Vec<(u32, bool, bool)>,
         missing: &mut Vec<(u32, bool, bool)>,
     ) -> DenseBitSet {
@@ -5571,24 +6178,35 @@ impl DependencyGraph {
             return out;
         }
 
-        let mut enqueue = |scratch: &mut FilterVisitScratch,
+        let encode_for = |nid: u32, filt: &SymbolFilter| -> FastFilterOwned {
+            match memo.node_syms[nid as usize].as_ref() {
+                Some(ns) => ns.encode_filter(filt),
+                None => match filt {
+                    SymbolFilter::PreambleOnly => FastFilterOwned::PreambleOnly,
+                    _ => FastFilterOwned::All,
+                },
+            }
+        };
+
+        let mut enqueue = |scratch: &mut FastTaintScratch,
                            out: &mut DenseBitSet,
                            nid: u32,
                            next_restricted: bool,
                            want_expand: bool,
-                           next_filter: SymbolFilter| {
+                           next_filter: &FastFilterOwned| {
             let i = nid as usize;
             if !memo.can_affect_taint[i]
                 || memo.upper_bits[(i << 1) | usize::from(next_restricted)].is_subset_of(out)
             {
                 return;
             }
-            if scratch.merge_slot(nid, next_restricted, want_expand, next_filter) {
-                let (r, _exp, ref f) = scratch.slots[i];
-                if !self.try_shortcut_node(
+            if scratch.merge_slot_owned(nid, next_restricted, want_expand, next_filter) {
+                let r = scratch.slot_restricted[i];
+                let k = scratch.slot_kind[i];
+                if self.try_shortcut_node(
                     nid,
                     r,
-                    f,
+                    k,
                     None,
                     memo,
                     Some(&mut *eval_scratch),
@@ -5596,7 +6214,9 @@ impl DependencyGraph {
                     missing,
                     out,
                 ) {
-                    scratch.queue.push_back((nid, r, f.clone()));
+                    scratch.mark_resolved(nid);
+                } else {
+                    scratch.push_unique(nid);
                 }
             }
         };
@@ -5617,7 +6237,8 @@ impl DependencyGraph {
             }
             _ => SymbolFilter::All,
         };
-        enqueue(scratch, &mut out, start_id, false, true, start_filter);
+        let encoded_start = encode_for(start_id, &start_filter);
+        enqueue(scratch, &mut out, start_id, false, true, &encoded_start);
 
         for prov_path in prov_files {
             if let Some(&pid) = self.node_index.get(prov_path) {
@@ -5627,13 +6248,15 @@ impl DependencyGraph {
                     }
                     None => SymbolFilter::All,
                 };
-                enqueue(scratch, &mut out, pid, false, true, filt);
+                let encoded = encode_for(pid, &filt);
+                enqueue(scratch, &mut out, pid, false, true, &encoded);
             }
         }
 
         for (target_path, filt) in fx_targets {
             if let Some(&tid) = self.node_index.get(target_path) {
-                enqueue(scratch, &mut out, tid, false, true, filt.clone());
+                let encoded = encode_for(tid, filt);
+                enqueue(scratch, &mut out, tid, false, true, &encoded);
             }
         }
 
@@ -5663,77 +6286,68 @@ impl DependencyGraph {
         caller_scc: Option<u32>,
         goal_upper: Option<&DenseBitSet>,
         memo: &StaticTaintMemo<'_>,
-        scratch: &mut FilterVisitScratch,
-        mut eval_scratch: Option<&mut FilterVisitScratch>,
+        scratch: &mut FastTaintScratch,
+        mut eval_scratch: Option<&mut FastTaintScratch>,
         mut stack: Option<&mut Vec<(u32, bool, bool)>>,
         missing: &mut Vec<(u32, bool, bool)>,
         out: &mut DenseBitSet,
     ) {
-        while let Some((curr_id, restricted, curr_filter)) = scratch.queue.pop_front() {
+        while let Some(curr_id) = scratch.queue.pop_front() {
             let cid = curr_id as usize;
+            scratch.in_queue[cid] = 0;
+            if scratch.resolved[cid] == scratch.epoch {
+                continue;
+            }
+            let restricted = scratch.slot_restricted[cid];
+            let curr_kind = scratch.slot_kind[cid];
             let eff_restricted = restricted && !memo.can_cross_restricted[cid];
             if memo.upper_bits[(cid << 1) | usize::from(eff_restricted)].is_subset_of(out) {
                 continue;
             }
             let meta = &self.node_meta[cid];
-            let edges = &self.fwd_adj[cid];
-            let curr_parsed = if !meta.is_hub && meta.is_py {
-                memo.node_py[cid]
-            } else {
-                None
-            };
+            let edges = &memo.fast_adj[cid];
             let need_taints = memo.node_all_sym_taints[cid]
                 .as_ref()
                 .is_some_and(|all_bits| !all_bits.is_subset_of(out));
             if !need_taints && edges.is_empty() {
                 continue;
             }
-            let active_caller_syms: ActiveSyms<'_> = match (&curr_filter, curr_parsed) {
-                (SymbolFilter::Named(s), Some(p))
-                    if !p.parse_fallback && !p.defines_module_getattr =>
-                {
-                    if s.iter().all(|name| p.symbols.contains_key(name)) {
-                        if p.uses_unresolved_namespace {
-                            ActiveSyms::AllDefined(&p.symbols)
-                        } else if s.is_empty()
-                            && !p
-                                .eager_taint_referenced_names
-                                .iter()
-                                .any(|pref| p.symbols.contains_key(pref))
-                        {
-                            ActiveSyms::Empty
-                        } else {
-                            ActiveSyms::Subset(p.intra_taint_symbol_deps_borrowed(
-                                s.iter().map(String::as_str).chain(
-                                    p.eager_taint_referenced_names.iter().map(String::as_str),
-                                ),
-                            ))
+            let curr_syms = memo.node_syms[cid].as_ref();
+            let is_restricted_syms = match (curr_kind, curr_syms) {
+                (FAST_FILTER_NAMED, Some(syms)) if !syms.all_only => {
+                    if syms.unresolved_ns {
+                        if !edges.is_empty() {
+                            syms.fill_all_defined(&mut scratch.active_words);
                         }
                     } else {
-                        ActiveSyms::Unrestricted
+                        syms.close_bits(
+                            &scratch.slot_words[cid],
+                            true,
+                            &mut scratch.active_words,
+                            &mut scratch.sym_stack,
+                        );
                     }
+                    true
                 }
-                (SymbolFilter::PreambleOnly, Some(p))
-                    if !p.parse_fallback && !p.defines_module_getattr =>
-                {
-                    if p.uses_unresolved_namespace {
-                        ActiveSyms::AllDefined(&p.symbols)
-                    } else if !edges.is_empty()
-                        && p.eager_taint_referenced_names
-                            .iter()
-                            .any(|pref| p.symbols.contains_key(pref))
-                    {
-                        ActiveSyms::Subset(p.intra_taint_symbol_deps_borrowed(
-                            p.eager_taint_referenced_names.iter().map(String::as_str),
-                        ))
-                    } else {
-                        ActiveSyms::Empty
+                (FAST_FILTER_PREAMBLE, Some(syms)) if !syms.all_only => {
+                    if !edges.is_empty() {
+                        if syms.unresolved_ns {
+                            syms.fill_all_defined(&mut scratch.active_words);
+                        } else if !syms.eager_closed_words.is_empty() {
+                            scratch.active_words.clear();
+                            scratch
+                                .active_words
+                                .extend_from_slice(&syms.eager_closed_words);
+                        } else {
+                            scratch.active_words.clear();
+                        }
                     }
+                    true
                 }
-                _ => ActiveSyms::Unrestricted,
+                _ => false,
             };
             if need_taints {
-                self.add_node_filter_taints(cid, &curr_filter, &active_caller_syms, memo, out);
+                self.add_node_filter_taints(cid, curr_kind, &scratch.active_words, memo, out);
                 if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
                     break;
                 }
@@ -5747,12 +6361,6 @@ impl DependencyGraph {
                     continue;
                 }
                 let nid = edge.next_id as usize;
-                if !memo.can_affect_taint[nid] {
-                    continue;
-                }
-                let next_meta = &self.node_meta[nid];
-                let want_expand =
-                    !(edge.only_repo_asset && !meta.can_exec_assets && next_meta.is_py);
                 let next_restricted = restricted || (!meta.is_hub && edge.only_settings);
 
                 if edge.has_conftest_or_plugin_kind
@@ -5767,12 +6375,20 @@ impl DependencyGraph {
                         }
                         None => SymbolFilter::All,
                     };
-                    if scratch.merge_slot(edge.next_id, false, true, cf_filter) {
-                        let (r, _exp, ref f) = scratch.slots[nid];
-                        if !self.try_shortcut_node(
+                    let encoded = match memo.node_syms[nid].as_ref() {
+                        Some(ns) => ns.encode_filter(&cf_filter),
+                        None => match cf_filter {
+                            SymbolFilter::PreambleOnly => FastFilterOwned::PreambleOnly,
+                            _ => FastFilterOwned::All,
+                        },
+                    };
+                    if scratch.merge_slot_owned(edge.next_id, false, true, &encoded) {
+                        let r = scratch.slot_restricted[nid];
+                        let k = scratch.slot_kind[nid];
+                        if self.try_shortcut_node(
                             edge.next_id,
                             r,
-                            f,
+                            k,
                             caller_scc,
                             memo,
                             eval_scratch.as_deref_mut(),
@@ -5780,68 +6396,93 @@ impl DependencyGraph {
                             missing,
                             out,
                         ) {
-                            scratch.queue.push_back((edge.next_id, r, f.clone()));
-                        } else if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
-                            return;
+                            scratch.mark_resolved(edge.next_id);
+                            if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
+                                return;
+                            }
+                        } else {
+                            scratch.push_unique(edge.next_id);
                         }
                     }
                 }
 
-                if let Some(ref imp_symbols) = edge.non_fixture_symbols {
+                if let Some(ref nf_edge) = edge.non_fixture {
                     let eff_next_r = next_restricted && !memo.can_cross_restricted[nid];
                     if memo.upper_bits[(nid << 1) | usize::from(eff_next_r)].is_subset_of(out) {
                         continue;
                     }
-                    if active_caller_syms.is_restricted()
-                        && let Some(ref caller_syms) = edge.non_fixture_caller_symbols
-                        && !caller_syms.is_empty()
-                        && active_caller_syms.is_disjoint(caller_syms)
+                    if is_restricted_syms
+                        && let Some(ref mask) = nf_edge.caller_sym_mask
+                        && (scratch.active_words.is_empty()
+                            || scratch
+                                .active_words
+                                .iter()
+                                .zip(mask.iter())
+                                .all(|(&a, &b)| (a & b) == 0))
                     {
                         continue;
                     }
-                    let next_filter = if active_caller_syms.is_restricted()
-                        && let (Some(curr_p), SymbolFilter::Named(imported_names)) =
-                            (curr_parsed, imp_symbols)
-                        && edge.non_fixture_caller_symbols.is_none()
-                        && !imported_names.is_empty()
-                        && edge.taint_pure_import_kinds
-                        && next_meta.is_py
-                        && !next_meta.parse_fallback
-                        && let Some(next_p) = memo.node_py[nid]
-                        && imported_names
-                            .iter()
-                            .all(|nm| next_p.symbols.contains_key(nm))
-                        && imported_names.iter().all(|nm| {
-                            edge.local_names_for(nm).iter().all(|ln| {
-                                matches!(
-                                    curr_p.symbols.get(*ln).map(|d| d.kind),
-                                    Some(SymbolKind::ImportedName)
-                                )
-                            })
-                        }) {
-                        let used: BTreeSet<String> = imported_names
-                            .iter()
-                            .filter(|nm| {
-                                edge.local_names_for(nm)
-                                    .iter()
-                                    .any(|ln| active_caller_syms.contains(ln))
-                            })
-                            .cloned()
-                            .collect();
-                        if used.is_empty() {
-                            SymbolFilter::PreambleOnly
+                    let merged = if is_restricted_syms && let Some(ref pairs) = nf_edge.narrow_pairs
+                    {
+                        if scratch.active_words.is_empty() {
+                            scratch.merge_slot_raw(
+                                edge.next_id,
+                                next_restricted,
+                                edge.want_expand,
+                                FAST_FILTER_PREAMBLE,
+                                &[],
+                            )
                         } else {
-                            SymbolFilter::Named(used)
+                            let nwords = memo.node_syms[nid].as_ref().map_or(0, |ns| ns.word_count);
+                            scratch.tmp_next_words.clear();
+                            scratch.tmp_next_words.resize(nwords, 0);
+                            let mut any = false;
+                            for &(tgt_s, loc_s) in pairs {
+                                if (scratch.active_words[(loc_s as usize) >> 6]
+                                    & (1u64 << (loc_s & 63)))
+                                    != 0
+                                {
+                                    scratch.tmp_next_words[(tgt_s as usize) >> 6] |=
+                                        1u64 << (tgt_s & 63);
+                                    any = true;
+                                }
+                            }
+                            if any {
+                                let tmp = std::mem::take(&mut scratch.tmp_next_words);
+                                let ch = scratch.merge_slot_raw(
+                                    edge.next_id,
+                                    next_restricted,
+                                    edge.want_expand,
+                                    FAST_FILTER_NAMED,
+                                    &tmp,
+                                );
+                                scratch.tmp_next_words = tmp;
+                                ch
+                            } else {
+                                scratch.merge_slot_raw(
+                                    edge.next_id,
+                                    next_restricted,
+                                    edge.want_expand,
+                                    FAST_FILTER_PREAMBLE,
+                                    &[],
+                                )
+                            }
                         }
                     } else {
-                        imp_symbols.clone()
+                        scratch.merge_slot_owned(
+                            edge.next_id,
+                            next_restricted,
+                            edge.want_expand,
+                            &nf_edge.unrestricted_filter,
+                        )
                     };
-                    if scratch.merge_slot(edge.next_id, next_restricted, want_expand, next_filter) {
-                        let (r, _exp, ref f) = scratch.slots[nid];
-                        if !self.try_shortcut_node(
+                    if merged {
+                        let r = scratch.slot_restricted[nid];
+                        let k = scratch.slot_kind[nid];
+                        if self.try_shortcut_node(
                             edge.next_id,
                             r,
-                            f,
+                            k,
                             caller_scc,
                             memo,
                             eval_scratch.as_deref_mut(),
@@ -5849,9 +6490,12 @@ impl DependencyGraph {
                             missing,
                             out,
                         ) {
-                            scratch.queue.push_back((edge.next_id, r, f.clone()));
-                        } else if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
-                            return;
+                            scratch.mark_resolved(edge.next_id);
+                            if goal_upper.is_some_and(|u| u.is_subset_of(out)) {
+                                return;
+                            }
+                        } else {
+                            scratch.push_unique(edge.next_id);
                         }
                     }
                 }
@@ -8504,167 +9148,128 @@ fn propagate_cross_module_reflective_returning(
         return;
     }
 
-    let mut refl_exports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (rel, p) in py_files.iter() {
-        if !p.reflective_returning_symbols.is_empty() {
-            refl_exports.insert(rel.clone(), p.reflective_returning_symbols.clone());
-        }
+    struct ReflFromEdge {
+        orig: String,
+        base_fids: Vec<usize>,
+        sub_fids: Vec<usize>,
     }
 
-    let resolve_mod_paths = |caller_rel: &str,
-                             level: usize,
-                             mod_name: &str,
-                             files: &BTreeMap<String, ParsedPyFile>|
-     -> Vec<String> {
-        if let Some(paths) = module_to_all_paths.get(mod_name) {
-            return paths.clone();
-        }
-        if level == 0
-            && let Some(sib) = resolve_sibling_bare_module(caller_rel, mod_name, files)
-        {
-            return vec![sib];
-        }
-        Vec::new()
-    };
+    #[derive(Default)]
+    struct FileReflIndex {
+        whole_top: HashMap<String, Vec<(String, Vec<usize>)>>,
+        whole_all: HashMap<String, Vec<(String, Vec<usize>)>>,
+        from_top: HashMap<String, Vec<ReflFromEdge>>,
+        from_all: HashMap<String, Vec<ReflFromEdge>>,
+        wc_top: Vec<usize>,
+        wc_all: Vec<usize>,
+    }
 
-    let resolve_callee_step = |cur_rel: &str,
-                               callee: &str,
-                               allow_local: bool,
-                               files: &BTreeMap<String, ParsedPyFile>,
-                               out: &mut Vec<(String, String)>| {
-        let Some(p) = files.get(cur_rel) else {
-            return;
+    type CallerHit = (String, Option<String>, u32, u32);
+    type CallerHitsList = Vec<(String, Vec<CallerHit>)>;
+    type GatedHitsList = Vec<(String, Vec<Option<String>>)>;
+    type NamedReexportMap = HashMap<String, Vec<(usize, Vec<String>)>>;
+    type DottedReexportRule = (String, String, usize, Vec<String>);
+
+    let num_files = py_files.len();
+    let (caller_hits, gated_hits): (CallerHitsList, GatedHitsList) = {
+        let rels: Vec<&str> = py_files.keys().map(String::as_str).collect();
+        let files_vec: Vec<&ParsedPyFile> = py_files.values().collect();
+        let rel_to_id: HashMap<&str, usize> =
+            rels.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+
+        // Necessary condition for `resolve_sibling_bare_module` hits so dotted callees whose
+        // leading segment never appears inside a non-package directory skip all filesystem path
+        // formatting during callee resolution.
+        let mut non_pkg_dir_cache: HashMap<String, bool> = HashMap::new();
+        let mut non_pkg_bare_heads: HashSet<String> = HashSet::new();
+        for &rel in &rels {
+            let mut cur = parent_dir(rel);
+            while !cur.is_empty() {
+                let is_non_pkg = *non_pkg_dir_cache
+                    .entry(cur.clone())
+                    .or_insert_with(|| !py_files.contains_key(&format!("{cur}/__init__.py")));
+                if is_non_pkg
+                    && let Some(rest) = rel.strip_prefix(&cur).and_then(|s| s.strip_prefix('/'))
+                {
+                    let child = rest.split('/').next().unwrap_or("");
+                    let head = child.strip_suffix(".py").unwrap_or(child);
+                    if !head.is_empty() {
+                        non_pkg_bare_heads.insert(head.to_owned());
+                    }
+                }
+                cur = parent_dir(&cur);
+            }
+        }
+        let mut has_submodule_prefix: HashSet<&str> = HashSet::new();
+        for mod_name in module_to_all_paths.keys() {
+            for (dot, _) in mod_name.match_indices('.') {
+                has_submodule_prefix.insert(&mod_name[..dot]);
+            }
+        }
+
+        let resolve_mod_ids = |caller_rel: &str, level: usize, mod_name: &str| -> Vec<usize> {
+            if let Some(paths) = module_to_all_paths.get(mod_name) {
+                return paths
+                    .iter()
+                    .filter_map(|p| rel_to_id.get(p.as_str()).copied())
+                    .collect();
+            }
+            if level == 0 {
+                let first_seg = mod_name.split('.').next().unwrap_or("");
+                if non_pkg_bare_heads.contains(first_seg)
+                    && let Some(sib) = resolve_sibling_bare_module(caller_rel, mod_name, py_files)
+                    && let Some(&id) = rel_to_id.get(sib.as_str())
+                {
+                    return vec![id];
+                }
+            }
+            Vec::new()
         };
-        let current_mod = path_to_module
-            .get(cur_rel)
-            .map(String::as_str)
-            .unwrap_or("");
-        let is_pkg_init = cur_rel.ends_with("/__init__.py") || cur_rel == "__init__.py";
-        let (head, tail) = match callee.split_once('.') {
-            Some((h, t)) => (h, Some(t)),
-            None => (callee, None),
-        };
 
-        // Direct dotted module prefix (`helpers.get_reader`, `pkg.helpers.Cls.get_reader`)
-        // on the originating caller expression.
-        if allow_local {
-            let parts: Vec<&str> = callee.split('.').collect();
-            for split in (1..parts.len()).rev() {
-                let mod_cand = parts[..split].join(".");
-                let sym_cand = parts[split..].join(".");
-                for path in resolve_mod_paths(cur_rel, 0, &mod_cand, files) {
-                    out.push((path, sym_cand.clone()));
-                }
-            }
-        }
+        let mut indices: Vec<FileReflIndex> =
+            (0..num_files).map(|_| FileReflIndex::default()).collect();
+        let mut rev_reexports_wc: Vec<Vec<usize>> = vec![Vec::new(); num_files];
+        let mut rev_reexports_named: Vec<NamedReexportMap> =
+            (0..num_files).map(|_| HashMap::new()).collect();
+        let mut rev_reexports_dotted: Vec<Vec<DottedReexportRule>> = vec![Vec::new(); num_files];
+        let mut rev_top_adj: Vec<Vec<usize>> = vec![Vec::new(); num_files];
 
-        // Import bindings (whole-module imports with/without alias, `from ... import`,
-        // relative imports, and wildcard imports).
-        for imp in &p.imports {
-            if !allow_local && imp.is_local {
-                continue;
-            }
-            if imp.is_whole_module {
-                for mod_name in &imp.names {
-                    let bound_names: Vec<&str> = match imp.aliases.get(mod_name) {
-                        Some(alias_list) if !alias_list.is_empty() => {
-                            alias_list.iter().map(String::as_str).collect()
-                        }
-                        _ => vec![mod_name.as_str()],
-                    };
-                    for bound in bound_names {
-                        if let Some(rest) =
-                            callee.strip_prefix(bound).and_then(|s| s.strip_prefix('.'))
-                        {
-                            for path in resolve_mod_paths(cur_rel, 0, mod_name, files) {
-                                out.push((path, rest.to_owned()));
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            let base_mod = if imp.level > 0 {
-                resolve_relative_module(current_mod, is_pkg_init, imp.level, imp.module.as_deref())
-            } else {
-                imp.module.clone()
-            };
-            if let Some(ref base) = base_mod {
-                for orig in &imp.names {
-                    if orig == "*" {
-                        for path in resolve_mod_paths(cur_rel, imp.level, base, files) {
-                            out.push((path, callee.to_owned()));
-                        }
-                        continue;
-                    }
-                    let matched_alias = imp
-                        .aliases
-                        .get(orig)
-                        .map(|alias_list| alias_list.iter().any(|a| a == head))
-                        .unwrap_or(orig == head);
-                    if !matched_alias {
-                        continue;
-                    }
-                    let sub_mod = format!("{base}.{orig}");
-                    let sub_paths = resolve_mod_paths(cur_rel, imp.level, &sub_mod, files);
-                    if !sub_paths.is_empty()
-                        && let Some(t) = tail
-                    {
-                        for path in sub_paths {
-                            out.push((path, t.to_owned()));
-                        }
-                    }
-                    let sym_name = match tail {
-                        Some(t) => format!("{orig}.{t}"),
-                        None => orig.clone(),
-                    };
-                    for path in resolve_mod_paths(cur_rel, imp.level, base, files) {
-                        out.push((path, sym_name.clone()));
-                    }
-                }
-            }
-        }
-    };
-
-    let resolve_callee_targets = |caller_rel: &str,
-                                  callee: &str,
-                                  files: &BTreeMap<String, ParsedPyFile>|
-     -> Vec<(String, String)> {
-        let mut initial = Vec::new();
-        resolve_callee_step(caller_rel, callee, true, files, &mut initial);
-        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut worklist: Vec<(String, String)> = Vec::new();
-        let mut targets: Vec<(String, String)> = Vec::new();
-        for item in initial {
-            if visited.insert(item.clone()) {
-                worklist.push(item);
-            }
-        }
-        let mut hop_buf = Vec::new();
-        while let Some((cur_rel, cur_sym)) = worklist.pop() {
-            hop_buf.clear();
-            resolve_callee_step(&cur_rel, &cur_sym, false, files, &mut hop_buf);
-            for next in hop_buf.drain(..) {
-                if visited.insert(next.clone()) {
-                    worklist.push(next);
-                }
-            }
-            targets.push((cur_rel, cur_sym));
-        }
-        targets
-    };
-
-    // Fixed-point over direct re-exports (`from helpers import get_reader [as gr]`) and
-    // forwarding helpers (`def wrap(m, k): return get_reader(m, k)`).
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut additions: Vec<(String, String)> = Vec::new();
-        for (rel, p) in py_files.iter() {
+        for (fid, (&rel, &p)) in rels.iter().zip(files_vec.iter()).enumerate() {
             let current_mod = path_to_module.get(rel).map(String::as_str).unwrap_or("");
             let is_pkg_init = rel.ends_with("/__init__.py") || rel == "__init__.py";
+            let idx = &mut indices[fid];
             for imp in &p.imports {
-                if imp.is_local {
+                if imp.is_whole_module {
+                    for mod_name in &imp.names {
+                        let target_ids = resolve_mod_ids(rel, 0, mod_name);
+                        if target_ids.is_empty() {
+                            continue;
+                        }
+                        if !imp.is_local {
+                            for &tf in &target_ids {
+                                rev_top_adj[tf].push(fid);
+                            }
+                        }
+                        let bound_names: Vec<&str> = match imp.aliases.get(mod_name) {
+                            Some(alias_list) if !alias_list.is_empty() => {
+                                alias_list.iter().map(String::as_str).collect()
+                            }
+                            _ => vec![mod_name.as_str()],
+                        };
+                        for bound in bound_names {
+                            let head = bound.split('.').next().unwrap_or(bound).to_owned();
+                            if !imp.is_local {
+                                idx.whole_top
+                                    .entry(head.clone())
+                                    .or_default()
+                                    .push((bound.to_owned(), target_ids.clone()));
+                            }
+                            idx.whole_all
+                                .entry(head)
+                                .or_default()
+                                .push((bound.to_owned(), target_ids.clone()));
+                        }
+                    }
                     continue;
                 }
                 let base_mod = if imp.level > 0 {
@@ -8680,42 +9285,255 @@ fn propagate_cross_module_reflective_returning(
                 let Some(ref base) = base_mod else {
                     continue;
                 };
-                for path in resolve_mod_paths(rel, imp.level, base, py_files) {
-                    let Some(tgt_syms) = refl_exports.get(&path) else {
-                        continue;
-                    };
+                let base_fids = resolve_mod_ids(rel, imp.level, base);
+                if !imp.is_local && !base_fids.is_empty() {
                     for orig in &imp.names {
                         if orig == "*" {
-                            for s in tgt_syms {
-                                if !refl_exports.get(rel).is_some_and(|e| e.contains(s)) {
-                                    additions.push((rel.clone(), s.clone()));
+                            for &tf in &base_fids {
+                                rev_reexports_wc[tf].push(fid);
+                            }
+                        } else {
+                            let bounds: Vec<String> = match imp.aliases.get(orig) {
+                                Some(alias_list) if !alias_list.is_empty() => alias_list.clone(),
+                                _ => vec![orig.clone()],
+                            };
+                            if orig.contains('.') {
+                                let pref = format!("{orig}.");
+                                for &tf in &base_fids {
+                                    rev_reexports_dotted[tf].push((
+                                        orig.clone(),
+                                        pref.clone(),
+                                        fid,
+                                        bounds.clone(),
+                                    ));
+                                }
+                            } else {
+                                for &tf in &base_fids {
+                                    rev_reexports_named[tf]
+                                        .entry(orig.clone())
+                                        .or_default()
+                                        .push((fid, bounds.clone()));
                                 }
                             }
-                            continue;
                         }
-                        let bound_names: Vec<&str> = match imp.aliases.get(orig) {
-                            Some(alias_list) if !alias_list.is_empty() => {
-                                alias_list.iter().map(String::as_str).collect()
+                    }
+                }
+                for orig in &imp.names {
+                    if orig == "*" {
+                        if !base_fids.is_empty() {
+                            if !imp.is_local {
+                                for &tf in &base_fids {
+                                    idx.wc_top.push(tf);
+                                    rev_top_adj[tf].push(fid);
+                                }
                             }
-                            _ => vec![orig.as_str()],
-                        };
-                        let orig_prefix = format!("{orig}.");
-                        for s in tgt_syms {
-                            let rem = if s == orig {
-                                Some("")
-                            } else {
-                                s.strip_prefix(&orig_prefix)
-                            };
-                            if let Some(rest) = rem {
-                                for b in &bound_names {
-                                    let exported = if rest.is_empty() {
-                                        (*b).to_owned()
-                                    } else {
-                                        format!("{b}.{rest}")
-                                    };
-                                    if !refl_exports.get(rel).is_some_and(|e| e.contains(&exported))
-                                    {
-                                        additions.push((rel.clone(), exported));
+                            idx.wc_all.extend_from_slice(&base_fids);
+                        }
+                        continue;
+                    }
+                    let step_bounds: &[String] = match imp.aliases.get(orig) {
+                        Some(alias_list) => alias_list.as_slice(),
+                        None => std::slice::from_ref(orig),
+                    };
+                    if step_bounds.is_empty() {
+                        continue;
+                    }
+                    let base_can_have_sub = has_submodule_prefix.contains(base.as_str())
+                        || (imp.level == 0
+                            && non_pkg_bare_heads.contains(base.split('.').next().unwrap_or("")));
+                    let sub_fids = if base_can_have_sub {
+                        let sub_mod = format!("{base}.{orig}");
+                        resolve_mod_ids(rel, imp.level, &sub_mod)
+                    } else {
+                        Vec::new()
+                    };
+                    if base_fids.is_empty() && sub_fids.is_empty() {
+                        continue;
+                    }
+                    if !imp.is_local {
+                        for &tf in base_fids.iter().chain(sub_fids.iter()) {
+                            rev_top_adj[tf].push(fid);
+                        }
+                    }
+                    for b in step_bounds {
+                        if !imp.is_local {
+                            idx.from_top
+                                .entry(b.clone())
+                                .or_default()
+                                .push(ReflFromEdge {
+                                    orig: orig.clone(),
+                                    base_fids: base_fids.clone(),
+                                    sub_fids: sub_fids.clone(),
+                                });
+                        }
+                        idx.from_all
+                            .entry(b.clone())
+                            .or_default()
+                            .push(ReflFromEdge {
+                                orig: orig.clone(),
+                                base_fids: base_fids.clone(),
+                                sub_fids: sub_fids.clone(),
+                            });
+                    }
+                }
+            }
+            idx.wc_top.sort_unstable();
+            idx.wc_top.dedup();
+            idx.wc_all.sort_unstable();
+            idx.wc_all.dedup();
+        }
+        for adj in &mut rev_top_adj {
+            adj.sort_unstable();
+            adj.dedup();
+        }
+        for wcs in &mut rev_reexports_wc {
+            wcs.sort_unstable();
+            wcs.dedup();
+        }
+
+        // Precompute reflexive-transitive top-level wildcard closure (`from mod import *`)
+        // per file that actually contains a top-level wildcard import.
+        let mut wc_closure_top: Vec<Vec<usize>> = vec![Vec::new(); num_files];
+        let mut wc_seen_epoch = vec![0u32; num_files];
+        let mut wc_epoch = 0u32;
+        let mut wc_stack: Vec<usize> = Vec::new();
+        for fid in 0..num_files {
+            if indices[fid].wc_top.is_empty() {
+                continue;
+            }
+            wc_epoch = wc_epoch.wrapping_add(1);
+            wc_seen_epoch[fid] = wc_epoch;
+            wc_stack.clear();
+            wc_stack.push(fid);
+            let mut closure = vec![fid];
+            while let Some(u) = wc_stack.pop() {
+                for &w in &indices[u].wc_top {
+                    if wc_seen_epoch[w] != wc_epoch {
+                        wc_seen_epoch[w] = wc_epoch;
+                        closure.push(w);
+                        wc_stack.push(w);
+                    }
+                }
+            }
+            wc_closure_top[fid] = closure;
+        }
+
+        let mut refl_exports: Vec<HashSet<String>> =
+            (0..num_files).map(|_| HashSet::new()).collect();
+        let mut reexport_q: Vec<(usize, String)> = Vec::new();
+        for (fid, &p) in files_vec.iter().enumerate() {
+            for sym in &p.reflective_returning_symbols {
+                if refl_exports[fid].insert(sym.clone()) {
+                    reexport_q.push((fid, sym.clone()));
+                }
+            }
+        }
+
+        let mut pending_fwds: Vec<(usize, &str, &BTreeSet<String>)> = Vec::new();
+        for (fid, &p) in files_vec.iter().enumerate() {
+            for (sym, fwds) in &p.forwarded_return_callees {
+                if !fwds.is_empty() && !refl_exports[fid].contains(sym.as_str()) {
+                    pending_fwds.push((fid, sym.as_str(), fwds));
+                }
+            }
+        }
+
+        let mut can_reach_refl = vec![false; num_files];
+        let mut rev_q: Vec<usize> = Vec::new();
+        let mut bfs_visited: HashSet<(usize, String)> = HashSet::new();
+        let mut bfs_worklist: Vec<(usize, String)> = Vec::new();
+
+        let callee_hits_refl = |caller_fid: usize,
+                                callee: &str,
+                                refl_exports: &[HashSet<String>],
+                                can_reach_refl: &[bool],
+                                visited: &mut HashSet<(usize, String)>,
+                                worklist: &mut Vec<(usize, String)>|
+         -> bool {
+            visited.clear();
+            worklist.clear();
+            let (head, tail) = match callee.split_once('.') {
+                Some((h, t)) => (h, Some(t)),
+                None => (callee, None),
+            };
+            let caller_rel = rels[caller_fid];
+            let caller_idx = &indices[caller_fid];
+
+            let mut push_cand = |tf: usize, sym: &str| -> bool {
+                if !can_reach_refl[tf] {
+                    return false;
+                }
+                if refl_exports[tf].contains(sym) {
+                    return true;
+                }
+                let owned = sym.to_owned();
+                if visited.insert((tf, owned.clone())) {
+                    worklist.push((tf, owned));
+                }
+                false
+            };
+
+            if tail.is_some() {
+                // Direct dotted module prefix (`helpers.get_reader`, `pkg.helpers.Cls.get_reader`).
+                let allow_sib = non_pkg_bare_heads.contains(head);
+                for (dot, _) in callee.rmatch_indices('.') {
+                    let mod_cand = &callee[..dot];
+                    let sym_cand = &callee[dot + 1..];
+                    if let Some(paths) = module_to_all_paths.get(mod_cand) {
+                        for p in paths {
+                            if let Some(&tf) = rel_to_id.get(p.as_str())
+                                && push_cand(tf, sym_cand)
+                            {
+                                return true;
+                            }
+                        }
+                    } else if allow_sib
+                        && let Some(sib) =
+                            resolve_sibling_bare_module(caller_rel, mod_cand, py_files)
+                        && let Some(&tf) = rel_to_id.get(sib.as_str())
+                        && push_cand(tf, sym_cand)
+                    {
+                        return true;
+                    }
+                }
+                if let Some(wlist) = caller_idx.whole_all.get(head) {
+                    for (bound, tfs) in wlist {
+                        if let Some(rest) = callee
+                            .strip_prefix(bound.as_str())
+                            .and_then(|s| s.strip_prefix('.'))
+                        {
+                            for &tf in tfs {
+                                if push_cand(tf, rest) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(flist) = caller_idx.from_all.get(head) {
+                for edge in flist {
+                    if let Some(t) = tail {
+                        for &tf in &edge.sub_fids {
+                            if push_cand(tf, t) {
+                                return true;
+                            }
+                        }
+                    }
+                    if edge.base_fids.iter().any(|&tf| can_reach_refl[tf]) {
+                        match tail {
+                            Some(t) => {
+                                let sym_name = format!("{}.{t}", edge.orig);
+                                for &tf in &edge.base_fids {
+                                    if push_cand(tf, &sym_name) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            None => {
+                                for &tf in &edge.base_fids {
+                                    if push_cand(tf, &edge.orig) {
+                                        return true;
                                     }
                                 }
                             }
@@ -8723,59 +9541,261 @@ fn propagate_cross_module_reflective_returning(
                     }
                 }
             }
-            for (sym, fwds) in &p.forwarded_return_callees {
-                if refl_exports.get(rel).is_some_and(|e| e.contains(sym)) {
-                    continue;
+            for &wf in &caller_idx.wc_all {
+                if push_cand(wf, callee) {
+                    return true;
+                }
+            }
+
+            while let Some((cur_fid, cur_sym)) = worklist.pop() {
+                let (cur_head, cur_tail) = match cur_sym.split_once('.') {
+                    Some((h, t)) => (h, Some(t)),
+                    None => (cur_sym.as_str(), None),
+                };
+                let single = [cur_fid];
+                let expanded = if wc_closure_top[cur_fid].is_empty() {
+                    &single[..]
+                } else {
+                    wc_closure_top[cur_fid].as_slice()
+                };
+                for &w in expanded {
+                    if !can_reach_refl[w] {
+                        continue;
+                    }
+                    if refl_exports[w].contains(cur_sym.as_str()) {
+                        return true;
+                    }
+                    let w_idx = &indices[w];
+                    let w_whole = cur_tail.and_then(|_| w_idx.whole_top.get(cur_head));
+                    let w_from = w_idx.from_top.get(cur_head);
+                    if w_whole.is_none() && w_from.is_none() {
+                        continue;
+                    }
+                    if w != cur_fid && !visited.insert((w, cur_sym.clone())) {
+                        continue;
+                    }
+                    if let Some(wlist) = w_whole {
+                        for (bound, tfs) in wlist {
+                            if let Some(rest) = cur_sym
+                                .strip_prefix(bound.as_str())
+                                .and_then(|s| s.strip_prefix('.'))
+                            {
+                                for &tf in tfs {
+                                    if !can_reach_refl[tf] {
+                                        continue;
+                                    }
+                                    if refl_exports[tf].contains(rest) {
+                                        return true;
+                                    }
+                                    let owned = rest.to_owned();
+                                    if visited.insert((tf, owned.clone())) {
+                                        worklist.push((tf, owned));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(flist) = w_from {
+                        for edge in flist {
+                            if let Some(t) = cur_tail {
+                                for &tf in &edge.sub_fids {
+                                    if !can_reach_refl[tf] {
+                                        continue;
+                                    }
+                                    if refl_exports[tf].contains(t) {
+                                        return true;
+                                    }
+                                    let owned = t.to_owned();
+                                    if visited.insert((tf, owned.clone())) {
+                                        worklist.push((tf, owned));
+                                    }
+                                }
+                            }
+                            if edge.base_fids.iter().any(|&tf| can_reach_refl[tf]) {
+                                match cur_tail {
+                                    Some(t) => {
+                                        let sym_name = format!("{}.{t}", edge.orig);
+                                        for &tf in &edge.base_fids {
+                                            if !can_reach_refl[tf] {
+                                                continue;
+                                            }
+                                            if refl_exports[tf].contains(sym_name.as_str()) {
+                                                return true;
+                                            }
+                                            if visited.insert((tf, sym_name.clone())) {
+                                                worklist.push((tf, sym_name.clone()));
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        for &tf in &edge.base_fids {
+                                            if !can_reach_refl[tf] {
+                                                continue;
+                                            }
+                                            if refl_exports[tf].contains(edge.orig.as_str()) {
+                                                return true;
+                                            }
+                                            if visited.insert((tf, edge.orig.clone())) {
+                                                worklist.push((tf, edge.orig.clone()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
+
+        // Fixed-point over direct re-exports (`from helpers import get_reader [as gr]`) via
+        // reverse worklist and forwarding helpers (`def wrap(m, k): return get_reader(m, k)`).
+        let mut round_cache: HashMap<(usize, &str), bool> = HashMap::new();
+        loop {
+            while let Some((tgt_fid, sym)) = reexport_q.pop() {
+                for &caller_fid in &rev_reexports_wc[tgt_fid] {
+                    if refl_exports[caller_fid].insert(sym.clone()) {
+                        reexport_q.push((caller_fid, sym.clone()));
+                    }
+                }
+                let (sym_head, sym_rest) = match sym.split_once('.') {
+                    Some((h, r)) => (h, Some(r)),
+                    None => (sym.as_str(), None),
+                };
+                if let Some(rules) = rev_reexports_named[tgt_fid].get(sym_head) {
+                    for (caller_fid, bounds) in rules {
+                        for b in bounds {
+                            let exported = match sym_rest {
+                                Some(r) => format!("{b}.{r}"),
+                                None => b.clone(),
+                            };
+                            if refl_exports[*caller_fid].insert(exported.clone()) {
+                                reexport_q.push((*caller_fid, exported));
+                            }
+                        }
+                    }
+                }
+                for (orig, pref, caller_fid, bounds) in &rev_reexports_dotted[tgt_fid] {
+                    let rem = if &sym == orig {
+                        Some("")
+                    } else {
+                        sym.strip_prefix(pref.as_str())
+                    };
+                    if let Some(rest) = rem {
+                        for b in bounds {
+                            let exported = if rest.is_empty() {
+                                b.clone()
+                            } else {
+                                format!("{b}.{rest}")
+                            };
+                            if refl_exports[*caller_fid].insert(exported.clone()) {
+                                reexport_q.push((*caller_fid, exported));
+                            }
+                        }
+                    }
+                }
+            }
+
+            can_reach_refl.fill(false);
+            rev_q.clear();
+            for (fid, exps) in refl_exports.iter().enumerate() {
+                if !exps.is_empty() {
+                    can_reach_refl[fid] = true;
+                    rev_q.push(fid);
+                }
+            }
+            while let Some(u) = rev_q.pop() {
+                for &caller_fid in &rev_top_adj[u] {
+                    if !can_reach_refl[caller_fid] {
+                        can_reach_refl[caller_fid] = true;
+                        rev_q.push(caller_fid);
+                    }
+                }
+            }
+
+            if pending_fwds.is_empty() {
+                break;
+            }
+            round_cache.clear();
+            let mut new_fwds: Vec<(usize, String)> = Vec::new();
+            pending_fwds.retain(|&(fid, sym, fwds)| {
+                if refl_exports[fid].contains(sym) {
+                    return false;
                 }
                 let hits = fwds.iter().any(|callee| {
-                    resolve_callee_targets(rel, callee, py_files)
-                        .iter()
-                        .any(|(tp, ts)| refl_exports.get(tp).is_some_and(|e| e.contains(ts)))
+                    *round_cache
+                        .entry((fid, callee.as_str()))
+                        .or_insert_with(|| {
+                            callee_hits_refl(
+                                fid,
+                                callee.as_str(),
+                                &refl_exports,
+                                &can_reach_refl,
+                                &mut bfs_visited,
+                                &mut bfs_worklist,
+                            )
+                        })
                 });
                 if hits {
-                    additions.push((rel.clone(), sym.clone()));
+                    new_fwds.push((fid, sym.to_owned()));
+                    false
+                } else {
+                    true
+                }
+            });
+            if new_fwds.is_empty() {
+                break;
+            }
+            for (fid, sym) in new_fwds {
+                if refl_exports[fid].insert(sym.clone()) {
+                    reexport_q.push((fid, sym));
                 }
             }
         }
-        for (rel, sym) in additions {
-            if refl_exports.entry(rel).or_default().insert(sym) {
-                changed = true;
-            }
-        }
-    }
 
-    let any_bare_os_in_repo = py_files.values().any(|p| p.has_bare_os_escape);
-    type CallerHit = (String, Option<String>, u32, u32);
-    let mut caller_hits: Vec<(String, Vec<CallerHit>)> = Vec::new();
-    let mut gated_hits: Vec<(String, Vec<Option<String>>)> = Vec::new();
-    for (rel, p) in py_files.iter() {
-        if p.invoked_return_callees.is_empty() {
-            continue;
-        }
-        let mut hits = Vec::new();
-        let mut ghits = Vec::new();
-        for (callee, sym, sline, eline, requires_bare_os) in &p.invoked_return_callees {
-            if *requires_bare_os && !any_bare_os_in_repo {
+        let any_bare_os_in_repo = files_vec.iter().any(|p| p.has_bare_os_escape);
+        let mut caller_hits: Vec<(String, Vec<CallerHit>)> = Vec::new();
+        let mut gated_hits: Vec<(String, Vec<Option<String>>)> = Vec::new();
+        let mut file_callee_cache: HashMap<&str, bool> = HashMap::new();
+        for (fid, (&rel, &p)) in rels.iter().zip(files_vec.iter()).enumerate() {
+            if p.invoked_return_callees.is_empty() {
                 continue;
             }
-            let matched = resolve_callee_targets(rel, callee, py_files)
-                .iter()
-                .any(|(tp, ts)| refl_exports.get(tp).is_some_and(|e| e.contains(ts)));
-            if matched {
-                if *requires_bare_os && !p.has_bare_os_escape {
-                    ghits.push(sym.clone());
-                } else {
-                    hits.push((callee.clone(), sym.clone(), *sline, *eline));
+            file_callee_cache.clear();
+            let mut hits = Vec::new();
+            let mut ghits = Vec::new();
+            for (callee, sym, sline, eline, requires_bare_os) in &p.invoked_return_callees {
+                if *requires_bare_os && !any_bare_os_in_repo {
+                    continue;
+                }
+                let matched = *file_callee_cache.entry(callee.as_str()).or_insert_with(|| {
+                    callee_hits_refl(
+                        fid,
+                        callee.as_str(),
+                        &refl_exports,
+                        &can_reach_refl,
+                        &mut bfs_visited,
+                        &mut bfs_worklist,
+                    )
+                });
+                if matched {
+                    if *requires_bare_os && !p.has_bare_os_escape {
+                        ghits.push(sym.clone());
+                    } else {
+                        hits.push((callee.clone(), sym.clone(), *sline, *eline));
+                    }
                 }
             }
+            if !hits.is_empty() {
+                caller_hits.push((rel.to_owned(), hits));
+            }
+            if !ghits.is_empty() {
+                gated_hits.push((rel.to_owned(), ghits));
+            }
         }
-        if !hits.is_empty() {
-            caller_hits.push((rel.clone(), hits));
-        }
-        if !ghits.is_empty() {
-            gated_hits.push((rel.clone(), ghits));
-        }
-    }
+        (caller_hits, gated_hits)
+    };
     for (rel, syms) in gated_hits {
         if let Some(p) = py_files.get_mut(&rel) {
             for sym_opt in syms {

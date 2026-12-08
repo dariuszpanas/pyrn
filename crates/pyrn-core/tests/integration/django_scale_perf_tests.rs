@@ -1564,3 +1564,160 @@ fn deep_acyclic_taint_chain_evaluates_iteratively_without_stack_or_scratch_blowu
         "600-deep acyclic chain build took {wall_ms:.1}ms"
     );
 }
+
+#[test]
+fn indexed_reflective_returning_and_fixture_wiring_preserve_exact_semantics_and_scale() {
+    let safety_of = |g: &DependencyGraph, nodeid: &str| -> CacheSafety {
+        let idx = g
+            .tests
+            .iter()
+            .position(|t| t.nodeid == nodeid)
+            .unwrap_or_else(|| panic!("missing test node {nodeid}"));
+        g.test_safety[idx].clone()
+    };
+
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        ".pyrn.toml",
+        b"testpaths = [\"tests\", \"bare_suite\"]\n".to_vec(),
+    );
+    tree.insert("pkg/__init__.py", Vec::new());
+    tree.insert(
+        "pkg/leaf.py",
+        b"def get_attr(obj, k):\n    return getattr(obj, k)\n\ndef pure_val():\n    return 7\n"
+            .to_vec(),
+    );
+    // Cyclic wildcard re-export chain (`wc_a <-> wc_b`) carrying `get_attr`.
+    tree.insert(
+        "pkg/wc_a.py",
+        b"from pkg.wc_b import *\n\ndef helper_a():\n    return 1\n".to_vec(),
+    );
+    tree.insert(
+        "pkg/wc_b.py",
+        b"from pkg.wc_a import *\nfrom pkg.leaf import get_attr\n".to_vec(),
+    );
+    // Multi-hop aliased + whole-module forwarding chain.
+    tree.insert(
+        "pkg/fwd1.py",
+        b"from pkg.wc_a import get_attr as ga\n\ndef wrap1(o, k):\n    return ga(o, k)\n".to_vec(),
+    );
+    tree.insert(
+        "pkg/fwd2.py",
+        b"import pkg.fwd1 as f1\n\ndef wrap2(o, k):\n    return f1.wrap1(o, k)\n".to_vec(),
+    );
+    // Local import inside an intermediate helper must NOT be re-exported on hop >= 1.
+    tree.insert(
+        "pkg/local_only.py",
+        b"def make_nothing():\n    from pkg.leaf import get_attr\n    return bool(get_attr)\n"
+            .to_vec(),
+    );
+    // Separate clean wildcard ring (must stay cacheable when called with benign helpers).
+    tree.insert("cleanpkg/__init__.py", Vec::new());
+    tree.insert(
+        "cleanpkg/a.py",
+        b"from cleanpkg.b import *\n\ndef ok_a(x):\n    return x + 1\n".to_vec(),
+    );
+    tree.insert(
+        "cleanpkg/b.py",
+        b"from cleanpkg.a import *\n\ndef ok_b(x):\n    return x + 2\n".to_vec(),
+    );
+    // Non-package directory sibling bare-module reflective helper.
+    tree.insert(
+        "bare_suite/bare_helper.py",
+        b"def bare_get(obj, k):\n    return getattr(obj, k)\n".to_vec(),
+    );
+    tree.insert(
+        "bare_suite/test_bare_refl.py",
+        b"import bare_helper\n\ndef test_bare_call(k='strip'):\n    return bare_helper.bare_get('x', k)()\n"
+            .to_vec(),
+    );
+    // Multi-hop aliased fixture chain (`fx_base -> fx_mid -> conftest`).
+    tree.insert(
+        "tests/fx_base.py",
+        b"import pytest, subprocess\n\n@pytest.fixture\ndef _dirty_fx():\n    return subprocess.run(['true'])\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/fx_mid.py",
+        b"from tests.fx_base import _dirty_fx as mid_fx\n".to_vec(),
+    );
+    tree.insert(
+        "tests/conftest.py",
+        b"from tests.fx_mid import mid_fx as dirty_fx\n".to_vec(),
+    );
+    tree.insert(
+        "tests/test_refl_and_fx.py",
+        b"from pkg.fwd2 import wrap2\nfrom pkg import leaf\n\ndef test_fwd_chain():\n    return wrap2('hi', 'upper')()\n\ndef test_submod_dot():\n    return leaf.get_attr('hi', 'lower')()\n\ndef test_local_hop0():\n    from pkg.leaf import get_attr as local_ga\n    return local_ga('hi', 'title')()\n"
+            .to_vec(),
+    );
+    tree.insert(
+        "tests/test_fx_and_clean.py",
+        b"from cleanpkg.a import ok_a\n\ndef test_aliased_fixture(dirty_fx):\n    assert dirty_fx is not None\n\ndef test_clean_builtins(tmp_path, monkeypatch):\n    assert ok_a(1) == 2 and tmp_path is not None and monkeypatch is not None\n"
+            .to_vec(),
+    );
+
+    // Wide wildcard + dense callee fanout (40 modules * 40 benign calls) to guard against
+    // quadratic `propagate_cross_module_reflective_returning` regressions.
+    tree.insert("wide/__init__.py", Vec::new());
+    for i in 0..40usize {
+        let nxt = (i + 1) % 40;
+        let mut src = format!("from wide.m{nxt:02} import *\n");
+        for c in 0..40usize {
+            src.push_str(&format!(
+                "def fn_{i:02}_{c:02}(x):\n    return fn_{nxt:02}_{c:02}(x)\n"
+            ));
+        }
+        tree.insert(format!("wide/m{i:02}.py"), src.into_bytes());
+    }
+
+    let start = Instant::now();
+    let g = DependencyGraph::build(
+        &tree,
+        None,
+        GraphConfig::from_project(PyrnConfig::from_tree(&tree)),
+    );
+    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    for nid in [
+        "tests/test_refl_and_fx.py::test_fwd_chain",
+        "tests/test_refl_and_fx.py::test_submod_dot",
+        "tests/test_refl_and_fx.py::test_local_hop0",
+        "bare_suite/test_bare_refl.py::test_bare_call",
+    ] {
+        assert!(
+            matches!(
+                safety_of(&g, nid),
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r == "call:reflect.dynamic_call")
+            ),
+            "{nid} should carry call:reflect.dynamic_call, got {:?}",
+            safety_of(&g, nid)
+        );
+    }
+    assert!(
+        matches!(
+            safety_of(&g, "tests/test_fx_and_clean.py::test_aliased_fixture"),
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:subprocess.run")
+        ),
+        "aliased fixture chain must propagate call:subprocess.run"
+    );
+    assert_eq!(
+        safety_of(&g, "tests/test_fx_and_clean.py::test_clean_builtins"),
+        CacheSafety::DeterministicCacheable,
+        "clean wildcard helper + builtin fixtures must stay cacheable"
+    );
+    let local_only = &g.py_files["pkg/local_only.py"];
+    assert!(
+        !local_only
+            .module_taint_reasons
+            .iter()
+            .chain(local_only.symbols.values().flat_map(|s| &s.taint_reasons))
+            .any(|r| r == "call:reflect.dynamic_call"),
+        "unused local import must not trigger call:reflect.dynamic_call"
+    );
+    assert!(
+        wall_ms < 5_000.0,
+        "wide cyclic wildcard graph build took {wall_ms:.1}ms"
+    );
+}
