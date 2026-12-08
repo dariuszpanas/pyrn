@@ -305,7 +305,7 @@ Inspect or prune the multi-process SQLite WAL content-addressed test cache (`cas
 
 ### `pyrn cache status`
 
-Print cache DB path, file size in KiB, entry counts by role and outcome (counted per static AST base nodeid, so a parametrized test function counts as `1` entry rather than `N` expanded pytest items; also includes the `Empty-collect` row and its hit counter), and distinct project count. Because lock-free `lookup_passing_hits` reads skip write-locking `test_cache.hit_count`, human output reports `Cache hits` as not tracked (or shows pre-existing recorded counts with a note) while JSON `stats.total_hits` remains `0` for `pyrn.v1` schema compatibility. Alias: `pyrn cache stats`. Automatically quarantines and recreates a corrupt SQLite cache database with a `stderr` warning.
+Print cache DB path, file size in KiB, entry counts by role and outcome (counted per static AST base nodeid, so a parametrized test function counts as `1` entry rather than `N` expanded pytest items; also includes the `Empty-collect` row and its hit counter), and distinct project count. Because lock-free `lookup_passing_hits` reads skip write-locking `test_cache.hit_count`, human output reports `Cache hits` as not tracked (or shows pre-existing recorded counts with a note) while JSON `stats` sets `"hits_tracked": false` and preserves `stats.total_hits` (`0` unless rows hold pre-existing counts) for `pyrn.v1` schema compatibility. Alias: `pyrn cache stats`. Automatically quarantines and recreates a corrupt SQLite cache database with a `stderr` warning.
 
 ```sh
 pyrn cache status [OPTIONS]

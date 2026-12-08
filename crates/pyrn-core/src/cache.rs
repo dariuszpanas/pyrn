@@ -57,8 +57,13 @@ pub struct CacheStats {
     pub total_entries: i64,
     /// Sum of stored `test_cache.hit_count` values. `lookup_passing_hits` intentionally performs
     /// read-only lookups without updating `hit_count` to avoid serializing warm readers, so this
-    /// remains `0` unless rows were populated with a non-zero count.
+    /// remains `0` unless rows were populated with a non-zero count (`hits_tracked` is `false`).
     pub total_hits: i64,
+    /// Whether `total_hits` is actively incremented on CAS test-result reads (`false` because
+    /// `lookup_passing_hits` executes lock-free read-only queries without write-locking
+    /// `test_cache.hit_count`; `empty_collection_hits` remains actively tracked).
+    #[serde(default)]
+    pub hits_tracked: bool,
     pub distinct_projects: i64,
     pub agent_entries: i64,
     pub verify_entries: i64,
@@ -484,6 +489,7 @@ impl CasTestCache {
                 Ok(CacheStats {
                     total_entries: r.get(0)?,
                     total_hits: r.get(1)?,
+                    hits_tracked: false,
                     distinct_projects: r.get(2)?,
                     agent_entries: r.get(3)?,
                     verify_entries: r.get(4)?,

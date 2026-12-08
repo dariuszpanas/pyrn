@@ -1804,7 +1804,8 @@ fn cache_status_clarifies_untracked_and_recorded_hits_without_breaking_json() {
         "must not print misleading zero cumulative hits:\n{plain_txt}"
     );
 
-    // JSON schema preserves `stats.total_hits` and `stats.distinct_projects`.
+    // JSON schema preserves `stats.total_hits` and `stats.distinct_projects`,
+    // and marks `stats.hits_tracked: false` so untracked reads are distinct from zero hits.
     let json_out = Command::new(pyrn_bin())
         .args([
             "cache",
@@ -1822,6 +1823,7 @@ fn cache_status_clarifies_untracked_and_recorded_hits_without_breaking_json() {
     assert_eq!(json_val["command"].as_str(), Some("cache.status"));
     assert_eq!(json_val["stats"]["total_entries"].as_i64(), Some(1));
     assert_eq!(json_val["stats"]["total_hits"].as_i64(), Some(0));
+    assert_eq!(json_val["stats"]["hits_tracked"].as_bool(), Some(false));
     assert_eq!(json_val["stats"]["distinct_projects"].as_i64(), Some(1));
 
     // Pre-existing non-zero `hit_count` rows are still surfaced with a clear caveat.
@@ -1864,5 +1866,27 @@ fn cache_status_clarifies_untracked_and_recorded_hits_without_breaking_json() {
     assert!(
         recorded_txt.contains("7 recorded (not incremented on read-only CAS lookups)"),
         "expected recorded-hits caveat:\n{recorded_txt}"
+    );
+
+    // Pre-existing recorded hit_count rows stay visible in JSON with `hits_tracked: false`.
+    let recorded_json_out = Command::new(pyrn_bin())
+        .args([
+            "cache",
+            "status",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(recorded_json_out.status.code(), Some(0));
+    let recorded_json: serde_json::Value =
+        serde_json::from_slice(&recorded_json_out.stdout).unwrap();
+    assert_eq!(recorded_json["stats"]["total_hits"].as_i64(), Some(7));
+    assert_eq!(
+        recorded_json["stats"]["hits_tracked"].as_bool(),
+        Some(false)
     );
 }

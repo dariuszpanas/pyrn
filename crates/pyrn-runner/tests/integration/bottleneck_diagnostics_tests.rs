@@ -597,6 +597,129 @@ fn detects_high_cas_taint_only_when_cache_enabled_and_thresholds_met() {
         )
         .is_empty()
     );
+
+    // Post-trace clearance: 5/5 statically tainted cleared to 0 and seeded stays silent.
+    rep.total_collected = 5;
+    rep.tests_selected = 5;
+    rep.tests_tainted = 5;
+    rep.passed = 5;
+    assert!(
+        analyze_run_bottlenecks(
+            &rep,
+            &RunBottleneckContext {
+                cache_enabled: true,
+                static_tests_total: Some(5),
+                post_trace_tainted: Some(0),
+                cache_seeded: 5,
+                top_taint_reasons: &[],
+                ..RunBottleneckContext::default()
+            }
+        )
+        .is_empty()
+    );
+
+    // Partial post-trace clearance below threshold (10/10 -> 4/10) stays silent.
+    rep.total_collected = 10;
+    rep.tests_selected = 10;
+    rep.tests_tainted = 10;
+    rep.passed = 10;
+    assert!(
+        analyze_run_bottlenecks(
+            &rep,
+            &RunBottleneckContext {
+                cache_enabled: true,
+                static_tests_total: Some(10),
+                post_trace_tainted: Some(4),
+                cache_seeded: 6,
+                top_taint_reasons: &[("marker:impure".to_owned(), 4)],
+                ..RunBottleneckContext::default()
+            }
+        )
+        .is_empty()
+    );
+
+    // Partial post-trace clearance still >= 50% (10/10 -> 5/10) lowers severity to Info and reports clearance + seeded count.
+    let partial_hints = analyze_run_bottlenecks(
+        &rep,
+        &RunBottleneckContext {
+            cache_enabled: true,
+            static_tests_total: Some(10),
+            post_trace_tainted: Some(5),
+            cache_seeded: 5,
+            top_taint_reasons: &[("marker:impure".to_owned(), 5)],
+            ..RunBottleneckContext::default()
+        },
+    );
+    assert_eq!(partial_hints.len(), 1, "{partial_hints:?}");
+    assert_eq!(partial_hints[0].code, "high_cas_taint");
+    assert_eq!(partial_hints[0].severity, BottleneckSeverity::Info);
+    assert!(
+        partial_hints[0]
+            .summary
+            .contains("5/10 static tests (50%) remain CAS-tainted after tracing (5 cleared)"),
+        "{}",
+        partial_hints[0].summary
+    );
+    assert!(
+        partial_hints[0]
+            .cause
+            .contains("marker:impure (5 tests) (5 of 10 pre-trace tainted cleared; 5 seeded)."),
+        "{}",
+        partial_hints[0].cause
+    );
+
+    // Cleared tests that did not seed (e.g. failed assertions) omit `; 0 seeded`.
+    let partial_unseeded = analyze_run_bottlenecks(
+        &rep,
+        &RunBottleneckContext {
+            cache_enabled: true,
+            static_tests_total: Some(10),
+            post_trace_tainted: Some(5),
+            cache_seeded: 0,
+            top_taint_reasons: &[("marker:impure".to_owned(), 5)],
+            ..RunBottleneckContext::default()
+        },
+    );
+    assert_eq!(partial_unseeded.len(), 1);
+    assert!(
+        partial_unseeded[0]
+            .cause
+            .ends_with("(5 of 10 pre-trace tainted cleared)."),
+        "{}",
+        partial_unseeded[0].cause
+    );
+
+    // Dynamic post-trace taint on statically clean tests (0/6 -> 6/6) emits Warn.
+    rep.total_collected = 6;
+    rep.tests_selected = 6;
+    rep.tests_tainted = 0;
+    let dyn_added = analyze_run_bottlenecks(
+        &rep,
+        &RunBottleneckContext {
+            cache_enabled: true,
+            static_tests_total: Some(6),
+            post_trace_tainted: Some(6),
+            cache_seeded: 0,
+            top_taint_reasons: &[("dynamic:audit_socket".to_owned(), 6)],
+            ..RunBottleneckContext::default()
+        },
+    );
+    assert_eq!(dyn_added.len(), 1);
+    assert_eq!(dyn_added[0].severity, BottleneckSeverity::Warn);
+    assert!(
+        dyn_added[0]
+            .summary
+            .contains("6/6 static tests (100%) are CAS-tainted after tracing"),
+        "{}",
+        dyn_added[0].summary
+    );
+    assert!(
+        dyn_added[0]
+            .cause
+            .contains("dynamic:audit_socket (6 tests)."),
+        "{}",
+        dyn_added[0].cause
+    );
 }
 
 #[test]
@@ -1025,6 +1148,7 @@ fn sanitizes_paths_preserves_receipt_budget_and_handles_legacy_json() {
             static_tests_total: Some(10),
             top_taint_reasons: &tainted_reasons,
             extra_pytest_args: &[],
+            ..RunBottleneckContext::default()
         },
     );
     assert!(hints.len() <= MAX_BOTTLENECK_HINTS);
@@ -1074,6 +1198,7 @@ fn sanitizes_paths_preserves_receipt_budget_and_handles_legacy_json() {
             static_tests_total: None,
             top_taint_reasons: &[],
             extra_pytest_args: &[],
+            ..RunBottleneckContext::default()
         },
     );
     let co_codes: Vec<&str> = co_hints.iter().map(|h| h.code.as_str()).collect();
