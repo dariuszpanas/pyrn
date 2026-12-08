@@ -1,14 +1,14 @@
-name: 0.5.0 Hosted Benchmarks
+name: 0.5.0 Hosted Benchmarks (FastAPI control)
 
 on:
   push:
-    branches: [feat/bench-release-0-5-hosted]
+    branches: [feat/bench-release-0-5-fastapi-control]
 
 permissions:
   contents: read
 
 concurrency:
-  group: pyrn-0-5-hosted-benchmarks
+  group: pyrn-0-5-hosted-benchmarks-fastapi-control
   cancel-in-progress: true
 
 jobs:
@@ -20,21 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - suite: django-ray
-            source: dariuszpanas/django-ray
-            revision: d0719b0cab789a55228b72446e08e5cab5fe0509
-          - suite: rich
-            source: Textualize/rich
-            revision: 3a109ccdffe5b2d0e30684a304fbd388e99ce57b
-          - suite: flask
-            source: pallets/flask
-            revision: 49943b5a94413a530761350f04e896f76e8d620e
           - suite: fastapi
             source: fastapi/fastapi
             revision: 0124309edd2a59c8413716739e267c4f4e6e2d14
-          - suite: pydantic
-            source: pydantic/pydantic
-            revision: 37dc34b4f001191b4f3db707cc52bac95baf17f0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,9 +37,7 @@ jobs:
         run: |
           uv python install "$UV_PYTHON"
           uv python find "$UV_PYTHON"
-      - name: Build the release candidate and django-ray comparison binary
-        env:
-          SUITE: ${{ matrix.suite }}
+      - name: Build the candidate and the pre-238 comparison binary
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/benchmark-bin" "$RUNNER_TEMP/benchmark-results"
@@ -59,14 +45,12 @@ jobs:
           cargo build --release --locked -p pyrn-cli
           cp "$CARGO_TARGET_DIR/release/pyrn" "$RUNNER_TEMP/benchmark-bin/pyrn-0.5.0"
           test "$("$RUNNER_TEMP/benchmark-bin/pyrn-0.5.0" --version)" = "pyrn 0.5.0"
-          if [ "$SUITE" = django-ray ]; then
-            old="$RUNNER_TEMP/pyrn-release-0.4.0"
-            mkdir "$old"
-            git archive b9f8b35688362b7faed5b84f1637f1dd6deb5a94 | tar -x -C "$old"
-            cargo build --manifest-path "$old/Cargo.toml" --release --locked -p pyrn-cli
-            cp "$CARGO_TARGET_DIR/release/pyrn" "$RUNNER_TEMP/benchmark-bin/pyrn-0.4.0"
-            test "$("$RUNNER_TEMP/benchmark-bin/pyrn-0.4.0" --version)" = "pyrn 0.4.0"
-          fi
+          old="$RUNNER_TEMP/pyrn-pre-238"
+          mkdir "$old"
+          git archive a3012eaef3849f5febbd8d549c61b17178e985f3 | tar -x -C "$old"
+          cargo build --manifest-path "$old/Cargo.toml" --release --locked -p pyrn-cli
+          cp "$CARGO_TARGET_DIR/release/pyrn" "$RUNNER_TEMP/benchmark-bin/pyrn-pre-238"
+          test "$("$RUNNER_TEMP/benchmark-bin/pyrn-pre-238" --version)" = "pyrn 0.4.0"
           rustc -Vv > "$RUNNER_TEMP/benchmark-results/rustc.txt"
           lscpu > "$RUNNER_TEMP/benchmark-results/host.txt"
           sha256sum "$RUNNER_TEMP"/benchmark-bin/* > "$RUNNER_TEMP/benchmark-results/binaries.sha256"
@@ -98,6 +82,7 @@ jobs:
       - name: Measure the test workload
         env:
           SUITE: ${{ matrix.suite }}
+          FASTAPI_CONTROL: "1"
         run: |
           python="$RUNNER_TEMP/benchmark-python/bin/python"
           "$python" scripts/benchmark_release_hosted.py "$SUITE" \

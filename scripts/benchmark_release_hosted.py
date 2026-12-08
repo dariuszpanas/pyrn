@@ -99,7 +99,7 @@ class Benchmark:
             "--cache-dir", str(cache),
         ]
 
-    def pyrn(self, label, version, cache, *options):
+    def pyrn(self, label, version, cache, *options, pytest_options=()):
         path = self.work / f"{label}.json"
         command = [
             str(self.binaries / f"pyrn-{version}"), "run",
@@ -109,6 +109,8 @@ class Benchmark:
             "--quiet", "--json-out", str(path),
             *options, *TARGETS[self.suite],
         ]
+        if pytest_options:
+            command.extend(("--", *pytest_options))
         return self.measure(label, command, path)
 
     def pytest(self, label, *options):
@@ -197,6 +199,17 @@ class Benchmark:
                         stop_process(daemon)
 
     def run(self):
+        if self.suite == "fastapi" and os.environ.get("FASTAPI_CONTROL") == "1":
+            for version, label in (("pre-238", "pre"), ("0.5.0", "rc")):
+                cache = self.cache(f"{label}-control")
+                for phase in ("cold", "warm"):
+                    if not self.pyrn(
+                        f"{label}-cas-{phase}", version, cache, "--cache",
+                        "--trace-granularity", "symbol",
+                        pytest_options=("-p", "no:inline_snapshot", "--no-logfire"),
+                    ):
+                        raise RuntimeError(f"FastAPI {label} {phase} control failed")
+            return
         if self.suite == "django-ray":
             self.pytest("pytest-serial")
             self.pytest("pytest-xdist", "-n", str(self.workers))
