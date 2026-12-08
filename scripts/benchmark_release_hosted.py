@@ -211,6 +211,17 @@ class Benchmark:
                         "--trace-granularity", "symbol",
                     ):
                         raise RuntimeError(f"Rich checkout-local cache {label} {phase} failed")
+            cache = Path(".pyrn-cache") / "existing"
+            for version, label in (
+                ("baseline", "existing-baseline-cold"),
+                ("baseline", "existing-baseline-warm"),
+                ("candidate", "existing-candidate-first"),
+                ("candidate", "existing-candidate-warm"),
+            ):
+                if not self.pyrn(
+                    label, version, cache, "--cache", "--trace-granularity", "symbol",
+                ):
+                    raise RuntimeError(f"Rich existing cache {label} failed")
             return
         if self.suite == "django-ray":
             self.pytest("pytest-serial")
