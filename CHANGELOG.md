@@ -19,6 +19,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- Publish cold and warm Verify CAS measurements for five public suites in the benchmark guide,
+  including a FastAPI comparison with result caching and symbol tracing disabled (`#219`).
 - Pin all repository YAGA actions to the verified v0.7.2 release commit (`213c7dc`), adding
   tiered bounded `gh` stdout limits (`8 MiB` collection pages, `32 MiB` inline review-comment
   pages) so multi-round PR review checks do not hit the 512 KiB output cap.
