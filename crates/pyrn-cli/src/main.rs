@@ -1487,7 +1487,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
     let mut trusted_is_django_project = false;
     let plan_cwd = std::env::current_dir().ok();
     let explicit_changed: Option<Vec<ChangedFileSpec>> = if !changed_files.is_empty() {
-        let specs: Vec<ChangedFileSpec> = changed_files
+        let mut specs: Vec<ChangedFileSpec> = changed_files
             .iter()
             .map(|p| {
                 pyrn_core::resolve_changed_file_spec_for_repo(
@@ -1500,6 +1500,17 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
             .filter(|s| !s.path.is_empty())
             .collect();
         let norm_changed_paths: Vec<String> = specs.iter().map(|s| s.path.clone()).collect();
+        let content_only_regular = pyrn_core::git_content_only_regular_paths(
+            &project_root,
+            args.base.as_deref(),
+            &norm_changed_paths,
+        );
+        for spec in &mut specs {
+            if content_only_regular.contains(&spec.path) {
+                spec.is_content_only_regular_edit =
+                    !matches!(spec.symbols, pyrn_core::ChangedSymbols::Deleted);
+            }
+        }
         let has_django_semantic_change = specs
             .iter()
             .any(|s| is_django_synthetic_path_for_tree(&s.path, tree.paths()));

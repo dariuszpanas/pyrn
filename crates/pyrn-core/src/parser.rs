@@ -243,11 +243,62 @@ pub struct ParsedPyFile {
     /// asset invalidation without treating `.py` asset literals as executed Python imports.
     #[serde(default)]
     pub uses_unresolvable_asset_io: bool,
+    /// Subset of `uses_unresolvable_asset_io`: unaudited content/stat/reflective asset I/O
+    /// (default fail-closed bucket for every site not proven audited, existence-only, or lexical).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_unresolvable_content_asset_io: bool,
+    /// Subset of `uses_unresolvable_asset_io`: sites unconditionally observed by PEP 578 audit
+    /// hooks (`glob.glob`/`glob.iglob`, `ctypes.{CDLL,WinDLL,OleDLL,PyDLL,LibraryLoader}` escapes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_unresolvable_audited_asset_io: bool,
+    /// Subset of `uses_unresolvable_asset_io`: direct existence/file-kind/symlink-target probes
+    /// (`exists`, `isfile`, `isdir`, `islink`, `realpath`, `resolve`, `readlink`, etc.) whose
+    /// return value is invariant under in-place content edits to existing regular files with
+    /// unchanged git mode (`100644`/`100755`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_unresolvable_existence_asset_io: bool,
+    /// Subset of `uses_unresolvable_asset_io`: purely lexical path normalization against CWD
+    /// (`os.path.abspath`, `posixpath.abspath`, `ntpath.abspath`), which never touches repo files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_unresolvable_lexical_asset_io: bool,
     /// True when the file invokes a dynamic module loader (`import_module`, `__import__`,
     /// `import_string`, `from_object`, `spec_from_file_location`, etc.) with a non-literal or
     /// unresolvable target expression.
     #[serde(default)]
     pub uses_unresolvable_dynamic_import: bool,
+    /// Module-level (eager/import-time) vs lazy symbol-scoped (`fn` or `Class.method`) dynamic
+    /// import, dynamic file-exec, and asset-IO attribution for sound symbol-level TIA & trace
+    /// discharge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_dynamic_import: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbol_dynamic_import: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_dynamic_file_exec: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbol_dynamic_file_exec: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_content_asset_io: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbol_content_asset_io: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_audited_asset_io: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbol_audited_asset_io: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_existence_asset_io: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbol_existence_asset_io: BTreeSet<String>,
+    /// Dynamic-site bitmask (`DYN_MASK_*`) occurring strictly outside any top-level or
+    /// single-level-class `def`/`async def` body (module statements, decorators, default
+    /// arguments, annotations, class bases, class-body statements, or nested classes).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub top_level_dynamic_mask: u8,
+    /// Dynamic-site bitmask (`DYN_MASK_*`) per `def`/`async def` qualname (`fn` or `Cls.method`),
+    /// including decorated functions and subclass methods whose execution is unconditionally
+    /// observed by PEP 669 `+symbols` (`PY_START` + collection `_import_syms_by_file`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fn_dynamic_sites: BTreeMap<String, u8>,
     /// Human-readable static trigger reason(s) behind `uses_unresolvable_dynamic_import`,
     /// `uses_dynamic_file_exec`, or `parse_fallback` (e.g. `"importlib.import_module(<dynamic>)"`,
     /// `"subprocess.run"`, `"runpy.run_path"`, `"parse_fallback"`).
@@ -295,6 +346,14 @@ pub struct ParsedPyFile {
     /// Top-level symbols that escape an uninvoked dynamic reflective lookup on an unknown receiver.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub symbol_escaped_dyn_reflect: BTreeSet<String>,
+    /// True when an uninvoked unknown-receiver dynamic reflective lookup escapes outside any
+    /// top-level or single-level-class `def`/`async def` body (for `+symbols` trace discharge).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub top_level_escaped_dyn_reflect: bool,
+    /// Exact `def`/`async def` qualnames (`fn` or `Cls.method`) escaping an uninvoked dynamic
+    /// reflective lookup on an unknown receiver (for `+symbols` trace discharge).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fn_escaped_dyn_reflect: BTreeSet<String>,
     /// Exported top-level symbol names (or `Class.method` pairs) that return an uninvoked dynamic
     /// reflective lookup (e.g. `def get_reader(m, k): return getattr(m, k)`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -755,6 +814,7 @@ pub fn parse_python_file(
         explicit_module_refs: BTreeSet::new(),
         pkgutil_package_refs: BTreeSet::new(),
         current_enclosing_symbol: None,
+        current_fn_qualname: None,
         in_class_body: false,
         django_call_commands: BTreeSet::new(),
         asset_path_refs: BTreeSet::new(),
@@ -781,6 +841,22 @@ pub fn parse_python_file(
         uses_unresolved_namespace: false,
         uses_dynamic_file_exec: false,
         uses_unresolvable_asset_io: false,
+        uses_unresolvable_audited_asset_io: false,
+        uses_unresolvable_existence_asset_io: false,
+        uses_unresolvable_lexical_asset_io: false,
+        any_dynamic_flags: DynamicSiteFlags::default(),
+        non_lazy_fn_dynamic_flags: DynamicSiteFlags::default(),
+        fn_dynamic_sites: BTreeMap::new(),
+        class_nesting_depth: 0,
+        symbol_dynamic_import: BTreeSet::new(),
+        symbol_dynamic_file_exec: BTreeSet::new(),
+        symbol_content_asset_io: BTreeSet::new(),
+        symbol_audited_asset_io: BTreeSet::new(),
+        symbol_existence_asset_io: BTreeSet::new(),
+        current_class_is_eager: true,
+        plain_top_classes: BTreeSet::new(),
+        top_level_bound_names: BTreeSet::new(),
+        redefined_top_names: BTreeSet::new(),
         in_resolved_reflected_io_callee: false,
         in_resolved_gfv_func: false,
         in_safe_sig_call: false,
@@ -798,6 +874,8 @@ pub fn parse_python_file(
         symbol_bare_os_escape: BTreeSet::new(),
         module_escaped_dyn_reflect: false,
         symbol_escaped_dyn_reflect: BTreeSet::new(),
+        top_level_escaped_dyn_reflect: false,
+        fn_escaped_dyn_reflect: BTreeSet::new(),
         reflective_returning_fns: BTreeSet::new(),
         top_level_reflective_returning: BTreeSet::new(),
         forwarded_return_callees: BTreeMap::new(),
@@ -817,6 +895,13 @@ pub fn parse_python_file(
     };
 
     for stmt in &suite {
+        let mut names = BTreeSet::new();
+        collect_stmt_bound_names_shallow(stmt, &mut names);
+        for n in names {
+            if !ctx.top_level_bound_names.insert(n.clone()) {
+                ctx.redefined_top_names.insert(n);
+            }
+        }
         ctx.scan_top_level_metadata(stmt);
     }
     ctx.prescan_reflective_returning_fns(&suite);
@@ -1031,6 +1116,91 @@ pub fn parse_python_file(
         }
     }
 
+    // Promote lazy symbol-level dynamic flags to module-level whenever the enclosing top-level
+    // symbol is absent from `symbols` (e.g. conditional definition) or transitively reachable from
+    // module import-time preamble / eager taint references.
+    let mut eager_reachable_syms: BTreeSet<String> = BTreeSet::new();
+    let mut eager_q: VecDeque<String> = VecDeque::new();
+    for name in preamble_referenced_names
+        .iter()
+        .chain(eager_taint_referenced_names.iter())
+    {
+        if symbols.contains_key(name) && eager_reachable_syms.insert(name.clone()) {
+            eager_q.push_back(name.clone());
+        }
+    }
+    while let Some(curr) = eager_q.pop_front() {
+        if let Some(sdef) = symbols.get(&curr) {
+            for next in &sdef.referenced_names {
+                if symbols.contains_key(next) && eager_reachable_syms.insert(next.clone()) {
+                    eager_q.push_back(next.clone());
+                }
+            }
+        }
+    }
+    let promote_eager_dynamic = |mod_flag: &mut bool, sym_set: &mut BTreeSet<String>| {
+        let should_promote = sym_set.iter().any(|qual| {
+            let top = qual.split('.').next().unwrap_or("");
+            top.is_empty() || !symbols.contains_key(top) || eager_reachable_syms.contains(top)
+        });
+        if should_promote {
+            *mod_flag = true;
+            sym_set.retain(|qual| {
+                let top = qual.split('.').next().unwrap_or("");
+                !top.is_empty() && symbols.contains_key(top) && !eager_reachable_syms.contains(top)
+            });
+        }
+    };
+    let top_level_dynamic_mask = DynamicSiteFlags {
+        dyn_import: ctx.uses_unresolvable_dynamic_import,
+        dyn_exec: ctx.uses_dynamic_file_exec,
+        content_io: ctx.uses_unresolvable_asset_io,
+        audited_io: ctx.uses_unresolvable_audited_asset_io,
+        existence_io: ctx.uses_unresolvable_existence_asset_io,
+    }
+    .to_mask();
+    let mut module_dynamic_import =
+        ctx.uses_unresolvable_dynamic_import || ctx.non_lazy_fn_dynamic_flags.dyn_import;
+    let mut module_dynamic_file_exec =
+        ctx.uses_dynamic_file_exec || ctx.non_lazy_fn_dynamic_flags.dyn_exec;
+    let mut module_content_asset_io =
+        ctx.uses_unresolvable_asset_io || ctx.non_lazy_fn_dynamic_flags.content_io;
+    let mut module_audited_asset_io =
+        ctx.uses_unresolvable_audited_asset_io || ctx.non_lazy_fn_dynamic_flags.audited_io;
+    let mut module_existence_asset_io =
+        ctx.uses_unresolvable_existence_asset_io || ctx.non_lazy_fn_dynamic_flags.existence_io;
+    promote_eager_dynamic(&mut module_dynamic_import, &mut ctx.symbol_dynamic_import);
+    promote_eager_dynamic(
+        &mut module_dynamic_file_exec,
+        &mut ctx.symbol_dynamic_file_exec,
+    );
+    promote_eager_dynamic(
+        &mut module_content_asset_io,
+        &mut ctx.symbol_content_asset_io,
+    );
+    promote_eager_dynamic(
+        &mut module_audited_asset_io,
+        &mut ctx.symbol_audited_asset_io,
+    );
+    promote_eager_dynamic(
+        &mut module_existence_asset_io,
+        &mut ctx.symbol_existence_asset_io,
+    );
+    let uses_dynamic_file_exec = module_dynamic_file_exec || ctx.any_dynamic_flags.dyn_exec;
+    let uses_unresolvable_dynamic_import =
+        module_dynamic_import || ctx.any_dynamic_flags.dyn_import;
+    let uses_unresolvable_content_asset_io =
+        module_content_asset_io || ctx.any_dynamic_flags.content_io;
+    let uses_unresolvable_audited_asset_io =
+        module_audited_asset_io || ctx.any_dynamic_flags.audited_io;
+    let uses_unresolvable_existence_asset_io =
+        module_existence_asset_io || ctx.any_dynamic_flags.existence_io;
+    let uses_unresolvable_lexical_asset_io = ctx.uses_unresolvable_lexical_asset_io;
+    let uses_unresolvable_asset_io = uses_unresolvable_content_asset_io
+        || uses_unresolvable_audited_asset_io
+        || uses_unresolvable_existence_asset_io
+        || uses_unresolvable_lexical_asset_io;
+
     ParsedPyFile {
         rel_path: rel_path.to_string(),
         raw_hash: raw_hash.to_string(),
@@ -1062,9 +1232,25 @@ pub fn parse_python_file(
         uses_django_tasks: ctx.uses_django_tasks,
         uses_source_introspection: ctx.uses_source_introspection,
         uses_unresolved_namespace: ctx.uses_unresolved_namespace,
-        uses_dynamic_file_exec: ctx.uses_dynamic_file_exec,
-        uses_unresolvable_asset_io: ctx.uses_unresolvable_asset_io,
-        uses_unresolvable_dynamic_import: ctx.uses_unresolvable_dynamic_import,
+        uses_dynamic_file_exec,
+        uses_unresolvable_asset_io,
+        uses_unresolvable_content_asset_io,
+        uses_unresolvable_audited_asset_io,
+        uses_unresolvable_existence_asset_io,
+        uses_unresolvable_lexical_asset_io,
+        uses_unresolvable_dynamic_import,
+        module_dynamic_import,
+        symbol_dynamic_import: ctx.symbol_dynamic_import,
+        module_dynamic_file_exec,
+        symbol_dynamic_file_exec: ctx.symbol_dynamic_file_exec,
+        module_content_asset_io,
+        symbol_content_asset_io: ctx.symbol_content_asset_io,
+        module_audited_asset_io,
+        symbol_audited_asset_io: ctx.symbol_audited_asset_io,
+        module_existence_asset_io,
+        symbol_existence_asset_io: ctx.symbol_existence_asset_io,
+        top_level_dynamic_mask,
+        fn_dynamic_sites: ctx.fn_dynamic_sites,
         dynamic_import_reasons: ctx.dynamic_import_reasons.into_iter().collect(),
         module_taint_reasons: mod_taints,
         conditional_symbol_taint_reasons,
@@ -1078,6 +1264,8 @@ pub fn parse_python_file(
         symbol_bare_os_escape: ctx.symbol_bare_os_escape,
         module_escaped_dyn_reflect: ctx.module_escaped_dyn_reflect,
         symbol_escaped_dyn_reflect: ctx.symbol_escaped_dyn_reflect,
+        top_level_escaped_dyn_reflect: ctx.top_level_escaped_dyn_reflect,
+        fn_escaped_dyn_reflect: ctx.fn_escaped_dyn_reflect,
         reflective_returning_symbols: ctx.top_level_reflective_returning,
         forwarded_return_callees: ctx.forwarded_return_callees,
         invoked_return_callees: ctx.invoked_return_callees,
@@ -6112,7 +6300,23 @@ fn fallback_parsed(
         uses_unresolved_namespace: false,
         uses_dynamic_file_exec: true,
         uses_unresolvable_asset_io: false,
+        uses_unresolvable_content_asset_io: false,
+        uses_unresolvable_audited_asset_io: false,
+        uses_unresolvable_existence_asset_io: false,
+        uses_unresolvable_lexical_asset_io: false,
         uses_unresolvable_dynamic_import: true,
+        module_dynamic_import: true,
+        symbol_dynamic_import: BTreeSet::new(),
+        module_dynamic_file_exec: true,
+        symbol_dynamic_file_exec: BTreeSet::new(),
+        module_content_asset_io: false,
+        symbol_content_asset_io: BTreeSet::new(),
+        module_audited_asset_io: false,
+        symbol_audited_asset_io: BTreeSet::new(),
+        module_existence_asset_io: false,
+        symbol_existence_asset_io: BTreeSet::new(),
+        top_level_dynamic_mask: DYN_MASK_PARSE_FALLBACK | DYN_MASK_IMPORT | DYN_MASK_EXEC,
+        fn_dynamic_sites: BTreeMap::new(),
         dynamic_import_reasons: vec!["parse_fallback".to_string()],
         module_taint_reasons: vec!["parse_fallback".to_string()],
         conditional_symbol_taint_reasons: BTreeMap::new(),
@@ -6126,6 +6330,8 @@ fn fallback_parsed(
         symbol_bare_os_escape: BTreeSet::new(),
         module_escaped_dyn_reflect: false,
         symbol_escaped_dyn_reflect: BTreeSet::new(),
+        top_level_escaped_dyn_reflect: false,
+        fn_escaped_dyn_reflect: BTreeSet::new(),
         reflective_returning_symbols: BTreeSet::new(),
         forwarded_return_callees: BTreeMap::new(),
         invoked_return_callees: Vec::new(),
@@ -6200,6 +6406,253 @@ fn collect_assign_target_names_rec<'a>(target: &'a Expr, out: &mut Vec<&'a str>)
     }
 }
 
+pub(crate) const DYN_MASK_IMPORT: u8 = 1 << 0;
+pub(crate) const DYN_MASK_EXEC: u8 = 1 << 1;
+pub(crate) const DYN_MASK_CONTENT_IO: u8 = 1 << 2;
+pub(crate) const DYN_MASK_AUDITED_IO: u8 = 1 << 3;
+pub(crate) const DYN_MASK_EXISTENCE_IO: u8 = 1 << 4;
+pub(crate) const DYN_MASK_PARSE_FALLBACK: u8 = 1 << 5;
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Copy, Default)]
+struct DynamicSiteFlags {
+    dyn_import: bool,
+    dyn_exec: bool,
+    content_io: bool,
+    audited_io: bool,
+    existence_io: bool,
+}
+
+impl DynamicSiteFlags {
+    fn or_assign(&mut self, other: Self) {
+        self.dyn_import |= other.dyn_import;
+        self.dyn_exec |= other.dyn_exec;
+        self.content_io |= other.content_io;
+        self.audited_io |= other.audited_io;
+        self.existence_io |= other.existence_io;
+    }
+
+    fn to_mask(self) -> u8 {
+        let mut m = 0u8;
+        if self.dyn_import {
+            m |= DYN_MASK_IMPORT;
+        }
+        if self.dyn_exec {
+            m |= DYN_MASK_EXEC;
+        }
+        if self.content_io {
+            m |= DYN_MASK_CONTENT_IO;
+        }
+        if self.audited_io {
+            m |= DYN_MASK_AUDITED_IO;
+        }
+        if self.existence_io {
+            m |= DYN_MASK_EXISTENCE_IO;
+        }
+        m
+    }
+}
+
+fn is_lexical_only_fs_callee(cand: &str) -> bool {
+    matches!(
+        cand,
+        "os.path.abspath" | "posixpath.abspath" | "ntpath.abspath"
+    )
+}
+
+fn is_existence_or_kind_only_fs_attr(attr: &str) -> bool {
+    matches!(
+        attr,
+        "exists"
+            | "lexists"
+            | "isfile"
+            | "isdir"
+            | "islink"
+            | "ismount"
+            | "isjunction"
+            | "is_file"
+            | "is_dir"
+            | "is_symlink"
+            | "is_junction"
+            | "is_mount"
+            | "is_fifo"
+            | "is_socket"
+            | "is_block_device"
+            | "is_char_device"
+            | "realpath"
+            | "resolve"
+            | "readlink"
+    )
+}
+
+fn is_audited_ctypes_loader_callee(cand: &str) -> bool {
+    matches!(
+        cand,
+        "ctypes.CDLL" | "ctypes.WinDLL" | "ctypes.OleDLL" | "ctypes.PyDLL" | "ctypes.LibraryLoader"
+    )
+}
+
+fn assign_target_is_plain_names(expr: &Expr) -> bool {
+    match expr {
+        Expr::Name(_) => true,
+        Expr::Tuple(t) => t.elts.iter().all(assign_target_is_plain_names),
+        Expr::List(l) => l.elts.iter().all(assign_target_is_plain_names),
+        Expr::Starred(s) => assign_target_is_plain_names(&s.value),
+        _ => false,
+    }
+}
+
+fn expr_is_pure_lazy_for_class(expr: &Expr, method_names: &BTreeSet<&str>) -> bool {
+    if expr_contains_call_shallow(expr) {
+        return false;
+    }
+    let mut refs = BTreeSet::new();
+    collect_expr_name_refs(expr, &mut refs);
+    refs.iter().all(|r| !method_names.contains(r.as_str()))
+}
+
+fn class_non_def_stmt_is_pure_lazy(stmt: &Stmt, method_names: &BTreeSet<&str>) -> bool {
+    match stmt {
+        Stmt::Pass(_) => true,
+        Stmt::FunctionDef(f) => {
+            if !f
+                .decorator_list
+                .iter()
+                .all(|d| expr_is_pure_lazy_for_class(&d.expression, method_names))
+            {
+                return false;
+            }
+            if f.returns
+                .as_deref()
+                .is_some_and(|e| !expr_is_pure_lazy_for_class(e, method_names))
+            {
+                return false;
+            }
+            for arg in f
+                .parameters
+                .posonlyargs
+                .iter()
+                .chain(&f.parameters.args)
+                .chain(&f.parameters.kwonlyargs)
+            {
+                if arg
+                    .default
+                    .as_deref()
+                    .is_some_and(|e| !expr_is_pure_lazy_for_class(e, method_names))
+                    || arg
+                        .parameter
+                        .annotation
+                        .as_deref()
+                        .is_some_and(|e| !expr_is_pure_lazy_for_class(e, method_names))
+                {
+                    return false;
+                }
+            }
+            for extra in f.parameters.vararg.iter().chain(&f.parameters.kwarg) {
+                if extra
+                    .annotation
+                    .as_deref()
+                    .is_some_and(|e| !expr_is_pure_lazy_for_class(e, method_names))
+                {
+                    return false;
+                }
+            }
+            if let Some(ref tp) = f.type_params {
+                for param in &tp.type_params {
+                    let ok = match param {
+                        ast::TypeParam::TypeVar(tv) => {
+                            tv.bound
+                                .as_deref()
+                                .is_none_or(|e| expr_is_pure_lazy_for_class(e, method_names))
+                                && tv
+                                    .default
+                                    .as_deref()
+                                    .is_none_or(|e| expr_is_pure_lazy_for_class(e, method_names))
+                        }
+                        ast::TypeParam::ParamSpec(ps) => ps
+                            .default
+                            .as_deref()
+                            .is_none_or(|e| expr_is_pure_lazy_for_class(e, method_names)),
+                        ast::TypeParam::TypeVarTuple(tvt) => tvt
+                            .default
+                            .as_deref()
+                            .is_none_or(|e| expr_is_pure_lazy_for_class(e, method_names)),
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        Stmt::Expr(e) => matches!(
+            e.value.as_ref(),
+            Expr::StringLiteral(_) | Expr::EllipsisLiteral(_)
+        ),
+        Stmt::Assign(a) => {
+            a.targets.iter().all(assign_target_is_plain_names)
+                && expr_is_pure_lazy_for_class(&a.value, method_names)
+        }
+        Stmt::AnnAssign(a) => {
+            assign_target_is_plain_names(&a.target)
+                && expr_is_pure_lazy_for_class(&a.annotation, method_names)
+                && a.value
+                    .as_deref()
+                    .is_none_or(|v| expr_is_pure_lazy_for_class(v, method_names))
+        }
+        _ => false,
+    }
+}
+
+fn expr_contains_call_shallow(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(_) | Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_) => true,
+        Expr::BinOp(b) => {
+            expr_contains_call_shallow(&b.left) || expr_contains_call_shallow(&b.right)
+        }
+        Expr::UnaryOp(u) => expr_contains_call_shallow(&u.operand),
+        Expr::BoolOp(b) => b.values.iter().any(expr_contains_call_shallow),
+        Expr::Tuple(t) => t.elts.iter().any(expr_contains_call_shallow),
+        Expr::List(l) => l.elts.iter().any(expr_contains_call_shallow),
+        Expr::Set(s) => s.elts.iter().any(expr_contains_call_shallow),
+        Expr::Dict(d) => d.items.iter().any(|it| {
+            it.key.as_ref().is_some_and(expr_contains_call_shallow)
+                || expr_contains_call_shallow(&it.value)
+        }),
+        Expr::Attribute(a) => expr_contains_call_shallow(&a.value),
+        Expr::Subscript(s) => {
+            expr_contains_call_shallow(&s.value) || expr_contains_call_shallow(&s.slice)
+        }
+        Expr::If(i) => {
+            expr_contains_call_shallow(&i.test)
+                || expr_contains_call_shallow(&i.body)
+                || expr_contains_call_shallow(&i.orelse)
+        }
+        Expr::FString(_)
+        | Expr::TString(_)
+        | Expr::ListComp(_)
+        | Expr::SetComp(_)
+        | Expr::DictComp(_)
+        | Expr::Generator(_)
+        | Expr::Lambda(_)
+        | Expr::Named(_)
+        | Expr::Starred(_)
+        | Expr::Compare(_)
+        | Expr::Slice(_) => true,
+        Expr::Name(_)
+        | Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_)
+        | Expr::EllipsisLiteral(_)
+        | Expr::IpyEscapeCommand(_) => false,
+    }
+}
+
 struct ExtractCtx<'a> {
     rel_path: String,
     source: &'a str,
@@ -6225,6 +6678,7 @@ struct ExtractCtx<'a> {
     explicit_module_refs: BTreeSet<(String, Option<String>)>,
     pkgutil_package_refs: BTreeSet<String>,
     current_enclosing_symbol: Option<String>,
+    current_fn_qualname: Option<String>,
     in_class_body: bool,
     django_call_commands: BTreeSet<String>,
     asset_path_refs: BTreeSet<String>,
@@ -6251,6 +6705,22 @@ struct ExtractCtx<'a> {
     uses_unresolved_namespace: bool,
     uses_dynamic_file_exec: bool,
     uses_unresolvable_asset_io: bool,
+    uses_unresolvable_audited_asset_io: bool,
+    uses_unresolvable_existence_asset_io: bool,
+    uses_unresolvable_lexical_asset_io: bool,
+    any_dynamic_flags: DynamicSiteFlags,
+    non_lazy_fn_dynamic_flags: DynamicSiteFlags,
+    fn_dynamic_sites: BTreeMap<String, u8>,
+    class_nesting_depth: usize,
+    symbol_dynamic_import: BTreeSet<String>,
+    symbol_dynamic_file_exec: BTreeSet<String>,
+    symbol_content_asset_io: BTreeSet<String>,
+    symbol_audited_asset_io: BTreeSet<String>,
+    symbol_existence_asset_io: BTreeSet<String>,
+    current_class_is_eager: bool,
+    plain_top_classes: BTreeSet<String>,
+    top_level_bound_names: BTreeSet<String>,
+    redefined_top_names: BTreeSet<String>,
     in_resolved_reflected_io_callee: bool,
     in_resolved_gfv_func: bool,
     in_safe_sig_call: bool,
@@ -6268,6 +6738,8 @@ struct ExtractCtx<'a> {
     symbol_bare_os_escape: BTreeSet<String>,
     module_escaped_dyn_reflect: bool,
     symbol_escaped_dyn_reflect: BTreeSet<String>,
+    top_level_escaped_dyn_reflect: bool,
+    fn_escaped_dyn_reflect: BTreeSet<String>,
     /// Function/symbol names visible in the current scope that return a dynamic reflective lookup.
     reflective_returning_fns: BTreeSet<String>,
     /// Top-level/class-method symbol names exported as returning a dynamic reflective lookup.
@@ -6962,7 +7434,60 @@ impl ExtractCtx<'_> {
         // Class-level statements, method decorators, and method headers execute eagerly when the
         // module is imported (`is_local = false`, `current_enclosing_symbol = None`). Only method
         // bodies execute lazily under `Some(c.name)`.
+        let method_names: BTreeSet<&str> = c
+            .body
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::FunctionDef(m) => Some(m.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let has_special_class_hook = method_names.iter().any(|m| {
+            matches!(
+                *m,
+                "__init_subclass__" | "__mro_entries__" | "__new__" | "__set_name__"
+            )
+        });
+        let bases_are_plain = c.bases().iter().all(|base| {
+            let Expr::Name(n) = base else {
+                return false;
+            };
+            let id = n.id.as_str();
+            if self.nested_rebindings.contains(id) || self.namespace_bindings.contains("*") {
+                return false;
+            }
+            if self.plain_top_classes.contains(id) {
+                return true;
+            }
+            matches!(
+                id,
+                "object"
+                    | "Exception"
+                    | "BaseException"
+                    | "dict"
+                    | "list"
+                    | "set"
+                    | "tuple"
+                    | "str"
+                    | "int"
+                    | "float"
+                    | "bytes"
+                    | "bool"
+            ) && !self.top_level_bound_names.contains(id)
+                && !self.namespace_bindings.contains(id)
+        });
+        let class_is_eager = !c.decorator_list.is_empty()
+            || !c.keywords().is_empty()
+            || !bases_are_plain
+            || !c
+                .body
+                .iter()
+                .all(|s| class_non_def_stmt_is_pure_lazy(s, &method_names));
         let prev_in_class_body = std::mem::replace(&mut self.in_class_body, true);
+        let prev_class_depth = self.class_nesting_depth;
+        self.class_nesting_depth += 1;
+        let prev_class_is_eager =
+            std::mem::replace(&mut self.current_class_is_eager, class_is_eager);
         let prev_class_shared_hook =
             std::mem::replace(&mut self.current_class_has_shared_hook, false);
         let prev_mod_aliases = self.loader_module_aliases.clone();
@@ -7003,7 +7528,17 @@ impl ExtractCtx<'_> {
             &mut self.current_class_has_shared_hook,
             prev_class_shared_hook,
         );
+        self.current_class_is_eager = prev_class_is_eager;
+        self.class_nesting_depth = prev_class_depth;
         self.in_class_body = prev_in_class_body;
+        if !class_is_eager
+            && !has_special_class_hook
+            && !self.redefined_top_names.contains(c.name.as_str())
+            && !self.nested_rebindings.contains(c.name.as_str())
+            && !self.namespace_bindings.contains("*")
+        {
+            self.plain_top_classes.insert(c.name.to_string());
+        }
         self.module_taint_reasons.extend(class_eager_taints);
         self.classes.push(ClassHierarchyInfo {
             name: c.name.to_string(),
@@ -7159,6 +7694,36 @@ impl ExtractCtx<'_> {
             &mut self.current_fixture_params_out,
             is_test_or_fixture.then(Vec::new),
         );
+        let snapshot_fn_body = prev_enclosing.is_none() && self.class_nesting_depth <= 1;
+        let lazy_fn_body = snapshot_fn_body
+            && (class_name.is_none() || !self.current_class_is_eager)
+            && decorators.iter().all(|d| {
+                is_verified_lazy_wrapper_decorator(
+                    &d.expression,
+                    self.provenance,
+                    self.nested_rebindings,
+                )
+            })
+            && match class_name {
+                None => {
+                    !name.as_str().starts_with("pytest_")
+                        && !is_shared_module_hook_name(name.as_str())
+                }
+                Some(_) => !matches!(
+                    name.as_str(),
+                    "__init_subclass__" | "__set_name__" | "__new__" | "__mro_entries__"
+                ),
+            };
+        let saved_fn_qual = if snapshot_fn_body {
+            let qual = match class_name {
+                Some(cls) => format!("{cls}.{}", name.as_str()),
+                None => name.to_string(),
+            };
+            Some((self.current_fn_qualname.replace(qual.clone()), qual))
+        } else {
+            None
+        };
+        let saved_dyn_flags = snapshot_fn_body.then(|| self.take_dynamic_site_flags());
         for s in body {
             self.visit_stmt_deep(
                 s,
@@ -7169,6 +7734,12 @@ impl ExtractCtx<'_> {
                 Some(body_taint_sym.as_str()),
                 &mut body_taints,
             );
+        }
+        if let (Some(saved), Some((prev_q, qual))) = (saved_dyn_flags, saved_fn_qual) {
+            self.current_fn_qualname = prev_q;
+            let body_flags = self.take_dynamic_site_flags();
+            self.restore_dynamic_site_flags(saved);
+            self.record_fn_dynamic_site_flags(&qual, body_flags, lazy_fn_body);
         }
         if let Some(gfv_params) =
             std::mem::replace(&mut self.current_fixture_params_out, prev_gfv_out)
@@ -7648,6 +8219,36 @@ impl ExtractCtx<'_> {
                         cond_fixture_meta.is_some().then(Vec::new),
                     );
                     let mut lazy_taints = default_escape_taints;
+                    let fn_body_qual = if prev_enclosing.is_none() && self.class_nesting_depth <= 1
+                    {
+                        if self.in_class_body {
+                            body_target_symbol.map(|cls| format!("{cls}.{}", f.name.as_str()))
+                        } else {
+                            Some(f.name.to_string())
+                        }
+                    } else {
+                        None
+                    };
+                    let is_static_lazy_method = fn_body_qual.is_some()
+                        && self.in_class_body
+                        && !self.current_class_is_eager
+                        && !matches!(
+                            f.name.as_str(),
+                            "__init_subclass__" | "__set_name__" | "__new__" | "__mro_entries__"
+                        )
+                        && f.decorator_list.iter().all(|d| {
+                            is_verified_lazy_wrapper_decorator(
+                                &d.expression,
+                                self.provenance,
+                                self.nested_rebindings,
+                            )
+                        });
+                    let prev_fn_qual = fn_body_qual
+                        .as_ref()
+                        .map(|q| self.current_fn_qualname.replace(q.clone()));
+                    let saved_dyn_flags = fn_body_qual
+                        .as_ref()
+                        .map(|_| self.take_dynamic_site_flags());
                     for s in &f.body {
                         self.visit_stmt_deep(
                             s,
@@ -7658,6 +8259,14 @@ impl ExtractCtx<'_> {
                             fn_enclosing,
                             &mut lazy_taints,
                         );
+                    }
+                    if let Some(prev_q) = prev_fn_qual {
+                        self.current_fn_qualname = prev_q;
+                    }
+                    if let (Some(saved), Some(qual)) = (saved_dyn_flags, fn_body_qual) {
+                        let body_flags = self.take_dynamic_site_flags();
+                        self.restore_dynamic_site_flags(saved);
+                        self.record_fn_dynamic_site_flags(&qual, body_flags, is_static_lazy_method);
                     }
                     let cond_gfv_params =
                         std::mem::replace(&mut self.current_fixture_params_out, prev_gfv_out);
@@ -7805,6 +8414,9 @@ impl ExtractCtx<'_> {
                     Some(body_target_symbol.unwrap_or(c.name.as_str()))
                 };
                 let prev_in_class_body = std::mem::replace(&mut self.in_class_body, true);
+                let prev_class_depth = self.class_nesting_depth;
+                self.class_nesting_depth += 1;
+                let prev_class_is_eager = std::mem::replace(&mut self.current_class_is_eager, true);
                 let prev_class_shared_hook =
                     std::mem::replace(&mut self.current_class_has_shared_hook, false);
                 let prev_mod_aliases = self.loader_module_aliases.clone();
@@ -7825,6 +8437,8 @@ impl ExtractCtx<'_> {
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
                 self.current_class_has_shared_hook = prev_class_shared_hook;
+                self.current_class_is_eager = prev_class_is_eager;
+                self.class_nesting_depth = prev_class_depth;
                 self.in_class_body = prev_in_class_body;
             }
             Stmt::Return(r) => {
@@ -8063,6 +8677,17 @@ impl ExtractCtx<'_> {
                         let mut ignored_main_taints = Vec::new();
                         let saved_dyn_exec = self.uses_dynamic_file_exec;
                         let saved_asset_io = self.uses_unresolvable_asset_io;
+                        let saved_audited_io = self.uses_unresolvable_audited_asset_io;
+                        let saved_existence_io = self.uses_unresolvable_existence_asset_io;
+                        let saved_lexical_io = self.uses_unresolvable_lexical_asset_io;
+                        let saved_any_dyn = self.any_dynamic_flags;
+                        let saved_non_lazy_dyn = self.non_lazy_fn_dynamic_flags;
+                        let saved_fn_dyn_sites = self.fn_dynamic_sites.clone();
+                        let saved_sym_dyn_imp = self.symbol_dynamic_import.clone();
+                        let saved_sym_dyn_exec = self.symbol_dynamic_file_exec.clone();
+                        let saved_sym_content_io = self.symbol_content_asset_io.clone();
+                        let saved_sym_audited_io = self.symbol_audited_asset_io.clone();
+                        let saved_sym_existence_io = self.symbol_existence_asset_io.clone();
                         let saved_dyn_import = self.uses_unresolvable_dynamic_import;
                         let saved_dyn_reasons = self.dynamic_import_reasons.clone();
                         let saved_unresolved_ns = self.uses_unresolved_namespace;
@@ -8077,6 +8702,8 @@ impl ExtractCtx<'_> {
                         let saved_sym_bare_os = self.symbol_bare_os_escape.clone();
                         let saved_mod_esc_dyn = self.module_escaped_dyn_reflect;
                         let saved_sym_esc_dyn = self.symbol_escaped_dyn_reflect.clone();
+                        let saved_top_esc_dyn = self.top_level_escaped_dyn_reflect;
+                        let saved_fn_esc_dyn = self.fn_escaped_dyn_reflect.clone();
                         let saved_invoked_ret_len = self.invoked_return_callees.len();
                         let saved_fixtures_len = self.fixtures.len();
                         let saved_hook_symbols = self.hook_symbols.clone();
@@ -8095,6 +8722,17 @@ impl ExtractCtx<'_> {
                         }
                         self.uses_dynamic_file_exec = saved_dyn_exec;
                         self.uses_unresolvable_asset_io = saved_asset_io;
+                        self.uses_unresolvable_audited_asset_io = saved_audited_io;
+                        self.uses_unresolvable_existence_asset_io = saved_existence_io;
+                        self.uses_unresolvable_lexical_asset_io = saved_lexical_io;
+                        self.any_dynamic_flags = saved_any_dyn;
+                        self.non_lazy_fn_dynamic_flags = saved_non_lazy_dyn;
+                        self.fn_dynamic_sites = saved_fn_dyn_sites;
+                        self.symbol_dynamic_import = saved_sym_dyn_imp;
+                        self.symbol_dynamic_file_exec = saved_sym_dyn_exec;
+                        self.symbol_content_asset_io = saved_sym_content_io;
+                        self.symbol_audited_asset_io = saved_sym_audited_io;
+                        self.symbol_existence_asset_io = saved_sym_existence_io;
                         self.uses_unresolvable_dynamic_import = saved_dyn_import;
                         self.dynamic_import_reasons = saved_dyn_reasons;
                         self.uses_unresolved_namespace = saved_unresolved_ns;
@@ -8109,6 +8747,8 @@ impl ExtractCtx<'_> {
                         self.symbol_bare_os_escape = saved_sym_bare_os;
                         self.module_escaped_dyn_reflect = saved_mod_esc_dyn;
                         self.symbol_escaped_dyn_reflect = saved_sym_esc_dyn;
+                        self.top_level_escaped_dyn_reflect = saved_top_esc_dyn;
+                        self.fn_escaped_dyn_reflect = saved_fn_esc_dyn;
                         self.invoked_return_callees.truncate(saved_invoked_ret_len);
                         self.fixtures.truncate(saved_fixtures_len);
                         self.hook_symbols = saved_hook_symbols;
@@ -8428,14 +9068,20 @@ impl ExtractCtx<'_> {
                     match b.as_str() {
                         "builtins.eval" => {
                             self.uses_dynamic_file_exec = true;
+                            self.dynamic_import_reasons
+                                .insert("namespace.builtins.eval".to_owned());
                             self.push_taint_unique(taints, "call:reflect.eval".to_owned());
                         }
                         "builtins.exec" => {
                             self.uses_dynamic_file_exec = true;
+                            self.dynamic_import_reasons
+                                .insert("namespace.builtins.exec".to_owned());
                             self.push_taint_unique(taints, "call:reflect.exec".to_owned());
                         }
                         "builtins.compile" => {
                             self.uses_dynamic_file_exec = true;
+                            self.dynamic_import_reasons
+                                .insert("namespace.builtins.compile".to_owned());
                             self.push_taint_unique(taints, "call:reflect.compile".to_owned());
                         }
                         _ => {}
@@ -10179,7 +10825,11 @@ impl ExtractCtx<'_> {
                                 || is_io_esc_attr
                                 || is_escapable_dynamic_exec_callee(&cand)
                             {
-                                self.uses_unresolvable_asset_io = true;
+                                if !is_io_esc_mod && is_audited_ctypes_loader_callee(&cand) {
+                                    self.uses_unresolvable_audited_asset_io = true;
+                                } else {
+                                    self.uses_unresolvable_asset_io = true;
+                                }
                                 self.dynamic_import_reasons
                                     .insert(format!("reflected_io:escape({cand})"));
                             }
@@ -10668,7 +11318,15 @@ impl ExtractCtx<'_> {
                 let (matched, all_lit) =
                     extract_io_call_asset_paths_status(cand, call, None, &mut self.asset_path_refs);
                 if !matched || !all_lit {
-                    self.uses_unresolvable_asset_io = true;
+                    if is_lexical_only_fs_callee(cand) {
+                        self.uses_unresolvable_lexical_asset_io = true;
+                    } else if matches!(attr, "glob" | "iglob") {
+                        self.uses_unresolvable_audited_asset_io = true;
+                    } else if is_existence_or_kind_only_fs_attr(attr) {
+                        self.uses_unresolvable_existence_asset_io = true;
+                    } else {
+                        self.uses_unresolvable_asset_io = true;
+                    }
                     self.dynamic_import_reasons
                         .insert(format!("reflected_io:direct.{cand}(<dynamic>)"));
                     // Direct `glob.glob`/`glob.iglob` are subscribed in both PEP 578 tracers
@@ -10818,7 +11476,11 @@ impl ExtractCtx<'_> {
             }
         }
         if !resolved {
-            self.uses_unresolvable_asset_io = true;
+            if is_existence_or_kind_only_fs_attr(attr) {
+                self.uses_unresolvable_existence_asset_io = true;
+            } else {
+                self.uses_unresolvable_asset_io = true;
+            }
             self.dynamic_import_reasons
                 .insert(format!("reflected_io:direct_attr.{attr}(<dynamic>)"));
             self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
@@ -11990,6 +12652,11 @@ impl ExtractCtx<'_> {
         } else {
             self.module_escaped_dyn_reflect = true;
         }
+        if let Some(ref qual) = self.current_fn_qualname {
+            self.fn_escaped_dyn_reflect.insert(qual.clone());
+        } else {
+            self.top_level_escaped_dyn_reflect = true;
+        }
     }
 
     fn is_io_or_path_receiver_expr(&self, expr: &Expr) -> bool {
@@ -12715,6 +13382,60 @@ impl ExtractCtx<'_> {
         }
     }
 
+    fn take_dynamic_site_flags(&mut self) -> DynamicSiteFlags {
+        DynamicSiteFlags {
+            dyn_import: std::mem::take(&mut self.uses_unresolvable_dynamic_import),
+            dyn_exec: std::mem::take(&mut self.uses_dynamic_file_exec),
+            content_io: std::mem::take(&mut self.uses_unresolvable_asset_io),
+            audited_io: std::mem::take(&mut self.uses_unresolvable_audited_asset_io),
+            existence_io: std::mem::take(&mut self.uses_unresolvable_existence_asset_io),
+        }
+    }
+
+    fn restore_dynamic_site_flags(&mut self, saved: DynamicSiteFlags) {
+        self.uses_unresolvable_dynamic_import = saved.dyn_import;
+        self.uses_dynamic_file_exec = saved.dyn_exec;
+        self.uses_unresolvable_asset_io = saved.content_io;
+        self.uses_unresolvable_audited_asset_io = saved.audited_io;
+        self.uses_unresolvable_existence_asset_io = saved.existence_io;
+    }
+
+    fn record_fn_dynamic_site_flags(
+        &mut self,
+        qual: &str,
+        body: DynamicSiteFlags,
+        is_static_lazy: bool,
+    ) {
+        let bm = body.to_mask();
+        if bm == 0 {
+            return;
+        }
+        self.any_dynamic_flags.or_assign(body);
+        self.fn_dynamic_sites
+            .entry(qual.to_owned())
+            .and_modify(|m| *m |= bm)
+            .or_insert(bm);
+        if is_static_lazy {
+            if body.dyn_import {
+                self.symbol_dynamic_import.insert(qual.to_owned());
+            }
+            if body.dyn_exec {
+                self.symbol_dynamic_file_exec.insert(qual.to_owned());
+            }
+            if body.content_io {
+                self.symbol_content_asset_io.insert(qual.to_owned());
+            }
+            if body.audited_io {
+                self.symbol_audited_asset_io.insert(qual.to_owned());
+            }
+            if body.existence_io {
+                self.symbol_existence_asset_io.insert(qual.to_owned());
+            }
+        } else {
+            self.non_lazy_fn_dynamic_flags.or_assign(body);
+        }
+    }
+
     fn record_current_reflect_span(&mut self) {
         let Some(sym) = self.current_enclosing_symbol.clone() else {
             return;
@@ -13229,12 +13950,12 @@ impl ExtractCtx<'_> {
                 self.uses_migration_executor = true;
                 self.uses_django_db_module = true;
             }
-            if m == "subprocess"
-                || m.starts_with("subprocess.")
-                || m == "runpy"
-                || m.starts_with("runpy.")
-            {
+            if m == "subprocess" || m.starts_with("subprocess.") {
                 self.uses_dynamic_file_exec = true;
+            } else if m == "runpy" || m.starts_with("runpy.") {
+                self.uses_dynamic_file_exec = true;
+                self.dynamic_import_reasons
+                    .insert("import:runpy".to_owned());
             }
         };
         if let Some(m) = module {

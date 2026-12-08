@@ -547,7 +547,7 @@ pub fn git_changed_specs_with_base_signals(
             "-c",
             "core.quotepath=false",
             "diff",
-            "--name-status",
+            "--raw",
             "--relative",
             &resolved_base,
         ])
@@ -555,10 +555,12 @@ pub fn git_changed_specs_with_base_signals(
         .with_context(|| format!("failed to run git diff against {resolved_base}"))?;
     if !diff_out.status.success() {
         anyhow::bail!(
-            "git diff --name-status {resolved_base} failed: {}",
+            "git diff --raw {resolved_base} failed: {}",
             String::from_utf8_lossy(&diff_out.stderr)
         );
     }
+
+    let staged_mode_changed = git_staged_mode_changed_paths(repo_root, &resolved_base, &[]);
 
     let untracked_out = Command::new("git")
         .arg("-C")
@@ -576,17 +578,15 @@ pub fn git_changed_specs_with_base_signals(
     let mut modified_paths: BTreeSet<String> = BTreeSet::new();
     let mut added_paths: BTreeSet<String> = BTreeSet::new();
     let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
+    let mut content_only_regular: BTreeSet<String> = BTreeSet::new();
     let mut submodule_base_indicated_django = false;
 
     for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
-        let mut parts = line.split('\t');
-        let Some(status) = parts.next() else {
+        let Some(entry) = parse_git_raw_diff_line(line) else {
             continue;
         };
-        let Some(p1) = parts.next() else {
-            continue;
-        };
-        let norm1 = normalize_rel_path(p1);
+        let status = entry.status.as_str();
+        let norm1 = normalize_rel_path(&entry.path1);
         if norm1.is_empty() {
             continue;
         }
@@ -597,8 +597,9 @@ pub fn git_changed_specs_with_base_signals(
                 deleted_paths.insert(norm1);
             }
         } else if status.starts_with('R') {
-            let norm2_opt = parts
-                .next()
+            let norm2_opt = entry
+                .path2
+                .as_deref()
                 .map(normalize_rel_path)
                 .filter(|s| !s.is_empty());
             let is_case_only_rename = norm2_opt
@@ -613,7 +614,7 @@ pub fn git_changed_specs_with_base_signals(
                 added_paths.insert(norm2);
             }
         } else if status.starts_with('C') {
-            if let Some(p2) = parts.next() {
+            if let Some(p2) = entry.path2.as_deref() {
                 let norm2 = normalize_rel_path(p2);
                 if !norm2.is_empty() {
                     added_paths.insert(norm2);
@@ -644,6 +645,15 @@ pub fn git_changed_specs_with_base_signals(
                 deleted_paths.extend(sub_diff.deleted);
             }
         } else {
+            if is_regular_same_mode_edit(&entry)
+                && staged_mode_changed
+                    .as_ref()
+                    .is_some_and(|bad| !bad.contains(&norm1))
+                && std::fs::symlink_metadata(repo_root.join(&norm1))
+                    .is_ok_and(|m| m.file_type().is_file())
+            {
+                content_only_regular.insert(norm1.clone());
+            }
             modified_paths.insert(norm1);
         }
     }
@@ -775,9 +785,17 @@ pub fn git_changed_specs_with_base_signals(
     for path in deleted_only {
         specs.push(ChangedFileSpec::deleted(path));
     }
-    specs.extend(diff_results.into_iter().map(|(spec, _)| spec));
+    specs.extend(diff_results.into_iter().map(|(spec, _)| {
+        let is_cor = content_only_regular.contains(&spec.path)
+            && !added_paths.contains(&spec.path)
+            && !deleted_paths.contains(&spec.path);
+        spec.with_content_only_regular_edit(is_cor)
+    }));
     for path in direct_all {
-        specs.push(ChangedFileSpec::all(path));
+        let is_cor = content_only_regular.contains(&path)
+            && !added_paths.contains(&path)
+            && !deleted_paths.contains(&path);
+        specs.push(ChangedFileSpec::all(path).with_content_only_regular_edit(is_cor));
     }
     specs.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(GitChangedSpecsWithBase {
@@ -822,7 +840,8 @@ pub fn replay_git_history(
         let Some((sha, subject)) = line.split_once('\t') else {
             continue;
         };
-        let (changed_files, added_files, deleted_files) = git_commit_files(repo_root, sha)?;
+        let (changed_files, added_files, deleted_files, content_only_regular) =
+            git_commit_files(repo_root, sha)?;
         if changed_files.is_empty() {
             continue;
         }
@@ -903,15 +922,18 @@ pub fn replay_git_history(
         let mut specs = Vec::with_capacity(changed_files.len());
         let mut comment_only = Vec::new();
         for (idx, f) in changed_files.iter().enumerate() {
+            let is_cor = content_only_regular.contains(f)
+                && !added_files.contains(f)
+                && !deleted_files.contains(f);
             if let Some((spec, is_comment_only)) = diff_map.remove(&idx) {
                 if is_comment_only {
                     comment_only.push(f.clone());
                 }
-                specs.push(spec);
+                specs.push(spec.with_content_only_regular_edit(is_cor));
             } else if deleted_files.contains(f) && !added_files.contains(f) {
                 specs.push(ChangedFileSpec::deleted(f.clone()));
             } else {
-                specs.push(ChangedFileSpec::all(f.clone()));
+                specs.push(ChangedFileSpec::all(f.clone()).with_content_only_regular_edit(is_cor));
             }
         }
 
@@ -1302,10 +1324,230 @@ fn git_repo_prefix_via_rev_parse(repo_root: &Path) -> String {
     normalize_rel_path(&raw)
 }
 
-fn git_commit_files(
+struct RawGitDiffEntry {
+    old_mode: String,
+    new_mode: String,
+    status: String,
+    path1: String,
+    path2: Option<String>,
+}
+
+fn is_regular_file_git_mode(mode: &str) -> bool {
+    matches!(mode, "100644" | "100755")
+}
+
+fn is_regular_same_mode_edit(entry: &RawGitDiffEntry) -> bool {
+    entry.status == "M"
+        && entry.old_mode == entry.new_mode
+        && is_regular_file_git_mode(&entry.old_mode)
+}
+
+/// Parse one line of `git diff --raw` / `git diff-tree --raw`:
+/// `:<old_mode> <new_mode> <old_oid> <new_oid> <status>\t<path1>[\t<path2>]`.
+fn parse_git_raw_diff_line(line: &str) -> Option<RawGitDiffEntry> {
+    let body = line.strip_prefix(':')?;
+    let (meta, paths_part) = body.split_once('\t')?;
+    let mut meta_parts = meta.split_whitespace();
+    let old_mode = meta_parts.next()?.to_owned();
+    let new_mode = meta_parts.next()?.to_owned();
+    let _old_oid = meta_parts.next()?;
+    let _new_oid = meta_parts.next()?;
+    let status = meta_parts.next()?.to_owned();
+    let mut path_parts = paths_part.split('\t');
+    let path1 = path_parts.next()?.to_owned();
+    let path2 = path_parts.next().map(ToOwned::to_owned);
+    Some(RawGitDiffEntry {
+        old_mode,
+        new_mode,
+        status,
+        path1,
+        path2,
+    })
+}
+
+fn git_staged_mode_changed_paths(
     repo_root: &Path,
-    sha: &str,
-) -> Result<(Vec<String>, BTreeSet<String>, BTreeSet<String>)> {
+    base_ref: &str,
+    paths: &[String],
+) -> Option<BTreeSet<String>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_root).args([
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--cached",
+        "--raw",
+        "--relative",
+        base_ref,
+    ]);
+    if !paths.is_empty() {
+        cmd.arg("--").args(paths);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut bad = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(entry) = parse_git_raw_diff_line(line)
+            && !is_regular_same_mode_edit(&entry)
+        {
+            let p1 = normalize_rel_path(&entry.path1);
+            if !p1.is_empty() {
+                bad.insert(p1);
+            }
+            if let Some(p2) = entry.path2.as_deref() {
+                let n2 = normalize_rel_path(p2);
+                if !n2.is_empty() {
+                    bad.insert(n2);
+                }
+            }
+        }
+    }
+    Some(bad)
+}
+
+/// Return the subset of `paths` proven by Git to be in-place content-only edits to existing
+/// regular non-symlink files (`100644`/`100755` with identical mode before and after).
+///
+/// - When `base_ref` is `Some(base)`: checks `git diff --raw --relative <base> -- <paths>`; paths
+///   unmodified vs `<base>` are also accepted only when `git ls-tree <base>` proves regular mode
+///   `100644`/`100755` and the working-tree entry is a regular file (never symlink/dir).
+/// - When `base_ref` is `None`: accepts ONLY paths that are actively modified (`M`) in the working
+///   tree vs `HEAD` with identical `100644`/`100755` mode and regular `symlink_metadata` (clean
+///   paths without `--base` stay fail-closed `false` so newly committed files passed via
+///   `--changed` cannot bypass existence/kind probes).
+#[must_use]
+pub fn git_content_only_regular_paths(
+    repo_root: &Path,
+    base_ref: Option<&str>,
+    paths: &[String],
+) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    if paths.is_empty() {
+        return result;
+    }
+    let (resolved_base, allow_clean_at_base) = match base_ref {
+        Some(base) => match resolve_git_base_ref(repo_root, base) {
+            Ok(r) => (r, true),
+            Err(_) => return result,
+        },
+        None => ("HEAD".to_owned(), false),
+    };
+    let diff_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--raw",
+            "--relative",
+            &resolved_base,
+            "--",
+        ])
+        .args(paths)
+        .output();
+    let Ok(diff_out) = diff_out else {
+        return result;
+    };
+    if !diff_out.status.success() {
+        return result;
+    }
+    let Some(staged_bad) = git_staged_mode_changed_paths(repo_root, &resolved_base, paths) else {
+        return result;
+    };
+    let mut seen_in_diff: BTreeSet<String> = BTreeSet::new();
+    for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
+        let Some(entry) = parse_git_raw_diff_line(line) else {
+            continue;
+        };
+        let norm1 = normalize_rel_path(&entry.path1);
+        if !norm1.is_empty() {
+            seen_in_diff.insert(norm1.clone());
+        }
+        if let Some(p2) = entry.path2.as_deref() {
+            let n2 = normalize_rel_path(p2);
+            if !n2.is_empty() {
+                seen_in_diff.insert(n2);
+            }
+        }
+        if !norm1.is_empty()
+            && is_regular_same_mode_edit(&entry)
+            && !staged_bad.contains(&norm1)
+            && std::fs::symlink_metadata(repo_root.join(&norm1))
+                .is_ok_and(|m| m.file_type().is_file())
+        {
+            result.insert(norm1);
+        }
+    }
+    if allow_clean_at_base {
+        let clean_paths: Vec<String> = paths
+            .iter()
+            .map(|p| normalize_rel_path(p))
+            .filter(|p| {
+                !p.is_empty()
+                    && !seen_in_diff.contains(p)
+                    && !staged_bad.contains(p)
+                    && std::fs::symlink_metadata(repo_root.join(p))
+                        .is_ok_and(|m| m.file_type().is_file())
+            })
+            .collect();
+        if !clean_paths.is_empty() {
+            let clean_set: BTreeSet<&str> = clean_paths.iter().map(String::as_str).collect();
+            let git_prefix = git_repo_prefix(repo_root);
+            let ls_out = Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args([
+                    "-c",
+                    "core.quotepath=false",
+                    "ls-tree",
+                    "--full-name",
+                    &resolved_base,
+                    "--",
+                ])
+                .args(&clean_paths)
+                .output();
+            if let Ok(ls_out) = ls_out
+                && ls_out.status.success()
+            {
+                for line in String::from_utf8_lossy(&ls_out.stdout).lines() {
+                    let Some((meta, raw_path)) = line.split_once('\t') else {
+                        continue;
+                    };
+                    let mut mp = meta.split_whitespace();
+                    let (Some(mode), Some(kind)) = (mp.next(), mp.next()) else {
+                        continue;
+                    };
+                    if kind == "blob" && is_regular_file_git_mode(mode) {
+                        let norm = normalize_rel_path(raw_path);
+                        let Some(rel) = norm.strip_prefix(&git_prefix) else {
+                            continue;
+                        };
+                        if !rel.is_empty()
+                            && clean_set.contains(rel)
+                            && !seen_in_diff.contains(rel)
+                            && !staged_bad.contains(rel)
+                        {
+                            result.insert(rel.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+type GitCommitFileSets = (
+    Vec<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+);
+
+fn git_commit_files(repo_root: &Path, sha: &str) -> Result<GitCommitFileSets> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -1314,7 +1556,7 @@ fn git_commit_files(
             "core.quotepath=false",
             "diff-tree",
             "--no-commit-id",
-            "--name-status",
+            "--raw",
             "--relative",
             "--root",
             "-r",
@@ -1326,15 +1568,13 @@ fn git_commit_files(
     let mut changed = Vec::new();
     let mut added = BTreeSet::new();
     let mut deleted = BTreeSet::new();
+    let mut content_only_regular = BTreeSet::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let mut parts = line.split('\t');
-        let Some(status) = parts.next() else {
+        let Some(entry) = parse_git_raw_diff_line(line) else {
             continue;
         };
-        let Some(path1) = parts.next() else {
-            continue;
-        };
-        let p = normalize_rel_path(path1);
+        let status = entry.status.as_str();
+        let p = normalize_rel_path(&entry.path1);
         if p.is_empty() {
             continue;
         }
@@ -1347,7 +1587,7 @@ fn git_commit_files(
         } else if status.starts_with('R') {
             deleted.insert(p.clone());
             changed.push(p);
-            if let Some(path2) = parts.next() {
+            if let Some(path2) = entry.path2.as_deref() {
                 let p2 = normalize_rel_path(path2);
                 if !p2.is_empty() {
                     added.insert(p2.clone());
@@ -1355,7 +1595,7 @@ fn git_commit_files(
                 }
             }
         } else if status.starts_with('C') {
-            if let Some(path2) = parts.next() {
+            if let Some(path2) = entry.path2.as_deref() {
                 let p2 = normalize_rel_path(path2);
                 if !p2.is_empty() {
                     added.insert(p2.clone());
@@ -1366,12 +1606,15 @@ fn git_commit_files(
                 changed.push(p);
             }
         } else {
+            if is_regular_same_mode_edit(&entry) {
+                content_only_regular.insert(p.clone());
+            }
             changed.push(p);
         }
     }
     changed.sort();
     changed.dedup();
-    Ok((changed, added, deleted))
+    Ok((changed, added, deleted, content_only_regular))
 }
 
 /// Parse a `git cat-file --batch` header line `<oid> <type> <size>` (returning `None` for
@@ -1771,5 +2014,72 @@ fn collect_dirty_submodule_paths(
         deleted,
         exact_diff_ok: diff_ok,
         base_indicated_django,
+    }
+}
+
+#[cfg(all(test, feature = "process"))]
+mod staged_mode_tests {
+    use super::git_staged_mode_changed_paths;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn git_staged_mode_changed_paths_fails_closed_on_error() {
+        let base = std::env::temp_dir().join(format!(
+            "pyrn_staged_mode_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let non_git = base.join("not_a_repo");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&non_git).expect("create non_git dir");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        let _guard = TempDirGuard(base);
+
+        let paths = vec!["a.txt".to_string()];
+        assert!(
+            git_staged_mode_changed_paths(&non_git, "HEAD", &paths).is_none(),
+            "non-git directory must fail closed with None"
+        );
+
+        let init = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "--quiet"])
+            .output()
+            .expect("spawn git init");
+        assert!(init.status.success(), "git init failed");
+
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["commit", "--allow-empty", "--quiet", "-m", "init"])
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git commit");
+        assert!(commit.status.success(), "git commit failed");
+
+        assert_eq!(
+            git_staged_mode_changed_paths(&repo, "HEAD", &paths),
+            Some(std::collections::BTreeSet::new()),
+            "valid base ref with no staged mode change must return Some(empty)"
+        );
+        assert!(
+            git_staged_mode_changed_paths(&repo, "nonexistent-ref-0000000", &paths).is_none(),
+            "invalid base ref must fail closed with None"
+        );
     }
 }

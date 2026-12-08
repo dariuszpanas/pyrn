@@ -67,6 +67,6 @@ pub use cache::{CacheStats, CachedEmptyCollectionEntry, CachedTestEntry, CasTest
 #[cfg(feature = "process")]
 pub use git_replay::{
     AUTHORITATIVE_CONFIG_PATHS, CommitReplayRow, GitBaseConfigSnapshot, ReplaySummary,
-    git_changed_specs_against_base, git_common_dir, git_shared_repo_identity,
-    load_git_base_config_snapshot, replay_git_history,
+    git_changed_specs_against_base, git_common_dir, git_content_only_regular_paths,
+    git_shared_repo_identity, load_git_base_config_snapshot, replay_git_history,
 };
