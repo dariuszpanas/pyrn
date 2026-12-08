@@ -74,7 +74,8 @@ async fn checkout_local_cache_reuses_passes_and_invalidates_changed_dependencies
         return;
     }
 
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = std::env::current_dir().expect("test cwd");
+    let tmp = tempfile::tempdir_in(&cwd).expect("tempdir in caller cwd");
     let repo = tmp.path().join("repo");
     write_text(
         &repo.join("pyproject.toml"),
@@ -103,7 +104,11 @@ def test_depends_on_app():
             role: SlotRole::Verify,
             tier: ConfidenceTier::StrictImpacted,
             trace_granularity: "symbol".to_owned(),
-            cache_dir: Some(repo.join(".pyrn-cache")),
+            cache_dir: Some(
+                repo.strip_prefix(&cwd)
+                    .expect("repo under the caller cwd")
+                    .join(".pyrn-cache"),
+            ),
             ..RunConfig::default()
         },
         cache: true,

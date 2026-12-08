@@ -2105,7 +2105,12 @@ impl CacheLayout {
         migrations_hash: &str,
     ) -> Result<Self> {
         let (base, is_default_base) = match cache_base {
-            Some(p) => (p.to_path_buf(), false),
+            // Workers run from the checkout, which may differ from the caller's cwd.
+            Some(p) => (
+                std::path::absolute(p)
+                    .with_context(|| format!("resolve cache directory {}", p.display()))?,
+                false,
+            ),
             None => (default_cache_root(), true),
         };
 
