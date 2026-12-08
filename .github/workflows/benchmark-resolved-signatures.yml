@@ -1,0 +1,72 @@
+name: Benchmark resolved FastAPI signatures
+
+on:
+  push:
+    branches: [feat/bench-219-resolved-signatures]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pyrn-verified-fastapi-signatures
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Paired FastAPI Verify CAS runs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      BASELINE: 2659c70845929b25e11d8908a399efdf581dae87
+      CANDIDATE: b4794ebd61608dc6441aec446a2e69206bc3769a
+      WORKLOAD: 0124309edd2a59c8413716739e267c4f4e6e2d14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          python-version: "3.12.15"
+          version: "0.13.13"
+      - name: Build and record the compared binaries
+        run: |
+          set -euo pipefail
+          git diff --exit-code "$CANDIDATE" HEAD -- Cargo.toml Cargo.lock .cargo crates src pyproject.toml
+          mkdir -p "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/binaries" "$RUNNER_TEMP/benchmark-results"
+          git archive "$BASELINE" | tar -xf - -C "$RUNNER_TEMP/baseline"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/build-baseline" cargo build --release --locked \
+            --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" -p pyrn-cli
+          CARGO_TARGET_DIR="$RUNNER_TEMP/build-candidate" cargo build --release --locked -p pyrn-cli
+          cp "$RUNNER_TEMP/build-baseline/release/pyrn" "$RUNNER_TEMP/binaries/pyrn-baseline"
+          cp "$RUNNER_TEMP/build-candidate/release/pyrn" "$RUNNER_TEMP/binaries/pyrn-candidate"
+          sha256sum "$RUNNER_TEMP"/binaries/* > "$RUNNER_TEMP/benchmark-results/binaries.sha256"
+          test "$(cut -d ' ' -f 1 "$RUNNER_TEMP/benchmark-results/binaries.sha256" | sort -u | wc -l)" -eq 2
+          rustc -Vv > "$RUNNER_TEMP/benchmark-results/rustc.txt"
+          lscpu > "$RUNNER_TEMP/benchmark-results/host.txt"
+      - name: Install the pinned FastAPI workload
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/workload"
+          git init --quiet "$repo"
+          git -C "$repo" fetch --depth=1 https://github.com/fastapi/fastapi.git "$WORKLOAD"
+          git -C "$repo" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = "$WORKLOAD"
+          python="$(uv python find 3.12.15)"
+          export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/benchmark-python"
+          export UV_PYTHON_DOWNLOADS=never
+          uv sync --project "$repo" --frozen --python "$python" --no-dev --group tests --extra all
+          uv pip freeze --python "$UV_PROJECT_ENVIRONMENT/bin/python" \
+            > "$RUNNER_TEMP/benchmark-results/dependencies.txt"
+      - name: Measure cold and warm pairs with case parity
+        run: |
+          "$RUNNER_TEMP/benchmark-python/bin/python" scripts/benchmark_resolved_signatures.py \
+            "$RUNNER_TEMP/workload" "$RUNNER_TEMP/binaries" "$RUNNER_TEMP/benchmark-results"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: resolved-signature-fastapi
+          path: ${{ runner.temp }}/benchmark-results
+          if-no-files-found: error
+          retention-days: 30
