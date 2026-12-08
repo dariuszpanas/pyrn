@@ -5605,7 +5605,8 @@ def _logfire_completion_disabled(
     if "_arg2dest" in lookup_names and "_opt2dest" not in lookup_names:
         dest = getattr_static(config, "_arg2dest", None)
     elif "_arg2dest" not in lookup_names and "_opt2dest" in lookup_names:
-        dest = getattr_static(parser, "_opt2dest", None)
+        dest_owner = parser if "_parser" in lookup_names else config
+        dest = getattr_static(dest_owner, "_opt2dest", None)
     else:
         return False
     if type(dest) is not dict or any(type(key) is not str for key in dest):
