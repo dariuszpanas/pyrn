@@ -122,7 +122,7 @@ a test under verified PEP 669 + PEP 578 tracing with zero runtime taints (and no
 `dynamic:sys_monitoring_unavailable` / `dynamic:daemon_untraced_imports` gap), `unresolved_namespace:<path>`
 and PEP-578-audited static `call:*` taints (`subprocess.*`, `Popen`, `os.popen`,
 `create_subprocess_*`) are cleared before seeding so cold run #1 populates CAS and run #2 hits
-immediately while retaining full whole-module AST closure hashing. Unaudited process-spawning calls
+immediately while retaining full whole-module AST closure hashing. In addition, tests marked with `is_hypothesis_test` emit `dynamic:hypothesis` and are never cached (re-registering even a baseline pytest plugin during a run remains conservatively fail-closed via `dynamic_plugin_registered`). Unaudited process-spawning calls
 (`os.system`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `os.fork*`, `os.startfile`, `pty.spawn`,
 `_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`), computed/namespace
 reflection and first-class value escapes of process/FFI/network/meta (`builtins`, `importlib`,
