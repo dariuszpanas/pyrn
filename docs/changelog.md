@@ -93,6 +93,13 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   `pytest_configure` hooks from `autouse` `scope="module"` fixtures while keeping stateful Django
   `TestCase` / `TransactionTestCase` subclasses unsharded), and update `TimingHistory.file_ms` only
   on unfiltered whole-file runs (`#152`).
+- Keep Hypothesis tests out of result-cache seeding and reuse using pytest's collected marker
+  or callable metadata in both tracers (`#235`).
+- Recover cache eligibility for verified checkout-root normalization on POSIX CPython 3.12
+  without clearing the taint on unverified calls (`#236`).
+- Keep Verify CAS eligible when the installed Logfire completion hook is verified inactive under
+  `--no-logfire`. Rerun with cache exclusions removed if session completion becomes required
+  (`#237`).
 - Synchronize `docs/`, `examples/`, `CHANGELOG.md`, and `docs/changelog.md`, add `fetch-depth: 0`
   to GitHub Action TIA + CAS workflows, convert raw `[!NOTE]` markers to Zensical admonitions,
   expand `scripts/check_docs.py` to audit `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md` parity,
