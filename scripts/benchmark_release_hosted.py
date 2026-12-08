@@ -204,7 +204,7 @@ class Benchmark:
                 ("candidate", "after-2"),
                 ("baseline", "before-2"),
             ):
-                cache = self.repo / ".pyrn-cache" / label
+                cache = Path(".pyrn-cache") / label
                 for phase in ("cold", "warm"):
                     if not self.pyrn(
                         f"{label}-{phase}", version, cache, "--cache",
