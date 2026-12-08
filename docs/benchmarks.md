@@ -1,145 +1,105 @@
 # Benchmarks
 
-The historical execution, migration, and TIA measurements use an anonymized, real-world
-**12,001-test Django + Ray codebase** (`279` test files, `11,946` passed, `0` failed, `55` skipped)
-on a 16-physical-core / 32-logical-thread workstation with Python 3.12 and `pytest` 9.x.
+The 0.5.0 release candidate includes the changes through #238. The measurements use pinned
+public test suites on GitHub-hosted Ubuntu 24.04 with CPython 3.12.15. Each suite's comparison
+profiles share a runner, checkout, and Python environment. All parallel commands requested four
+workers.
+[Candidate source](https://github.com/dariuszpanas/pyrn/tree/5bde96cb8322a9782ce614019f879a2ef6b7098b)
 
-## Methodology and parity verification
+## django-ray execution
 
-- **Exact nodeid parity:** every full-suite `pyrn` run was cross-checked against serial vanilla
-  `pytest` to verify `12,001/12,001` identical collected test nodeids (`0` missing, `0` extra) and
-  identical pass/skip outcomes (`11,946` passed, `0` failed, `55` skipped).
-- **Anti-SMT automatic sizing (`-w auto`):** on the 16-core / 32-thread host, `pyrn` automatically
-  selected `workers_selected=16 [limit=physical_cpus]` rather than oversubscribing logical SMT
-  threads.
-- **Read-only historical TIA replay:** Git history recall and speedup were measured with
-  `pyrn replay-git --limit 30 --tier strict` over 30 consecutive non-merge commits, feeding only
-  non-test source diffs into TIA and measuring whether test files co-edited in the same commit were
-  selected.
+The benchmark uses the SQLite test lane at django-ray revision `d0719b0`. The lane excludes live
+clusters, real Ray, tooling, and PostgreSQL-only tests. All profiles matched the serial pytest
+node IDs and outcomes across 8,145 cases, with 8,123 passed and 22 skipped.
 
-## Full-suite execution (12,001 tests)
+Times are end-to-end command times, including collection. Both pyrn versions were built in
+release mode with the same Rust toolchain on the same 4-vCPU runner. Each cold pyrn run
+used a fresh state directory, with the two versions run in opposite order for the two
+comparisons. The pyrn profiles in this table have result caching and symbol tracing disabled.
+Version 0.4.0 reported four workers. The candidate reported five, including the additional
+dedicated serial worker for django-ray's configured serial markers.
 
-| Runner configuration | Wall time | Speedup vs serial | Speedup vs `xdist -n 16` | Observed metrics |
-| --- | ---: | ---: | ---: | --- |
-| Serial `pytest` | `342.19 s` | `1.00×` | — | Baseline (`12,001` nodeids) |
-| `pytest-xdist -n 16` | `77.87 s` | `4.39×` | `1.00×` | Redundant collection per worker; shared temp/DB fragility |
-| `pyrn run -w auto` (cold #1, empty cache) | `47.83 s` | `7.15×` | `1.63×` | `16` workers, `15` DB template hits, `0` restarts |
-| `pyrn run -w auto` (cold #2, warm templates & timings) | `38.27 s` | `8.94×` | `2.03×` | `sum_db_setup=0.05 s`, `26` DB template hits, `484 B` receipt |
-| `pyrn run --daemon -w auto` (warm #1) | `33.44 s` | `10.23×` | `2.33×` | `99.6%` worker efficiency, `0.09 s` tail skew |
-| `pyrn run --daemon -w auto` (warm #2, steady-state) | `29.50 s` | **`11.60×`** | **`2.64×`** | `99.1%` efficiency, `sum_db_setup=0.02 s`, `491 B` receipt |
+| Profile | Elapsed wall time |
+| --- | ---: |
+| Serial pytest 9.2.0 | 187.086 s |
+| pytest-xdist 3.8.0, four workers | 77.442 s |
+| pyrn 0.4.0 cold, two runs | 71.307 s, 65.032 s |
+| pyrn 0.5.0 candidate cold, two runs | 89.788 s, 86.128 s |
+| pyrn 0.5.0 candidate daemon, first request | 90.702 s |
+| pyrn 0.5.0 candidate daemon, repeated request | 91.632 s |
 
-In steady-state warm-daemon mode, LPT + heavy-file sharding and sticky work-stealing kept active
-worker utilization above `99%` with `0.09 s` tail skew across all 16 workers and zero worker
-restarts.
-
-## SQLite migration template cloning
-
-Database-heavy Django tests spend most of their serial runtime repeatedly applying migrations.
-`pyrn` clones BLAKE3-keyed migration templates for both `:memory:` (`sqlite3.backup()`) and fresh
-file-backed SQLite databases:
-
-| Workload | Serial `pytest` | `pyrn` | Speedup | Parity / notes |
-| --- | ---: | ---: | ---: | --- |
-| Migration-heavy 83-test unit suite (`31.21 s` DB setup) | `32.45 s` | **`1.65 s`–`1.76 s`** | **`18.4×`–`19.7×`** | `83/83` passed, `0.22 s` setup, `21` template hits |
-| Dedicated migration integration suites | — | Clean pass | — | `56/56` passed, `0` regressions |
-
-## Pure-Rust symbol-level TIA (30-commit Git replay)
-
-`pyrn-core` parses and hashes the entire 279-test-file repository in pure Rust (`ruff_python_parser`
-+ `rayon`) in **~130 ms** (`~104 ms` parse/hash + `~26 ms` dependency graph build).
-
-Across 30 real non-merge commits:
-
-| Metric | File-level baseline | Symbol-level TIA (`strict`) |
-| --- | ---: | ---: |
-| Co-change recall | `56/56` (`100.0%`) | **`56/56` (`100.0%`)** |
-| Mean test reduction | `56.4%` | **`59.4%`** |
-| Median node speedup | `7.6×` | **`8.0×`** |
-| Median duration-weighted wall speedup | — | **`4.60×`** |
-
-Symbol-level (`def`/`class`) pruning breaks hub-module fanout without losing recall—for example,
-narrowing impacted test files on hub-module commits from `234 → 166`, `232 → 105`, and `48 → 16`
-files while preserving `100%` co-change recall.
-
-## Unified `--tia --cache` incremental runs
-
-Combining symbol-level TIA with the role-segregated BLAKE3 SQLite WAL cache (`CasTestCache`):
-
-| Scenario | Cold impacted run | Cached run | Speedup vs `342.19 s` serial | Notes |
-| --- | ---: | ---: | ---: | --- |
-| Narrow module edit (`--tia --cache`) | `6.16 s` | **`1.51 s`** | **`226×`** | `90%` cache hit rate, `473 B` receipt, `0` cross-role bleed on `--role verify` |
-| Wide settings edit (`--tia --cache --daemon`) | `28.71 s` | **`11.02 s`** | **`31.1×`** | `92%` cache hit rate (`4,796` hits) |
-| 100% cache hit (`DJANGO_SETTINGS_MODULE` keyed) | — | **`0.24 s`** | — | `0` worker processes spawned (pure-static test files with 100% CAS hits) |
+The candidate's median cold time was **87.958 s**, 29.0% longer than 0.4.0's **68.170 s** and
+13.6% longer than the measured pytest-xdist run. The daemon took another 1.033 s to start, measured
+separately from its test requests. [Hosted django-ray comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48159544193/job/147808225610)
 
 ## Verify CAS on five public suites
 
-The runs used `pyrn` commit `a3012ea`, Python 3.12.15 on Ubuntu under WSL 2, and four workers.
-Each pair used `--role verify --tier strict --cache --trace-granularity symbol`. The cold run
-started with an empty pyrn cache, and the warm run reused that cache with the same sources, installed
-plugins, and settings. FastAPI's generated log and coverage shards were set aside after each run
-to keep those files from changing the next run's inputs. The django-ray run used its SQLite lane,
-excluding live cluster, real Ray, tooling, and PostgreSQL-only tests.
+These runs use `--role verify --tier strict --cache --trace-granularity symbol`. Each cold run
+starts with an empty result cache. The warm run repeats the command with the same cache and
+inputs. The FastAPI harness moves generated logs and coverage shards outside the checkout between
+runs to keep the input fingerprint steady.
 
-| Public suite (revision) | Cold test cases | Cold wall | Warm wall | Warm cache hits |
+Wall times and worker counts in this table come from the pyrn run reports. Cold counts are
+collected pytest cases. Warm cache hits count static test families. A family can cover multiple
+parametrized cases.
+
+| Suite | Workload revision | pytest | Workers reported | Cold cases | Cold wall | Warm wall | Warm cache hits |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Rich | `3a109ccd` | 9.2.0 | 4 | 981 | 5.150 s | 1.664 s | 637 |
+| Flask | `49943b5a` | 9.1.1 | 4 | 494 | 2.928 s | 1.827 s | 0 |
+| FastAPI | `0124309e` | 9.1.1 | 4 | 5,281 | 43.038 s | 62.043 s | 0 |
+| Pydantic | `37dc34b4` | 9.1.1 | 1 | 13,573 | 62.419 s | 60.594 s | 0 |
+| django-ray | `d0719b0` | 9.2.0 | 5 | 8,145 | 100.322 s | 99.163 s | 0 |
+
+The pinned Rich checkout has a test that edits the shared `box.ASCII` object. The unmodified cold
+run failed four later tests after that mutation. The measured retry kept all 981 cases and gave
+the mutating test its own copy of the box. The 637 warm hits covered 911 cases that passed in
+the cold run. The remaining 70 cases reran with the same outcomes.
+[Workload patch](https://github.com/dariuszpanas/pyrn/blob/fc82d0a4d888294ba6a1a853fcda5c7cf6adc450/scripts/benchmark-rich-isolation.patch)
+
+Flask reported dynamic pytest plugin registration. FastAPI, Pydantic, and django-ray required
+session finalization. Work to improve cache reuse remains open. [Issue #219](https://github.com/dariuszpanas/pyrn/issues/219)
+
+A separate FastAPI comparison used `--no-logfire -p no:inline_snapshot` with both binaries.
+The baseline before #238 recorded zero hits, and the candidate reused 23 test families covering
+44 passing cases. The other 5,237 cases reran with identical outcomes. The candidate's warm run
+took 51.378 s, compared with the baseline's 45.717 s.
+[Hosted FastAPI comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48161921626)
+
+## Performance trade-offs
+
+Runtime fingerprinting and dependency tracing let Verify CAS reuse passing results when their
+inputs match. Those checks add work when cached results are unavailable, and required session
+completion can prevent reuse.
+
+FastAPI and Pydantic also ran with both result caching and symbol tracing disabled. Both
+configurations used four workers for FastAPI and one for Pydantic. FastAPI matched case IDs and
+outcomes across the two configurations. Pydantic's outcome counts matched by base nodeid, and
+some parameter IDs contained process-local object addresses.
+
+| Suite | Plain first run | Plain repeat | Verify CAS cold | Verify CAS warm |
 | --- | ---: | ---: | ---: | ---: |
-| Rich (`3a109cc`) | 981 | 4.468 s | 1.109 s | 637 |
-| Flask (`49943b5`) | 494 | 1.064 s | 0.657 s | 0 |
-| FastAPI (`0124309`) | 5,281 | 32.812 s | 49.643 s | 0 |
-| Pydantic (`37dc34b4f`) | 13,573 | 73.924 s | 63.277 s | 0 |
-| django-ray (`da19e216`) | 8,136 | 76.226 s | 68.023 s | 0 |
+| FastAPI | 43.266 s | 53.217 s | 43.038 s | 62.043 s |
+| Pydantic | 61.866 s | 47.122 s | 62.419 s | 60.594 s |
 
-All ten runs exited successfully. Wall times are from the pyrn run reports and reflect one pair
-per suite. Cold cases include each parametrized case collected by pytest. Each warm hit is one
-reused static test family, which can cover multiple cases. The report flagged dynamic plugin
-registration in Flask and required session finalization in FastAPI, Pydantic, and django-ray.
-See [the Verify CAS tracking issue](https://github.com/dariuszpanas/pyrn/issues/219) for follow-up.
+In the measured repeats, the Verify CAS path took 8.826 s longer on FastAPI and
+13.472 s longer on Pydantic. Both suites recorded zero warm hits.
 
-We also ran FastAPI and Pydantic twice with result caching and symbol tracing disabled, using the
-same revisions, standard plugins, and four workers. FastAPI's nodeids and outcomes matched exactly.
-Pydantic's outcome counts matched per base nodeid. Some Pydantic parameter IDs included
-process-local object addresses.
+Some of these features may gain optional flags in a future release. The choice of flags and their
+defaults is still open.
 
-| Public suite | Cold with Verify CAS | Warm with Verify CAS | First run without CAS or symbol tracing | Second run without CAS or symbol tracing |
-| --- | ---: | ---: | ---: | ---: |
-| FastAPI | 32.812 s | 49.643 s | 27.995 s | 46.786 s |
-| Pydantic | 73.924 s | 63.277 s | 62.246 s | 51.194 s |
+## Reproducing the measurements
 
-Pydantic collected 6,173 cases through its `tests/pydantic_core` symlink in the full run. A control
-run with the 7,400 unlinked cases still produced zero warm hits because it required session
-finalization and still reported runtime reflection taints.
-
-Runtime dependency tracing and input fingerprinting let Verify CAS reuse results when it can
-verify their inputs. They add work when tests run again, and required session completion can also
-prevent reuse. Some of these features may gain optional flags in a future release. The choice of
-flags and their defaults is still open.
-
-## Resilience and coverage benchmarks
-
-- **Multi-fault stress suite:** under simultaneous per-test timeout, hard worker crash
-  (`os._exit(139)`), and transient flake injection with `--reruns`, `pyrn` completed in
-  **`5.24 s`** (`6` passed, `1` timed out, `2` crashed, `1` flaky, `5` clean worker restarts) with
-  zero lost sibling test results.
-- **Built-in `--cov-sysmon`:** using Python 3.12+ `COVERAGE_CORE=sysmon` with isolated per-worker
-  shards merged outside the repo tree is typically **2.4×–3.1× faster** than C-trace coverage
-  (`ctrace`).
-
-## Reproducing on your own repository
-
-Speedups depend on your suite's collection cost, migration volume, module graph structure, and CPU
-count. Measure your own repository directly:
+Install the suite's pinned test dependencies and run each comparison on the same machine. For a
+cold and warm CAS pair, start with an empty cache directory and run the same command twice.
 
 ```sh
-# 1. Measure historical TIA recall and speedup (read-only)
-pyrn replay-git --repo . --limit 30 --tier strict
-
-# 2. Measure cold and warm execution with structured KV metrics
-pyrn run --repo . -w auto --metrics-kv
+pyrn run --repo . --workers 4 --role verify --tier strict --cache \
+  --trace-granularity symbol --cache-dir /path/to/benchmark-cache tests
 ```
 
-## Scope notes and caveats
-
-- Linux cgroup v2/v1 CPU quota, cpuset, and memory OOM guard parsers are verified by unit tests
-  against synthetic cgroup fixtures; verify your target container pod directly with
-  `pyrn doctor --repo .`.
-- PostgreSQL `WITH TEMPLATE` cloning, Linux zygote `fork()` workers, Win32 Job Object process
-  containment, and multi-machine execution are outside current scope (future roadmap candidates).
+Each hosted artifact includes the raw timings, test outcomes, dependency versions, and runner
+details. The workflow records the pinned source revisions and setup commands.
+[Benchmark workflow](https://github.com/dariuszpanas/pyrn/blob/76dc11babf30721ae24be6b12aea4e811756112f/.github/workflows/benchmarks-0-5-hosted.yml)
+· [django-ray, Flask, FastAPI, and Pydantic results](https://github.com/dariuszpanas/pyrn/actions/runs/48159544193)
+· [Rich retry](https://github.com/dariuszpanas/pyrn/actions/runs/48160827561)
