@@ -7936,8 +7936,9 @@ fn is_known_external_non_fixture_module(mod_name: &str) -> bool {
     };
     matches!(
         top_pkg,
-        "dj_database_url" | "rest_framework" | "pydantic_core"
-    )
+        "dj_database_url" | "rest_framework" | "pydantic_core" | "blockbuster"
+    ) || mod_name == "opentelemetry.sdk"
+        || mod_name.starts_with("opentelemetry.sdk.")
 }
 
 fn is_sqlalchemy_testing_import(mod_name: &str, items: &ParsedFromImportItems) -> bool {
@@ -10763,6 +10764,12 @@ struct LocalSymbolBodyFacts {
     has_unallowed_sub_or_del: bool,
     has_lambda: bool,
     is_class_body: bool,
+    class_has_bases_or_decorators: bool,
+    class_has_member_decorator: bool,
+    class_has_body_attr_mutation: bool,
+    class_redefined: bool,
+    has_mutated_dunder_attr: bool,
+    class_init_self_param: Option<String>,
     pending_classmethod: bool,
     pending_property: bool,
     /// Bitmask of `SCOPED_MOD_*` modules imported locally inside this symbol body.
@@ -11385,8 +11392,11 @@ fn collect_target_mutation_facts(
     }
     if is_simple_dotted_ident(single_unwrapped)
         && single_unwrapped.matches('.').count() == 1
-        && let Some((root, _attr)) = single_unwrapped.split_once('.')
+        && let Some((root, attr)) = single_unwrapped.split_once('.')
     {
+        if attr.starts_with("__") {
+            facts.has_mutated_dunder_attr = true;
+        }
         facts.mutated_attr_roots.insert(root.to_owned());
     } else {
         facts.has_unallowed_sub_or_del = true;
@@ -11901,6 +11911,7 @@ fn record_local_symbol_stmt_facts(
     if trimmed_top.starts_with('@') {
         let dec_head = strip_py_comments_outside_strings(trimmed_top);
         if facts.is_class_body && !in_nested_def {
+            facts.class_has_member_decorator = true;
             match dec_head.trim() {
                 "@classmethod" => facts.pending_classmethod = true,
                 "@property" | "@cached_property" | "@functools.cached_property" => {
@@ -11934,6 +11945,20 @@ fn record_local_symbol_stmt_facts(
                 facts.class_method_names.remove(nested_name);
             } else {
                 facts.class_method_names.insert(nested_name.to_owned());
+            }
+            if nested_name == "__init__" {
+                if facts.class_init_self_param.is_some()
+                    || trimmed_top.starts_with("async def ")
+                    || params_clean.trim_start().starts_with('*')
+                {
+                    facts.class_redefined = true;
+                } else if let Some(first) = extract_first_def_param_name(params_clean)
+                    && facts.is_unshadowed_mod_ident(&first)
+                {
+                    facts.class_init_self_param = Some(first);
+                } else {
+                    facts.class_redefined = true;
+                }
             }
         }
         let first_cm_param = if is_cm {
@@ -12251,9 +12276,15 @@ fn record_local_symbol_stmt_facts(
                 let chain = split_top_level_assign_chain(part);
                 if chain.len() >= 2 {
                     for lhs in &chain[..chain.len() - 1] {
+                        if facts.is_class_body && !suite_in_nested && lhs.contains(['.', '[']) {
+                            facts.class_has_body_attr_mutation = true;
+                        }
                         collect_target_mutation_facts(lhs, false, facts, 0);
                     }
                 } else if let Some(aug_lhs) = find_top_level_aug_assign_lhs(part) {
+                    if facts.is_class_body && !suite_in_nested && aug_lhs.contains(['.', '[']) {
+                        facts.class_has_body_attr_mutation = true;
+                    }
                     collect_target_mutation_facts(aug_lhs, false, facts, 0);
                 } else if let Some((lhs_ident, None)) = split_simple_annotated_stmt(part) {
                     if facts.is_class_body && !suite_in_nested {
@@ -13555,6 +13586,95 @@ fn clear_shadowed_benign_alias(
         fixture_bindings.functools_modules.remove(name);
         fixture_bindings.partial_aliases.remove(name);
     }
+}
+
+fn extract_strict_fixture_decorator_inner(
+    dec: &str,
+    fixture_bindings: &FixtureDecoratorBindings,
+) -> Option<String> {
+    let stripped = strip_py_comments_outside_strings(dec);
+    let trimmed = stripped.trim().strip_prefix('@')?.trim();
+    let open = trimmed.find('(')?;
+    let inner = extract_balanced_paren_inner(trimmed, open)?;
+    if !trimmed[open + 1 + inner.len() + 1..].trim().is_empty() {
+        return None;
+    }
+    let callee = trimmed[..open].trim();
+    resolve_strict_fixture_decorator_expr(callee, fixture_bindings)?;
+    Some(inner.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_benign_hypothesis_profile_stmt(
+    part: &str,
+    hypothesis_modules: &HashSet<String>,
+    stdlib_modules: &HashSet<String>,
+    stdlib_symbols: &HashSet<String>,
+    pytest_modules: &HashSet<String>,
+    pytest_benign_symbols: &HashSet<String>,
+    benign_values: &BTreeSet<String>,
+    fixture_bindings: &FixtureDecoratorBindings,
+    module_level_mutator_aliases: &HashSet<String>,
+    dynamic_import_aliases: &HashSet<String>,
+    importlib_aliases: &HashSet<String>,
+    dynamic_exec_aliases: &HashSet<String>,
+    inspect_aliases: &HashSet<String>,
+    pydoc_aliases: &HashSet<String>,
+    pkgutil_aliases: &HashSet<String>,
+    mock_aliases: &HashSet<String>,
+) -> bool {
+    if hypothesis_modules.is_empty() {
+        return false;
+    }
+    let stripped = strip_py_comments_outside_strings(part);
+    let trimmed = stripped.trim();
+    let Some(open) = trimmed.find('(') else {
+        return false;
+    };
+    let Some(inner) = extract_balanced_paren_inner(trimmed, open) else {
+        return false;
+    };
+    if !trimmed[open + 1 + inner.len() + 1..].trim().is_empty() {
+        return false;
+    }
+    let callee = trimmed[..open].trim();
+    let Some((root, rest)) = callee.split_once('.') else {
+        return false;
+    };
+    let rest_compact: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+    if !hypothesis_modules.contains(root.trim())
+        || !matches!(
+            rest_compact.as_str(),
+            "settings.register_profile" | "settings.load_profile"
+        )
+    {
+        return false;
+    }
+    !contains_conftest_attr_access(inner)
+        && !expr_uses_ident_set(inner, module_level_mutator_aliases)
+        && !contains_dynamic_namespace_mutation(
+            inner,
+            dynamic_import_aliases,
+            importlib_aliases,
+            dynamic_exec_aliases,
+        )
+        && !contains_scoped_reflective_attr(
+            inner,
+            inspect_aliases,
+            importlib_aliases,
+            pydoc_aliases,
+            pkgutil_aliases,
+            mock_aliases,
+        )
+        && !expr_has_non_benign_module_exec(
+            inner,
+            stdlib_modules,
+            stdlib_symbols,
+            pytest_modules,
+            pytest_benign_symbols,
+            benign_values,
+            fixture_bindings,
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -15459,6 +15579,7 @@ fn scan_module_level_fixture_bindings(
     let mut logging_aliases: HashSet<String> = HashSet::new();
     let mut os_aliases: HashSet<String> = HashSet::new();
     let mut django_modules: HashSet<String> = HashSet::new();
+    let mut hypothesis_modules: HashSet<String> = HashSet::new();
     let mut django_conf_modules: HashSet<String> = HashSet::new();
     let mut django_settings_aliases: HashSet<String> = HashSet::new();
     let mut django_setup_aliases: HashSet<String> = HashSet::new();
@@ -15475,6 +15596,7 @@ fn scan_module_level_fixture_bindings(
     let mut startup_hook_seeds: Vec<(String, bool)> = Vec::new();
     let mut module_exec_exprs: Vec<String> = Vec::new();
     let mut module_exec_base_symbols: Vec<String> = Vec::new();
+    let mut fixture_decorator_param_exprs: Vec<String> = Vec::new();
     let mut rebound_local_symbols: HashSet<String> = HashSet::new();
     let mut imported_mutating_helpers: HashSet<String> = HashSet::new();
     // Maps bound root identifier (e.g. `plugs` for `import plugs.mut_helper`, or `mh` for
@@ -16094,7 +16216,7 @@ fn scan_module_level_fixture_bindings(
                 if strict_conftest_mode
                     && !(site_plugin_mode && is_site_plugin_startup_hook_name(fn_name))
                     && (active_decorators.iter().any(|d| {
-                        contains_conftest_attr_access(d)
+                        if contains_conftest_attr_access(d)
                             || expr_uses_ident_set(d, &module_level_mutator_aliases)
                             || contains_dynamic_namespace_mutation(
                                 d,
@@ -16110,18 +16232,31 @@ fn scan_module_level_fixture_bindings(
                                 &pkgutil_aliases,
                                 &mock_aliases,
                             )
-                            || !is_benign_module_decorator(
-                                d,
-                                &stdlib_modules,
-                                &stdlib_symbols,
-                                &pytest_modules,
-                                &pytest_benign_symbols,
-                                &pytest_hookimpl_aliases,
-                                &rebound_local_symbols,
-                                &local_symbols,
-                                &summary.known_non_fixture_values,
-                                &fixture_bindings,
-                            )
+                        {
+                            return true;
+                        }
+                        if is_benign_module_decorator(
+                            d,
+                            &stdlib_modules,
+                            &stdlib_symbols,
+                            &pytest_modules,
+                            &pytest_benign_symbols,
+                            &pytest_hookimpl_aliases,
+                            &rebound_local_symbols,
+                            &local_symbols,
+                            &summary.known_non_fixture_values,
+                            &fixture_bindings,
+                        ) {
+                            return false;
+                        }
+                        if track_local_helpers
+                            && let Some(inner) =
+                                extract_strict_fixture_decorator_inner(d, &fixture_bindings)
+                        {
+                            fixture_decorator_param_exprs.push(inner);
+                            return false;
+                        }
+                        true
                     }) || def_fstr.as_ref().is_some_and(|segs| {
                         segs[1..].iter().any(|expr| {
                             contains_conftest_attr_access(expr)
@@ -16201,6 +16336,7 @@ fn scan_module_level_fixture_bindings(
                 );
                 os_aliases.remove(fn_name);
                 django_modules.remove(fn_name);
+                hypothesis_modules.remove(fn_name);
                 django_conf_modules.remove(fn_name);
                 django_settings_aliases.remove(fn_name);
                 django_setup_aliases.remove(fn_name);
@@ -16209,7 +16345,11 @@ fn scan_module_level_fixture_bindings(
                 clean_module_return_methods.remove(fn_name);
                 imported_non_stdlib_aliases.remove(fn_name);
                 if track_local_helpers {
+                    let existed = local_symbols.contains_key(fn_name);
                     let facts = local_symbols.entry(fn_name.to_owned()).or_default();
+                    if existed {
+                        facts.class_redefined = true;
+                    }
                     for dec in &active_decorators {
                         record_local_symbol_expr_facts(
                             dec,
@@ -16430,6 +16570,7 @@ fn scan_module_level_fixture_bindings(
                 );
                 os_aliases.remove(&cls_name);
                 django_modules.remove(&cls_name);
+                hypothesis_modules.remove(&cls_name);
                 django_conf_modules.remove(&cls_name);
                 django_settings_aliases.remove(&cls_name);
                 django_setup_aliases.remove(&cls_name);
@@ -16440,9 +16581,38 @@ fn scan_module_level_fixture_bindings(
                 if cls_name == "__name__" {
                     name_shadowed = true;
                 }
+                if strict_conftest_mode && cls_name.starts_with("InlineSnapshot") {
+                    // `inline_snapshot.pytest_plugin` instantiates `InlineSnapshot*` classes on
+                    // loaded `conftest.py` modules during `pytest_plugin_registered` /
+                    // `pytest_configure`; fail closed so `__init__` side effects stay pinned.
+                    summary.dynamic_module_scope = true;
+                    summary.has_unresolved_wildcard_or_plugin = true;
+                    summary.has_unresolved_package_fixture = true;
+                    summary.has_conftest_plugin_registration = true;
+                }
                 if track_local_helpers {
+                    let existed = local_symbols.contains_key(&cls_name);
                     let facts = local_symbols.entry(cls_name.clone()).or_default();
                     facts.is_class_body = true;
+                    if existed {
+                        facts.class_redefined = true;
+                    }
+                    let hdr = find_top_level_colon(cls_scan).map_or(cls_scan, |c| &cls_scan[..c]);
+                    let after_cls = hdr.strip_prefix("class ").unwrap_or("").trim();
+                    let has_bases_or_generics = after_cls
+                        .strip_prefix(&cls_name)
+                        .map(str::trim)
+                        .is_none_or(|rest| {
+                            !rest.is_empty()
+                                && !rest
+                                    .strip_prefix('(')
+                                    .and_then(|s| s.strip_suffix(')'))
+                                    .is_some_and(|inner| inner.trim().is_empty())
+                        });
+                    if !active_decorators.is_empty() || cls_fstr.is_some() || has_bases_or_generics
+                    {
+                        facts.class_has_bases_or_decorators = true;
+                    }
                     for dec in &active_decorators {
                         record_local_symbol_expr_facts(
                             dec,
@@ -16463,7 +16633,6 @@ fn scan_module_level_fixture_bindings(
                             );
                         }
                     }
-                    let hdr = find_top_level_colon(cls_scan).map_or(cls_scan, |c| &cls_scan[..c]);
                     record_local_symbol_expr_facts(
                         hdr,
                         &dynamic_import_aliases,
@@ -16608,6 +16777,7 @@ fn scan_module_level_fixture_bindings(
                     );
                     os_aliases.remove(&alias);
                     django_modules.remove(&alias);
+                    hypothesis_modules.remove(&alias);
                     django_conf_modules.remove(&alias);
                     django_settings_aliases.remove(&alias);
                     django_setup_aliases.remove(&alias);
@@ -16615,6 +16785,12 @@ fn scan_module_level_fixture_bindings(
                     clean_imported_symbols.remove(&alias);
                     clean_module_return_methods.remove(&alias);
                     imported_non_stdlib_aliases.remove(&alias);
+                    if strict_conftest_mode && alias.starts_with("InlineSnapshot") {
+                        summary.dynamic_module_scope = true;
+                        summary.has_unresolved_wildcard_or_plugin = true;
+                        summary.has_unresolved_package_fixture = true;
+                        summary.has_conftest_plugin_registration = true;
+                    }
                     if strict_conftest_mode && is_conftest_module_name(&mod_name) {
                         summary.dynamic_module_scope = true;
                         summary.has_unresolved_wildcard_or_plugin = true;
@@ -16672,6 +16848,21 @@ fn scan_module_level_fixture_bindings(
                     } else if mod_name == "django.conf" {
                         django_conf_modules.insert(alias.clone());
                     } else if is_known_third_party_non_fixture_root(top_pkg) {
+                        if !site_plugin_mode
+                            && mod_name == "hypothesis"
+                            && resolve_module_file_with_cache(
+                                root_canon,
+                                file_path,
+                                0,
+                                &mod_name,
+                                pythonpath,
+                                ctx.shared,
+                                ctx.recorder.as_deref_mut(),
+                            )
+                            .is_none()
+                        {
+                            hypothesis_modules.insert(alias.clone());
+                        }
                         unverified_external_aliases.insert(alias.clone());
                     } else if is_pure_stdlib_module_root(top_pkg)
                         && !is_dynamic_stdlib_module(top_pkg)
@@ -16740,6 +16931,7 @@ fn scan_module_level_fixture_bindings(
                         );
                         os_aliases.remove(alias);
                         django_modules.remove(alias);
+                        hypothesis_modules.remove(alias);
                         django_conf_modules.remove(alias);
                         django_settings_aliases.remove(alias);
                         django_setup_aliases.remove(alias);
@@ -16747,6 +16939,12 @@ fn scan_module_level_fixture_bindings(
                         clean_imported_symbols.remove(alias);
                         clean_module_return_methods.remove(alias);
                         imported_non_stdlib_aliases.remove(alias);
+                        if strict_conftest_mode && alias.starts_with("InlineSnapshot") {
+                            summary.dynamic_module_scope = true;
+                            summary.has_unresolved_wildcard_or_plugin = true;
+                            summary.has_unresolved_package_fixture = true;
+                            summary.has_conftest_plugin_registration = true;
+                        }
                     }
                     if pairs.iter().any(|(_, alias)| alias == "__name__") {
                         name_shadowed = true;
@@ -17380,6 +17578,7 @@ fn scan_module_level_fixture_bindings(
                         );
                         os_aliases.remove(&lhs);
                         django_modules.remove(&lhs);
+                        hypothesis_modules.remove(&lhs);
                         django_conf_modules.remove(&lhs);
                         django_settings_aliases.remove(&lhs);
                         django_setup_aliases.remove(&lhs);
@@ -17387,6 +17586,12 @@ fn scan_module_level_fixture_bindings(
                         clean_imported_symbols.remove(&lhs);
                         clean_module_return_methods.remove(&lhs);
                         imported_non_stdlib_aliases.remove(&lhs);
+                    }
+                    if strict_conftest_mode && lhs.starts_with("InlineSnapshot") {
+                        summary.dynamic_module_scope = true;
+                        summary.has_unresolved_wildcard_or_plugin = true;
+                        summary.has_unresolved_package_fixture = true;
+                        summary.has_conftest_plugin_registration = true;
                     }
                     let rhs_stripped = strip_balanced_outer_parens(&rhs);
                     if is_mutating_builtin_name(rhs_stripped)
@@ -17640,7 +17845,27 @@ fn scan_module_level_fixture_bindings(
             // write onto a non-stdlib imported module (e.g. `install()`, `helper.install()`,
             // `f"{install()}"`, `helper.CF.resource = fx`) may mutate another `conftest.py`
             // namespace or register hooks dynamically; fail closed across plugin aggregation.
-            if strict_conftest_mode && !strict_exec_flags_saturated(summary) {
+            if strict_conftest_mode
+                && !strict_exec_flags_saturated(summary)
+                && !is_benign_hypothesis_profile_stmt(
+                    part,
+                    &hypothesis_modules,
+                    &stdlib_modules,
+                    &stdlib_symbols,
+                    &pytest_modules,
+                    &pytest_benign_symbols,
+                    &summary.known_non_fixture_values,
+                    &fixture_bindings,
+                    &module_level_mutator_aliases,
+                    &dynamic_import_aliases,
+                    &importlib_aliases,
+                    &dynamic_exec_aliases,
+                    &inspect_aliases,
+                    &pydoc_aliases,
+                    &pkgutil_aliases,
+                    &mock_aliases,
+                )
+            {
                 let stmt_has_exec = bare_stmt_has_non_benign_module_exec(
                     part,
                     &module_imports,
@@ -18198,6 +18423,178 @@ fn scan_module_level_fixture_bindings(
                 }
             }
             if fail_closed || (reachable_mod_flags & reachable_attr_flags) != 0 {
+                summary.has_conftest_plugin_registration = true;
+            }
+        }
+
+        // 1c. Verify deferred strict `@pytest.fixture(...)` decorator argument expressions
+        //     (e.g. `@pytest.fixture(params=[StrictModeType(...)])`) resolve strictly to pure
+        //     same-file value classes (no bases/metaclasses/decorators, no redefinition/rebinding,
+        //     no globals/imports/non-benign calls, and attribute writes restricted solely to the
+        //     un-poisoned `self` parameter of a lone `__init__` on non-dunder attributes).
+        if !fixture_decorator_param_exprs.is_empty() && !strict_exec_flags_saturated(summary) {
+            let mut dec_fail_closed = has_cyclic_wildcard_import;
+            let is_pure_local_value_class = |cls: &str| -> bool {
+                if rebound_local_symbols.contains(cls)
+                    || direct_mutators.contains(cls)
+                    || module_imports.contains_key(cls)
+                {
+                    return false;
+                }
+                let Some(facts) = local_symbols.get(cls) else {
+                    return false;
+                };
+                if !facts.is_class_body
+                    || facts.class_has_bases_or_decorators
+                    || facts.class_has_member_decorator
+                    || facts.class_has_body_attr_mutation
+                    || facts.class_redefined
+                    || facts.has_mutated_dunder_attr
+                    || facts.has_namespace_mutation
+                    || facts.has_global_stmt
+                    || facts.has_hook_or_plugins_global
+                    || facts.has_dangerous_dunder_or_pytest_internal
+                    || facts.has_unallowed_sub_or_del
+                    || facts.has_lambda
+                    || has_forbidden_nested_hook(facts)
+                    || !facts.local_imports.is_empty()
+                    || facts.local_reflective_mod_flags != 0
+                    || !facts.mutated_dotted_sub_prefixes.is_empty()
+                    || !facts.mutated_bare_sub_roots.is_empty()
+                {
+                    return false;
+                }
+                if !facts.nested_def_names.iter().all(|m| {
+                    matches!(
+                        m.as_str(),
+                        "__init__" | "__repr__" | "__str__" | "__eq__" | "__hash__"
+                    )
+                }) {
+                    return false;
+                }
+                if !facts.mutated_attr_roots.is_empty() {
+                    let Some(ref self_name) = facts.class_init_self_param else {
+                        return false;
+                    };
+                    if facts.nested_def_names.len() != 1
+                        || !facts.nested_def_names.contains("__init__")
+                        || facts.poisoned_local_vars.contains(self_name)
+                        || !facts.mutated_attr_roots.iter().all(|r| r == self_name)
+                    {
+                        return false;
+                    }
+                }
+                if stdlib_modules
+                    .iter()
+                    .chain(stdlib_symbols.iter())
+                    .chain(pytest_modules.iter())
+                    .chain(pytest_benign_symbols.iter())
+                    .chain(summary.known_non_fixture_values.iter())
+                    .any(|m| !facts.is_unshadowed_mod_ident(m))
+                {
+                    return false;
+                }
+                for ident in &facts.referenced_idents {
+                    if ident_mod_flag(ident) != 0
+                        || scoped_reflective_attr_flag(ident) != 0
+                        || direct_mutators.contains(ident)
+                        || is_dangerous_hook_ident(ident)
+                        || summary.unresolved_imported_names.contains(ident)
+                        || unverified_external_aliases.contains(ident)
+                        || imported_non_stdlib_aliases.contains(ident)
+                        || rebound_local_symbols.contains(ident)
+                        || (module_imports.contains_key(ident)
+                            && !stdlib_modules.contains(ident)
+                            && !pytest_modules.contains(ident))
+                        || (local_symbols.contains_key(ident) && ident != cls)
+                    {
+                        return false;
+                    }
+                }
+                for call_expr in &facts.call_exprs {
+                    let trimmed_call = call_expr.trim();
+                    if trimmed_call.starts_with("class ") || trimmed_call.starts_with("async def ")
+                    {
+                        return false;
+                    }
+                    let mut owned_fstr_segs: Option<Vec<String>> = None;
+                    let sub_targets: Vec<&str> = if trimmed_call.starts_with("def ") {
+                        let has_fstr = has_interpolated_string_prefix(trimmed_call);
+                        let scan_def =
+                            if let Some(segs) = split_executable_code_with_fstrings(trimmed_call) {
+                                owned_fstr_segs = Some(segs);
+                                owned_fstr_segs.as_ref().unwrap()[0].as_str()
+                            } else {
+                                trimmed_call
+                            };
+                        let Some((_, tp, params, ret)) = split_def_header_parts(scan_def) else {
+                            return false;
+                        };
+                        let mut parts = Vec::new();
+                        if !tp.is_empty() {
+                            parts.push(tp);
+                        }
+                        if !params.is_empty() {
+                            parts.push(params);
+                        }
+                        if (!future_annotations || has_fstr)
+                            && let Some(r) = ret
+                        {
+                            parts.push(r);
+                        }
+                        if let Some(suite) = extract_def_inline_suite(scan_def) {
+                            parts.push(suite);
+                        }
+                        if let Some(ref segs) = owned_fstr_segs {
+                            parts.extend(segs[1..].iter().map(String::as_str));
+                        }
+                        parts
+                    } else {
+                        vec![trimmed_call]
+                    };
+                    for target_expr in sub_targets {
+                        let Some(sub_callees) = collect_bare_non_benign_module_callees(
+                            target_expr,
+                            &stdlib_modules,
+                            &stdlib_symbols,
+                            &pytest_modules,
+                            &pytest_benign_symbols,
+                            &summary.known_non_fixture_values,
+                            &fixture_bindings,
+                        ) else {
+                            return false;
+                        };
+                        if !sub_callees.is_empty() {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            for expr in &fixture_decorator_param_exprs {
+                if dec_fail_closed {
+                    break;
+                }
+                let Some(callees) = collect_bare_non_benign_module_callees(
+                    expr,
+                    &stdlib_modules,
+                    &stdlib_symbols,
+                    &pytest_modules,
+                    &pytest_benign_symbols,
+                    &summary.known_non_fixture_values,
+                    &fixture_bindings,
+                ) else {
+                    dec_fail_closed = true;
+                    break;
+                };
+                if callees.iter().any(|c| !is_pure_local_value_class(c)) {
+                    dec_fail_closed = true;
+                }
+            }
+            if dec_fail_closed {
+                summary.dynamic_module_scope = true;
+                summary.has_unresolved_wildcard_or_plugin = true;
+                summary.has_unresolved_package_fixture = true;
                 summary.has_conftest_plugin_registration = true;
             }
         }
@@ -20658,6 +21055,51 @@ fn known_installed_pytest11_summary(
                 false,
                 &["codspeed_benchmark"],
             ));
+            Some(s)
+        }
+        "inline_snapshot.pytest_plugin" => {
+            // Audited `inline_snapshot/pytest_plugin.py`: registers the named session plugin
+            // `"inline-snapshot-plugin"` (never a pytest conftest plugin), scans loaded
+            // `conftest.py` modules strictly onto its own `pluggy.PluginManager` (`InlineSnapshot*`
+            // classes in user `conftest.py` fail closed during module scanning above), and exposes
+            // only the function-scoped `autouse=True` fixture `snapshot_check(request)`.
+            let mut s = ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                has_dynamic_startup_hook: true,
+                ..ConftestFixtureSummary::default()
+            };
+            s.defs.push(make_plugin_fixture_with_deps(
+                "snapshot_check",
+                false,
+                false,
+                false,
+                true,
+                &[],
+            ));
+            Some(s)
+        }
+        "logfire.testing" => {
+            // Audited `logfire/testing.py`: zero pytest hooks or plugin registrations; defines
+            // only the function-scoped non-autouse fixture `capfire()`.
+            let mut s = ConftestFixtureSummary::default();
+            s.defs
+                .push(make_plugin_fixture("capfire", false, false, false));
+            Some(s)
+        }
+        "logfire._internal.integrations.pytest" => {
+            // Audited `logfire/_internal/integrations/pytest.py`: registers CLI options, stores a
+            // local Logfire instance on `config.stash`, traces test lifecycle phases without
+            // registering pytest plugins or touching conftest namespaces, and defines only the
+            // session-scoped non-autouse fixture `logfire_pytest(request)`.
+            let mut s = ConftestFixtureSummary {
+                dynamic_module_scope: true,
+                has_unresolved_wildcard_or_plugin: true,
+                has_dynamic_startup_hook: true,
+                ..ConftestFixtureSummary::default()
+            };
+            s.defs
+                .push(make_plugin_fixture("logfire_pytest", false, false, false));
             Some(s)
         }
         // Ubiquitous site-packages plugins that only define markers, CLI options, reporting,
@@ -28912,5 +29354,194 @@ mod tests {
         let decoded: ConftestFixtureSummary =
             serde_json::from_str(&encoded).expect("deserialize summary");
         assert_eq!(decoded, sample);
+    }
+
+    #[test]
+    fn issue_216_known_pytest11_entries_and_in_repo_shadowing() {
+        let make_pkg_repo = |root: &Path, conftest_src: &str| {
+            fs::create_dir_all(root.join("tests/pkg")).unwrap();
+            fs::write(root.join("tests/__init__.py"), "").unwrap();
+            fs::write(root.join("tests/pkg/__init__.py"), "").unwrap();
+            fs::write(root.join("tests/pkg/conftest.py"), conftest_src).unwrap();
+            fs::write(root.join("tests/pkg/test_a.py"), "def test_a(): pass\n").unwrap();
+            fs::write(root.join("tests/pkg/test_b.py"), "def test_b(): pass\n").unwrap();
+        };
+
+        let cases: &[(&str, &str, &str, &str, &str, bool, bool)] = &[
+            (
+                "inline_snapshot",
+                "inline_snapshot.pytest_plugin",
+                "inline_snapshot/pytest_plugin.py",
+                "import pytest\nclass InlineSnapshotPlugin:\n    pass\n@pytest.fixture(autouse=True)\ndef snapshot_check(request):\n    yield\ndef pytest_configure(config):\n    config.pluginmanager.register(InlineSnapshotPlugin(), 'inline-snapshot-plugin')\n",
+                "snapshot_check",
+                true,
+                true,
+            ),
+            (
+                "logfire",
+                "logfire.testing",
+                "logfire/testing.py",
+                "import pytest\n@pytest.fixture\ndef capfire():\n    return object()\n",
+                "capfire",
+                false,
+                false,
+            ),
+            (
+                "pytest_logfire",
+                "logfire._internal.integrations.pytest",
+                "logfire/_internal/integrations/pytest.py",
+                "import pytest\ndef pytest_configure(config):\n    config.stash[object()] = 1\ndef pytest_sessionstart(session):\n    _ = session\n@pytest.fixture(scope='session')\ndef logfire_pytest(request):\n    return object()\n",
+                "logfire_pytest",
+                false,
+                true,
+            ),
+        ];
+
+        for &(ep_name, mod_name, rel_file, src, expected_fx, expect_autouse, expect_dyn_hook) in
+            cases
+        {
+            // 1. Installed under `site-packages`: stays parallel when no package fixtures exist.
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            let site_pkgs = tmp.path().join("venv/Lib/site-packages");
+            make_pkg_repo(&repo, "");
+            fs::create_dir_all(site_pkgs.join(format!("{ep_name}-1.0.dist-info"))).unwrap();
+            fs::write(
+                site_pkgs.join(format!("{ep_name}-1.0.dist-info/entry_points.txt")),
+                format!("[pytest11]\n{ep_name} = {mod_name}\n"),
+            )
+            .unwrap();
+            let target = site_pkgs.join(rel_file);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let mut cur = target.parent().unwrap().to_path_buf();
+            while cur != site_pkgs {
+                fs::write(cur.join("__init__.py"), "").unwrap();
+                cur = cur.parent().unwrap().to_path_buf();
+            }
+            fs::write(&target, src).unwrap();
+
+            let summary = known_installed_pytest11_summary(&repo, mod_name, &target)
+                .unwrap_or_else(|| panic!("{mod_name}: expected known summary"));
+            assert!(!summary.has_conftest_plugin_registration, "{mod_name}");
+            assert_eq!(
+                summary.has_dynamic_startup_hook, expect_dyn_hook,
+                "{mod_name}"
+            );
+            assert_eq!(summary.defs.len(), 1, "{mod_name}");
+            assert_eq!(summary.defs[0].name, expected_fx, "{mod_name}");
+            assert_eq!(summary.defs[0].autouse, expect_autouse, "{mod_name}");
+            assert!(!summary.defs[0].is_package_scope, "{mod_name}");
+            assert!(!summary.defs[0].is_module_scope, "{mod_name}");
+
+            let sp_str = site_pkgs.to_string_lossy().into_owned();
+            let (files, _) = discover_test_files_with_options_and_env(
+                &repo,
+                &[],
+                None,
+                &PyrnConfig::default(),
+                &DiscoveryOptions::default(),
+                &DiscoveryEnv {
+                    addopts: None,
+                    plugins: None,
+                    disable_plugin_autoload: false,
+                    pythonpath: Some(&sp_str),
+                    python_exe: None,
+                    env_map: None,
+                },
+            )
+            .expect("discover known pytest11");
+            for f in &files {
+                assert!(
+                    f.package_fixture_roots.is_empty(),
+                    "{mod_name}: expected parallel discovery for {}, got {:?}",
+                    f.rel_path,
+                    f.package_fixture_roots
+                );
+            }
+
+            // 2. Existing non-autouse `scope='package'` fixture promotion respects `has_dynamic_startup_hook`.
+            let repo_pkg = tmp.path().join("repo_pkg");
+            make_pkg_repo(
+                &repo_pkg,
+                "import pytest\n\n@pytest.fixture(scope='package')\ndef pkg_fx():\n    yield 1\n",
+            );
+            let (files_pkg, _) = discover_test_files_with_options_and_env(
+                &repo_pkg,
+                &[],
+                None,
+                &PyrnConfig::default(),
+                &DiscoveryOptions::default(),
+                &DiscoveryEnv {
+                    addopts: None,
+                    plugins: None,
+                    disable_plugin_autoload: false,
+                    pythonpath: Some(&sp_str),
+                    python_exe: None,
+                    env_map: None,
+                },
+            )
+            .expect("discover known pytest11 with pkg_fx");
+            for f in &files_pkg {
+                if expect_dyn_hook {
+                    assert_eq!(
+                        f.package_fixture_roots,
+                        vec!["tests/pkg".to_owned()],
+                        "{mod_name}: dynamic hook must promote non-autouse package root for {}",
+                        f.rel_path
+                    );
+                } else {
+                    assert!(
+                        f.package_fixture_roots.is_empty(),
+                        "{mod_name}: hookless plugin must not promote unused package root for {}",
+                        f.rel_path
+                    );
+                }
+            }
+
+            // 3. In-repo shadowing module is NEVER shortcut and fails closed on conftest registration.
+            let repo_shadow = tmp.path().join("repo_shadow");
+            make_pkg_repo(&repo_shadow, "");
+            let shadow_target = repo_shadow.join(rel_file);
+            fs::create_dir_all(shadow_target.parent().unwrap()).unwrap();
+            let mut cur_s = shadow_target.parent().unwrap().to_path_buf();
+            while cur_s != repo_shadow {
+                fs::write(cur_s.join("__init__.py"), "").unwrap();
+                cur_s = cur_s.parent().unwrap().to_path_buf();
+            }
+            fs::write(
+                &shadow_target,
+                "def pytest_configure(config):\n    config.pluginmanager.register(object(), name='tests/pkg/conftest.py')\n",
+            )
+            .unwrap();
+            assert!(
+                known_installed_pytest11_summary(&repo_shadow, mod_name, &shadow_target).is_none(),
+                "{mod_name}: in-repo path must never match known_installed_pytest11_summary"
+            );
+            let addopts = format!("-p {mod_name}");
+            let (files_shadow, _) = discover_test_files_with_options_and_env(
+                &repo_shadow,
+                &[],
+                None,
+                &PyrnConfig::default(),
+                &DiscoveryOptions::default(),
+                &DiscoveryEnv {
+                    addopts: Some(&addopts),
+                    plugins: None,
+                    disable_plugin_autoload: true,
+                    pythonpath: None,
+                    python_exe: None,
+                    env_map: None,
+                },
+            )
+            .expect("discover shadowed plugin");
+            for f in &files_shadow {
+                assert_eq!(
+                    f.package_fixture_roots,
+                    vec!["tests".to_owned(), "tests/pkg".to_owned()],
+                    "{mod_name}: in-repo shadowed plugin must fail closed for {}",
+                    f.rel_path
+                );
+            }
+        }
     }
 }
