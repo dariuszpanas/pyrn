@@ -360,6 +360,12 @@ pub struct RunReport {
     pub pool_ready_ms: u64,
     pub tia_parse_ms: u64,
     pub tia_graph_ms: u64,
+    #[serde(default)]
+    pub trace_load_ms: u64,
+    #[serde(default)]
+    pub cas_lookup_ms: u64,
+    #[serde(default)]
+    pub cas_store_ms: u64,
     pub collect_total_ms: f64,
     pub db_setup_total_ms: f64,
     pub db_template_hits: u32,

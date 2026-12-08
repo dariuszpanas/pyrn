@@ -190,23 +190,51 @@ pub struct DynamicTraceFile {
     pub tests: Vec<DynamicTestTrace>,
 }
 
-fn intersect_vecs<'a>(lists: impl Iterator<Item = &'a [String]>) -> Vec<String> {
-    let mut iter = lists;
-    let Some(first) = iter.next() else {
+fn is_strictly_sorted(xs: &[String]) -> bool {
+    xs.windows(2).all(|w| w[0] < w[1])
+}
+
+fn sort_dedup_vec(mut v: Vec<String>) -> Vec<String> {
+    if !is_strictly_sorted(&v) {
+        v.sort_unstable();
+        v.dedup();
+    }
+    v
+}
+
+fn intersect_sorted_vecs<'a>(lists: impl Iterator<Item = &'a [String]>) -> Vec<String> {
+    let slices: Vec<&'a [String]> = lists.collect();
+    let Some((min_idx, min_slice)) = slices.iter().enumerate().min_by_key(|(_, s)| s.len()) else {
         return Vec::new();
     };
-    let mut acc: BTreeSet<String> = first.iter().cloned().collect();
-    if acc.is_empty() {
+    if min_slice.is_empty() {
         return Vec::new();
     }
-    for next in iter {
-        let next_set: BTreeSet<&str> = next.iter().map(String::as_str).collect();
-        acc.retain(|item| next_set.contains(item.as_str()));
+    let mut acc: Vec<&'a str> = min_slice.iter().map(String::as_str).collect();
+    let mut next_acc: Vec<&'a str> = Vec::with_capacity(acc.len());
+    for (idx, s) in slices.into_iter().enumerate() {
+        if idx == min_idx {
+            continue;
+        }
+        next_acc.clear();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < acc.len() && j < s.len() {
+            match acc[i].cmp(s[j].as_str()) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    next_acc.push(acc[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        std::mem::swap(&mut acc, &mut next_acc);
         if acc.is_empty() {
             return Vec::new();
         }
     }
-    acc.into_iter().collect()
+    acc.into_iter().map(str::to_owned).collect()
 }
 
 fn intersect_sets<'a>(sets: impl Iterator<Item = &'a BTreeSet<String>>) -> BTreeSet<String> {
@@ -227,21 +255,63 @@ fn intersect_sets<'a>(sets: impl Iterator<Item = &'a BTreeSet<String>>) -> BTree
     acc
 }
 
-fn subtract_vec(target: &mut Vec<String>, shared: &[String]) {
+fn subtract_sorted_vec(target: &mut Vec<String>, shared: &[String]) {
     if shared.is_empty() || target.is_empty() {
         return;
     }
-    let shared_set: BTreeSet<&str> = shared.iter().map(String::as_str).collect();
-    target.retain(|item| !shared_set.contains(item.as_str()));
+    let mut j = 0usize;
+    target.retain(|item| {
+        while j < shared.len() && shared[j].as_str() < item.as_str() {
+            j += 1;
+        }
+        !(j < shared.len() && shared[j].as_str() == item.as_str())
+    });
 }
 
 fn union_into_sorted_vec(target: &mut Vec<String>, shared: &[String]) {
     if shared.is_empty() {
         return;
     }
-    let mut merged: BTreeSet<String> = target.drain(..).collect();
-    merged.extend(shared.iter().cloned());
-    *target = merged.into_iter().collect();
+    if target.is_empty() {
+        *target = sort_dedup_vec(shared.to_vec());
+        return;
+    }
+    if is_strictly_sorted(target) && is_strictly_sorted(shared) {
+        let old = std::mem::take(target);
+        let mut merged = Vec::with_capacity(old.len() + shared.len());
+        let mut it = old.into_iter().peekable();
+        let mut j = 0usize;
+        while let Some(a) = it.peek() {
+            if j >= shared.len() {
+                break;
+            }
+            match a.as_str().cmp(shared[j].as_str()) {
+                std::cmp::Ordering::Less => merged.push(it.next().unwrap()),
+                std::cmp::Ordering::Greater => {
+                    merged.push(shared[j].clone());
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push(it.next().unwrap());
+                    j += 1;
+                }
+            }
+        }
+        merged.extend(it);
+        merged.extend_from_slice(&shared[j..]);
+        *target = merged;
+        return;
+    }
+    target.extend_from_slice(shared);
+    target.sort_unstable();
+    target.dedup();
+}
+
+#[inline]
+fn insert_str_if_absent(set: &mut BTreeSet<String>, value: &str) {
+    if !set.contains(value) {
+        set.insert(value.to_owned());
+    }
 }
 
 impl DynamicTraceFile {
@@ -259,58 +329,35 @@ impl DynamicTraceFile {
             .map(|t| {
                 let mut norm = t.clone();
                 norm.file_path = normalize_rel_path(&norm.file_path);
-                norm.executed_py_files = norm
-                    .executed_py_files
-                    .into_iter()
-                    .map(|p| normalize_rel_path(&p))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                norm.executed_symbols = norm
-                    .executed_symbols
-                    .into_iter()
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                norm.read_assets = norm
-                    .read_assets
-                    .into_iter()
-                    .map(|p| normalize_rel_path(&p))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                norm.listed_dirs = norm
-                    .listed_dirs
-                    .into_iter()
-                    .map(|p| {
-                        let n = normalize_rel_path(&p);
-                        if n == "." {
-                            n
-                        } else {
-                            n.trim_end_matches('/').to_owned()
-                        }
-                    })
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                norm.fixtures = norm
-                    .fixtures
-                    .into_iter()
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                norm.markers = norm
-                    .markers
-                    .into_iter()
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                norm.taint_reasons = norm
-                    .taint_reasons
-                    .into_iter()
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
+                norm.executed_py_files = sort_dedup_vec(
+                    norm.executed_py_files
+                        .into_iter()
+                        .map(|p| normalize_rel_path(&p))
+                        .collect(),
+                );
+                norm.executed_symbols = sort_dedup_vec(norm.executed_symbols);
+                norm.read_assets = sort_dedup_vec(
+                    norm.read_assets
+                        .into_iter()
+                        .map(|p| normalize_rel_path(&p))
+                        .collect(),
+                );
+                norm.listed_dirs = sort_dedup_vec(
+                    norm.listed_dirs
+                        .into_iter()
+                        .map(|p| {
+                            let n = normalize_rel_path(&p);
+                            if n == "." {
+                                n
+                            } else {
+                                n.trim_end_matches('/').to_owned()
+                            }
+                        })
+                        .collect(),
+                );
+                norm.fixtures = sort_dedup_vec(norm.fixtures);
+                norm.markers = sort_dedup_vec(norm.markers);
+                norm.taint_reasons = sort_dedup_vec(norm.taint_reasons);
                 norm
             })
             .collect();
@@ -328,18 +375,22 @@ impl DynamicTraceFile {
                 continue;
             }
             let shared = SharedFileTrace {
-                executed_py_files: intersect_vecs(
+                executed_py_files: intersect_sorted_vecs(
                     idxs.iter().map(|&i| tests[i].executed_py_files.as_slice()),
                 ),
-                executed_symbols: intersect_vecs(
+                executed_symbols: intersect_sorted_vecs(
                     idxs.iter().map(|&i| tests[i].executed_symbols.as_slice()),
                 ),
-                read_assets: intersect_vecs(idxs.iter().map(|&i| tests[i].read_assets.as_slice())),
-                listed_dirs: intersect_vecs(idxs.iter().map(|&i| tests[i].listed_dirs.as_slice())),
+                read_assets: intersect_sorted_vecs(
+                    idxs.iter().map(|&i| tests[i].read_assets.as_slice()),
+                ),
+                listed_dirs: intersect_sorted_vecs(
+                    idxs.iter().map(|&i| tests[i].listed_dirs.as_slice()),
+                ),
                 env_vars_read: intersect_sets(idxs.iter().map(|&i| &tests[i].env_vars_read)),
-                fixtures: intersect_vecs(idxs.iter().map(|&i| tests[i].fixtures.as_slice())),
-                markers: intersect_vecs(idxs.iter().map(|&i| tests[i].markers.as_slice())),
-                taint_reasons: intersect_vecs(
+                fixtures: intersect_sorted_vecs(idxs.iter().map(|&i| tests[i].fixtures.as_slice())),
+                markers: intersect_sorted_vecs(idxs.iter().map(|&i| tests[i].markers.as_slice())),
+                taint_reasons: intersect_sorted_vecs(
                     idxs.iter().map(|&i| tests[i].taint_reasons.as_slice()),
                 ),
             };
@@ -348,16 +399,16 @@ impl DynamicTraceFile {
             }
             for &i in &idxs {
                 let t = &mut tests[i];
-                subtract_vec(&mut t.executed_py_files, &shared.executed_py_files);
-                subtract_vec(&mut t.executed_symbols, &shared.executed_symbols);
-                subtract_vec(&mut t.read_assets, &shared.read_assets);
-                subtract_vec(&mut t.listed_dirs, &shared.listed_dirs);
+                subtract_sorted_vec(&mut t.executed_py_files, &shared.executed_py_files);
+                subtract_sorted_vec(&mut t.executed_symbols, &shared.executed_symbols);
+                subtract_sorted_vec(&mut t.read_assets, &shared.read_assets);
+                subtract_sorted_vec(&mut t.listed_dirs, &shared.listed_dirs);
                 for k in &shared.env_vars_read {
                     t.env_vars_read.remove(k);
                 }
-                subtract_vec(&mut t.fixtures, &shared.fixtures);
-                subtract_vec(&mut t.markers, &shared.markers);
-                subtract_vec(&mut t.taint_reasons, &shared.taint_reasons);
+                subtract_sorted_vec(&mut t.fixtures, &shared.fixtures);
+                subtract_sorted_vec(&mut t.markers, &shared.markers);
+                subtract_sorted_vec(&mut t.taint_reasons, &shared.taint_reasons);
             }
             file_shared.insert(file_path, shared);
         }
@@ -642,47 +693,47 @@ impl DynamicTraceIndex {
 
             for py in &t.executed_py_files {
                 let norm = normalize_rel_path(py);
-                file_agg.executed_py_files.insert(norm.clone());
-                base_agg.executed_py_files.insert(norm);
+                insert_str_if_absent(&mut file_agg.executed_py_files, &norm);
+                insert_str_if_absent(&mut base_agg.executed_py_files, &norm);
             }
             for sym in &t.executed_symbols {
-                file_agg.executed_symbols.insert(sym.clone());
-                base_agg.executed_symbols.insert(sym.clone());
+                insert_str_if_absent(&mut file_agg.executed_symbols, sym);
+                insert_str_if_absent(&mut base_agg.executed_symbols, sym);
             }
             for asset in &t.read_assets {
                 let norm = normalize_rel_path(asset);
-                file_agg.read_assets.insert(norm.clone());
-                base_agg.read_assets.insert(norm);
+                insert_str_if_absent(&mut file_agg.read_assets, &norm);
+                insert_str_if_absent(&mut base_agg.read_assets, &norm);
             }
             for dir in &t.listed_dirs {
                 let norm = normalize_rel_path(dir);
                 let clean = if norm == "." {
-                    norm
+                    norm.as_str()
                 } else {
-                    norm.trim_end_matches('/').to_string()
+                    norm.trim_end_matches('/')
                 };
-                file_agg.listed_dirs.insert(clean.clone());
-                base_agg.listed_dirs.insert(clean);
+                insert_str_if_absent(&mut file_agg.listed_dirs, clean);
+                insert_str_if_absent(&mut base_agg.listed_dirs, clean);
             }
             for env_k in &t.env_vars_read {
-                file_agg.env_vars_read.insert(env_k.clone());
-                base_agg.env_vars_read.insert(env_k.clone());
+                insert_str_if_absent(&mut file_agg.env_vars_read, env_k);
+                insert_str_if_absent(&mut base_agg.env_vars_read, env_k);
             }
             for fx in &t.fixtures {
                 if !fx.is_empty() {
-                    file_agg.fixtures.insert(fx.clone());
-                    base_agg.fixtures.insert(fx.clone());
+                    insert_str_if_absent(&mut file_agg.fixtures, fx);
+                    insert_str_if_absent(&mut base_agg.fixtures, fx);
                 }
             }
             for mk in &t.markers {
                 if !mk.is_empty() {
-                    file_agg.markers.insert(mk.clone());
-                    base_agg.markers.insert(mk.clone());
+                    insert_str_if_absent(&mut file_agg.markers, mk);
+                    insert_str_if_absent(&mut base_agg.markers, mk);
                 }
             }
             for reason in &t.taint_reasons {
-                file_agg.taint_reasons.insert(reason.clone());
-                base_agg.taint_reasons.insert(reason.clone());
+                insert_str_if_absent(&mut file_agg.taint_reasons, reason);
+                insert_str_if_absent(&mut base_agg.taint_reasons, reason);
             }
             file_agg.total_duration_ms += t.duration_ms;
             file_agg.dynamic_test_count += 1;
