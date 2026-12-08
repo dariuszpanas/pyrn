@@ -1,14 +1,14 @@
-name: 0.5.0 Hosted Benchmarks
+name: 0.5.0 Hosted Benchmarks (Rich)
 
 on:
   push:
-    branches: [feat/bench-release-0-5-hosted]
+    branches: [feat/bench-release-0-5-rich]
 
 permissions:
   contents: read
 
 concurrency:
-  group: pyrn-0-5-hosted-benchmarks
+  group: pyrn-0-5-hosted-benchmarks-rich
   cancel-in-progress: true
 
 jobs:
@@ -20,21 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - suite: django-ray
-            source: dariuszpanas/django-ray
-            revision: d0719b0cab789a55228b72446e08e5cab5fe0509
           - suite: rich
             source: Textualize/rich
             revision: 3a109ccdffe5b2d0e30684a304fbd388e99ce57b
-          - suite: flask
-            source: pallets/flask
-            revision: 49943b5a94413a530761350f04e896f76e8d620e
-          - suite: fastapi
-            source: fastapi/fastapi
-            revision: 0124309edd2a59c8413716739e267c4f4e6e2d14
-          - suite: pydantic
-            source: pydantic/pydantic
-            revision: 37dc34b4f001191b4f3db707cc52bac95baf17f0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +70,9 @@ jobs:
           git -C "$repo" fetch --depth=1 "https://github.com/$SOURCE.git" "$REVISION"
           git -C "$repo" checkout --quiet --detach FETCH_HEAD
           test "$(git -C "$repo" rev-parse HEAD)" = "$REVISION"
+          git -C "$repo" apply "$GITHUB_WORKSPACE/scripts/benchmark-rich-isolation.patch"
+          git -C "$repo" diff --check
+          git -C "$repo" diff -- tests/test_table.py > "$RUNNER_TEMP/benchmark-results/workload.patch"
           python=$(uv python find 3.12.15)
           cd "$repo"
           export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/benchmark-python"
