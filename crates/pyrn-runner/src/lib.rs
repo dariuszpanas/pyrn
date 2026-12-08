@@ -3234,6 +3234,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
         hasher.update(data);
     };
     write_lp(&mut h, b"pyrn.runtime-env.v2");
+    // Older workers and CAS passes predate fail-closed Hypothesis marker detection.
+    write_lp(&mut h, b"pyrn.hypothesis-taint.v1");
     write_lp(&mut h, interp_fp.fingerprint.as_bytes());
     match config_file_hash.as_deref() {
         Some(ch) => {

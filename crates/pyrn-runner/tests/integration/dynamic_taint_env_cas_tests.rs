@@ -4085,12 +4085,25 @@ def test_in_repo_get_annotations_prop_hook_tainted():
     assert ann["m"] == 1700000000
 "#,
     );
-    // Hypothesis-marked tests emit `dynamic:hypothesis` and never cache; clean siblings do.
+    // Cover callable markers with and without a bound method, plus malformed markers.
     write_text(
         &repo.join("tests/test_hypothesis.py"),
         r#"def test_hypothesis_never_cached():
     assert True
 test_hypothesis_never_cached.is_hypothesis_test = True
+
+class TestProperties:
+    def test_hypothesis_method_never_cached(self):
+        assert True
+    test_hypothesis_method_never_cached.is_hypothesis_test = True
+
+def test_ambiguous_marker_never_cached():
+    assert True
+test_ambiguous_marker_never_cached.is_hypothesis_test = None
+
+def test_false_marker_caches():
+    assert True
+test_false_marker_caches.is_hypothesis_test = False
 
 def test_clean_sibling_not_hypothesis():
     assert 1 + 1 == 2
@@ -4168,6 +4181,7 @@ def test_2_sibling_inherits_file_taint():
         "::test_unexecuted_abspath_caches",
         "::test_unexecuted_annotation_eval_caches",
         "::test_clean_sibling_not_hypothesis",
+        "::test_false_marker_caches",
     ] {
         assert_eq!(
             outcome(&r2, cached),
@@ -4178,6 +4192,8 @@ def test_2_sibling_inherits_file_taint():
     for rerun in [
         "::test_abspath_bytes_tainted",
         "::test_hypothesis_never_cached",
+        "::test_hypothesis_method_never_cached",
+        "::test_ambiguous_marker_never_cached",
         "::test_escaped_function_type_tainted",
         "::test_1_eval_tainted",
         "::test_2_sibling_inherits_file_taint",
@@ -4268,24 +4284,27 @@ def test_2_sibling_inherits_file_taint():
     )
     .expect("parse standalone trace")
     .into_expanded();
-    let hyp = parsed
-        .tests
-        .iter()
-        .find(|t| t.nodeid.ends_with("::test_hypothesis_never_cached"))
-        .expect("missing standalone hypothesis trace");
-    assert!(
-        hyp.taint_reasons.iter().any(|r| r == "dynamic:hypothesis"),
-        "standalone tracer missed dynamic:hypothesis: {:?}",
-        hyp.taint_reasons
-    );
-    let clean_sib = parsed
-        .tests
-        .iter()
-        .find(|t| t.nodeid.ends_with("::test_clean_sibling_not_hypothesis"))
-        .expect("missing standalone clean sibling trace");
-    assert!(
-        clean_sib.taint_reasons.is_empty(),
-        "clean sibling must stay untainted: {:?}",
-        clean_sib.taint_reasons
-    );
+    for (nodeid, expected_reasons) in [
+        (
+            "::test_hypothesis_never_cached",
+            &["dynamic:hypothesis"][..],
+        ),
+        (
+            "::test_hypothesis_method_never_cached",
+            &["dynamic:hypothesis"][..],
+        ),
+        (
+            "::test_ambiguous_marker_never_cached",
+            &["dynamic:hypothesis_marker_unverified"][..],
+        ),
+        ("::test_false_marker_caches", &[][..]),
+        ("::test_clean_sibling_not_hypothesis", &[][..]),
+    ] {
+        let trace = parsed
+            .tests
+            .iter()
+            .find(|t| t.nodeid.ends_with(nodeid))
+            .unwrap_or_else(|| panic!("missing standalone trace {nodeid}"));
+        assert_eq!(trace.taint_reasons, expected_reasons, "{nodeid}");
+    }
 }
