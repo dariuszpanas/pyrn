@@ -1602,16 +1602,16 @@ pub async fn execute_unified_run_with_env(
             .await?
         };
 
-        // Fail-closed dynamic-plugin or daemon-runtime-fingerprint mismatch fallback: if any
-        // worker observed a dynamic non-conftest plugin registration during collection (or the
-        // daemon's executed `daemon_runtime_env_fp` differed from the client CAS fingerprint)
-        // while CAS or empty-collection hits skipped or excluded tests, re-run all selected files
-        // cleanly without cache exclusions and merge preserving Pass 1 failures.
+        // A late plugin change or a completion hook that needs the executed tests can invalidate
+        // speculative hits. The daemon runtime must also match the client CAS fingerprint.
+        // Re-run the selection without exclusions and preserve Pass 1 failures.
         let daemon_rt_fp_mismatch = use_daemon
             && runtime_fp_opt.as_ref().is_none_or(|(_, client_rt_fp)| {
                 rep.daemon_runtime_env_fp.as_deref() != Some(client_rt_fp.as_str())
             });
-        if (rep.dynamic_plugin_registered || daemon_rt_fp_mismatch)
+        if (rep.dynamic_plugin_registered
+            || rep.session_finalization_required == Some(true)
+            || daemon_rt_fp_mismatch)
             && (cached_count > 0 || empty_cached_count > 0)
         {
             let mut fallback_cfg = exec_cfg.clone();

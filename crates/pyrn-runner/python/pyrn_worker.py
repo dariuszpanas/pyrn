@@ -5550,6 +5550,109 @@ def _filter_ignored_collect_paths(
     return kept
 
 
+def _logfire_completion_disabled(
+    impl: Any, config: Any, trusted_getoption: tuple[Any, Any, Any] | None
+) -> bool:
+    """Verify Logfire's early return for an explicit --no-logfire."""
+    from argparse import Namespace
+    from dis import get_instructions
+    from inspect import getattr_static
+    from itertools import islice
+
+    from _pytest.config import Config
+    from _pytest.config.argparsing import Parser
+
+    fn = impl.function
+    plugin = sys.modules.get("logfire._internal.integrations.pytest")
+    if (
+        type(plugin) is not ModuleType
+        or impl.plugin is not plugin
+        or type(fn) is not FunctionType
+        or type(config) is not Config
+    ):
+        return False
+    bindings = vars(plugin)
+    if any(type(key) is not str for key in bindings):
+        return False
+    enabled = bindings.get("_is_enabled")
+    options = getattr_static(config, "option", None)
+    getoption = getattr_static(config, "getoption", None)
+    if (
+        bindings.get("pytest_sessionfinish") is not fn
+        or type(enabled) is not FunctionType
+        or fn.__globals__ is not bindings
+        or enabled.__globals__ is not bindings
+        or trusted_getoption is None
+        or trusted_getoption[1] is None
+        or Config.__getattribute__ is not object.__getattribute__
+        or getoption is not trusted_getoption[0]
+        or getattr_static(Config, "getoption", None) is not getoption
+        or getoption.__code__ is not trusted_getoption[1]
+        or "getattr" in getoption.__globals__
+        or getoption.__builtins__.get("getattr") is not trusted_getoption[2]
+        or type(options) is not Namespace
+        or Namespace.__getattribute__ is not object.__getattribute__
+        or any(type(key) is not str for key in vars(options))
+        or vars(options).get("no_logfire") is not True
+    ):
+        return False
+
+    # Pytest 9.1 moved the spelling-to-destination mapping to Parser.
+    parser = getattr_static(config, "_parser", None)
+    if type(parser) is not Parser or Parser.__getattribute__ is not object.__getattribute__:
+        return False
+    lookup_names = trusted_getoption[1].co_names
+    if "_arg2dest" in lookup_names and "_opt2dest" not in lookup_names:
+        dest = getattr_static(config, "_arg2dest", None)
+    elif "_arg2dest" not in lookup_names and "_opt2dest" in lookup_names:
+        dest = getattr_static(parser, "_opt2dest", None)
+    else:
+        return False
+    if type(dest) is not dict or any(type(key) is not str for key in dest):
+        return False
+    name = dest.get("--no-logfire")
+    if type(name) is not str or name != "no_logfire":
+        return False
+
+    # Check the live early-return branches. Installed hooks with the same name
+    # may have different behavior, and test code can replace either function.
+    def disabled_guard(config):
+        if config.getoption("--no-logfire", default=False):
+            return False
+        return True
+
+    def finish_guard(session, exitstatus):
+        if not _is_enabled(session.config):  # noqa: F821
+            return
+        return exitstatus
+
+    for actual, expected in ((enabled, disabled_guard), (fn, finish_guard)):
+        code = actual.__code__
+        if code.co_argcount != expected.__code__.co_argcount or code.co_kwonlyargcount:
+            return False
+        if any(type(name) is not str for name in code.co_names + code.co_varnames):
+            return False
+        # dis formats constants. Restrict the inspected code to normal scalar
+        # constants and keyword-name tuples before asking it to disassemble.
+        if any(
+            type(value) not in (str, int, float, bool, type(None))
+            and not (type(value) is tuple and all(type(name) is str for name in value))
+            for value in code.co_consts
+        ):
+            return False
+        prefix = []
+        for instruction in get_instructions(expected):
+            prefix.append((instruction.opname, type(instruction.argval), instruction.argval))
+            if instruction.opname.startswith("RETURN_"):
+                break
+        if prefix != [
+            (instruction.opname, type(instruction.argval), instruction.argval)
+            for instruction in islice(get_instructions(actual), len(prefix))
+        ]:
+            return False
+    return True
+
+
 def _is_benign_session_completion_hook(
     hook_name: str,
     impl: Any,
@@ -5558,6 +5661,7 @@ def _is_benign_session_completion_hook(
     trusted_site_dirs: tuple[str, ...],
     root_str: str | None,
     root_lower: str | None,
+    trusted_getoption: tuple[Any, Any, Any] | None = None,
 ) -> bool:
     """Return True only when a completion hook is a verified built-in, display-only, or inactive plugin no-op."""
     import inspect
@@ -5592,6 +5696,13 @@ def _is_benign_session_completion_hook(
 
     fn_name = getattr(fn, "__name__", "")
     try:
+        if (hook_name, module, fn_name) == (
+            "pytest_sessionfinish",
+            "logfire._internal.integrations.pytest",
+            "pytest_sessionfinish",
+        ):
+            return _logfire_completion_disabled(impl, py_config, trusted_getoption)
+
         # pytest-pretty: only records `end_time = perf_counter_ns()` for terminal formatting.
         if (hook_name, module, fn_name) == (
             "pytest_sessionfinish",
@@ -5678,6 +5789,7 @@ def _requires_session_finalization(
     trusted_site_dirs: tuple[str, ...] = (),
     root_str: str | None = None,
     root_lower: str | None = None,
+    trusted_getoption: tuple[Any, Any, Any] | None = None,
 ) -> bool:
     """Project/plugin completion hooks must finish before a run can be accepted."""
     # TerminalReporter dispatches terminal_summary from its built-in sessionfinish
@@ -5695,6 +5807,7 @@ def _requires_session_finalization(
                 trusted_site_dirs,
                 root_str,
                 root_lower,
+                trusted_getoption,
             ):
                 return True
     return False
@@ -7726,7 +7839,7 @@ def main() -> int:
 
     import _pytest
     import pytest
-    from _pytest.config import _prepareconfig
+    from _pytest.config import Config, _prepareconfig
     from _pytest.main import Session
 
     # Start coverage AFTER importing pytest internals (avoiding tracing ~150 pytest/pluggy
@@ -7782,6 +7895,9 @@ def main() -> int:
         root_s = root_s + os.sep
     root_str = root_s
     root_lower = root_s.lower()
+    trusted_getoption = (Config.getoption, getattr(Config.getoption, "__code__", None), getattr)
+    session_teardown = Session.teardown
+    session_teardown_code = getattr(session_teardown, "__code__", None)
     worker_plugin = _WorkerPlugin(root_str, root_lower, pytest.Module)
     extra_benign: list[str] = []
     if sqlite_template_path:
@@ -7922,6 +8038,24 @@ def main() -> int:
             tracer.end_boot_capture()
         if restored_env_addopts:
             os.environ["PYTEST_ADDOPTS"] = orig_env_addopts  # type: ignore[assignment]
+
+    def _worker_requires_session_finalization() -> bool:
+        trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
+        # A session fixture can change Logfire's option during shutdown. Only
+        # use the disabled-hook proof when the stock node teardown is all that remains.
+        finalizers, _ = session._setupstate.stack.get(session, ([], None))
+        stock_teardown = not finalizers or (
+            len(finalizers) == 1
+            and type(finalizers[0]) is MethodType
+            and finalizers[0].__self__ is session
+            and finalizers[0].__func__ is session_teardown
+            and session_teardown_code is not None
+            and session_teardown.__code__ is session_teardown_code
+        )
+        logfire_guard = trusted_getoption if stock_teardown else None
+        return _requires_session_finalization(
+            py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower, logfire_guard
+        )
 
     # Preserve marker/keyword expressions loaded from project addopts or extra_pytest_args
     # when per-unit commands omit explicit CLI `-m`/`-k`.
@@ -8379,10 +8513,7 @@ def main() -> int:
                     tracer.end_collect()
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
 
-            trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
-            if _requires_session_finalization(
-                py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower
-            ):
+            if _worker_requires_session_finalization():
                 if active_cov is not None and not continuous_cold_cov:
                     finalize_cov_on_shutdown = True
                 chan.send({"event": "session_finalization_required"})
@@ -8839,10 +8970,7 @@ def main() -> int:
                 done_payload["trace_backend"] = tracer.backend
             if _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
-            trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
-            if _requires_session_finalization(
-                py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower
-            ):
+            if _worker_requires_session_finalization():
                 if active_cov is not None and not continuous_cold_cov:
                     finalize_cov_on_shutdown = True
                 chan.send({"event": "session_finalization_required"})
