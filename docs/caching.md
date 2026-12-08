@@ -1,6 +1,31 @@
 # Content-addressed caching
 
-`pyrn --cache` avoids re-executing unchanged passing tests using a multi-process SQLite WAL cache (`CasTestCache`) keyed by 64-hex domain-separated BLAKE3 closure digests (`pyrn.test-key.v3`). Cache keys contain **zero absolute paths**, so entries remain portable across commits, branches, CI runners, and Git worktrees.
+`pyrn run --cache` reuses passing test results through a multi-process SQLite WAL cache
+(`CasTestCache`). Entries use domain-separated BLAKE3 closure digests (`pyrn.test-key.v3`).
+Tests that observe checkout location include a digest of the checkout path in their keys.
+
+## What a cache hit verifies
+
+A hit reuses an earlier passing result for the same static test family in the same cache role,
+project, and runtime fingerprint. The key covers tracked test code, dependencies, assets, and
+environment inputs. Each role (`agent` or `verify`) has independent passing results.
+
+| Tier | Dependency tracking for cache keys | Selection with `--tia` |
+| --- | --- | --- |
+| `strict` | Hashes Python ASTs and can narrow dependencies to verified symbols. Source-sensitive tests use raw bytes. | Selects impacted tests with symbol-level pruning when enabled. |
+| `transitive` | Hashes raw bytes across the file-level dependency closure. | Selects impacted tests at file granularity. |
+| `full` | Uses the same raw-byte closure rules as `transitive`. | Selects the full suite within configured test targets and pytest selectors. |
+
+All tiers require passing, untainted results and a fingerprinted Python runtime. Dynamic plugin
+registration and required session completion prevent seeding. When a worker detects either
+condition, the runner also reruns the selection with its provisional cache exclusions removed.
+Explicit `--tier full --cache` can reuse results. An automatic TIA fallback with a recorded reason
+bypasses cache reads. With `--cache` omitted, pytest and TIA selection rules still apply and the
+selected tests execute without result reuse.
+
+Use [tainted markers or fixtures](configuration.md) for tests that depend on live external services
+or other untracked state. The [benchmark guide](benchmarks.md#verify-cas-on-five-public-suites)
+reports costs and hit counts on five public suites.
 
 ## Canonical AST and cache encoding migration
 
@@ -205,7 +230,7 @@ the policy are skipped when first running the updated version.
 When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v2` covering the resolved interpreter binary, stdlib, `site-packages` code/extensions/metadata and non-`.py` package data files up to `4 MiB`, `[pytest11]` entry points, user-site, `.pth`/editable targets and their non-`.py` package data files up to `4 MiB` including `<venv>/src/`, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active or authoritative `--base` pytest config files including `-c` / `-o pythonpath=...` from sanitized `PYTEST_ADDOPTS`, sanitized `PYTEST_ADDOPTS` tokens, and extra pytest arguments) and folds it with `env_fingerprint`, authoritative `--base` configuration digests (`pyrn.auth-root-cfg.v1`), `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v4`):
 
 - **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection (and Python version metadata is resolved without spawning a subprocess via `pyvenv.cfg` + cached probes). When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.
-- **Stat-cached parallel directory walks**: On Unix, `env_fp` uses an atomic, BLAKE3-verified binary stat cache (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`, with an in-process mirror, 2-second `mtime`/`ctime` recency guards, and `size`, `mtime_ns`, `ctime_ns`, `dev`, `ino` verification). On Windows, `env_fp` uses parallel reusable-buffer BLAKE3 content hashing instead of persistent stat caching (under `#![forbid(unsafe_code)]`, Windows `MetadataExt` exposes file creation time rather than NTFS `ChangeTime`, so content hashing guarantees 100% CAS soundness).
+- **Stat-cached parallel directory walks**: On Unix, `env_fp` uses an atomic, BLAKE3-verified binary stat cache (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`, with an in-process mirror, 2-second `mtime`/`ctime` recency guards, and `size`, `mtime_ns`, `ctime_ns`, `dev`, `ino` verification). On Windows, `env_fp` uses parallel reusable-buffer BLAKE3 content hashing. The metadata available to Rust exposes file creation time, so the fingerprint reads file contents to detect in-place edits.
 - **Fail-closed diagnostics**: Unresolvable environments fail closed by emitting a diagnostic warning on `stderr` and disabling CAS reads and seeding.
 
 ### Monotonic cross-tier dual-seeding
