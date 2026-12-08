@@ -440,6 +440,9 @@ pub struct RunReport {
     /// `+symbols+reflect_lines+getattr_ctx` backend.
     #[serde(default)]
     pub trace_getattr_ctx_verified: bool,
+    /// True when every traced unit checked the configured POSIX cwd normalization sites.
+    #[serde(default)]
+    pub trace_cwd_abspath_verified: bool,
     /// Project/plugin completion hooks were active; these sessions cannot seed cached passes.
     /// `None` identifies older daemons without the completion contract.
     #[serde(default)]

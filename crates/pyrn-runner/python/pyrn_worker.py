@@ -36,7 +36,7 @@ import socket
 import sys
 import time
 from pathlib import Path
-from types import FunctionType, GetSetDescriptorType, MethodType
+from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType, MethodType, ModuleType
 
 
 # Built-in pytest-django / pytest autouse guards that are strict no-ops for pure tests in modules
@@ -1457,22 +1457,160 @@ def _top_sym_from_qualname(qualname: str) -> str:
 
 
 _GCTX_PREFIX = "\x00gctx:"
+_CWD_ABSPATH_PREFIX = "\x00cwd:"
+
+
+def _posix_cwd_abspath_guard() -> Any:
+    """Capture the reviewed CPython 3.12 POSIX path functions before pytest starts."""
+    if os.name != "posix" or sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+
+    import _imp
+    import _thread
+    import builtins
+    import marshal
+    import posix
+    import posixpath
+    from dis import _unpack_opargs, opmap
+
+    try:
+        frozen = _imp.get_frozen_object("posixpath")
+        code_by_name = {
+            code.co_name: code for code in frozen.co_consts if type(code) is CodeType
+        }
+        names = ("abspath", "isabs", "_get_sep")
+        functions = tuple(vars(posixpath)[name] for name in names)
+        if any(
+            type(fn) is not FunctionType
+            or marshal.dumps(fn.__code__, 2) != marshal.dumps(code_by_name[name], 2)
+            for name, fn in zip(names, functions)
+        ):
+            return None
+    except (AttributeError, ImportError, KeyError, TypeError, ValueError):
+        return None
+
+    native = {name: vars(posix).get(name) for name in ("getcwd", "fspath", "_path_normpath")}
+    if any(
+        type(fn) is not BuiltinFunctionType or fn.__self__ is not posix or fn.__name__ != name
+        for name, fn in native.items()
+    ):
+        return None
+    if (
+        type(isinstance) is not BuiltinFunctionType
+        or isinstance.__self__ is not builtins
+        or isinstance.__name__ != "isinstance"
+    ):
+        return None
+    cwd = native["getcwd"]
+    os_bindings = {"path": posixpath, "getcwd": cwd, "fspath": native["fspath"]}
+    path_bindings = dict(zip(names, functions), os=os, normpath=native["_path_normpath"])
+    builtins_dict = vars(builtins)
+    builtin_bindings = {"isinstance": isinstance, "bytes": type(b"")}
+    function_codes = tuple((fn, fn.__code__) for fn in functions)
+    thread_count = _thread._count
+    load_name = opmap["LOAD_NAME"]
+    load_attr = opmap["LOAD_ATTR"]
+    store_name = opmap["STORE_NAME"]
+    expected_opcodes = [
+        (load_name, "os"),
+        (load_attr, ("path", 0)),
+        (load_attr, ("abspath", 1)),
+        (opmap["PUSH_NULL"], None),
+        (load_name, "os"),
+        (load_attr, ("getcwd", 0)),
+        (opmap["CALL"], 0),
+        (opmap["CALL"], 1),
+        (store_name, None),
+    ]
+    permitted_tail = {opmap["JUMP_FORWARD"], opmap["JUMP_BACKWARD"], opmap["RETURN_CONST"]}
+
+    def match_assignment(frame: Any, line: int) -> bool:
+        # Check the live code as well as the source plan. Inspect only opcode
+        # numbers and names, never the representation of a code constant.
+        code = frame.f_code
+        names = code.co_names
+        if any(type(name) is not str for name in names):
+            return False
+        ranges = [(start, end) for start, end, ln in code.co_lines() if ln == line]
+        opcodes = []
+        for offset, op, arg in _unpack_opargs(code.co_code):
+            if offset < frame.f_lasti:
+                continue
+            if not any(start <= offset < end for start, end in ranges):
+                break
+            if op == load_name:
+                arg = names[arg]
+            elif op == load_attr:
+                arg = (names[arg >> 1], arg & 1)
+            elif op == store_name:
+                arg = None
+            opcodes.append((op, arg))
+        end = len(expected_opcodes)
+        return opcodes[:end] == expected_opcodes and all(op in permitted_tail for op, _ in opcodes[end:])
+
+    def match_bindings(values: dict, expected: dict, absent: tuple = ()) -> bool:
+        # Traverse raw entries so even non-string keys cannot run equality callbacks.
+        n = 0
+        for key, value in dict.items(values):
+            if type(key) is not str or key in absent:
+                return False
+            if key in expected:
+                if value is not expected[key]:
+                    return False
+                n += 1
+        return n == len(expected)
+
+    def check(frame: Any, root: str, line: int) -> bool:
+        if (
+            thread_count()
+            or type(os) is not ModuleType
+            or type(posixpath) is not ModuleType
+            or type(frame.f_globals) is not dict
+            or frame.f_locals is not frame.f_globals
+            or not match_assignment(frame, line)
+            or not match_bindings(frame.f_globals, {"os": os})
+            or not match_bindings(vars(os), os_bindings)
+            or not match_bindings(vars(posixpath), path_bindings, tuple(builtin_bindings))
+            or not match_bindings(builtins_dict, builtin_bindings)
+            or any(
+                fn.__code__ is not code
+                or fn.__globals__ is not vars(posixpath)
+                or fn.__builtins__ is not builtins_dict
+                for fn, code in function_codes
+            )
+        ):
+            return False
+        # Native getcwd returns an absolute str. On this branch abspath only
+        # checks its prefix and applies the native lexical normpath.
+        return cwd() == root
+
+    return check
+
+
+_CHECK_POSIX_CWD_ABSPATH = _posix_cwd_abspath_guard()
 
 
 def _expand_reflect_symbol_lines(
     raw: Any,
-) -> tuple[dict[str, frozenset[int]] | None, dict[str, frozenset[int]] | None]:
+) -> tuple[
+    dict[str, frozenset[int]] | None,
+    dict[str, frozenset[int]] | None,
+    dict[str, frozenset[int]] | None,
+]:
     if raw is None or not isinstance(raw, dict):
-        return None, None
+        return None, None, None
     out: dict[str, frozenset[int]] = {}
     gctx_out: dict[str, frozenset[int]] = {}
+    cwd_out: dict[str, frozenset[int]] = {}
     gctx_valid = True
     for sym_key, spans in raw.items():
         if not isinstance(sym_key, str):
             gctx_valid = False
             continue
-        if sym_key.startswith(_GCTX_PREFIX):
-            base_sym = sym_key[len(_GCTX_PREFIX) :]
+        is_cwd = sym_key.startswith(_CWD_ABSPATH_PREFIX)
+        if is_cwd or sym_key.startswith(_GCTX_PREFIX):
+            prefix = _CWD_ABSPATH_PREFIX if is_cwd else _GCTX_PREFIX
+            base_sym = sym_key[len(prefix) :]
             if not isinstance(spans, list) or not spans or "::" not in base_sym:
                 gctx_valid = False
                 continue
@@ -1505,8 +1643,9 @@ def _expand_reflect_symbol_lines(
                 gctx_valid = False
                 continue
             frozen_g = frozenset(glines)
-            prev_g = gctx_out.get(base_sym)
-            gctx_out[base_sym] = frozen_g if prev_g is None else (prev_g | frozen_g)
+            guarded = cwd_out if is_cwd else gctx_out
+            prev_g = guarded.get(base_sym)
+            guarded[base_sym] = frozen_g if prev_g is None else (prev_g | frozen_g)
             continue
         if not isinstance(spans, list):
             continue
@@ -1525,7 +1664,7 @@ def _expand_reflect_symbol_lines(
         frozen = frozenset(lines)
         prev = out.get(sym_key)
         out[sym_key] = frozen if prev is None else (prev | frozen)
-    return out, (gctx_out if gctx_valid else None)
+    return out, (gctx_out if gctx_valid else None), (cwd_out if gctx_valid else None)
 
 
 def _code_overlaps_lines(code: Any, lines: frozenset[int]) -> bool:
@@ -1591,8 +1730,8 @@ class _WorkerTracer:
         self._import_dirs_by_file: dict[str, set[str]] = {}
         self._import_taints_by_file: dict[str, set[str]] = {}
         self._import_syms_by_file: dict[str, set[str]] = {}
-        self._reflect_lines, self._getattr_ctx_specs = _expand_reflect_symbol_lines(
-            reflect_symbol_lines
+        self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs = (
+            _expand_reflect_symbol_lines(reflect_symbol_lines)
         )
         self._getattr_ctx_failed: bool = (
             reflect_symbol_lines is not None and self._getattr_ctx_specs is None
@@ -1687,9 +1826,19 @@ class _WorkerTracer:
             )
             else ""
         )
+        cwd_suffix = (
+            "+cwd_abspath"
+            if (
+                line_suffix
+                and self._cwd_abspath_specs is not None
+                and self.repo_tool_id is not None
+                and _CHECK_POSIX_CWD_ABSPATH is not None
+            )
+            else ""
+        )
         return (
             f"sys.monitoring.PY_START+{mode}({self.granularity})+audit+environ"
-            f"{sym_suffix}{line_suffix}{gctx_suffix}"
+            f"{sym_suffix}{line_suffix}{gctx_suffix}{cwd_suffix}"
         )
 
     def _add_cap_asset(self, cap: _ActiveTestCapture, rel: str) -> None:
@@ -1751,6 +1900,9 @@ class _WorkerTracer:
             return False
         sym_key = f"{rel}::{_top_sym_from_qualname(code.co_qualname)}"
         tainted_lines = self._reflect_lines.get(sym_key)
+        cwd_lines = self._cwd_abspath_specs.get(sym_key) if self._cwd_abspath_specs else None
+        if cwd_lines:
+            tainted_lines = (tainted_lines or frozenset()) | cwd_lines
         need_line = tainted_lines is not None and _code_overlaps_lines(code, tainted_lines)
         gctx_lines = (
             self._getattr_ctx_specs.get(sym_key) if self._getattr_ctx_specs is not None else None
@@ -1796,15 +1948,30 @@ class _WorkerTracer:
         _, rel, sym_key, tainted_lines = entry
         if lineno is not None and lineno not in tainted_lines:
             return sys.monitoring.DISABLE
+        if (
+            code.co_name == "<module>"
+            and self._cwd_abspath_specs
+            and lineno in self._cwd_abspath_specs.get(sym_key, ())
+            and lineno not in self._reflect_lines.get(sym_key, ())
+            and _CHECK_POSIX_CWD_ABSPATH is not None
+        ):
+            try:
+                frame = sys._getframe(1)
+                if frame.f_code is code and _CHECK_POSIX_CWD_ABSPATH(frame, str(self.root), lineno):
+                    return None
+            except Exception:
+                # A failed check leaves the ordinary reflective-line taint.
+                pass
         self._emit_reflect_line_taint(rel, sym_key)
         return None
 
     def update_reflect_symbol_lines(self, raw: Any) -> None:
         if raw is None:
             return
-        new_map, new_gctx = _expand_reflect_symbol_lines(raw)
+        new_map, new_gctx, new_cwd = _expand_reflect_symbol_lines(raw)
         if new_map is None:
             self._getattr_ctx_specs = None
+            self._cwd_abspath_specs = None
             self._getattr_ctx_failed = True
             self.backend = self._format_backend()
             return
@@ -1813,7 +1980,7 @@ class _WorkerTracer:
         if self._boot_unlined_syms:
             for sym_key in list(self._boot_unlined_syms):
                 rel = sym_key.rsplit("::", 1)[0]
-                if sym_key in new_map:
+                if sym_key in new_map or (new_cwd is not None and sym_key in new_cwd):
                     self._import_taints_by_file.setdefault(rel, set()).add(
                         f"dynamic:reflect_line:{sym_key}"
                     )
@@ -1843,6 +2010,7 @@ class _WorkerTracer:
         self._getattr_ctx_armed_codes.clear()
         self._reflect_lines = new_map
         self._getattr_ctx_specs = new_gctx
+        self._cwd_abspath_specs = new_cwd
         self._stale_reflect_files.clear()
         for cid, (code, rel, _) in list(self._repo_code_rels.items()):
             self._arm_reflect_line_if_needed(code, rel, is_active=(cid in self._fired_repo_codes))
@@ -1927,8 +2095,8 @@ class _WorkerTracer:
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         if not self._installed:
             if reflect_symbol_lines is not None:
-                self._reflect_lines, self._getattr_ctx_specs = _expand_reflect_symbol_lines(
-                    reflect_symbol_lines
+                self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs = (
+                    _expand_reflect_symbol_lines(reflect_symbol_lines)
                 )
                 if self._getattr_ctx_specs is None:
                     self._getattr_ctx_failed = True
@@ -2019,6 +2187,8 @@ class _WorkerTracer:
                         k for k in self._getattr_ctx_specs if k.rsplit("::", 1)[0] == rel
                     ]:
                         self._getattr_ctx_specs.pop(k, None)
+                if self._cwd_abspath_specs is not None:
+                    self._cwd_abspath_specs.pop(f"{rel}::<module>", None)
                 self._stale_reflect_files.add(rel)
         for fk in [
             fk
