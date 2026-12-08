@@ -66,17 +66,33 @@ async fn guarded_cwd_abspath_caches_and_reruns_after_asset_change() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
+    let capability = Command::new(&python)
         .args([
             "-c",
-            "import sys; raise SystemExit(sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12))",
+            r#"import posix, posixpath, sys
+
+if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
+    print('skip')
+elif (posixpath.__spec__.origin == 'frozen'
+      and posixpath.normpath is getattr(posix, '_path_normpath', None)):
+    print('guarded')
+else:
+    print('fallback')
+"#,
         ])
-        .status()
-        .expect("check CPython")
-        .success()
-    {
-        return;
-    }
+        .output()
+        .expect("check CPython path implementation");
+    assert!(
+        capability.status.success(),
+        "{}",
+        String::from_utf8_lossy(&capability.stderr)
+    );
+    let supports_guard = match String::from_utf8_lossy(&capability.stdout).trim() {
+        "skip" => return,
+        "guarded" => true,
+        "fallback" => false,
+        other => panic!("unexpected path implementation: {other}"),
+    };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
@@ -128,12 +144,25 @@ def test_version():
         .await
         .expect("cold run");
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
-    assert!(cold.report.trace_cwd_abspath_verified);
-    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    if supports_guard {
+        assert!(cold.report.trace_cwd_abspath_verified);
+        assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    }
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
-    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+    let version = warm
+        .report
+        .results
+        .iter()
+        .find(|test| test.nodeid == "tests/test_version.py::test_version")
+        .expect("version test outcome");
+    if supports_guard {
+        assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+        assert_eq!(version.outcome, TestOutcome::Cached);
+    } else {
+        assert_eq!(version.outcome, TestOutcome::Passed);
+    }
 
     write_text(&repo.join("VERSION"), "second\n");
     let changed = execute_unified_run_with_env(&opts, Some(&env))
@@ -149,10 +178,12 @@ def test_version():
         outcomes["tests/test_version.py::test_version"],
         TestOutcome::Failed
     );
-    assert_eq!(
-        outcomes["tests/test_independent.py::test_independent"],
-        TestOutcome::Cached
-    );
+    if supports_guard {
+        assert_eq!(
+            outcomes["tests/test_independent.py::test_independent"],
+            TestOutcome::Cached
+        );
+    }
 }
 
 #[tokio::test]
