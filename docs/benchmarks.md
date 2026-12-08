@@ -94,8 +94,19 @@ reused static test family, which can cover multiple cases. The report flagged dy
 registration in Flask and required session finalization in FastAPI, Pydantic, and django-ray.
 See [the Verify CAS tracking issue](https://github.com/dariuszpanas/pyrn/issues/219) for follow-up.
 
-On the same FastAPI revision with the standard plugins and four workers, the first and second runs
-with result caching and symbol tracing disabled took 27.995 s and 46.786 s, respectively.
+We also ran FastAPI and Pydantic twice with result caching and symbol tracing disabled, using the
+same revisions, standard plugins, and four workers. FastAPI's nodeids and outcomes matched exactly.
+Pydantic's outcome counts matched per base nodeid. Some Pydantic parameter IDs included
+process-local object addresses.
+
+| Public suite | Cold with Verify CAS | Warm with Verify CAS | First run without CAS or symbol tracing | Second run without CAS or symbol tracing |
+| --- | ---: | ---: | ---: | ---: |
+| FastAPI | 32.812 s | 49.643 s | 27.995 s | 46.786 s |
+| Pydantic | 73.924 s | 63.277 s | 62.246 s | 51.194 s |
+
+Pydantic collected 6,173 cases through its `tests/pydantic_core` symlink in the full run. A control
+run with the 7,400 unlinked cases still produced zero warm hits because it required session
+finalization and still reported runtime reflection taints.
 
 Runtime dependency tracing and input fingerprinting let Verify CAS reuse results when it can
 verify their inputs. They add work when tests run again, and required session completion can also
