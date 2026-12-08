@@ -78,11 +78,25 @@ fn assert_failure(out: &pyrn_runner::UnifiedRunOutcome, expected_errors: usize) 
 
 #[tokio::test]
 async fn disabled_logfire_allows_cache_hits_until_a_dependency_changes() {
+    disabled_logfire_cache_round_trip(false).await;
+}
+
+#[tokio::test]
+async fn stock_tmp_path_teardown_allows_cache_hits_until_a_dependency_changes() {
+    disabled_logfire_cache_round_trip(true).await;
+}
+
+async fn disabled_logfire_cache_round_trip(use_tmp_path: bool) {
     let Some(python) = test_python() else {
         return;
     };
+    let requirements = if use_tmp_path {
+        "import sys, pytest; raise SystemExit(not (sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12) and pytest.__version__ == '9.1.1'))"
+    } else {
+        "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))"
+    };
     if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .args(["-c", requirements])
         .status()
         .unwrap()
         .success()
@@ -128,17 +142,21 @@ def pytest_sessionfinish(session, exitstatus):
 
     let repo = temp.path().join("repo");
     let cache = temp.path().join("cache");
-    fixture(
-        &repo,
-        "",
+    let test_args = if use_tmp_path {
+        "request, tmp_path"
+    } else {
+        "request"
+    };
+    let tests = format!(
         r#"from dependency import value
 
-def test_dependency(request):
+def test_dependency({test_args}):
     if value() == 333:
         request.config.option.no_logfire = False
     assert value() in (1, 333)
-"#,
+"#
     );
+    fixture(&repo, "", &tests);
     let dep = repo.join("dependency.py");
     fs::write(&dep, "def value():\n    return 1\n").unwrap();
     fs::write(
@@ -203,6 +221,21 @@ def test_dependency(request):
     let active = execute_unified_run(&opts).await.unwrap();
     assert_failure(&active, 1);
     assert_eq!(active.report.passed, 2, "{active:?}");
+
+    if use_tmp_path {
+        fs::write(
+            repo.join("conftest.py"),
+            r#"def pytest_fixture_post_finalizer(fixturedef, request):
+    if fixturedef.argname == 'tmp_path_factory':
+        request.config.option.no_logfire = False
+"#,
+        )
+        .unwrap();
+        opts.run.extra_pytest_args.push("--no-logfire".to_owned());
+        let custom = execute_unified_run(&opts).await.unwrap();
+        assert_failure(&custom, 1);
+        assert_eq!(custom.report.passed, 2, "{custom:?}");
+    }
 }
 
 #[tokio::test]

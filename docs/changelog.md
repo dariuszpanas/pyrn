@@ -60,6 +60,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Keep Verify CAS eligible with `--no-logfire` when the only pending fixture teardown is
+  verified stock pytest temporary-path cleanup. Custom teardown still requires finalization
+  (`#219`).
 - Resume bracket, quote, and `#`-comment scanning after closing multiline triple-quoted strings in
   `split_python_logical_lines` and strip PEP 695 `[...]` type parameters in `parse_class_header` and
   `parse_def_name_and_params`; evaluate `MarkerExpr` boolean unsatisfiability in

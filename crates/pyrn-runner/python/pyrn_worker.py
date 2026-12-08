@@ -5654,6 +5654,269 @@ def _logfire_completion_disabled(
     return True
 
 
+def _stock_tmp_path_teardown_guard() -> Any:
+    """Recognize pytest's own tmp_path_factory cleanup without running it."""
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+
+    from argparse import Namespace
+    from functools import partial
+    from hashlib import sha256
+    from inspect import getattr_static
+    from marshal import dumps
+    from types import MemberDescriptorType
+
+    from _pytest import setuponly, tmpdir
+    from _pytest.config import Config, PytestPluginManager
+    from _pytest.fixtures import FixtureDef, FixtureRequest, SubRequest
+    from _pytest.main import Session
+    from _pytest.nodes import Node
+    from _pytest.python import Function
+
+    try:
+        from pluggy import HookCaller, HookImpl, HookRelay, PluginManager
+    except ImportError:
+        return None
+
+    def digest(code: Any) -> str:
+        # Omit source locations. Include the exception table and the operand
+        # dictionaries so identical instructions with different operands fail closed.
+        shape = (
+            code.co_code, code.co_consts, code.co_names, code.co_varnames,
+            code.co_freevars, code.co_cellvars, code.co_flags,
+            code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount,
+            code.co_exceptiontable,
+        )
+        return sha256(dumps(shape, 2)).hexdigest()
+
+    try:
+        finish = FixtureDef.finish
+        post = setuponly.pytest_fixture_post_finalizer
+        # pytest 9.1.1: finish returns immediately on cleared fixtures. Its
+        # stock execute callback dispatches the post-finalizer hook, and the
+        # built-in hook only displays teardown with setup-show enabled.
+        if (
+            digest(finish.__code__) != "ceaa9306dfd1e1001e17eb9d8088c04f273a1815418b988a2be5308c87d73be9"
+            or digest(post.__code__) != "7c02637e74ba4ed7377a0703fa1839c940014ef7c722796e28368d492d0957d6"
+        ):
+            return None
+        post_callback = next(
+            code for code in FixtureDef.execute.__code__.co_consts
+            if type(code) is CodeType
+            and digest(code) == "d6c0c46b07f5aa755e2e237d04c71625e75e46579a28b1a89ee70b4b814cc83f"
+        )
+        factory = tmpdir.tmp_path_factory._fixture_function
+        tmp_path = tmpdir.tmp_path._fixture_function
+        finish_code, post_code = finish.__code__, post.__code__
+        node_config = Node.config
+        node_session = Node.session
+        node_path = Node.path
+        if any(type(slot) is not MemberDescriptorType for slot in (node_config, node_session, node_path)):
+            return None
+        path_type = type(Path())
+        gethookproxy = Session.gethookproxy
+        conftestmodules = PytestPluginManager._getconftestmodules
+        dispatch_hook = PluginManager._hookexec
+        # Pluggy moved its default dispatcher between internal modules.
+        multicall = PluginManager.__init__.__globals__.get("_multicall")
+        if type(multicall) is not FunctionType:
+            return None
+        multicall_code = multicall.__code__
+        get_hookimpls = HookCaller.get_hookimpls
+        getters = (
+            (SubRequest, "node", SubRequest.node),
+            (SubRequest, "config", FixtureRequest.config),
+            (Session, "ihook", Node.ihook),
+            (Session, "gethookproxy", gethookproxy),
+            (PytestPluginManager, "_getconftestmodules", conftestmodules),
+            (PytestPluginManager, "_hookexec", dispatch_hook),
+            (HookCaller, "__call__", HookCaller.__call__),
+            (HookCaller, "get_hookimpls", get_hookimpls),
+        )
+        getter_codes = tuple(
+            (method.fget if type(method) is property else method).__code__
+            for _, _, method in getters
+        )
+        trace_setup = _WorkerTracer.end_fixture_setup
+        drop_trace = next(
+            code for code in trace_setup.__code__.co_consts
+            if type(code) is CodeType and code.co_name == "_drop_cached"
+        )
+    except (AttributeError, StopIteration, TypeError, ValueError):
+        return None
+
+    def fixture_finish_args(callback: Any, fixture_func: Any) -> tuple[Any, Any] | None:
+        if type(callback) is not partial or callback.args or type(callback.func) is not MethodType:
+            return None
+        method = callback.func
+        fixturedef = method.__self__
+        if (
+            method.__func__ is not finish
+            or type(fixturedef) is not FixtureDef
+            or getattr_static(fixturedef, "func", None) is not fixture_func
+            or type(callback.keywords) is not dict
+            or len(callback.keywords) != 1
+        ):
+            return None
+        (name, request), = callback.keywords.items()
+        if (
+            type(name) is not str
+            or name != "request"
+            or type(request) is not SubRequest
+            or getattr_static(request, "_fixturedef", None) is not fixturedef
+        ):
+            return None
+        return fixturedef, request
+
+    def is_trace_cleanup(callback: Any, tracer: Any, fixturedef: Any) -> bool:
+        if (
+            type(callback) is not FunctionType
+            or callback.__code__ is not drop_trace
+            or callback.__globals__ is not trace_setup.__globals__
+            or type(tracer) is not _WorkerTracer
+            or _WorkerTracer.__getattribute__ is not object.__getattribute__
+            or getattr_static(tracer, "active", False) is not None
+        ):
+            return False
+        closure = callback.__closure__
+        defaults = callback.__defaults__
+        if (
+            closure is None
+            or closure[0].cell_contents is not tracer
+            or defaults is None
+            or len(defaults) != 3
+        ):
+            return False
+        fixture_id, key, frame = defaults
+        cache = getattr_static(tracer, "_cached_fixture_caps", None)
+        # The worker's cleanup only drops its own captured fixture data when
+        # no test is active. Keep dict lookup and disposal free of callbacks.
+        return (
+            type(fixture_id) is int
+            and fixture_id == id(fixturedef)
+            and type(key) is tuple
+            and all(type(part) is str for part in key)
+            and type(cache) is dict
+            and all(
+                type(entry) is int or (type(entry) is tuple and all(type(part) is str for part in entry))
+                for entry in cache
+            )
+            and type(frame) is dict
+            and all(
+                type(name) is str
+                and type(values) is set
+                and all(type(value) is str for value in values)
+                for name, values in frame.items()
+            )
+        )
+
+    def check(session: Any, config: Any, tracer: Any, callback: Any) -> bool:
+        try:
+            args = fixture_finish_args(callback, factory)
+            if args is None or finish.__code__ is not finish_code or post.__code__ is not post_code:
+                return False
+            fixturedef, request = args
+            if type(config) is not Config or Config.__getattribute__ is not object.__getattribute__:
+                return False
+            pluginmanager = getattr_static(config, "pluginmanager", None)
+            hook_relay = getattr_static(config, "hook", None)
+            option = getattr_static(config, "option", None)
+            item = getattr_static(request, "_pyfuncitem", None)
+            if (
+                type(session) is not Session
+                or type(pluginmanager) is not PytestPluginManager
+                or type(hook_relay) is not HookRelay
+                or getattr_static(pluginmanager, "hook", None) is not hook_relay
+                or type(option) is not Namespace
+                or Namespace.__getattribute__ is not object.__getattribute__
+                or getattr_static(option, "setupshow", None) is not False
+                or getattr_static(request, "_node", None) is not session
+                or type(item) is not Function
+                or getattr_static(item, "config", None) is not node_config
+                or node_config.__get__(item) is not config
+                or getattr_static(session, "config", None) is not node_config
+                or node_config.__get__(session) is not config
+                or getattr_static(session, "session", None) is not node_session
+                or node_session.__get__(session) is not session
+                or getattr_static(session, "path", None) is not node_path
+                or type(node_path.__get__(session)) is not path_type
+                or FixtureDef.__getattribute__ is not object.__getattribute__
+                or FixtureDef.__setattr__ is not object.__setattr__
+                or Function.__getattribute__ is not object.__getattribute__
+                or HookCaller.__getattribute__ is not object.__getattribute__
+                or HookImpl.__getattribute__ is not object.__getattribute__
+                or HookRelay.__getattribute__ is not object.__getattribute__
+                or SubRequest.__getattribute__ is not object.__getattribute__
+                or Session.__getattribute__ is not object.__getattribute__
+                or PytestPluginManager.__getattribute__ is not object.__getattribute__
+            ):
+                return False
+            for (owner, name, method), code in zip(getters, getter_codes):
+                if (
+                    getattr_static(owner, name, None) is not method
+                    or (method.fget if type(method) is property else method).__code__ is not code
+                ):
+                    return False
+            if (
+                getattr_static(session, "gethookproxy", None) is not gethookproxy
+                or getattr_static(pluginmanager, "_getconftestmodules", None) is not conftestmodules
+                or getattr_static(pluginmanager, "_hookexec", None) is not dispatch_hook
+                or getattr_static(pluginmanager, "_inner_hookexec", None) is not multicall
+                or multicall.__code__ is not multicall_code
+            ):
+                return False
+            post_hook = getattr_static(hook_relay, "pytest_fixture_post_finalizer", None)
+            if type(post_hook) is not HookCaller:
+                return False
+            dispatch = post_hook._hookexec
+            if (
+                type(dispatch) is not MethodType
+                or dispatch.__self__ is not pluginmanager
+                or dispatch.__func__ is not dispatch_hook
+                or any(
+                    type(impl) is not HookImpl or impl.function is not post or impl.plugin is not setuponly
+                    for impl in get_hookimpls(post_hook)
+                )
+            ):
+                return False
+
+            value = getattr_static(fixturedef, "cached_result", None)
+            current_factory = getattr_static(config, "_tmp_path_factory", None)
+            # The config retains the factory when FixtureDef.finish clears its cache.
+            if (
+                type(current_factory) is not tmpdir.TempPathFactory
+                or type(value) is not tuple
+                or len(value) != 3
+                or value[0] is not current_factory
+                or value[1] is not None
+                or value[2] is not None
+            ):
+                return False
+            callbacks = getattr_static(fixturedef, "_finalizers", None)
+            if type(callbacks) is not list or not callbacks:
+                return False
+            post_call = callbacks[0]
+            if type(post_call) is not FunctionType or post_call.__code__ is not post_callback:
+                return False
+            closure = post_call.__closure__
+            if closure is None or closure[0].cell_contents is not request or closure[1].cell_contents is not fixturedef:
+                return False
+            for child in callbacks[1:]:
+                if is_trace_cleanup(child, tracer, fixturedef):
+                    continue
+                child_args = fixture_finish_args(child, tmp_path)
+                if child_args is None:
+                    return False
+                child_fixture = child_args[0]
+                if getattr_static(child_fixture, "cached_result", False) is not None:
+                    return False
+            return True
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return False
+
+    return check
+
+
 def _is_benign_session_completion_hook(
     hook_name: str,
     impl: Any,
@@ -5662,7 +5925,7 @@ def _is_benign_session_completion_hook(
     trusted_site_dirs: tuple[str, ...],
     root_str: str | None,
     root_lower: str | None,
-    trusted_getoption: tuple[Any, Any, Any] | None = None,
+    logfire_is_inactive: Any = None,
 ) -> bool:
     """Return True only when a completion hook is a verified built-in, display-only, or inactive plugin no-op."""
     import inspect
@@ -5702,7 +5965,7 @@ def _is_benign_session_completion_hook(
             "logfire._internal.integrations.pytest",
             "pytest_sessionfinish",
         ):
-            return _logfire_completion_disabled(impl, py_config, trusted_getoption)
+            return logfire_is_inactive is not None and logfire_is_inactive(impl)
 
         # pytest-pretty: only records `end_time = perf_counter_ns()` for terminal formatting.
         if (hook_name, module, fn_name) == (
@@ -5790,7 +6053,7 @@ def _requires_session_finalization(
     trusted_site_dirs: tuple[str, ...] = (),
     root_str: str | None = None,
     root_lower: str | None = None,
-    trusted_getoption: tuple[Any, Any, Any] | None = None,
+    logfire_is_inactive: Any = None,
 ) -> bool:
     """Project/plugin completion hooks must finish before a run can be accepted."""
     # TerminalReporter dispatches terminal_summary from its built-in sessionfinish
@@ -5808,7 +6071,7 @@ def _requires_session_finalization(
                 trusted_site_dirs,
                 root_str,
                 root_lower,
-                trusted_getoption,
+                logfire_is_inactive,
             ):
                 return True
     return False
@@ -7899,6 +8162,7 @@ def main() -> int:
     trusted_getoption = (Config.getoption, getattr(Config.getoption, "__code__", None), getattr)
     session_teardown = Session.teardown
     session_teardown_code = getattr(session_teardown, "__code__", None)
+    stock_tmp_path_teardown = _stock_tmp_path_teardown_guard()
     worker_plugin = _WorkerPlugin(root_str, root_lower, pytest.Module)
     extra_benign: list[str] = []
     if sqlite_template_path:
@@ -8040,22 +8304,32 @@ def main() -> int:
         if restored_env_addopts:
             os.environ["PYTEST_ADDOPTS"] = orig_env_addopts  # type: ignore[assignment]
 
-    def _worker_requires_session_finalization() -> bool:
-        trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
-        # A session fixture can change Logfire's option during shutdown. Only
-        # use the disabled-hook proof when the stock node teardown is all that remains.
+    def _logfire_is_inactive(impl: Any) -> bool:
+        if not _logfire_completion_disabled(impl, py_config, trusted_getoption):
+            return False
+        # Session callbacks can change Logfire's option during shutdown. Only
+        # permit the stock node teardown and verified pytest temporary-path cleanup.
         finalizers, _ = session._setupstate.stack.get(session, ([], None))
-        stock_teardown = not finalizers or (
-            len(finalizers) == 1
-            and type(finalizers[0]) is MethodType
+        return not finalizers or (
+            type(finalizers[0]) is MethodType
             and finalizers[0].__self__ is session
             and finalizers[0].__func__ is session_teardown
             and session_teardown_code is not None
             and session_teardown.__code__ is session_teardown_code
+            and (
+                len(finalizers) == 1
+                or (
+                    len(finalizers) == 2
+                    and stock_tmp_path_teardown is not None
+                    and stock_tmp_path_teardown(session, py_config, tracer, finalizers[1])
+                )
+            )
         )
-        logfire_guard = trusted_getoption if stock_teardown else None
+
+    def _worker_requires_session_finalization() -> bool:
+        trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
         return _requires_session_finalization(
-            py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower, logfire_guard
+            py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower, _logfire_is_inactive
         )
 
     # Preserve marker/keyword expressions loaded from project addopts or extra_pytest_args
