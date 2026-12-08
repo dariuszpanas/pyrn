@@ -26,7 +26,7 @@ steps from `pytest-xdist` and C-trace coverage.
 1. **[Get started](getting-started.md):** build or install the CLI, inspect your host budget with `pyrn doctor`, preview a TIA plan, and start a warm local daemon.
 2. **[GitHub Actions](github-actions.md):** add the verified native composite action (`uses: dariuszpanas/pyrn@v0.4.0`) with step summaries and `$GITHUB_OUTPUT` metrics.
 3. **[Choose a recipe](recipes.md):** copy-paste setups for local TDD loops, Django + SQLite suites, GitHub Actions CI, container runners, and `--cov-sysmon`.
-4. **[Review benchmarks](benchmarks.md):** compare hosted django-ray runs and see how cache reuse affects five public suites.
+4. **[Review benchmarks](benchmarks.md)** to compare django-ray runs on workstation and hosted runners and see cache reuse on five public suites.
 
 ## Find the reference you need
 

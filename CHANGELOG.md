@@ -20,7 +20,7 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 ### Changed
 
 - Publish hosted cold and warm Verify CAS measurements for five public suites and compare
-  the 0.5.0 candidate against 0.4.0 on the same django-ray SQLite workload (`#219`).
+  the 0.5.0 candidate, 0.4.0, and pytest-xdist in two pinned django-ray configurations (`#219`).
 - Pin all repository YAGA actions to the verified v0.7.2 release commit (`213c7dc`), adding
   tiered bounded `gh` stdout limits (`8 MiB` collection pages, `32 MiB` inline review-comment
   pages) so multi-round PR review checks do not hit the 512 KiB output cap.

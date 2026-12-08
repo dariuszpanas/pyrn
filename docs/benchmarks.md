@@ -1,12 +1,44 @@
 # Benchmarks
 
-The 0.5.0 release candidate includes the changes through #238. The measurements use pinned
-public test suites on GitHub-hosted Ubuntu 24.04 with CPython 3.12.15. Each suite's comparison
-profiles share a runner, checkout, and Python environment. All parallel commands requested four
-workers.
+The 0.5.0 release candidate includes the changes through #238. Each comparison uses a pinned
+workload on the same machine with the same Python environment. The workstation runs use WSL 2
+Linux. The hosted runs use Ubuntu 24.04. All use CPython 3.12.15.
 [Candidate source](https://github.com/dariuszpanas/pyrn/tree/5bde96cb8322a9782ce614019f879a2ef6b7098b)
 
-## django-ray execution
+## django-ray on 16 physical cores
+
+The workstation runs use an AMD Ryzen 9 5950X, with affinity set to one hardware thread per
+physical core. The comparison uses django-ray revision `d0719b0`, pytest 9.2.0, pytest-xdist
+3.8.0, and kubectl 1.35.8 for the tooling tests. The selection is the project's
+`make test-xdist` lane, `not real_ray and not live_cluster and not postgresql`, including
+tooling. [django-ray source and test commands](https://github.com/dariuszpanas/django-ray/blob/d0719b0cab789a55228b72446e08e5cab5fe0509/Makefile)
+
+Each invocation used 16 workers and all six runs matched all 12,673 node IDs and outcomes
+with 12,646 passed and 27 skipped. Each pyrn sample started with a fresh state directory and ran
+with result caching and symbol tracing disabled. The two pyrn versions ran in opposite order
+for the two comparisons. Times are end-to-end, including test collection and receipt writing.
+
+| Runner | Elapsed samples | Median |
+| --- | ---: | ---: |
+| pytest-xdist `-n 16` | 40.831 s, 38.824 s | 39.828 s |
+| pyrn 0.4.0 cold | 27.132 s, 24.214 s | 25.673 s |
+| pyrn 0.5.0 candidate cold | 24.923 s, 23.295 s | 24.109 s |
+
+The candidate took 39.5% less wall time than xdist and 6.1% less than pyrn 0.4.0. The full
+checkout collects 13,057 cases, including separate PostgreSQL (324 cases), local Ray (56), and
+live-cluster (4) lanes with their own prerequisites. [django-ray CI lanes](https://github.com/dariuszpanas/django-ray/blob/d0719b0cab789a55228b72446e08e5cab5fe0509/.github/workflows/ci.yml)
+
+The original published table used an anonymized 12,001-case Django and Ray suite on a
+16-physical-core workstation. Its exact source revisions are unknown. A fresh comparison on
+the historical public django-ray revision `76ec3213` covered 13,234 cases using the same worker
+and marker settings. The candidate's cold runs took 42.779 s and 41.915 s. The two pytest-xdist
+runs took 66.228 s and 64.615 s with identical outcomes. The 0.1.0 source from the original docs
+commit selected a different set of cases and hit local-Ray ownership errors on this checkout,
+so its runs are ineligible for the performance comparison.
+[Historical benchmark report](https://github.com/dariuszpanas/pyrn/blob/af93ffba5830e0c4aef6b81927b20462fe849aa7/docs/benchmarks.md)
+· [Historical public workload source](https://github.com/dariuszpanas/django-ray/tree/76ec3213fdc8811d998fe964b1e18f2d1a453ad8)
+
+## django-ray SQLite on four hosted vCPUs
 
 The benchmark uses the SQLite test lane at django-ray revision `d0719b0`. The lane excludes live
 clusters, real Ray, tooling, and PostgreSQL-only tests. All profiles matched the serial pytest
@@ -36,8 +68,8 @@ separately from its test requests. [Hosted django-ray comparison](https://github
 
 These runs use `--role verify --tier strict --cache --trace-granularity symbol`. Each cold run
 starts with an empty result cache. The warm run repeats the command with the same cache and
-inputs. The FastAPI harness moves generated logs and coverage shards outside the checkout between
-runs to keep the input fingerprint steady.
+inputs. Each command requested four workers. The FastAPI harness moves generated logs and
+coverage shards outside the checkout between runs to keep the input fingerprint steady.
 
 Wall times and worker counts in this table come from the pyrn run reports. Cold counts are
 collected pytest cases. Warm cache hits count static test families. A family can cover multiple
@@ -90,8 +122,26 @@ defaults is still open.
 
 ## Reproducing the measurements
 
-Install the suite's pinned test dependencies and run each comparison on the same machine. For a
-cold and warm CAS pair, start with an empty cache directory and run the same command twice.
+Install the suite's pinned test dependencies and run each comparison on the same machine.
+For the workstation comparison, use one logical CPU per physical core. Set `cpus` to the
+verified affinity list for your machine. Install dependencies with
+`uv sync --frozen --extra postgres` and install kubectl. Use the same selection for pytest-xdist
+and each pyrn version. Give each pyrn sample
+a fresh state directory and compare case IDs and outcomes before comparing timings.
+
+```sh
+markers='not real_ray and not live_cluster and not postgresql'
+taskset -c "$cpus" .venv/bin/python -m pytest -n 16 --max-worker-restart=0 tests -m "$markers"
+state=$(mktemp -d)
+taskset -c "$cpus" pyrn run --repo . --python .venv/bin/python --workers 16 \
+  --role verify --tier strict --cache-dir "$state" --json-out "$state/report.json" \
+  tests -m "$markers"
+```
+
+The pyrn report includes per-worker collection, test execution, and database setup timings
+alongside SQLite template hits. Use these fields to investigate differences in elapsed time.
+
+For a cold and warm CAS pair, start with an empty cache directory and run the same command twice.
 
 ```sh
 pyrn run --repo . --workers 4 --role verify --tier strict --cache \
