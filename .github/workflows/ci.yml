@@ -223,6 +223,17 @@ jobs:
           WHEEL="${wheels[0]}"
           uv run --no-project --with "$WHEEL" pyrn --version
           uv run --no-project --with "$WHEEL" python -m pyrn --version
+          uv run --no-project --with "$WHEEL" python - <<'PY'
+          from importlib.metadata import version
+
+          from pyrn import __version__
+
+          distribution_version = version("pyrn")
+          if __version__ != distribution_version:
+              raise SystemExit(
+                  f"pyrn.__version__ is {__version__}, wheel metadata is {distribution_version}"
+              )
+          PY
           uv run --no-project --with "$WHEEL" pyrn doctor --repo . --python "$PYRN_TEST_PYTHON"
 
   gate:
