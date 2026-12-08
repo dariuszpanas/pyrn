@@ -58,6 +58,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Keep Verify CAS eligible with a checkout-local cache directory by excluding the
+  embedded worker's own code from project dependency traces (`#219`).
 - Keep Verify CAS eligible with `--no-logfire` when the only pending fixture teardown is
   verified stock pytest temporary-path cleanup. Custom teardown still requires finalization
   (`#219`).
