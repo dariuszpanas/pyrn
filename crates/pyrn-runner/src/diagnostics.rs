@@ -36,7 +36,14 @@ pub struct RunBottleneckContext<'a> {
     pub available_workers: Option<usize>,
     /// Exact count of static AST test nodes considered when computing CAS taint ratios.
     pub static_tests_total: Option<usize>,
-    /// Top `(reason, test_count)` entries tallied from statically tainted cache keys.
+    /// Post-trace count of static AST test nodes still marked `TaintedAlwaysRun` after dynamic
+    /// trace merging and cache-key recomputation (`None` when tracing/re-keying did not run,
+    /// falling back to `report.tests_tainted`).
+    pub post_trace_tainted: Option<usize>,
+    /// Count of passing base test entries written to CAS during this run.
+    pub cache_seeded: usize,
+    /// Top `(reason, test_count)` entries tallied from effective CAS taint records
+    /// (post-trace when available, otherwise pre-trace static taint).
     pub top_taint_reasons: &'a [(String, usize)],
     /// Passthrough pytest args used to detect explicit `pytest-timeout` configuration.
     pub extra_pytest_args: &'a [String],
@@ -49,7 +56,16 @@ pub fn collect_top_taint_reasons(
     records: &[TestCacheKeyRecord],
     limit: usize,
 ) -> Vec<(String, usize)> {
-    if limit == 0 || records.is_empty() {
+    collect_top_taint_reasons_iter(records.iter(), limit)
+}
+
+/// Iterator variant of [`collect_top_taint_reasons`] that avoids cloning records from map values.
+#[must_use]
+pub(crate) fn collect_top_taint_reasons_iter<'a>(
+    records: impl IntoIterator<Item = &'a TestCacheKeyRecord>,
+    limit: usize,
+) -> Vec<(String, usize)> {
+    if limit == 0 {
         return Vec::new();
     }
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -448,7 +464,11 @@ fn detect_high_cas_taint(
     if !ctx.cache_enabled {
         return None;
     }
-    let tainted = report.tests_tainted;
+    let pre_tainted = report.tests_tainted;
+    let (tainted, used_post_trace) = match ctx.post_trace_tainted {
+        Some(post) => (post, true),
+        None => (pre_tainted, false),
+    };
     if tainted < 5 {
         return None;
     }
@@ -467,9 +487,35 @@ fn detect_high_cas_taint(
         BottleneckSeverity::Info
     };
 
-    let summary = format!(
-        "{tainted}/{total} static tests ({pct_val:.0}%) are CAS-tainted and skip result caching"
-    );
+    let cleared = if used_post_trace {
+        pre_tainted.saturating_sub(tainted)
+    } else {
+        0
+    };
+    let summary = if cleared > 0 {
+        format!(
+            "{tainted}/{total} static tests ({pct_val:.0}%) remain CAS-tainted after tracing ({cleared} cleared) and skip result caching"
+        )
+    } else if used_post_trace && tainted > pre_tainted {
+        format!(
+            "{tainted}/{total} static tests ({pct_val:.0}%) are CAS-tainted after tracing and skip result caching"
+        )
+    } else {
+        format!(
+            "{tainted}/{total} static tests ({pct_val:.0}%) are CAS-tainted and skip result caching"
+        )
+    };
+
+    let clearance_note = if cleared > 0 && ctx.cache_seeded > 0 {
+        format!(
+            " ({cleared} of {pre_tainted} pre-trace tainted cleared; {} seeded)",
+            ctx.cache_seeded
+        )
+    } else if cleared > 0 {
+        format!(" ({cleared} of {pre_tainted} pre-trace tainted cleared)")
+    } else {
+        String::new()
+    };
 
     let top: Vec<(String, usize)> = ctx
         .top_taint_reasons
@@ -478,9 +524,19 @@ fn detect_high_cas_taint(
         .map(|(r, n)| (sanitize_reason(r), *n))
         .collect();
     let cause = if top.is_empty() {
-        format!(
-            "{tainted} of {total} static tests were marked TaintedAlwaysRun under --cache, preventing cache reads and seeding."
-        )
+        if cleared > 0 {
+            format!(
+                "{tainted} of {total} static tests remain TaintedAlwaysRun after tracing{clearance_note}."
+            )
+        } else if used_post_trace && tainted > pre_tainted {
+            format!(
+                "{tainted} of {total} static tests were marked TaintedAlwaysRun after tracing under --cache, preventing cache reads and seeding."
+            )
+        } else {
+            format!(
+                "{tainted} of {total} static tests were marked TaintedAlwaysRun under --cache, preventing cache reads and seeding."
+            )
+        }
     } else {
         let formatted: Vec<String> = top
             .iter()
@@ -489,7 +545,10 @@ fn detect_high_cas_taint(
                 format!("{r} ({n} {word})")
             })
             .collect();
-        format!("Top taint reasons: {}.", formatted.join(", "))
+        format!(
+            "Top taint reasons: {}{clearance_note}.",
+            formatted.join(", ")
+        )
     };
 
     let has_dynamic_import = top

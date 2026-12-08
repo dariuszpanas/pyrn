@@ -410,3 +410,138 @@ fn cli_run_surfaces_serial_collapse_and_high_cas_taint_when_present() {
         "{cas_hint}"
     );
 }
+
+#[test]
+fn cli_run_cache_suppresses_high_cas_taint_when_tracing_clears_static_taint() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let is_py312_plus = Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !is_py312_plus {
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo = tempfile::tempdir().expect("cleared repo");
+    let cache = tempfile::tempdir().expect("cleared cache");
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    let mut py_src = String::from("import subprocess\n\n");
+    for i in 0..5 {
+        py_src.push_str(&format!(
+            "def test_cleared_{i}():\n    if False:\n        subprocess.run(['true'])\n    assert {i} >= 0\n\n"
+        ));
+    }
+    fs::write(repo.path().join("tests/test_cleared.py"), py_src).unwrap();
+
+    // Cold --cache seed run: all 5 tests start statically tainted (`call:subprocess.run`),
+    // then PEP 669 + PEP 578 tracing clears and seeds all 5 — no false `high_cas_taint` hint.
+    let c1_out = Command::new(bin)
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "-w",
+            "1",
+            "--cache",
+            "--json",
+        ])
+        .output()
+        .expect("cache1 run");
+    assert_eq!(c1_out.status.code(), Some(0), "{c1_out:?}");
+    let c1: serde_json::Value = serde_json::from_slice(&c1_out.stdout).unwrap();
+    assert_eq!(c1["receipt"]["tests_tainted"].as_u64(), Some(5), "{c1}");
+    assert_eq!(c1["cache_seeded"].as_u64(), Some(5), "{c1}");
+    let c1_has_taint_hint = c1
+        .get("bottlenecks")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|h| h["code"] == "high_cas_taint"));
+    assert!(
+        !c1_has_taint_hint,
+        "cache1 must not emit high_cas_taint when dynamic tracing cleared and seeded all tests: {c1}"
+    );
+
+    // Warm --cache run serves all 5 cached hits and cache status --json marks hits untracked.
+    let c2_out = Command::new(bin)
+        .args([
+            "run",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "-w",
+            "1",
+            "--cache",
+            "--json",
+        ])
+        .output()
+        .expect("cache2 run");
+    assert_eq!(c2_out.status.code(), Some(0), "{c2_out:?}");
+    let c2: serde_json::Value = serde_json::from_slice(&c2_out.stdout).unwrap();
+    assert_eq!(c2["receipt"]["tests_cached"].as_u64(), Some(5), "{c2}");
+    assert_eq!(c2["receipt"]["tests_tainted"].as_u64(), Some(0), "{c2}");
+
+    let status_out = Command::new(bin)
+        .args([
+            "cache",
+            "status",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("cache status json");
+    assert_eq!(status_out.status.code(), Some(0), "{status_out:?}");
+    let status: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(
+        status["stats"]["total_entries"].as_i64(),
+        Some(5),
+        "{status}"
+    );
+    assert_eq!(status["stats"]["total_hits"].as_i64(), Some(0), "{status}");
+    assert_eq!(
+        status["stats"]["hits_tracked"].as_bool(),
+        Some(false),
+        "{status}"
+    );
+
+    // `cache prune --json` serializes the same `CacheStats` shape under `remaining_stats`.
+    let prune_out = Command::new(bin)
+        .args([
+            "cache",
+            "prune",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--max-age-days",
+            "30",
+            "--json",
+        ])
+        .output()
+        .expect("cache prune json");
+    assert_eq!(prune_out.status.code(), Some(0), "{prune_out:?}");
+    let prune: serde_json::Value = serde_json::from_slice(&prune_out.stdout).unwrap();
+    assert_eq!(
+        prune["remaining_stats"]["hits_tracked"].as_bool(),
+        Some(false),
+        "{prune}"
+    );
+}

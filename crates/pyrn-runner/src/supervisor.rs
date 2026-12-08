@@ -2039,6 +2039,8 @@ async fn execute_cold_run_inner(
             collect_only: cfg.collect_only,
             available_workers: Some(initial_budget.selected_workers),
             static_tests_total: None,
+            post_trace_tainted: None,
+            cache_seeded: 0,
             top_taint_reasons: &[],
             extra_pytest_args: &cfg.extra_pytest_args,
         },

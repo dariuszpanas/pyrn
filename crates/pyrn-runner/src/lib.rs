@@ -501,6 +501,8 @@ pub async fn execute_unified_run_with_env(
                     Some(resource_budget.selected_workers)
                 },
                 static_tests_total: None,
+                post_trace_tainted: None,
+                cache_seeded: 0,
                 top_taint_reasons: &[],
                 extra_pytest_args: &run_cfg.extra_pytest_args,
             },
@@ -1744,6 +1746,8 @@ pub async fn execute_unified_run_with_env(
     // workers never poison CAS.
     let t_cas_store = Instant::now();
     let mut cache_seeded = 0usize;
+    let mut post_trace_tainted: Option<usize> = None;
+    let mut post_trace_top_reasons: Vec<(String, usize)> = Vec::new();
     let mut probed_py_ver: Option<String> = None;
     let mut cached_lower_tier_graphs_no_dyn: BTreeMap<&'static str, DependencyGraph> =
         BTreeMap::new();
@@ -1937,6 +1941,16 @@ pub async fn execute_unified_run_with_env(
                         key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
                     }
                 }
+                let updated_tainted = key_by_base_nodeid
+                    .values()
+                    .filter(|r| r.safety.is_tainted())
+                    .count();
+                post_trace_tainted = Some(updated_tainted);
+                post_trace_top_reasons = if updated_tainted > 0 {
+                    diagnostics::collect_top_taint_reasons_iter(key_by_base_nodeid.values(), 3)
+                } else {
+                    Vec::new()
+                };
                 updated_graph_opt = Some(updated_graph);
             }
         }
@@ -2267,6 +2281,11 @@ pub async fn execute_unified_run_with_env(
 
     report.cas_store_ms = t_cas_store.elapsed().as_millis() as u64;
     report.wall_ms = t_total.elapsed().as_millis() as u64;
+    let effective_top_taint_reasons = if post_trace_tainted.is_some() {
+        &post_trace_top_reasons
+    } else {
+        &top_taint_reasons
+    };
     report.bottlenecks = analyze_run_bottlenecks(
         &report,
         &RunBottleneckContext {
@@ -2279,7 +2298,9 @@ pub async fn execute_unified_run_with_env(
                 Some(resource_budget.selected_workers)
             },
             static_tests_total: Some(tests_selected),
-            top_taint_reasons: &top_taint_reasons,
+            post_trace_tainted,
+            cache_seeded,
+            top_taint_reasons: effective_top_taint_reasons,
             extra_pytest_args: &run_cfg.extra_pytest_args,
         },
     );

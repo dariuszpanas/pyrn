@@ -243,8 +243,8 @@ All `--json` subcommands emit a versioned envelope with `"schema_version": "pyrn
 | `pyrn plan --json` | `"plan"` | `ok`, `env_fingerprint`, `project_fingerprint`, `parse_and_hash_ms`, `graph_build_ms`, `impact`, `selected_files`, `selected_nodeids_count`, `cache_keys_count`, `metrics_kv`, `receipt`, `receipt_bytes` |
 | `pyrn daemon status --json` | `"daemon.status"` | `running`, `daemon` (when running) or `detail` (when stopped) |
 | `pyrn daemon stop --json` | `"daemon.stop"` | `ok`, `response` |
-| `pyrn cache status --json` | `"cache.status"` | `ok`, `cas_db_path`, `db_size_bytes`, `role`, `stats` |
-| `pyrn cache prune --json` | `"cache.prune"` | `ok`, `cas_db_path`, `max_age_days`, `role_filter`, `removed`, `remaining_stats` |
+| `pyrn cache status --json` | `"cache.status"` | `ok`, `cas_db_path`, `db_size_bytes`, `role`, `stats` (includes `hits_tracked: false` alongside `total_hits` for `pyrn.v1` compatibility) |
+| `pyrn cache prune --json` | `"cache.prune"` | `ok`, `cas_db_path`, `max_age_days`, `role_filter`, `removed`, `remaining_stats` (same `CacheStats` shape including `hits_tracked: false`) |
 | `pyrn cache clear --json` | `"cache.clear"` | `ok`, `cas_db_path`, `cleared` |
 | `pyrn config show --json` | `"config.show"` | `ok`, `project_root`, `sources`, `config` |
 | `pyrn config init --json` | `"config.init"` | `ok`, `path`, `overwritten` |

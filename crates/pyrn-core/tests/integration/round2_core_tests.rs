@@ -104,7 +104,16 @@ fn cas_lookup_passing_hits_is_lock_free_and_recovers_corrupt_sqlite_db() {
         .unwrap();
     assert_eq!(hits.len(), 620);
     // Read-only lookup must not perform synchronous UPDATE hit_count writes.
-    assert_eq!(cache.stats().unwrap().total_hits, 0);
+    let stats = cache.stats().unwrap();
+    assert_eq!(stats.total_hits, 0);
+    assert!(!stats.hits_tracked);
+
+    // Legacy CacheStats JSON without `hits_tracked` deserializes cleanly (`hits_tracked = false`).
+    let mut val = serde_json::to_value(&stats).unwrap();
+    val.as_object_mut().unwrap().remove("hits_tracked");
+    let legacy: pyrn_core::CacheStats = serde_json::from_value(val).unwrap();
+    assert_eq!(legacy.total_hits, 0);
+    assert!(!legacy.hits_tracked);
 }
 
 #[cfg(feature = "process")]
