@@ -324,6 +324,9 @@ pub struct ParsedPyFile {
     /// tracking under `+getattr_ctx` (static taint stays `network:getattr.request.ctx`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub symbol_getattr_ctx_lines: BTreeMap<String, Vec<(u32, u32)>>,
+    /// Module assignments guarded by the worker's POSIX cwd check.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cwd_abspath_lines: BTreeSet<u32>,
     /// True when any function/method in this file has a lazy default-parameter escape (e.g.
     /// `def h(fn=os.path.realpath):`) routed out of `module_taint_reasons` into `body_taints`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -833,6 +836,7 @@ pub fn parse_python_file(
         symbol_reflect_lines_incomplete: BTreeSet::new(),
         symbol_getattr_ctx_lines: BTreeMap::new(),
         active_getattr_ctx_range: None,
+        cwd_abspath_lines: BTreeSet::new(),
         line_starts: Vec::new(),
         imports_django: false,
         unittest_testcase_aliases: BTreeSet::new(),
@@ -1271,6 +1275,7 @@ pub fn parse_python_file(
         symbol_reflect_lines,
         symbol_reflect_lines_incomplete: ctx.symbol_reflect_lines_incomplete,
         symbol_getattr_ctx_lines,
+        cwd_abspath_lines: ctx.cwd_abspath_lines,
         has_lazy_default_escape: ctx.has_lazy_default_escape,
         module_calls_signature_introspection: ctx.module_calls_signature_introspection,
         symbol_signature_introspection: ctx.symbol_signature_introspection,
@@ -4627,6 +4632,9 @@ fn is_reflective_dunder_attr(name: &str) -> bool {
 /// via PEP 669 local `PY_START` tracking (paired with PEP 578 DNS/socket/HTTP audit hooks).
 pub(crate) const GETATTR_REQUEST_CTX_TAINT: &str = "network:getattr.request.ctx";
 
+/// Cleared only by a trace that verifies the POSIX cwd normalization at runtime.
+pub(crate) const CWD_ABSPATH_TAINT: &str = "call:cwd_abspath";
+
 fn is_benign_getattr_ctx_default(expr: &Expr, for_request: bool) -> bool {
     match expr {
         Expr::NoneLiteral(_)
@@ -6411,6 +6419,7 @@ fn fallback_parsed(
         symbol_reflect_lines: BTreeMap::new(),
         symbol_reflect_lines_incomplete: BTreeSet::new(),
         symbol_getattr_ctx_lines: BTreeMap::new(),
+        cwd_abspath_lines: BTreeSet::new(),
         has_lazy_default_escape: false,
         module_calls_signature_introspection: false,
         symbol_signature_introspection: BTreeSet::new(),
@@ -6781,6 +6790,7 @@ struct ExtractCtx<'a> {
     symbol_reflect_lines_incomplete: BTreeSet<String>,
     symbol_getattr_ctx_lines: BTreeMap<String, Vec<(u32, u32)>>,
     active_getattr_ctx_range: Option<ruff_text_size::TextRange>,
+    cwd_abspath_lines: BTreeSet<u32>,
     line_starts: Vec<u32>,
     imports_django: bool,
     unittest_testcase_aliases: BTreeSet<String>,
@@ -11402,6 +11412,42 @@ impl ExtractCtx<'_> {
                 ))
     }
 
+    fn cwd_abspath_line(&mut self, call: &ast::ExprCall) -> Option<u32> {
+        const EXPR: &str = "os.path.abspath(os.getcwd())";
+        let statement = self.current_reflect_range?;
+        let expression = call.range();
+        if self.current_fn_qualname.is_some()
+            || self.in_class_body
+            || statement.end() != expression.end()
+            || &self.source[expression] != EXPR
+        {
+            return None;
+        }
+
+        // The line event must run before either attribute chain. Only accept one
+        // simple module assignment on its own physical line.
+        let start = statement.start().to_usize();
+        let expression_start = expression.start().to_usize();
+        let end = statement.end().to_usize();
+        let before = self.source[..start].rsplit('\n').next()?;
+        let after = self.source[end..].split('\n').next()?.trim_start();
+        if !before.trim().is_empty() || !(after.is_empty() || after.starts_with('#')) {
+            return None;
+        }
+        let target = self.source[start..expression_start]
+            .trim_end()
+            .strip_suffix('=')?
+            .trim_end();
+        let mut bytes = target.bytes();
+        let first = bytes.next()?;
+        if !(first.is_ascii_alphabetic() || first == b'_')
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
+        Some(self.byte_offset_to_line_1based(expression.start().into()))
+    }
+
     fn check_direct_dynamic_fs_metadata_call(
         &mut self,
         callee: &str,
@@ -11447,7 +11493,12 @@ impl ExtractCtx<'_> {
                     // Direct `glob.glob`/`glob.iglob` are subscribed in both PEP 578 tracers
                     // (`glob.glob/2`), so retain static TIA (`uses_unresolvable_asset_io`) while
                     // letting verified traces record exact `read_assets`/`listed_dirs`.
-                    if !matches!(attr, "glob" | "iglob") {
+                    if cand == "os.path.abspath"
+                        && let Some(line) = self.cwd_abspath_line(call)
+                    {
+                        self.cwd_abspath_lines.insert(line);
+                        self.push_taint_unique(taints, CWD_ABSPATH_TAINT.to_owned());
+                    } else if !matches!(attr, "glob" | "iglob") {
                         self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
                     }
                 } else if is_non_content_fs_metadata_attr(attr) {

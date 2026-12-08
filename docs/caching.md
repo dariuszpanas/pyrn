@@ -150,6 +150,11 @@ Non-boolean marker values and unrecognized collected callables also stay uncache
 `dynamic:hypothesis_marker_unverified`. An unset marker or explicit `False` leaves ordinary
 test functions eligible for caching.
 
+On POSIX CPython 3.12, a module assignment of `os.path.abspath(os.getcwd())` can become
+cacheable after the worker verifies the frozen standard-library functions, their live
+bindings, and the working directory at the assignment. These results are keyed to the
+checkout location. Other `abspath` calls retain their usual taint rules.
+
 Namespace access inside a Python file read solely as data—or inside a verified unexecuted
 `if ... and __name__ == "__main__":` body (while any preceding guard operand is still analyzed at
 import time)—does not activate this policy.

@@ -54,6 +54,12 @@ pub fn is_verified_getattr_ctx_backend(backend: &str) -> bool {
     is_verified_reflect_lines_backend(backend) && backend.contains("+getattr_ctx")
 }
 
+/// The worker checked the concrete POSIX cwd normalization sites on their execution lines.
+#[must_use]
+pub fn is_verified_cwd_abspath_backend(backend: &str) -> bool {
+    is_verified_reflect_lines_backend(backend) && backend.split('+').any(|tag| tag == "cwd_abspath")
+}
+
 /// Accept BOTH schema v2 (`["FOO", "BAR"]`) and legacy schema v1 (`{"FOO": "val", "BAR": null}`)
 /// representations for `env_vars_read`, preserving only variable names and discarding any raw
 /// values from legacy files.
@@ -511,6 +517,7 @@ pub struct AggregatedDynamicDeps {
     has_unverified_reflect_lines: bool,
     getattr_ctx_verified: bool,
     has_unverified_getattr_ctx: bool,
+    cwd_abspath_verified: Option<bool>,
     has_gap_taint: bool,
 }
 
@@ -521,6 +528,7 @@ impl AggregatedDynamicDeps {
         symbols_verified: bool,
         reflect_lines_verified: bool,
         getattr_ctx_verified: bool,
+        cwd_abspath_verified: bool,
         has_gap_taint: bool,
     ) {
         if backend_verified {
@@ -558,6 +566,8 @@ impl AggregatedDynamicDeps {
         if has_gap_taint {
             self.has_gap_taint = true;
         }
+        self.cwd_abspath_verified =
+            Some(self.cwd_abspath_verified.unwrap_or(true) && cwd_abspath_verified);
         self.verified_pep669_audit =
             self.backend_verified && !self.has_unverified_backend && !self.has_gap_taint;
         self.verified_symbols =
@@ -659,6 +669,13 @@ impl DynamicTraceIndex {
             .is_some_and(|a| a.verified_getattr_ctx && a.dynamic_test_count > 0)
     }
 
+    #[must_use]
+    pub fn has_verified_cwd_abspath_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid
+            .get(base_nid)
+            .is_some_and(|a| a.cwd_abspath_verified == Some(true) && !a.has_gap_taint)
+    }
+
     /// True when every merged record for `base_nid` came from a verified file-level
     /// `monitoring_backend` header attesting `+symbols`.
     #[must_use]
@@ -713,12 +730,27 @@ impl DynamicTraceIndex {
         })
     }
 
+    #[must_use]
+    pub fn has_verified_cwd_abspath_backend_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid
+            .get(base_nid)
+            .is_some_and(|a| a.cwd_abspath_verified == Some(true))
+    }
+
+    #[must_use]
+    pub fn is_all_cwd_abspath_backend_verified(&self) -> bool {
+        self.by_base_nodeid
+            .values()
+            .all(|a| a.cwd_abspath_verified == Some(true))
+    }
+
     pub fn merge(&mut self, trace_file: DynamicTraceFile) {
         let backend_verified = is_verified_pep669_audit_backend(&trace_file.monitoring_backend);
         let symbols_verified = is_verified_symbol_backend(&trace_file.monitoring_backend);
         let reflect_lines_verified =
             is_verified_reflect_lines_backend(&trace_file.monitoring_backend);
         let getattr_ctx_verified = is_verified_getattr_ctx_backend(&trace_file.monitoring_backend);
+        let cwd_abspath_verified = is_verified_cwd_abspath_backend(&trace_file.monitoring_backend);
         let trace_file = trace_file.into_expanded();
         for mut t in trace_file.tests {
             t.file_path = normalize_rel_path(&t.file_path);
@@ -734,6 +766,7 @@ impl DynamicTraceIndex {
                 symbols_verified,
                 reflect_lines_verified,
                 getattr_ctx_verified,
+                cwd_abspath_verified,
                 has_gap_taint,
             );
             base_agg.record_verification(
@@ -741,6 +774,7 @@ impl DynamicTraceIndex {
                 symbols_verified,
                 reflect_lines_verified,
                 getattr_ctx_verified,
+                cwd_abspath_verified,
                 has_gap_taint,
             );
 

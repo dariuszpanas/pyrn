@@ -60,6 +60,101 @@ fn clean_env() -> BTreeMap<String, String> {
     env
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn guarded_cwd_abspath_caches_and_reruns_after_asset_change() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12))",
+        ])
+        .status()
+        .expect("check CPython")
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_text(
+        &repo.join("app/__init__.py"),
+        r#"import os
+
+try:
+    ROOT = os.path.abspath(os.getcwd())
+except FileNotFoundError:
+    ROOT = ""
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_version.py"),
+        r#"from pathlib import Path
+from app import ROOT
+
+def test_version():
+    assert (Path(ROOT) / "VERSION").read_text() == "first\n"
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert 1 + 1 == 2\n",
+    );
+    write_text(&repo.join("VERSION"), "first\n");
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let env = clean_env();
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert!(cold.report.trace_cwd_abspath_verified);
+    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+
+    write_text(&repo.join("VERSION"), "second\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after asset edit");
+    let outcomes: BTreeMap<_, _> = changed
+        .report
+        .results
+        .iter()
+        .map(|test| (test.nodeid.as_str(), test.outcome))
+        .collect();
+    assert_eq!(
+        outcomes["tests/test_version.py::test_version"],
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcomes["tests/test_independent.py::test_independent"],
+        TestOutcome::Cached
+    );
+}
+
 #[tokio::test]
 async fn import_time_external_read_and_popen_taints_persist_across_worker_units_and_block_stale_cas()
  {
@@ -3949,11 +4044,13 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
                 "import pathlib, sys\n",
                 "sys.path.insert(0, sys.argv[1])\n",
                 "import pyrn_worker as pw\n",
-                "m, g = pw._expand_reflect_symbol_lines({\n",
+                "m, g, cwd = pw._expand_reflect_symbol_lines({\n",
                 "    '\\x00gctx:test_|ctx.py::V': [[3, 5]],\n",
                 "    '\\x00gctx:dir::sub/test_|ctx.py::W': [[7, 7]],\n",
+                "    '\\x00cwd:a.py::<module>': [[9, 9]],\n",
                 "})\n",
                 "assert g == {'test_|ctx.py::V': frozenset({3, 4, 5}), 'dir::sub/test_|ctx.py::W': frozenset({7})}, g\n",
+                "assert cwd == {'a.py::<module>': frozenset({9})}, cwd\n",
                 "for bad in (\n",
                 "    {'\\x00gctx:no_sep': [[1, 2]]},\n",
                 "    {'\\x00gctx:::V': [[1, 2]]},\n",
@@ -3965,8 +4062,8 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
                 "    {'\\x00gctx:a.py::V': [[True, 2]]},\n",
                 "    {123: [[1, 2]]},\n",
                 "):\n",
-                "    _, bg = pw._expand_reflect_symbol_lines(bad)\n",
-                "    assert bg is None, f'expected fail-closed for {bad!r}, got {bg!r}'\n",
+                "    _, bg, bc = pw._expand_reflect_symbol_lines(bad)\n",
+                "    assert bg is None and bc is None, f'expected fail-closed for {bad!r}, got {bg!r}, {bc!r}'\n",
                 "tr = pw._WorkerTracer(pathlib.Path('.'), capture_symbols=True, reflect_symbol_lines={'\\x00gctx:a.py::V': [[2, 3]]})\n",
                 "tr.tool_id, tr.repo_tool_id = 5, 4\n",
                 "assert '+getattr_ctx' in tr._format_backend()\n",

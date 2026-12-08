@@ -3789,7 +3789,7 @@ impl DependencyGraph {
             .collect();
 
         let is_windows_env = is_windows_platform_tag(&config.platform_tag);
-        type VerifiedTraceFlags = (bool, bool, bool, bool);
+        type VerifiedTraceFlags = (bool, bool, bool, bool, bool);
         let (test_safety, verified_trace_flags): (Vec<CacheSafety>, Vec<VerifiedTraceFlags>) =
             tests
                 .par_iter()
@@ -3806,11 +3806,14 @@ impl DependencyGraph {
                     });
                     let has_verified_getattr_ctx = dynamic
                         .is_some_and(|dyn_idx| dyn_idx.has_verified_getattr_ctx_base_trace(&base));
+                    let has_verified_cwd_abspath = dynamic
+                        .is_some_and(|dyn_idx| dyn_idx.has_verified_cwd_abspath_base_trace(&base));
                     let trace_flags = (
                         has_verified_trace,
                         has_verified_symbols,
                         has_verified_reflect_lines,
                         has_verified_getattr_ctx,
+                        has_verified_cwd_abspath,
                     );
                     let dyn_entry = dynamic.and_then(|dyn_idx| {
                         dyn_idx
@@ -3824,7 +3827,7 @@ impl DependencyGraph {
                                 CacheSafety::TaintedAlwaysRun {
                                     reasons: t.taint_reasons.clone(),
                                 },
-                                (false, false, false, false),
+                                (false, false, false, false, false),
                             );
                         }
                         if let Some(env_vec) = file_transitive_env_vecs.get(&t.file_path) {
@@ -3832,12 +3835,12 @@ impl DependencyGraph {
                                 CacheSafety::EnvDependentCacheable {
                                     env_keys: env_vec.clone(),
                                 },
-                                (false, false, false, false),
+                                (false, false, false, false, false),
                             );
                         }
                         return (
                             CacheSafety::DeterministicCacheable,
-                            (false, false, false, false),
+                            (false, false, false, false, false),
                         );
                     };
 
@@ -3860,6 +3863,12 @@ impl DependencyGraph {
                             if has_verified_getattr_ctx
                                 && !deferred_teardown
                                 && is_getattr_ctx_audited_static_taint(r)
+                            {
+                                return false;
+                            }
+                            if has_verified_cwd_abspath
+                                && !deferred_teardown
+                                && r.as_str() == crate::parser::CWD_ABSPATH_TAINT
                             {
                                 return false;
                             }
@@ -4060,7 +4069,7 @@ impl DependencyGraph {
             && verified_trace_flags
                 .iter()
                 .enumerate()
-                .all(|(idx, &(_, has_sym, _, _))| {
+                .all(|(idx, &(_, has_sym, _, _, _))| {
                     has_sym && !test_has_untraced_non_fn_fixture[idx]
                 });
         let mut seen_ns_fb = vec![false; num_nodes];
@@ -4380,9 +4389,9 @@ impl DependencyGraph {
         graph.dynamic_mask_analysis = dynamic_mask_analysis;
         graph.unresolved_namespace_test_files = ns_test_files;
 
-        let any_verified_trace = verified_trace_flags.iter().any(|&(v, _, _, _)| v);
-        let any_verified_symbols = verified_trace_flags.iter().any(|&(_, s, _, _)| s);
-        let any_verified_getattr_ctx = verified_trace_flags.iter().any(|&(_, _, _, g)| g);
+        let any_verified_trace = verified_trace_flags.iter().any(|flags| flags.0);
+        let any_verified_symbols = verified_trace_flags.iter().any(|flags| flags.1);
+        let any_verified_getattr_ctx = verified_trace_flags.iter().any(|flags| flags.3);
         // When an exact per-test (`by_base_nodeid`) verified PEP 669 + PEP 578 trace exists,
         // `unresolved_namespace:*` static taint is cleared (while `key.rs` still hashes full
         // `SymbolFilter::All` module ASTs across the static + dynamic closure). Without a
@@ -4453,6 +4462,9 @@ impl DependencyGraph {
         } else {
             Vec::new()
         };
+        let cwd_abspath_bit = taint_vocab
+            .iter()
+            .position(|reason| reason == crate::parser::CWD_ABSPATH_TAINT);
 
         let has_any_dep_taints = !per_test_dep_taints.is_empty();
         let node_index_ref = &graph.node_index;
@@ -4469,11 +4481,15 @@ impl DependencyGraph {
                     has_verified_symbols,
                     has_verified_reflect_lines,
                     has_verified_getattr_ctx,
+                    has_verified_cwd_abspath,
                 ) = verified_trace_flags[idx];
                 let deferred_teardown = per_test_deferred_non_fn_teardown[idx];
                 let prune_static_reflect =
                     has_verified_symbols && !test_has_untraced_non_fn_fixture[idx];
                 let clear_getattr_ctx = has_verified_getattr_ctx
+                    && !deferred_teardown
+                    && !test_has_untraced_non_fn_fixture[idx];
+                let clear_cwd_abspath = has_verified_cwd_abspath
                     && !deferred_teardown
                     && !test_has_untraced_non_fn_fixture[idx];
                 let tf_base = node_index_ref.get(&test.file_path).and_then(|&nid| {
@@ -4496,6 +4512,16 @@ impl DependencyGraph {
                         .any(|r| is_getattr_ctx_audited_static_taint(r))
                 {
                     exec_reflect_reasons.push(crate::parser::GETATTR_REQUEST_CTX_TAINT.to_owned());
+                }
+                if has_verified_cwd_abspath
+                    && !deferred_teardown
+                    && test_has_untraced_non_fn_fixture[idx]
+                    && test
+                        .taint_reasons
+                        .iter()
+                        .any(|r| r == crate::parser::CWD_ABSPATH_TAINT)
+                {
+                    exec_reflect_reasons.push(crate::parser::CWD_ABSPATH_TAINT.to_owned());
                 }
                 let dyn_base =
                     dynamic.and_then(|di| di.by_base_nodeid.get(&base_nodeid(&test.nodeid)));
@@ -4726,13 +4752,21 @@ impl DependencyGraph {
                         + 2,
                 );
                 if let Some(base_reasons) = tf_base {
-                    reasons.extend(base_reasons.iter().cloned());
+                    reasons.extend(
+                        base_reasons
+                            .iter()
+                            .filter(|r| {
+                                !clear_cwd_abspath || r.as_str() != crate::parser::CWD_ABSPATH_TAINT
+                            })
+                            .cloned(),
+                    );
                 }
                 if let Some(bits) = dep_bits {
                     for bit in bits.iter_ones() {
                         if (has_verified_trace && !deferred_teardown && taint_vocab_audited[bit])
                             || (prune_static_reflect && taint_vocab_reflect[bit])
                             || (clear_getattr_ctx && taint_vocab_getattr_ctx[bit])
+                            || (clear_cwd_abspath && cwd_abspath_bit == Some(bit))
                         {
                             continue;
                         }
@@ -4772,6 +4806,15 @@ impl DependencyGraph {
                 if !spans.is_empty() {
                     out.insert(format!("\0gctx:{rel}::{sym}"), spans.clone());
                 }
+            }
+            if !py.cwd_abspath_lines.is_empty() {
+                out.insert(
+                    format!("\0cwd:{rel}::<module>"),
+                    py.cwd_abspath_lines
+                        .iter()
+                        .map(|&line| (line, line))
+                        .collect(),
+                );
             }
         }
         out
@@ -8142,7 +8185,7 @@ impl DependencyGraph {
         is_test_node: &[bool],
         node_py: &[Option<&ParsedPyFile>],
         dynamic: Option<&DynamicTraceIndex>,
-        verified_trace_flags: &[(bool, bool, bool, bool)],
+        verified_trace_flags: &[(bool, bool, bool, bool, bool)],
         per_test_deferred_non_fn_teardown: &[bool],
         test_has_untraced_non_fn_fixture: &[bool],
         bare_os_only_test_ids: &HashSet<u32>,
