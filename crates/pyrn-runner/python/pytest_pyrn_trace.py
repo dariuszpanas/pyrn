@@ -16,6 +16,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import FunctionType, GetSetDescriptorType, MethodType
 from typing import Any
 
 import pytest
@@ -1271,6 +1272,9 @@ class _PyrnTracer:
         tainted_fixtures: frozenset[str] = _DEFAULT_TAINTED_FIXTURES,
         reflect_symbol_lines: dict[str, Any] | None = None,
     ) -> None:
+        from _pytest.nodes import Node
+
+        self._item_dict = vars(Node).get("__dict__")
         self.root = root.resolve()
         root_s = str(self.root)
         if not root_s.endswith(os.sep):
@@ -1851,6 +1855,40 @@ class _PyrnTracer:
                 self._arm_reflect_line_if_needed(code, rel, is_active=False)
         return sys.monitoring.DISABLE
 
+    def _hypothesis_taint(self, item: Any, markers: list[str]) -> str | None:
+        if any(type(marker) is str and marker == "hypothesis" for marker in markers):
+            return "dynamic:hypothesis"
+
+        if type(self._item_dict) is not GetSetDescriptorType:
+            return "dynamic:hypothesis_marker_unverified"
+
+        # Pytest caches the collected callable in _obj. Read it through Node's
+        # native dictionary descriptor so inspection never resolves item.obj.
+        # Iterate exact string keys to avoid invoking user-defined equality.
+        try:
+            for name, func in dict.items(self._item_dict.__get__(item)):
+                if type(name) is str and name == "_obj":
+                    break
+            else:
+                return None
+
+            if type(func) is MethodType:
+                func = func.__func__
+            if type(func) is not FunctionType:
+                return "dynamic:hypothesis_marker_unverified"
+
+            for name, value in dict.items(func.__dict__):
+                if type(name) is str and name == "is_hypothesis_test":
+                    if value is True:
+                        return "dynamic:hypothesis"
+                    if value is not False:
+                        return "dynamic:hypothesis_marker_unverified"
+                    break
+        except (RuntimeError, TypeError):
+            # An attribute dictionary changed during inspection or was unavailable.
+            return "dynamic:hypothesis_marker_unverified"
+        return None
+
     def begin_test(self, item: pytest.Item) -> None:
         rel_file = _normalize_repo_rel(item.path, self.root_str, self.root_lower) or str(item.path)
         markers = sorted({m.name for m in item.iter_markers()})
@@ -1862,8 +1900,9 @@ class _PyrnTracer:
         for f in fixtures:
             if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
-        if getattr(getattr(item, "obj", None), "is_hypothesis_test", False):
-            taints.add("dynamic:hypothesis")
+        hypothesis_taint = self._hypothesis_taint(item, markers)
+        if hypothesis_taint is not None:
+            taints.add(hypothesis_taint)
 
         should_restart = self.granularity in ("test", "symbol") or rel_file != self.last_file_path
         if rel_file != self.last_file_path:

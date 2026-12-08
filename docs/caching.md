@@ -122,7 +122,7 @@ a test under verified PEP 669 + PEP 578 tracing with zero runtime taints (and no
 `dynamic:sys_monitoring_unavailable` / `dynamic:daemon_untraced_imports` gap), `unresolved_namespace:<path>`
 and PEP-578-audited static `call:*` taints (`subprocess.*`, `Popen`, `os.popen`,
 `create_subprocess_*`) are cleared before seeding so cold run #1 populates CAS and run #2 hits
-immediately while retaining full whole-module AST closure hashing. In addition, tests marked with `is_hypothesis_test` emit `dynamic:hypothesis` and are never cached (re-registering even a baseline pytest plugin during a run remains conservatively fail-closed via `dynamic_plugin_registered`). Unaudited process-spawning calls
+immediately while retaining full whole-module AST closure hashing. Unaudited process-spawning calls
 (`os.system`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `os.fork*`, `os.startfile`, `pty.spawn`,
 `_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`), computed/namespace
 reflection and first-class value escapes of process/FFI/network/meta (`builtins`, `importlib`,
@@ -142,6 +142,14 @@ configured `marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and
 `fcntl.ioctl`, `ctypes.dlopen`/`dlsym`/`dlsym/handle`/`call_function` outside stdlib
 `ctypes/__init__.py` initialization, and `winreg.*` key/value events) always remain
 `tainted_always_run`.
+
+Tests carrying the collected pytest `hypothesis` marker or the callable attribute
+`is_hypothesis_test = True` emit `dynamic:hypothesis` and always run. The tracers inspect the
+already collected callable without resolving properties or evaluating marker truthiness.
+Non-boolean marker values and unrecognized collected callables also stay uncached, with
+`dynamic:hypothesis_marker_unverified`. An unset marker or explicit `False` leaves ordinary
+test functions eligible for caching.
+
 Namespace access inside a Python file read solely as data—or inside a verified unexecuted
 `if ... and __name__ == "__main__":` body (while any preceding guard operand is still analyzed at
 import time)—does not activate this policy.
@@ -179,6 +187,8 @@ parity, and the daemon attests its executed contract and `daemon_runtime_env_fp`
 if the startup contract changed mid-flight). Daemons from older versions still execute tests,
 but CAS is disabled until they are restarted. The `pyrn.cas-env.v4` version invalidates
 historical entries that could contain only a passing filtered subset of a test family or omit authoritative `--base` configuration snapshots.
+The Hypothesis tracing policy also changes the runtime fingerprint, so cached passes from before
+the policy are skipped when first running the updated version.
 
 When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v2` covering the resolved interpreter binary, stdlib, `site-packages` code/extensions/metadata and non-`.py` package data files up to `4 MiB`, `[pytest11]` entry points, user-site, `.pth`/editable targets and their non-`.py` package data files up to `4 MiB` including `<venv>/src/`, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active or authoritative `--base` pytest config files including `-c` / `-o pythonpath=...` from sanitized `PYTEST_ADDOPTS`, sanitized `PYTEST_ADDOPTS` tokens, and extra pytest arguments) and folds it with `env_fingerprint`, authoritative `--base` configuration digests (`pyrn.auth-root-cfg.v1`), `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v4`):
 

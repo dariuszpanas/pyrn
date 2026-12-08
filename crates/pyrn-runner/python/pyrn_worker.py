@@ -36,6 +36,7 @@ import socket
 import sys
 import time
 from pathlib import Path
+from types import FunctionType, GetSetDescriptorType, MethodType
 
 
 # Built-in pytest-django / pytest autouse guards that are strict no-ops for pure tests in modules
@@ -1553,6 +1554,9 @@ class _WorkerTracer:
         raw_root: Path | None = None,
         reflect_symbol_lines: dict[str, Any] | None = None,
     ) -> None:
+        from _pytest.nodes import Node
+
+        self._item_dict = vars(Node).get("__dict__")
         self.root = root.resolve()
         root_s = str(self.root)
         if not root_s.endswith(os.sep):
@@ -2300,6 +2304,40 @@ class _WorkerTracer:
                 ):
                     cap.executed_symbols.update(syms)
 
+    def _hypothesis_taint(self, item: Any, markers: list[str]) -> str | None:
+        if any(type(marker) is str and marker == "hypothesis" for marker in markers):
+            return "dynamic:hypothesis"
+
+        if type(self._item_dict) is not GetSetDescriptorType:
+            return "dynamic:hypothesis_marker_unverified"
+
+        # Pytest caches the collected callable in _obj. Read it through Node's
+        # native dictionary descriptor so inspection never resolves item.obj.
+        # Iterate exact string keys to avoid invoking user-defined equality.
+        try:
+            for name, func in dict.items(self._item_dict.__get__(item)):
+                if type(name) is str and name == "_obj":
+                    break
+            else:
+                return None
+
+            if type(func) is MethodType:
+                func = func.__func__
+            if type(func) is not FunctionType:
+                return "dynamic:hypothesis_marker_unverified"
+
+            for name, value in dict.items(func.__dict__):
+                if type(name) is str and name == "is_hypothesis_test":
+                    if value is True:
+                        return "dynamic:hypothesis"
+                    if value is not False:
+                        return "dynamic:hypothesis_marker_unverified"
+                    break
+        except (RuntimeError, TypeError):
+            # An attribute dictionary changed during inspection or was unavailable.
+            return "dynamic:hypothesis_marker_unverified"
+        return None
+
     def begin_test(self, item: Any) -> None:
         rel_file = _normalize_repo_rel(getattr(item, "path", ""), self.root_str, self.root_lower)
         if rel_file is None:
@@ -2313,8 +2351,9 @@ class _WorkerTracer:
         for f in fixtures:
             if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
-        if getattr(getattr(item, "obj", None), "is_hypothesis_test", False):
-            taints.add("dynamic:hypothesis")
+        hypothesis_taint = self._hypothesis_taint(item, markers)
+        if hypothesis_taint is not None:
+            taints.add(hypothesis_taint)
 
         should_restart = (
             self._needs_restart
