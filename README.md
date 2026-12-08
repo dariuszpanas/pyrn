@@ -6,9 +6,7 @@
 
 ## Why `pyrn`?
 
-Startup-only pytest wrappers barely move the needle on large Python suites, while `pytest-xdist` wastes tens of seconds on redundant worker collection, oversubscribes SMT/container CPU and memory limits, leaks shared temp paths and ports, and aborts entire runs when a worker crashes.
-
-`pyrn` accelerates test selection, content-addressed caching, and isolated parallel execution in one cohesive Rust workspace:
+`pyrn` combines test impact analysis, passing-result caching, and isolated parallel pytest workers.
 
 1. **[Zero-Checkout Symbol-Level Python TIA](https://dariuszpanas.github.io/pyrn/tia.html) (`crates/pyrn-core`)**:
    - Pure-Rust Python AST parsing (`ruff_python_parser 0.0.23` + `rayon`) with symbol-level diffs (`def`/`class` granularity), fixture-scoped `conftest.py` resolution, Django settings/migration/template rules, and fail-closed `FullVerified` fallback (`UnknownPathPolicy::Full`).
@@ -18,19 +16,16 @@ Startup-only pytest wrappers barely move the needle on large Python suites, whil
    - Strictly segregated by `SlotRole::{Agent, Verify}`: failed, skipped, errored, or tainted tests are never cached, interactive `agent` entries never bleed into clean `verify` runs, and cached entries/hits (`tests_cached`) are counted per static AST base nodeid (a parametrized test function counts as `1` hit rather than `N` expanded pytest items).
 3. **[Isolated Warm Execution Engine & SQLite Template Cloning](https://dariuszpanas.github.io/pyrn/execution-engine.html) (`crates/pyrn-runner`)**:
    - Affinity-partitioned persistent worker pool (`--daemon`) and cold pool with short isolated sandboxes (preventing Windows `MAX_PATH` failures), `:memory:` `sqlite3.backup()` + file-backed SQLite migration template cloning, automatic crash/timeout worker respawn + remaining-item requeue, `--reruns` flake detection (`ExecVerdict::Flaky`), and built-in `--cov-sysmon` (`COVERAGE_CORE=sysmon`).
-   - **[Container- & SMT-aware `-w auto`](https://dariuszpanas.github.io/pyrn/resource-budgeting.html)**: computes `min(physical_cpus, available_parallelism, cgroup v2/v1 CPU quota, cpuset, memory OOM guard)` so SMT workstations and Docker/Kubernetes/GitHub Actions runners never thrash or OOMKill (`exit 137`).
+   - **[Container- & SMT-aware `-w auto`](https://dariuszpanas.github.io/pyrn/resource-budgeting.html)** uses physical CPU counts, CPU quotas, cpusets, and memory limits to select a worker budget.
 4. **Zero-Dependency Python Platform Wheel (`src/pyrn/` + `scripts/native_wheel.py`)**:
    - Ships a `py3-none-<platform>` wheel with zero PyO3 and zero Python runtime dependencies, launching the bundled `pyrn(.exe)` binary directly via `os.execve` (POSIX) or `subprocess.call` (Windows).
 
-## Benchmark Highlights
+## Benchmarks
 
-Measured on an anonymized 12,001-test Django + Ray codebase (16-physical-core workstation, exact `12,001/12,001` nodeid parity — see the full [Benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html) report):
-
-- **Full-suite parallel execution (`-w auto`)**: `342.19 s` serial vs `77.87 s` `pytest-xdist -n 16` vs **`38.27 s`** cold (`8.94×`) and **`29.50 s`** steady-state warm `--daemon` (**`11.60×`** faster than serial, **`2.64×`** faster than `xdist -n 16`, `99.1%` worker efficiency).
-- **SQLite migration template cloning**: reduces a migration-heavy 83-test unit suite from `32.45 s` serial to **`1.65 s`** (**`19.7×`** faster) with zero migration regressions.
-- **Pure-Rust symbol-level TIA**: parses and graphs the entire repository in **~130 ms** with **100% co-change recall** (`56/56`) across 30 real Git commits while pruning hub-module fanout at `def`/`class` granularity.
-- **Unified `--tia --cache`**: serves unchanged passing test closures in **`0.24 s`–`1.51 s`** (up to **`226×`** faster than full serial runs) with **zero worker spawns** when 100% of selected static test files hit CAS, while strictly re-running tainted, failed, or env-invalidated tests.
-- **Built-in `--cov-sysmon`**: leverages Python 3.12+ `COVERAGE_CORE=sysmon` with isolated per-worker coverage shards merged cleanly outside the repo tree (typically **2.4×–3.1× faster** than C-trace coverage).
+On GitHub-hosted Ubuntu, the 0.5.0 release candidate ran django-ray's 8,145-case SQLite lane in a
+median of 88.0 s cold, compared with 68.2 s for pyrn 0.4.0 on the same runner. The benchmark guide has
+the full comparison and cold and warm Verify CAS results for five public suites.
+[Benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html)
 
 ## Documentation
 
@@ -40,7 +35,7 @@ Measured on an anonymized 12,001-test Django + Ray codebase (16-physical-core wo
 - [Recipes](https://dariuszpanas.github.io/pyrn/recipes.html) — copy-paste workflows for warm local loops, Django + SQLite, GitHub Actions, container pods, and `--cov-sysmon`.
 - [Command reference](https://dariuszpanas.github.io/pyrn/commands.html) — complete flags, defaults, and exit codes for every subcommand.
 - [Configuration reference](https://dariuszpanas.github.io/pyrn/configuration.html) — `.pyrn.toml`, `pyproject.toml`, and environment variables.
-- [Benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html) — methodology, full parity tables, and TIA replay results.
+- [Benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html) — django-ray comparisons, public-suite cache results, and how to reproduce the measurements.
 - [Full documentation](https://dariuszpanas.github.io/pyrn/) — TIA, caching, execution engine, resource budgeting, receipts, and `pyrn-core` embedding.
 
 ## Quickstart
