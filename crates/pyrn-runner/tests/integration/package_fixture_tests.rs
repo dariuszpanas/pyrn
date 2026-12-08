@@ -5829,3 +5829,261 @@ fn pep701_whitespace_and_pep695_non_autouse_package_fixture_requests_detected() 
         );
     }
 }
+
+#[test]
+fn issue_216_non_literal_autouse_external_non_fixtures_and_value_class_params() {
+    let discover_pkg = |conftest_src: &str, extra_files: &[(&str, &str)]| -> Vec<Vec<String>> {
+        let tmp = tempfile::tempdir().expect("tmp issue_216");
+        write_repo_file(tmp.path(), "tests/__init__.py", "");
+        write_repo_file(tmp.path(), "tests/pkg/__init__.py", "");
+        write_repo_file(tmp.path(), "tests/pkg/conftest.py", conftest_src);
+        write_repo_file(
+            tmp.path(),
+            "tests/pkg/test_a.py",
+            "def test_a(): assert True\n",
+        );
+        write_repo_file(
+            tmp.path(),
+            "tests/pkg/test_b.py",
+            "def test_b(): assert True\n",
+        );
+        for &(rel, body) in extra_files {
+            write_repo_file(tmp.path(), rel, body);
+        }
+        let (discovered, _) = discover_test_files_with_options(
+            tmp.path(),
+            &[],
+            None,
+            &pyrn_core::PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+        )
+        .expect("discover issue_216");
+        assert_eq!(discovered.len(), 2);
+        discovered
+            .into_iter()
+            .map(|f| f.package_fixture_roots)
+            .collect()
+    };
+
+    // --- Positive (parallel) cases ---
+    let parallel_cases: &[(&str, &str)] = &[
+        (
+            "starlette_blockbuster_and_non_literal_autouse_fn_fixture",
+            "import pytest\ntry:\n    from blockbuster import BlockBuster, BlockBusterFunction\nexcept ImportError:\n    HAS_BLOCKBUSTER = False\nelse:\n    HAS_BLOCKBUSTER = True\n\n@pytest.fixture(autouse=HAS_BLOCKBUSTER)\ndef blockbuster():\n    yield\n",
+        ),
+        (
+            "fastapi_opentelemetry_sdk_imports",
+            "import pytest\nfrom opentelemetry.sdk._logs import LoggerProvider\nfrom opentelemetry.sdk.metrics import MeterProvider\nfrom opentelemetry.sdk.trace import TracerProvider\nfrom opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter\n\n@pytest.fixture\ndef telemetry():\n    return TracerProvider, MeterProvider, LoggerProvider, InMemorySpanExporter\n",
+        ),
+        (
+            "pydantic_core_hypothesis_profile_and_pure_value_class_params",
+            "from __future__ import annotations as _annotations\nimport os\nimport sys\nimport hypothesis\nimport pytest\n\nhypothesis.settings.register_profile('fast', max_examples=2)\nhypothesis.settings.load_profile(os.getenv('HYPOTHESIS_PROFILE', 'fast'))\n\ndef pytest_collection_finish(session):\n    _ = list(sys.modules.values())\n\nclass StrictModeType:\n    def __init__(self, schema: bool, extra: bool):\n        assert schema or extra\n        self.schema = schema\n        self.validator_args = {'strict': True} if extra else {}\n\n@pytest.fixture(\n    params=[\n        StrictModeType(schema=True, extra=False),\n        StrictModeType(schema=False, extra=True),\n    ],\n    ids=['strict-schema', 'strict-extra'],\n)\ndef strict_mode_type(request) -> StrictModeType:\n    return request.param\n",
+        ),
+    ];
+    for &(label, src) in parallel_cases {
+        for roots in discover_pkg(src, &[]) {
+            assert!(
+                roots.is_empty(),
+                "{label}: expected parallel discovery, got {roots:?}"
+            );
+        }
+    }
+
+    // --- Negative (fail-closed) cases ---
+    let pkg_only: Vec<String> = vec!["tests/pkg".to_owned()];
+    let all_encl: Vec<String> = vec!["tests".to_owned(), "tests/pkg".to_owned()];
+
+    type FailClosedCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a [String]);
+    let fail_closed_cases: &[FailClosedCase<'_>] = &[
+        (
+            "non_literal_autouse_on_package_scope_still_groups",
+            "import pytest\nFLAG = True\n@pytest.fixture(scope='package', autouse=FLAG)\ndef pkg_bb():\n    yield\n",
+            &[],
+            &pkg_only,
+        ),
+        (
+            "dynamic_scope_with_non_literal_autouse_still_groups",
+            "import pytest\nDYN_SCOPE = 'package'\nFLAG = True\n@pytest.fixture(scope=DYN_SCOPE, autouse=FLAG)\ndef dyn_bb():\n    yield\n",
+            &[],
+            &pkg_only,
+        ),
+        (
+            "unknown_optional_try_import_stays_fail_closed",
+            "try:\n    from unknown_optional_pkg import Guard\nexcept ImportError:\n    pass\n",
+            &[],
+            &pkg_only,
+        ),
+        (
+            "blockbuster_module_level_call_fails_closed",
+            "from blockbuster import BlockBuster\nBlockBuster('app')\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "blockbuster_in_pytest_configure_fails_closed",
+            "from blockbuster import BlockBuster\ndef pytest_configure(config):\n    BlockBuster('app')\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "blockbuster_wildcard_import_fails_closed",
+            "from blockbuster import *\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "blockbuster_in_repo_shadow_package_fixture_groups",
+            "from blockbuster import pkg_fx\n",
+            &[(
+                "blockbuster.py",
+                "import pytest\n@pytest.fixture(scope='package', autouse=True)\ndef pkg_fx():\n    yield 1\n",
+            )],
+            &pkg_only,
+        ),
+        (
+            "opentelemetry_non_sdk_subpackage_stays_fail_closed",
+            "from opentelemetry.custom_ext import mystery_fixture\n",
+            &[],
+            &pkg_only,
+        ),
+        (
+            "opentelemetry_sdk_in_repo_shadow_package_fixture_groups",
+            "from opentelemetry.sdk.trace import pkg_fx\n",
+            &[
+                ("opentelemetry/__init__.py", ""),
+                ("opentelemetry/sdk/__init__.py", ""),
+                (
+                    "opentelemetry/sdk/trace.py",
+                    "import pytest\n@pytest.fixture(scope='package', autouse=True)\ndef pkg_fx():\n    yield 1\n",
+                ),
+            ],
+            &pkg_only,
+        ),
+        (
+            "hypothesis_non_benign_arg_call_fails_closed",
+            "import hypothesis\ndef evil():\n    return 'fast'\nhypothesis.settings.load_profile(evil())\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "hypothesis_other_method_fails_closed",
+            "import hypothesis\nhypothesis.other_api()\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "hypothesis_rebound_alias_fails_closed",
+            "import hypothesis\nhypothesis = object()\nhypothesis.settings.load_profile('fast')\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "hypothesis_in_repo_shadow_fails_closed",
+            "import hypothesis\nhypothesis.settings.load_profile('fast')\n",
+            &[(
+                "hypothesis.py",
+                "class _S:\n    @staticmethod\n    def load_profile(name):\n        pass\nsettings = _S()\n",
+            )],
+            &all_encl,
+        ),
+        (
+            "value_class_mutates_non_self_attr_fails_closed",
+            "import pytest\nclass Bad:\n    def __init__(self, target):\n        target.fx = 1\n@pytest.fixture(params=[Bad(None)])\ndef fx(request):\n    return request.param\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "value_class_rebinds_self_fails_closed",
+            "import pytest\nclass Bad:\n    def __init__(self, target):\n        self = target\n        self.fx = 1\n@pytest.fixture(params=[Bad(None)])\ndef fx(request):\n    return request.param\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "value_class_mutates_dunder_attr_fails_closed",
+            "import pytest\nclass Bad:\n    def __init__(self):\n        self.__class__ = object\n@pytest.fixture(params=[Bad()])\ndef fx(request):\n    return request.param\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "value_class_with_base_or_metaclass_fails_closed",
+            "import pytest\nclass Bad(object):\n    def __init__(self):\n        self.x = 1\n@pytest.fixture(params=[Bad()])\ndef fx(request):\n    return request.param\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "value_class_with_staticmethod_init_fails_closed",
+            "import pytest\nclass Bad:\n    @staticmethod\n    def __init__(target):\n        target.x = 1\n@pytest.fixture(params=[Bad(None)])\ndef fx(request):\n    return request.param\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "value_class_with_class_body_attr_mutation_fails_closed",
+            "import pytest\nclass Bad:\n    self.x = 1\n    def __init__(self):\n        self.y = 2\n@pytest.fixture(params=[Bad()])\ndef fx(request):\n    return request.param\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "value_class_rebound_later_fails_closed",
+            "import pytest\nclass Bad:\n    def __init__(self):\n        self.x = 1\n@pytest.fixture(params=[Bad()])\ndef fx(request):\n    return request.param\nBad = object\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "value_class_redefined_later_fails_closed",
+            "import pytest\nclass Bad:\n    def __init__(self):\n        self.x = 1\n@pytest.fixture(params=[Bad()])\ndef fx(request):\n    return request.param\nclass Bad:\n    def __init__(self):\n        pass\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "value_class_non_benign_call_in_init_fails_closed",
+            "import pytest\ndef side_effect():\n    return 1\nclass Bad:\n    def __init__(self):\n        self.x = side_effect()\n@pytest.fixture(params=[Bad()])\ndef fx(request):\n    return request.param\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "value_class_global_stmt_fails_closed",
+            "import pytest\nclass Bad:\n    def __init__(self):\n        global G\n        G = 1\n@pytest.fixture(params=[Bad()])\ndef fx(request):\n    return request.param\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "inline_snapshot_custom_class_fails_closed",
+            "class InlineSnapshotCustom:\n    pass\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "inline_snapshot_custom_from_import_fails_closed",
+            "from math import sqrt as InlineSnapshotCustom\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "inline_snapshot_custom_import_alias_fails_closed",
+            "import math as InlineSnapshotCustom\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "inline_snapshot_custom_assign_fails_closed",
+            "InlineSnapshotCustom = object\n",
+            &[],
+            &all_encl,
+        ),
+        (
+            "drf_style_opaque_pytest_configure_stays_fail_closed",
+            "import dj_database_url\nfrom django.core import management\ndef pytest_configure(config):\n    _ = dj_database_url.config()\n    management.call_command('collectstatic', verbosity=0)\n",
+            &[],
+            &all_encl,
+        ),
+    ];
+
+    for &(label, src, extra, expected) in fail_closed_cases {
+        for roots in discover_pkg(src, extra) {
+            assert_eq!(
+                &roots, expected,
+                "{label}: expected fail-closed roots {expected:?}, got {roots:?}"
+            );
+        }
+    }
+}
