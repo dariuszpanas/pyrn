@@ -1862,6 +1862,8 @@ class _PyrnTracer:
         for f in fixtures:
             if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
+        if getattr(getattr(item, "obj", None), "is_hypothesis_test", False):
+            taints.add("dynamic:hypothesis")
 
         should_restart = self.granularity in ("test", "symbol") or rel_file != self.last_file_path
         if rel_file != self.last_file_path:

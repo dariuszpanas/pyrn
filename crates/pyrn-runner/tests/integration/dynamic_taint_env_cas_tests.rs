@@ -3985,3 +3985,307 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
         String::from_utf8_lossy(&spec_check.stderr)
     );
 }
+
+#[tokio::test]
+async fn issue_219_live_hypothesis_and_fail_closed_guards() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let is_312_plus = Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !is_312_plus {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache_dir = tmp.path().join("cas");
+    fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+    write_text(&repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    let ver = repo.join("VERSION");
+    write_text(&ver, "v1\n");
+    let set_mtime = |ts: u64| {
+        let st = Command::new(&python)
+            .args([
+                "-c",
+                "import os, sys; t = int(sys.argv[2]); os.utime(sys.argv[1], (t, t))",
+                ver.to_str().expect("utf8 path"),
+                &ts.to_string(),
+            ])
+            .status()
+            .expect("utime");
+        assert!(st.success());
+    };
+    set_mtime(1_700_000_000);
+
+    let ext_site = tmp.path().join("ext_site");
+    fs::create_dir_all(&ext_site).expect("mkdir ext_site");
+    write_text(
+        &ext_site.join("ext_hook_helper.py"),
+        r#"import os
+
+class ExtPathLike:
+    def __fspath__(self):
+        return f"v_{int(os.stat('VERSION').st_mtime)}"
+
+class ExtPropCallable:
+    @property
+    def __annotations__(self):
+        return {"m": int(os.stat("VERSION").st_mtime)}
+
+    def __call__(self):
+        return 1
+"#,
+    );
+    // Clean file: unshadowed `__file__` anchor and unexecuted reflective lines cache cleanly.
+    write_text(
+        &repo.join("tests/test_unexecuted_clean.py"),
+        r#"import inspect, os, typing
+
+_SELF = os.path.abspath(__file__)
+
+def _f(x: "int"):
+    return x
+
+def test_abspath_file_anchor_caches():
+    assert bool(_SELF) and os.path.abspath(__file__) == _SELF
+
+def test_unexecuted_abspath_caches():
+    part = "sub/" + "file.txt"
+    if False:
+        os.path.abspath("sub/file.txt")
+        os.path.abspath(part)
+    assert part.endswith("file.txt")
+
+def test_unexecuted_annotation_eval_caches():
+    if False:
+        typing.get_type_hints(_f)
+        inspect.get_annotations(_f, eval_str=True)
+    assert True
+"#,
+    );
+    // Executed bytes `abspath`, PathLike `__fspath__`, and annotation property hooks stay fail-closed.
+    write_text(
+        &repo.join("tests/test_abspath_and_hooks.py"),
+        r#"import inspect, os
+import ext_hook_helper
+
+def test_abspath_bytes_tainted():
+    assert os.path.abspath(b"sub/file.txt").endswith(b"file.txt")
+
+def test_abspath_pathlike_fspath_tainted():
+    assert os.path.abspath(ext_hook_helper.ExtPathLike()).endswith("v_1700000000")
+
+def test_in_repo_get_annotations_prop_hook_tainted():
+    ann = inspect.get_annotations(ext_hook_helper.ExtPropCallable(), eval_str=True)
+    assert ann["m"] == 1700000000
+"#,
+    );
+    // Hypothesis-marked tests emit `dynamic:hypothesis` and never cache; clean siblings do.
+    write_text(
+        &repo.join("tests/test_hypothesis.py"),
+        r#"def test_hypothesis_never_cached():
+    assert True
+test_hypothesis_never_cached.is_hypothesis_test = True
+
+def test_clean_sibling_not_hypothesis():
+    assert 1 + 1 == 2
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_escaped_fn.py"),
+        r#"from types import FunctionType
+
+_IMMUT = (FunctionType,)
+
+def test_escaped_function_type_tainted():
+    fn = _IMMUT[0]((lambda: 42).__code__, {})
+    assert fn() == 42
+"#,
+    );
+    // File-granularity reflective-line taint stays conservative (sticky across sibling tests).
+    write_text(
+        &repo.join("tests/test_file_taint_sticky.py"),
+        r#"def test_1_eval_tainted():
+    assert eval("1 + 1") == 2
+
+def test_2_sibling_inherits_file_taint():
+    assert 1 + 1 == 2
+"#,
+    );
+
+    let run_repo = || {
+        let mut env = clean_env();
+        env.insert(
+            "PYTHONPATH".to_owned(),
+            ext_site.to_string_lossy().into_owned(),
+        );
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(cache_dir.clone()),
+                trace: true,
+                trace_granularity: "file".to_owned(),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        async move {
+            execute_unified_run_with_env(&opts, Some(&env))
+                .await
+                .expect("execute_unified_run_with_env")
+        }
+    };
+    let outcome = |out: &pyrn_runner::UnifiedRunOutcome, suffix: &str| {
+        out.report
+            .results
+            .iter()
+            .find(|r| r.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing result {suffix}"))
+            .outcome
+    };
+
+    let r1 = run_repo().await;
+    assert_eq!(r1.report.exit_code, 0, "{:?}", r1.report.results);
+    assert!(r1.report.trace_symbols_verified);
+    assert!(r1.report.trace_reflect_lines_verified);
+    assert!(!r1.report.dynamic_plugin_registered);
+
+    set_mtime(1_700_000_123);
+    let r2 = run_repo().await;
+    for cached in [
+        "::test_abspath_file_anchor_caches",
+        "::test_unexecuted_abspath_caches",
+        "::test_unexecuted_annotation_eval_caches",
+        "::test_clean_sibling_not_hypothesis",
+    ] {
+        assert_eq!(
+            outcome(&r2, cached),
+            TestOutcome::Cached,
+            "{cached} must be Cached on Run 2"
+        );
+    }
+    for rerun in [
+        "::test_abspath_bytes_tainted",
+        "::test_hypothesis_never_cached",
+        "::test_escaped_function_type_tainted",
+        "::test_1_eval_tainted",
+        "::test_2_sibling_inherits_file_taint",
+    ] {
+        assert_eq!(
+            outcome(&r2, rerun),
+            TestOutcome::Passed,
+            "{rerun} must re-run (not cache) on Run 2"
+        );
+    }
+    for failed in [
+        "::test_abspath_pathlike_fspath_tainted",
+        "::test_in_repo_get_annotations_prop_hook_tainted",
+    ] {
+        assert_eq!(
+            outcome(&r2, failed),
+            TestOutcome::Failed,
+            "{failed} must fail closed and re-run after VERSION mtime bump"
+        );
+    }
+
+    // Unregistering and re-registering even a baseline plugin triggers `pytest_plugin_registered`
+    // (`call_historic`) and stays fail-closed run-wide (`dynamic_plugin_registered == true`).
+    let toggle_repo = tmp.path().join("plugin_toggle_219");
+    let toggle_cache = tmp.path().join("plugin_toggle_219_cas");
+    fs::create_dir_all(toggle_repo.join("tests")).expect("mkdir toggle tests");
+    write_text(&toggle_repo.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
+    write_text(
+        &toggle_repo.join("tests/test_toggle.py"),
+        r#"def test_reregister_baseline_fails_closed(pytestconfig):
+    pm = pytestconfig.pluginmanager
+    plug = pm.unregister(name="monkeypatch")
+    assert plug is not None
+    pm.register(plug, "monkeypatch")
+"#,
+    );
+    let toggle_out = execute_unified_run_with_env(
+        &UnifiedRunOptions {
+            run: RunConfig {
+                project_root: toggle_repo,
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(toggle_cache),
+                trace: true,
+                trace_granularity: "test".to_owned(),
+                test_timeout_secs: 20,
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        },
+        Some(&clean_env()),
+    )
+    .await
+    .expect("toggle run");
+    assert_eq!(
+        toggle_out.report.exit_code, 0,
+        "{:?}",
+        toggle_out.report.results
+    );
+    assert!(toggle_out.report.dynamic_plugin_registered);
+    assert_eq!(toggle_out.cache_seeded, 0);
+
+    // Standalone `pytest_pyrn_trace.py` parity for `dynamic:hypothesis` vs clean sibling.
+    let st_trace = tmp.path().join("standalone_219.json");
+    let py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+    let st = Command::new(&python)
+        .current_dir(&repo)
+        .env("PYTHONPATH", &py_dir)
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+            st_trace.to_str().expect("utf8"),
+            "tests/test_hypothesis.py",
+        ])
+        .status()
+        .expect("standalone pytest");
+    assert!(st.success());
+    let parsed = serde_json::from_str::<pyrn_core::DynamicTraceFile>(
+        &fs::read_to_string(&st_trace).expect("read standalone trace"),
+    )
+    .expect("parse standalone trace")
+    .into_expanded();
+    let hyp = parsed
+        .tests
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_hypothesis_never_cached"))
+        .expect("missing standalone hypothesis trace");
+    assert!(
+        hyp.taint_reasons.iter().any(|r| r == "dynamic:hypothesis"),
+        "standalone tracer missed dynamic:hypothesis: {:?}",
+        hyp.taint_reasons
+    );
+    let clean_sib = parsed
+        .tests
+        .iter()
+        .find(|t| t.nodeid.ends_with("::test_clean_sibling_not_hypothesis"))
+        .expect("missing standalone clean sibling trace");
+    assert!(
+        clean_sib.taint_reasons.is_empty(),
+        "clean sibling must stay untainted: {:?}",
+        clean_sib.taint_reasons
+    );
+}

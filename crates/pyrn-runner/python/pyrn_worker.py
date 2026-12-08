@@ -2313,6 +2313,8 @@ class _WorkerTracer:
         for f in fixtures:
             if f in self.tainted_fixtures:
                 taints.add(f"fixture:{f}")
+        if getattr(getattr(item, "obj", None), "is_hypothesis_test", False):
+            taints.add("dynamic:hypothesis")
 
         should_restart = (
             self._needs_restart
