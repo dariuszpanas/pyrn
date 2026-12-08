@@ -60,6 +60,101 @@ fn clean_env() -> BTreeMap<String, String> {
     env
 }
 
+#[tokio::test]
+async fn checkout_local_cache_reuses_passes_and_invalidates_changed_dependencies() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let monitoring = Command::new(&python)
+        .args(["-c", "import sys; print(hasattr(sys, 'monitoring'))"])
+        .output()
+        .expect("check sys.monitoring support");
+    assert!(monitoring.status.success());
+    if String::from_utf8_lossy(&monitoring.stdout).trim() != "True" {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    let dependency = repo.join("app/__init__.py");
+    write_text(&dependency, "def value():\n    return 3\n");
+    write_text(
+        &repo.join("tests/test_app.py"),
+        r#"from app import value
+
+def test_depends_on_app():
+    assert value() == 3
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert len('abc') == 3\n",
+    );
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(repo.join(".pyrn-cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let env = clean_env();
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert!(cold.report.traces.iter().any(|trace| {
+        trace.nodeid.ends_with("::test_depends_on_app")
+            && trace
+                .executed_py_files
+                .iter()
+                .any(|file| file == "app/__init__.py")
+    }));
+    assert!(cold.report.traces.iter().all(|trace| {
+        trace
+            .executed_py_files
+            .iter()
+            .all(|file| !file.starts_with(".pyrn-cache/"))
+    }));
+    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert_eq!(warm.report.exit_code, 0, "{:?}", warm.report.results);
+    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+
+    write_text(&dependency, "def value():\n    return 22\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after dependency edit");
+    let outcomes: BTreeMap<_, _> = changed
+        .report
+        .results
+        .iter()
+        .map(|test| (test.nodeid.as_str(), test.outcome))
+        .collect();
+    assert_eq!(
+        outcomes["tests/test_app.py::test_depends_on_app"],
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcomes["tests/test_independent.py::test_independent"],
+        TestOutcome::Cached
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn guarded_cwd_abspath_caches_and_reruns_after_asset_change() {
