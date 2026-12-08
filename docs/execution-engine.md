@@ -45,6 +45,10 @@ identity excludes entries produced before the session completion contract.
 With `--no-logfire`, the installed Logfire `pytest_sessionfinish` hook can retain CAS eligibility
 when its early return and pytest option lookup are verified and no session fixture teardown
 can change the option. Active or unrecognized Logfire completion hooks require finalization.
+On the verified CPython 3.12 and pytest 9.1.1 implementation, this also covers stock
+`tmp_path_factory` cleanup when its only pending work is worker trace cleanup, already-finished
+`tmp_path` callbacks, and pytest's built-in teardown display hook with display disabled. Custom
+post-finalizer hooks and unverified teardown still require finalization.
 
 ## Affinity lanes and worker pool sizing
 
