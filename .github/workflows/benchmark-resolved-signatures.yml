@@ -30,6 +30,10 @@ jobs:
         with:
           python-version: "3.12.15"
           version: "0.13.13"
+      - name: Install the pinned Python interpreter
+        run: |
+          uv python install "$UV_PYTHON"
+          uv python find "$UV_PYTHON"
       - name: Build and record the compared binaries
         run: |
           set -euo pipefail
