@@ -45,6 +45,10 @@ jobs:
         with:
           python-version: "3.12.15"
           version: "0.13.13"
+      - name: Install the pinned benchmark Python
+        run: |
+          uv python install "$UV_PYTHON"
+          uv python find "$UV_PYTHON"
       - name: Build the release candidate and django-ray comparison binary
         env:
           SUITE: ${{ matrix.suite }}
