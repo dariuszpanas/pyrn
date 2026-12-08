@@ -1890,10 +1890,10 @@ fn own_package_init_ancestors_invalidate_tests_in_tia_and_cas() {
     );
     let preamble_syms = diff_python_symbols(&parsed_v1, &parsed_preamble);
     let impact_preamble = graph_v1.compute_impact_with_symbols(
-        &[ChangedFileSpec {
-            path: "tests/pkg/__init__.py".to_owned(),
-            symbols: preamble_syms,
-        }],
+        &[ChangedFileSpec::with_symbols(
+            "tests/pkg/__init__.py",
+            preamble_syms,
+        )],
         ConfidenceTier::StrictImpacted,
     );
     let impacted_files: BTreeSet<String> = impact_preamble

@@ -5,6 +5,7 @@
 //! 2. Locally via `pyrn-runner` and `pyrn-cli`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -13,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ConftestPolicy, PyrnConfig, UnknownPathPolicy};
 use crate::dynamic::{DynamicTraceIndex, base_nodeid};
 use crate::parser::{
-    ChangedSymbols, DB_FIXTURES, ParsedPyFile, SymbolKind, TestNode, is_reflect_taint_reason,
-    parse_python_file,
+    ChangedSymbols, DB_FIXTURES, DYN_MASK_AUDITED_IO, DYN_MASK_CONTENT_IO, DYN_MASK_EXEC,
+    DYN_MASK_EXISTENCE_IO, DYN_MASK_IMPORT, DYN_MASK_PARSE_FALLBACK, ParsedPyFile, SymbolKind,
+    TestNode, is_reflect_taint_reason, parse_python_file,
 };
 use crate::receipt::ConfidenceTier;
 use crate::tree::{
@@ -885,6 +887,12 @@ impl EdgeDetail {
 pub struct ChangedFileSpec {
     pub path: String,
     pub symbols: ChangedSymbols,
+    /// True ONLY when an authoritative base comparison (e.g. `git diff --raw`) proves the path
+    /// existed as a regular non-symlink file (`100644` or `100755`) and was modified in place with
+    /// the exact same regular-file mode (never added, deleted, renamed, copied, type-changed,
+    /// symlinked, or mode-changed). Defaults to `false` (fail-closed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_content_only_regular_edit: bool,
 }
 
 impl ChangedFileSpec {
@@ -893,6 +901,7 @@ impl ChangedFileSpec {
         Self {
             path: normalize_rel_path(&path.into()),
             symbols: ChangedSymbols::All,
+            is_content_only_regular_edit: false,
         }
     }
 
@@ -901,6 +910,7 @@ impl ChangedFileSpec {
         Self {
             path: normalize_rel_path(&path.into()),
             symbols,
+            is_content_only_regular_edit: false,
         }
     }
 
@@ -909,8 +919,185 @@ impl ChangedFileSpec {
         Self {
             path: normalize_rel_path(&path.into()),
             symbols: ChangedSymbols::Deleted,
+            is_content_only_regular_edit: false,
         }
     }
+
+    #[must_use]
+    pub fn with_content_only_regular_edit(mut self, value: bool) -> Self {
+        self.is_content_only_regular_edit =
+            value && !matches!(self.symbols, ChangedSymbols::Deleted);
+        self
+    }
+}
+
+const DYN_MASK_ALL_PY_NO_EXIST: u8 = DYN_MASK_PARSE_FALLBACK
+    | DYN_MASK_IMPORT
+    | DYN_MASK_EXEC
+    | DYN_MASK_CONTENT_IO
+    | DYN_MASK_AUDITED_IO;
+const DYN_MASK_EXEC_NO_EXIST: u8 =
+    DYN_MASK_PARSE_FALLBACK | DYN_MASK_EXEC | DYN_MASK_CONTENT_IO | DYN_MASK_AUDITED_IO;
+const DYN_MASK_ASSET_IO_NO_EXIST: u8 =
+    DYN_MASK_PARSE_FALLBACK | DYN_MASK_CONTENT_IO | DYN_MASK_AUDITED_IO;
+
+#[derive(Debug, Clone, Default)]
+struct DynamicMaskAnalysis {
+    test_to_importers: BTreeMap<String, Vec<(String, u8)>>,
+    source_reasons: BTreeMap<String, Vec<String>>,
+    any_mask: u8,
+}
+
+impl DynamicMaskAnalysis {
+    fn has_any(&self, required_mask: u8) -> bool {
+        (self.any_mask & required_mask) != 0
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct EffectiveDynamicFlags {
+    mask: u8,
+    mod_import: bool,
+    mod_exec: bool,
+    mod_content_io: bool,
+    mod_audited_io: bool,
+    mod_existence_io: bool,
+}
+
+fn effective_dynamic_flags(p: &ParsedPyFile) -> EffectiveDynamicFlags {
+    if p.parse_fallback {
+        return EffectiveDynamicFlags {
+            mask: DYN_MASK_PARSE_FALLBACK | DYN_MASK_IMPORT | DYN_MASK_EXEC,
+            mod_import: true,
+            mod_exec: true,
+            mod_content_io: false,
+            mod_audited_io: false,
+            mod_existence_io: false,
+        };
+    }
+    let legacy_unclassified_io = p.uses_unresolvable_asset_io
+        && !p.uses_unresolvable_content_asset_io
+        && !p.uses_unresolvable_audited_asset_io
+        && !p.uses_unresolvable_existence_asset_io
+        && !p.uses_unresolvable_lexical_asset_io;
+    let has_import = p.uses_unresolvable_dynamic_import;
+    let has_exec = p.uses_dynamic_file_exec;
+    let has_content_io = p.uses_unresolvable_content_asset_io || legacy_unclassified_io;
+    let has_audited_io = p.uses_unresolvable_audited_asset_io;
+    let has_existence_io = p.uses_unresolvable_existence_asset_io;
+
+    let mut mask = 0u8;
+    if has_import {
+        mask |= DYN_MASK_IMPORT;
+    }
+    if has_exec {
+        mask |= DYN_MASK_EXEC;
+    }
+    if has_content_io {
+        mask |= DYN_MASK_CONTENT_IO;
+    }
+    if has_audited_io {
+        mask |= DYN_MASK_AUDITED_IO;
+    }
+    if has_existence_io {
+        mask |= DYN_MASK_EXISTENCE_IO;
+    }
+    EffectiveDynamicFlags {
+        mask,
+        mod_import: has_import && (p.module_dynamic_import || p.symbol_dynamic_import.is_empty()),
+        mod_exec: has_exec && (p.module_dynamic_file_exec || p.symbol_dynamic_file_exec.is_empty()),
+        mod_content_io: has_content_io
+            && (legacy_unclassified_io
+                || p.module_content_asset_io
+                || p.symbol_content_asset_io.is_empty()),
+        mod_audited_io: has_audited_io
+            && (p.module_audited_asset_io || p.symbol_audited_asset_io.is_empty()),
+        mod_existence_io: has_existence_io
+            && (p.module_existence_asset_io || p.symbol_existence_asset_io.is_empty()),
+    }
+}
+
+fn is_non_repo_file_runtime_taint(reason: &str) -> bool {
+    reason == "dynamic:environ_iter"
+}
+
+fn is_pep578_audited_process_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "subprocess.run"
+            | "subprocess.Popen"
+            | "subprocess.call"
+            | "subprocess.check_output"
+            | "subprocess.check_call"
+            | "Popen"
+            | "os.popen"
+            | "os.system"
+            | "os.startfile"
+            | "os.fork"
+            | "os.forkpty"
+            | "os.posix_spawn"
+            | "os.posix_spawnp"
+            | "pty.spawn"
+            | "create_subprocess_exec"
+            | "create_subprocess_shell"
+            | "asyncio.create_subprocess_exec"
+            | "asyncio.create_subprocess_shell"
+    ) || reason.starts_with("os.exec")
+        || reason.starts_with("os.spawn")
+}
+
+fn is_pure_pep578_process_exec(p: &ParsedPyFile) -> bool {
+    if p.parse_fallback || !p.uses_dynamic_file_exec || p.dynamic_import_reasons.is_empty() {
+        return false;
+    }
+    let mut saw_process = false;
+    for r in &p.dynamic_import_reasons {
+        if is_pep578_audited_process_reason(r) {
+            saw_process = true;
+        } else if r.starts_with("reflected_io:")
+            || r.starts_with("module_registry:")
+            || r.starts_with("eval_annotations:")
+            || r.starts_with("importlib.")
+            || r.starts_with("builtins.__import__")
+            || r.starts_with("werkzeug.utils.import_string")
+            || r.starts_with("pkgutil.")
+            || r.ends_with(".from_object(<dynamic>)")
+        {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    saw_process
+}
+
+fn qual_matches_executed(entry: &str, executed_quals: &HashSet<&str>) -> bool {
+    executed_quals.iter().any(|qn| {
+        *qn == entry
+            || (qn.len() > entry.len()
+                && qn.starts_with(entry)
+                && qn.as_bytes()[entry.len()] == b'.')
+    })
+}
+
+fn top_sym_of_qual(qual: &str) -> &str {
+    qual.split('.').next().unwrap_or("")
+}
+
+fn dynamic_source_reasons(parsed: &ParsedPyFile) -> Vec<String> {
+    let mut reasons = parsed.dynamic_import_reasons.clone();
+    if reasons.is_empty() {
+        if parsed.parse_fallback {
+            reasons.push("parse_fallback".to_string());
+        } else if parsed.uses_dynamic_file_exec {
+            reasons.push("dynamic_file_exec".to_string());
+        } else if parsed.uses_unresolvable_asset_io {
+            reasons.push("unresolvable_asset_io".to_string());
+        } else {
+            reasons.push("dynamic_import".to_string());
+        }
+    }
+    reasons
 }
 
 /// Configuration for building the dependency graph and computing impact.
@@ -1064,10 +1251,11 @@ pub struct DependencyGraph {
     has_asset_incoming: BTreeSet<String>,
     /// Test files that can reach at least one `uses_source_introspection` module via non-terminal edges.
     potential_source_introspection_test_files: BTreeSet<String>,
-    /// Precomputed test-reachable unresolved dynamic importer summary.
-    dynamic_importer_analysis: DynamicImporterAnalysis,
-    /// Precomputed test-reachable dynamic asset-execution / parse-fallback summary.
-    dynamic_asset_exec_analysis: DynamicImporterAnalysis,
+    /// Precomputed file-level (and trace-discharged when verified `--trace-in` is provided)
+    /// dynamic import / dynamic file-exec / non-lexical asset-IO bitmasks per test file.
+    dynamic_mask_analysis: DynamicMaskAnalysis,
+    /// Lazily computed `StrictImpacted` symbol-scoped refinement of `dynamic_mask_analysis`.
+    strict_dynamic_mask_analysis: OnceLock<DynamicMaskAnalysis>,
     /// Lexicographically sorted node universe (`0..node_names.len()`) for allocation-free closures.
     pub(crate) node_names: Vec<String>,
     /// Fast `node_name -> u32` lookup table.
@@ -3894,6 +4082,12 @@ impl DependencyGraph {
         } else {
             Vec::new()
         };
+        let mut file_reaches_mod_escaped_dyn_reflect = if any_bare_os_escape {
+            vec![false; num_nodes]
+        } else {
+            Vec::new()
+        };
+        let mut bare_os_only_test_ids: HashSet<u32> = HashSet::new();
         {
             let mut q_ns_fb: VecDeque<u32> = VecDeque::new();
             let mut q_st: VecDeque<u32> = VecDeque::new();
@@ -3902,6 +4096,7 @@ impl DependencyGraph {
             let mut q_bare_os: VecDeque<u32> = VecDeque::new();
             let mut q_mod_bare_os: VecDeque<u32> = VecDeque::new();
             let mut q_esc_dyn: VecDeque<u32> = VecDeque::new();
+            let mut q_mod_esc_dyn: VecDeque<u32> = VecDeque::new();
             for (idx, meta) in node_meta.iter().enumerate() {
                 if !meta.is_hub && (meta.uses_unresolved_namespace || meta.parse_fallback) {
                     if meta.uses_unresolved_namespace {
@@ -3954,6 +4149,10 @@ impl DependencyGraph {
                     if p.module_escaped_dyn_reflect || !p.symbol_escaped_dyn_reflect.is_empty() {
                         file_reaches_escaped_dyn_reflect[idx] = true;
                         q_esc_dyn.push_back(idx as u32);
+                    }
+                    if p.module_escaped_dyn_reflect {
+                        file_reaches_mod_escaped_dyn_reflect[idx] = true;
+                        q_mod_esc_dyn.push_back(idx as u32);
                     }
                 }
             }
@@ -4023,6 +4222,15 @@ impl DependencyGraph {
                     }
                 }
             }
+            while let Some(curr_id) = q_mod_esc_dyn.pop_front() {
+                for &(caller_id, non_trans_asset) in &rev_exec_adj[curr_id as usize] {
+                    if !non_trans_asset && !file_reaches_mod_escaped_dyn_reflect[caller_id as usize]
+                    {
+                        file_reaches_mod_escaped_dyn_reflect[caller_id as usize] = true;
+                        q_mod_esc_dyn.push_back(caller_id);
+                    }
+                }
+            }
             if any_bare_os_escape {
                 for idx in 0..num_nodes {
                     if is_test_node[idx]
@@ -4032,6 +4240,9 @@ impl DependencyGraph {
                         && !p.uses_unresolvable_asset_io
                     {
                         p.uses_unresolvable_asset_io = true;
+                        p.uses_unresolvable_content_asset_io = true;
+                        p.module_content_asset_io = true;
+                        bare_os_only_test_ids.insert(idx as u32);
                         let r = "reflected_io:bare_os_with_escaped_dyn_attr".to_owned();
                         if !p.dynamic_import_reasons.contains(&r) {
                             p.dynamic_import_reasons.push(r);
@@ -4072,8 +4283,8 @@ impl DependencyGraph {
             django_settings_test_files,
             has_asset_incoming,
             potential_source_introspection_test_files,
-            dynamic_importer_analysis: DynamicImporterAnalysis::default(),
-            dynamic_asset_exec_analysis: DynamicImporterAnalysis::default(),
+            dynamic_mask_analysis: DynamicMaskAnalysis::default(),
+            strict_dynamic_mask_analysis: OnceLock::new(),
             node_names,
             node_index,
             node_meta,
@@ -4083,8 +4294,7 @@ impl DependencyGraph {
         };
 
         let (
-            dyn_analysis,
-            exec_analysis,
+            dynamic_mask_analysis,
             file_base_reasons,
             ns_test_files,
             per_test_dep_taints,
@@ -4096,13 +4306,20 @@ impl DependencyGraph {
                 .map(|name| graph.py_files.get(name))
                 .collect();
 
-            // Single-pass dense `u32` parallel reverse BFS producing both `dynamic_importer_analysis`
-            // and its strict subset `dynamic_asset_exec_analysis` without duplicate sweeps or
-            // `String`-keyed `BTreeSet` BFS walks.
-            let (dyn_analysis, exec_analysis) = graph.compute_unresolved_dynamic_importer_analyses(
+            // Single-pass dense `u32` parallel reverse BFS producing categorized dynamic-importer,
+            // dynamic-exec, and non-lexical asset-IO bitmasks (discharged per test file when a
+            // complete verified PEP 669 + PEP 578 trace proves safety).
+            let dynamic_mask_analysis = graph.compute_unresolved_dynamic_mask_analysis(
                 &rev_exec_adj,
                 &is_test_node,
                 &node_py,
+                dynamic,
+                &verified_trace_flags,
+                &per_test_deferred_non_fn_teardown,
+                &test_has_untraced_non_fn_fixture,
+                &bare_os_only_test_ids,
+                &file_reaches_mod_bare_os_escape,
+                &file_reaches_mod_escaped_dyn_reflect,
             );
 
             // Exact O(V + E) SCC-condensed `unresolved_namespace` + `parse_fallback` closure proofs.
@@ -4137,8 +4354,7 @@ impl DependencyGraph {
                 };
 
             (
-                dyn_analysis,
-                exec_analysis,
+                dynamic_mask_analysis,
                 file_base_reasons,
                 ns_test_files,
                 per_test_dep_taints,
@@ -4146,8 +4362,7 @@ impl DependencyGraph {
             )
         };
 
-        graph.dynamic_importer_analysis = dyn_analysis;
-        graph.dynamic_asset_exec_analysis = exec_analysis;
+        graph.dynamic_mask_analysis = dynamic_mask_analysis;
         graph.unresolved_namespace_test_files = ns_test_files;
 
         let any_verified_trace = verified_trace_flags.iter().any(|&(v, _, _)| v);
@@ -6550,12 +6765,15 @@ impl DependencyGraph {
             .map(|s| normalize_rel_path(&s.path))
             .collect();
 
-        let mut semantic_specs: Vec<(String, ChangedSymbols)> = Vec::new();
+        let mut semantic_specs: Vec<(String, ChangedSymbols, bool)> = Vec::new();
         let mut comment_or_format_only = Vec::new();
+        let mut comment_content_only: HashSet<String> = HashSet::new();
         let mut excluded_changed_files: Vec<String> = Vec::new();
 
         for spec in changed_specs {
             let norm = normalize_rel_path(&spec.path);
+            let content_only = spec.is_content_only_regular_edit
+                && !matches!(spec.symbols, ChangedSymbols::Deleted);
             let is_global = !matches!(spec.symbols, ChangedSymbols::NonGlobalAssetOnly)
                 && self.is_global_trigger(&norm);
             if !is_global && self.config.project.is_tia_excluded(&norm) {
@@ -6565,6 +6783,9 @@ impl DependencyGraph {
             if requested_tier == ConfidenceTier::StrictImpacted
                 && spec.symbols == ChangedSymbols::None
             {
+                if content_only {
+                    comment_content_only.insert(norm.clone());
+                }
                 comment_or_format_only.push(norm);
             } else {
                 let eff_syms = match &spec.symbols {
@@ -6573,11 +6794,12 @@ impl DependencyGraph {
                     _ if use_symbol_tia => spec.symbols.clone(),
                     _ => ChangedSymbols::All,
                 };
-                semantic_specs.push((norm, eff_syms));
+                semantic_specs.push((norm, eff_syms, content_only));
             }
         }
 
-        let semantic_changed: Vec<String> = semantic_specs.iter().map(|(p, _)| p.clone()).collect();
+        let semantic_changed: Vec<String> =
+            semantic_specs.iter().map(|(p, _, _)| p.clone()).collect();
         let mut full_fallback_reasons = Vec::new();
         let mut effective_tier = requested_tier;
         let mut symbol_pruned_edges = 0usize;
@@ -6587,15 +6809,15 @@ impl DependencyGraph {
         }
 
         let mut impacted_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let dyn_info = &self.dynamic_importer_analysis;
-        let exec_info = &self.dynamic_asset_exec_analysis;
-        let mut dynamic_fanout_triggered = false;
-        let mut dynamic_source_mods: BTreeSet<String> = BTreeSet::new();
-        let mut asset_exec_fanout_triggered = false;
-        let mut asset_io_fanout_triggered = false;
+        let dyn_mask_info = if use_symbol_tia {
+            self.strict_dynamic_mask_analysis()
+        } else {
+            &self.dynamic_mask_analysis
+        };
+        let mut triggered_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut effective_helm_roots = self.helm_chart_roots.clone();
         if self.config.trusted_helm_chart_roots.is_none() {
-            for (changed, changed_syms) in &semantic_specs {
+            for (changed, changed_syms, _) in &semantic_specs {
                 if is_helm_chart_marker_path(changed) {
                     if matches!(changed_syms, ChangedSymbols::Deleted) {
                         effective_helm_roots.insert(parent_dir(changed));
@@ -6606,7 +6828,13 @@ impl DependencyGraph {
             }
         }
 
-        for (changed, changed_syms) in &semantic_specs {
+        for (changed, changed_syms, content_only) in &semantic_specs {
+            let content_only = *content_only;
+            let exist_bit = if content_only {
+                0
+            } else {
+                DYN_MASK_EXISTENCE_IO
+            };
             if !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
                 && self.is_global_trigger(changed)
             {
@@ -6675,14 +6903,15 @@ impl DependencyGraph {
                     } else {
                         "dynamic_asset_exec_suspect"
                     };
-                    if self.add_unresolvable_asset_io_tests(
+                    add_dynamic_mask_tests(
                         changed,
                         prefix,
-                        exec_info,
+                        DYN_MASK_ASSET_IO_NO_EXIST | exist_bit,
+                        dyn_mask_info,
                         &mut impacted_map,
-                    ) {
-                        asset_io_fanout_triggered = true;
-                    }
+                        &mut triggered_sources,
+                        None,
+                    );
                 }
                 continue;
             }
@@ -6756,44 +6985,40 @@ impl DependencyGraph {
                     del_matched_any = true;
                     impacted_map.entry(tf).or_default().insert(reason);
                 }
+                let del_py_mask = DYN_MASK_ALL_PY_NO_EXIST | DYN_MASK_EXISTENCE_IO;
+                let del_asset_mask = DYN_MASK_EXEC_NO_EXIST | DYN_MASK_EXISTENCE_IO;
                 if is_deleted_py && !self.config.project.is_ignored(changed) {
                     // Always union test-reachable unresolved dynamic/parse-fallback importers on
                     // Python deletions (excluding modules explicitly exempted via
                     // `exempt_dynamic_imports`, though `parse_fallback` is never exemptible),
                     // without marking `del_matched_any` so unmapped deletions still fail closed
                     // under `unknown_path_policy=full`.
-                    if !dyn_info.test_to_importers.is_empty() {
-                        dynamic_fanout_triggered = true;
-                        for (tf, importers) in &dyn_info.test_to_importers {
-                            impacted_map.entry(tf.clone()).or_default().insert(
-                                format_dynamic_import_reason(
-                                    "deleted_dynamic_import_suspect",
-                                    changed,
-                                    importers,
-                                ),
-                            );
-                        }
-                    }
+                    add_dynamic_mask_tests(
+                        changed,
+                        "deleted_dynamic_import_suspect",
+                        del_py_mask,
+                        dyn_mask_info,
+                        &mut impacted_map,
+                        &mut triggered_sources,
+                        None,
+                    );
                 } else if !is_deleted_py && !self.config.project.is_ignored(changed) {
                     // Non-Python asset deletions must also select test-reachable subprocess /
                     // dynamic-file-exec callers and `parse_fallback` modules (which cannot extract
                     // static `asset_path_refs`), even when another static reader or safe-doc rule
                     // prevents `FullVerified`.
-                    if !exec_info.test_to_importers.is_empty() {
-                        asset_exec_fanout_triggered = true;
-                        for (tf, importers) in &exec_info.test_to_importers {
-                            impacted_map.entry(tf.clone()).or_default().insert(
-                                format_dynamic_import_reason(
-                                    "deleted_dynamic_asset_exec_suspect",
-                                    changed,
-                                    importers,
-                                ),
-                            );
-                        }
-                    }
+                    add_dynamic_mask_tests(
+                        changed,
+                        "deleted_dynamic_asset_exec_suspect",
+                        del_asset_mask,
+                        dyn_mask_info,
+                        &mut impacted_map,
+                        &mut triggered_sources,
+                        None,
+                    );
                 }
                 if !del_matched_any {
-                    let has_dyn_tests = is_deleted_py && !dyn_info.test_to_importers.is_empty();
+                    let has_dyn_tests = is_deleted_py && dyn_mask_info.has_any(del_py_mask);
                     // Exempt unreferenced deleted TEST files (when all remaining Python files
                     // parsed cleanly and no unexempted test-reachable dynamic importers exist),
                     // unreferenced ignored files, and known unreferenced safe non-code/Helm files.
@@ -7196,51 +7421,50 @@ impl DependencyGraph {
             // module at runtime even when other tests already statically import `changed`.
             // Attach those dynamic-importer tests without mutating `matched_any` so unmapped
             // modules still fail closed under `unknown_path_policy=full`.
+            let py_mask = DYN_MASK_ALL_PY_NO_EXIST | exist_bit;
+            let exec_mask = DYN_MASK_EXEC_NO_EXIST | exist_bit;
+            let asset_io_mask = DYN_MASK_ASSET_IO_NO_EXIST | exist_bit;
             if self.py_files.contains_key(changed)
                 && !self.tests_by_file.contains_key(changed)
                 && !self.config.project.is_ignored(changed)
                 && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
             {
-                if !dyn_info.test_to_importers.is_empty() {
-                    dynamic_fanout_triggered = true;
-                    for (tf, importers) in &dyn_info.test_to_importers {
-                        impacted_map.entry(tf.clone()).or_default().insert(
-                            format_dynamic_import_reason(
-                                "dynamic_import_suspect",
-                                changed,
-                                importers,
-                            ),
-                        );
-                    }
-                }
+                add_dynamic_mask_tests(
+                    changed,
+                    "dynamic_import_suspect",
+                    py_mask,
+                    dyn_mask_info,
+                    &mut impacted_map,
+                    &mut triggered_sources,
+                    None,
+                );
             } else if self.py_files.contains_key(changed)
                 && self.tests_by_file.contains_key(changed)
                 && !self.config.project.is_ignored(changed)
                 && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
             {
-                if self.add_unresolvable_asset_io_tests(
+                add_dynamic_mask_tests(
                     changed,
                     "dynamic_asset_exec_suspect",
-                    exec_info,
+                    asset_io_mask,
+                    dyn_mask_info,
                     &mut impacted_map,
-                ) {
-                    asset_io_fanout_triggered = true;
-                }
+                    &mut triggered_sources,
+                    None,
+                );
             } else if !self.py_files.contains_key(changed)
                 && !self.config.project.is_ignored(changed)
                 && !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
-                && !exec_info.test_to_importers.is_empty()
             {
-                asset_exec_fanout_triggered = true;
-                for (tf, importers) in &exec_info.test_to_importers {
-                    impacted_map.entry(tf.clone()).or_default().insert(
-                        format_dynamic_import_reason(
-                            "dynamic_asset_exec_suspect",
-                            changed,
-                            importers,
-                        ),
-                    );
-                }
+                add_dynamic_mask_tests(
+                    changed,
+                    "dynamic_asset_exec_suspect",
+                    exec_mask,
+                    dyn_mask_info,
+                    &mut impacted_map,
+                    &mut triggered_sources,
+                    None,
+                );
             }
 
             // Reflective in-closure namespace consumers (`getattr` with dynamic names, `__dict__`,
@@ -7265,7 +7489,7 @@ impl DependencyGraph {
             if !matched_any {
                 let is_known_py = self.py_files.contains_key(changed);
                 let is_tc_only = self.type_checking_only_files.contains(changed);
-                let has_dyn_tests = is_known_py && !dyn_info.test_to_importers.is_empty();
+                let has_dyn_tests = is_known_py && dyn_mask_info.has_any(py_mask);
                 let is_safe = is_known_unreferenced_safe_file(changed, &effective_helm_roots)
                     || self.config.project.is_ignored(changed)
                     || matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
@@ -7278,16 +7502,15 @@ impl DependencyGraph {
                             "unmapped file under fail-closed unknown_path_policy=full: {changed}"
                         ));
                     } else if has_dyn_tests {
-                        dynamic_fanout_triggered = true;
-                        for (tf, importers) in &dyn_info.test_to_importers {
-                            impacted_map.entry(tf.clone()).or_default().insert(
-                                format_dynamic_import_reason(
-                                    "dynamic_import_suspect",
-                                    changed,
-                                    importers,
-                                ),
-                            );
-                        }
+                        add_dynamic_mask_tests(
+                            changed,
+                            "dynamic_import_suspect",
+                            py_mask,
+                            dyn_mask_info,
+                            &mut impacted_map,
+                            &mut triggered_sources,
+                            None,
+                        );
                     }
                 }
             }
@@ -7383,51 +7606,51 @@ impl DependencyGraph {
                 }
             }
             for changed in &comment_or_format_only {
+                let c_exist = if comment_content_only.contains(changed) {
+                    0
+                } else {
+                    DYN_MASK_EXISTENCE_IO
+                };
                 if !self.unresolved_namespace_test_files.is_empty() {
                     self.add_closure_scoped_unresolved_namespace_tests(changed, &mut impacted_map);
                 }
                 if !self.config.project.is_ignored(changed) {
                     if self.tests_by_file.contains_key(changed) || is_conftest_path(changed) {
-                        if self.add_unresolvable_asset_io_tests(
+                        add_dynamic_mask_tests(
                             changed,
                             "dynamic_asset_exec_suspect",
-                            exec_info,
+                            DYN_MASK_ASSET_IO_NO_EXIST | c_exist,
+                            dyn_mask_info,
                             &mut impacted_map,
-                        ) {
-                            asset_io_fanout_triggered = true;
-                        }
+                            &mut triggered_sources,
+                            None,
+                        );
                     } else {
-                        if !exec_info.test_to_importers.is_empty() {
-                            asset_exec_fanout_triggered = true;
-                            for (tf, importers) in &exec_info.test_to_importers {
-                                impacted_map.entry(tf.clone()).or_default().insert(
-                                    format_dynamic_import_reason(
-                                        "dynamic_asset_exec_suspect",
-                                        changed,
-                                        importers,
-                                    ),
-                                );
-                            }
-                        }
+                        add_dynamic_mask_tests(
+                            changed,
+                            "dynamic_asset_exec_suspect",
+                            DYN_MASK_EXEC_NO_EXIST | c_exist,
+                            dyn_mask_info,
+                            &mut impacted_map,
+                            &mut triggered_sources,
+                            None,
+                        );
                         if self.py_files.contains_key(changed)
                             && (!self.potential_source_introspection_test_files.is_empty()
                                 || !self.unresolved_namespace_test_files.is_empty())
-                            && !dyn_info.test_to_importers.is_empty()
                         {
-                            for (tf, importers) in &dyn_info.test_to_importers {
-                                if self.potential_source_introspection_test_files.contains(tf)
-                                    || self.unresolved_namespace_test_files.contains_key(tf)
-                                {
-                                    dynamic_source_mods.extend(importers.iter().cloned());
-                                    impacted_map.entry(tf.clone()).or_default().insert(
-                                        format_dynamic_import_reason(
-                                            "dynamic_import_suspect",
-                                            changed,
-                                            importers,
-                                        ),
-                                    );
-                                }
-                            }
+                            add_dynamic_mask_tests(
+                                changed,
+                                "dynamic_import_suspect",
+                                DYN_MASK_ALL_PY_NO_EXIST | c_exist,
+                                dyn_mask_info,
+                                &mut impacted_map,
+                                &mut triggered_sources,
+                                Some(&|tf: &str| {
+                                    self.potential_source_introspection_test_files.contains(tf)
+                                        || self.unresolved_namespace_test_files.contains_key(tf)
+                                }),
+                            );
                         }
                     }
                 }
@@ -7480,34 +7703,21 @@ impl DependencyGraph {
         };
 
         let dynamic_import_sources = {
-            let mut merged_by_module: BTreeMap<String, DynamicImportSource> = BTreeMap::new();
-            if dynamic_fanout_triggered {
-                for s in &dyn_info.sources {
-                    merged_by_module.insert(s.module.clone(), s.clone());
-                }
-            } else if !dynamic_source_mods.is_empty() {
-                for s in &dyn_info.sources {
-                    if dynamic_source_mods.contains(&s.module) {
-                        merged_by_module.insert(s.module.clone(), s.clone());
+            let mut list: Vec<DynamicImportSource> = triggered_sources
+                .into_iter()
+                .map(|(module, affected_tfs)| {
+                    let reasons = dyn_mask_info
+                        .source_reasons
+                        .get(&module)
+                        .cloned()
+                        .unwrap_or_default();
+                    DynamicImportSource {
+                        module,
+                        reasons,
+                        affected_test_count: affected_tfs.len(),
                     }
-                }
-            }
-            if asset_exec_fanout_triggered {
-                for s in &exec_info.sources {
-                    merged_by_module
-                        .entry(s.module.clone())
-                        .or_insert_with(|| s.clone());
-                }
-            } else if asset_io_fanout_triggered {
-                for s in &exec_info.sources {
-                    if self.is_unresolvable_asset_io_or_fallback(&s.module) {
-                        merged_by_module
-                            .entry(s.module.clone())
-                            .or_insert_with(|| s.clone());
-                    }
-                }
-            }
-            let mut list: Vec<DynamicImportSource> = merged_by_module.into_values().collect();
+                })
+                .collect();
             list.sort_by(|a, b| {
                 b.affected_test_count
                     .cmp(&a.affected_test_count)
@@ -7722,51 +7932,6 @@ impl DependencyGraph {
         self.collection_import_closure(file_path).0
     }
 
-    fn is_unresolvable_asset_io_or_fallback(&self, module_path: &str) -> bool {
-        self.py_files
-            .get(module_path)
-            .is_some_and(|p| p.uses_unresolvable_asset_io || p.parse_fallback)
-    }
-
-    /// Conservatively add tests reaching unexempted `uses_unresolvable_asset_io` (or
-    /// `parse_fallback`) modules without pulling in unrelated `uses_dynamic_file_exec` callers.
-    fn add_unresolvable_asset_io_tests(
-        &self,
-        changed: &str,
-        reason_prefix: &str,
-        exec_info: &DynamicImporterAnalysis,
-        impacted_map: &mut BTreeMap<String, BTreeSet<String>>,
-    ) -> bool {
-        if exec_info.test_to_importers.is_empty()
-            || !exec_info
-                .sources
-                .iter()
-                .any(|s| self.is_unresolvable_asset_io_or_fallback(&s.module))
-        {
-            return false;
-        }
-        let mut added = false;
-        for (tf, importers) in &exec_info.test_to_importers {
-            let matching: BTreeSet<String> = importers
-                .iter()
-                .filter(|imp| self.is_unresolvable_asset_io_or_fallback(imp))
-                .cloned()
-                .collect();
-            if !matching.is_empty() {
-                added = true;
-                impacted_map
-                    .entry(tf.clone())
-                    .or_default()
-                    .insert(format_dynamic_import_reason(
-                        reason_prefix,
-                        changed,
-                        &matching,
-                    ));
-            }
-        }
-        added
-    }
-
     /// True when `norm` is a global fail-closed TIA trigger (either registered in
     /// `global_trigger_files` or matching a root-level Python dependency manifest/lockfile
     /// pattern, including newly added or deleted files absent from `raw_hashes`).
@@ -7916,25 +8081,34 @@ impl DependencyGraph {
     }
 
     /// Analyze all unexempted Python files performing unresolvable dynamic imports, dynamic file
-    /// execution (`subprocess`, `runpy`, `exec`, `eval`, etc.), or parse fallbacks in a single
-    /// parallel dense-integer pass over `rev_exec_adj`, returning both
-    /// `(all_dynamic_importers, dynamic_asset_exec_only)`.
-    fn compute_unresolved_dynamic_importer_analyses(
+    /// execution (`subprocess`, `runpy`, `exec`, `eval`, etc.), non-lexical asset I/O, or parse
+    /// fallbacks in a single parallel dense-integer pass over `rev_exec_adj`. When a complete
+    /// verified PEP 669 + PEP 578 trace is provided (`--trace-in`), soundly discharge individual
+    /// `(test_file, importer)` category bits that were either PEP 578-audited with zero opaque
+    /// runtime taints or strictly lazy and provably unexecuted. `parse_fallback` is never
+    /// discharged.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_unresolved_dynamic_mask_analysis(
         &self,
         rev_exec_adj: &[Vec<(u32, bool)>],
         is_test_node: &[bool],
         node_py: &[Option<&ParsedPyFile>],
-    ) -> (DynamicImporterAnalysis, DynamicImporterAnalysis) {
+        dynamic: Option<&DynamicTraceIndex>,
+        verified_trace_flags: &[(bool, bool, bool)],
+        per_test_deferred_non_fn_teardown: &[bool],
+        test_has_untraced_non_fn_fixture: &[bool],
+        bare_os_only_test_ids: &HashSet<u32>,
+        file_reaches_mod_bare_os_escape: &[bool],
+        file_reaches_mod_escaped_dyn_reflect: &[bool],
+    ) -> DynamicMaskAnalysis {
         let num_nodes = self.node_names.len();
-        let mut qualifying: Vec<(u32, bool)> = Vec::new();
+        let mut qualifying: Vec<(u32, EffectiveDynamicFlags)> = Vec::new();
         for (nid, parsed_opt) in node_py.iter().enumerate() {
             let Some(parsed) = parsed_opt else {
                 continue;
             };
-            let is_asset_exec = parsed.uses_dynamic_file_exec
-                || parsed.uses_unresolvable_asset_io
-                || parsed.parse_fallback;
-            if !parsed.uses_unresolvable_dynamic_import && !is_asset_exec {
+            let eff = effective_dynamic_flags(parsed);
+            if eff.mask == 0 {
                 continue;
             }
             let importer = &self.node_names[nid];
@@ -7951,21 +8125,18 @@ impl DependencyGraph {
             if !self.test_reachable[nid] {
                 continue;
             }
-            qualifying.push((nid as u32, is_asset_exec));
+            qualifying.push((nid as u32, eff));
         }
 
         if qualifying.is_empty() {
-            return (
-                DynamicImporterAnalysis::default(),
-                DynamicImporterAnalysis::default(),
-            );
+            return DynamicMaskAnalysis::default();
         }
 
-        let per_source: Vec<(u32, bool, Vec<u32>)> = qualifying
+        let per_source: Vec<(u32, EffectiveDynamicFlags, Vec<u32>)> = qualifying
             .par_iter()
             .map_init(
                 || (vec![0u32; num_nodes], 0u32, VecDeque::<u32>::new()),
-                |(epochs, epoch, q), &(imp_id, is_asset_exec)| {
+                |(epochs, epoch, q), &(imp_id, eff)| {
                     *epoch = epoch.wrapping_add(1);
                     if *epoch == 0 {
                         epochs.fill(0);
@@ -7988,77 +8159,752 @@ impl DependencyGraph {
                             }
                         }
                     }
-                    (imp_id, is_asset_exec, reached_tests)
+                    (imp_id, eff, reached_tests)
                 },
             )
             .filter(|(_, _, reached)| !reached.is_empty())
             .collect();
 
-        let mut all_test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut all_sources: Vec<DynamicImportSource> = Vec::with_capacity(per_source.len());
-        let mut exec_test_to_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut exec_sources: Vec<DynamicImportSource> = Vec::new();
-
-        for (imp_id, is_asset_exec, reached_tests) in per_source {
-            let importer = &self.node_names[imp_id as usize];
-            let parsed = node_py[imp_id as usize].expect("qualifying node is Python");
-            let affected_test_count = reached_tests.len();
-            for tf_id in &reached_tests {
-                let tf_name = &self.node_names[*tf_id as usize];
-                all_test_to_importers
-                    .entry(tf_name.clone())
-                    .or_default()
-                    .insert(importer.clone());
-                if is_asset_exec {
-                    exec_test_to_importers
-                        .entry(tf_name.clone())
-                        .or_default()
-                        .insert(importer.clone());
-                }
-            }
-            let mut reasons = parsed.dynamic_import_reasons.clone();
-            if reasons.is_empty() {
-                if parsed.parse_fallback {
-                    reasons.push("parse_fallback".to_string());
-                } else if parsed.uses_dynamic_file_exec {
-                    reasons.push("dynamic_file_exec".to_string());
-                } else if parsed.uses_unresolvable_asset_io {
-                    reasons.push("unresolvable_asset_io".to_string());
-                } else {
-                    reasons.push("dynamic_import".to_string());
-                }
-            }
-            let src = DynamicImportSource {
-                module: importer.clone(),
-                reasons,
-                affected_test_count,
-            };
-            if is_asset_exec {
-                exec_sources.push(src.clone());
-            }
-            all_sources.push(src);
+        if per_source.is_empty() {
+            return DynamicMaskAnalysis::default();
         }
 
-        let sort_sources = |sources: &mut [DynamicImportSource]| {
-            sources.sort_by(|a, b| {
-                b.affected_test_count
-                    .cmp(&a.affected_test_count)
-                    .then_with(|| a.module.cmp(&b.module))
-            });
-        };
-        sort_sources(&mut all_sources);
-        sort_sources(&mut exec_sources);
+        // Precompute verified per-test-file trace eligibility (only when dynamic traces exist).
+        struct VerifiedFileTrace<'a> {
+            has_all_symbols: bool,
+            executed_py: HashSet<String>,
+            executed_syms_by_file: HashMap<String, HashSet<&'a str>>,
+            bare_os_ran: bool,
+            esc_dyn_ran: bool,
+        }
 
-        (
-            DynamicImporterAnalysis {
-                test_to_importers: all_test_to_importers,
-                sources: all_sources,
-            },
-            DynamicImporterAnalysis {
-                test_to_importers: exec_test_to_importers,
-                sources: exec_sources,
-            },
-        )
+        let mut verified_files: HashMap<u32, VerifiedFileTrace<'_>> = HashMap::new();
+        let mut eager_import_all = vec![false; num_nodes];
+        let mut eager_import_syms: HashMap<u32, HashSet<String>> = HashMap::new();
+        let mut any_file_without_symbols = false;
+
+        if let Some(dyn_idx) = dynamic {
+            for (tf_id, &is_tf) in is_test_node.iter().enumerate() {
+                if !is_tf {
+                    continue;
+                }
+                let tf_name = &self.node_names[tf_id];
+                if node_py[tf_id].is_none_or(|p| p.parse_fallback) {
+                    continue;
+                }
+                let Some(test_idxs) = self.tests_by_file.get(tf_name) else {
+                    continue;
+                };
+                if test_idxs.is_empty() {
+                    continue;
+                }
+                let Some(file_agg) = dyn_idx.by_test_file.get(tf_name) else {
+                    continue;
+                };
+                if !file_agg.verified_pep669_audit
+                    || file_agg.passed_count == 0
+                    || file_agg.failed_count > 0
+                    || file_agg.skipped_count > 0
+                    || file_agg.other_outcome_count > 0
+                {
+                    continue;
+                }
+                if file_agg
+                    .taint_reasons
+                    .iter()
+                    .any(|r| !is_non_repo_file_runtime_taint(r))
+                {
+                    continue;
+                }
+                let all_static_ok = test_idxs.iter().all(|&idx| {
+                    if !verified_trace_flags[idx].0 || per_test_deferred_non_fn_teardown[idx] {
+                        return false;
+                    }
+                    let base = base_nodeid(&self.tests[idx].nodeid);
+                    dyn_idx.by_base_nodeid.get(&base).is_some_and(|b| {
+                        b.verified_pep669_audit
+                            && b.passed_count > 0
+                            && b.failed_count == 0
+                            && b.skipped_count == 0
+                            && b.other_outcome_count == 0
+                    })
+                });
+                if !all_static_ok {
+                    continue;
+                }
+                let mut executed_py: HashSet<String> =
+                    HashSet::with_capacity(file_agg.executed_py_files.len());
+                let mut has_unindexed = false;
+                for py_dep in &file_agg.executed_py_files {
+                    let norm = normalize_rel_path(py_dep);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    if !self.py_files.contains_key(&norm) && !self.raw_hashes.contains_key(&norm) {
+                        has_unindexed = true;
+                        break;
+                    }
+                    executed_py.insert(norm);
+                }
+                if !has_unindexed {
+                    for asset_dep in &file_agg.read_assets {
+                        let norm = normalize_rel_path(asset_dep);
+                        if !norm.is_empty() && !self.raw_hashes.contains_key(&norm) {
+                            has_unindexed = true;
+                            break;
+                        }
+                    }
+                }
+                if has_unindexed {
+                    continue;
+                }
+                let has_all_symbols = file_agg.verified_symbols
+                    && test_idxs.iter().all(|&idx| {
+                        verified_trace_flags[idx].1 && !test_has_untraced_non_fn_fixture[idx]
+                    });
+                let mut executed_syms_by_file: HashMap<String, HashSet<&str>> = HashMap::new();
+                if has_all_symbols {
+                    for sym_entry in &file_agg.executed_symbols {
+                        let Some((raw_rel, qn)) = sym_entry.split_once("::") else {
+                            continue;
+                        };
+                        let norm = normalize_rel_path(raw_rel);
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        executed_py.insert(norm.clone());
+                        executed_syms_by_file.entry(norm).or_default().insert(qn);
+                    }
+                } else {
+                    any_file_without_symbols = true;
+                }
+                let mod_bare_os = file_reaches_mod_bare_os_escape
+                    .get(tf_id)
+                    .copied()
+                    .unwrap_or(false);
+                let mod_esc_dyn = file_reaches_mod_escaped_dyn_reflect
+                    .get(tf_id)
+                    .copied()
+                    .unwrap_or(false);
+                let (bare_os_ran, esc_dyn_ran) = if has_all_symbols {
+                    let b_ran = mod_bare_os
+                        || executed_py.iter().any(|rel| {
+                            self.py_files
+                                .get(rel)
+                                .is_some_and(|p| p.module_bare_os_escape)
+                        })
+                        || executed_syms_by_file.iter().any(|(rel, qns)| {
+                            self.py_files.get(rel).is_some_and(|p| {
+                                qns.iter().any(|qn| {
+                                    let top = top_sym_of_qual(qn);
+                                    if top.is_empty() || top.starts_with('<') {
+                                        p.module_bare_os_escape
+                                    } else {
+                                        p.symbol_bare_os_escape.contains(top)
+                                    }
+                                })
+                            })
+                        });
+                    let e_ran = mod_esc_dyn
+                        || executed_py.iter().any(|rel| {
+                            self.py_files.get(rel).is_some_and(|p| {
+                                if p.top_level_escaped_dyn_reflect
+                                    || !p.fn_escaped_dyn_reflect.is_empty()
+                                {
+                                    p.top_level_escaped_dyn_reflect
+                                } else {
+                                    p.module_escaped_dyn_reflect
+                                }
+                            })
+                        })
+                        || executed_syms_by_file.iter().any(|(rel, qns)| {
+                            self.py_files.get(rel).is_some_and(|p| {
+                                let use_fn_esc = (p.top_level_escaped_dyn_reflect
+                                    || !p.fn_escaped_dyn_reflect.is_empty())
+                                    && (rel == tf_name || !self.tests_by_file.contains_key(rel));
+                                if use_fn_esc {
+                                    p.top_level_escaped_dyn_reflect
+                                        || p.fn_escaped_dyn_reflect
+                                            .iter()
+                                            .any(|q| qual_matches_executed(q, qns))
+                                } else {
+                                    qns.iter().any(|qn| {
+                                        let top = top_sym_of_qual(qn);
+                                        if top.is_empty() || top.starts_with('<') {
+                                            p.module_escaped_dyn_reflect
+                                        } else {
+                                            p.symbol_escaped_dyn_reflect.contains(top)
+                                        }
+                                    })
+                                }
+                            })
+                        });
+                    (b_ran, e_ran)
+                } else {
+                    let b_ran = mod_bare_os
+                        || executed_py.iter().any(|rel| {
+                            self.py_files.get(rel).is_some_and(|p| p.has_bare_os_escape)
+                        });
+                    let e_ran = mod_esc_dyn
+                        || executed_py.iter().any(|rel| {
+                            self.py_files.get(rel).is_some_and(|p| {
+                                p.module_escaped_dyn_reflect
+                                    || !p.symbol_escaped_dyn_reflect.is_empty()
+                            })
+                        });
+                    (b_ran, e_ran)
+                };
+                verified_files.insert(
+                    tf_id as u32,
+                    VerifiedFileTrace {
+                        has_all_symbols,
+                        executed_py,
+                        executed_syms_by_file,
+                        bare_os_ran,
+                        esc_dyn_ran,
+                    },
+                );
+            }
+
+            // Without `+symbols`, collection-time cross-module calls (`a.py` -> `b.boot()` ->
+            // `c.dyn()`) run before any active test capture and are NOT merged into
+            // `executed_py_files`. Run a transitive fixed-point worklist across all test-reachable
+            // Python nodes seeded from each module's `preamble_referenced_names ∪
+            // eager_taint_referenced_names` so multi-hop eager calls (including local imports
+            // inside eagerly invoked helpers) are never discharged without `+symbols`.
+            if any_file_without_symbols {
+                let mut eager_names: Vec<HashSet<String>> = vec![HashSet::new(); num_nodes];
+                let mut in_worklist = vec![false; num_nodes];
+                let mut worklist: VecDeque<usize> = VecDeque::new();
+                for (cid, p_opt) in node_py.iter().enumerate() {
+                    if !self.test_reachable[cid] {
+                        continue;
+                    }
+                    let cmeta = &self.node_meta[cid];
+                    if cmeta.is_hub || !cmeta.is_py {
+                        continue;
+                    }
+                    let Some(cp) = p_opt else {
+                        continue;
+                    };
+                    if cp.parse_fallback || cp.uses_unresolved_namespace {
+                        in_worklist[cid] = true;
+                        worklist.push_back(cid);
+                        continue;
+                    }
+                    let seeds = &mut eager_names[cid];
+                    let mut intra_seeds: BTreeSet<String> = BTreeSet::new();
+                    for name in cp
+                        .preamble_referenced_names
+                        .iter()
+                        .chain(cp.eager_taint_referenced_names.iter())
+                    {
+                        seeds.insert(name.clone());
+                        if cp.symbols.contains_key(name) {
+                            intra_seeds.insert(name.clone());
+                        }
+                    }
+                    if !intra_seeds.is_empty() {
+                        for s in cp.intra_symbol_deps(&intra_seeds) {
+                            if let Some(sd) = cp.symbols.get(&s) {
+                                for r in &sd.referenced_names {
+                                    seeds.insert(r.clone());
+                                }
+                            }
+                            seeds.insert(s);
+                        }
+                    }
+                    if !seeds.is_empty()
+                        || cp
+                            .imports
+                            .iter()
+                            .any(|imp| !imp.is_local && imp.is_wildcard)
+                    {
+                        in_worklist[cid] = true;
+                        worklist.push_back(cid);
+                    }
+                }
+                while let Some(cid) = worklist.pop_front() {
+                    in_worklist[cid] = false;
+                    let Some(cp) = node_py[cid] else {
+                        continue;
+                    };
+                    let caller_all =
+                        eager_import_all[cid] || cp.parse_fallback || cp.uses_unresolved_namespace;
+                    for edge in &self.fwd_adj[cid] {
+                        let tid = edge.next_id as usize;
+                        if edge.only_repo_asset || edge.only_settings || !self.test_reachable[tid] {
+                            continue;
+                        }
+                        let tmeta = &self.node_meta[tid];
+                        if tmeta.is_hub || !tmeta.is_py {
+                            continue;
+                        }
+                        if !edge.allows_restricted && !edge.taint_pure_import_kinds {
+                            continue;
+                        }
+                        if caller_all {
+                            if !eager_import_all[tid] {
+                                eager_import_all[tid] = true;
+                                if !in_worklist[tid] {
+                                    in_worklist[tid] = true;
+                                    worklist.push_back(tid);
+                                }
+                            }
+                            continue;
+                        }
+                        let is_eager_local_edge = if let Some(ref csyms) = edge.caller_symbols
+                            && !csyms.is_empty()
+                        {
+                            if csyms.iter().any(|cs| eager_names[cid].contains(cs)) {
+                                true
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            if !edge.allows_restricted {
+                                continue;
+                            }
+                            false
+                        };
+                        match &edge.symbols {
+                            SymbolFilter::PreambleOnly => {}
+                            SymbolFilter::Named(names) if edge.pure_import_kinds => {
+                                let Some(tp) = node_py[tid] else {
+                                    if !eager_import_all[tid] {
+                                        eager_import_all[tid] = true;
+                                        if !in_worklist[tid] {
+                                            in_worklist[tid] = true;
+                                            worklist.push_back(tid);
+                                        }
+                                    }
+                                    continue;
+                                };
+                                let mut hit_seeds: BTreeSet<String> = BTreeSet::new();
+                                for nm in names {
+                                    let locals = edge.local_names_for(nm);
+                                    if is_eager_local_edge
+                                        || locals.is_empty()
+                                        || locals.iter().any(|ln| eager_names[cid].contains(*ln))
+                                    {
+                                        hit_seeds.insert(nm.clone());
+                                    }
+                                }
+                                if !hit_seeds.is_empty() {
+                                    let known: BTreeSet<String> = hit_seeds
+                                        .iter()
+                                        .filter(|n| tp.symbols.contains_key(*n))
+                                        .cloned()
+                                        .collect();
+                                    if known.len() < hit_seeds.len() {
+                                        if !eager_import_all[tid] {
+                                            eager_import_all[tid] = true;
+                                            if !in_worklist[tid] {
+                                                in_worklist[tid] = true;
+                                                worklist.push_back(tid);
+                                            }
+                                        }
+                                    } else {
+                                        let expanded = tp.intra_symbol_deps(&known);
+                                        let entry =
+                                            eager_import_syms.entry(edge.next_id).or_default();
+                                        let mut changed = false;
+                                        for s in expanded {
+                                            if entry.insert(s.clone()) {
+                                                changed = true;
+                                            }
+                                            if let Some(sd) = tp.symbols.get(&s) {
+                                                for r in &sd.referenced_names {
+                                                    if eager_names[tid].insert(r.clone()) {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            }
+                                            if eager_names[tid].insert(s) {
+                                                changed = true;
+                                            }
+                                        }
+                                        if changed && !in_worklist[tid] {
+                                            in_worklist[tid] = true;
+                                            worklist.push_back(tid);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                let caller_uses_whole_mod_eagerly = is_eager_local_edge
+                                    || if !edge.local_bindings.is_empty() {
+                                        edge.local_bindings
+                                            .values()
+                                            .flat_map(|v| v.iter())
+                                            .any(|ln| eager_names[cid].contains(ln))
+                                    } else {
+                                        !edge.pure_import_kinds
+                                            || cp.imports.iter().any(|imp| {
+                                                if imp.is_local {
+                                                    return imp
+                                                        .enclosing_symbol
+                                                        .as_deref()
+                                                        .is_none_or(|cs| {
+                                                            eager_names[cid].contains(cs)
+                                                        });
+                                                }
+                                                if imp.is_wildcard {
+                                                    return true;
+                                                }
+                                                imp.names.iter().any(|nm| {
+                                                    if let Some(alias_names) = imp.aliases.get(nm) {
+                                                        alias_names
+                                                            .iter()
+                                                            .any(|a| eager_names[cid].contains(a))
+                                                    } else if imp.is_whole_module {
+                                                        let root =
+                                                            nm.split('.').next().unwrap_or("");
+                                                        eager_names[cid].contains(root)
+                                                    } else {
+                                                        eager_names[cid].contains(nm)
+                                                    }
+                                                })
+                                            })
+                                    };
+                                if caller_uses_whole_mod_eagerly && !eager_import_all[tid] {
+                                    eager_import_all[tid] = true;
+                                    if !in_worklist[tid] {
+                                        in_worklist[tid] = true;
+                                        worklist.push_back(tid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // If any cross-module import-time eager edge reaches a lazy bare_os or
+                // escaped_dyn_reflect symbol, conservatively treat it as having run for
+                // trace-verified files lacking `+symbols`.
+                let any_eager_bare_os = node_py.iter().enumerate().any(|(nid, po)| {
+                    po.is_some_and(|p| {
+                        (eager_import_all[nid] && p.has_bare_os_escape)
+                            || eager_import_syms.get(&(nid as u32)).is_some_and(|es| {
+                                p.symbol_bare_os_escape.iter().any(|s| es.contains(s))
+                            })
+                    })
+                });
+                let any_eager_esc_dyn = node_py.iter().enumerate().any(|(nid, po)| {
+                    po.is_some_and(|p| {
+                        (eager_import_all[nid]
+                            && (p.module_escaped_dyn_reflect
+                                || !p.symbol_escaped_dyn_reflect.is_empty()))
+                            || eager_import_syms.get(&(nid as u32)).is_some_and(|es| {
+                                p.symbol_escaped_dyn_reflect.iter().any(|s| es.contains(s))
+                            })
+                    })
+                });
+                if any_eager_bare_os || any_eager_esc_dyn {
+                    for vt in verified_files.values_mut() {
+                        if !vt.has_all_symbols {
+                            vt.bare_os_ran |= any_eager_bare_os;
+                            vt.esc_dyn_ran |= any_eager_esc_dyn;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut test_to_importers: BTreeMap<String, Vec<(String, u8)>> = BTreeMap::new();
+        let mut source_reasons: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut any_mask = 0u8;
+
+        for (imp_id, eff, reached_tests) in per_source {
+            let importer = &self.node_names[imp_id as usize];
+            let parsed = node_py[imp_id as usize].expect("qualifying node is Python");
+            let pure_proc_exec = is_pure_pep578_process_exec(parsed);
+            let imp_eager_all = eager_import_all[imp_id as usize];
+            let imp_eager_syms = eager_import_syms.get(&imp_id);
+            let sym_set_eager_cross = |syms: &BTreeSet<String>| -> bool {
+                imp_eager_all
+                    || imp_eager_syms
+                        .is_some_and(|es| syms.iter().any(|q| es.contains(top_sym_of_qual(q))))
+            };
+            let mut kept_any = false;
+            for tf_id in reached_tests {
+                let mut kept_mask = eff.mask;
+                if !parsed.parse_fallback
+                    && let Some(vt) = verified_files.get(&tf_id)
+                {
+                    if imp_id == tf_id && bare_os_only_test_ids.contains(&tf_id) {
+                        if !vt.bare_os_ran || !vt.esc_dyn_ran {
+                            kept_mask &= !DYN_MASK_CONTENT_IO;
+                        }
+                    } else {
+                        let imp_executed = imp_id == tf_id || vt.executed_py.contains(importer);
+                        let exec_quals = vt.executed_syms_by_file.get(importer);
+                        let has_fn_site_table = parsed.top_level_dynamic_mask != 0
+                            || !parsed.fn_dynamic_sites.is_empty();
+                        // PEP 669 `+symbols` merges `_import_syms_by_file` across every non-test
+                        // repo module and `self.file_path`, so every `def`/`async def` body
+                        // (including decorated functions and subclass methods) fires `PY_START`
+                        // even if invoked during module import. Sibling test modules fall back to
+                        // `eff.mod_*` because their import-time symbols are only merged if executed.
+                        let use_fn_sites = vt.has_all_symbols
+                            && has_fn_site_table
+                            && (imp_id == tf_id || !is_test_node[imp_id as usize]);
+                        let can_discharge_bit =
+                            |bit: u8, is_mod: bool, syms: &BTreeSet<String>| -> bool {
+                                if use_fn_sites {
+                                    if (parsed.top_level_dynamic_mask & bit) != 0 {
+                                        return false;
+                                    }
+                                    return exec_quals.is_none_or(|eqs| {
+                                        !parsed.fn_dynamic_sites.iter().any(|(q, &qm)| {
+                                            (qm & bit) != 0 && qual_matches_executed(q, eqs)
+                                        })
+                                    });
+                                }
+                                if is_mod {
+                                    return false;
+                                }
+                                if vt.has_all_symbols {
+                                    !imp_executed
+                                        || exec_quals.is_none_or(|eqs| {
+                                            !syms.iter().any(|q| qual_matches_executed(q, eqs))
+                                        })
+                                } else {
+                                    !imp_executed && !sym_set_eager_cross(syms)
+                                }
+                            };
+                        // PEP 578 audited asset/FFI sites (`glob`, `ctypes` loaders) are always
+                        // discharged when verified traces hold zero opaque runtime taints.
+                        kept_mask &= !DYN_MASK_AUDITED_IO;
+                        if (kept_mask & DYN_MASK_CONTENT_IO) != 0
+                            && can_discharge_bit(
+                                DYN_MASK_CONTENT_IO,
+                                eff.mod_content_io,
+                                &parsed.symbol_content_asset_io,
+                            )
+                        {
+                            kept_mask &= !DYN_MASK_CONTENT_IO;
+                        }
+                        if (kept_mask & DYN_MASK_EXISTENCE_IO) != 0
+                            && can_discharge_bit(
+                                DYN_MASK_EXISTENCE_IO,
+                                eff.mod_existence_io,
+                                &parsed.symbol_existence_asset_io,
+                            )
+                        {
+                            kept_mask &= !DYN_MASK_EXISTENCE_IO;
+                        }
+                        if (kept_mask & DYN_MASK_EXEC) != 0
+                            && (pure_proc_exec
+                                || can_discharge_bit(
+                                    DYN_MASK_EXEC,
+                                    eff.mod_exec,
+                                    &parsed.symbol_dynamic_file_exec,
+                                ))
+                        {
+                            kept_mask &= !DYN_MASK_EXEC;
+                        }
+                        if (kept_mask & DYN_MASK_IMPORT) != 0
+                            && can_discharge_bit(
+                                DYN_MASK_IMPORT,
+                                eff.mod_import,
+                                &parsed.symbol_dynamic_import,
+                            )
+                        {
+                            kept_mask &= !DYN_MASK_IMPORT;
+                        }
+                    }
+                }
+                if kept_mask != 0 {
+                    kept_any = true;
+                    any_mask |= kept_mask;
+                    test_to_importers
+                        .entry(self.node_names[tf_id as usize].clone())
+                        .or_default()
+                        .push((importer.clone(), kept_mask));
+                }
+            }
+            if kept_any {
+                source_reasons.insert(importer.clone(), dynamic_source_reasons(parsed));
+            }
+        }
+
+        for list in test_to_importers.values_mut() {
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        DynamicMaskAnalysis {
+            test_to_importers,
+            source_reasons,
+            any_mask,
+        }
+    }
+
+    /// Return the lazily cached `StrictImpacted` symbol-scoped refinement of
+    /// `self.dynamic_mask_analysis` (computed at most once per `DependencyGraph`, adding zero
+    /// latency to `DependencyGraph::build()`).
+    fn strict_dynamic_mask_analysis(&self) -> &DynamicMaskAnalysis {
+        self.strict_dynamic_mask_analysis.get_or_init(|| {
+            let base = &self.dynamic_mask_analysis;
+            if base.test_to_importers.is_empty() {
+                return DynamicMaskAnalysis::default();
+            }
+            let has_narrowable_bit = |imp: &str, mask: u8| -> bool {
+                let Some(p) = self.py_files.get(imp) else {
+                    return false;
+                };
+                if p.parse_fallback {
+                    return false;
+                }
+                let eff = effective_dynamic_flags(p);
+                ((mask & DYN_MASK_IMPORT) != 0 && !eff.mod_import)
+                    || ((mask & DYN_MASK_EXEC) != 0 && !eff.mod_exec)
+                    || ((mask & DYN_MASK_CONTENT_IO) != 0 && !eff.mod_content_io)
+                    || ((mask & DYN_MASK_AUDITED_IO) != 0 && !eff.mod_audited_io)
+                    || ((mask & DYN_MASK_EXISTENCE_IO) != 0 && !eff.mod_existence_io)
+            };
+            let any_narrowable = base.test_to_importers.values().any(|entries| {
+                entries
+                    .iter()
+                    .any(|(imp, mask)| has_narrowable_bit(imp, *mask))
+            });
+            if !any_narrowable {
+                return base.clone();
+            }
+            let pairs: Vec<(&String, &Vec<(String, u8)>)> = base.test_to_importers.iter().collect();
+            let refined: Vec<(String, Vec<(String, u8)>)> = pairs
+                .into_par_iter()
+                .filter_map(|(tf, entries)| {
+                    let needs_walk = self.py_files.get(tf).is_some_and(|p| !p.parse_fallback)
+                        && entries
+                            .iter()
+                            .any(|(imp, mask)| has_narrowable_bit(imp, *mask));
+                    if !needs_walk {
+                        return Some((tf.clone(), entries.clone()));
+                    }
+                    // Widen to file-level only on `has_unresolved_ns` (reflective lookup that may
+                    // fetch unimported symbols). Pure source readers (`inspect.getsource`,
+                    // `inspect.getinnerframes`, `__doc__`) are still hashed via `raw_source_flags`
+                    // without executing unimported lazy symbols like `FileResponse.__call__`.
+                    let Some(&tf_id) = self.node_index.get(tf) else {
+                        return Some((tf.clone(), entries.clone()));
+                    };
+                    let mut closure = self.walk_dependency_closure_indexed(tf_id, true);
+                    if closure.has_unresolved_ns {
+                        closure = self.walk_dependency_closure_indexed(tf_id, false);
+                    }
+                    let mut out = Vec::with_capacity(entries.len());
+                    for (imp, mask) in entries {
+                        let mask = *mask;
+                        if !has_narrowable_bit(imp, mask) {
+                            out.push((imp.clone(), mask));
+                            continue;
+                        }
+                        let Some(&imp_id) = self.node_index.get(imp) else {
+                            out.push((imp.clone(), mask));
+                            continue;
+                        };
+                        let Some(p) = self.py_files.get(imp) else {
+                            out.push((imp.clone(), mask));
+                            continue;
+                        };
+                        let eff = effective_dynamic_flags(p);
+                        let narrowed = match closure.visited[imp_id as usize].as_ref() {
+                            None => 0u8,
+                            Some((_, _, SymbolFilter::All)) => mask,
+                            Some((_, _, SymbolFilter::PreambleOnly)) => {
+                                let mut m = mask & DYN_MASK_PARSE_FALLBACK;
+                                if (mask & DYN_MASK_IMPORT) != 0 && eff.mod_import {
+                                    m |= DYN_MASK_IMPORT;
+                                }
+                                if (mask & DYN_MASK_EXEC) != 0 && eff.mod_exec {
+                                    m |= DYN_MASK_EXEC;
+                                }
+                                if (mask & DYN_MASK_CONTENT_IO) != 0 && eff.mod_content_io {
+                                    m |= DYN_MASK_CONTENT_IO;
+                                }
+                                if (mask & DYN_MASK_AUDITED_IO) != 0 && eff.mod_audited_io {
+                                    m |= DYN_MASK_AUDITED_IO;
+                                }
+                                if (mask & DYN_MASK_EXISTENCE_IO) != 0 && eff.mod_existence_io {
+                                    m |= DYN_MASK_EXISTENCE_IO;
+                                }
+                                m
+                            }
+                            Some((_, _, SymbolFilter::Named(named))) => {
+                                if !named.iter().all(|n| p.symbols.contains_key(n)) {
+                                    mask
+                                } else {
+                                    let mut seeds = named.clone();
+                                    for pref in p
+                                        .preamble_referenced_names
+                                        .iter()
+                                        .chain(p.eager_taint_referenced_names.iter())
+                                    {
+                                        if p.symbols.contains_key(pref) {
+                                            seeds.insert(pref.clone());
+                                        }
+                                    }
+                                    let active = p.intra_symbol_deps(&seeds);
+                                    let bit_hit = |is_mod: bool, syms: &BTreeSet<String>| -> bool {
+                                        is_mod
+                                            || syms
+                                                .iter()
+                                                .any(|q| active.contains(top_sym_of_qual(q)))
+                                    };
+                                    let mut m = mask & DYN_MASK_PARSE_FALLBACK;
+                                    if (mask & DYN_MASK_IMPORT) != 0
+                                        && bit_hit(eff.mod_import, &p.symbol_dynamic_import)
+                                    {
+                                        m |= DYN_MASK_IMPORT;
+                                    }
+                                    if (mask & DYN_MASK_EXEC) != 0
+                                        && bit_hit(eff.mod_exec, &p.symbol_dynamic_file_exec)
+                                    {
+                                        m |= DYN_MASK_EXEC;
+                                    }
+                                    if (mask & DYN_MASK_CONTENT_IO) != 0
+                                        && bit_hit(eff.mod_content_io, &p.symbol_content_asset_io)
+                                    {
+                                        m |= DYN_MASK_CONTENT_IO;
+                                    }
+                                    if (mask & DYN_MASK_AUDITED_IO) != 0
+                                        && bit_hit(eff.mod_audited_io, &p.symbol_audited_asset_io)
+                                    {
+                                        m |= DYN_MASK_AUDITED_IO;
+                                    }
+                                    if (mask & DYN_MASK_EXISTENCE_IO) != 0
+                                        && bit_hit(
+                                            eff.mod_existence_io,
+                                            &p.symbol_existence_asset_io,
+                                        )
+                                    {
+                                        m |= DYN_MASK_EXISTENCE_IO;
+                                    }
+                                    m
+                                }
+                            }
+                        };
+                        if narrowed != 0 {
+                            out.push((imp.clone(), narrowed));
+                        }
+                    }
+                    (!out.is_empty()).then_some((tf.clone(), out))
+                })
+                .collect();
+            let mut test_to_importers = BTreeMap::new();
+            let mut any_mask = 0u8;
+            for (tf, entries) in refined {
+                for &(_, m) in &entries {
+                    any_mask |= m;
+                }
+                test_to_importers.insert(tf, entries);
+            }
+            DynamicMaskAnalysis {
+                test_to_importers,
+                source_reasons: base.source_reasons.clone(),
+                any_mask,
+            }
+        })
     }
 
     /// O(1) precomputed test-reachability lookup (`true` iff `start` is a test file or can reach
@@ -9800,8 +10646,10 @@ fn propagate_cross_module_reflective_returning(
         if let Some(p) = py_files.get_mut(&rel) {
             for sym_opt in syms {
                 if let Some(sym) = sym_opt {
+                    p.fn_escaped_dyn_reflect.insert(sym.clone());
                     p.symbol_escaped_dyn_reflect.insert(sym);
                 } else {
+                    p.top_level_escaped_dyn_reflect = true;
                     p.module_escaped_dyn_reflect = true;
                 }
             }
@@ -9814,6 +10662,7 @@ fn propagate_cross_module_reflective_returning(
             continue;
         };
         p.uses_unresolvable_asset_io = true;
+        p.uses_unresolvable_content_asset_io = true;
         let mut mod_tainted = false;
         let mut tainted_syms: BTreeSet<String> = BTreeSet::new();
         for (callee, sym_opt, sline, eline) in hits {
@@ -9822,6 +10671,15 @@ fn propagate_cross_module_reflective_returning(
                 p.dynamic_import_reasons.push(reason);
             }
             if let Some(sym) = sym_opt {
+                p.fn_dynamic_sites
+                    .entry(sym.clone())
+                    .and_modify(|m| *m |= DYN_MASK_CONTENT_IO)
+                    .or_insert(DYN_MASK_CONTENT_IO);
+                // Keep static/untraced reachability fail-closed at module level because this pass
+                // runs after `promote_eager_dynamic` and `sym` may be eager, non-lazy decorated,
+                // a hook, or an eager class (`+symbols` verified traces still discharge via
+                // `fn_dynamic_sites` above).
+                p.module_content_asset_io = true;
                 tainted_syms.insert(sym.clone());
                 if let Some(sdef) = p.symbols.get_mut(&sym) {
                     if !sdef.taint_reasons.iter().any(|r| r == dyn_tag) {
@@ -9846,6 +10704,8 @@ fn propagate_cross_module_reflective_returning(
                 }
             } else {
                 mod_tainted = true;
+                p.module_content_asset_io = true;
+                p.top_level_dynamic_mask |= DYN_MASK_CONTENT_IO;
                 if !p.module_taint_reasons.iter().any(|r| r == dyn_tag) {
                     p.module_taint_reasons.push(dyn_tag.to_owned());
                     p.module_taint_reasons.sort();
@@ -10814,12 +11674,6 @@ fn ancestor_dirs(rel: &str) -> Vec<String> {
     dirs
 }
 
-#[derive(Debug, Clone, Default)]
-struct DynamicImporterAnalysis {
-    test_to_importers: BTreeMap<String, BTreeSet<String>>,
-    sources: Vec<DynamicImportSource>,
-}
-
 fn format_dynamic_import_reason(
     prefix: &str,
     changed: &str,
@@ -10837,6 +11691,49 @@ fn format_dynamic_import_reason(
             format!("{prefix}:{changed} via {first}, {second} (+{} more)", n - 2)
         }
     }
+}
+
+fn add_dynamic_mask_tests(
+    changed: &str,
+    reason_prefix: &str,
+    required_mask: u8,
+    analysis: &DynamicMaskAnalysis,
+    impacted_map: &mut BTreeMap<String, BTreeSet<String>>,
+    triggered_sources: &mut BTreeMap<String, BTreeSet<String>>,
+    tf_filter: Option<&dyn Fn(&str) -> bool>,
+) -> bool {
+    if !analysis.has_any(required_mask) {
+        return false;
+    }
+    let mut added = false;
+    for (tf, entries) in &analysis.test_to_importers {
+        if tf_filter.is_some_and(|pred| !pred(tf)) {
+            continue;
+        }
+        let matching: BTreeSet<String> = entries
+            .iter()
+            .filter(|(_, m)| (*m & required_mask) != 0)
+            .map(|(imp, _)| imp.clone())
+            .collect();
+        if !matching.is_empty() {
+            added = true;
+            for imp in &matching {
+                triggered_sources
+                    .entry(imp.clone())
+                    .or_default()
+                    .insert(tf.clone());
+            }
+            impacted_map
+                .entry(tf.clone())
+                .or_default()
+                .insert(format_dynamic_import_reason(
+                    reason_prefix,
+                    changed,
+                    &matching,
+                ));
+        }
+    }
+    added
 }
 
 fn is_helm_chart_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
