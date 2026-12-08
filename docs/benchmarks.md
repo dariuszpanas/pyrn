@@ -1,8 +1,9 @@
 # Benchmarks
 
-The 0.5.0 release candidate includes the changes through #238. Each comparison uses a pinned
-workload on the same machine with the same Python environment. The workstation runs use WSL 2
-Linux. The hosted runs use Ubuntu 24.04. All use CPython 3.12.15.
+The django-ray and five-suite comparisons use the 0.5.0 release candidate through #238.
+The checkout-local Rich comparison measures the follow-up fix in #240. Each comparison uses
+a pinned workload on the same machine with the same Python environment. The workstation runs
+use WSL 2 Linux. The hosted runs use Ubuntu 24.04. All use CPython 3.12.15.
 [Candidate source](https://github.com/dariuszpanas/pyrn/tree/5bde96cb8322a9782ce614019f879a2ef6b7098b)
 
 ## django-ray on 16 physical cores
@@ -97,6 +98,23 @@ The baseline before #238 recorded zero hits, and the candidate reused 23 test fa
 44 passing cases. The other 5,237 cases reran with identical outcomes. The candidate's warm run
 took 51.378 s, compared with the baseline's 45.717 s.
 [Hosted FastAPI comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48161921626)
+
+### Rich with a checkout-local cache
+
+A separate comparison ran the same 981 Rich cases at `3a109ccd` with four workers, pytest
+9.2.0, and the same fixture-local copy of the shared table border. Both versions used Verify
+CAS and symbol tracing with `--cache-dir .pyrn-cache` inside the checkout. The table uses the
+median wall times from pyrn's run reports over two cold and warm pairs per version.
+
+| Profile | Median cold wall | Median warm wall | Warm test family hits | Passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| Before #240 | 4.909 s | 3.352 s | 0 | 0 |
+| With #240 | 4.218 s | 1.435 s | 636 | 910 |
+
+All 981 case outcomes matched, including the 910 cached passes. The fixed binary also reused
+636 test families on a warm run using the cache directory created by the baseline.
+[Checkout-local cache fix](https://github.com/dariuszpanas/pyrn/pull/240)
+· [Hosted comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48177504685)
 
 ## Performance trade-offs
 
