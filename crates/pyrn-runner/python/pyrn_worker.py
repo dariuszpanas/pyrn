@@ -595,6 +595,7 @@ def _is_stdlib_ctypes_init() -> bool:
 
 
 _WORKER_SELF_FILE = os.path.normcase(os.path.normpath(os.path.abspath(__file__)))
+_WORKER_MODULE_CODE = sys._getframe().f_code if hasattr(sys, "_getframe") else None
 _CALLER_CACHE_MISS: Any = object()
 
 
@@ -1757,6 +1758,7 @@ class _WorkerTracer:
         self._fired_repo_codes: dict[int, Any] = {}
         self.backend = "none"
         self._filename_cache: dict[str, tuple[str | None, bool]] = {}
+        self._worker_code_ids: set[int] | None = None
         self._caller_filename_cache: dict[str, str | None] = {}
         _rn = os.path.normcase(os.path.normpath(self.root_str.rstrip("\\/")))
         self._root_norm_prefix: tuple[str, str] = (
@@ -1791,21 +1793,41 @@ class _WorkerTracer:
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
         self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
 
-    def _rel_cached(self, filename: str) -> tuple[str | None, bool]:
-        cached = self._filename_cache.get(filename)
-        if cached is not None:
-            return cached
-        res = _normalize_trace_repo_rel(
-            filename,
-            self.root_str,
-            self.root_lower,
-            self.real_root_str,
-            self.real_root_lower,
-            self.raw_root_str,
-            self.raw_root_lower,
-        )
-        self._filename_cache[filename] = res
-        return res
+    def _repo_code_path(self, code: CodeType) -> tuple[str | None, bool]:
+        filename = code.co_filename
+        location = self._filename_cache.get(filename)
+        if location is None:
+            location = _normalize_trace_repo_rel(
+                filename,
+                self.root_str,
+                self.root_lower,
+                self.real_root_str,
+                self.real_root_lower,
+                self.raw_root_str,
+                self.raw_root_lower,
+            )
+            self._filename_cache[filename] = location
+
+        # A checkout-local cache can place this worker's own source under the repo.
+        # Identify its code objects by identity so a filename does not suppress other code.
+        if (
+            location[0] is not None
+            and _WORKER_MODULE_CODE is not None
+            and filename == _WORKER_MODULE_CODE.co_filename
+        ):
+            if self._worker_code_ids is None:
+                worker_code_ids: set[int] = set()
+                pending = [_WORKER_MODULE_CODE]
+                while pending:
+                    worker_code = pending.pop()
+                    worker_code_ids.add(id(worker_code))
+                    pending.extend(
+                        item for item in worker_code.co_consts if isinstance(item, CodeType)
+                    )
+                self._worker_code_ids = worker_code_ids
+            if id(code) in self._worker_code_ids:
+                return None, False
+        return location
 
     def _format_backend(self) -> str:
         if self.tool_id is None:
@@ -2373,7 +2395,7 @@ class _WorkerTracer:
 
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
-        rel, is_symlink = self._rel_cached(code.co_filename)
+        rel, is_symlink = self._repo_code_path(code)
         if rel is not None:
             cid = id(code)
             self._repo_code_rels[cid] = (code, rel, is_symlink)
@@ -2401,7 +2423,7 @@ class _WorkerTracer:
         if entry is not None:
             rel, is_symlink = entry[1], entry[2]
         else:
-            rel, is_symlink = self._rel_cached(code.co_filename)
+            rel, is_symlink = self._repo_code_path(code)
             if rel is not None:
                 self._repo_code_rels[cid] = (code, rel, is_symlink)
         gctx_entry = self._getattr_ctx_armed_codes.get(cid)
@@ -2424,7 +2446,7 @@ class _WorkerTracer:
 
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
-        rel, is_symlink = self._rel_cached(code.co_filename)
+        rel, is_symlink = self._repo_code_path(code)
         if rel is not None:
             cap = self.active
             if cap is not None:
