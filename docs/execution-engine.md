@@ -37,10 +37,14 @@ session, as in cold execution. Sessions using only pytest's built-in completion 
 the normal warm lifecycle. Restart older daemons after upgrading; clients reject responses
 that lack the session completion contract.
 
-Runs with project/plugin completion hooks do not seed test or empty-collection CAS entries,
-even when their hooks pass: external completion checks must run again on the next invocation.
-`RunReport.session_finalization_required` records this condition. The cache identity excludes
-entries produced before this contract, including historical passes that skipped validation.
+Runs that require session finalization skip test and empty-collection CAS seeding. If a partial
+cache hit encounters a worker that requires finalization, `pyrn` reruns the selection without
+the cache exclusions. `RunReport.session_finalization_required` records this condition. The cache
+identity excludes entries produced before the session completion contract.
+
+With `--no-logfire`, the installed Logfire `pytest_sessionfinish` hook can retain CAS eligibility
+when its early return and pytest option lookup are verified and no session fixture teardown
+can change the option. Active or unrecognized Logfire completion hooks require finalization.
 
 ## Affinity lanes and worker pool sizing
 

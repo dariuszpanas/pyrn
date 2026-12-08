@@ -77,6 +77,135 @@ fn assert_failure(out: &pyrn_runner::UnifiedRunOutcome, expected_errors: usize) 
 }
 
 #[tokio::test]
+async fn disabled_logfire_allows_cache_hits_until_a_dependency_changes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .status()
+        .unwrap()
+        .success()
+    {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let user_base = temp.path().join("userbase");
+    let output = Command::new(&python)
+        .env("PYTHONUSERBASE", &user_base)
+        .args(["-c", "import site; print(site.getusersitepackages())"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let site = Path::new(std::str::from_utf8(&output.stdout).unwrap().trim());
+    let plugin = site.join("logfire/_internal/integrations/pytest.py");
+    fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    for package in [
+        "logfire",
+        "logfire/_internal",
+        "logfire/_internal/integrations",
+    ] {
+        fs::write(site.join(package).join("__init__.py"), "").unwrap();
+    }
+    fs::write(
+        &plugin,
+        r#"def pytest_addoption(parser):
+    parser.addoption('--no-logfire', action='store_true', default=False)
+
+def _is_enabled(config):
+    if config.getoption('--no-logfire', default=False):
+        return False
+    return True
+
+def pytest_sessionfinish(session, exitstatus):
+    if not _is_enabled(session.config):
+        return
+    session.exitstatus = 1
+"#,
+    )
+    .unwrap();
+
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    fixture(
+        &repo,
+        "",
+        r#"from dependency import value
+
+def test_dependency(request):
+    if value() == 333:
+        request.config.option.no_logfire = False
+    assert value() in (1, 333)
+"#,
+    );
+    let dep = repo.join("dependency.py");
+    fs::write(&dep, "def value():\n    return 1\n").unwrap();
+    fs::write(
+        repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    )
+    .unwrap();
+    let mut opts = options(&repo, &cache, &python, false);
+    opts.run.extra_pytest_args.push("--no-logfire".to_owned());
+    opts.run.env_overrides.extend([
+        (
+            "PYTHONUSERBASE".to_owned(),
+            user_base.to_string_lossy().into_owned(),
+        ),
+        ("PYTHONPATH".to_owned(), site.to_string_lossy().into_owned()),
+        (
+            "PYTEST_PLUGINS".to_owned(),
+            "logfire._internal.integrations.pytest".to_owned(),
+        ),
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+    ]);
+
+    let cold = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        cold.report.session_finalization_required,
+        Some(false),
+        "{cold:?}"
+    );
+    assert_eq!(
+        (cold.report.exit_code, cold.cache_seeded),
+        (0, 2),
+        "{cold:?}"
+    );
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(warm.report.tests_cached, 2, "{warm:?}");
+
+    fs::write(&dep, "def value():\n    return 22\n").unwrap();
+    let changed = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(changed.report.exit_code, 1, "{changed:?}");
+    assert_eq!(changed.report.tests_cached, 1, "{changed:?}");
+    assert!(
+        changed.report.results.iter().any(|r| {
+            r.nodeid.ends_with("::test_dependency") && r.outcome == pyrn_runner::TestOutcome::Failed
+        }),
+        "{changed:?}"
+    );
+    assert!(
+        changed.report.results.iter().any(|r| {
+            r.nodeid.ends_with("::test_independent")
+                && r.outcome == pyrn_runner::TestOutcome::Cached
+        }),
+        "{changed:?}"
+    );
+
+    fs::write(&dep, "def value():\n    return 333\n").unwrap();
+    let activated = execute_unified_run(&opts).await.unwrap();
+    assert_failure(&activated, 1);
+    assert_eq!(activated.report.passed, 2, "{activated:?}");
+
+    fs::write(&dep, "def value():\n    return 1\n").unwrap();
+    opts.run.extra_pytest_args.clear();
+    let active = execute_unified_run(&opts).await.unwrap();
+    assert_failure(&active, 1);
+    assert_eq!(active.report.passed, 2, "{active:?}");
+}
+
+#[tokio::test]
 async fn sessionfinish_exitstatus_changes_match_pytest_failure_and_receipt() {
     let Some(python) = test_python() else {
         return;
