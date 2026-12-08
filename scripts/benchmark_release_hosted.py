@@ -197,6 +197,21 @@ class Benchmark:
                         stop_process(daemon)
 
     def run(self):
+        if self.suite == "rich" and os.environ.get("PYRN_BENCH_CHECKOUT_CACHE") == "1":
+            for version, label in (
+                ("baseline", "before-1"),
+                ("candidate", "after-1"),
+                ("candidate", "after-2"),
+                ("baseline", "before-2"),
+            ):
+                cache = self.repo / ".pyrn-cache" / label
+                for phase in ("cold", "warm"):
+                    if not self.pyrn(
+                        f"{label}-{phase}", version, cache, "--cache",
+                        "--trace-granularity", "symbol",
+                    ):
+                        raise RuntimeError(f"Rich checkout-local cache {label} {phase} failed")
+            return
         if self.suite == "django-ray":
             self.pytest("pytest-serial")
             self.pytest("pytest-xdist", "-n", str(self.workers))
@@ -225,7 +240,11 @@ class Benchmark:
     def write_summary(self):
         import pytest
 
-        reference = self.cases.get("pytest-serial", self.cases.get("rc-cas-cold", Counter()))
+        reference = (
+            self.cases.get("before-1-cold")
+            or self.cases.get("pytest-serial")
+            or self.cases.get("rc-cas-cold", Counter())
+        )
         comparisons = {}
         for profile, cases in self.cases.items():
             if next(r for r in self.profiles if r["profile"] == profile)["cache_hits"]:

@@ -1,14 +1,14 @@
-name: 0.5.0 Hosted Benchmarks (Rich)
+name: Verify CAS Benchmarks (checkout-local cache)
 
 on:
   push:
-    branches: [feat/bench-release-0-5-rich]
+    branches: [feat/bench-219-checkout-local-cache]
 
 permissions:
   contents: read
 
 concurrency:
-  group: pyrn-0-5-hosted-benchmarks-rich
+  group: pyrn-219-checkout-cache-rich
   cancel-in-progress: true
 
 jobs:
@@ -37,24 +37,20 @@ jobs:
         run: |
           uv python install "$UV_PYTHON"
           uv python find "$UV_PYTHON"
-      - name: Build the release candidate and django-ray comparison binary
-        env:
-          SUITE: ${{ matrix.suite }}
+      - name: Build the baseline and candidate binaries
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/benchmark-bin" "$RUNNER_TEMP/benchmark-results"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/benchmark-target"
+          baseline="$RUNNER_TEMP/baseline-source"
+          mkdir "$baseline"
+          git archive fc82d0a4d888294ba6a1a853fcda5c7cf6adc450 | tar -x -C "$baseline"
+          cargo build --manifest-path "$baseline/Cargo.toml" --release --locked -p pyrn-cli
+          cp "$CARGO_TARGET_DIR/release/pyrn" "$RUNNER_TEMP/benchmark-bin/pyrn-baseline"
           cargo build --release --locked -p pyrn-cli
-          cp "$CARGO_TARGET_DIR/release/pyrn" "$RUNNER_TEMP/benchmark-bin/pyrn-0.5.0"
-          test "$("$RUNNER_TEMP/benchmark-bin/pyrn-0.5.0" --version)" = "pyrn 0.5.0"
-          if [ "$SUITE" = django-ray ]; then
-            old="$RUNNER_TEMP/pyrn-release-0.4.0"
-            mkdir "$old"
-            git archive b9f8b35688362b7faed5b84f1637f1dd6deb5a94 | tar -x -C "$old"
-            cargo build --manifest-path "$old/Cargo.toml" --release --locked -p pyrn-cli
-            cp "$CARGO_TARGET_DIR/release/pyrn" "$RUNNER_TEMP/benchmark-bin/pyrn-0.4.0"
-            test "$("$RUNNER_TEMP/benchmark-bin/pyrn-0.4.0" --version)" = "pyrn 0.4.0"
-          fi
+          cp "$CARGO_TARGET_DIR/release/pyrn" "$RUNNER_TEMP/benchmark-bin/pyrn-candidate"
+          test "$("$RUNNER_TEMP/benchmark-bin/pyrn-baseline" --version)" = "pyrn 0.5.0"
+          test "$("$RUNNER_TEMP/benchmark-bin/pyrn-candidate" --version)" = "pyrn 0.5.0"
           rustc -Vv > "$RUNNER_TEMP/benchmark-results/rustc.txt"
           lscpu > "$RUNNER_TEMP/benchmark-results/host.txt"
           sha256sum "$RUNNER_TEMP"/benchmark-bin/* > "$RUNNER_TEMP/benchmark-results/binaries.sha256"
@@ -73,6 +69,7 @@ jobs:
           git -C "$repo" apply "$GITHUB_WORKSPACE/scripts/benchmark-rich-isolation.patch"
           git -C "$repo" diff --check
           git -C "$repo" diff -- tests/test_table.py > "$RUNNER_TEMP/benchmark-results/workload.patch"
+          printf '/.pyrn-cache/\n' >> "$repo/.git/info/exclude"
           python=$(uv python find 3.12.15)
           cd "$repo"
           export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/benchmark-python"
@@ -89,6 +86,7 @@ jobs:
       - name: Measure the test workload
         env:
           SUITE: ${{ matrix.suite }}
+          PYRN_BENCH_CHECKOUT_CACHE: "1"
         run: |
           python="$RUNNER_TEMP/benchmark-python/bin/python"
           "$python" scripts/benchmark_release_hosted.py "$SUITE" \
