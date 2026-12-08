@@ -1,8 +1,8 @@
 # Benchmarks
 
-All measurements below were collected on an anonymized, real-world **12,001-test Django + Ray
-codebase** (`279` test files, `11,946` passed, `0` failed, `55` skipped) running on a
-16-physical-core / 32-logical-thread workstation with Python 3.12 and `pytest` 9.x.
+The historical execution, migration, and TIA measurements use an anonymized, real-world
+**12,001-test Django + Ray codebase** (`279` test files, `11,946` passed, `0` failed, `55` skipped)
+on a 16-physical-core / 32-logical-thread workstation with Python 3.12 and `pytest` 9.x.
 
 ## Methodology and parity verification
 
@@ -70,6 +70,37 @@ Combining symbol-level TIA with the role-segregated BLAKE3 SQLite WAL cache (`Ca
 | Narrow module edit (`--tia --cache`) | `6.16 s` | **`1.51 s`** | **`226×`** | `90%` cache hit rate, `473 B` receipt, `0` cross-role bleed on `--role verify` |
 | Wide settings edit (`--tia --cache --daemon`) | `28.71 s` | **`11.02 s`** | **`31.1×`** | `92%` cache hit rate (`4,796` hits) |
 | 100% cache hit (`DJANGO_SETTINGS_MODULE` keyed) | — | **`0.24 s`** | — | `0` worker processes spawned (pure-static test files with 100% CAS hits) |
+
+## Verify CAS on five public suites
+
+The runs used `pyrn` commit `a3012ea`, Python 3.12.15 on Ubuntu under WSL 2, and four workers.
+Each pair used `--role verify --tier strict --cache --trace-granularity symbol`. The cold run
+started with an empty pyrn cache, and the warm run reused that cache with the same sources, installed
+plugins, and settings. FastAPI's generated log and coverage shards were set aside after each run
+to keep those files from changing the next run's inputs. The django-ray run used its SQLite lane,
+excluding live cluster, real Ray, tooling, and PostgreSQL-only tests.
+
+| Public suite (revision) | Cold test cases | Cold wall | Warm wall | Warm cache hits |
+| --- | ---: | ---: | ---: | ---: |
+| Rich (`3a109cc`) | 981 | 4.468 s | 1.109 s | 637 |
+| Flask (`49943b5`) | 494 | 1.064 s | 0.657 s | 0 |
+| FastAPI (`0124309`) | 5,281 | 32.812 s | 49.643 s | 0 |
+| Pydantic (`37dc34b4f`) | 13,573 | 73.924 s | 63.277 s | 0 |
+| django-ray (`da19e216`) | 8,136 | 76.226 s | 68.023 s | 0 |
+
+All ten runs exited successfully. Wall times are from the pyrn run reports and reflect one pair
+per suite. Cold cases include each parametrized case collected by pytest. Each warm hit is one
+reused static test family, which can cover multiple cases. The report flagged dynamic plugin
+registration in Flask and required session finalization in FastAPI, Pydantic, and django-ray.
+See [the Verify CAS tracking issue](https://github.com/dariuszpanas/pyrn/issues/219) for follow-up.
+
+On the same FastAPI revision with the standard plugins and four workers, the first and second runs
+with result caching and symbol tracing disabled took 27.995 s and 46.786 s, respectively.
+
+Runtime dependency tracing and input fingerprinting let Verify CAS reuse results when it can
+verify their inputs. They add work when tests run again, and required session completion can also
+prevent reuse. Some of these features may gain optional flags in a future release. The choice of
+flags and their defaults is still open.
 
 ## Resilience and coverage benchmarks
 
