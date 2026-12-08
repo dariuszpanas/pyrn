@@ -4536,3 +4536,124 @@ def test_2_sibling_inherits_file_taint():
         assert_eq!(trace.taint_reasons, expected_reasons, "{nodeid}");
     }
 }
+
+#[tokio::test]
+async fn resolved_signature_cache_invalidates_when_an_annotation_changes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let capability = Command::new(&python)
+        .args([
+            "-c",
+            r#"import hashlib, inspect, pathlib, sys
+if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
+    print('unsupported')
+else:
+    source = pathlib.Path(inspect.__file__).read_bytes().replace(b'\r\n', b'\n')
+    print(hashlib.sha256(source).hexdigest())
+"#,
+        ])
+        .output()
+        .expect("probe CPython inspect implementation");
+    assert!(capability.status.success());
+    if String::from_utf8_lossy(&capability.stdout).trim()
+        != "5c54ebf0bfdc25397750e5d0f63800751650ee50e65325ff3ea4069c9bfa5f75"
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    let app = repo.join("app/__init__.py");
+    write_text(&app, "def handle(value: int):\n    return value\n");
+    write_text(
+        &repo.join("tests/test_annotation.py"),
+        r#"import inspect
+from app import handle
+
+
+def test_resolved():
+    info = inspect.signature(handle, eval_str=True)
+    assert info.parameters["value"].annotation is int
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_string.py"),
+        r#"import inspect
+
+
+def handle(value: "int"):
+    return value
+
+
+def test_requires_evaluation():
+    info = inspect.signature(handle, eval_str=True)
+    assert info.parameters["value"].annotation is int
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert len('abc') == 3\n",
+    );
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let env = clean_env();
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    let outcomes: BTreeMap<_, _> = warm
+        .report
+        .results
+        .iter()
+        .map(|test| (test.nodeid.as_str(), test.outcome))
+        .collect();
+    assert_eq!(
+        outcomes["tests/test_annotation.py::test_resolved"],
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcomes["tests/test_string.py::test_requires_evaluation"],
+        TestOutcome::Passed
+    );
+
+    write_text(&app, "def handle(value: str):\n    return value\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after changing only the annotation");
+    let outcomes: BTreeMap<_, _> = changed
+        .report
+        .results
+        .iter()
+        .map(|test| (test.nodeid.as_str(), test.outcome))
+        .collect();
+    assert_eq!(
+        outcomes["tests/test_annotation.py::test_resolved"],
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcomes["tests/test_independent.py::test_independent"],
+        TestOutcome::Cached
+    );
+}
