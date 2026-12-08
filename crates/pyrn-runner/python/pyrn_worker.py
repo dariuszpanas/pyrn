@@ -5675,7 +5675,6 @@ def _stock_tmp_path_teardown_guard() -> Any:
 
     try:
         from pluggy import HookCaller, HookImpl, HookRelay, PluginManager
-        from pluggy._execution import _multicall
     except ImportError:
         return None
 
@@ -5718,7 +5717,11 @@ def _stock_tmp_path_teardown_guard() -> Any:
         gethookproxy = Session.gethookproxy
         conftestmodules = PytestPluginManager._getconftestmodules
         dispatch_hook = PluginManager._hookexec
-        multicall_code = _multicall.__code__
+        # Pluggy moved its default dispatcher between internal modules.
+        multicall = PluginManager.__init__.__globals__.get("_multicall")
+        if type(multicall) is not FunctionType:
+            return None
+        multicall_code = multicall.__code__
         get_hookimpls = HookCaller.get_hookimpls
         getters = (
             (SubRequest, "node", SubRequest.node),
@@ -5858,8 +5861,8 @@ def _stock_tmp_path_teardown_guard() -> Any:
                 getattr_static(session, "gethookproxy", None) is not gethookproxy
                 or getattr_static(pluginmanager, "_getconftestmodules", None) is not conftestmodules
                 or getattr_static(pluginmanager, "_hookexec", None) is not dispatch_hook
-                or getattr_static(pluginmanager, "_inner_hookexec", None) is not _multicall
-                or _multicall.__code__ is not multicall_code
+                or getattr_static(pluginmanager, "_inner_hookexec", None) is not multicall
+                or multicall.__code__ is not multicall_code
             ):
                 return False
             post_hook = getattr_static(hook_relay, "pytest_fixture_post_finalizer", None)
