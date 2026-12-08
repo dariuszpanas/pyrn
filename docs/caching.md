@@ -143,6 +143,13 @@ configured `marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and
 `ctypes/__init__.py` initialization, and `winreg.*` key/value events) always remain
 `tainted_always_run`.
 
+With verified symbol tracing, a direct `inspect.signature(function, eval_str=True)` call can
+reuse a passing result when a reviewed CPython 3.12 implementation reads already resolved
+annotations from a plain Python function in the checkout. The trace records the inspected
+function's source as a raw dependency, including edits that only change annotations.
+String annotations, wrapped callables, and other unverified calls use ordinary reflective
+tracing.
+
 Tests carrying the collected pytest `hypothesis` marker or the callable attribute
 `is_hypothesis_test = True` emit `dynamic:hypothesis` and always run. The tracers inspect the
 already collected callable without resolving properties or evaluating marker truthiness.

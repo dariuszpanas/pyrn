@@ -983,7 +983,11 @@ def _glob_wildcard_dir_probe(target_path: str) -> str:
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     tracer = _ACTIVE_TRACER
-    if tracer is None or event not in _AUDIT_EVENTS:
+    if tracer is None:
+        return
+    if event == "exec" and getattr(tracer, "_guarded_signatures", None):
+        tracer.record_guarded_signature_evaluation()
+    if event not in _AUDIT_EVENTS:
         return
     cap = tracer.active
     col_cap = tracer.collect_cap if cap is None else None
@@ -1590,6 +1594,449 @@ def _posix_cwd_abspath_guard() -> Any:
 _CHECK_POSIX_CWD_ABSPATH = _posix_cwd_abspath_guard()
 
 
+def _resolved_signature_guard() -> Any:
+    """Verify the branch of CPython signature inspection that reads resolved annotations."""
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+
+    import _collections
+    import _functools
+    import _sha2
+    import _thread
+    import builtins
+    import enum
+    import functools
+    import inspect
+    import marshal
+    import types
+
+    sha256 = _sha2.sha256
+    dump_code = marshal.dumps
+    compile_code = compile
+    if any(
+        type(fn) is not BuiltinFunctionType or fn.__self__ is not owner or fn.__name__ != name
+        for fn, owner, name in (
+            (sha256, _sha2, "sha256"),
+            (dump_code, marshal, "dumps"),
+            (compile_code, builtins, "compile"),
+        )
+    ):
+        return None
+
+    def reviewed_code(module: ModuleType, filename: str, digest: str, entry: Any) -> dict:
+        source_path = Path(os.__file__).resolve().parent / filename
+        source = source_path.read_bytes().replace(b"\r\n", b"\n")
+        if (
+            sha256(source).hexdigest() != digest
+            or type(module) is not ModuleType
+            or Path(module.__file__).resolve() != source_path.resolve()
+            or Path(entry.__code__.co_filename).resolve() != source_path.resolve()
+        ):
+            raise ValueError("unrecognized CPython standard library")
+        compiled = compile_code(source, entry.__code__.co_filename, "exec", dont_inherit=True)
+        return {value.co_name: value for value in compiled.co_consts if type(value) is CodeType}
+
+    def method_code(codes: dict, cls: str, method: str) -> CodeType:
+        return next(
+            value
+            for value in codes[cls].co_consts
+            if type(value) is CodeType and value.co_name == method
+        )
+
+    try:
+        # These sources are shared by the reviewed Windows and POSIX CPython 3.12 builds.
+        module_codes = reviewed_code(
+            inspect,
+            "inspect.py",
+            "5c54ebf0bfdc25397750e5d0f63800751650ee50e65325ff3ea4069c9bfa5f75",
+            inspect.signature,
+        )
+        enum_codes = reviewed_code(
+            enum,
+            "enum.py",
+            "f35e542d8c4c1d2b5e910138d726fa48774925f3c4dc5462793ebcb66aa55501",
+            enum.EnumType.__call__,
+        )
+        signature_type = inspect.Signature
+        parameter_type = inspect.Parameter
+        if (
+            type(signature_type) is not type
+            or type(parameter_type) is not type
+            or signature_type.__bases__ != (object,)
+            or parameter_type.__bases__ != (object,)
+        ):
+            return None
+        module_names = (
+            "signature",
+            "_signature_from_callable",
+            "_signature_from_function",
+            "get_annotations",
+            "isfunction",
+            "unwrap",
+        )
+        module_dict = vars(inspect)
+        enum_dict = vars(enum)
+        stdlib_functions = [
+            (module_dict[name], module_codes[name], module_dict) for name in module_names
+        ]
+        from_callable = vars(signature_type)["from_callable"]
+        parameter_name = vars(parameter_type)["name"]
+        if type(from_callable) is not classmethod or type(parameter_name) is not property:
+            return None
+        for cls, method, value in (
+            ("Signature", "from_callable", from_callable.__func__),
+            ("Signature", "__init__", vars(signature_type)["__init__"]),
+            ("Parameter", "__init__", vars(parameter_type)["__init__"]),
+            ("Parameter", "name", parameter_name.fget),
+        ):
+            stdlib_functions.append((value, method_code(module_codes, cls, method), module_dict))
+        enum_call = vars(enum.EnumType)["__call__"]
+        enum_new_descriptor = vars(enum.Enum)["__new__"]
+        if type(enum_new_descriptor) is not staticmethod:
+            return None
+        enum_new = enum_new_descriptor.__func__
+        stdlib_functions.extend(
+            (
+                (enum_call, method_code(enum_codes, "EnumType", "__call__"), enum_dict),
+                (enum_new, method_code(enum_codes, "Enum", "__new__"), enum_dict),
+            )
+        )
+        if any(
+            type(fn) is not FunctionType or dump_code(fn.__code__, 2) != dump_code(expected, 2)
+            for fn, expected, _ in stdlib_functions
+        ):
+            return None
+    except (AttributeError, KeyError, OSError, StopIteration, TypeError, ValueError):
+        return None
+
+    class_dict = vars(type)["__dict__"]
+    class_mro = vars(type)["__mro__"]
+    native_class = vars(object)["__class__"]
+    native_getattr = vars(object)["__getattribute__"]
+    builtin_dict = vars(builtins)
+    builtin_types = {
+        "type": type,
+        "str": type(""),
+        "dict": type({}),
+        "AttributeError": AttributeError,
+        "enumerate": enumerate,
+    }
+    builtin_names = ("isinstance", "getattr", "hasattr", "callable", "id", "len")
+    builtin_functions = {name: builtin_dict.get(name) for name in builtin_names}
+    if any(
+        type(fn) is not BuiltinFunctionType or fn.__self__ is not builtins or fn.__name__ != name
+        for name, fn in builtin_functions.items()
+    ):
+        return None
+    builtin_bindings = builtin_types | builtin_functions
+    empty = module_dict["_empty"]
+    kind = module_dict["_ParameterKind"]
+    kind_names = (
+        "_POSITIONAL_ONLY",
+        "_POSITIONAL_OR_KEYWORD",
+        "_VAR_POSITIONAL",
+        "_KEYWORD_ONLY",
+        "_VAR_KEYWORD",
+    )
+    kind_values = {name: module_dict[name] for name in kind_names}
+    partial = _functools.partial
+    ordered_dict = _collections.OrderedDict
+    iskeyword = module_dict["iskeyword"]
+    if (
+        type(kind) is not enum.EnumType
+        or any(type(value) is not kind for value in kind_values.values())
+        or type(iskeyword) is not BuiltinFunctionType
+        or iskeyword.__name__ != "__contains__"
+        or type(iskeyword.__self__) is not frozenset
+        or any(
+            type(cls) is not type or not cls.__flags__ & (1 << 8) for cls in (partial, ordered_dict)
+        )
+    ):
+        return None
+    module_bindings = {name: module_dict[name] for name in module_names}
+    module_bindings.update(
+        Signature=signature_type,
+        Parameter=parameter_type,
+        functools=functools,
+        types=types,
+        sys=sys,
+        OrderedDict=ordered_dict,
+        iskeyword=iskeyword,
+        _empty=empty,
+        _ParameterKind=kind,
+        CO_VARARGS=4,
+        CO_VARKEYWORDS=8,
+        **kind_values,
+    )
+    signature_bindings = {
+        "from_callable": from_callable,
+        "_parameter_cls": parameter_type,
+        "__init__": vars(signature_type)["__init__"],
+        "_parameters": vars(signature_type)["_parameters"],
+        "_return_annotation": vars(signature_type)["_return_annotation"],
+    }
+    parameter_bindings = {
+        name: vars(parameter_type)[name]
+        for name in ("__init__", "_name", "_kind", "_default", "_annotation", "name")
+    }
+    for cls, fields in (
+        (signature_type, ("_parameters", "_return_annotation")),
+        (parameter_type, ("_name", "_kind", "_default", "_annotation")),
+    ):
+        for name in fields:
+            member = vars(cls)[name]
+            if (
+                type(member) is not types.MemberDescriptorType
+                or member.__objclass__ is not cls
+                or member.__name__ != name
+            ):
+                return None
+    extra_methods = ("__new__", "__getattribute__", "__getattr__", "__setattr__")
+    # The additional work of eval_str=True must see the same bindings as the
+    # inspected source, including the native isinstance used for each value.
+    sys_bindings = {
+        name: vars(sys)[name] for name in ("gettrace", "getprofile", "getrecursionlimit")
+    }
+    monitoring = sys.monitoring
+    get_tool = monitoring.get_tool
+    thread_count = vars(_thread).get("_count")
+    if (
+        type(thread_count) is not BuiltinFunctionType
+        or thread_count.__name__ != "_count"
+        or thread_count.__self__ is not _thread
+        or any(
+            type(fn) is not BuiltinFunctionType or fn.__name__ != name or fn.__self__ is not sys
+            for name, fn in sys_bindings.items()
+        )
+        or type(get_tool) is not BuiltinFunctionType
+        or get_tool.__name__ != "get_tool"
+        or get_tool.__self__ is not monitoring
+    ):
+        return None
+    bindings = tuple((fn, fn.__code__, scope) for fn, _, scope in stdlib_functions)
+    options = {"globals": None, "locals": None, "eval_str": False}
+    wrapped_options = dict(options, follow_wrapped=True)
+    enum_not_given = enum_dict["_not_given"]
+    defaults = (
+        (module_dict["signature"], None, wrapped_options),
+        (from_callable.__func__, None, wrapped_options),
+        (
+            module_dict["_signature_from_callable"],
+            None,
+            dict(options, follow_wrapper_chains=True, skip_bound_arg=True),
+        ),
+        (module_dict["_signature_from_function"], (True, None, None, False), None),
+        (module_dict["get_annotations"], None, options),
+        (module_dict["unwrap"], None, {"stop": None}),
+        (module_dict["isfunction"], None, None),
+        (
+            signature_bindings["__init__"],
+            (None,),
+            {"return_annotation": empty, "__validate_parameters__": True},
+        ),
+        (parameter_bindings["__init__"], None, {"default": empty, "annotation": empty}),
+        (
+            enum_call,
+            (enum_not_given,),
+            {"module": None, "qualname": None, "type": None, "start": 1, "boundary": None},
+        ),
+        (enum_new, None, None),
+    )
+    # CPython 3.12 wordcode. Decode this small shape without importing a disassembler
+    # or resolving any argument representations from project code.
+    load_global, load_fast, load_attr, load_const = 116, 124, 106, 100
+    kw_names, call_opcode = 172, 171
+    result_opcodes = (125, 83, 1)  # STORE_FAST, RETURN_VALUE, POP_TOP
+    permitted_tail = {110, 121}  # JUMP_FORWARD, RETURN_CONST
+
+    def matching(values: Any, expected: dict, absent: Any = ()) -> bool:
+        seen = 0
+        for key, value in values.items():
+            if type(key) is not str or key in absent:
+                return False
+            if key in expected:
+                if value is not expected[key]:
+                    return False
+                seen += 1
+        return seen == len(expected)
+
+    def lookup(values: dict, name: str) -> Any:
+        # Read exact string keys without invoking key comparisons on unknown objects.
+        slot = None
+        for key, value in dict.items(values):
+            if type(key) is not str:
+                return None
+            if key == name:
+                slot = value
+        return slot
+
+    def matches_defaults(fn: Any, positional: tuple | None, keywords: dict | None) -> bool:
+        supplied = fn.__defaults__
+        named = fn.__kwdefaults__
+        return (
+            supplied is None
+            if positional is None
+            else (
+                type(supplied) is tuple
+                and len(supplied) == len(positional)
+                and all(actual is expected for actual, expected in zip(supplied, positional))
+            )
+        ) and (
+            named is None
+            if keywords is None
+            else (type(named) is dict and len(named) == len(keywords) and matching(named, keywords))
+        )
+
+    def resolved_value(value: Any) -> bool:
+        cls = type(value)
+        if cls is type or value is None:
+            return True
+        # CPython isinstance can consult __class__ on a non-string value. Allow
+        # native object lookup only when __class__ is its ordinary data descriptor.
+        resolved_class = resolved_getattr = False
+        for parent in class_mro.__get__(cls):
+            if parent is str:
+                return False
+            for name, member in class_dict.__get__(parent).items():
+                if type(name) is not str:
+                    return False
+                if name == "__class__" and not resolved_class:
+                    if member is not native_class:
+                        return False
+                    resolved_class = True
+                if name == "__getattribute__" and not resolved_getattr:
+                    if member is not native_getattr:
+                        return False
+                    resolved_getattr = True
+        return resolved_class and resolved_getattr
+
+    def operand(frame: Any, line: int) -> Any:
+        code = frame.f_code
+        if frame.f_lasti < 0 or code.co_code[frame.f_lasti] != load_global:
+            return None
+        ranges = [(start, end) for start, end, lineno in code.co_lines() if lineno == line]
+        if (
+            not ranges
+            or ranges[0][0] != frame.f_lasti
+            or any(previous[1] != current[0] for previous, current in zip(ranges, ranges[1:]))
+        ):
+            return None
+        encoded = code.co_code[ranges[0][0] : ranges[-1][1]]
+        ops = [(op, arg) for op, arg in zip(encoded[::2], encoded[1::2]) if op != 0]
+        if len(ops) < 7 or any(op not in permitted_tail for op, _ in ops[7:]):
+            return None
+        first, attr, obj, flag, keys, call, store = ops[:7]
+        names = code.co_names
+        consts = code.co_consts
+        if (
+            first[0] != load_global
+            or first[1] & 1 != 1
+            or type(names[first[1] >> 1]) is not str
+            or names[first[1] >> 1] != "inspect"
+            or attr[0] != load_attr
+            or attr[1] & 1
+            or type(names[attr[1] >> 1]) is not str
+            or names[attr[1] >> 1] != "signature"
+            or flag[0] != load_const
+            or consts[flag[1]] is not True
+            or keys[0] != kw_names
+            or call != (call_opcode, 2)
+            or store[0] not in result_opcodes
+        ):
+            return None
+        keywords = consts[keys[1]]
+        if (
+            type(keywords) is not tuple
+            or len(keywords) != 1
+            or type(keywords[0]) is not str
+            or keywords[0] != "eval_str"
+            or type(frame.f_globals) is not dict
+            or lookup(frame.f_globals, "inspect") is not inspect
+        ):
+            return None
+        if obj[0] == load_fast and type(frame.f_locals) is dict:
+            name = code.co_varnames[obj[1]]
+            return lookup(frame.f_locals, name) if type(name) is str else None
+        if obj[0] == load_global and obj[1] & 1 == 0:
+            name = names[obj[1] >> 1]
+            return lookup(frame.f_globals, name) if type(name) is str else None
+        return None
+
+    def check(frame: Any, line: int, tool_ids: tuple[int | None, int | None]) -> CodeType | None:
+        fn = operand(frame, line)
+        if type(fn) is not FunctionType:
+            return None
+        annotations = fn.__annotations__
+        kwdefaults = fn.__kwdefaults__
+        member_map = vars(kind).get("_member_map_")
+        if (
+            thread_count()
+            or sys_bindings["gettrace"]() is not None
+            or sys_bindings["getprofile"]() is not None
+            or any(get_tool(index) is not None for index in range(6) if index not in tool_ids)
+            or any(type(module) is not ModuleType for module in (inspect, types, functools, sys))
+            or len(signature_type.__bases__) != 1
+            or signature_type.__bases__[0] is not object
+            or len(parameter_type.__bases__) != 1
+            or parameter_type.__bases__[0] is not object
+            or not matching(
+                fn.__dict__,
+                {},
+                ("__wrapped__", "__signature__", "_partialmethod", "__text_signature__"),
+            )
+            or type(fn.__type_params__) is not tuple
+            or fn.__type_params__
+            or any(type(name) is not str for name in fn.__code__.co_varnames)
+            or (
+                kwdefaults is not None
+                and (
+                    type(kwdefaults) is not dict or any(type(key) is not str for key in kwdefaults)
+                )
+            )
+            or type(annotations) is not dict
+            or any(
+                type(key) is not str or not resolved_value(value)
+                for key, value in dict.items(annotations)
+            )
+            or not matching(module_dict, module_bindings, builtin_bindings)
+            or not matching(builtin_dict, builtin_bindings)
+            or not matching(
+                vars(types),
+                {
+                    "FunctionType": FunctionType,
+                    "ModuleType": ModuleType,
+                    "MethodType": MethodType,
+                    "MappingProxyType": type(vars(object)),
+                },
+            )
+            or not matching(vars(sys), sys_bindings)
+            or not matching(vars(functools), {"partial": partial})
+            or not matching(vars(signature_type), signature_bindings, extra_methods)
+            or not matching(vars(parameter_type), parameter_bindings, extra_methods)
+            or type(member_map) is not dict
+            or not member_map
+            or not matching(vars(kind), {"__new__": enum_new, "_member_map_": member_map})
+            or len(type(kind).__bases__) != 1
+            or type(kind).__bases__[0] is not type
+            or not matching(enum_dict, {"_not_given": enum_not_given}, builtin_bindings)
+            or not matching(vars(type(kind)), {"__call__": enum_call}, ("__getattribute__",))
+            or any(
+                fn.__code__ is not expected
+                or fn.__globals__ is not scope
+                or fn.__builtins__ is not builtin_dict
+                for fn, expected, scope in bindings
+            )
+            or any(
+                not matches_defaults(fn, positional, keywords)
+                for fn, positional, keywords in defaults
+            )
+        ):
+            return None
+        return fn.__code__
+
+    return check, module_dict["get_annotations"].__code__
+
+
 def _expand_reflect_symbol_lines(
     raw: Any,
 ) -> tuple[
@@ -1717,6 +2164,14 @@ class _WorkerTracer:
         self._non_benign_venv_src_prefixes: tuple[str, ...] | None = None
         self.granularity = granularity
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
+        self._check_resolved_signature: Any = None
+        self._signature_evaluation_code: CodeType | None = None
+        self._guarded_signatures: dict[tuple[int, int], tuple[str, str]] = {}
+        if self.capture_symbols:
+            with contextlib.suppress(Exception):
+                guard = _resolved_signature_guard()
+                if guard is not None:
+                    self._check_resolved_signature, self._signature_evaluation_code = guard
         self.tainted_markers = tainted_markers
         self.tainted_fixtures = tainted_fixtures
         self.active: _ActiveTestCapture | None = None
@@ -1962,8 +2417,52 @@ class _WorkerTracer:
             except Exception:
                 # A failed check leaves the ordinary reflective-line taint.
                 pass
+        if self._check_resolved_signature is not None and lineno is not None:
+            try:
+                frame = sys._getframe(1)
+                target = (
+                    self._check_resolved_signature(frame, lineno, (self.tool_id, self.repo_tool_id))
+                    if frame.f_code is code
+                    else None
+                )
+                if target is not None:
+                    source, is_symlink = _normalize_trace_repo_rel(
+                        target.co_filename, self.root_str, self.root_lower,
+                        self.real_root_str, self.real_root_lower, self.raw_root_str, self.raw_root_lower,
+                    )
+                    if source is not None and not is_symlink:
+                        # Reading annotations depends on source even when the function body never runs.
+                        if self.active is not None:
+                            self._add_cap_asset(self.active, source)
+                        else:
+                            self.record_import_asset(rel, source)
+                            if self.collect_cap is not None:
+                                self.collect_cap.read_assets.add(source)
+                        self._guarded_signatures[(id(code), lineno)] = (rel, sym_key)
+                        return None
+            except Exception:
+                # An unknown frame or annotation stays reflective.
+                pass
         self._emit_reflect_line_taint(rel, sym_key)
         return None
+
+    def record_guarded_signature_evaluation(self) -> None:
+        if not self._guarded_signatures:
+            return
+        try:
+            frame = sys._getframe(2)
+        except ValueError:
+            return
+        if frame.f_code is not self._signature_evaluation_code:
+            return
+        # Retain the ordinary taint if the call nevertheless reaches annotation evaluation.
+        frame = frame.f_back
+        while frame is not None:
+            site = self._guarded_signatures.get((id(frame.f_code), frame.f_lineno))
+            if site is not None:
+                self._emit_reflect_line_taint(*site)
+                return
+            frame = frame.f_back
 
     def update_reflect_symbol_lines(self, raw: Any) -> None:
         if raw is None:
@@ -2150,9 +2649,11 @@ class _WorkerTracer:
         self._fired_repo_codes.clear()
         self._line_armed_codes.clear()
         self._getattr_ctx_armed_codes.clear()
+        self._guarded_signatures.clear()
         self._getattr_ctx_failed = False
 
     def on_invalidate(self, changed_paths: list[str]) -> None:
+        self._guarded_signatures.clear()
         """Drop stale per-file import captures and reloaded repo code objects on daemon invalidation."""
         self._filename_cache.clear()
         self._caller_filename_cache.clear()
