@@ -6583,3 +6583,323 @@ fn review_373_374_conditional_defs_class_fixture_os_di_inspect_and_reflect_escap
         );
     }
 }
+
+#[test]
+fn getattr_request_ctx_requires_verified_getattr_ctx_backend_and_keeps_general_sites_tainted() {
+    let mut tree = InMemoryTree::default();
+    tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+    tree.insert(
+        "views.py",
+        br#"class APIView:
+    def get_renderer_context(self):
+        """Returns renderer context dict."""
+        return {
+            'view': self,
+            'args': getattr(self, 'args', ()),
+            'kwargs': getattr(self, 'kwargs', {}),
+            'request': getattr(self, 'request', None),
+        }
+
+    def get_exception_handler_context(self):
+        return {
+            'view': self,
+            'args': getattr(self, 'args', ()),
+            'kwargs': getattr(self, 'kwargs', {}),
+            'request': getattr(self, 'request', None),
+        }
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "mixed_views.py",
+        br#"class MixedView:
+    def ctx(self):
+        return {'request': getattr(self, 'request', None)}
+
+    def bad(self, client):
+        return getattr(client, 'request')('GET', 'https://example.invalid')
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/conftest.py",
+        br#"import pytest
+from views import APIView
+
+@pytest.fixture(scope="module")
+def mod_deferred():
+    yield APIView()
+    _ = 1
+"#
+        .to_vec(),
+    );
+    tree.insert(
+        "tests/test_views.py",
+        br#"from views import APIView
+from mixed_views import MixedView
+
+class InlineView:
+    def ctx(self):
+        return {'request': getattr(self, 'request', None)}
+
+class TestInline:
+    def ctx(self):
+        return {'request': getattr(self, 'request', None)}
+
+    def test_inline_ctx(self):
+        assert self.ctx()['request'] is None
+
+def test_drf_ctx():
+    assert APIView().get_renderer_context()['request'] is None
+
+def test_mixed_stays_tainted():
+    assert MixedView().ctx()['request'] is None
+
+def test_deferred_teardown_stays_tainted(mod_deferred):
+    assert mod_deferred.get_renderer_context()['request'] is None
+"#
+        .to_vec(),
+    );
+    let cfg = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&tree));
+    let g_static = pyrn_core::DependencyGraph::build(&tree, None, cfg.clone());
+
+    // Exact `\0gctx:` span encoding collected for workers (no `|attrs` suffix).
+    let rl_map = g_static.collect_reflect_symbol_lines();
+    assert_eq!(
+        rl_map.get("\0gctx:views.py::APIView"),
+        Some(&vec![(4, 9), (12, 17)]),
+        "expected merged ctx method spans in rl_map: {rl_map:?}"
+    );
+    assert!(
+        rl_map.contains_key("\0gctx:tests/test_views.py::TestInline"),
+        "expected test-class ctx span in rl_map: {rl_map:?}"
+    );
+    // Filenames containing `|` or `::` emit unambiguous `\0gctx:<rel>::<top_sym>` keys.
+    let mut special_tree = InMemoryTree::default();
+    special_tree.insert(
+        "dir::sub/test_|ctx.py",
+        b"class PipeView:\n    def ctx(self):\n        return {'request': getattr(self, 'request', None)}\n"
+            .to_vec(),
+    );
+    let g_special = pyrn_core::DependencyGraph::build(&special_tree, None, cfg.clone());
+    assert_eq!(
+        g_special
+            .collect_reflect_symbol_lines()
+            .get("\0gctx:dir::sub/test_|ctx.py::PipeView"),
+        Some(&vec![(3, 3)])
+    );
+
+    let safety_of = |g: &pyrn_core::DependencyGraph, suffix: &str| {
+        let i = g
+            .tests
+            .iter()
+            .position(|t| t.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing test {suffix}"));
+        g.test_safety[i].clone()
+    };
+
+    // 1. Untraced static graph keeps `network:getattr.request.ctx` fail-closed tainted.
+    for suffix in ["::test_drf_ctx", "::test_inline_ctx"] {
+        assert!(
+            matches!(
+                safety_of(&g_static, suffix),
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r == "network:getattr.request.ctx")
+            ),
+            "{suffix} must remain tainted without a trace"
+        );
+    }
+
+    let make_trace = |backend: &str| {
+        DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.13".to_owned(),
+            monitoring_backend: backend.to_owned(),
+            tests: g_static
+                .tests
+                .iter()
+                .map(|tn| DynamicTestTrace {
+                    nodeid: tn.nodeid.clone(),
+                    file_path: tn.file_path.clone(),
+                    outcome: "passed".to_owned(),
+                    executed_py_files: vec![tn.file_path.clone(), "views.py".to_owned()],
+                    executed_symbols: vec![
+                        format!(
+                            "{}::{}",
+                            tn.file_path,
+                            tn.class_name.as_deref().unwrap_or(&tn.symbol_name)
+                        ),
+                        "views.py::APIView.get_renderer_context".to_owned(),
+                    ],
+                    ..DynamicTestTrace::default()
+                })
+                .collect(),
+            ..DynamicTraceFile::default()
+        })
+    };
+
+    // 2. Legacy `+symbols+reflect_lines` trace (without `+getattr_ctx`) stays fail-closed.
+    let tr_legacy = make_trace("pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines");
+    let g_legacy = pyrn_core::DependencyGraph::build(&tree, Some(&tr_legacy), cfg.clone());
+    for suffix in ["::test_drf_ctx", "::test_inline_ctx"] {
+        assert!(
+            matches!(
+                safety_of(&g_legacy, suffix),
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons.iter().any(|r| r == "network:getattr.request.ctx")
+            ),
+            "{suffix} must remain tainted on legacy +reflect_lines trace without +getattr_ctx"
+        );
+    }
+
+    // 3. Verified `+getattr_ctx` clears pure ctx methods, while mixed, deferred-teardown, and
+    //    runtime-tainted tests stay fail-closed.
+    let tr_gctx =
+        make_trace("pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines+getattr_ctx");
+    let g_gctx = pyrn_core::DependencyGraph::build(&tree, Some(&tr_gctx), cfg.clone());
+    assert_eq!(
+        safety_of(&g_gctx, "::test_drf_ctx"),
+        CacheSafety::DeterministicCacheable
+    );
+    assert_eq!(
+        safety_of(&g_gctx, "::test_inline_ctx"),
+        CacheSafety::DeterministicCacheable
+    );
+    assert!(matches!(
+        safety_of(&g_gctx, "::test_mixed_stays_tainted"),
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.iter().any(|r| r == "network:getattr.request")
+    ));
+    assert!(matches!(
+        safety_of(&g_gctx, "::test_deferred_teardown_stays_tainted"),
+        CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.iter().any(|r| r == "network:getattr.request.ctx")
+    ));
+
+    // 4. Disqualified method shapes emit non-clearable `network:getattr.request` (not `.ctx`).
+    let disqualified: &[(&str, &str)] = &[
+        (
+            "two_arg",
+            "class C:\n    def ctx(self):\n        return {'request': getattr(self, 'request')}\n",
+        ),
+        (
+            "http_module",
+            "import requests\nclass C:\n    def ctx(self):\n        return {'request': getattr(requests, 'request', None)}\n",
+        ),
+        (
+            "duplicate_key",
+            "class C:\n    def ctx(self):\n        return {'request': getattr(self, 'request', None), 'request': None}\n",
+        ),
+        (
+            "dict_unpack",
+            "class C:\n    def ctx(self):\n        return {'request': getattr(self, 'request', None), **{}}\n",
+        ),
+        (
+            "aux_call",
+            "class C:\n    def ctx(self):\n        return {'request': getattr(self, 'request', None), 'x': helper()}\n",
+        ),
+        (
+            "try_except",
+            "class C:\n    def ctx(self):\n        try:\n            return {'request': getattr(self, 'request', None)}\n        except Exception:\n            return {'request': None}\n",
+        ),
+        (
+            "async_method",
+            "class C:\n    async def ctx(self):\n        return {'request': getattr(self, 'request', None)}\n",
+        ),
+        (
+            "decorated_method",
+            "class C:\n    @property\n    def ctx(self):\n        return {'request': getattr(self, 'request', None)}\n",
+        ),
+        (
+            "builtins_alias",
+            "import builtins as b\nclass C:\n    def ctx(self):\n        return {'request': b.getattr(self, 'request', None)}\n",
+        ),
+        (
+            "extra_param",
+            "class C:\n    def ctx(self, other):\n        return {'request': getattr(self, 'request', None)}\n",
+        ),
+        (
+            "nested_in_fn",
+            "def test_case():\n    class C:\n        def ctx(self):\n            return {'request': getattr(self, 'request', None)}\n    assert C()\n",
+        ),
+        (
+            "walrus",
+            "class C:\n    def ctx(self):\n        return {'request': (r := getattr(self, 'request', None))}\n",
+        ),
+        (
+            "mutable_default",
+            "class C:\n    def ctx(self):\n        return {'request': getattr(self, 'request', {})}\n",
+        ),
+        (
+            "shadowed_getattr",
+            "getattr = lambda o, k, d=None: d\nclass C:\n    def ctx(self):\n        return {'request': getattr(self, 'request', None)}\n",
+        ),
+        (
+            "aux_http_verb",
+            "class C:\n    def ctx(self):\n        return {'g': getattr(self, 'get', None), 'request': getattr(self, 'request', None)}\n",
+        ),
+    ];
+    for &(label, src) in disqualified {
+        let mut t = InMemoryTree::default();
+        t.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
+        let body = if src.contains("def test_case") {
+            src.to_owned()
+        } else {
+            format!("{src}def test_case():\n    assert C\n")
+        };
+        t.insert("tests/test_d.py", body.into_bytes());
+        let c = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&t));
+        let tr = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.13".to_owned(),
+            monitoring_backend:
+                "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines+getattr_ctx"
+                    .to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: "tests/test_d.py::test_case".to_owned(),
+                file_path: "tests/test_d.py".to_owned(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec!["tests/test_d.py".to_owned()],
+                executed_symbols: vec!["tests/test_d.py::test_case".to_owned()],
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        let g = pyrn_core::DependencyGraph::build(&t, Some(&tr), c);
+        assert!(
+            matches!(
+                &g.test_safety[0],
+                CacheSafety::TaintedAlwaysRun { reasons }
+                    if reasons
+                        .iter()
+                        .any(|r| r == "network:getattr.request" || r == "network:requests.request")
+            ),
+            "{label} must retain non-clearable network taint, got {:?}",
+            g.test_safety[0]
+        );
+        assert!(
+            g.py_files["tests/test_d.py"]
+                .symbol_getattr_ctx_lines
+                .is_empty(),
+            "{label} must not emit symbol_getattr_ctx_lines"
+        );
+    }
+
+    // 5. Mixing a legacy trace record with a `+getattr_ctx` record downgrades monotonically.
+    let mut mixed = tr_gctx;
+    mixed.merge(DynamicTraceFile {
+        schema_version: 2,
+        python_version: "3.13".to_owned(),
+        monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines"
+            .to_owned(),
+        tests: vec![DynamicTestTrace {
+            nodeid: "tests/test_views.py::test_drf_ctx".to_owned(),
+            file_path: "tests/test_views.py".to_owned(),
+            outcome: "passed".to_owned(),
+            ..DynamicTestTrace::default()
+        }],
+        ..DynamicTraceFile::default()
+    });
+    assert!(!mixed.has_verified_getattr_ctx_base_trace("tests/test_views.py::test_drf_ctx"));
+    assert!(!mixed.is_all_getattr_ctx_backend_verified());
+}

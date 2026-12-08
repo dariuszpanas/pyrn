@@ -319,6 +319,11 @@ pub struct ParsedPyFile {
     /// (must fail closed on `PY_START` even if cross-module propagation adds other spans).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub symbol_reflect_lines_incomplete: BTreeSet<String>,
+    /// Narrow `def m(self): return {..., 'request': getattr(self, 'request', <lit>)}` method spans
+    /// keyed by `top_sym`, monitored at runtime via unconditional PEP 669 `PY_START` fail-closed
+    /// tracking under `+getattr_ctx` (static taint stays `network:getattr.request.ctx`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_getattr_ctx_lines: BTreeMap<String, Vec<(u32, u32)>>,
     /// True when any function/method in this file has a lazy default-parameter escape (e.g.
     /// `def h(fn=os.path.realpath):`) routed out of `module_taint_reasons` into `body_taints`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -826,6 +831,8 @@ pub fn parse_python_file(
         current_reflect_range: None,
         symbol_reflect_lines: BTreeMap::new(),
         symbol_reflect_lines_incomplete: BTreeSet::new(),
+        symbol_getattr_ctx_lines: BTreeMap::new(),
+        active_getattr_ctx_range: None,
         line_starts: Vec::new(),
         imports_django: false,
         unittest_testcase_aliases: BTreeSet::new(),
@@ -1200,6 +1207,13 @@ pub fn parse_python_file(
         || uses_unresolvable_audited_asset_io
         || uses_unresolvable_existence_asset_io
         || uses_unresolvable_lexical_asset_io;
+    let mut symbol_getattr_ctx_lines: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+    for (key, spans) in ctx.symbol_getattr_ctx_lines {
+        let merged = merge_line_spans(spans);
+        if !merged.is_empty() {
+            symbol_getattr_ctx_lines.insert(key, merged);
+        }
+    }
 
     ParsedPyFile {
         rel_path: rel_path.to_string(),
@@ -1256,6 +1270,7 @@ pub fn parse_python_file(
         conditional_symbol_taint_reasons,
         symbol_reflect_lines,
         symbol_reflect_lines_incomplete: ctx.symbol_reflect_lines_incomplete,
+        symbol_getattr_ctx_lines,
         has_lazy_default_escape: ctx.has_lazy_default_escape,
         module_calls_signature_introspection: ctx.module_calls_signature_introspection,
         symbol_signature_introspection: ctx.symbol_signature_introspection,
@@ -4603,6 +4618,79 @@ fn is_reflective_dunder_attr(name: &str) -> bool {
     )
 }
 
+/// Static taint reason emitted for unshadowed 3-arg `getattr(self, "request", <lit>)` inside
+/// a pure single-parameter `return {..., "request": getattr(self, "request", <lit>)}` class
+/// method whose span is registered in `ParsedPyFile::symbol_getattr_ctx_lines`.
+///
+/// Stays fail-closed tainted statically and under legacy traces (including `+reflect_lines`),
+/// and is cleared only when a verified `+getattr_ctx` trace proves the method was never entered
+/// via PEP 669 local `PY_START` tracking (paired with PEP 578 DNS/socket/HTTP audit hooks).
+pub(crate) const GETATTR_REQUEST_CTX_TAINT: &str = "network:getattr.request.ctx";
+
+fn is_benign_getattr_ctx_default(expr: &Expr, for_request: bool) -> bool {
+    match expr {
+        Expr::NoneLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_) => true,
+        Expr::NumberLiteral(n) => matches!(n.value, ast::Number::Int(_) | ast::Number::Float(_)),
+        Expr::Tuple(t) => t.elts.is_empty(),
+        Expr::List(l) => !for_request && l.elts.is_empty(),
+        Expr::Dict(d) => !for_request && d.items.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_safe_getattr_ctx_aux_attr(attr: &str) -> bool {
+    !attr.is_empty()
+        && !attr.starts_with("__")
+        && attr.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !matches!(
+            attr,
+            "request"
+                | "get"
+                | "post"
+                | "put"
+                | "delete"
+                | "patch"
+                | "urlopen"
+                | "create_connection"
+                | "getaddrinfo"
+                | "getnameinfo"
+                | "gethostbyname"
+                | "gethostbyname_ex"
+                | "gethostbyaddr"
+                | "getfqdn"
+                | "getservbyname"
+                | "getservbyport"
+                | "getprotobyname"
+                | "sethostname"
+                | "create_server"
+                | "system"
+                | "popen"
+                | "Popen"
+                | "eval"
+                | "exec"
+                | "compile"
+                | "getattr"
+                | "setattr"
+                | "delattr"
+                | "modules"
+                | "signature"
+                | "from_callable"
+                | "getfixturevalue"
+                | "getfullargspec"
+                | "getargspec"
+                | "getcallargs"
+        )
+        && !is_unaudited_exec_attr(attr)
+        && opaque_exec_taint_for_attr(attr).is_none()
+        && !is_annotation_evaluator(attr)
+        && !is_namespace_builtin(attr)
+        && !is_namespace_inspector(attr)
+        && !is_namespace_container(attr)
+}
+
 /// True for static reflective / metadata CAS taint tags that can be refined under a verified
 /// PEP 669 `+symbols` (and optional `+reflect_lines`) execution trace.
 #[must_use]
@@ -6322,6 +6410,7 @@ fn fallback_parsed(
         conditional_symbol_taint_reasons: BTreeMap::new(),
         symbol_reflect_lines: BTreeMap::new(),
         symbol_reflect_lines_incomplete: BTreeSet::new(),
+        symbol_getattr_ctx_lines: BTreeMap::new(),
         has_lazy_default_escape: false,
         module_calls_signature_introspection: false,
         symbol_signature_introspection: BTreeSet::new(),
@@ -6690,6 +6779,8 @@ struct ExtractCtx<'a> {
     current_reflect_range: Option<ruff_text_size::TextRange>,
     symbol_reflect_lines: BTreeMap<String, Vec<(u32, u32)>>,
     symbol_reflect_lines_incomplete: BTreeSet<String>,
+    symbol_getattr_ctx_lines: BTreeMap<String, Vec<(u32, u32)>>,
+    active_getattr_ctx_range: Option<ruff_text_size::TextRange>,
     line_starts: Vec<u32>,
     imports_django: bool,
     unittest_testcase_aliases: BTreeSet<String>,
@@ -7724,6 +7815,12 @@ impl ExtractCtx<'_> {
             None
         };
         let saved_dyn_flags = snapshot_fn_body.then(|| self.take_dynamic_site_flags());
+        let prev_gctx_range = self.active_getattr_ctx_range.take();
+        if class_name.is_some()
+            && let Stmt::FunctionDef(f) = full_stmt
+        {
+            self.active_getattr_ctx_range = self.try_record_getattr_ctx_method(f, enclosing_sym);
+        }
         for s in body {
             self.visit_stmt_deep(
                 s,
@@ -7741,6 +7838,7 @@ impl ExtractCtx<'_> {
             self.restore_dynamic_site_flags(saved);
             self.record_fn_dynamic_site_flags(&qual, body_flags, lazy_fn_body);
         }
+        self.active_getattr_ctx_range = prev_gctx_range;
         if let Some(gfv_params) =
             std::mem::replace(&mut self.current_fixture_params_out, prev_gfv_out)
         {
@@ -8249,6 +8347,13 @@ impl ExtractCtx<'_> {
                     let saved_dyn_flags = fn_body_qual
                         .as_ref()
                         .map(|_| self.take_dynamic_site_flags());
+                    let prev_gctx_range = self.active_getattr_ctx_range.take();
+                    if self.in_class_body
+                        && let Some(top_sym) = fn_enclosing
+                    {
+                        self.active_getattr_ctx_range =
+                            self.try_record_getattr_ctx_method(f, top_sym);
+                    }
                     for s in &f.body {
                         self.visit_stmt_deep(
                             s,
@@ -8268,6 +8373,7 @@ impl ExtractCtx<'_> {
                         self.restore_dynamic_site_flags(saved);
                         self.record_fn_dynamic_site_flags(&qual, body_flags, is_static_lazy_method);
                     }
+                    self.active_getattr_ctx_range = prev_gctx_range;
                     let cond_gfv_params =
                         std::mem::replace(&mut self.current_fixture_params_out, prev_gfv_out);
                     if let Some((scope, autouse, explicit_name)) = cond_fixture_meta {
@@ -8693,6 +8799,7 @@ impl ExtractCtx<'_> {
                         let saved_unresolved_ns = self.uses_unresolved_namespace;
                         let saved_reflect_lines = self.symbol_reflect_lines.clone();
                         let saved_reflect_inc = self.symbol_reflect_lines_incomplete.clone();
+                        let saved_gctx_lines = self.symbol_getattr_ctx_lines.clone();
                         let saved_sym_taints = self.symbol_taint_reasons.clone();
                         let saved_lazy_def = self.has_lazy_default_escape;
                         let saved_mod_sig = self.module_calls_signature_introspection;
@@ -8738,6 +8845,7 @@ impl ExtractCtx<'_> {
                         self.uses_unresolved_namespace = saved_unresolved_ns;
                         self.symbol_reflect_lines = saved_reflect_lines;
                         self.symbol_reflect_lines_incomplete = saved_reflect_inc;
+                        self.symbol_getattr_ctx_lines = saved_gctx_lines;
                         self.symbol_taint_reasons = saved_sym_taints;
                         self.has_lazy_default_escape = saved_lazy_def;
                         self.module_calls_signature_introspection = saved_mod_sig;
@@ -9192,12 +9300,18 @@ impl ExtractCtx<'_> {
                 let literal_getattr_attr: Option<&str> =
                     self.extract_unshadowed_literal_getattr(call);
                 if let Some(attr_name) = literal_getattr_attr {
+                    let is_audited_request_ctx = attr_name == "request"
+                        && self.active_getattr_ctx_range == Some(call.range());
+                    if is_audited_request_ctx {
+                        self.active_getattr_ctx_range = None;
+                    }
                     self.apply_literal_getattr_effects(
                         &call_args[0],
                         attr_name,
                         call_args.len() == 3,
                         is_resolved_direct_io,
                         is_safe_sig_call,
+                        is_audited_request_ctx,
                         taints,
                     );
                 } else if self.is_builtin_getattr_callee(&call.func) {
@@ -9215,6 +9329,7 @@ impl ExtractCtx<'_> {
                             call_args.len() == 3,
                             is_resolved_direct_io,
                             is_safe_sig_call,
+                            false,
                             taints,
                         );
                     } else if let Some(first_raw) = call_args.first().and_then(dotted_expr_name) {
@@ -13468,6 +13583,109 @@ impl ExtractCtx<'_> {
         }
     }
 
+    fn try_record_getattr_ctx_method(
+        &mut self,
+        f: &ast::StmtFunctionDef,
+        top_sym: &str,
+    ) -> Option<ruff_text_size::TextRange> {
+        if f.is_async
+            || !f.decorator_list.is_empty()
+            || (f.name.starts_with("__") && f.name.ends_with("__"))
+            || f.parameters.posonlyargs.len() + f.parameters.args.len() != 1
+            || f.parameters.vararg.is_some()
+            || !f.parameters.kwonlyargs.is_empty()
+            || f.parameters.kwarg.is_some()
+        {
+            return None;
+        }
+        let param = f
+            .parameters
+            .posonlyargs
+            .first()
+            .or_else(|| f.parameters.args.first())?;
+        if param.default.is_some() {
+            return None;
+        }
+        let self_param = param.parameter.name.as_str();
+        if self_param == "getattr" {
+            return None;
+        }
+        let stmts = match f.body.first() {
+            Some(Stmt::Expr(e)) if expr_is_str_literal(&e.value) => &f.body[1..],
+            _ => f.body.as_slice(),
+        };
+        if stmts.len() != 1 {
+            return None;
+        }
+        let Stmt::Return(ret) = &stmts[0] else {
+            return None;
+        };
+        let Some(Expr::Dict(d)) = ret.value.as_deref() else {
+            return None;
+        };
+        let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
+        let mut req_range: Option<ruff_text_size::TextRange> = None;
+        for item in &d.items {
+            let key_str = expr_as_str(item.key.as_ref()?)?;
+            if !seen_keys.insert(key_str) || matches!(item.value, Expr::Named(_)) {
+                return None;
+            }
+            if key_str == "request" {
+                let Expr::Call(c) = &item.value else {
+                    return None;
+                };
+                if !matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "getattr")
+                    || self.extract_unshadowed_literal_getattr(c) != Some("request")
+                    || c.arguments.args.len() != 3
+                    || !c.arguments.keywords.is_empty()
+                    || !matches!(&c.arguments.args[0], Expr::Name(n) if n.id.as_str() == self_param)
+                    || !is_benign_getattr_ctx_default(&c.arguments.args[2], true)
+                {
+                    return None;
+                }
+                req_range = Some(c.range());
+            } else if matches!(&item.value, Expr::Name(n) if n.id.as_str() == self_param)
+                || is_benign_getattr_ctx_default(&item.value, false)
+            {
+                continue;
+            } else if let Expr::Call(c) = &item.value
+                && matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "getattr")
+                && let Some(attr) = self.extract_unshadowed_literal_getattr(c)
+                && is_safe_getattr_ctx_aux_attr(attr)
+                && c.arguments.args.len() == 3
+                && c.arguments.keywords.is_empty()
+                && matches!(&c.arguments.args[0], Expr::Name(n) if n.id.as_str() == self_param)
+                && is_benign_getattr_ctx_default(&c.arguments.args[2], false)
+            {
+                continue;
+            } else {
+                return None;
+            }
+        }
+        let rr = req_range?;
+        let def_start_line = self.byte_offset_to_line_1based(f.range().start().into());
+        let start_off: u32 = ret.range().start().into();
+        let raw_end: u32 = ret.range().end().into();
+        let end_off = if raw_end > start_off {
+            raw_end - 1
+        } else {
+            start_off
+        };
+        let start_line = self.byte_offset_to_line_1based(start_off);
+        let end_line = self.byte_offset_to_line_1based(end_off);
+        // Require `return { ... }` on a strictly later line than `def ...:` so the enclosing
+        // class body's `MAKE_FUNCTION` line never overlaps the method's armed `PY_START`.
+        if start_line <= def_start_line {
+            return None;
+        }
+        self.symbol_getattr_ctx_lines
+            .entry(top_sym.to_owned())
+            .or_default()
+            .push((start_line, end_line));
+        Some(rr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_literal_getattr_effects(
         &mut self,
         base_expr: &Expr,
@@ -13475,6 +13693,7 @@ impl ExtractCtx<'_> {
         has_default: bool,
         is_resolved_direct_io: bool,
         is_safe_sig_call: bool,
+        is_audited_request_ctx: bool,
         taints: &mut Vec<String>,
     ) {
         let target_dotted = dotted_expr_name(base_expr);
@@ -13748,8 +13967,16 @@ impl ExtractCtx<'_> {
                 | "getprotobyname" | "sethostname" | "create_server" => {
                     self.push_taint_unique(taints, format!("network:socket.{attr_name}"));
                 }
-                "get" | "post" | "put" | "delete" | "patch" | "request" => {
+                "get" | "post" | "put" | "delete" | "patch" => {
                     self.push_taint_unique(taints, format!("network:getattr.{attr_name}"));
+                }
+                "request" => {
+                    let tag = if is_audited_request_ctx {
+                        GETATTR_REQUEST_CTX_TAINT.to_owned()
+                    } else {
+                        "network:getattr.request".to_owned()
+                    };
+                    self.push_taint_unique(taints, tag);
                 }
                 _ => {}
             }

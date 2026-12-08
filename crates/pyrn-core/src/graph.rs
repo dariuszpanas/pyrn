@@ -3789,7 +3789,8 @@ impl DependencyGraph {
             .collect();
 
         let is_windows_env = is_windows_platform_tag(&config.platform_tag);
-        let (test_safety, verified_trace_flags): (Vec<CacheSafety>, Vec<(bool, bool, bool)>) =
+        type VerifiedTraceFlags = (bool, bool, bool, bool);
+        let (test_safety, verified_trace_flags): (Vec<CacheSafety>, Vec<VerifiedTraceFlags>) =
             tests
                 .par_iter()
                 .enumerate()
@@ -3803,10 +3804,13 @@ impl DependencyGraph {
                     let has_verified_reflect_lines = dynamic.is_some_and(|dyn_idx| {
                         dyn_idx.has_verified_reflect_lines_base_trace(&base)
                     });
+                    let has_verified_getattr_ctx = dynamic
+                        .is_some_and(|dyn_idx| dyn_idx.has_verified_getattr_ctx_base_trace(&base));
                     let trace_flags = (
                         has_verified_trace,
                         has_verified_symbols,
                         has_verified_reflect_lines,
+                        has_verified_getattr_ctx,
                     );
                     let dyn_entry = dynamic.and_then(|dyn_idx| {
                         dyn_idx
@@ -3820,7 +3824,7 @@ impl DependencyGraph {
                                 CacheSafety::TaintedAlwaysRun {
                                     reasons: t.taint_reasons.clone(),
                                 },
-                                (false, false, false),
+                                (false, false, false, false),
                             );
                         }
                         if let Some(env_vec) = file_transitive_env_vecs.get(&t.file_path) {
@@ -3828,10 +3832,13 @@ impl DependencyGraph {
                                 CacheSafety::EnvDependentCacheable {
                                     env_keys: env_vec.clone(),
                                 },
-                                (false, false, false),
+                                (false, false, false, false),
                             );
                         }
-                        return (CacheSafety::DeterministicCacheable, (false, false, false));
+                        return (
+                            CacheSafety::DeterministicCacheable,
+                            (false, false, false, false),
+                        );
                     };
 
                     let self_top_sym = t.class_name.as_deref().unwrap_or(&t.symbol_name);
@@ -3847,6 +3854,12 @@ impl DependencyGraph {
                             if has_verified_trace
                                 && !deferred_teardown
                                 && is_pep578_audited_static_taint(r)
+                            {
+                                return false;
+                            }
+                            if has_verified_getattr_ctx
+                                && !deferred_teardown
+                                && is_getattr_ctx_audited_static_taint(r)
                             {
                                 return false;
                             }
@@ -4047,7 +4060,9 @@ impl DependencyGraph {
             && verified_trace_flags
                 .iter()
                 .enumerate()
-                .all(|(idx, &(_, has_sym, _))| has_sym && !test_has_untraced_non_fn_fixture[idx]);
+                .all(|(idx, &(_, has_sym, _, _))| {
+                    has_sym && !test_has_untraced_non_fn_fixture[idx]
+                });
         let mut seen_ns_fb = vec![false; num_nodes];
         let mut candidate_ns_fb_test_ids: Vec<u32> = Vec::new();
         let mut ns_node_ids: Vec<u32> = Vec::new();
@@ -4365,8 +4380,9 @@ impl DependencyGraph {
         graph.dynamic_mask_analysis = dynamic_mask_analysis;
         graph.unresolved_namespace_test_files = ns_test_files;
 
-        let any_verified_trace = verified_trace_flags.iter().any(|&(v, _, _)| v);
-        let any_verified_symbols = verified_trace_flags.iter().any(|&(_, s, _)| s);
+        let any_verified_trace = verified_trace_flags.iter().any(|&(v, _, _, _)| v);
+        let any_verified_symbols = verified_trace_flags.iter().any(|&(_, s, _, _)| s);
+        let any_verified_getattr_ctx = verified_trace_flags.iter().any(|&(_, _, _, g)| g);
         // When an exact per-test (`by_base_nodeid`) verified PEP 669 + PEP 578 trace exists,
         // `unresolved_namespace:*` static taint is cleared (while `key.rs` still hashes full
         // `SymbolFilter::All` module ASTs across the static + dynamic closure). Without a
@@ -4429,6 +4445,14 @@ impl DependencyGraph {
         } else {
             Vec::new()
         };
+        let taint_vocab_getattr_ctx: Vec<bool> = if any_verified_getattr_ctx {
+            taint_vocab
+                .iter()
+                .map(|r| is_getattr_ctx_audited_static_taint(r))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let has_any_dep_taints = !per_test_dep_taints.is_empty();
         let node_index_ref = &graph.node_index;
@@ -4440,11 +4464,18 @@ impl DependencyGraph {
             .enumerate()
             .for_each(|(idx, slot)| {
                 let test = &tests_ref[idx];
-                let (has_verified_trace, has_verified_symbols, has_verified_reflect_lines) =
-                    verified_trace_flags[idx];
+                let (
+                    has_verified_trace,
+                    has_verified_symbols,
+                    has_verified_reflect_lines,
+                    has_verified_getattr_ctx,
+                ) = verified_trace_flags[idx];
                 let deferred_teardown = per_test_deferred_non_fn_teardown[idx];
                 let prune_static_reflect =
                     has_verified_symbols && !test_has_untraced_non_fn_fixture[idx];
+                let clear_getattr_ctx = has_verified_getattr_ctx
+                    && !deferred_teardown
+                    && !test_has_untraced_non_fn_fixture[idx];
                 let tf_base = node_index_ref.get(&test.file_path).and_then(|&nid| {
                     if has_verified_trace && !deferred_teardown {
                         file_traced_fb_reasons[nid as usize].as_ref()
@@ -4456,6 +4487,16 @@ impl DependencyGraph {
                     .then(|| per_test_dep_taints[idx].as_ref())
                     .flatten();
                 let mut exec_reflect_reasons: Vec<String> = Vec::new();
+                if has_verified_getattr_ctx
+                    && !deferred_teardown
+                    && test_has_untraced_non_fn_fixture[idx]
+                    && test
+                        .taint_reasons
+                        .iter()
+                        .any(|r| is_getattr_ctx_audited_static_taint(r))
+                {
+                    exec_reflect_reasons.push(crate::parser::GETATTR_REQUEST_CTX_TAINT.to_owned());
+                }
                 let dyn_base =
                     dynamic.and_then(|di| di.by_base_nodeid.get(&base_nodeid(&test.nodeid)));
                 if prune_static_reflect && let Some(d) = dyn_base {
@@ -4691,6 +4732,7 @@ impl DependencyGraph {
                     for bit in bits.iter_ones() {
                         if (has_verified_trace && !deferred_teardown && taint_vocab_audited[bit])
                             || (prune_static_reflect && taint_vocab_reflect[bit])
+                            || (clear_getattr_ctx && taint_vocab_getattr_ctx[bit])
                         {
                             continue;
                         }
@@ -4715,7 +4757,8 @@ impl DependencyGraph {
 
     /// Collect merged 1-based inclusive `(start_line, end_line)` spans for every repository
     /// `rel_path::top_sym` whose static `:reflect.` taints have exact statement-line coverage,
-    /// forwarded to PEP 669 tracers for targeted local `LINE` instrumentation.
+    /// plus `\0gctx:rel_path::top_sym` entries for narrow `getattr(self, "request", ...)`
+    /// context-dict methods monitored via PEP 669 local `PY_START` fail-closed tracking.
     #[must_use]
     pub fn collect_reflect_symbol_lines(&self) -> BTreeMap<String, Vec<(u32, u32)>> {
         let mut out = BTreeMap::new();
@@ -4723,6 +4766,11 @@ impl DependencyGraph {
             for (sym, spans) in &py.symbol_reflect_lines {
                 if !spans.is_empty() {
                     out.insert(format!("{rel}::{sym}"), spans.clone());
+                }
+            }
+            for (sym, spans) in &py.symbol_getattr_ctx_lines {
+                if !spans.is_empty() {
+                    out.insert(format!("\0gctx:{rel}::{sym}"), spans.clone());
                 }
             }
         }
@@ -8094,7 +8142,7 @@ impl DependencyGraph {
         is_test_node: &[bool],
         node_py: &[Option<&ParsedPyFile>],
         dynamic: Option<&DynamicTraceIndex>,
-        verified_trace_flags: &[(bool, bool, bool)],
+        verified_trace_flags: &[(bool, bool, bool, bool)],
         per_test_deferred_non_fn_teardown: &[bool],
         test_has_untraced_non_fn_fixture: &[bool],
         bare_os_only_test_ids: &HashSet<u32>,
@@ -11769,9 +11817,15 @@ fn is_helm_chart_file(rel: &str, helm_chart_roots: &BTreeSet<String>) -> bool {
 /// PEP 578 `subprocess.Popen` audit hook before any external side effect can occur.
 ///
 /// Unaudited process calls (`os.system`, `os.exec*`, `os.spawn*`, `pty.spawn`, `getattr.*`) and
-/// static `network:*` calls stay fail-closed tainted: offline DNS failures only emit
-/// `socket.getaddrinfo` without reaching `socket.connect`, so clearing `network:*` without
-/// auditing DNS lookups would risk caching tests that catch `gaierror`/`URLError`/`ConnectionError`.
+/// general static `network:*` calls stay fail-closed tainted (even though current tracers audit
+/// `socket.getaddrinfo` et al., native C-extension clients can bypass CPython's `socket` hooks).
+/// Narrow `getattr(self, "request", <lit>)` context-dict methods (`network:getattr.request.ctx`)
+/// are instead discharged only under verified `+getattr_ctx` traces that inspect every call's
+/// descriptors and returned `'request'` value via PEP 669 `PY_START` + `PY_RETURN`.
+fn is_getattr_ctx_audited_static_taint(reason: &str) -> bool {
+    reason == crate::parser::GETATTR_REQUEST_CTX_TAINT
+}
+
 fn is_pep578_audited_static_taint(reason: &str) -> bool {
     let Some(callee) = reason.strip_prefix("call:") else {
         return false;

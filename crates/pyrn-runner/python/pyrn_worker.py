@@ -1455,12 +1455,59 @@ def _top_sym_from_qualname(qualname: str) -> str:
     return qualname.split(".", 1)[0]
 
 
-def _expand_reflect_symbol_lines(raw: Any) -> dict[str, frozenset[int]] | None:
+_GCTX_PREFIX = "\x00gctx:"
+
+
+def _expand_reflect_symbol_lines(
+    raw: Any,
+) -> tuple[dict[str, frozenset[int]] | None, dict[str, frozenset[int]] | None]:
     if raw is None or not isinstance(raw, dict):
-        return None
+        return None, None
     out: dict[str, frozenset[int]] = {}
+    gctx_out: dict[str, frozenset[int]] = {}
+    gctx_valid = True
     for sym_key, spans in raw.items():
-        if not isinstance(sym_key, str) or not isinstance(spans, list):
+        if not isinstance(sym_key, str):
+            gctx_valid = False
+            continue
+        if sym_key.startswith(_GCTX_PREFIX):
+            base_sym = sym_key[len(_GCTX_PREFIX) :]
+            if not isinstance(spans, list) or not spans or "::" not in base_sym:
+                gctx_valid = False
+                continue
+            rel_part, sym_part = base_sym.rsplit("::", 1)
+            if not rel_part or not sym_part or (
+                sym_part != "<module>" and not sym_part.isidentifier()
+            ):
+                gctx_valid = False
+                continue
+            glines: set[int] = set()
+            span_ok = True
+            for span in spans:
+                if (
+                    not isinstance(span, (list, tuple))
+                    or len(span) != 2
+                    or isinstance(span[0], bool)
+                    or isinstance(span[1], bool)
+                    or not isinstance(span[0], int)
+                    or not isinstance(span[1], int)
+                    or span[0] < 1
+                    or span[1] < 1
+                ):
+                    span_ok = False
+                    break
+                s, e = span[0], span[1]
+                if s > e:
+                    s, e = e, s
+                glines.update(range(s, e + 1))
+            if not span_ok or not glines:
+                gctx_valid = False
+                continue
+            frozen_g = frozenset(glines)
+            prev_g = gctx_out.get(base_sym)
+            gctx_out[base_sym] = frozen_g if prev_g is None else (prev_g | frozen_g)
+            continue
+        if not isinstance(spans, list):
             continue
         lines: set[int] = set()
         for span in spans:
@@ -1472,9 +1519,12 @@ def _expand_reflect_symbol_lines(raw: Any) -> dict[str, frozenset[int]] | None:
                 if s > e:
                     s, e = e, s
                 lines.update(range(s, e + 1))
-        if lines:
-            out[sym_key] = frozenset(lines)
-    return out
+        if not lines:
+            continue
+        frozen = frozenset(lines)
+        prev = out.get(sym_key)
+        out[sym_key] = frozen if prev is None else (prev | frozen)
+    return out, (gctx_out if gctx_valid else None)
 
 
 def _code_overlaps_lines(code: Any, lines: frozenset[int]) -> bool:
@@ -1537,10 +1587,14 @@ class _WorkerTracer:
         self._import_dirs_by_file: dict[str, set[str]] = {}
         self._import_taints_by_file: dict[str, set[str]] = {}
         self._import_syms_by_file: dict[str, set[str]] = {}
-        self._reflect_lines: dict[str, frozenset[int]] | None = _expand_reflect_symbol_lines(
+        self._reflect_lines, self._getattr_ctx_specs = _expand_reflect_symbol_lines(
             reflect_symbol_lines
         )
+        self._getattr_ctx_failed: bool = (
+            reflect_symbol_lines is not None and self._getattr_ctx_specs is None
+        )
         self._line_armed_codes: dict[int, tuple[Any, str, str, frozenset[int]]] = {}
+        self._getattr_ctx_armed_codes: dict[int, tuple[Any, str, str]] = {}
         self._stale_reflect_files: set[str] = set()
         self._boot_unlined_syms: set[str] = set()
         self._fixture_capture_stack: list[dict[str, set[str]]] = []
@@ -1618,9 +1672,20 @@ class _WorkerTracer:
         line_suffix = (
             "+reflect_lines" if (self.capture_symbols and self._reflect_lines is not None) else ""
         )
+        gctx_suffix = (
+            "+getattr_ctx"
+            if (
+                self.capture_symbols
+                and self._reflect_lines is not None
+                and self._getattr_ctx_specs is not None
+                and not self._getattr_ctx_failed
+                and self.repo_tool_id is not None
+            )
+            else ""
+        )
         return (
             f"sys.monitoring.PY_START+{mode}({self.granularity})+audit+environ"
-            f"{sym_suffix}{line_suffix}"
+            f"{sym_suffix}{line_suffix}{gctx_suffix}"
         )
 
     def _add_cap_asset(self, cap: _ActiveTestCapture, rel: str) -> None:
@@ -1648,7 +1713,12 @@ class _WorkerTracer:
                 frame["taint"].add(reason)
 
     def _emit_reflect_line_taint(self, rel: str, sym_key: str) -> None:
-        tag = f"dynamic:reflect_line:{sym_key}"
+        self._emit_repo_code_taint(rel, f"dynamic:reflect_line:{sym_key}")
+
+    def _emit_getattr_ctx_taint(self, rel: str, sym_key: str) -> None:
+        self._emit_repo_code_taint(rel, f"dynamic:getattr_request:{sym_key}")
+
+    def _emit_repo_code_taint(self, rel: str, tag: str) -> None:
         cap = self.active
         if cap is not None:
             cap.taint_reasons.add(tag)
@@ -1661,29 +1731,59 @@ class _WorkerTracer:
             if self.collect_cap is not None:
                 self.collect_cap.taint_reasons.add(tag)
 
-    def _arm_reflect_line_if_needed(self, code: Any, rel: str, is_active: bool) -> bool:
+    def _local_events_for_code(self, cid: int, is_active: bool) -> int:
+        ev = sys.monitoring.events
+        mask = 0
+        if cid in self._line_armed_codes:
+            mask |= ev.LINE
+        if cid in self._getattr_ctx_armed_codes or not is_active:
+            mask |= ev.PY_START
+        return mask
+
+    def _arm_reflect_line_if_needed(
+        self, code: Any, rel: str, is_active: bool, entered: bool = False
+    ) -> bool:
         if self._reflect_lines is None:
             return False
         sym_key = f"{rel}::{_top_sym_from_qualname(code.co_qualname)}"
         tainted_lines = self._reflect_lines.get(sym_key)
-        if tainted_lines is None:
-            return False
-        if not _code_overlaps_lines(code, tainted_lines):
+        need_line = tainted_lines is not None and _code_overlaps_lines(code, tainted_lines)
+        gctx_lines = (
+            self._getattr_ctx_specs.get(sym_key) if self._getattr_ctx_specs is not None else None
+        )
+        need_gctx = gctx_lines is not None and _code_overlaps_lines(code, gctx_lines)
+        if not need_line and not need_gctx:
             return False
         repo_tid = self.repo_tool_id
         if repo_tid is None or not hasattr(sys, "monitoring"):
-            self._emit_reflect_line_taint(rel, sym_key)
+            if need_line:
+                self._emit_reflect_line_taint(rel, sym_key)
+            if need_gctx:
+                self._emit_getattr_ctx_taint(rel, sym_key)
+                self._getattr_ctx_failed = True
+                self.backend = self._format_backend()
             return False
+        cid = id(code)
         mon = sys.monitoring
-        self._line_armed_codes[id(code)] = (code, rel, sym_key, tainted_lines)
-        ev = mon.events.LINE if is_active else (mon.events.PY_START | mon.events.LINE)
+        if need_line and tainted_lines is not None:
+            self._line_armed_codes[cid] = (code, rel, sym_key, tainted_lines)
+        if need_gctx:
+            self._getattr_ctx_armed_codes[cid] = (code, rel, sym_key)
         try:
-            mon.set_local_events(repo_tid, code, ev)
-            return True
+            mon.set_local_events(repo_tid, code, self._local_events_for_code(cid, is_active))
         except Exception:
-            self._line_armed_codes.pop(id(code), None)
-            self._emit_reflect_line_taint(rel, sym_key)
+            if need_line:
+                self._line_armed_codes.pop(cid, None)
+                self._emit_reflect_line_taint(rel, sym_key)
+            if need_gctx:
+                self._getattr_ctx_armed_codes.pop(cid, None)
+                self._emit_getattr_ctx_taint(rel, sym_key)
+                self._getattr_ctx_failed = True
+                self.backend = self._format_backend()
             return False
+        if need_gctx and (entered or is_active):
+            self._emit_getattr_ctx_taint(rel, sym_key)
+        return True
 
     def _on_repo_line(self, code: Any, lineno: int | None) -> Any:
         entry = self._line_armed_codes.get(id(code))
@@ -1698,27 +1798,47 @@ class _WorkerTracer:
     def update_reflect_symbol_lines(self, raw: Any) -> None:
         if raw is None:
             return
-        new_map = _expand_reflect_symbol_lines(raw)
+        new_map, new_gctx = _expand_reflect_symbol_lines(raw)
         if new_map is None:
+            self._getattr_ctx_specs = None
+            self._getattr_ctx_failed = True
+            self.backend = self._format_backend()
             return
+        if new_gctx is None:
+            self._getattr_ctx_failed = True
         if self._boot_unlined_syms:
             for sym_key in list(self._boot_unlined_syms):
+                rel = sym_key.rsplit("::", 1)[0]
                 if sym_key in new_map:
-                    rel = sym_key.split("::", 1)[0]
                     self._import_taints_by_file.setdefault(rel, set()).add(
                         f"dynamic:reflect_line:{sym_key}"
+                    )
+                if new_gctx is not None and sym_key in new_gctx:
+                    self._import_taints_by_file.setdefault(rel, set()).add(
+                        f"dynamic:getattr_request:{sym_key}"
                     )
             self._boot_unlined_syms.clear()
         repo_tid = self.repo_tool_id
         mon = sys.monitoring if hasattr(sys, "monitoring") else None
-        if self._line_armed_codes and repo_tid is not None and mon is not None:
+        if (
+            (self._line_armed_codes or self._getattr_ctx_armed_codes)
+            and repo_tid is not None
+            and mon is not None
+        ):
             py_start = mon.events.PY_START
-            for cid, (code, _, _, _) in list(self._line_armed_codes.items()):
+            prev_codes: dict[int, Any] = {
+                cid: entry[0] for cid, entry in self._line_armed_codes.items()
+            }
+            for cid, entry in self._getattr_ctx_armed_codes.items():
+                prev_codes[cid] = entry[0]
+            for cid, code in list(prev_codes.items()):
                 with contextlib.suppress(Exception):
                     keep_ev = 0 if cid in self._fired_repo_codes else py_start
                     mon.set_local_events(repo_tid, code, keep_ev)
         self._line_armed_codes.clear()
+        self._getattr_ctx_armed_codes.clear()
         self._reflect_lines = new_map
+        self._getattr_ctx_specs = new_gctx
         self._stale_reflect_files.clear()
         for cid, (code, rel, _) in list(self._repo_code_rels.items()):
             self._arm_reflect_line_if_needed(code, rel, is_active=(cid in self._fired_repo_codes))
@@ -1803,7 +1923,11 @@ class _WorkerTracer:
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         if not self._installed:
             if reflect_symbol_lines is not None:
-                self._reflect_lines = _expand_reflect_symbol_lines(reflect_symbol_lines)
+                self._reflect_lines, self._getattr_ctx_specs = _expand_reflect_symbol_lines(
+                    reflect_symbol_lines
+                )
+                if self._getattr_ctx_specs is None:
+                    self._getattr_ctx_failed = True
             self.install()
         else:
             _ACTIVE_TRACER = self
@@ -1853,6 +1977,8 @@ class _WorkerTracer:
         self._repo_code_rels.clear()
         self._fired_repo_codes.clear()
         self._line_armed_codes.clear()
+        self._getattr_ctx_armed_codes.clear()
+        self._getattr_ctx_failed = False
 
     def on_invalidate(self, changed_paths: list[str]) -> None:
         """Drop stale per-file import captures and reloaded repo code objects on daemon invalidation."""
@@ -1884,6 +2010,11 @@ class _WorkerTracer:
                 prefix = f"{rel}::"
                 for k in [k for k in self._reflect_lines if k.startswith(prefix)]:
                     self._reflect_lines.pop(k, None)
+                if self._getattr_ctx_specs is not None:
+                    for k in [
+                        k for k in self._getattr_ctx_specs if k.rsplit("::", 1)[0] == rel
+                    ]:
+                        self._getattr_ctx_specs.pop(k, None)
                 self._stale_reflect_files.add(rel)
         for fk in [
             fk
@@ -1903,6 +2034,7 @@ class _WorkerTracer:
                 self._repo_code_rels.pop(cid, None)
                 self._fired_repo_codes.pop(cid, None)
                 self._line_armed_codes.pop(cid, None)
+                self._getattr_ctx_armed_codes.pop(cid, None)
                 if repo_tid is not None and mon is not None:
                     with contextlib.suppress(Exception):
                         mon.set_local_events(repo_tid, code, 0)
@@ -1957,14 +2089,9 @@ class _WorkerTracer:
         mon = sys.monitoring
         if self.repo_tool_id is not None:
             if self._fired_repo_codes:
-                py_start = mon.events.PY_START
-                line_ev = mon.events.LINE
                 repo_tid = self.repo_tool_id
-                armed = self._line_armed_codes
                 for cid, code in list(self._fired_repo_codes.items()):
-                    mon.set_local_events(
-                        repo_tid, code, (py_start | line_ev) if cid in armed else py_start
-                    )
+                    mon.set_local_events(repo_tid, code, self._local_events_for_code(cid, False))
                 self._fired_repo_codes.clear()
         else:
             mon.restart_events()
@@ -1973,7 +2100,7 @@ class _WorkerTracer:
         if getattr(fixturedef, "scope", "function") == "function":
             return None
         self._rearm_fired_repo_codes()
-        frame: dict[str, set[str]] = {
+        frame: dict[str, Any] = {
             "py": set(),
             "sym": set(),
             "taint": set(),
@@ -2080,10 +2207,12 @@ class _WorkerTracer:
             if cap is not None:
                 self._fired_repo_codes[cid] = code
                 self._record_repo_hit(cap, rel, code, is_symlink)
-                self._arm_reflect_line_if_needed(code, rel, is_active=True)
+                self._arm_reflect_line_if_needed(code, rel, is_active=True, entered=True)
             else:
                 self._record_import_code_hit(rel, code, is_symlink)
-                if not self._arm_reflect_line_if_needed(code, rel, is_active=False):
+                if not self._arm_reflect_line_if_needed(
+                    code, rel, is_active=False, entered=True
+                ):
                     repo_tid = self.repo_tool_id
                     if repo_tid is not None:
                         sys.monitoring.set_local_events(
@@ -2101,18 +2230,22 @@ class _WorkerTracer:
             rel, is_symlink = self._rel_cached(code.co_filename)
             if rel is not None:
                 self._repo_code_rels[cid] = (code, rel, is_symlink)
+        gctx_entry = self._getattr_ctx_armed_codes.get(cid)
         cap = self.active
         if cap is None:
             if rel is not None:
                 self._record_import_code_hit(rel, code, is_symlink)
+            if gctx_entry is not None:
+                self._emit_getattr_ctx_taint(gctx_entry[1], gctx_entry[2])
             return None
         repo_tid = self.repo_tool_id
         if repo_tid is not None:
-            keep_ev = sys.monitoring.events.LINE if cid in self._line_armed_codes else 0
-            sys.monitoring.set_local_events(repo_tid, code, keep_ev)
+            sys.monitoring.set_local_events(repo_tid, code, self._local_events_for_code(cid, True))
         self._fired_repo_codes[cid] = code
         if rel is not None:
             self._record_repo_hit(cap, rel, code, is_symlink)
+        if gctx_entry is not None:
+            self._emit_getattr_ctx_taint(gctx_entry[1], gctx_entry[2])
         return None
 
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
