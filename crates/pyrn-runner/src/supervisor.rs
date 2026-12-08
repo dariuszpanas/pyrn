@@ -342,6 +342,7 @@ struct TraceBackendTracker {
     saw_traced_unit: AtomicBool,
     all_symbols: AtomicBool,
     all_reflect_lines: AtomicBool,
+    all_getattr_ctx: AtomicBool,
 }
 
 impl TraceBackendTracker {
@@ -350,6 +351,7 @@ impl TraceBackendTracker {
             saw_traced_unit: AtomicBool::new(false),
             all_symbols: AtomicBool::new(true),
             all_reflect_lines: AtomicBool::new(true),
+            all_getattr_ctx: AtomicBool::new(true),
         }
     }
 
@@ -360,24 +362,30 @@ impl TraceBackendTracker {
                 if !pyrn_core::is_verified_symbol_backend(b) {
                     self.all_symbols.store(false, Ordering::Release);
                     self.all_reflect_lines.store(false, Ordering::Release);
+                    self.all_getattr_ctx.store(false, Ordering::Release);
                 } else if !pyrn_core::is_verified_reflect_lines_backend(b) {
                     self.all_reflect_lines.store(false, Ordering::Release);
+                    self.all_getattr_ctx.store(false, Ordering::Release);
+                } else if !pyrn_core::is_verified_getattr_ctx_backend(b) {
+                    self.all_getattr_ctx.store(false, Ordering::Release);
                 }
             }
             None => {
                 self.all_symbols.store(false, Ordering::Release);
                 self.all_reflect_lines.store(false, Ordering::Release);
+                self.all_getattr_ctx.store(false, Ordering::Release);
             }
         }
     }
 
-    fn flags(&self) -> (bool, bool) {
+    fn flags(&self) -> (bool, bool, bool) {
         if !self.saw_traced_unit.load(Ordering::Acquire) {
-            return (false, false);
+            return (false, false, false);
         }
         let sym = self.all_symbols.load(Ordering::Acquire);
         let rl = sym && self.all_reflect_lines.load(Ordering::Acquire);
-        (sym, rl)
+        let gctx = rl && self.all_getattr_ctx.load(Ordering::Acquire);
+        (sym, rl, gctx)
     }
 }
 
@@ -3019,7 +3027,7 @@ impl PoolExecState {
             std::mem::take(&mut *g).into_iter().collect()
         };
         let dynamic_plugin_registered = self.shared_dynamic_plugin.load(Ordering::Acquire);
-        let (trace_symbols_verified, trace_reflect_lines_verified) =
+        let (trace_symbols_verified, trace_reflect_lines_verified, trace_getattr_ctx_verified) =
             self.shared_trace_backend.flags();
         let wall_ms = t_start.elapsed().as_millis() as u64;
         let schedule_diagnostics = {
@@ -3101,6 +3109,7 @@ impl PoolExecState {
             dynamic_plugin_registered,
             trace_symbols_verified,
             trace_reflect_lines_verified,
+            trace_getattr_ctx_verified,
             session_finalization_required: Some(
                 self.shared_session_finalization.load(Ordering::Acquire),
             ),
@@ -5068,6 +5077,7 @@ pub fn empty_report(
         dynamic_plugin_registered: false,
         trace_symbols_verified: false,
         trace_reflect_lines_verified: false,
+        trace_getattr_ctx_verified: false,
         session_finalization_required: Some(false),
         schedule_diagnostics: None,
         bottlenecks: Vec::new(),

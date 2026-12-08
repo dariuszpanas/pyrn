@@ -46,6 +46,14 @@ pub fn is_verified_reflect_lines_backend(backend: &str) -> bool {
     is_verified_symbol_backend(backend) && backend.contains("+reflect_lines")
 }
 
+/// Return `true` when `monitoring_backend` additionally attests targeted PEP 669 local
+/// `PY_START` fail-closed tracking over narrow `getattr(self, "request", ...)` context-dict
+/// methods (discharging only when never entered) paired with PEP 578 audit hooks (`+getattr_ctx`).
+#[must_use]
+pub fn is_verified_getattr_ctx_backend(backend: &str) -> bool {
+    is_verified_reflect_lines_backend(backend) && backend.contains("+getattr_ctx")
+}
+
 /// Accept BOTH schema v2 (`["FOO", "BAR"]`) and legacy schema v1 (`{"FOO": "val", "BAR": null}`)
 /// representations for `env_vars_read`, preserving only variable names and discarding any raw
 /// values from legacy files.
@@ -493,12 +501,16 @@ pub struct AggregatedDynamicDeps {
     pub verified_symbols: bool,
     /// True ONLY when every merged record additionally attested `+reflect_lines` capture with zero gaps.
     pub verified_reflect_lines: bool,
+    /// True ONLY when every merged record additionally attested `+getattr_ctx` verification with zero gaps.
+    pub verified_getattr_ctx: bool,
     backend_verified: bool,
     has_unverified_backend: bool,
     symbols_verified: bool,
     has_unverified_symbols: bool,
     reflect_lines_verified: bool,
     has_unverified_reflect_lines: bool,
+    getattr_ctx_verified: bool,
+    has_unverified_getattr_ctx: bool,
     has_gap_taint: bool,
 }
 
@@ -508,6 +520,7 @@ impl AggregatedDynamicDeps {
         backend_verified: bool,
         symbols_verified: bool,
         reflect_lines_verified: bool,
+        getattr_ctx_verified: bool,
         has_gap_taint: bool,
     ) {
         if backend_verified {
@@ -534,6 +547,14 @@ impl AggregatedDynamicDeps {
             self.has_unverified_reflect_lines = true;
             self.reflect_lines_verified = false;
         }
+        if getattr_ctx_verified {
+            if !self.has_unverified_getattr_ctx {
+                self.getattr_ctx_verified = true;
+            }
+        } else {
+            self.has_unverified_getattr_ctx = true;
+            self.getattr_ctx_verified = false;
+        }
         if has_gap_taint {
             self.has_gap_taint = true;
         }
@@ -544,6 +565,8 @@ impl AggregatedDynamicDeps {
         self.verified_reflect_lines = self.reflect_lines_verified
             && !self.has_unverified_reflect_lines
             && !self.has_gap_taint;
+        self.verified_getattr_ctx =
+            self.getattr_ctx_verified && !self.has_unverified_getattr_ctx && !self.has_gap_taint;
     }
 
     /// True ONLY when at least one variant executed and EVERY observed variant passed.
@@ -627,6 +650,15 @@ impl DynamicTraceIndex {
             .is_some_and(|a| a.verified_reflect_lines && a.dynamic_test_count > 0)
     }
 
+    /// True when `base_nid` has an exact per-test (`by_base_nodeid`) verified PEP 669 + PEP 578
+    /// dynamic trace with `+symbols+reflect_lines+getattr_ctx` verification and zero gaps.
+    #[must_use]
+    pub fn has_verified_getattr_ctx_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid
+            .get(base_nid)
+            .is_some_and(|a| a.verified_getattr_ctx && a.dynamic_test_count > 0)
+    }
+
     /// True when every merged record for `base_nid` came from a verified file-level
     /// `monitoring_backend` header attesting `+symbols`.
     #[must_use]
@@ -642,6 +674,15 @@ impl DynamicTraceIndex {
     pub fn has_verified_reflect_lines_backend_base_trace(&self, base_nid: &str) -> bool {
         self.by_base_nodeid.get(base_nid).is_some_and(|a| {
             a.reflect_lines_verified && !a.has_unverified_reflect_lines && a.dynamic_test_count > 0
+        })
+    }
+
+    /// True when every merged record for `base_nid` came from a verified file-level
+    /// `monitoring_backend` header attesting `+symbols+reflect_lines+getattr_ctx`.
+    #[must_use]
+    pub fn has_verified_getattr_ctx_backend_base_trace(&self, base_nid: &str) -> bool {
+        self.by_base_nodeid.get(base_nid).is_some_and(|a| {
+            a.getattr_ctx_verified && !a.has_unverified_getattr_ctx && a.dynamic_test_count > 0
         })
     }
 
@@ -663,11 +704,21 @@ impl DynamicTraceIndex {
         })
     }
 
+    /// True when every indexed base test came from a verified file-level `monitoring_backend`
+    /// header attesting `+symbols+reflect_lines+getattr_ctx` (vacuously `true` for an empty index).
+    #[must_use]
+    pub fn is_all_getattr_ctx_backend_verified(&self) -> bool {
+        self.by_base_nodeid.values().all(|a| {
+            a.getattr_ctx_verified && !a.has_unverified_getattr_ctx && a.dynamic_test_count > 0
+        })
+    }
+
     pub fn merge(&mut self, trace_file: DynamicTraceFile) {
         let backend_verified = is_verified_pep669_audit_backend(&trace_file.monitoring_backend);
         let symbols_verified = is_verified_symbol_backend(&trace_file.monitoring_backend);
         let reflect_lines_verified =
             is_verified_reflect_lines_backend(&trace_file.monitoring_backend);
+        let getattr_ctx_verified = is_verified_getattr_ctx_backend(&trace_file.monitoring_backend);
         let trace_file = trace_file.into_expanded();
         for mut t in trace_file.tests {
             t.file_path = normalize_rel_path(&t.file_path);
@@ -682,12 +733,14 @@ impl DynamicTraceIndex {
                 backend_verified,
                 symbols_verified,
                 reflect_lines_verified,
+                getattr_ctx_verified,
                 has_gap_taint,
             );
             base_agg.record_verification(
                 backend_verified,
                 symbols_verified,
                 reflect_lines_verified,
+                getattr_ctx_verified,
                 has_gap_taint,
             );
 

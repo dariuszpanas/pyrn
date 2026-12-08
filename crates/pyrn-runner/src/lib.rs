@@ -531,6 +531,7 @@ pub async fn execute_unified_run_with_env(
                 &report.traces,
                 report.trace_symbols_verified,
                 report.trace_reflect_lines_verified,
+                report.trace_getattr_ctx_verified,
                 false,
             );
             write_trace_file(
@@ -596,6 +597,7 @@ pub async fn execute_unified_run_with_env(
                         loaded_trace_in.as_ref(),
                         &merged,
                         &[],
+                        false,
                         false,
                         false,
                         false,
@@ -870,8 +872,16 @@ pub async fn execute_unified_run_with_env(
                             DynamicTraceIndex::is_all_reflect_lines_backend_verified,
                             DynamicTraceIndex::has_verified_reflect_lines_backend_base_trace,
                         ) {
-                            "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines"
-                                .to_owned()
+                            if check_combined_tier(
+                                DynamicTraceIndex::is_all_getattr_ctx_backend_verified,
+                                DynamicTraceIndex::has_verified_getattr_ctx_backend_base_trace,
+                            ) {
+                                "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines+getattr_ctx"
+                                    .to_owned()
+                            } else {
+                                "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines"
+                                    .to_owned()
+                            }
                         } else {
                             "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned()
                         };
@@ -1839,12 +1849,14 @@ pub async fn execute_unified_run_with_env(
         let mut traces_changed_graph_inputs = false;
         let incoming_has_symbols = report.trace_symbols_verified;
         let incoming_has_reflect_lines = report.trace_reflect_lines_verified;
+        let incoming_has_getattr_ctx = report.trace_getattr_ctx_verified;
         if !report.traces.is_empty() {
             traces_changed_graph_inputs = trace_graph_inputs_changed(
                 &dynamic_idx,
                 &report.traces,
                 incoming_has_symbols,
                 incoming_has_reflect_lines,
+                incoming_has_getattr_ctx,
             );
             let graph_inputs_changed = !tiers_share_graph_config(run_cfg.tier, effective_tier)
                 || traces_changed_graph_inputs;
@@ -1870,6 +1882,7 @@ pub async fn execute_unified_run_with_env(
                 &report.traces,
                 incoming_has_symbols,
                 incoming_has_reflect_lines,
+                incoming_has_getattr_ctx,
                 false,
             );
             let _ = write_trace_file(
@@ -1893,6 +1906,7 @@ pub async fn execute_unified_run_with_env(
                     &report.traces,
                     incoming_has_symbols,
                     incoming_has_reflect_lines,
+                    incoming_has_getattr_ctx,
                     true,
                 );
                 let _ = write_trace_file(
@@ -2328,12 +2342,14 @@ pub async fn execute_unified_run_with_env(
         });
         let export_has_symbols = report.trace_symbols_verified;
         let export_has_reflect_lines = report.trace_reflect_lines_verified;
+        let export_has_getattr_ctx = report.trace_getattr_ctx_verified;
         let backend = merged_traces_backend(
             export_base,
             &merged,
             &report.traces,
             export_has_symbols,
             export_has_reflect_lines,
+            export_has_getattr_ctx,
             false,
         );
         write_trace_file(
@@ -3399,6 +3415,7 @@ fn trace_graph_inputs_changed(
     incoming: &[DynamicTestTrace],
     incoming_has_symbols: bool,
     incoming_has_reflect_lines: bool,
+    incoming_has_getattr_ctx: bool,
 ) -> bool {
     for tr in incoming {
         let Some(prev) = existing.by_nodeid.get(&tr.nodeid) else {
@@ -3409,6 +3426,8 @@ fn trace_graph_inputs_changed(
             || (incoming_has_symbols && !existing.has_verified_symbols_backend_base_trace(&base))
             || (incoming_has_reflect_lines
                 && !existing.has_verified_reflect_lines_backend_base_trace(&base))
+            || (incoming_has_getattr_ctx
+                && !existing.has_verified_getattr_ctx_backend_base_trace(&base))
         {
             return true;
         }
@@ -4593,10 +4612,12 @@ fn merged_traces_backend(
     incoming: &[DynamicTestTrace],
     incoming_has_symbols: bool,
     incoming_has_reflect_lines: bool,
+    incoming_has_getattr_ctx: bool,
     is_union: bool,
 ) -> &'static str {
     let incoming_nodeids: BTreeSet<&str> = incoming.iter().map(|t| t.nodeid.as_str()).collect();
     let incoming_has_reflect_lines = incoming_has_symbols && incoming_has_reflect_lines;
+    let incoming_has_getattr_ctx = incoming_has_reflect_lines && incoming_has_getattr_ctx;
     let check_tier = |incoming_ok: bool,
                       all_prev_ok: fn(&DynamicTraceIndex) -> bool,
                       prev_base_ok: fn(&DynamicTraceIndex, &str) -> bool|
@@ -4644,7 +4665,16 @@ fn merged_traces_backend(
         DynamicTraceIndex::has_verified_reflect_lines_backend_base_trace,
     );
     if all_reflect_lines {
-        "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines"
+        let all_getattr_ctx = check_tier(
+            incoming_has_getattr_ctx,
+            DynamicTraceIndex::is_all_getattr_ctx_backend_verified,
+            DynamicTraceIndex::has_verified_getattr_ctx_backend_base_trace,
+        );
+        if all_getattr_ctx {
+            "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines+getattr_ctx"
+        } else {
+            "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines"
+        }
     } else {
         "pyrn-worker.sys.monitoring+audit+environ+symbols"
     }
@@ -5310,23 +5340,27 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
 
     let mut worker_stats = pass1.worker_stats;
     worker_stats.extend(pass2.worker_stats);
-    let (trace_symbols_verified, trace_reflect_lines_verified) =
+    let (trace_symbols_verified, trace_reflect_lines_verified, trace_getattr_ctx_verified) =
         match (pass1.traces.is_empty(), pass2.traces.is_empty()) {
             (true, true) => (
                 pass1.trace_symbols_verified && pass2.trace_symbols_verified,
                 pass1.trace_reflect_lines_verified && pass2.trace_reflect_lines_verified,
+                pass1.trace_getattr_ctx_verified && pass2.trace_getattr_ctx_verified,
             ),
             (true, false) => (
                 pass2.trace_symbols_verified,
                 pass2.trace_reflect_lines_verified,
+                pass2.trace_getattr_ctx_verified,
             ),
             (false, true) => (
                 pass1.trace_symbols_verified,
                 pass1.trace_reflect_lines_verified,
+                pass1.trace_getattr_ctx_verified,
             ),
             (false, false) => (
                 pass1.trace_symbols_verified && pass2.trace_symbols_verified,
                 pass1.trace_reflect_lines_verified && pass2.trace_reflect_lines_verified,
+                pass1.trace_getattr_ctx_verified && pass2.trace_getattr_ctx_verified,
             ),
         };
     let mut traces = pass1.traces;
@@ -5387,6 +5421,7 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         dynamic_plugin_registered: true,
         trace_symbols_verified,
         trace_reflect_lines_verified,
+        trace_getattr_ctx_verified,
         session_finalization_required: match (
             pass1.session_finalization_required,
             pass2.session_finalization_required,

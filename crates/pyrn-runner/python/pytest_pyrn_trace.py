@@ -1230,7 +1230,7 @@ def _expand_reflect_symbol_lines(raw: Any) -> dict[str, frozenset[int]] | None:
         return None
     out: dict[str, frozenset[int]] = {}
     for sym_key, spans in raw.items():
-        if not isinstance(sym_key, str) or not isinstance(spans, list):
+        if not isinstance(sym_key, str) or sym_key.startswith("\x00gctx:") or not isinstance(spans, list):
             continue
         lines: set[int] = set()
         for span in spans:

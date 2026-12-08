@@ -436,6 +436,10 @@ pub struct RunReport {
     /// True when every traced unit in this run reported a verified `+symbols+reflect_lines` backend.
     #[serde(default)]
     pub trace_reflect_lines_verified: bool,
+    /// True when every traced unit in this run reported a verified
+    /// `+symbols+reflect_lines+getattr_ctx` backend.
+    #[serde(default)]
+    pub trace_getattr_ctx_verified: bool,
     /// Project/plugin completion hooks were active; these sessions cannot seed cached passes.
     /// `None` identifies older daemons without the completion contract.
     #[serde(default)]
