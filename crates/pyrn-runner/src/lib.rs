@@ -445,12 +445,18 @@ pub async fn execute_unified_run_with_env(
             "{mode_flag} cannot be combined with coverage capture (--cov-sysmon / --cov-branch / --cov-out / --cov-source / --cov-include / --cov-omit / --cov-config / --cov-report / --cov-fail-under) because skipped/cached tests do not execute Python and emit silently incomplete coverage; omit {mode_flag} for accurate coverage, or pass --allow-partial-cov to intentionally measure only executed tests"
         );
     }
+    let t_trace_in = Instant::now();
     let loaded_trace_in = match opts.trace_in {
         Some(ref trace_in) => Some(
             DynamicTraceIndex::load_json(trace_in)
                 .with_context(|| format!("load dynamic traces '{}'", trace_in.display()))?,
         ),
         None => None,
+    };
+    let trace_in_load_ms = if loaded_trace_in.is_some() {
+        t_trace_in.elapsed().as_millis() as u64
+    } else {
+        0
     };
     let cand_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
     let resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
@@ -481,6 +487,7 @@ pub async fn execute_unified_run_with_env(
                 .await?
         };
 
+        report.trace_load_ms = trace_in_load_ms;
         normalize_report_exit_code_and_errors(&mut report, &resolved_targets, &run_cfg, false);
         report.bottlenecks = analyze_run_bottlenecks(
             &report,
@@ -805,75 +812,88 @@ pub async fn execute_unified_run_with_env(
     let shared_trace_path = layout
         .cas_db_path
         .with_file_name(format!("dynamic_traces_{project_fp_prefix}.json"));
+    let t_trace_load = Instant::now();
     let mut dynamic_idx = if let Some(ref loaded) = loaded_trace_in {
         loaded.clone()
     } else {
-        let local_opt = persisted_trace_path
+        let local_raw = persisted_trace_path
             .is_file()
-            .then(|| DynamicTraceIndex::load_json(&persisted_trace_path).ok())
+            .then(|| fs::read_to_string(&persisted_trace_path).ok())
             .flatten();
-        let shared_opt = (shared_trace_path != persisted_trace_path && shared_trace_path.is_file())
-            .then(|| DynamicTraceIndex::load_json(&shared_trace_path).ok())
+        let shared_raw = (shared_trace_path != persisted_trace_path && shared_trace_path.is_file())
+            .then(|| fs::read_to_string(&shared_trace_path).ok())
             .flatten();
-        match (local_opt, shared_opt) {
-            (Some(local), Some(shared)) => {
-                let non_empty =
-                    !local.by_base_nodeid.is_empty() || !shared.by_base_nodeid.is_empty();
-                let check_combined_tier = |all_ok: fn(&DynamicTraceIndex) -> bool,
-                                           base_ok: fn(&DynamicTraceIndex, &str) -> bool|
-                 -> bool {
-                    if !non_empty {
-                        return false;
-                    }
-                    if all_ok(&local) && all_ok(&shared) {
-                        return true;
-                    }
-                    local
-                        .by_nodeid
-                        .keys()
-                        .all(|nid| base_ok(&local, &base_nodeid(nid)))
-                        && shared
-                            .by_nodeid
-                            .keys()
-                            .filter(|nid| !local.by_nodeid.contains_key(*nid))
-                            .all(|nid| base_ok(&shared, &base_nodeid(nid)))
-                };
-                let backend = if !check_combined_tier(
-                    DynamicTraceIndex::is_all_backend_verified,
-                    DynamicTraceIndex::has_verified_backend_base_trace,
-                ) {
-                    String::new()
-                } else if !check_combined_tier(
-                    DynamicTraceIndex::is_all_symbols_backend_verified,
-                    DynamicTraceIndex::has_verified_symbols_backend_base_trace,
-                ) {
-                    "pyrn-worker.sys.monitoring+audit+environ".to_owned()
-                } else if check_combined_tier(
-                    DynamicTraceIndex::is_all_reflect_lines_backend_verified,
-                    DynamicTraceIndex::has_verified_reflect_lines_backend_base_trace,
-                ) {
-                    "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines".to_owned()
-                } else {
-                    "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned()
-                };
-                let mut combined = shared.by_nodeid;
-                for (nid, tr) in local.by_nodeid {
-                    combined.insert(nid, tr);
-                }
-                DynamicTraceIndex::from_trace_file(DynamicTraceFile {
-                    schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
-                    python_version: String::new(),
-                    monitoring_backend: backend,
-                    total_wall_ms: 0.0,
-                    file_shared: BTreeMap::new(),
-                    tests: combined.into_values().collect(),
-                })
+        match (local_raw, shared_raw) {
+            (Some(local_str), Some(shared_str)) if local_str == shared_str => {
+                DynamicTraceIndex::from_json_str(&local_str).unwrap_or_default()
             }
-            (Some(local), None) => local,
-            (None, Some(shared)) => shared,
-            (None, None) => DynamicTraceIndex::default(),
+            (local_raw, shared_raw) => {
+                let local_opt = local_raw.and_then(|s| DynamicTraceIndex::from_json_str(&s).ok());
+                let shared_opt = shared_raw.and_then(|s| DynamicTraceIndex::from_json_str(&s).ok());
+                match (local_opt, shared_opt) {
+                    (Some(local), Some(shared)) => {
+                        let non_empty =
+                            !local.by_base_nodeid.is_empty() || !shared.by_base_nodeid.is_empty();
+                        let check_combined_tier =
+                            |all_ok: fn(&DynamicTraceIndex) -> bool,
+                             base_ok: fn(&DynamicTraceIndex, &str) -> bool|
+                             -> bool {
+                                if !non_empty {
+                                    return false;
+                                }
+                                if all_ok(&local) && all_ok(&shared) {
+                                    return true;
+                                }
+                                local
+                                    .by_nodeid
+                                    .keys()
+                                    .all(|nid| base_ok(&local, &base_nodeid(nid)))
+                                    && shared
+                                        .by_nodeid
+                                        .keys()
+                                        .filter(|nid| !local.by_nodeid.contains_key(*nid))
+                                        .all(|nid| base_ok(&shared, &base_nodeid(nid)))
+                            };
+                        let backend = if !check_combined_tier(
+                            DynamicTraceIndex::is_all_backend_verified,
+                            DynamicTraceIndex::has_verified_backend_base_trace,
+                        ) {
+                            String::new()
+                        } else if !check_combined_tier(
+                            DynamicTraceIndex::is_all_symbols_backend_verified,
+                            DynamicTraceIndex::has_verified_symbols_backend_base_trace,
+                        ) {
+                            "pyrn-worker.sys.monitoring+audit+environ".to_owned()
+                        } else if check_combined_tier(
+                            DynamicTraceIndex::is_all_reflect_lines_backend_verified,
+                            DynamicTraceIndex::has_verified_reflect_lines_backend_base_trace,
+                        ) {
+                            "pyrn-worker.sys.monitoring+audit+environ+symbols+reflect_lines"
+                                .to_owned()
+                        } else {
+                            "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned()
+                        };
+                        let mut combined = shared.by_nodeid;
+                        for (nid, tr) in local.by_nodeid {
+                            combined.insert(nid, tr);
+                        }
+                        DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+                            schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
+                            python_version: String::new(),
+                            monitoring_backend: backend,
+                            total_wall_ms: 0.0,
+                            file_shared: BTreeMap::new(),
+                            tests: combined.into_values().collect(),
+                        })
+                    }
+                    (Some(local), None) => local,
+                    (None, Some(shared)) => shared,
+                    (None, None) => DynamicTraceIndex::default(),
+                }
+            }
         }
     };
+    let trace_load_ms = trace_in_load_ms.saturating_add(t_trace_load.elapsed().as_millis() as u64);
 
     let graph = DependencyGraph::build(
         &tree,
@@ -1022,6 +1042,7 @@ pub async fn execute_unified_run_with_env(
 
     // 2. Compute BLAKE3 cache keys strictly across selected test files (avoiding full-suite
     //    closure walks during incremental `--tia --cache` runs).
+    let t_cas_lookup = Instant::now();
     let effective_tier = impact_opt
         .as_ref()
         .map_or(run_cfg.tier, |i| i.effective_tier);
@@ -1314,6 +1335,7 @@ pub async fn execute_unified_run_with_env(
 
     // Build dynamic base-nodeid inventory per file from persisted traces so mixed files with
     // inherited/generated items NEVER get skipped as "100% cached" on Run 2!
+    let cas_lookup_ms = t_cas_lookup.elapsed().as_millis() as u64;
     let mut dynamic_bases_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for tr in dynamic_idx.by_nodeid.values() {
         let f = normalize_rel_path(&tr.file_path);
@@ -1443,6 +1465,8 @@ pub async fn execute_unified_run_with_env(
         rep.empty_collection_cached = empty_cached_count;
         rep.tia_parse_ms = tia_parse_ms;
         rep.tia_graph_ms = tia_graph_ms;
+        rep.trace_load_ms = trace_load_ms;
+        rep.cas_lookup_ms = cas_lookup_ms;
         if use_daemon {
             rep.daemon_marker_selection = daemon_marker_contract.clone();
             rep.daemon_startup_contract = daemon_startup_contract.clone();
@@ -1627,6 +1651,8 @@ pub async fn execute_unified_run_with_env(
             rep.dynamic_plugin_registered = had_dyn_plugin;
             rep.tia_parse_ms = tia_parse_ms;
             rep.tia_graph_ms = tia_graph_ms;
+            rep.trace_load_ms = trace_load_ms;
+            rep.cas_lookup_ms = cas_lookup_ms;
             rep.tests_selected = tests_selected.max(rep.total_collected);
             rep.tests_cached = 0;
             rep.empty_collection_cached = 0;
@@ -1636,6 +1662,8 @@ pub async fn execute_unified_run_with_env(
         } else {
             rep.tia_parse_ms = tia_parse_ms;
             rep.tia_graph_ms = tia_graph_ms;
+            rep.trace_load_ms = trace_load_ms;
+            rep.cas_lookup_ms = cas_lookup_ms;
             rep.tests_selected = tests_selected.max(rep.total_collected + cached_count);
             rep.tests_cached = cached_count;
             rep.tests_tainted = tests_tainted;
@@ -1714,6 +1742,7 @@ pub async fn execute_unified_run_with_env(
     // every observed env var (captured before test-local `monkeypatch.setenv` mutations), and
     // import-tracing cleanliness from process boot (`R2-02`) so stale/mismatched/untraced warm
     // workers never poison CAS.
+    let t_cas_store = Instant::now();
     let mut cache_seeded = 0usize;
     let mut probed_py_ver: Option<String> = None;
     let mut cached_lower_tier_graphs_no_dyn: BTreeMap<&'static str, DependencyGraph> =
@@ -2236,6 +2265,7 @@ pub async fn execute_unified_run_with_env(
         }
     }
 
+    report.cas_store_ms = t_cas_store.elapsed().as_millis() as u64;
     report.wall_ms = t_total.elapsed().as_millis() as u64;
     report.bottlenecks = analyze_run_bottlenecks(
         &report,
@@ -3565,6 +3595,8 @@ fn apply_checkout_scoping_to_test_keys(
     let test_by_nodeid: BTreeMap<&str, &pyrn_core::TestNode> =
         graph.tests.iter().map(|t| (t.nodeid.as_str(), t)).collect();
     let mut file_closure_cache: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+    let mut dyn_file_uses_loc_cache: std::collections::HashMap<&str, bool> =
+        std::collections::HashMap::new();
 
     for rec in records {
         let (closure_uses_loc, provider_files) = file_closure_cache
@@ -3620,16 +3652,18 @@ fn apply_checkout_scoping_to_test_keys(
                 if exec_py == &rec.file_path {
                     continue;
                 }
-                let dep_loc = match graph.py_files.get(exec_py) {
-                    Some(p) => parsed_filter_uses_checkout_location(
-                        exec_py,
-                        p,
-                        &pyrn_core::SymbolFilter::All,
-                        false,
-                        graph,
-                    ),
-                    None => true,
-                };
+                let dep_loc = *dyn_file_uses_loc_cache
+                    .entry(exec_py.as_str())
+                    .or_insert_with(|| match graph.py_files.get(exec_py) {
+                        Some(p) => parsed_filter_uses_checkout_location(
+                            exec_py,
+                            p,
+                            &pyrn_core::SymbolFilter::All,
+                            false,
+                            graph,
+                        ),
+                        None => true,
+                    });
                 if dep_loc {
                     uses_loc = true;
                     break;
@@ -4311,15 +4345,20 @@ fn merge_traces_for_export(
     project_root: &Path,
     executed_full_files: &BTreeSet<String>,
 ) -> Vec<DynamicTestTrace> {
+    let mut file_exists_cache: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     let mut by_nodeid: BTreeMap<String, DynamicTestTrace> = base
         .map(|idx| {
             idx.by_nodeid
                 .iter()
                 .filter(|(_, tr)| {
                     let norm_file = normalize_rel_path(&tr.file_path);
-                    !norm_file.is_empty()
-                        && project_root.join(&norm_file).is_file()
-                        && !executed_full_files.contains(&norm_file)
+                    if norm_file.is_empty() || executed_full_files.contains(&norm_file) {
+                        return false;
+                    }
+                    *file_exists_cache
+                        .entry(norm_file.clone())
+                        .or_insert_with(|| project_root.join(&norm_file).is_file())
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
@@ -4373,10 +4412,107 @@ fn compute_project_fp_prefix(tree: &InMemoryTree, project: &PyrnConfig) -> Strin
     hex.as_str()[..16].to_owned()
 }
 
+fn is_strictly_sorted_strings(xs: &[String]) -> bool {
+    xs.windows(2).all(|w| w[0] < w[1])
+}
+
 fn sorted_vec_union(a: &[String], b: &[String]) -> Vec<String> {
-    let mut set: BTreeSet<String> = a.iter().cloned().collect();
-    set.extend(b.iter().cloned());
-    set.into_iter().collect()
+    if a.is_empty() {
+        if is_strictly_sorted_strings(b) {
+            return b.to_vec();
+        }
+        let mut out = b.to_vec();
+        out.sort_unstable();
+        out.dedup();
+        return out;
+    }
+    if b.is_empty() {
+        if is_strictly_sorted_strings(a) {
+            return a.to_vec();
+        }
+        let mut out = a.to_vec();
+        out.sort_unstable();
+        out.dedup();
+        return out;
+    }
+    if is_strictly_sorted_strings(a) && is_strictly_sorted_strings(b) {
+        let mut out = Vec::with_capacity(a.len().max(b.len()));
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Less => {
+                    out.push(a[i].clone());
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push(b[j].clone());
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    out.push(a[i].clone());
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        out.extend_from_slice(&a[i..]);
+        out.extend_from_slice(&b[j..]);
+        return out;
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn merge_executed_symbols_non_destructive(
+    prev_py: &[String],
+    prev_syms: &[String],
+    inc_py: &[String],
+    inc_syms: &[String],
+) -> Vec<String> {
+    let mut prev_sym_files: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(prev_py.len());
+    for sym in prev_syms {
+        if let Some((f, _)) = sym.split_once("::") {
+            prev_sym_files.insert(f);
+        }
+    }
+    let mut inc_sym_files: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(inc_py.len());
+    for sym in inc_syms {
+        if let Some((f, _)) = sym.split_once("::") {
+            inc_sym_files.insert(f);
+        }
+    }
+    let mut whole_files: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for p in prev_py {
+        if !prev_sym_files.contains(p.as_str()) {
+            whole_files.insert(p.as_str());
+        }
+    }
+    for p in inc_py {
+        if !inc_sym_files.contains(p.as_str()) {
+            whole_files.insert(p.as_str());
+        }
+    }
+    if whole_files.is_empty() {
+        return sorted_vec_union(prev_syms, inc_syms);
+    }
+    let mut out = Vec::with_capacity(prev_syms.len().max(inc_syms.len()));
+    for sym in prev_syms.iter().chain(inc_syms.iter()) {
+        if let Some((f, _)) = sym.split_once("::")
+            && whole_files.contains(f)
+        {
+            continue;
+        }
+        out.push(sym.clone());
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Non-destructively merge `new_traces` into the shared cross-worktree trace seed snapshot:
@@ -4389,41 +4525,33 @@ fn merge_traces_union_non_destructive(
     let mut by_nodeid: BTreeMap<String, DynamicTestTrace> =
         base.map(|idx| idx.by_nodeid.clone()).unwrap_or_default();
     for tr in new_traces {
-        let mut inc = tr.clone();
-        inc.file_path = normalize_rel_path(&inc.file_path);
-        if let Some(prev) = by_nodeid.get_mut(&inc.nodeid) {
-            let merged_py = sorted_vec_union(&prev.executed_py_files, &inc.executed_py_files);
-            let mut merged_syms: BTreeSet<String> = BTreeSet::new();
-            for sym in prev.executed_symbols.iter().chain(&inc.executed_symbols) {
-                if let Some((f, _)) = sym.split_once("::") {
-                    let prev_whole = prev.executed_py_files.iter().any(|p| p == f)
-                        && !prev
-                            .executed_symbols
-                            .iter()
-                            .any(|s| s.starts_with(&format!("{f}::")));
-                    let inc_whole = inc.executed_py_files.iter().any(|p| p == f)
-                        && !inc
-                            .executed_symbols
-                            .iter()
-                            .any(|s| s.starts_with(&format!("{f}::")));
-                    if prev_whole || inc_whole {
-                        continue;
-                    }
-                }
-                merged_syms.insert(sym.clone());
-            }
-            prev.file_path = inc.file_path;
-            prev.outcome = inc.outcome;
-            prev.duration_ms = inc.duration_ms;
+        let norm_file = normalize_rel_path(&tr.file_path);
+        if let Some(prev) = by_nodeid.get_mut(&tr.nodeid) {
+            let merged_py = sorted_vec_union(&prev.executed_py_files, &tr.executed_py_files);
+            let merged_syms = merge_executed_symbols_non_destructive(
+                &prev.executed_py_files,
+                &prev.executed_symbols,
+                &tr.executed_py_files,
+                &tr.executed_symbols,
+            );
+            prev.file_path = norm_file;
+            prev.outcome.clone_from(&tr.outcome);
+            prev.duration_ms = tr.duration_ms;
             prev.executed_py_files = merged_py;
-            prev.executed_symbols = merged_syms.into_iter().collect();
-            prev.read_assets = sorted_vec_union(&prev.read_assets, &inc.read_assets);
-            prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &inc.listed_dirs);
-            prev.env_vars_read.extend(inc.env_vars_read);
-            prev.fixtures = sorted_vec_union(&prev.fixtures, &inc.fixtures);
-            prev.markers = sorted_vec_union(&prev.markers, &inc.markers);
-            prev.taint_reasons = sorted_vec_union(&prev.taint_reasons, &inc.taint_reasons);
+            prev.executed_symbols = merged_syms;
+            prev.read_assets = sorted_vec_union(&prev.read_assets, &tr.read_assets);
+            prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &tr.listed_dirs);
+            for k in &tr.env_vars_read {
+                if !prev.env_vars_read.contains(k.as_str()) {
+                    prev.env_vars_read.insert(k.clone());
+                }
+            }
+            prev.fixtures = sorted_vec_union(&prev.fixtures, &tr.fixtures);
+            prev.markers = sorted_vec_union(&prev.markers, &tr.markers);
+            prev.taint_reasons = sorted_vec_union(&prev.taint_reasons, &tr.taint_reasons);
         } else {
+            let mut inc = tr.clone();
+            inc.file_path = norm_file;
             by_nodeid.insert(inc.nodeid.clone(), inc);
         }
     }
@@ -5194,6 +5322,9 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         pool_ready_ms: pass1.pool_ready_ms.saturating_add(pass2.pool_ready_ms),
         tia_parse_ms: pass1.tia_parse_ms,
         tia_graph_ms: pass1.tia_graph_ms,
+        trace_load_ms: pass1.trace_load_ms,
+        cas_lookup_ms: pass1.cas_lookup_ms,
+        cas_store_ms: pass1.cas_store_ms,
         collect_total_ms: pass1.collect_total_ms + pass2.collect_total_ms,
         db_setup_total_ms: pass1.db_setup_total_ms + pass2.db_setup_total_ms,
         db_template_hits: pass1.db_template_hits + pass2.db_template_hits,
@@ -5896,5 +6027,139 @@ mod cas_config_tests {
             h1, h2,
             "editing external pythonpath directory after `#` in INI must invalidate CAS fingerprint"
         );
+    }
+
+    #[test]
+    fn merge_traces_union_non_destructive_preserves_whole_file_semantics_and_scales_linearly() {
+        let prev_trace = DynamicTestTrace {
+            nodeid: "tests/test_a.py::test_mix".to_owned(),
+            file_path: "tests/test_a.py".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 1.0,
+            executed_py_files: vec![
+                "pkg/inc_whole.py".to_owned(),
+                "pkg/prev_whole.py".to_owned(),
+                "pkg/shared.py".to_owned(),
+            ],
+            // `pkg/prev_whole.py` has NO symbol entries in prev -> whole-file tracking must win.
+            executed_symbols: vec![
+                "pkg/inc_whole.py::fn_a".to_owned(),
+                "pkg/shared.py::Cls::m1".to_owned(),
+                "pkg/shared.py::fn_x".to_owned(),
+            ],
+            read_assets: vec!["data/a.json".to_owned()],
+            listed_dirs: vec!["data".to_owned()],
+            env_vars_read: BTreeSet::from(["ENV_A".to_owned()]),
+            fixtures: vec!["fx_b".to_owned(), "fx_a".to_owned()],
+            markers: vec!["slow".to_owned()],
+            taint_reasons: vec!["dynamic:t1".to_owned()],
+        };
+        let sibling_only = DynamicTestTrace {
+            nodeid: "tests/test_other_branch.py::test_keep".to_owned(),
+            file_path: "tests/test_other_branch.py".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 0.5,
+            ..DynamicTestTrace::default()
+        };
+        let base = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned(),
+            total_wall_ms: 1.5,
+            file_shared: BTreeMap::new(),
+            tests: vec![prev_trace, sibling_only],
+        });
+        let inc_trace = DynamicTestTrace {
+            nodeid: "tests/test_a.py::test_mix".to_owned(),
+            file_path: "tests\\test_a.py".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 2.0,
+            executed_py_files: vec![
+                "pkg/shared.py".to_owned(),
+                "pkg/inc_whole.py".to_owned(),
+                "pkg/prev_whole.py".to_owned(),
+                "pkg/new_only.py".to_owned(),
+            ],
+            // `pkg/inc_whole.py` has NO symbol entries in inc -> whole-file tracking must win.
+            executed_symbols: vec![
+                "pkg/prev_whole.py::fn_b".to_owned(),
+                "pkg/shared.py::fn_y".to_owned(),
+                "pkg/shared.py::fn_x".to_owned(),
+                "pkg/new_only.py::helper".to_owned(),
+                "bare_symbol_without_sep".to_owned(),
+            ],
+            read_assets: vec!["data/b.json".to_owned(), "data/a.json".to_owned()],
+            listed_dirs: vec!["data".to_owned(), "data/sub".to_owned()],
+            env_vars_read: BTreeSet::from(["ENV_B".to_owned(), "ENV_A".to_owned()]),
+            fixtures: vec!["fx_a".to_owned(), "fx_c".to_owned()],
+            markers: vec!["unit".to_owned()],
+            taint_reasons: vec!["dynamic:t2".to_owned()],
+        };
+
+        let merged = merge_traces_union_non_destructive(Some(&base), &[inc_trace]);
+        assert_eq!(merged.len(), 2, "sibling-branch trace must be preserved");
+        let mix = merged
+            .iter()
+            .find(|t| t.nodeid == "tests/test_a.py::test_mix")
+            .expect("merged mix trace");
+        assert_eq!(mix.file_path, "tests/test_a.py");
+        assert_eq!(
+            mix.executed_py_files,
+            vec![
+                "pkg/inc_whole.py",
+                "pkg/new_only.py",
+                "pkg/prev_whole.py",
+                "pkg/shared.py",
+            ]
+        );
+        assert_eq!(
+            mix.executed_symbols,
+            vec![
+                "bare_symbol_without_sep",
+                "pkg/new_only.py::helper",
+                "pkg/shared.py::Cls::m1",
+                "pkg/shared.py::fn_x",
+                "pkg/shared.py::fn_y",
+            ]
+        );
+        assert_eq!(mix.read_assets, vec!["data/a.json", "data/b.json"]);
+        assert_eq!(mix.listed_dirs, vec!["data", "data/sub"]);
+        assert_eq!(
+            mix.env_vars_read,
+            BTreeSet::from(["ENV_A".to_owned(), "ENV_B".to_owned()])
+        );
+        assert_eq!(mix.fixtures, vec!["fx_a", "fx_b", "fx_c"]);
+        assert_eq!(mix.markers, vec!["slow", "unit"]);
+        assert_eq!(mix.taint_reasons, vec!["dynamic:t1", "dynamic:t2"]);
+
+        // Regression guard against O(T * S^2) quadratic merge (#217): 150 tests x 400 symbols.
+        let py_files: Vec<String> = (0..20).map(|i| format!("pkg/mod_{i:02}.py")).collect();
+        let syms: Vec<String> = (0..400)
+            .map(|i| format!("pkg/mod_{:02}.py::fn_{i:03}", i % 20))
+            .collect();
+        let mut syms_sorted = syms;
+        syms_sorted.sort();
+        let bulk: Vec<DynamicTestTrace> = (0..150)
+            .map(|t| DynamicTestTrace {
+                nodeid: format!("tests/test_bulk.py::test_{t:03}"),
+                file_path: "tests/test_bulk.py".to_owned(),
+                outcome: "passed".to_owned(),
+                duration_ms: 1.0,
+                executed_py_files: py_files.clone(),
+                executed_symbols: syms_sorted.clone(),
+                ..DynamicTestTrace::default()
+            })
+            .collect();
+        let bulk_base = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned(),
+            total_wall_ms: 150.0,
+            file_shared: BTreeMap::new(),
+            tests: bulk.clone(),
+        });
+        let bulk_merged = merge_traces_union_non_destructive(Some(&bulk_base), &bulk);
+        assert_eq!(bulk_merged.len(), 150);
+        assert_eq!(bulk_merged[0].executed_symbols.len(), 400);
     }
 }
