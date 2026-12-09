@@ -1048,8 +1048,24 @@ pub async fn execute_unified_run_with_env(
         .map_or(run_cfg.tier, |i| i.effective_tier);
     let checkout_id = canonical_checkout_id(&project_root);
     let selected_file_set: BTreeSet<String> = selected_files.iter().cloned().collect();
-    let mut all_key_records =
-        graph.compute_cache_keys_for_files(&selected_file_set, &env_map, effective_tier);
+    let interpreter_prefix = if opts.cache
+        && !run_cfg.collect_only
+        && !use_daemon
+        && graph
+            .py_files
+            .values()
+            .any(|parsed| !parsed.interpreter_prefix_lines.is_empty())
+    {
+        probe_interpreter_prefix(&project_root, &run_cfg.python_exe, &effective_interp_env).await
+    } else {
+        None
+    };
+    let mut all_key_records = graph.compute_cache_keys_with_interpreter_prefix(
+        &selected_file_set,
+        &env_map,
+        effective_tier,
+        interpreter_prefix.as_deref(),
+    );
     apply_checkout_scoping_to_test_keys(
         &mut all_key_records,
         &graph,
@@ -1565,7 +1581,11 @@ pub async fn execute_unified_run_with_env(
         if cas_opt.is_some() {
             exec_cfg.trace = true;
             exec_cfg.trace_symbols = true;
-            exec_cfg.reflect_symbol_lines = Some(graph.collect_reflect_symbol_lines());
+            let mut reflect_lines = graph.collect_reflect_symbol_lines();
+            if let Some(prefix) = &interpreter_prefix {
+                reflect_lines.insert(format!("\0prefix-value:{prefix}"), Vec::new());
+            }
+            exec_cfg.reflect_symbol_lines = Some(reflect_lines);
         } else if exec_cfg.trace && exec_cfg.trace_symbols {
             exec_cfg.reflect_symbol_lines = Some(graph.collect_reflect_symbol_lines());
         }
@@ -1907,10 +1927,11 @@ pub async fn execute_unified_run_with_env(
                     .values()
                     .map(|rec| rec.file_path.clone())
                     .collect();
-                let mut updated_keys = updated_graph.compute_cache_keys_for_files(
+                let mut updated_keys = updated_graph.compute_cache_keys_with_interpreter_prefix(
                     &tracked_files,
                     &env_map,
                     effective_tier,
+                    interpreter_prefix.as_deref(),
                 );
                 apply_checkout_scoping_to_test_keys(
                     &mut updated_keys,
@@ -2076,7 +2097,12 @@ pub async fn execute_unified_run_with_env(
                         run_cfg.keyword.as_deref(),
                     );
                     let mut tier_key_vec: Vec<TestCacheKeyRecord> = tier_graph
-                        .compute_cache_keys_for_files(&eligible_files, &env_map, lower_tier)
+                        .compute_cache_keys_with_interpreter_prefix(
+                            &eligible_files,
+                            &env_map,
+                            lower_tier,
+                            interpreter_prefix.as_deref(),
+                        )
                         .into_iter()
                         .filter(|rec| eligible_set.contains(rec.nodeid.as_str()))
                         .collect();
@@ -3138,6 +3164,50 @@ fn parse_toml_pythonpath(text: &str) -> Option<Vec<String>> {
     }
 
     Some(entries)
+}
+
+async fn probe_interpreter_prefix(
+    project_root: &Path,
+    python_exe: &str,
+    env_map: &BTreeMap<String, String>,
+) -> Option<String> {
+    let python = resolve_python_exe_for_project(python_exe, project_root, env_map)?;
+    // Prefix-sensitive keys are available for the same stock runtime the worker
+    // can attest. Startup customizations can make the probe and worker disagree.
+    const PROBE: &str = r"
+import sys
+if (
+    sys.implementation.name != 'cpython'
+    or sys.version_info[:2] != (3, 12)
+    or type(sys.prefix) is not str
+    or 'sitecustomize' in sys.modules
+    or 'usercustomize' in sys.modules
+):
+    raise SystemExit(1)
+print(sys.prefix.encode('utf-8').hex())
+";
+    let mut child = tokio::process::Command::new(python);
+    child
+        .args(["-B", "-P", "-c", PROBE])
+        .current_dir(project_root)
+        .env_clear()
+        .envs(env_map)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), child.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let prefix = std::str::from_utf8(&output.stdout).ok()?.trim_end();
+    (!prefix.is_empty()
+        && prefix.len().is_multiple_of(2)
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then(|| prefix.to_owned())
 }
 
 pub(crate) fn compute_runtime_env_fingerprint(

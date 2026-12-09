@@ -368,6 +368,31 @@ A separate regression switches between equivalent virtual environments. The test
 `sys.prefix` runs and reports the changed outcome. The location-independent test can reuse its
 pass until its imported dependency changes. [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
 
+### Flask with prefix-scoped result reuse
+
+!!! note "Unreleased"
+    The comparison uses source builds of unreleased
+    [`main` at `80625e8`](https://github.com/dariuszpanas/pyrn/tree/80625e899806aed87cd33aa042c28662c8101523).
+    The candidate includes result keys scoped to the verified interpreter prefix.
+    [Unreleased changes](changelog.md#unreleased)
+
+The unchanged Flask workload at `49943b5a` ran in WSL 2 with CPython 3.12.16 and pytest
+9.1.1. Two cold and warm pairs per x86-64 musl build ran serially in opposite build order.
+Each pair used fresh state, `--role verify --tier strict --cache --trace-granularity symbol`,
+and 16 requested workers pinned to 16 physical cores. All eight runs matched the 494
+pytest-xdist case IDs and outcomes with zero restarts. The pytest-xdist 3.8.0 reference
+took 2.524 s.
+
+| Source build | Cold samples | Warm samples | Warm family hits | Passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| Main at `80625e8` | 1.276 s, 1.027 s | 1.121 s, 0.976 s | 17 | 28 |
+| Prefix-scoped result reuse | 1.022 s, 1.022 s | 0.969 s, 0.972 s | 177 | 206 |
+
+Cold runs and baseline warm runs used all 16 workers. The candidate used 15 workers in
+each warm run after serving 206 cases from the cache. The regression also verifies that
+switching virtual environments or editing an imported dependency forces the affected
+test to rerun. [Verified prefix normalization](https://github.com/dariuszpanas/pyrn/issues/269)
+
 ### FastAPI with stock pytest temporary-path cleanup
 
 A separate FastAPI comparison used `--no-logfire -p no:inline_snapshot` with both binaries.

@@ -1530,12 +1530,14 @@ def _top_sym_from_qualname(qualname: str) -> str:
 
 _GCTX_PREFIX = "\x00gctx:"
 _CWD_ABSPATH_PREFIX = "\x00cwd:"
+_INTERPRETER_PREFIX_LINES = "\x00prefix:"
+_INTERPRETER_PREFIX_VALUE = "\x00prefix-value:"
 
 
-def _cwd_abspath_guard() -> Any:
+def _abspath_guards() -> tuple[Any, Any]:
     """Capture the reviewed CPython 3.12 path functions before pytest starts."""
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
-        return None
+        return None, None
 
     import _imp
     import _thread
@@ -1557,7 +1559,7 @@ def _cwd_abspath_guard() -> Any:
         names = ("abspath", "isabs", "_get_sep")
         native_names = ("getcwd", "fspath", "_path_normpath")
     else:
-        return None
+        return None, None
 
     os_dict = vars(os)
     path_dict = vars(path_module)
@@ -1575,22 +1577,22 @@ def _cwd_abspath_guard() -> Any:
                 code.co_name == name and marshal.dumps(fn.__code__, 2) == marshal.dumps(code, 2)
                 for code in frozen_codes
             ):
-                return None
+                return None, None
     except (AttributeError, ImportError, KeyError, TypeError, ValueError):
-        return None
+        return None, None
 
     native = {name: vars(native_os).get(name) for name in native_names}
     if any(
         type(fn) is not BuiltinFunctionType or fn.__self__ is not native_os or fn.__name__ != name
         for name, fn in native.items()
     ):
-        return None
+        return None, None
     if (
         type(isinstance) is not BuiltinFunctionType
         or isinstance.__self__ is not builtins
         or isinstance.__name__ != "isinstance"
     ):
-        return None
+        return None, None
     cwd = native["getcwd"]
     normpath = native["_path_normpath"]
     os_bindings = {"path": path_module, "getcwd": cwd, "fspath": native["fspath"]}
@@ -1602,10 +1604,22 @@ def _cwd_abspath_guard() -> Any:
     builtin_bindings = {"isinstance": isinstance, "bytes": type(b"")}
     function_codes = tuple((fn, fn.__code__) for fn in functions)
     thread_count = _thread._count
+    sys_dict = vars(sys)
+    startup_prefix = sys.prefix
+    startup_prefix_hex = None
+    if (
+        type(startup_prefix) is str
+        and "sitecustomize" not in sys.modules
+        and "usercustomize" not in sys.modules
+    ):
+        with contextlib.suppress(UnicodeError):
+            startup_prefix_hex = startup_prefix.encode("utf-8").hex()
     load_name = opmap["LOAD_NAME"]
+    load_global = opmap["LOAD_GLOBAL"]
     load_attr = opmap["LOAD_ATTR"]
     store_name = opmap["STORE_NAME"]
-    expected_opcodes = [
+    store_fast = opmap["STORE_FAST"]
+    cwd_assignment = [
         (load_name, "os"),
         (load_attr, ("path", 0)),
         (load_attr, ("abspath", 1)),
@@ -1616,9 +1630,18 @@ def _cwd_abspath_guard() -> Any:
         (opmap["CALL"], 1),
         (store_name, None),
     ]
+    prefix_assignment = [
+        (load_global, ("os", 0)),
+        (load_attr, ("path", 0)),
+        (load_attr, ("abspath", 1)),
+        (load_global, ("sys", 0)),
+        (load_attr, ("prefix", 0)),
+        (opmap["CALL"], 1),
+        (store_fast, None),
+    ]
     permitted_tail = {opmap["JUMP_FORWARD"], opmap["JUMP_BACKWARD"], opmap["RETURN_CONST"]}
 
-    def match_assignment(frame: Any, line: int) -> bool:
+    def match_assignment(frame: Any, line: int, expected_opcodes: list) -> bool:
         # Check the live code as well as the source plan. Inspect only opcode
         # numbers and names, never the representation of a code constant.
         code = frame.f_code
@@ -1634,9 +1657,9 @@ def _cwd_abspath_guard() -> Any:
                 break
             if op == load_name:
                 arg = names[arg]
-            elif op == load_attr:
+            elif op in (load_attr, load_global):
                 arg = (names[arg >> 1], arg & 1)
-            elif op == store_name:
+            elif op in (store_name, store_fast):
                 arg = None
             opcodes.append((op, arg))
         end = len(expected_opcodes)
@@ -1654,46 +1677,62 @@ def _cwd_abspath_guard() -> Any:
                 n += 1
         return n == len(expected)
 
-    def check(frame: Any, root: str, line: int) -> bool:
-        if (
-            thread_count()
-            or type(os) is not ModuleType
-            or type(path_module) is not ModuleType
-            or type(frame.f_globals) is not dict
-            or frame.f_locals is not frame.f_globals
-            or not match_assignment(frame, line)
-            or not match_bindings(frame.f_globals, {"os": os})
-            or not match_bindings(os_dict, os_bindings)
-            or not match_bindings(path_dict, path_bindings, tuple(builtin_bindings))
-            or not match_bindings(builtins_dict, builtin_bindings)
-            or any(
-                fn.__code__ is not code
-                or fn.__globals__ is not path_dict
-                or fn.__builtins__ is not builtins_dict
+    def reviewed_bindings(frame: Any, names: dict) -> bool:
+        return (
+            not thread_count()
+            and type(os) is ModuleType
+            and type(path_module) is ModuleType
+            and type(frame.f_globals) is dict
+            and match_bindings(frame.f_globals, names)
+            and match_bindings(os_dict, os_bindings)
+            and match_bindings(path_dict, path_bindings, tuple(builtin_bindings))
+            and match_bindings(builtins_dict, builtin_bindings)
+            and all(
+                fn.__code__ is code
+                and fn.__globals__ is path_dict
+                and fn.__builtins__ is builtins_dict
                 for fn, code in function_codes
             )
-        ):
-            return False
-        if cwd() != root:
-            return False
-        if fullpath is None:
-            # POSIX abspath checks the absolute prefix and applies lexical normpath.
-            return True
-        # Require a normal drive path on which both native calls in ntpath's
-        # primary branch succeed and preserve the checkout path exactly.
-        return (
-            len(root) >= 3
-            and root[0].isascii()
-            and root[0].isalpha()
-            and root[1:3] == ":\\"
-            and normpath(root) == root
-            and fullpath(root) == root
         )
 
-    return check
+    def stable_absolute_path(path: str) -> bool:
+        if fullpath is None:
+            return path.startswith("/") and normpath(path) == path
+        # Require a normal drive path on which both native calls in ntpath's
+        # primary branch succeed and preserve the path exactly.
+        return (
+            len(path) >= 3
+            and path[0].isascii()
+            and path[0].isalpha()
+            and path[1:3] == ":\\"
+            and normpath(path) == path
+            and fullpath(path) == path
+        )
+
+    def check_cwd(frame: Any, root: str, line: int) -> bool:
+        return (
+            frame.f_locals is frame.f_globals
+            and match_assignment(frame, line, cwd_assignment)
+            and reviewed_bindings(frame, {"os": os})
+            and cwd() == root
+            and (fullpath is None or stable_absolute_path(root))
+        )
+
+    def check_prefix(frame: Any, prefix_hex: str, line: int) -> bool:
+        return (
+            startup_prefix_hex is not None
+            and startup_prefix_hex == prefix_hex
+            and match_assignment(frame, line, prefix_assignment)
+            and reviewed_bindings(frame, {"os": os, "sys": sys})
+            and type(sys) is ModuleType
+            and match_bindings(sys_dict, {"prefix": startup_prefix})
+            and stable_absolute_path(startup_prefix)
+        )
+
+    return check_cwd, check_prefix
 
 
-_CHECK_CWD_ABSPATH = _cwd_abspath_guard()
+_CHECK_CWD_ABSPATH, _CHECK_INTERPRETER_PREFIX = _abspath_guards()
 
 
 def _resolved_signature_guard() -> Any:
@@ -2145,27 +2184,45 @@ def _expand_reflect_symbol_lines(
     dict[str, frozenset[int]] | None,
     dict[str, frozenset[int]] | None,
     dict[str, frozenset[int]] | None,
+    dict[str, frozenset[int]],
+    str | None,
 ]:
     if raw is None or not isinstance(raw, dict):
-        return None, None, None
+        return None, None, None, {}, None
     out: dict[str, frozenset[int]] = {}
     gctx_out: dict[str, frozenset[int]] = {}
     cwd_out: dict[str, frozenset[int]] = {}
+    prefix_out: dict[str, frozenset[int]] = {}
+    prefix_values = []
     gctx_valid = True
+    guarded_plans = (
+        (_CWD_ABSPATH_PREFIX, cwd_out),
+        (_GCTX_PREFIX, gctx_out),
+        (_INTERPRETER_PREFIX_LINES, prefix_out),
+    )
     for sym_key, spans in raw.items():
         if not isinstance(sym_key, str):
             gctx_valid = False
             continue
-        is_cwd = sym_key.startswith(_CWD_ABSPATH_PREFIX)
-        if is_cwd or sym_key.startswith(_GCTX_PREFIX):
-            prefix = _CWD_ABSPATH_PREFIX if is_cwd else _GCTX_PREFIX
+        if sym_key.startswith(_INTERPRETER_PREFIX_VALUE):
+            value = sym_key[len(_INTERPRETER_PREFIX_VALUE):]
+            if spans != [] or not value or len(value) % 2 or not all(c in "0123456789abcdef" for c in value):
+                gctx_valid = False
+            prefix_values.append(value)
+            continue
+        plan = next((entry for entry in guarded_plans if sym_key.startswith(entry[0])), None)
+        if plan is not None:
+            prefix, guarded = plan
             base_sym = sym_key[len(prefix) :]
             if not isinstance(spans, list) or not spans or "::" not in base_sym:
                 gctx_valid = False
                 continue
             rel_part, sym_part = base_sym.rsplit("::", 1)
+            valid_prefix_qualname = prefix == _INTERPRETER_PREFIX_LINES and all(
+                part.isidentifier() for part in sym_part.split(".")
+            )
             if not rel_part or not sym_part or (
-                sym_part != "<module>" and not sym_part.isidentifier()
+                sym_part != "<module>" and not sym_part.isidentifier() and not valid_prefix_qualname
             ):
                 gctx_valid = False
                 continue
@@ -2192,7 +2249,6 @@ def _expand_reflect_symbol_lines(
                 gctx_valid = False
                 continue
             frozen_g = frozenset(glines)
-            guarded = cwd_out if is_cwd else gctx_out
             prev_g = guarded.get(base_sym)
             guarded[base_sym] = frozen_g if prev_g is None else (prev_g | frozen_g)
             continue
@@ -2213,7 +2269,10 @@ def _expand_reflect_symbol_lines(
         frozen = frozenset(lines)
         prev = out.get(sym_key)
         out[sym_key] = frozen if prev is None else (prev | frozen)
-    return out, (gctx_out if gctx_valid else None), (cwd_out if gctx_valid else None)
+    if not gctx_valid:
+        return out, None, None, {}, None
+    prefix_value = prefix_values[0] if len(prefix_values) == 1 else None
+    return out, gctx_out, cwd_out, prefix_out, prefix_value
 
 
 def _code_overlaps_lines(code: Any, lines: frozenset[int]) -> bool:
@@ -2281,9 +2340,10 @@ class _WorkerTracer:
         self._unit_collect_cap: _CollectionCapture | None = None
         self._boot_collect_cap = _CollectionCapture()
         self._import_captures = _ImportCaptures()
-        self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs = (
-            _expand_reflect_symbol_lines(reflect_symbol_lines)
-        )
+        (
+            self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs,
+            self._interpreter_prefix_specs, self._interpreter_prefix_value,
+        ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
         self._getattr_ctx_failed: bool = (
             reflect_symbol_lines is not None and self._getattr_ctx_specs is None
         )
@@ -2534,6 +2594,27 @@ class _WorkerTracer:
             except Exception:
                 # A failed check leaves the ordinary reflective-line taint.
                 pass
+        if (
+            self.capture_symbols
+            and self._interpreter_prefix_value is not None
+            and _CHECK_INTERPRETER_PREFIX is not None
+            and lineno in self._interpreter_prefix_specs.get(f"{rel}::{code.co_qualname}", ())
+            and rel not in self._stale_reflect_files
+        ):
+            try:
+                frame = sys._getframe(1)
+                if frame.f_code is code and _CHECK_INTERPRETER_PREFIX(
+                    frame, self._interpreter_prefix_value, lineno
+                ):
+                    # The result key uses the same executed qualname to find the
+                    # prefix dependency, including fixture and shared import evidence.
+                    if self.active is not None:
+                        self._record_repo_hit(self.active, rel, code)
+                    else:
+                        self._record_import_code_hit(rel, code)
+                    return None
+            except Exception:
+                pass
         if self._check_resolved_signature is not None and lineno is not None:
             try:
                 frame = sys._getframe(1)
@@ -2584,7 +2665,9 @@ class _WorkerTracer:
     def update_reflect_symbol_lines(self, raw: Any) -> None:
         if raw is None:
             return
-        new_map, new_gctx, new_cwd = _expand_reflect_symbol_lines(raw)
+        new_map, new_gctx, new_cwd, new_prefix, prefix_value = _expand_reflect_symbol_lines(raw)
+        self._interpreter_prefix_specs = new_prefix
+        self._interpreter_prefix_value = prefix_value
         if new_map is None:
             self._getattr_ctx_specs = None
             self._cwd_abspath_specs = None
@@ -2707,9 +2790,10 @@ class _WorkerTracer:
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         if not self._installed:
             if reflect_symbol_lines is not None:
-                self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs = (
-                    _expand_reflect_symbol_lines(reflect_symbol_lines)
-                )
+                (
+                    self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs,
+                    self._interpreter_prefix_specs, self._interpreter_prefix_value,
+                ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
                 if self._getattr_ctx_specs is None:
                     self._getattr_ctx_failed = True
             self.install()

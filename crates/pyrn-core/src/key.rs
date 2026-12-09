@@ -142,7 +142,7 @@ impl DependencyGraph {
         env_values: &BTreeMap<String, String>,
         tier: ConfidenceTier,
     ) -> Vec<TestCacheKeyRecord> {
-        self.compute_cache_keys_internal(None, env_values, tier)
+        self.compute_cache_keys_internal(None, env_values, tier, None)
     }
 
     /// Compute deterministic 64-hex BLAKE3 content-addressed cache keys (`pyrn.test-key.v3`)
@@ -155,10 +155,23 @@ impl DependencyGraph {
         env_values: &BTreeMap<String, String>,
         tier: ConfidenceTier,
     ) -> Vec<TestCacheKeyRecord> {
+        self.compute_cache_keys_with_interpreter_prefix(selected_files, env_values, tier, None)
+    }
+
+    /// Scope results that observe the interpreter's prefix to its verified runtime value.
+    /// A missing value keeps those results ineligible.
+    #[must_use]
+    pub fn compute_cache_keys_with_interpreter_prefix(
+        &self,
+        selected_files: &BTreeSet<String>,
+        env_values: &BTreeMap<String, String>,
+        tier: ConfidenceTier,
+        interpreter_prefix: Option<&str>,
+    ) -> Vec<TestCacheKeyRecord> {
         if selected_files.is_empty() {
             return Vec::new();
         }
-        self.compute_cache_keys_internal(Some(selected_files), env_values, tier)
+        self.compute_cache_keys_internal(Some(selected_files), env_values, tier, interpreter_prefix)
     }
 
     fn compute_cache_keys_internal(
@@ -166,6 +179,7 @@ impl DependencyGraph {
         file_filter: Option<&BTreeSet<String>>,
         env_values: &BTreeMap<String, String>,
         tier: ConfidenceTier,
+        interpreter_prefix: Option<&str>,
     ) -> Vec<TestCacheKeyRecord> {
         let force_raw_hashes = tier != ConfidenceTier::StrictImpacted;
         let symbol_aware = !force_raw_hashes && self.config.symbol_level_tia;
@@ -320,6 +334,16 @@ impl DependencyGraph {
         let build_record = |idx: usize| -> TestCacheKeyRecord {
             let t = &self.tests[idx];
             let mut safety = self.test_safety[idx].clone();
+            let reads_interpreter_prefix = self
+                .test_reads_interpreter_prefix
+                .get(idx)
+                .copied()
+                .unwrap_or(false);
+            if reads_interpreter_prefix && interpreter_prefix.is_none() && !safety.is_tainted() {
+                safety = CacheSafety::TaintedAlwaysRun {
+                    reasons: vec!["runtime:unverified_interpreter_prefix".to_owned()],
+                };
+            }
             let (closure_len, uses_raw, use_sym, closure_digest, missing_dep) = closures
                 .get(t.file_path.as_str())
                 .map(|(c, r, s, d, m)| (*c, *r, *s, d.as_str(), m.as_deref()))
@@ -352,6 +376,11 @@ impl DependencyGraph {
             key_hasher.update(b"\0");
             key_hasher.update(closure_digest.as_bytes());
             key_hasher.update(b"\0");
+            if reads_interpreter_prefix && let Some(prefix) = interpreter_prefix {
+                key_hasher.update(b"interpreter-prefix\0");
+                key_hasher.update(prefix.as_bytes());
+                key_hasher.update(b"\0");
+            }
 
             // Hash allowlisted environment prefixes (e.g., `DJANGO_*`) deterministically
             if !env_view.allowlisted_bytes.is_empty() {

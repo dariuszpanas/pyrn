@@ -1243,6 +1243,7 @@ pub struct DependencyGraph {
     pub tests_by_file: BTreeMap<String, Vec<usize>>,
     /// Safety classification per test node (parallel to `self.tests`).
     pub test_safety: Vec<CacheSafety>,
+    pub(crate) test_reads_interpreter_prefix: Vec<bool>,
     /// Environment fingerprint (64-hex BLAKE3 of platform + python + lockfile + settings).
     pub env_fingerprint: String,
     /// Project fingerprint (64-hex BLAKE3 of project identity + package roots).
@@ -4300,6 +4301,37 @@ impl DependencyGraph {
             }
         }
 
+        let test_reads_interpreter_prefix = if let Some(dynamic) = dynamic
+            && py_files
+                .values()
+                .any(|p| !p.interpreter_prefix_lines.is_empty())
+        {
+            tests
+                .iter()
+                .map(|test| {
+                    dynamic
+                        .by_base_nodeid
+                        .get(&base_nodeid(&test.nodeid))
+                        .is_some_and(|trace| {
+                            trace.executed_symbols.iter().any(|entry| {
+                                let Some((file, qualname)) = entry.split_once("::") else {
+                                    return false;
+                                };
+                                py_files
+                                    .get(&normalize_rel_path(file))
+                                    .is_some_and(|parsed| {
+                                        parsed
+                                            .interpreter_prefix_lines
+                                            .keys()
+                                            .any(|scope| qual_contains_execution(scope, qualname))
+                                    })
+                            })
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut graph = Self {
             config,
             timings,
@@ -4314,6 +4346,7 @@ impl DependencyGraph {
             tests,
             tests_by_file,
             test_safety,
+            test_reads_interpreter_prefix,
             env_fingerprint,
             project_fingerprint,
             global_trigger_files,
@@ -4840,6 +4873,12 @@ impl DependencyGraph {
                         .iter()
                         .map(|&line| (line, line))
                         .collect(),
+                );
+            }
+            for (sym, lines) in &py.interpreter_prefix_lines {
+                out.insert(
+                    format!("\0prefix:{rel}::{sym}"),
+                    lines.iter().map(|&line| (line, line)).collect(),
                 );
             }
         }

@@ -327,6 +327,9 @@ pub struct ParsedPyFile {
     /// Module assignments guarded by the worker's POSIX cwd check.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub cwd_abspath_lines: BTreeSet<u32>,
+    /// Function assignments whose interpreter-prefix normalization can be checked by the worker.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interpreter_prefix_lines: BTreeMap<String, BTreeSet<u32>>,
     /// True when any function/method in this file has a lazy default-parameter escape (e.g.
     /// `def h(fn=os.path.realpath):`) routed out of `module_taint_reasons` into `body_taints`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -843,6 +846,7 @@ pub fn parse_python_file(
         symbol_getattr_ctx_lines: BTreeMap::new(),
         active_getattr_ctx_range: None,
         cwd_abspath_lines: BTreeSet::new(),
+        interpreter_prefix_lines: BTreeMap::new(),
         line_starts: Vec::new(),
         imports_django: false,
         unittest_testcase_aliases: BTreeSet::new(),
@@ -1284,6 +1288,7 @@ pub fn parse_python_file(
         symbol_reflect_lines_incomplete: ctx.symbol_reflect_lines_incomplete,
         symbol_getattr_ctx_lines,
         cwd_abspath_lines: ctx.cwd_abspath_lines,
+        interpreter_prefix_lines: ctx.interpreter_prefix_lines,
         has_lazy_default_escape: ctx.has_lazy_default_escape,
         module_calls_signature_introspection: ctx.module_calls_signature_introspection,
         symbol_signature_introspection: ctx.symbol_signature_introspection,
@@ -6432,6 +6437,7 @@ fn fallback_parsed(
         symbol_reflect_lines_incomplete: BTreeSet::new(),
         symbol_getattr_ctx_lines: BTreeMap::new(),
         cwd_abspath_lines: BTreeSet::new(),
+        interpreter_prefix_lines: BTreeMap::new(),
         has_lazy_default_escape: false,
         module_calls_signature_introspection: false,
         symbol_signature_introspection: BTreeSet::new(),
@@ -6805,6 +6811,7 @@ struct ExtractCtx<'a> {
     symbol_getattr_ctx_lines: BTreeMap<String, Vec<(u32, u32)>>,
     active_getattr_ctx_range: Option<ruff_text_size::TextRange>,
     cwd_abspath_lines: BTreeSet<u32>,
+    interpreter_prefix_lines: BTreeMap<String, BTreeSet<u32>>,
     line_starts: Vec<u32>,
     imports_django: bool,
     unittest_testcase_aliases: BTreeSet<String>,
@@ -8851,6 +8858,7 @@ impl ExtractCtx<'_> {
                         let saved_reflect_lines = self.symbol_reflect_lines.clone();
                         let saved_reflect_inc = self.symbol_reflect_lines_incomplete.clone();
                         let saved_gctx_lines = self.symbol_getattr_ctx_lines.clone();
+                        let saved_prefix_lines = self.interpreter_prefix_lines.clone();
                         let saved_sym_taints = self.symbol_taint_reasons.clone();
                         let saved_lazy_def = self.has_lazy_default_escape;
                         let saved_mod_sig = self.module_calls_signature_introspection;
@@ -8899,6 +8907,7 @@ impl ExtractCtx<'_> {
                         self.symbol_reflect_lines = saved_reflect_lines;
                         self.symbol_reflect_lines_incomplete = saved_reflect_inc;
                         self.symbol_getattr_ctx_lines = saved_gctx_lines;
+                        self.interpreter_prefix_lines = saved_prefix_lines;
                         self.symbol_taint_reasons = saved_sym_taints;
                         self.has_lazy_default_escape = saved_lazy_def;
                         self.module_calls_signature_introspection = saved_mod_sig;
@@ -11527,20 +11536,15 @@ impl ExtractCtx<'_> {
                 ))
     }
 
-    fn cwd_abspath_line(&mut self, call: &ast::ExprCall) -> Option<u32> {
-        const EXPR: &str = "os.path.abspath(os.getcwd())";
+    fn simple_assignment_call_line(&mut self, call: &ast::ExprCall, expected: &str) -> Option<u32> {
         let statement = self.current_reflect_range?;
         let expression = call.range();
-        if self.current_fn_qualname.is_some()
-            || self.in_class_body
-            || statement.end() != expression.end()
-            || &self.source[expression] != EXPR
-        {
+        if statement.end() != expression.end() || &self.source[expression] != expected {
             return None;
         }
 
         // The line event must run before either attribute chain. Only accept one
-        // simple module assignment on its own physical line.
+        // simple assignment on its own physical line.
         let start = statement.start().to_usize();
         let expression_start = expression.start().to_usize();
         let end = statement.end().to_usize();
@@ -11609,11 +11613,25 @@ impl ExtractCtx<'_> {
                     // (`glob.glob/2`), so retain static TIA (`uses_unresolvable_asset_io`) while
                     // letting verified traces record exact `read_assets`/`listed_dirs`.
                     if cand == "os.path.abspath"
-                        && let Some(line) = self.cwd_abspath_line(call)
+                        && self.current_fn_qualname.is_none()
+                        && !self.in_class_body
+                        && let Some(line) =
+                            self.simple_assignment_call_line(call, "os.path.abspath(os.getcwd())")
                     {
                         self.cwd_abspath_lines.insert(line);
                         self.push_taint_unique(taints, CWD_ABSPATH_TAINT.to_owned());
                     } else if !matches!(attr, "glob" | "iglob") {
+                        if cand == "os.path.abspath"
+                            && self.current_fn_qualname.is_some()
+                            && let Some(line) = self
+                                .simple_assignment_call_line(call, "os.path.abspath(sys.prefix)")
+                            && let Some(sym) = self.current_fn_qualname.as_ref()
+                        {
+                            self.interpreter_prefix_lines
+                                .entry(sym.clone())
+                                .or_default()
+                                .insert(line);
+                        }
                         self.push_taint_unique(taints, format!("call:reflect.fs.{attr}"));
                     }
                 } else if is_non_content_fs_metadata_attr(attr) {

@@ -28,12 +28,13 @@ condition, the runner also reruns the selection with its provisional cache exclu
     fallback. [Unreleased changes](changelog.md#unreleased)
 
 !!! note "Unreleased"
-    Tests that read interpreter installation paths such as `sys.prefix` or `sys.executable`
-    execute whenever they are selected. Reading one of these paths during a shared import can
-    require tests that use that import to run. Runtime fingerprints normalize installation paths
-    so equivalent environments can share location-independent results. The first cached run
-    after upgrading builds new entries under the updated runtime fingerprint.
-    [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
+    Direct interpreter installation path reads can force a rerun, including when they occur
+    during a shared import. A CPython 3.12 run that launches fresh workers can reuse a verified
+    `os.path.abspath(sys.prefix)` assignment with the stock path functions and the same
+    absolute prefix. The cache key includes that prefix. Changing it forces dependent results
+    to rerun. Runtime fingerprints let equivalent environments share location-independent
+    results. [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
+    · [Verified prefix normalization](https://github.com/dariuszpanas/pyrn/issues/269)
 
 Explicit `--tier full --cache` can reuse results. An automatic TIA fallback with a recorded reason
 bypasses cache reads. With `--cache` omitted, pytest and TIA selection rules still apply and the
