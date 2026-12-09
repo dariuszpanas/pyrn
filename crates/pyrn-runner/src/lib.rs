@@ -3589,9 +3589,6 @@ fn apply_checkout_scoping_to_test_keys(
     tier: ConfidenceTier,
     checkout_id: &str,
 ) {
-    if records.is_empty() {
-        return;
-    }
     let use_sym = tier == ConfidenceTier::StrictImpacted && graph.config.symbol_level_tia;
     let test_by_nodeid: BTreeMap<&str, &pyrn_core::TestNode> =
         graph.tests.iter().map(|t| (t.nodeid.as_str(), t)).collect();
@@ -3599,7 +3596,9 @@ fn apply_checkout_scoping_to_test_keys(
     let mut dyn_file_uses_loc_cache: std::collections::HashMap<&str, bool> =
         std::collections::HashMap::new();
 
-    for rec in records {
+    // Only untainted records can be looked up or written. Records that become
+    // eligible after tracing are recomputed and scoped with that newer graph.
+    for rec in records.iter_mut().filter(|rec| !rec.safety.is_tainted()) {
         let (closure_uses_loc, provider_files) = file_closure_cache
             .entry(rec.file_path.clone())
             .or_insert_with(|| {
@@ -3770,20 +3769,23 @@ fn compute_file_collection_keys_parallel(
     effective_tier: ConfidenceTier,
     checkout_id: &str,
 ) -> BTreeMap<String, FileCollectionKeyRecord> {
-    let files: Vec<&String> = selected_files.iter().collect();
-    if files.len() < 32 {
-        return files
-            .into_iter()
-            .map(|file| {
-                let rec = scope_collection_key_if_checkout_dependent(
-                    file,
-                    graph.compute_file_collection_key_for_path(file, env_map, effective_tier),
-                    graph,
-                    checkout_id,
-                );
-                (file.clone(), rec)
+    let files: Vec<&String> = selected_files
+        .iter()
+        .filter(|file| {
+            graph.py_files.get(*file).is_some_and(|parsed| {
+                !parsed.parse_fallback && parsed.has_pure_static_collection_surface
             })
-            .collect();
+        })
+        .collect();
+    let eligible_key = |file: &String| {
+        let rec = graph.compute_file_collection_key_for_path(file, env_map, effective_tier);
+        rec.pure_static_collection_surface.then(|| {
+            let rec = scope_collection_key_if_checkout_dependent(file, rec, graph, checkout_id);
+            (file.clone(), rec)
+        })
+    };
+    if files.len() < 32 {
+        return files.into_iter().filter_map(eligible_key).collect();
     }
 
     let threads = std::thread::available_parallelism()
@@ -3799,19 +3801,8 @@ fn compute_file_collection_keys_parallel(
             handles.push(s.spawn(move || {
                 chunk
                     .iter()
-                    .map(|file| {
-                        let rec = scope_collection_key_if_checkout_dependent(
-                            file,
-                            graph.compute_file_collection_key_for_path(
-                                file,
-                                env_map,
-                                effective_tier,
-                            ),
-                            graph,
-                            checkout_id,
-                        );
-                        ((*file).clone(), rec)
-                    })
+                    .copied()
+                    .filter_map(eligible_key)
                     .collect::<Vec<_>>()
             }));
         }
