@@ -20,10 +20,12 @@ All tiers require passing, untainted results and a fingerprinted Python runtime.
 registration and required session completion prevent seeding. When a worker detects either
 condition, the runner also reruns the selection with its provisional cache exclusions removed.
 
-A test can temporarily unregister and restore pytest's stock logging plugin within one test
-without blocking reuse for other tests. The runner checks the original plugin and hook order,
-and requires stock registration callbacks. The test that changes the registration runs every
-time. A custom registration observer or an unverified restoration triggers the run-wide fallback.
+!!! note "Unreleased"
+    With the fix on `main`, a test can temporarily unregister and restore pytest's stock logging
+    plugin without blocking reuse for other tests. The runner checks the original plugin and hook
+    order and requires stock registration callbacks. The test that changes the registration runs
+    every time. A custom registration observer or an unverified restoration triggers the run-wide
+    fallback. [Unreleased changes](changelog.md#unreleased)
 
 Explicit `--tier full --cache` can reuse results. An automatic TIA fallback with a recorded reason
 bypasses cache reads. With `--cache` omitted, pytest and TIA selection rules still apply and the

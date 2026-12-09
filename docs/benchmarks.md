@@ -134,11 +134,16 @@ The diagnostic changed only the active `devtools` plugin. The standard profile g
 
 #### Devtools enabled with Verify CAS
 
+!!! note "Unreleased"
+    Both builds in this comparison come from `main` after the 0.5.0 release.
+    [Unreleased changes](changelog.md#unreleased)
+
 Two cold and warm pairs per build ran serially on a Ryzen 9 5950X under native Windows.
 Each invocation requested `-w 16`, with process affinity limited to one hardware thread per
 physical core. Every pair started with a fresh state directory, and the warm run reused that
-directory. Both release builds used `--role verify --tier strict --cache --trace-granularity symbol`
-with Devtools 0.12.2 and Executing 2.2.0. The baseline was `e304f54`.
+directory. Both binaries were built in release mode and ran with
+`--role verify --tier strict --cache --trace-granularity symbol`, Devtools 0.12.2, and
+Executing 2.2.0.
 [Baseline source](https://github.com/dariuszpanas/pyrn/tree/e304f54de4cabf93a92bd5899ce58c798c072ca9)
 
 Stock pytest reproduced an import-order failure when Pydantic's export test left entries in
@@ -149,8 +154,8 @@ teardown. All 12,844 case outcomes matched across the runs.
 
 | Build | Active workers | Cold median | Warm median |
 | --- | ---: | ---: | ---: |
-| Baseline | 1 | 81.438 s | 80.873 s |
-| Audited Devtools fixture summary | 16 | 15.812 s | 14.483 s |
+| Main at `e304f54` | 1 | 81.438 s | 80.873 s |
+| Main with the Devtools scheduling fix | 16 | 15.812 s | 14.483 s |
 
 The baseline grouped all 244 files into one scheduling unit. The audited summary let the
 scheduler distribute them across all 16 workers. Both builds recorded zero warm result-cache
@@ -212,7 +217,11 @@ session finalization. Work to improve cache reuse remains open. [Cache reuse tra
 
 ### Flask with stock pytest logging restoration
 
-On native Windows, the published 0.5.0 binary and the proposed logging restoration change ran
+!!! note "Unreleased"
+    The logging restoration fix is available on `main`. The 0.5.0 row uses the published
+    binary. [Unreleased changes](changelog.md#unreleased)
+
+On native Windows, the published 0.5.0 binary and a build with the logging restoration fix ran
 Flask at revision 49943b5a with CPython 3.12.15 and pytest 9.1.1. Each build ran three cold and
 warm pairs serially in Verify strict mode with result caching and symbol tracing enabled.
 Each pair used a fresh state directory, and all 12 runs used 16 workers on 16 physical cores
@@ -221,10 +230,10 @@ and covered the same 494 passing cases. [Flask logging fixture](https://github.c
 | Build | Median cold | Median warm | Warm family hits | Passing cases reused |
 | --- | ---: | ---: | ---: | ---: |
 | pyrn 0.5.0 | 1.923 s | 1.763 s | 0 | 0 |
-| With stock logging restoration | 2.090 s | 1.991 s | 17 | 28 |
+| Main with the logging restoration fix | 2.090 s | 1.991 s | 17 | 28 |
 
-The six logging tests executed in every run. The candidate reused 28 passing cases on each warm
-run, and median warm wall time increased by 0.228 s relative to the published binary.
+The six logging tests executed in every run. The build with the fix reused 28 passing cases on
+each warm run, and median warm wall time increased by 0.228 s relative to the published binary.
 
 ### FastAPI with stock pytest temporary-path cleanup
 

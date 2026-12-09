@@ -7,6 +7,14 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep unrelated Verify cache results reusable when a test restores pytest's stock logging
+  plugin and hook order. The test that changes the registration still runs each time.
+  [PR #248](https://github.com/dariuszpanas/pyrn/pull/248)
+- Preserve parallel scheduling when the installed Devtools 0.12.2 and Executing 2.2.0 sources
+  match the audited versions. [PR #249](https://github.com/dariuszpanas/pyrn/pull/249)
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
