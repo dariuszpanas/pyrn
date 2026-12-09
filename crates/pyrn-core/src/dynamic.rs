@@ -641,6 +641,43 @@ impl DynamicTraceIndex {
 
     #[must_use]
     pub fn from_trace_file(trace_file: DynamicTraceFile) -> Self {
+        // An exact node ID and its whole parameter family must belong to one
+        // partition. Legacy records can identify a different file, so use the
+        // original ordered merge for those snapshots.
+        if trace_file.tests.len() >= PARALLEL_TRACE_RECORDS
+            && rayon::current_num_threads() > 1
+            && trace_file.tests.iter().all(|trace| {
+                trace.nodeid.split_once("::").is_some_and(|(file, _)| {
+                    normalize_rel_path(file) == normalize_rel_path(&trace.file_path)
+                })
+            })
+        {
+            let trace_file = trace_file.into_expanded();
+            let mut files: BTreeMap<String, Vec<DynamicTestTrace>> = BTreeMap::new();
+            for trace in trace_file.tests {
+                files
+                    .entry(normalize_rel_path(&trace.file_path))
+                    .or_default()
+                    .push(trace);
+            }
+            let parts: Vec<Self> = files
+                .into_par_iter()
+                .map(|(_, tests)| {
+                    let mut part = Self::default();
+                    part.merge_expanded(tests, &trace_file.monitoring_backend);
+                    part
+                })
+                .collect();
+            let mut index = Self::default();
+            for part in parts {
+                index.by_nodeid.extend(part.by_nodeid);
+                index.by_base_nodeid.extend(part.by_base_nodeid);
+                index.by_test_file.extend(part.by_test_file);
+                index.file_durations_ms.extend(part.file_durations_ms);
+                index.trace_count += part.trace_count;
+            }
+            return index;
+        }
         let mut idx = Self::default();
         idx.merge(trace_file);
         idx
@@ -778,14 +815,17 @@ impl DynamicTraceIndex {
     }
 
     pub fn merge(&mut self, trace_file: DynamicTraceFile) {
-        let backend_verified = is_verified_pep669_audit_backend(&trace_file.monitoring_backend);
-        let symbols_verified = is_verified_symbol_backend(&trace_file.monitoring_backend);
-        let reflect_lines_verified =
-            is_verified_reflect_lines_backend(&trace_file.monitoring_backend);
-        let getattr_ctx_verified = is_verified_getattr_ctx_backend(&trace_file.monitoring_backend);
-        let cwd_abspath_verified = is_verified_cwd_abspath_backend(&trace_file.monitoring_backend);
         let trace_file = trace_file.into_expanded();
-        for mut t in trace_file.tests {
+        self.merge_expanded(trace_file.tests, &trace_file.monitoring_backend);
+    }
+
+    fn merge_expanded(&mut self, tests: Vec<DynamicTestTrace>, backend: &str) {
+        let backend_verified = is_verified_pep669_audit_backend(backend);
+        let symbols_verified = is_verified_symbol_backend(backend);
+        let reflect_lines_verified = is_verified_reflect_lines_backend(backend);
+        let getattr_ctx_verified = is_verified_getattr_ctx_backend(backend);
+        let cwd_abspath_verified = is_verified_cwd_abspath_backend(backend);
+        for mut t in tests {
             t.file_path = normalize_rel_path(&t.file_path);
             let base = base_nodeid(&t.nodeid);
             let has_gap_taint = t.taint_reasons.iter().any(|r| {
