@@ -121,6 +121,32 @@ and outcomes matched pytest-xdist, with 12,624 passes, 49 skips, and zero worker
 The CAS lookup measurement includes key preparation. Both wheels required session finalization
 and reused zero test results. [Issue #265](https://github.com/dariuszpanas/pyrn/issues/265)
 
+### Verified method scopes in Flask and django-ray
+
+!!! note "Unreleased"
+    Both builds use unreleased `main` at
+    [`3e8f3e4`](https://github.com/dariuszpanas/pyrn/tree/3e8f3e496b8723f066353c2354fbd6c20701384e).
+    The candidate also attributes escaped reflective lookups and filesystem objects to the
+    methods that ran. [Unreleased changes](changelog.md#unreleased)
+
+The x86-64 musl builds ran serially in WSL 2 with 16 active workers on 16 physical cores,
+using Verify strict mode with result caching and symbol tracing. Each cold run used fresh
+state. The Flask rows report the median of two cold/warm pairs per build in opposite build
+order. The django-ray rows report one pair per build in the full default lane at `d0719b0`.
+
+| Suite | Build | Cold elapsed | Warm elapsed | Warm family hits | Passing cases reused |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Flask `49943b5a` | Baseline | 1.200 s | 1.152 s | 17 | 28 |
+| Flask `49943b5a` | Method scopes | 1.026 s | 1.078 s | 17 | 28 |
+| django-ray `d0719b0` | Baseline | 39.959 s | 39.396 s | 0 | 0 |
+| django-ray `d0719b0` | Method scopes | 40.215 s | 39.766 s | 0 | 0 |
+
+All 494 Flask case IDs and all 12,673 django-ray case IDs matched pytest-xdist outcomes, with
+zero worker restarts. Both django-ray builds required session finalization. A separate
+diagnostic run isolated that guard and still found zero warm hits.
+[Method-scope investigation](https://github.com/dariuszpanas/pyrn/issues/267)
+· [Flagship cache reuse tracking](https://github.com/dariuszpanas/pyrn/issues/219)
+
 ## Other OSS suites on 16 physical cores
 
 Each invocation ran on its own on the same workstation with one hardware thread per physical core.

@@ -11,6 +11,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 - Skip checkout scoping for tainted Verify results and avoid empty-collection key work for
   files with an impure collection surface. [Issue #265](https://github.com/dariuszpanas/pyrn/issues/265)
+- Attribute escaped reflective lookups and filesystem objects to the functions that ran when
+  verified symbol traces and function scopes are available. [Issue #267](https://github.com/dariuszpanas/pyrn/issues/267)
 
 ### Fixed
 

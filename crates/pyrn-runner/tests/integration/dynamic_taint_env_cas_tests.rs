@@ -61,6 +61,123 @@ fn clean_env() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
+async fn class_import_does_not_execute_reflective_method_for_cache_eligibility() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
+        ])
+        .status()
+        .expect("check sys.monitoring support")
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let dependency = repo.join("dependency.py");
+    write_text(&dependency, "LABEL = 'ready'\n");
+    write_text(
+        &repo.join("lookup.py"),
+        r#"import os
+
+def sink(value):
+    return value
+
+class Lookup:
+    def __init__(self):
+        sink(os)
+
+    def constant(self):
+        return 7
+
+    @staticmethod
+    def retrieve(receiver, attribute):
+        return sink(getattr(receiver, attribute))
+"#,
+    );
+    write_text(
+        &repo.join("test_dependency.py"),
+        "from dependency import LABEL\nfrom lookup import Lookup\n\ndef test_dependency():\n    assert Lookup().constant() == 7\n    assert LABEL == 'ready'\n",
+    );
+    write_text(
+        &repo.join("test_reflect.py"),
+        "from lookup import Lookup\n\nclass Target:\n    value = 3\n\ndef test_reflect():\n    Lookup()\n    assert Lookup.retrieve(Target(), 'value') == 3\n",
+    );
+    write_text(
+        &repo.join("test_reflect_only.py"),
+        r#"from lookup import Lookup
+
+class Target:
+    value = 4
+
+def test_reflect_only():
+    assert Lookup.retrieve(Target(), "value") == 4
+"#,
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert!(cold.report.trace_symbols_verified);
+    assert_eq!(cold.report.passed, 3);
+    assert_eq!(cold.cache_seeded, 2);
+
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert_eq!(warm.report.tests_cached, 2);
+    for (nodeid, outcome) in [
+        ("test_dependency.py::test_dependency", TestOutcome::Cached),
+        ("test_reflect.py::test_reflect", TestOutcome::Passed),
+        (
+            "test_reflect_only.py::test_reflect_only",
+            TestOutcome::Cached,
+        ),
+    ] {
+        assert!(
+            warm.report
+                .results
+                .iter()
+                .any(|row| row.nodeid == nodeid && row.outcome == outcome),
+            "{nodeid} should report {outcome:?}: {:?}",
+            warm.report.results
+        );
+    }
+
+    write_text(&dependency, "LABEL = 'changed'\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after imported dependency changed");
+    assert_eq!(changed.report.tests_cached, 1);
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "test_dependency.py::test_dependency" && row.outcome == TestOutcome::Failed
+    }));
+}
+
+#[tokio::test]
 async fn previously_tainted_checkout_key_is_rebuilt_and_tracks_dependency_edits() {
     let Some(python) = test_python() else {
         return;
