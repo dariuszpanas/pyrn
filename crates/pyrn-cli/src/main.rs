@@ -42,6 +42,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+// The x86-64 musl release spends substantial time in concurrent allocations during analysis.
+#[cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pyrn",

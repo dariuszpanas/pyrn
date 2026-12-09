@@ -81,6 +81,27 @@ The suite required session finalization for both pyrn builds. The wheel spent 13
 and 14.282 s warm in dependency parsing. The source build spent 0.201 s and 0.206 s in that
 phase. The comparison varies both revision and build target. [Linux wheel investigation](https://github.com/dariuszpanas/pyrn/issues/260)
 
+### django-ray with the x86-64 musl allocator fix
+
+!!! note "Unreleased"
+    The allocator fix is for the next release. Both wheels were built from the same `main` revision,
+    `4bc2438`, with mimalloc added to one build. [Unreleased changes](changelog.md#unreleased)
+
+On the same 16 physical cores, both installed wheels produced the same impact plan for a change to
+`src/django_ray/runner/ray_job.py`. The median of two serial runs per build went from 19.90 s to
+0.80 s. The builds ran in opposite order for the two pairs. [Linux wheel investigation](https://github.com/dariuszpanas/pyrn/issues/260)
+
+The full default lane ran serially under the same WSL 2 and pytest settings described above.
+Each run used all 16 workers and matched the 12,673 case outcomes from pytest-xdist. Both
+builds used Verify strict mode with result caching and symbol tracing.
+
+| x86-64 musl wheel | Cold elapsed | Warm elapsed | Warm result hits |
+| --- | ---: | ---: | ---: |
+| Baseline | 74.179 s | 71.820 s | 0 |
+| With mimalloc | 43.986 s | 43.829 s | 0 |
+
+The suite required session finalization with either wheel.
+
 ## Other OSS suites on 16 physical cores
 
 Each invocation ran on its own on the same workstation with one hardware thread per physical core.
