@@ -2812,15 +2812,15 @@ def test_2_second_only(fx2):
         &format!(
             concat!(
                 "import pytest, subprocess, sys\n",
-                "_CMD = [sys.executable, '-c', \"import pathlib, sys; sys.exit(0 if pathlib.Path('{gate}').read_text() == 'ok' else 1)\"]\n",
+                "_CODE = \"import pathlib, sys; sys.exit(0 if pathlib.Path('{gate}').read_text() == 'ok' else 1)\"\n",
                 "@pytest.fixture(scope='session')\n",
                 "def sess_yield_subproc():\n",
                 "    yield 'ready'\n",
-                "    subprocess.run(_CMD, check=True)\n",
+                "    subprocess.run([sys.executable, '-c', _CODE], check=True)\n",
                 "@pytest.fixture(scope='module')\n",
                 "def mod_yield_subproc():\n",
                 "    yield 'ready'\n",
-                "    subprocess.run(_CMD, check=True)\n",
+                "    subprocess.run([sys.executable, '-c', _CODE], check=True)\n",
                 "@pytest.fixture(scope='session')\n",
                 "def sess_clean_yield():\n",
                 "    yield 'clean'\n",

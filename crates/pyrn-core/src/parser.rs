@@ -6938,6 +6938,21 @@ fn is_checkout_location_name(name: &str) -> bool {
     )
 }
 
+// Interpreter fingerprints deliberately normalize installation paths.
+const INTERPRETER_LOCATION_TAINT: &str = "call:reflect.interpreter_location";
+
+fn is_interpreter_location_attr(attr: &str) -> bool {
+    matches!(
+        attr,
+        "prefix"
+            | "exec_prefix"
+            | "base_prefix"
+            | "base_exec_prefix"
+            | "executable"
+            | "_base_executable"
+    )
+}
+
 fn is_checkout_location_attr(attr: &str) -> bool {
     is_checkout_location_name(attr)
         || matches!(
@@ -8128,6 +8143,12 @@ impl ExtractCtx<'_> {
                         ) && orig == "*")
                     {
                         push_checkout_loc_tag(taints);
+                    }
+                    if imp.level == 0
+                        && imp.module.as_deref() == Some("sys")
+                        && (orig == "*" || is_interpreter_location_attr(orig))
+                    {
+                        self.push_taint_unique(taints, INTERPRETER_LOCATION_TAINT.to_owned());
                     }
                     if orig == "reverse" || orig == "reverse_lazy" {
                         let bound = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
@@ -10437,6 +10458,12 @@ impl ExtractCtx<'_> {
                 if is_checkout_location_attr(a.attr.as_str()) {
                     push_checkout_loc_tag(taints);
                 }
+                if is_interpreter_location_attr(a.attr.as_str())
+                    && dotted_expr_name(&a.value)
+                        .is_some_and(|base| self.expr_bases_include_sys(&base))
+                {
+                    self.push_taint_unique(taints, INTERPRETER_LOCATION_TAINT.to_owned());
+                }
                 if a.attr.as_str() == "__doc__" || is_source_reader_name(a.attr.as_str()) {
                     self.uses_source_introspection = true;
                 }
@@ -10727,6 +10754,10 @@ impl ExtractCtx<'_> {
         include_builtins: bool,
         taints: &mut Vec<String>,
     ) -> bool {
+        if mod_name == "sys" || mod_name.ends_with(".sys") {
+            self.push_taint_unique(taints, INTERPRETER_LOCATION_TAINT.to_owned());
+            return true;
+        }
         if is_unaudited_process_or_ffi_module(mod_name)
             || (include_builtins && mod_name == "builtins")
         {
@@ -10904,6 +10935,11 @@ impl ExtractCtx<'_> {
                             }
                             if mod_eff == "os" {
                                 self.record_bare_os_or_path_escape();
+                            } else if mod_eff == "sys" {
+                                self.push_taint_unique(
+                                    taints,
+                                    INTERPRETER_LOCATION_TAINT.to_owned(),
+                                );
                             }
                             if is_escapable_process_or_ffi_module(&cand)
                                 || is_direct_unaudited_process_callee(&cand)
@@ -13911,6 +13947,13 @@ impl ExtractCtx<'_> {
         if is_checkout_location_attr(attr_name) {
             push_checkout_loc_tag(taints);
         }
+        if is_interpreter_location_attr(attr_name)
+            && cand_bases
+                .iter()
+                .any(|base| base == "sys" || base.ends_with(".sys"))
+        {
+            self.push_taint_unique(taints, INTERPRETER_LOCATION_TAINT.to_owned());
+        }
         if attr_name == "__doc__" || is_source_reader_name(attr_name) {
             self.uses_source_introspection = true;
         }
@@ -14243,6 +14286,13 @@ impl ExtractCtx<'_> {
                             self.dynamic_import_reasons
                                 .insert(format!("eval_annotations:{other}"));
                             self.push_taint_unique(taints, "call:reflect.eval".to_owned());
+                        }
+                        other
+                            if other
+                                .strip_prefix("sys.")
+                                .is_some_and(is_interpreter_location_attr) =>
+                        {
+                            self.push_taint_unique(taints, INTERPRETER_LOCATION_TAINT.to_owned());
                         }
                         _ => {}
                     }

@@ -4,7 +4,10 @@
 use pyrn_runner::env_fp::{
     compute_interpreter_env_fingerprint, compute_interpreter_env_fingerprint_with_cache_dir,
 };
-use pyrn_runner::{ConfidenceTier, RunConfig, SlotRole, UnifiedRunOptions, execute_unified_run};
+use pyrn_runner::{
+    ConfidenceTier, ENV_REMOVE_SENTINEL, RunConfig, SlotRole, UnifiedRunOptions,
+    execute_unified_run, execute_unified_run_with_env,
+};
 use std::collections::BTreeMap;
 use std::fs::{self, File, FileTimes};
 use std::io::Write;
@@ -604,6 +607,110 @@ fn missing_stdlib_with_unrunnable_interpreter_still_fails_closed() {
         .is_none(),
         "venv with missing stdlib and unprobeable interpreter must fail closed"
     );
+}
+
+#[tokio::test]
+async fn interpreter_path_change_reruns_dependent_tests_and_preserves_portable_hits() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let check = std::process::Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not (hasattr(sys, 'monitoring') and sys.prefix != sys.base_prefix))",
+        ])
+        .status()
+        .expect("check test interpreter");
+    if !check.success() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let second_env = tmp.path().join("second_env");
+    let copy = std::process::Command::new(&python)
+        .args([
+            "-c",
+            r#"import json, shutil, sys
+shutil.copytree(sys.prefix, sys.argv[1], symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
+print(json.dumps(sys.prefix))"#,
+        ])
+        .arg(&second_env)
+        .output()
+        .expect("copy active virtual environment");
+    assert!(
+        copy.status.success(),
+        "copy active virtual environment: {}",
+        String::from_utf8_lossy(&copy.stderr),
+    );
+    let original_prefix: String = serde_json::from_slice(&copy.stdout).expect("original prefix");
+    let prefix_literal = serde_json::to_string(&original_prefix).unwrap();
+    let other_python = second_env.join(if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    });
+
+    write_file(
+        &repo.join("test_prefix.py"),
+        format!("import sys\n\ndef test_prefix():\n    assert sys.prefix == {prefix_literal}\n")
+            .as_bytes(),
+    );
+    let dependency = repo.join("dependency.py");
+    write_file(&dependency, b"VALUE = 42\n");
+    write_file(
+        &repo.join("test_portable.py"),
+        b"from dependency import VALUE\n\ndef test_portable():\n    assert VALUE == 42\n",
+    );
+
+    let env = BTreeMap::from([
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+        ("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTEST_ADDOPTS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+    ]);
+    let make_opts = |python_exe| UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe,
+            cache_dir: Some(tmp.path().join("state")),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let original = make_opts(python);
+    let cold = execute_unified_run_with_env(&original, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+    let warm = execute_unified_run_with_env(&original, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(warm.report.tests_cached, 1, "{:?}", warm.report.results);
+
+    let relocated = make_opts(other_python.to_string_lossy().into_owned());
+    let changed = execute_unified_run_with_env(&relocated, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+    assert_eq!(changed.report.results.len(), 2);
+    assert_eq!(
+        changed.report.tests_cached, 1,
+        "{:?}",
+        changed.report.results
+    );
+
+    write_file(&dependency, b"VALUE = -1\n");
+    let edited = execute_unified_run_with_env(&relocated, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(edited.report.tests_cached, 0);
+    assert_eq!(edited.report.failed, 2, "{:?}", edited.report.results);
 }
 
 #[tokio::test]
