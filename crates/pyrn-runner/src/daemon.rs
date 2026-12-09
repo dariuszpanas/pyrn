@@ -2134,7 +2134,9 @@ async fn execute_daemon_run_locked(
         }
     }
 
-    let (queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters_priority_empty_and_conftests(
+    let worker_groups =
+        crate::worker_groups::collect_worker_groups(&rt.canon_root, &files, &conftest_pythonpath);
+    let (queue, _, _) = AffinityWorkQueue::build_with_worker_groups(
         &files,
         &rt.history,
         rt.base_lanes.len(),
@@ -2144,6 +2146,7 @@ async fn execute_daemon_run_locked(
         priority_files.as_ref(),
         None,
         file_conftest_scopes,
+        &worker_groups,
     );
 
     if queue.remaining() == 0 {

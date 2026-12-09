@@ -147,6 +147,142 @@ async fn local_path_alias_allows_sibling_test_reuse_until_dependency_changes() {
 }
 
 #[tokio::test]
+async fn imported_worker_group_preserves_fixture_order_and_invalidates_cached_dependencies() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
+        ])
+        .status()
+        .expect("check sys.monitoring support")
+        .success()
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = ['tests']\nmarkers = ['xdist_group(name): worker affinity']\n",
+    );
+    write_text(&repo.join("tests/__init__.py"), "");
+    write_text(
+        &repo.join("tests/marks.py"),
+        "import pytest\nworkdir_lock = pytest.mark.xdist_group('workdir_lock')\n",
+    );
+    for name in ["alpha", "beta"] {
+        let decorator = if name == "alpha" {
+            "@workdir_lock"
+        } else {
+            "@workdir_lock()"
+        };
+        write_text(
+            &repo.join(format!("tests/test_{name}.py")),
+            &format!(
+                r#"from pathlib import Path
+from time import sleep
+
+import pytest
+from tests.marks import workdir_lock
+
+@pytest.fixture(scope='module')
+def workspace():
+    path = Path('workspace.lock')
+    with path.open('x', encoding='utf-8') as stream:
+        stream.write('ready')
+    try:
+        sleep(0.2)
+        yield path
+    finally:
+        path.unlink()
+
+{decorator}
+def test_owns_workspace(workspace):
+    assert workspace.read_text(encoding='utf-8') == 'ready'
+"#
+            ),
+        );
+    }
+    let dependency = repo.join("tests/dependency.py");
+    write_text(&dependency, "LABEL = 'ready'\n");
+    write_text(
+        &repo.join("tests/test_label.py"),
+        r#"import pytest
+from tests.dependency import LABEL
+from tests.marks import workdir_lock as in_workspace
+
+@pytest.mark.parametrize('label', [pytest.param('ready', marks=in_workspace)])
+def test_label(label):
+    assert LABEL == label
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert 2 + 2 == 4\n",
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            workers: Some(2),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    let grouped: Vec<_> = cold
+        .report
+        .results
+        .iter()
+        .filter(|row| !row.nodeid.starts_with("tests/test_independent.py::"))
+        .collect();
+    assert_eq!(grouped.len(), 3);
+    assert!(
+        grouped
+            .iter()
+            .all(|row| row.worker_id == grouped[0].worker_id)
+    );
+    assert!(cold.report.results.iter().any(|row| {
+        row.nodeid.starts_with("tests/test_independent.py::")
+            && row.worker_id != grouped[0].worker_id
+    }));
+
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert_eq!(warm.report.exit_code, 0, "{:?}", warm.report.results);
+    assert!(
+        warm.report.results.iter().any(|row| {
+            row.nodeid.ends_with("::test_label") && row.outcome == TestOutcome::Cached
+        })
+    );
+
+    write_text(&dependency, "LABEL = 'changed'\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after dependency edit");
+    assert_eq!(changed.report.exit_code, 1, "{:?}", changed.report.results);
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_label.py::test_label[ready]" && row.outcome == TestOutcome::Failed
+    }));
+}
+
+#[tokio::test]
 async fn changing_an_installed_devtools_fixture_dependency_forces_a_rerun() {
     let Some(python) = test_python() else {
         return;

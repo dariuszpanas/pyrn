@@ -285,6 +285,27 @@ outcomes matched after accounting for cached passing cases.
 The fixed binary's separate run with the standard plugins still required session finalization
 and recorded zero warm hits.
 
+### FastAPI with pytest worker groups
+
+!!! note "Unreleased"
+    Pytest worker-group scheduling is an unreleased change.
+    [Unreleased changes](changelog.md#unreleased)
+
+One cold and warm pair per release build ran serially on native Windows with CPython 3.12.15
+and pytest 9.1.1. Each run used 16 workers on 16 physical cores, the standard pytest plugins,
+and Verify strict mode with result caching and symbol tracing. Both pairs matched 5,222 case
+outcomes on FastAPI at `0124309e`. [FastAPI worker group declaration](https://github.com/fastapi/fastapi/blob/0124309edd2a59c8413716739e267c4f4e6e2d14/tests/utils.py#L23)
+
+| Build | Cold elapsed | Warm elapsed | Workers used by the shared-directory group, cold / warm | Warm result hits |
+| --- | ---: | ---: | ---: | ---: |
+| Main at `521a49b` | 25.113 s | 23.214 s | 4 / 5 | 0 |
+| With pytest worker groups | 24.696 s | 22.942 s | 1 / 1 | 0 |
+
+The group covered 27 cases across 10 files. All 16 workers did work in each run. A separate repeat
+hit telemetry subprocess timeouts and worker restarts. The standard plugins required session
+finalization in both successful pairs. [Worker group issue](https://github.com/dariuszpanas/pyrn/issues/257)
+· [Native telemetry timeouts](https://github.com/dariuszpanas/pyrn/issues/259)
+
 ### Rich with a checkout-local cache
 
 A separate comparison ran the same 981 Rich cases at `3a109ccd` with four workers, pytest

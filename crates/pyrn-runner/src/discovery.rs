@@ -7555,8 +7555,7 @@ fn resolve_module_file_with_cache(
     None
 }
 
-#[allow(dead_code)]
-fn resolve_module_file_in_repo(
+pub(crate) fn resolve_module_file_in_repo(
     root_canon: &Path,
     current_file: &Path,
     dots: usize,
