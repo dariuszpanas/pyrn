@@ -14,6 +14,27 @@ mod self_update_tests;
 mod self_update_unix_tests;
 mod trace_action_tests;
 
+pub(crate) fn run_output_retry_busy(
+    cmd: &mut std::process::Command,
+    context: &str,
+) -> std::process::Output {
+    const ATTEMPTS: usize = 20;
+    for attempt in 1..=ATTEMPTS {
+        match cmd.output() {
+            Ok(output) => return output,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < ATTEMPTS =>
+            {
+                // A parallel test can fork while a fixture executable is open for writing.
+                // The inherited descriptor stays open until that child calls exec.
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => panic!("{context}: {err}"),
+        }
+    }
+    unreachable!("the last attempt returns or fails the test")
+}
+
 pub(crate) fn sha256_file_hex(path: &std::path::Path) -> String {
     use std::fmt::Write as _;
     use std::io::Read as _;

@@ -10,6 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use crate::run_output_retry_busy;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -344,21 +346,6 @@ fn assert_is_venv_python(candidate: &Path, venv: &Path) {
         name.starts_with("python"),
         "expected python executable name, got: {name}"
     );
-}
-
-fn run_output_retry_busy(cmd: &mut Command, context: &str) -> Output {
-    for attempt in 0..20 {
-        match cmd.output() {
-            Ok(out) => return out,
-            Err(err)
-                if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt + 1 < 20 =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(err) => panic!("{context}: {err}"),
-        }
-    }
-    unreachable!()
 }
 
 #[test]

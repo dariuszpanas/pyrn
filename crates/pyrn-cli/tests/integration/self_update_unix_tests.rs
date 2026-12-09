@@ -7,8 +7,8 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::thread;
-use std::time::Duration;
+
+use crate::run_output_retry_busy;
 
 const SUCCESS_MSG: &str = "Updated standalone pyrn installation via verified release installer.";
 const EXPECTED_URL: &str = "https://dariuszpanas.github.io/pyrn/install.sh";
@@ -19,20 +19,6 @@ fn workspace_root() -> PathBuf {
         .and_then(Path::parent)
         .expect("workspace root")
         .to_path_buf()
-}
-
-fn run_output_retry_busy(cmd: &mut Command, context: &str) -> Output {
-    for attempt in 0..10 {
-        match cmd.output() {
-            Ok(out) => return out,
-            Err(err) if err.raw_os_error() == Some(26) && attempt < 9 => {
-                // ETXTBSY can transiently occur on Linux immediately after copying an executable.
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => panic!("{context}: {err}"),
-        }
-    }
-    unreachable!("loop either returns or panics on last attempt")
 }
 
 fn write_executable_script(path: &Path, body: &str) {
