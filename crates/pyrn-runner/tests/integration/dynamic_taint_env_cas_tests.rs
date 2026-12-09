@@ -61,6 +61,76 @@ fn clean_env() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
+async fn previously_tainted_checkout_key_is_rebuilt_and_tracks_dependency_edits() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
+        ])
+        .status()
+        .expect("check sys.monitoring support")
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let dependency = repo.join("dependency.py");
+    write_text(&dependency, "LABEL = eval(\"'ready'\")\n");
+    write_text(
+        &repo.join("test_dependency.py"),
+        "from dependency import LABEL\n\ndef test_dependency():\n    assert 'test_dependency.py' in __file__\n    assert LABEL == 'ready'\n",
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let tainted = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("tainted run");
+    assert_eq!(tainted.report.passed, 1);
+    assert_eq!(tainted.report.tests_tainted, 1);
+    assert_eq!(tainted.cache_seeded, 0);
+
+    write_text(&dependency, "LABEL = 'ready'\n");
+    let clean = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after removing taint");
+    assert_eq!(clean.report.passed, 1);
+    assert_eq!(clean.cache_seeded, 1);
+
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert_eq!(warm.report.tests_cached, 1);
+
+    write_text(&dependency, "LABEL = 'changed'\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after dependency edit");
+    assert_eq!(changed.report.tests_cached, 0);
+    assert_eq!(changed.report.failed, 1);
+}
+
+#[tokio::test]
 async fn local_path_alias_allows_sibling_test_reuse_until_dependency_changes() {
     let Some(python) = test_python() else {
         return;

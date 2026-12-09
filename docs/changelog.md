@@ -7,6 +7,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Changed
+
+- Skip checkout scoping for tainted Verify results and avoid empty-collection key work for
+  files with an impure collection surface. [Issue #265](https://github.com/dariuszpanas/pyrn/issues/265)
+
 ### Fixed
 
 - Keep unrelated Verify cache results reusable when a test restores pytest's stock logging

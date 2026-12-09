@@ -102,6 +102,25 @@ builds used Verify strict mode with result caching and symbol tracing.
 
 The suite required session finalization with either wheel.
 
+### django-ray cache key preparation
+
+!!! note "Unreleased"
+    The two installed x86-64 musl wheels use the source tree at `35b3f30`, with the cache key
+    optimization applied to one wheel. [Unreleased changes](changelog.md#unreleased)
+
+The full default lane at django-ray `d0719b0` used the same WSL 2 environment and Verify strict
+configuration. Two cold/warm pairs per wheel ran serially, alternating which wheel went first.
+Each invocation used 16 active workers with one hardware thread per core. All 12,673 case IDs
+and outcomes matched pytest-xdist, with 12,624 passes, 49 skips, and zero worker restarts.
+
+| Installed wheel | Median cold elapsed | Median warm elapsed | Median cold CAS lookup | Median warm CAS lookup |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 44.87 s | 42.66 s | 3.13 s | 2.48 s |
+| Skip unused keys | 42.18 s | 41.04 s | 0.41 s | 0.38 s |
+
+The CAS lookup measurement includes key preparation. Both wheels required session finalization
+and reused zero test results. [Issue #265](https://github.com/dariuszpanas/pyrn/issues/265)
+
 ## Other OSS suites on 16 physical cores
 
 Each invocation ran on its own on the same workstation with one hardware thread per physical core.
