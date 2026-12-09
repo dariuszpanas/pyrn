@@ -12,11 +12,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ConftestPolicy, PyrnConfig, UnknownPathPolicy};
-use crate::dynamic::{DynamicTraceIndex, base_nodeid};
+use crate::dynamic::{AggregatedDynamicDeps, DynamicTraceIndex, base_nodeid};
 use crate::parser::{
     ChangedSymbols, DB_FIXTURES, DYN_MASK_AUDITED_IO, DYN_MASK_CONTENT_IO, DYN_MASK_EXEC,
-    DYN_MASK_EXISTENCE_IO, DYN_MASK_IMPORT, DYN_MASK_PARSE_FALLBACK, ParsedPyFile, SymbolKind,
-    TestNode, is_reflect_taint_reason, parse_python_file,
+    DYN_MASK_EXISTENCE_IO, DYN_MASK_IMPORT, DYN_MASK_PARSE_FALLBACK, GuardedReflectiveReexport,
+    ParsedPyFile, SymbolKind, TestNode, is_reflect_taint_reason, parse_python_file,
 };
 use crate::receipt::ConfidenceTier;
 use crate::tree::{
@@ -1086,6 +1086,26 @@ fn qual_matches_executed(entry: &str, executed_quals: &HashSet<&str>) -> bool {
 
 fn top_sym_of_qual(qual: &str) -> &str {
     qual.split('.').next().unwrap_or("")
+}
+
+fn module_reflective_escape_in_trace(
+    file: &ParsedPyFile,
+    trace: Option<&AggregatedDynamicDeps>,
+) -> bool {
+    file.module_escaped_dyn_reflect
+        || file
+            .guarded_reflective_reexports
+            .iter()
+            .any(|(&line, reexport)| {
+                trace.is_none_or(|d| {
+                    !d.verified_reexport_bindings
+                        .contains(&reexport.witness(&file.rel_path, line))
+                        || d.executed_symbols.contains(&format!(
+                            "{}::{}",
+                            reexport.provider_file, reexport.assignment.member
+                        ))
+                })
+            })
 }
 
 fn executed_symbol_has_escape(
@@ -4195,11 +4215,12 @@ impl DependencyGraph {
                         file_reaches_mod_bare_os_escape[idx] = true;
                         q_mod_bare_os.push_back(idx as u32);
                     }
-                    if p.module_escaped_dyn_reflect || !p.symbol_escaped_dyn_reflect.is_empty() {
+                    if p.has_module_reflective_escape() || !p.symbol_escaped_dyn_reflect.is_empty()
+                    {
                         file_reaches_escaped_dyn_reflect[idx] = true;
                         q_esc_dyn.push_back(idx as u32);
                     }
-                    if p.module_escaped_dyn_reflect {
+                    if p.has_module_reflective_escape() {
                         file_reaches_mod_escaped_dyn_reflect[idx] = true;
                         q_mod_esc_dyn.push_back(idx as u32);
                     }
@@ -4749,13 +4770,15 @@ impl DependencyGraph {
                     };
                     if reaches_bare_os {
                         let esc_hit = if prune_static_reflect && let Some(d) = dyn_base {
-                            py_files_ref
-                                .get(&test.file_path)
-                                .is_some_and(|p| p.module_escaped_dyn_reflect)
+                            let binding_trace =
+                                (has_verified_reflect_lines && !deferred_teardown).then_some(d);
+                            let module_escape =
+                                |p| module_reflective_escape_in_trace(p, binding_trace);
+                            py_files_ref.get(&test.file_path).is_some_and(module_escape)
                                 || d.executed_py_files.iter().any(|py_dep| {
                                     py_files_ref
                                         .get(&normalize_rel_path(py_dep))
-                                        .is_some_and(|p| p.module_escaped_dyn_reflect)
+                                        .is_some_and(module_escape)
                                 })
                                 || d.executed_symbols.iter().any(|sym_entry| {
                                     let Some((raw_rel, qualname)) = sym_entry.split_once("::")
@@ -4764,12 +4787,13 @@ impl DependencyGraph {
                                     };
                                     let norm = normalize_rel_path(raw_rel);
                                     py_files_ref.get(&norm).is_some_and(|p| {
-                                        let use_function_scopes = !p.top_level_escaped_dyn_reflect
+                                        let use_function_scopes = !p
+                                            .has_top_level_reflective_escape()
                                             && (norm == test.file_path
                                                 || !tests_by_file_ref.contains_key(&norm));
                                         executed_symbol_has_escape(
                                             qualname,
-                                            p.module_escaped_dyn_reflect,
+                                            module_escape(p),
                                             &p.symbol_escaped_dyn_reflect,
                                             use_function_scopes
                                                 .then_some(&p.fn_escaped_dyn_reflect),
@@ -4879,6 +4903,12 @@ impl DependencyGraph {
                 out.insert(
                     format!("\0prefix:{rel}::{sym}"),
                     lines.iter().map(|&line| (line, line)).collect(),
+                );
+            }
+            for (&line, reexport) in &py.guarded_reflective_reexports {
+                out.insert(
+                    format!("\0reexport:{}", reexport.witness(rel, line)),
+                    vec![(line, line)],
                 );
             }
         }
@@ -8466,22 +8496,22 @@ impl DependencyGraph {
                     let e_ran = mod_esc_dyn
                         || executed_py.iter().any(|rel| {
                             self.py_files.get(rel).is_some_and(|p| {
-                                if p.top_level_escaped_dyn_reflect
+                                if p.has_top_level_reflective_escape()
                                     || !p.fn_escaped_dyn_reflect.is_empty()
                                 {
-                                    p.top_level_escaped_dyn_reflect
+                                    p.has_top_level_reflective_escape()
                                 } else {
-                                    p.module_escaped_dyn_reflect
+                                    p.has_module_reflective_escape()
                                 }
                             })
                         })
                         || executed_syms_by_file.iter().any(|(rel, qns)| {
                             self.py_files.get(rel).is_some_and(|p| {
-                                let use_fn_esc = (p.top_level_escaped_dyn_reflect
+                                let use_fn_esc = (p.has_top_level_reflective_escape()
                                     || !p.fn_escaped_dyn_reflect.is_empty())
                                     && (rel == tf_name || !self.tests_by_file.contains_key(rel));
                                 if use_fn_esc {
-                                    p.top_level_escaped_dyn_reflect
+                                    p.has_top_level_reflective_escape()
                                         || p.fn_escaped_dyn_reflect
                                             .iter()
                                             .any(|q| qual_matches_executed(q, qns))
@@ -8489,7 +8519,7 @@ impl DependencyGraph {
                                     qns.iter().any(|qn| {
                                         let top = top_sym_of_qual(qn);
                                         if top.is_empty() || top.starts_with('<') {
-                                            p.module_escaped_dyn_reflect
+                                            p.has_module_reflective_escape()
                                         } else {
                                             p.symbol_escaped_dyn_reflect.contains(top)
                                         }
@@ -8506,7 +8536,7 @@ impl DependencyGraph {
                     let e_ran = mod_esc_dyn
                         || executed_py.iter().any(|rel| {
                             self.py_files.get(rel).is_some_and(|p| {
-                                p.module_escaped_dyn_reflect
+                                p.has_module_reflective_escape()
                                     || !p.symbol_escaped_dyn_reflect.is_empty()
                             })
                         });
@@ -8750,7 +8780,7 @@ impl DependencyGraph {
                 let any_eager_esc_dyn = node_py.iter().enumerate().any(|(nid, po)| {
                     po.is_some_and(|p| {
                         (eager_import_all[nid]
-                            && (p.module_escaped_dyn_reflect
+                            && (p.has_module_reflective_escape()
                                 || !p.symbol_escaped_dyn_reflect.is_empty()))
                             || eager_import_syms.get(&(nid as u32)).is_some_and(|es| {
                                 p.symbol_escaped_dyn_reflect.iter().any(|s| es.contains(s))
@@ -10171,11 +10201,12 @@ fn propagate_cross_module_reflective_returning(
     type CallerHit = (String, Option<String>, u32, u32);
     type CallerHitsList = Vec<(String, Vec<CallerHit>)>;
     type GatedHitsList = Vec<(String, Vec<Option<String>>)>;
+    type GuardedHitsList = Vec<(String, BTreeMap<u32, GuardedReflectiveReexport>)>;
     type NamedReexportMap = HashMap<String, Vec<(usize, Vec<String>)>>;
     type DottedReexportRule = (String, String, usize, Vec<String>);
 
     let num_files = py_files.len();
-    let (caller_hits, gated_hits): (CallerHitsList, GatedHitsList) = {
+    let (caller_hits, gated_hits, guarded_hits): (CallerHitsList, GatedHitsList, GuardedHitsList) = {
         let rels: Vec<&str> = py_files.keys().map(String::as_str).collect();
         let files_vec: Vec<&ParsedPyFile> = py_files.values().collect();
         let rel_to_id: HashMap<&str, usize> =
@@ -10759,8 +10790,60 @@ fn propagate_cross_module_reflective_returning(
         }
 
         let any_bare_os_in_repo = files_vec.iter().any(|p| p.has_bare_os_escape);
+        let guarded_reexport = |fid: usize, line: u32, callee: &str| {
+            let assignment = files_vec[fid].module_attribute_bindings.get(&line)?;
+            let idx = &indices[fid];
+            let receiver = assignment.module.as_str();
+            let provider = match (idx.whole_top.get(receiver), idx.from_top.get(receiver)) {
+                (Some(whole), None) => {
+                    let [(bound, targets)] = whole.as_slice() else {
+                        return None;
+                    };
+                    let [provider] = targets.as_slice() else {
+                        return None;
+                    };
+                    if bound != receiver {
+                        return None;
+                    }
+                    *provider
+                }
+                (None, Some(from)) => {
+                    let [edge] = from.as_slice() else {
+                        return None;
+                    };
+                    let [provider] = edge.sub_fids.as_slice() else {
+                        return None;
+                    };
+                    *provider
+                }
+                _ => return None,
+            };
+            // The worker can attest a local function's exact code identity. A
+            // forwarded return or an unresolved external callable has no such
+            // runtime identity in this plan.
+            if !files_vec[provider]
+                .reflective_returning_symbols
+                .contains(&assignment.member)
+            {
+                return None;
+            }
+            let provider_file = rels[provider].to_owned();
+            let provider_module = path_to_module.get(&provider_file)?.clone();
+            if callee != format!("{receiver}.{}", assignment.member)
+                && callee != format!("{provider_module}.{}", assignment.member)
+            {
+                return None;
+            }
+            Some(GuardedReflectiveReexport {
+                assignment: assignment.clone(),
+                owner_module: path_to_module.get(rels[fid])?.clone(),
+                provider_file,
+                provider_module,
+            })
+        };
         let mut caller_hits: Vec<(String, Vec<CallerHit>)> = Vec::new();
         let mut gated_hits: Vec<(String, Vec<Option<String>>)> = Vec::new();
+        let mut guarded_hits = Vec::new();
         let mut file_callee_cache: HashMap<&str, bool> = HashMap::new();
         for (fid, (&rel, &p)) in rels.iter().zip(files_vec.iter()).enumerate() {
             if p.invoked_return_callees.is_empty() {
@@ -10769,6 +10852,7 @@ fn propagate_cross_module_reflective_returning(
             file_callee_cache.clear();
             let mut hits = Vec::new();
             let mut ghits = Vec::new();
+            let mut guards = BTreeMap::new();
             for (callee, sym, sline, eline, requires_bare_os) in &p.invoked_return_callees {
                 if *requires_bare_os && !any_bare_os_in_repo {
                     continue;
@@ -10785,7 +10869,14 @@ fn propagate_cross_module_reflective_returning(
                 });
                 if matched {
                     if *requires_bare_os && !p.has_bare_os_escape {
-                        ghits.push(sym.clone());
+                        if sym.is_none()
+                            && sline == eline
+                            && let Some(guard) = guarded_reexport(fid, *sline, callee)
+                        {
+                            guards.insert(*sline, guard);
+                        } else {
+                            ghits.push(sym.clone());
+                        }
                     } else {
                         hits.push((callee.clone(), sym.clone(), *sline, *eline));
                     }
@@ -10797,8 +10888,11 @@ fn propagate_cross_module_reflective_returning(
             if !ghits.is_empty() {
                 gated_hits.push((rel.to_owned(), ghits));
             }
+            if !guards.is_empty() {
+                guarded_hits.push((rel.to_owned(), guards));
+            }
         }
-        (caller_hits, gated_hits)
+        (caller_hits, gated_hits, guarded_hits)
     };
     for (rel, syms) in gated_hits {
         if let Some(p) = py_files.get_mut(&rel) {
@@ -10811,6 +10905,11 @@ fn propagate_cross_module_reflective_returning(
                     p.module_escaped_dyn_reflect = true;
                 }
             }
+        }
+    }
+    for (rel, guards) in guarded_hits {
+        if let Some(p) = py_files.get_mut(&rel) {
+            p.guarded_reflective_reexports = guards;
         }
     }
 

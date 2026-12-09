@@ -3374,6 +3374,7 @@ fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, report: &RunReport) 
         if normalize_rel_path(&prev.file_path) != normalize_rel_path(&tr.file_path)
             || prev.executed_py_files != tr.executed_py_files
             || prev.executed_symbols != tr.executed_symbols
+            || prev.verified_reexport_bindings != tr.verified_reexport_bindings
             || prev.read_assets != tr.read_assets
             || prev.listed_dirs != tr.listed_dirs
             || prev.env_vars_read != tr.env_vars_read
@@ -4516,6 +4517,8 @@ fn merge_traces_union_non_destructive(
             prev.duration_ms = tr.duration_ms;
             prev.executed_py_files = merged_py;
             prev.executed_symbols = merged_syms;
+            prev.verified_reexport_bindings
+                .retain(|binding| tr.verified_reexport_bindings.contains(binding));
             prev.read_assets = sorted_vec_union(&prev.read_assets, &tr.read_assets);
             prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &tr.listed_dirs);
             for k in &tr.env_vars_read {
@@ -6150,6 +6153,10 @@ mod cas_config_tests {
             fixtures: vec!["fx_b".to_owned(), "fx_a".to_owned()],
             markers: vec!["slow".to_owned()],
             taint_reasons: vec!["dynamic:t1".to_owned()],
+            verified_reexport_bindings: BTreeSet::from([
+                "shared".to_owned(),
+                "previous".to_owned(),
+            ]),
         };
         let sibling_only = DynamicTestTrace {
             nodeid: "tests/test_other_branch.py::test_keep".to_owned(),
@@ -6191,6 +6198,10 @@ mod cas_config_tests {
             fixtures: vec!["fx_a".to_owned(), "fx_c".to_owned()],
             markers: vec!["unit".to_owned()],
             taint_reasons: vec!["dynamic:t2".to_owned()],
+            verified_reexport_bindings: BTreeSet::from([
+                "shared".to_owned(),
+                "incoming".to_owned(),
+            ]),
         };
 
         let merged = merge_traces_union_non_destructive(Some(base), &[inc_trace]);
@@ -6200,6 +6211,10 @@ mod cas_config_tests {
             .find(|t| t.nodeid == "tests/test_a.py::test_mix")
             .expect("merged mix trace");
         assert_eq!(mix.file_path, "tests/test_a.py");
+        assert_eq!(
+            mix.verified_reexport_bindings,
+            BTreeSet::from(["shared".to_owned()])
+        );
         assert_eq!(
             mix.executed_py_files,
             vec![

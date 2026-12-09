@@ -61,6 +61,133 @@ fn clean_env() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
+async fn passive_reflective_reexport_preserves_independent_cache_reuse() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12))",
+        ])
+        .status()
+        .expect("check CPython 3.12 support")
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let dependency = repo.join("values.py");
+    write_text(&dependency, "VALUE = 7\n");
+    write_text(&repo.join("tools/__init__.py"), "");
+    write_text(
+        &repo.join("tools/provider.py"),
+        "def field(receiver, name):\n    return getattr(receiver, name)\n",
+    );
+    write_text(
+        &repo.join("facade.py"),
+        "from tools import provider\nlookup = provider.field\n",
+    );
+    write_text(&repo.join("registry.py"), "import os\nmodules = (os,)\n");
+    write_text(
+        &repo.join("conftest.py"),
+        "import facade\nimport registry\n",
+    );
+    write_text(
+        &repo.join("test_dependent.py"),
+        "from values import VALUE\n\ndef test_value():\n    assert VALUE == 7\n",
+    );
+    write_text(
+        &repo.join("test_independent.py"),
+        "def test_independent():\n    assert 2 + 2 == 4\n",
+    );
+    write_text(
+        &repo.join("test_invocation.py"),
+        r#"from facade import lookup
+from registry import modules
+
+def test_lookup():
+    name = ''.join(('get', 'cwd'))
+    assert lookup(modules[0], name)()
+"#,
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.passed, 3);
+    assert_eq!(cold.cache_seeded, 2);
+    assert!(
+        cold.report
+            .traces
+            .iter()
+            .all(|trace| !trace.verified_reexport_bindings.is_empty())
+    );
+
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert_eq!(warm.report.tests_cached, 2);
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid == "test_invocation.py::test_lookup" && row.outcome == TestOutcome::Passed
+    }));
+
+    write_text(&dependency, "VALUE = 99\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after editing the dependency");
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "test_dependent.py::test_value" && row.outcome == TestOutcome::Failed
+    }));
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "test_independent.py::test_independent" && row.outcome == TestOutcome::Cached
+    }));
+
+    let repo = &opts.run.project_root;
+    write_text(&dependency, "VALUE = 7\n");
+    write_text(
+        &repo.join("replacement.py"),
+        "def field(receiver, name):\n    return getattr(receiver, name)\n",
+    );
+    write_text(
+        &repo.join("conftest.py"),
+        "from tools import provider\nfrom replacement import field\nprovider.field = field\nimport facade\nimport registry\n",
+    );
+    let rebound = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after replacing the provider's callable");
+    assert_eq!(rebound.report.passed, 3);
+    assert_eq!(rebound.report.tests_cached, 0);
+    assert_eq!(rebound.cache_seeded, 0);
+    assert!(
+        rebound
+            .report
+            .traces
+            .iter()
+            .all(|trace| trace.verified_reexport_bindings.is_empty())
+    );
+}
+
+#[tokio::test]
 async fn compacted_large_trace_reruns_when_a_runtime_dependency_changes() {
     let Some(python) = test_python() else {
         return;

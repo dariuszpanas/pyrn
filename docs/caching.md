@@ -216,6 +216,13 @@ checkout location. Other `abspath` calls retain their usual taint rules.
     carry a reflective taint.
     [Windows path normalization](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew)
 
+!!! note "Unreleased"
+    On CPython 3.12, Verify tracing can distinguish a module assignment such as
+    `alias = imported_module.helper` from a call to a reflective helper. Reuse requires a
+    verified binding to the original Python function and a complete symbol trace with no call
+    to that function. Missing evidence or a replacement callable keeps the conservative
+    reflection checks. [Issue #282](https://github.com/dariuszpanas/pyrn/issues/282)
+
 Namespace access inside a Python file read solely as data—or inside a verified unexecuted
 `if ... and __name__ == "__main__":` body (while any preceding guard operand is still analyzed at
 import time)—does not activate this policy.

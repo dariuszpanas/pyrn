@@ -175,6 +175,37 @@ pub struct TestNode {
     pub uses_checkout_location: bool,
 }
 
+/// A single top-level assignment of the form `binding = module.member`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleAttributeBinding {
+    pub binding: String,
+    pub module: String,
+    pub member: String,
+}
+
+/// A module attribute binding to a directly defined, reflective-returning function.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardedReflectiveReexport {
+    pub assignment: ModuleAttributeBinding,
+    pub owner_module: String,
+    pub provider_file: String,
+    pub provider_module: String,
+}
+
+impl GuardedReflectiveReexport {
+    pub(crate) fn witness(&self, file: &str, line: u32) -> String {
+        format!(
+            "{file}\0{line}\0{}\0{}\0{}\0{}\0{}\0{}",
+            self.assignment.binding,
+            self.assignment.module,
+            self.assignment.member,
+            self.owner_module,
+            self.provider_file,
+            self.provider_module,
+        )
+    }
+}
+
 /// Complete extracted AST metadata for one Python file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedPyFile {
@@ -382,6 +413,12 @@ pub struct ParsedPyFile {
     /// callable value: `(raw_callee, enclosing_top_sym, start_line, end_line, requires_bare_os)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invoked_return_callees: Vec<(String, Option<String>, u32, u32, bool)>,
+    /// Direct top-level attribute assignments that can be checked against live bindings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub module_attribute_bindings: BTreeMap<u32, ModuleAttributeBinding>,
+    /// Conditional reflective escapes whose original taint remains until verified at runtime.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guarded_reflective_reexports: BTreeMap<u32, GuardedReflectiveReexport>,
     /// True when module-level code, module-scoped hooks (`pytest_*`, `setup_module`, etc.), or
     /// source introspection may observe the checkout's filesystem path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -423,6 +460,14 @@ pub struct ParsedPyFile {
 }
 
 impl ParsedPyFile {
+    pub(crate) fn has_module_reflective_escape(&self) -> bool {
+        self.module_escaped_dyn_reflect || !self.guarded_reflective_reexports.is_empty()
+    }
+
+    pub(crate) fn has_top_level_reflective_escape(&self) -> bool {
+        self.top_level_escaped_dyn_reflect || !self.guarded_reflective_reexports.is_empty()
+    }
+
     /// Compute the intra-file forward symbol closure needed to evaluate `seed_names`:
     /// all top-level symbols reachable by following `referenced_names` from `seed_names`.
     #[must_use]
@@ -1128,6 +1173,38 @@ pub fn parse_python_file(
         fx.taint_reasons.dedup();
     }
 
+    let module_attribute_bindings = suite
+        .iter()
+        .filter_map(|stmt| {
+            let Stmt::Assign(assign) = stmt else {
+                return None;
+            };
+            let [Expr::Name(binding)] = assign.targets.as_slice() else {
+                return None;
+            };
+            let Expr::Attribute(attr) = assign.value.as_ref() else {
+                return None;
+            };
+            let Expr::Name(module) = attr.value.as_ref() else {
+                return None;
+            };
+            if !ctx.is_candidate_imported_callee(module.id.as_str()) {
+                return None;
+            }
+            let line = ctx.byte_offset_to_line_1based(assign.range.start().into());
+            (line == ctx.byte_offset_to_line_1based(u32::from(assign.range.end()) - 1)).then(|| {
+                (
+                    line,
+                    ModuleAttributeBinding {
+                        binding: binding.id.to_string(),
+                        module: module.id.to_string(),
+                        member: attr.attr.to_string(),
+                    },
+                )
+            })
+        })
+        .collect();
+
     let mut symbol_reflect_lines: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
     for (sym, spans) in ctx.symbol_reflect_lines {
         if ctx.symbol_reflect_lines_incomplete.contains(&sym) {
@@ -1304,6 +1381,8 @@ pub fn parse_python_file(
         reflective_returning_symbols: ctx.top_level_reflective_returning,
         forwarded_return_callees: ctx.forwarded_return_callees,
         invoked_return_callees: ctx.invoked_return_callees,
+        module_attribute_bindings,
+        guarded_reflective_reexports: BTreeMap::new(),
         module_uses_checkout_location: mod_uses_checkout_location,
         bare_value_names: ctx.bare_value_names,
         has_pure_static_collection_surface: pure_surface.has_pure_static_collection_surface,
@@ -6453,6 +6532,8 @@ fn fallback_parsed(
         reflective_returning_symbols: BTreeSet::new(),
         forwarded_return_callees: BTreeMap::new(),
         invoked_return_callees: Vec::new(),
+        module_attribute_bindings: BTreeMap::new(),
+        guarded_reflective_reexports: BTreeMap::new(),
         module_uses_checkout_location: true,
         bare_value_names: BTreeSet::new(),
         has_pure_static_collection_surface: false,
