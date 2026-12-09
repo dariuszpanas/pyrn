@@ -44,5 +44,5 @@ steps from `pytest-xdist` and C-trace coverage.
 
 ## Project information
 
-`pyrn` is beta (`v0.4.0`). See the [benchmarks](benchmarks.md), [changelog](changelog.md),
+`pyrn` is in beta. See the [latest release](https://github.com/dariuszpanas/pyrn/releases/latest), [benchmarks](benchmarks.md), [changelog](changelog.md),
 [security model](security.md), and [contributing guide](contributing.md).
