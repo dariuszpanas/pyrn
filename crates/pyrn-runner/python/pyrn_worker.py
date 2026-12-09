@@ -36,7 +36,7 @@ import socket
 import sys
 import time
 from pathlib import Path
-from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType, MethodType, ModuleType
+from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType, MemberDescriptorType, MethodType, ModuleType
 
 
 # Built-in pytest-django / pytest autouse guards that are strict no-ops for pure tests in modules
@@ -1539,6 +1539,7 @@ def _top_sym_from_qualname(qualname: str) -> str:
 _GCTX_PREFIX = "\x00gctx:"
 _CWD_ABSPATH_PREFIX = "\x00cwd:"
 _REEXPORT_PREFIX = "\x00reexport:"
+_DATACLASS_FIELDS_PREFIX = "\x00dataclass-fields:"
 _INTERPRETER_PREFIX_LINES = "\x00prefix:"
 _INTERPRETER_PREFIX_VALUE = "\x00prefix-value:"
 
@@ -2226,7 +2227,7 @@ def _expand_reflect_symbol_lines(
         if not isinstance(sym_key, str):
             gctx_valid = False
             continue
-        if sym_key.startswith(_REEXPORT_PREFIX):
+        if sym_key.startswith((_REEXPORT_PREFIX, _DATACLASS_FIELDS_PREFIX)):
             continue
         if sym_key.startswith(_INTERPRETER_PREFIX_VALUE):
             value = sym_key[len(_INTERPRETER_PREFIX_VALUE):]
@@ -2410,6 +2411,180 @@ def _passive_reexport_guard() -> Any:
 _CHECK_PASSIVE_REEXPORT = _passive_reexport_guard()
 
 
+def _dataclass_field_plans(raw: Any) -> dict[str, tuple[str, frozenset[int]]]:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    invalid = set()
+    for key, spans in raw.items():
+        if type(key) is not str or not key.startswith(_DATACLASS_FIELDS_PREFIX):
+            continue
+        witness = key[len(_DATACLASS_FIELDS_PREFIX):]
+        scope, *lines = witness.split("\x00")
+        if not scope.endswith(".__post_init__") or "::" not in scope or not lines:
+            continue
+        if any(not line.isascii() or not line.isdigit() or len(line) > 10 for line in lines):
+            continue
+        numbers = [int(line) for line in lines]
+        if numbers != sorted(set(numbers)) or numbers[0] < 1 or spans != [[n, n] for n in numbers]:
+            continue
+        if scope in out:
+            invalid.add(scope)
+        out[scope] = (witness, frozenset(numbers))
+    for scope in invalid:
+        out.pop(scope, None)
+    return out
+
+
+def _boot_dataclass_field_guard() -> Any:
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+    import _thread
+    import builtins
+    from dis import _unpack_opargs, opmap
+
+    native_getattr = vars(builtins)["getattr"]
+    if (
+        type(native_getattr) is not BuiltinFunctionType
+        or native_getattr.__self__ is not builtins
+        or native_getattr.__name__ != "getattr"
+    ):
+        return None
+    class_dict = vars(type)["__dict__"]
+    class_mro = vars(type)["__mro__"]
+    native_lookup = object.__getattribute__
+    thread_count = _thread._count
+    load_global, load_fast, load_attr, call_op, store_fast, extended_arg = (
+        opmap[name] for name in ("LOAD_GLOBAL", "LOAD_FAST", "LOAD_ATTR", "CALL", "STORE_FAST", "EXTENDED_ARG")
+    )
+
+    def native_dict(value: Any) -> bool:
+        return type(value) is dict and all(type(key) is str for key in value)
+
+    def stock_namespaces(cls: type) -> list[tuple[type, Any]] | None:
+        if type(cls) is not type:
+            return None
+        namespaces = [(base, class_dict.__get__(base)) for base in class_mro.__get__(cls)]
+        if any(type(key) is not str for _, values in namespaces for key in values):
+            return None
+        lookup = next((d["__getattribute__"] for _, d in namespaces if "__getattribute__" in d), None)
+        if lookup is not native_lookup or any("__getattr__" in d for _, d in namespaces):
+            return None
+        return namespaces
+
+    def checked_names(frame: Any, line: int) -> tuple[tuple[int, int], str, str] | None:
+        code = frame.f_code
+        ranges = [(start, end) for start, end, ln in code.co_lines() if ln == line]
+        if (
+            not ranges
+            or ranges[0][0] != frame.f_lasti
+            or any(previous[1] != current[0] for previous, current in zip(ranges, ranges[1:]))
+        ):
+            return None
+        start, end = ranges[0][0], ranges[-1][1]
+        names, locals_names = code.co_names, code.co_varnames
+        if any(type(name) is not str for name in names + locals_names):
+            return None
+        ops = [
+            (op, arg)
+            for offset, op, arg in _unpack_opargs(code.co_code)
+            if start <= offset < end and op != extended_arg
+        ]
+        if len(ops) != 6:
+            return None
+        lookup, receiver, field, name, call, store = ops
+        if (
+            lookup[0] != load_global
+            or lookup[1] & 1 != 1
+            or names[lookup[1] >> 1] != "getattr"
+            or receiver[0] not in (load_fast, load_global)
+            or (receiver[0] == load_global and receiver[1] & 1)
+            or field[0] != load_fast
+            or name[0] != load_attr
+            or name[1] & 1
+            or names[name[1] >> 1] != "name"
+            or call != (call_op, 2)
+            or store[0] != store_fast
+        ):
+            return None
+        return receiver, locals_names[field[1]], locals_names[store[1]]
+
+    def check(frame: Any, line: int) -> bool:
+        if thread_count():
+            return False
+        operands = checked_names(frame, line)
+        if operands is None:
+            return False
+        (receiver_op, receiver_arg), field_name, target_name = operands
+        local, global_vars, builtins_vars = frame.f_locals, frame.f_globals, frame.f_builtins
+        if not all(native_dict(values) for values in (local, global_vars, builtins_vars, sys.modules)):
+            return False
+        if global_vars.get("getattr", builtins_vars.get("getattr")) is not native_getattr:
+            return False
+        previous = local.get(target_name)
+        if previous is not None and type(previous) is not int:
+            return False
+        if receiver_op == load_fast:
+            receiver = local[frame.f_code.co_varnames[receiver_arg]]
+        else:
+            name = frame.f_code.co_names[receiver_arg >> 1]
+            receiver = global_vars.get(name, builtins_vars.get(name))
+        field = local[field_name]
+        dataclasses = sys.modules.get("dataclasses")
+        if type(dataclasses) is not ModuleType or not native_dict(vars(dataclasses)):
+            return False
+        field_type = vars(dataclasses).get("Field")
+        if type(field) is not field_type:
+            return False
+        field_namespaces = stock_namespaces(field_type)
+        if not field_namespaces:
+            return False
+        name_slot = field_namespaces[0][1].get("name")
+        if (
+            type(name_slot) is not MemberDescriptorType
+            or name_slot.__objclass__ is not field_type
+            or name_slot.__name__ != "name"
+        ):
+            return False
+        name = name_slot.__get__(field, field_type)
+        if type(name) is not str or not name.isidentifier() or name.startswith("__"):
+            return False
+
+        cls = type(receiver)
+        namespaces = stock_namespaces(cls)
+        if not namespaces or len(namespaces) != 2 or namespaces[1][0] is not object:
+            return False
+        attributes = namespaces[0][1]
+        module_name = global_vars.get("__name__")
+        owner_name = attributes.get("__module__")
+        if (
+            type(module_name) is not str
+            or type(owner_name) is not str
+            or owner_name != module_name
+            or global_vars.get(cls.__name__) is not cls
+        ):
+            return False
+        module = sys.modules.get(module_name)
+        if type(module) is not ModuleType or vars(module) is not global_vars:
+            return False
+        declared = attributes.get("__dataclass_fields__")
+        if not native_dict(declared) or type(declared.get(name)) is not field_type:
+            return False
+        if any(name in d and type(d[name]) is not int for _, d in namespaces):
+            return False
+        # Use the same instance-dictionary ownership check as inspect.getattr_static.
+        slot = attributes.get("__dict__")
+        if type(slot) is not GetSetDescriptorType or slot.__objclass__ is not cls or slot.__name__ != "__dict__":
+            return False
+        values = slot.__get__(receiver, cls)
+        return native_dict(values) and type(values.get(name)) is int
+
+    return check
+
+
+_CHECK_BOOT_DATACLASS_FIELD = _boot_dataclass_field_guard()
+
+
 def _code_overlaps_lines(code: Any, lines: frozenset[int]) -> bool:
     if not lines:
         return True
@@ -2482,6 +2657,10 @@ class _WorkerTracer:
         self._reexport_specs = _reexport_plans(reflect_symbol_lines)
         self._verified_reexports: dict[str, tuple[dict[str, Any], str, FunctionType, CodeType]] = {}
         self._invalid_reexports: set[str] = set()
+        self._dataclass_field_specs = _dataclass_field_plans(reflect_symbol_lines)
+        self._boot_field_codes: dict[str, CodeType] = {}
+        self._boot_field_lines: dict[str, set[int]] = {}
+        self._unverified_boot_fields: set[str] = set()
         self._getattr_ctx_failed: bool = (
             reflect_symbol_lines is not None and self._getattr_ctx_specs is None
         )
@@ -2677,6 +2856,13 @@ class _WorkerTracer:
             reexport_sites = self._reexport_specs.get(sym_key)
             if reexport_sites:
                 tainted_lines = (tainted_lines or frozenset()) | frozenset(reexport_sites)
+        if (
+            self._dataclass_field_specs and _CHECK_BOOT_DATACLASS_FIELD is not None
+            and self.capture_symbols and self.repo_tool_id is not None
+        ):
+            fields = self._dataclass_field_specs.get(f"{rel}::{code.co_qualname}")
+            if fields is not None:
+                tainted_lines = (tainted_lines or frozenset()) | fields[1]
         need_line = tainted_lines is not None and _code_overlaps_lines(code, tainted_lines)
         gctx_lines = (
             self._getattr_ctx_specs.get(sym_key) if self._getattr_ctx_specs is not None else None
@@ -2742,6 +2928,20 @@ class _WorkerTracer:
             pass
         self._invalid_reexports.add(witness)
 
+    def _observe_boot_field_read(self, qualified: str, rel: str, code: CodeType, frame: Any, line: int) -> None:
+        if qualified in self._unverified_boot_fields:
+            return
+        if (
+            _CHECK_BOOT_DATACLASS_FIELD is not None
+            and frame.f_code is code
+            and self._boot_field_codes.get(qualified) is code
+            and rel not in self._stale_reflect_files
+            and _CHECK_BOOT_DATACLASS_FIELD(frame, line)
+        ):
+            self._boot_field_lines.setdefault(qualified, set()).add(line)
+        else:
+            self._unverified_boot_fields.add(qualified)
+
     def _on_repo_line(self, code: Any, lineno: int | None) -> Any:
         entry = self._line_armed_codes.get(id(code))
         if entry is None:
@@ -2749,6 +2949,17 @@ class _WorkerTracer:
         _, rel, sym_key, tainted_lines = entry
         if lineno is not None and lineno not in tainted_lines:
             return sys.monitoring.DISABLE
+        if self._dataclass_field_specs:
+            qualified = f"{rel}::{code.co_qualname}"
+            fields = self._dataclass_field_specs.get(qualified)
+            if fields is not None and lineno in fields[1] and lineno not in self._reflect_lines.get(sym_key, ()):
+                if self.active is None:
+                    try:
+                        self._observe_boot_field_read(qualified, rel, code, sys._getframe(1), lineno)
+                    except Exception:
+                        self._unverified_boot_fields.add(qualified)
+                # Cases entering this method themselves retain its original static taint.
+                return None
         if code.co_name == "<module>" and lineno is not None:
             reexports = self._reexport_specs.get(sym_key, {})
             if lineno in reexports:
@@ -2862,6 +3073,10 @@ class _WorkerTracer:
             self._verified_reexports.clear()
             self._invalid_reexports.clear()
         self._reexport_specs = reexports
+        field_specs = _dataclass_field_plans(raw)
+        if field_specs != self._dataclass_field_specs or new_map != self._reflect_lines:
+            self._clear_boot_field_observations()
+        self._dataclass_field_specs = field_specs
         self._interpreter_prefix_specs = new_prefix
         self._interpreter_prefix_value = prefix_value
         if new_map is None:
@@ -2993,6 +3208,8 @@ class _WorkerTracer:
                 self._reexport_specs = _reexport_plans(reflect_symbol_lines)
                 self._verified_reexports.clear()
                 self._invalid_reexports.clear()
+                self._dataclass_field_specs = _dataclass_field_plans(reflect_symbol_lines)
+                self._clear_boot_field_observations()
                 if self._getattr_ctx_specs is None:
                     self._getattr_ctx_failed = True
             self.install()
@@ -3048,7 +3265,13 @@ class _WorkerTracer:
         self._guarded_signatures.clear()
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
+        self._clear_boot_field_observations()
         self._getattr_ctx_failed = False
+
+    def _clear_boot_field_observations(self) -> None:
+        self._boot_field_codes.clear()
+        self._boot_field_lines.clear()
+        self._unverified_boot_fields.clear()
 
     def on_invalidate(self, changed_paths: list[str]) -> None:
         self._guarded_signatures.clear()
@@ -3073,6 +3296,7 @@ class _WorkerTracer:
             return
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
+        self._clear_boot_field_observations()
         for rel in changed_rels:
             self._import_captures.discard(rel)
             if self._reflect_lines is not None:
@@ -3117,7 +3341,11 @@ class _WorkerTracer:
         top_sym = _top_sym_from_qualname(qn)
         sym_key = f"{rel}::{top_sym}"
         if self.capture_symbols:
-            self._import_captures.record(rel, "executed_symbols", f"{rel}::{qn}")
+            qualified = f"{rel}::{qn}"
+            self._import_captures.record(rel, "executed_symbols", qualified)
+            if qualified in self._dataclass_field_specs:
+                if self._boot_field_codes.setdefault(qualified, code) is not code:
+                    self._unverified_boot_fields.add(qualified)
         if is_symlink:
             self.record_import_taint(rel, "dynamic:symlink_code")
         if self._reflect_lines is None:
@@ -3436,6 +3664,14 @@ class _WorkerTracer:
             return None
         self._merge_cached_fixtures(cap)
         self._active_item = None
+        verified_fields = [
+            witness
+            for scope, (witness, lines) in self._dataclass_field_specs.items()
+            if scope not in self._unverified_boot_fields
+            and scope not in cap.executed_symbols
+            and (self.granularity != "file" or scope not in self.file_sym_accum)
+            and lines.issubset(self._boot_field_lines.get(scope, ()))
+        ]
         self._merge_collection_capture(cap)
         duration_ms = (time.perf_counter_ns() - cap.start_ns) / 1_000_000.0
         exec_py = (
@@ -3477,6 +3713,8 @@ class _WorkerTracer:
                 self._verified_reexports.clear()
         if verified_reexports:
             rec["verified_reexport_bindings"] = sorted(verified_reexports)
+        if verified_fields:
+            rec["verified_dataclass_field_reads"] = sorted(verified_fields)
         if cap.read_assets:
             rec["read_assets"] = sorted(cap.read_assets)
         if cap.listed_dirs:

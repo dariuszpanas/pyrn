@@ -223,6 +223,13 @@ checkout location. Other `abspath` calls retain their usual taint rules.
     to that function. Missing evidence or a replacement callable keeps the conservative
     reflection checks. [Issue #282](https://github.com/dariuszpanas/pyrn/issues/282)
 
+!!! note "Unreleased"
+    CPython 3.12 workers can verify boot-time `getattr(receiver, field.name)` assignments
+    inside a dataclass's `__post_init__`. The guard checks the built-in lookup, an ordinary
+    instance dictionary, and an existing integer field on a class defined in the same module.
+    Custom lookup, missing evidence, and cases that call the method during the test retain
+    the conservative reflection checks. [Issue #279](https://github.com/dariuszpanas/pyrn/issues/279)
+
 Namespace access inside a Python file read solely as data—or inside a verified unexecuted
 `if ... and __name__ == "__main__":` body (while any preceding guard operand is still analyzed at
 import time)—does not activate this policy.

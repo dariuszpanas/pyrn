@@ -1108,6 +1108,31 @@ fn module_reflective_escape_in_trace(
             })
 }
 
+fn dataclass_field_witness(file: &str, qualname: &str, lines: &BTreeSet<u32>) -> String {
+    let mut witness = format!("{file}::{qualname}");
+    for line in lines {
+        witness.push('\0');
+        witness.push_str(&line.to_string());
+    }
+    witness
+}
+
+fn trace_verified_dataclass_fields(
+    file: &ParsedPyFile,
+    scope: &str,
+    trace: Option<&AggregatedDynamicDeps>,
+) -> bool {
+    trace.is_some_and(|trace| {
+        file.dataclass_field_read_lines
+            .get(scope)
+            .is_some_and(|lines| {
+                trace
+                    .verified_dataclass_field_reads
+                    .contains(&dataclass_field_witness(&file.rel_path, scope, lines))
+            })
+    })
+}
+
 fn executed_symbol_has_escape(
     qual: &str,
     module_escape: bool,
@@ -4791,12 +4816,23 @@ impl DependencyGraph {
                                             .has_top_level_reflective_escape()
                                             && (norm == test.file_path
                                                 || !tests_by_file_ref.contains_key(&norm));
+                                        if use_function_scopes
+                                            && !p.fn_escaped_dyn_reflect.is_empty()
+                                        {
+                                            return p.fn_escaped_dyn_reflect.iter().any(|scope| {
+                                                qual_contains_execution(scope, qualname)
+                                                    && !trace_verified_dataclass_fields(
+                                                        p,
+                                                        scope,
+                                                        binding_trace,
+                                                    )
+                                            });
+                                        }
                                         executed_symbol_has_escape(
                                             qualname,
                                             module_escape(p),
                                             &p.symbol_escaped_dyn_reflect,
-                                            use_function_scopes
-                                                .then_some(&p.fn_escaped_dyn_reflect),
+                                            None,
                                         )
                                     })
                                 })
@@ -4909,6 +4945,15 @@ impl DependencyGraph {
                 out.insert(
                     format!("\0reexport:{}", reexport.witness(rel, line)),
                     vec![(line, line)],
+                );
+            }
+            for (qualname, lines) in &py.dataclass_field_read_lines {
+                out.insert(
+                    format!(
+                        "\0dataclass-fields:{}",
+                        dataclass_field_witness(rel, qualname, lines)
+                    ),
+                    lines.iter().map(|&line| (line, line)).collect(),
                 );
             }
         }
@@ -10899,6 +10944,7 @@ fn propagate_cross_module_reflective_returning(
             for sym_opt in syms {
                 if let Some(sym) = sym_opt {
                     p.fn_escaped_dyn_reflect.insert(sym.clone());
+                    p.dataclass_field_read_lines.remove(&sym);
                     p.symbol_escaped_dyn_reflect.insert(sym);
                 } else {
                     p.top_level_escaped_dyn_reflect = true;

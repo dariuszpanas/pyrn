@@ -176,6 +176,36 @@ uses the previous clean pytest-xdist inventory at the same revision and worker c
 [Previous workstation comparison](#unreleased-workstation-comparison)
 · [Django-ray fingerprint issue](https://github.com/dariuszpanas/django-ray/issues/875)
 
+### Django-ray boot-time dataclass field reads
+
+!!! note "Unreleased"
+    The candidate verifies integer field reads in a boot-time dataclass validator.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Field-read investigation](https://github.com/dariuszpanas/pyrn/issues/279)
+
+The unmodified django-ray `d0719b0` default lane ran in WSL 2 under CPython 3.12.16 and
+pytest 9.2.0. Each build and profile ran one empty-cache and warm pair serially using Verify
+strict caching and symbol tracing. All eight invocations used 16 active workers on 16 physical
+cores and matched 12,624 passes and 49 skips, with no worker restarts. Outcome parity uses the
+same clean pytest-xdist inventory as the reflective re-export measurement.
+[Django-ray fingerprint issue](https://github.com/dariuszpanas/django-ray/issues/875)
+
+| Profile | Build | Cold elapsed | Warm elapsed | Warm passing cases reused |
+| --- | --- | ---: | ---: | ---: |
+| Standard | Baseline `c0787fe` | 42.16 s | 39.14 s | 0 |
+| Standard | Verified field reads | 40.98 s | 39.50 s | 0 |
+| Local completion control | Baseline `c0787fe` | 48.63 s | 56.02 s | 0 |
+| Local completion control | Verified field reads | 48.44 s | 55.63 s | 2,991 |
+
+The standard profile still requires session finalization. Both local control binaries classify
+the two django-ray completion hooks as benign for this pinned profile and still execute them.
+The candidate reused 1,238 passing test families in the control. Its warm control took 0.39 s
+less than the baseline control in this single pair.
+[Session completion follow-up](https://github.com/dariuszpanas/pyrn/issues/284)
+
+The candidate's warm control spent 5.39 s loading traces and 11.05 s in the CAS store phase.
+Its two trace snapshots totaled 109.5 MB. [Warm trace cost](https://github.com/dariuszpanas/pyrn/issues/285)
+
 ## Other OSS suites on 16 physical cores
 
 Each invocation ran on its own on the same workstation with one hardware thread per physical core.
@@ -341,6 +371,7 @@ used CPython 3.12.16. django-ray and Rich used pytest 9.2.0. The other suites us
   postgresql'`. The standard profile required session finalization.
   [Django-ray eligibility investigation](https://github.com/dariuszpanas/pyrn/issues/279)
   · [Later re-export comparison](#django-ray-reflective-re-exports)
+  · [Later field-read comparison](#django-ray-boot-time-dataclass-field-reads)
 - Pydantic excluded Devtools, the Hypothesis pytest plugin, inline-snapshot, and Faker. The
   xdist control normalized process-specific display IDs during collection, and the comparison
   verified unique case IDs and matching outcomes.
