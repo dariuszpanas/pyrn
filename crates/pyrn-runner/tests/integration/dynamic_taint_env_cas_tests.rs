@@ -287,6 +287,98 @@ def test_version():
 }
 
 #[tokio::test]
+async fn shared_import_asset_invalidates_cached_results_across_worker_units() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check sys.monitoring")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\ntestpaths = [\"tests\"]\n",
+    );
+    write_text(
+        &repo.join("inputs.py"),
+        "with open('mode.txt', encoding='utf-8') as mode:\n    MODE = mode.read().strip()\n",
+    );
+    write_text(&repo.join("mode.txt"), "ready\n");
+    // Package-scoped fixtures put the tests in separate units on one persistent worker.
+    // After the first import, the second unit reads MODE from the already-loaded module.
+    for package in ["first", "second"] {
+        let dir = repo.join("tests").join(package);
+        write_text(&dir.join("__init__.py"), "");
+        write_text(
+            &dir.join("conftest.py"),
+            "import pytest\n@pytest.fixture(scope='package')\ndef expected():\n    return 'ready'\n",
+        );
+        write_text(
+            &dir.join("test_mode.py"),
+            "from inputs import MODE\ndef test_mode(expected):\n    assert MODE == expected\n",
+        );
+    }
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let env = clean_env();
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    assert!(
+        cold.report.worker_stats.iter().any(|worker| {
+            worker.units_run == 2 && worker.tests_run == 2 && worker.restarts == 0
+        }),
+        "{:?}",
+        cold.report.worker_stats
+    );
+    assert_eq!(cold.report.traces.len(), 2);
+    for trace in &cold.report.traces {
+        assert!(
+            trace.read_assets.iter().any(|path| path == "mode.txt"),
+            "{:?}",
+            trace
+        );
+    }
+
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert_eq!(warm.report.exit_code, 0, "{:?}", warm.report.results);
+    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+
+    write_text(&repo.join("mode.txt"), "changed\n");
+    let edited = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after editing import dependency");
+    assert_eq!(edited.report.exit_code, 1, "{:?}", edited.report.results);
+    assert_eq!(edited.report.failed, 2, "{:?}", edited.report.results);
+    assert_eq!(edited.report.tests_cached, 0, "{:?}", edited.report.results);
+}
+
+#[tokio::test]
 async fn import_time_external_read_and_popen_taints_persist_across_worker_units_and_block_stale_cas()
  {
     let Some(python) = test_python() else {
