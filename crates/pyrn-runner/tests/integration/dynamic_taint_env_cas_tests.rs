@@ -61,6 +61,100 @@ fn clean_env() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
+async fn changing_an_installed_devtools_fixture_dependency_forces_a_rerun() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
+        ])
+        .status()
+        .expect("check sys.monitoring support")
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temp project");
+    let repo = tmp.path().join("repo");
+    let site_packages = tmp.path().join("site-packages");
+    // A locally maintained variant at the installed entry point must still
+    // be scanned. Its fixture dependencies can differ from the audited wheel.
+    write_text(&site_packages.join("devtools/__init__.py"), "");
+    write_text(
+        &site_packages.join("devtools/pytest_plugin.py"),
+        "from .helper import sample\n",
+    );
+    let helper = site_packages.join("devtools/helper.py");
+    write_text(
+        &helper,
+        "import pytest\n\n@pytest.fixture\ndef sample():\n    return 7\n",
+    );
+    write_text(&repo.join("tests/pkg/__init__.py"), "");
+    for name in ["test_a", "test_b"] {
+        write_text(
+            &repo.join(format!("tests/pkg/{name}.py")),
+            &format!("def {name}(sample):\n    assert sample == 7\n"),
+        );
+    }
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert(
+        "PYTHONPATH".to_owned(),
+        site_packages.to_string_lossy().into_owned(),
+    );
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(2),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(tmp.path().join("cache")),
+            extra_pytest_args: vec!["-p".to_owned(), "devtools.pytest_plugin".to_owned()],
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert_eq!(cold.cache_seeded, 2, "{cold:?}");
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(warm.report.tests_cached, 2, "{warm:?}");
+
+    write_text(
+        &helper,
+        "import pytest\n\n@pytest.fixture\ndef sample():\n    return 999\n",
+    );
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(changed.report.exit_code, 1, "{:?}", changed.report.results);
+    assert_eq!(changed.report.tests_cached, 0);
+    assert_eq!(changed.report.results.len(), 2);
+    assert!(
+        changed
+            .report
+            .results
+            .iter()
+            .all(|result| result.outcome == TestOutcome::Failed),
+        "{:?}",
+        changed.report.results
+    );
+}
+
+#[tokio::test]
 async fn checkout_local_cache_reuses_passes_and_invalidates_changed_dependencies() {
     let Some(python) = test_python() else {
         return;
