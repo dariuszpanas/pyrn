@@ -76,6 +76,40 @@ fn assert_change(base: &InMemoryTree, path: &str, replacement: &str, tainted: bo
 }
 
 #[test]
+fn interpreter_paths_taint_direct_imported_and_reflective_reads() {
+    for module in [
+        "import sys\ndef value():\n    return sys.prefix\n",
+        "import sys as runtime\ndef value():\n    return runtime.base_exec_prefix\n",
+        "from sys import executable as exe\ndef value():\n    return exe\n",
+        "import sys as runtime\ndef value():\n    return getattr(runtime, 'executable')\n",
+        "import sys\ndef value():\n    name = 'prefix'\n    return getattr(sys, name)\n",
+        "import sys\ndef read(mod):\n    return mod.prefix\ndef value():\n    return read(sys)\n",
+        "import sys\ndef value():\n    return sys.__dict__['exec_prefix']\n",
+    ] {
+        let project = tree(&[("mod.py", module)]);
+        let planned = plan(&project, &project, ConfidenceTier::StrictImpacted, None);
+        assert!(
+            matches!(&planned.cache_keys[0].safety, CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|reason| reason == "call:reflect.interpreter_location")),
+            "{module}: {:?}",
+            planned.cache_keys[0].safety,
+        );
+    }
+
+    let version_only = tree(&[(
+        "mod.py",
+        "import sys\ndef value():\n    return sys.version_info[0]\n",
+    )]);
+    let planned = plan(
+        &version_only,
+        &version_only,
+        ConfidenceTier::StrictImpacted,
+        None,
+    );
+    assert!(!planned.cache_keys[0].safety.is_tainted());
+}
+
+#[test]
 fn constant_globals_lookup_tracks_local_and_imported_symbols() {
     for lookup in ["globals()['helper']()", "globals().get('helper')()"] {
         let module = format!(

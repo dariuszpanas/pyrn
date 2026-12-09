@@ -305,6 +305,24 @@ baseline and 30 with the fix. The `os.path.abspath(sys.prefix)` call in Flask's 
 discovery still tainted 342 families. Warm reuse stayed at 28 passing cases.
 [Path alias issue](https://github.com/dariuszpanas/pyrn/issues/253)
 
+### Flask with interpreter-path cache checks
+
+!!! note "Unreleased"
+    The interpreter-path check is for the next release. [Unreleased changes](changelog.md#unreleased)
+
+Flask at `49943b5a` ran on native Windows with CPython 3.12.15 and pytest 9.1.1. Each build ran
+three cold and warm pairs serially using 16 workers on 16 physical cores. The pairs used Verify
+strict mode with result caching and symbol tracing. Every run matched all 494 case outcomes.
+
+| Build | Median cold | Median warm | Warm family hits | Passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| Main at `140454b` | 2.227 s | 2.129 s | 17 | 28 |
+| With interpreter-path cache checks | 2.234 s | 2.131 s | 17 | 28 |
+
+A separate regression switches between equivalent virtual environments. The test that observes
+`sys.prefix` runs and reports the changed outcome. The location-independent test can reuse its
+pass until its imported dependency changes. [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
+
 ### FastAPI with stock pytest temporary-path cleanup
 
 A separate FastAPI comparison used `--no-logfire -p no:inline_snapshot` with both binaries.

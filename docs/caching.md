@@ -27,6 +27,14 @@ condition, the runner also reruns the selection with its provisional cache exclu
     every time. A custom registration observer or an unverified restoration triggers the run-wide
     fallback. [Unreleased changes](changelog.md#unreleased)
 
+!!! note "Unreleased"
+    Tests that read interpreter installation paths such as `sys.prefix` or `sys.executable`
+    execute whenever they are selected. Reading one of these paths during a shared import can
+    require tests that use that import to run. Runtime fingerprints normalize installation paths
+    so equivalent environments can share location-independent results. The first cached run
+    after upgrading builds new entries under the updated runtime fingerprint.
+    [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
+
 Explicit `--tier full --cache` can reuse results. An automatic TIA fallback with a recorded reason
 bypasses cache reads. With `--cache` omitted, pytest and TIA selection rules still apply and the
 selected tests execute without result reuse.

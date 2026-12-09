@@ -25,6 +25,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   imported marker aliases. [Issue #257](https://github.com/dariuszpanas/pyrn/issues/257)
 - Reduce dependency-analysis time in the x86-64 musl wheel and standalone binary by using
   mimalloc for Rust allocations. [Issue #260](https://github.com/dariuszpanas/pyrn/issues/260)
+- Rerun selected tests that observe interpreter installation paths such as `sys.prefix` and
+  `sys.executable`. [Issue #263](https://github.com/dariuszpanas/pyrn/issues/263)
 
 ## [0.5.0] - 2026-12-08
 
