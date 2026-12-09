@@ -14,6 +14,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   files with an impure collection surface. [Issue #265](https://github.com/dariuszpanas/pyrn/issues/265)
 - Attribute escaped reflective lookups and filesystem objects to the functions that ran when
   verified symbol traces and function scopes are available. [Issue #267](https://github.com/dariuszpanas/pyrn/issues/267)
+- Scope cache results that use verified absolute interpreter-prefix normalization to the
+  active interpreter prefix. [Issue #269](https://github.com/dariuszpanas/pyrn/issues/269)
 
 ### Fixed
 
