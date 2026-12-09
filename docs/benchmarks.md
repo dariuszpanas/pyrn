@@ -196,11 +196,11 @@ and covered the same 494 passing cases. [Flask logging fixture](https://github.c
 
 | Build | Median cold | Median warm | Warm family hits | Passing cases reused |
 | --- | ---: | ---: | ---: | ---: |
-| pyrn 0.5.0 | 1.927 s | 1.731 s | 0 | 0 |
-| With stock logging restoration | 2.120 s | 1.971 s | 17 | 28 |
+| pyrn 0.5.0 | 1.923 s | 1.763 s | 0 | 0 |
+| With stock logging restoration | 2.090 s | 1.991 s | 17 | 28 |
 
 The six logging tests executed in every run. The candidate reused 28 passing cases on each warm
-run, and median warm wall time increased by 0.240 s relative to the published binary.
+run, and median warm wall time increased by 0.228 s relative to the published binary.
 
 ### FastAPI with stock pytest temporary-path cleanup
 

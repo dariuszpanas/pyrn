@@ -6531,7 +6531,12 @@ def _stock_logging_registration_snapshot(
             and fn.__code__ is code
         )
 
-    def snapshot(config: Any, session: Any, plugin: Any) -> tuple[Any, ...] | None:
+    def snapshot(
+        config: Any,
+        session: Any,
+        plugin: Any,
+        fixture_parser: tuple[Any, FunctionType, CodeType] | None,
+    ) -> tuple[Any, ...] | None:
         manager = config.pluginmanager
         relay = manager.hook
         if (
@@ -6561,11 +6566,27 @@ def _stock_logging_registration_snapshot(
                 return None
             fn, observer = impl.function, impl.plugin
             if type(observer) is FixtureManager and observer is session._fixturemanager:
-                if not (
-                    same_method(fn, fixture_observer, observer)
-                    and same_method(observer.parsefactories, parse_factories, observer)
-                    and observer.session is session
-                ):
+                parser = observer.parsefactories
+                if not same_method(parser, parse_factories, observer):
+                    if fixture_parser is None:
+                        return None
+                    original, wrapper, code = fixture_parser
+                    if parser is not wrapper or wrapper.__code__ is not code:
+                        return None
+                    # The worker's pytest 9.2+ wrapper delegates session-owned
+                    # registrations directly to pytest's original parser.
+                    captured = dict(zip(
+                        code.co_freevars,
+                        (cell.cell_contents for cell in wrapper.__closure__ or ()),
+                    ))
+                    if (
+                        captured.get("orig_parsefactories") is not original
+                        or captured.get("session") is not session
+                        or type(captured.get("saved_session_fdefs")) is not dict
+                        or not same_method(original, parse_factories, observer)
+                    ):
+                        return None
+                if not same_method(fn, fixture_observer, observer) or observer.session is not session:
                     return None
             elif type(observer) is TerminalReporter and observer.config is config:
                 if not (
@@ -6604,10 +6625,15 @@ def _stock_logging_registration_snapshot(
             order.append((hook, tuple(hooks)))
         return tuple(order)
 
-    def safe_snapshot(config: Any, session: Any, plugin: Any) -> tuple[Any, ...] | None:
+    def safe_snapshot(
+        config: Any,
+        session: Any,
+        plugin: Any,
+        fixture_parser: tuple[Any, FunctionType, CodeType] | None = None,
+    ) -> tuple[Any, ...] | None:
         try:
-            return snapshot(config, session, plugin)
-        except (AttributeError, TypeError):
+            return snapshot(config, session, plugin, fixture_parser)
+        except (AttributeError, TypeError, ValueError):
             # Missing or changed pytest internals leave the registration unverified.
             return None
 
@@ -7460,7 +7486,7 @@ def _merge_saved_session_fdefs(
 def _install_session_fixture_preserver(
     session: Any,
     saved_session_fdefs: dict[tuple[str, str], list[Any]],
-) -> None:
+) -> tuple[Any, FunctionType, CodeType] | None:
     """Wrap FixtureManager.parsefactories so session-lifetime FixtureDefs preserve active instances across units.
 
     Preserves active `scope="session"` (and non-Package `scope="package"` Session-fallback)
@@ -7621,6 +7647,7 @@ def _install_session_fixture_preserver(
         return res
 
     fm.parsefactories = _reusing_parsefactories
+    return orig_parsefactories, _reusing_parsefactories, _reusing_parsefactories.__code__
 
 
 def _prepare_fixturemanager_for_unit(
@@ -9067,7 +9094,10 @@ def main() -> int:
             )
         ):
             capture = tracer.active
-            before = stock_logging_snapshot(py_config, session, stock_logging) if capture else None
+            before = (
+                stock_logging_snapshot(py_config, session, stock_logging, fixture_parser)
+                if capture else None
+            )
             if capture is None or not before:
                 saw_dynamic_plugin_register = True
             else:
@@ -9082,13 +9112,13 @@ def main() -> int:
             and plugin is stock_logging
             and name == "logging-plugin"
             and tracer.active is logging_restore[0]
-            and stock_logging_snapshot(py_config, session, stock_logging) == ()
+            and stock_logging_snapshot(py_config, session, stock_logging, fixture_parser) == ()
         ):
             _, before, instance_state = logging_restore
             registered_name = orig_pm_register(plugin, name=name)
             if (
                 registered_name == name
-                and stock_logging_snapshot(py_config, session, stock_logging) == before
+                and stock_logging_snapshot(py_config, session, stock_logging, fixture_parser) == before
                 and vars(stock_logging).keys() == instance_state.keys()
                 and all(vars(stock_logging)[key] is value for key, value in instance_state.items())
             ):
@@ -9139,7 +9169,7 @@ def main() -> int:
     module_safe_cache: dict[Path, bool] = {}
     runtest_hook_cache: dict[tuple[str, int], bool] = {}
     saved_session_fdefs: dict[tuple[str, str], list[Any]] = {}
-    _install_session_fixture_preserver(session, saved_session_fdefs)
+    fixture_parser = _install_session_fixture_preserver(session, saved_session_fdefs)
     cached_collection_hooks_key: Any = None
     cached_has_unverified_hooks: bool = True
     cov_save_count = 0
