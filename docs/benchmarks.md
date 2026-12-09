@@ -1,11 +1,13 @@
 # Benchmarks
 
-The django-ray and five-suite comparisons use the 0.5.0 release candidate through #238.
-The later comparisons measure the checkout-local cache fix in #240 and the resolved-signature
-fix in #241. Each comparison uses a pinned workload on the same machine with the same Python
-environment. The workstation runs use WSL 2 Linux. The hosted runs use Ubuntu 24.04.
-All use CPython 3.12.15.
-[Candidate source](https://github.com/dariuszpanas/pyrn/tree/5bde96cb8322a9782ce614019f879a2ef6b7098b)
+The direct django-ray comparisons and the first five-suite Verify CAS comparison use the 0.5.0
+candidate through #238. The local OSS comparison uses the combined candidate with #240 and #241.
+Separate hosted comparisons measure the effect of each fix. Each comparison uses a pinned workload
+on the same machine with the same Python environment. Workstation runs use WSL 2 Linux. Hosted runs
+use Ubuntu 24.04. All use CPython 3.12.15.
+[Candidate through #238](https://github.com/dariuszpanas/pyrn/tree/5bde96cb8322a9782ce614019f879a2ef6b7098b)
+· [Checkout-local cache fix](https://github.com/dariuszpanas/pyrn/pull/240)
+· [Resolved-signature fix](https://github.com/dariuszpanas/pyrn/pull/241)
 
 ## django-ray on 16 physical cores
 
@@ -14,6 +16,10 @@ physical core. The comparison uses django-ray revision `d0719b0`, pytest 9.2.0, 
 3.8.0, and kubectl 1.35.8 for the tooling tests. The selection is the project's
 `make test-xdist` lane, `not real_ray and not live_cluster and not postgresql`, including
 tooling. [django-ray source and test commands](https://github.com/dariuszpanas/django-ray/blob/d0719b0cab789a55228b72446e08e5cab5fe0509/Makefile)
+
+The django-ray qualification target requires Linux. The combined pyrn wheel also passed an
+installed-wheel cache invalidation check from native Windows PowerShell.
+[django-ray's Linux check](https://github.com/dariuszpanas/django-ray/blob/d0719b0cab789a55228b72446e08e5cab5fe0509/scripts/require_linux.py)
 
 Each invocation used 16 workers and all six runs matched all 12,673 node IDs and outcomes
 with 12,646 passed and 27 skipped. Each pyrn sample started with a fresh state directory and ran
@@ -30,6 +36,9 @@ The candidate took 39.5% less wall time than xdist and 6.1% less than pyrn 0.4.0
 checkout collects 13,057 cases, including separate PostgreSQL (324 cases), local Ray (56), and
 live-cluster (4) lanes with their own prerequisites. [django-ray CI lanes](https://github.com/dariuszpanas/django-ray/blob/d0719b0cab789a55228b72446e08e5cab5fe0509/.github/workflows/ci.yml)
 
+A later attempt with the combined candidate encountered test failures and subprocess timeouts.
+The table uses the matched measurements above.
+
 The original published table used an anonymized 12,001-case Django and Ray suite on a
 16-physical-core workstation. Its exact source revisions are unknown. A fresh comparison on
 the historical public django-ray revision `76ec3213` covered 13,234 cases using the same worker
@@ -39,6 +48,55 @@ commit selected a different set of cases and hit local-Ray ownership errors on t
 so its runs are ineligible for the performance comparison.
 [Historical benchmark report](https://github.com/dariuszpanas/pyrn/blob/af93ffba5830e0c4aef6b81927b20462fe849aa7/docs/benchmarks.md)
 · [Historical public workload source](https://github.com/dariuszpanas/django-ray/tree/76ec3213fdc8811d998fe964b1e18f2d1a453ad8)
+
+## Other OSS suites on 16 physical cores
+
+Each invocation ran on its own on the same workstation with one hardware thread per physical core.
+The comparisons use pytest-xdist 3.8.0 and the combined 0.5.0 candidate. Rich used pytest 9.2.0.
+FastAPI, Flask, and Pydantic used pytest 9.1.1. Both runners used 16 workers
+on the three suites in the table and matched every case ID and outcome. The Rich comparison uses
+checkout-relative paths because pytest selected the `tests` directory as its root. The pyrn
+commands used `--role verify --tier strict` and a fresh state directory for each cold sample,
+with result caching and symbol tracing disabled. Times include collection and receipt writing.
+The runners ran in opposite order for the two pairs.
+
+| Suite | Workload revision | Cases | pytest-xdist samples | pyrn cold samples | Median xdist / pyrn |
+| --- | --- | ---: | ---: | ---: | ---: |
+| FastAPI | `0124309e` | 5,281 | 27.311 s, 27.967 s | 16.284 s, 16.450 s | 27.639 s / 16.367 s |
+| Rich | `3a109ccd` | 981 | 5.106 s, 4.896 s | 2.842 s, 2.683 s | 5.001 s / 2.763 s |
+| Flask | `49943b5a` | 494 | 2.274 s, 2.436 s | 0.977 s, 0.870 s | 2.355 s / 0.924 s |
+
+The four-worker FastAPI comparison used four physical cores from the same affinity set and matched
+the 5,281 case outcomes. Xdist took 33.962 s and 33.387 s, with a median of 33.675 s.
+Pyrn took 28.235 s and 28.164 s, with a median of 28.200 s. The candidate used 16.3% less wall
+time at four workers and 40.8% less at 16. Each xdist worker collected all 5,281 cases, for
+21,124 collected IDs at four workers and 84,496 at 16.
+
+| Suite | Verify CAS cold | Verify CAS warm | Warm family hits | Passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| FastAPI | 19.334 s | 16.059 s | 0 | 0 |
+| Rich | 3.327 s | 1.373 s | 637 | 911 |
+| Flask | 1.226 s | 0.880 s | 0 | 0 |
+
+Each pair requested 16 workers and matched the plain run's outcomes, including the cached
+passes. Rich used 15 workers on the warm run after removing cached work. FastAPI required
+session finalization and Flask reported dynamic plugin registration. FastAPI's first warm run
+hit a teardown race between tests that share a static directory. The table uses the successful
+cold and warm repeat.
+
+On the Pydantic checkout at `37dc34b4`, pytest-xdist stopped before execution because its workers
+reported different IDs for parameters whose representations included process-local addresses.
+Pyrn completed all 13,573 cases with the requested worker budget of 16, but its scheduler grouped
+244 files into one unit because of potential package-scoped fixture dependencies. The one active
+worker took 61.919 s and 52.545 s with caching disabled. The standard Verify CAS cold and warm
+runs took 76.382 s and 71.032 s, with zero warm cache hits.
+
+A controlled Pydantic repeat normalized process-specific display IDs and disabled
+`inline_snapshot` for both runners. Xdist used 16 workers and took 16.262 s and 15.739 s.
+Pyrn still used one worker and took 62.677 s and 50.714 s. All 13,573 case outcomes matched
+after accounting for one ID containing a runner-specific import path. The pytest fixture
+inventory showed one package-scoped definition, `package_mocker`, with no collected tests
+requesting it. [Pydantic workload](https://github.com/pydantic/pydantic/tree/37dc34b4f001191b4f3db707cc52bac95baf17f0)
 
 ## django-ray SQLite on four hosted vCPUs
 

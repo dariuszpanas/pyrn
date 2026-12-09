@@ -26,6 +26,8 @@ On a 16-physical-core workstation, the 0.5.0 release candidate ran django-ray's 
 default-resource lane in a median of 24.1 s cold, compared with 25.7 s for pyrn 0.4.0 and 39.8 s for
 pytest-xdist with identical outcomes. On four hosted vCPUs, the separate 8,145-case SQLite lane
 took 88.0 s with the candidate, 68.2 s with 0.4.0, and 77.4 s with pytest-xdist.
+The combined candidate ran all 5,281 FastAPI cases in 16.4 s cold versus 27.6 s for pytest-xdist
+with 16 workers and identical outcomes.
 [Benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html)
 
 ## Documentation
