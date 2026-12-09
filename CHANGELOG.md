@@ -45,6 +45,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - Allow Verify cache reuse after a passive import-time alias of a reflective helper when
   CPython 3.12 traces confirm the original function binding and show no call to the helper.
   [Issue #282](https://github.com/dariuszpanas/pyrn/issues/282)
+- Allow Verify cache reuse after verified boot-time reads of integer dataclass fields on
+  CPython 3.12. Cases that run the reflective validation themselves stay conservative.
+  [Issue #279](https://github.com/dariuszpanas/pyrn/issues/279)
 
 ## [0.5.0] - 2026-12-08
 

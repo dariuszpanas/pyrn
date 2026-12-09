@@ -188,6 +188,152 @@ def test_lookup():
 }
 
 #[tokio::test]
+async fn boot_time_dataclass_field_reads_invalidate_changed_limits() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12))",
+        ])
+        .status()
+        .expect("check CPython 3.12 support")
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let dependency = repo.join("defaults.py");
+    write_text(&dependency, "VALUE = 7\n");
+    let limits_source = r#"from dataclasses import dataclass, fields
+
+from defaults import VALUE
+
+
+@dataclass(frozen=True)
+class Ceilings:
+    value: int = 100
+
+
+MAXIMUM = Ceilings()
+
+
+@dataclass(frozen=True)
+class Limits:
+    value: int = VALUE
+
+    def __post_init__(self):
+        for item in fields(self):
+            value = getattr(self, item.name)
+            hard_limit = getattr(MAXIMUM, item.name)
+            if type(value) is not int or not 1 <= value <= hard_limit:
+                raise ValueError(f"{item.name} is outside the allowed range")
+
+
+CURRENT = Limits()
+"#;
+    write_text(&repo.join("limits.py"), limits_source);
+    write_text(&repo.join("registry.py"), "import os\nmodules = (os,)\n");
+    write_text(
+        &repo.join("conftest.py"),
+        "import limits\nimport registry\n",
+    );
+    write_text(
+        &repo.join("test_default.py"),
+        "from limits import CURRENT\n\ndef test_default():\n    assert CURRENT.value == 7\n",
+    );
+    write_text(
+        &repo.join("test_custom.py"),
+        r#"from limits import Limits
+
+class Intercepted(Limits):
+    def __getattribute__(self, name):
+        if name == "value":
+            return 10
+        return super().__getattribute__(name)
+
+def test_intercepted():
+    assert Intercepted().value == 10
+"#,
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.passed, 2);
+    assert_eq!(cold.cache_seeded, 1);
+    assert!(cold.report.traces.iter().any(|trace| {
+        trace.nodeid == "test_default.py::test_default"
+            && trace.verified_dataclass_field_reads.len() == 1
+    }));
+    assert!(cold.report.traces.iter().any(|trace| {
+        trace.nodeid == "test_custom.py::test_intercepted"
+            && trace.verified_dataclass_field_reads.is_empty()
+    }));
+
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid == "test_default.py::test_default" && row.outcome == TestOutcome::Cached
+    }));
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid == "test_custom.py::test_intercepted" && row.outcome == TestOutcome::Passed
+    }));
+
+    write_text(&dependency, "VALUE = 12\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after editing the imported default");
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "test_default.py::test_default" && row.outcome == TestOutcome::Failed
+    }));
+
+    write_text(&dependency, "VALUE = 7\n");
+    write_text(
+        &opts.run.project_root.join("limits.py"),
+        &limits_source.replace(
+            "MAXIMUM = Ceilings()",
+            "class InterceptedCeiling(Ceilings):\n    def __getattribute__(self, name):\n        if name == 'value':\n            return 100\n        return super().__getattribute__(name)\n\nMAXIMUM = InterceptedCeiling()",
+        ),
+    );
+    let intercepted = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run with an intercepted field read at startup");
+    assert_eq!(intercepted.report.passed, 2);
+    assert_eq!(intercepted.report.tests_cached, 0);
+    assert_eq!(intercepted.cache_seeded, 0);
+    assert!(
+        intercepted
+            .report
+            .traces
+            .iter()
+            .all(|trace| { trace.verified_dataclass_field_reads.is_empty() })
+    );
+}
+
+#[tokio::test]
 async fn compacted_large_trace_reruns_when_a_runtime_dependency_changes() {
     let Some(python) = test_python() else {
         return;

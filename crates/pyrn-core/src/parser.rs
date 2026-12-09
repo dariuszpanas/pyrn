@@ -402,6 +402,9 @@ pub struct ParsedPyFile {
     /// reflective lookup on an unknown receiver (for `+symbols` trace discharge).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub fn_escaped_dyn_reflect: BTreeSet<String>,
+    /// Methods whose unknown-receiver escapes are confined to candidate dataclass field reads.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dataclass_field_read_lines: BTreeMap<String, BTreeSet<u32>>,
     /// Exported top-level symbol names (or `Class.method` pairs) that return an uninvoked dynamic
     /// reflective lookup (e.g. `def get_reader(m, k): return getattr(m, k)`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -944,6 +947,7 @@ pub fn parse_python_file(
         symbol_escaped_dyn_reflect: BTreeSet::new(),
         top_level_escaped_dyn_reflect: false,
         fn_escaped_dyn_reflect: BTreeSet::new(),
+        dataclass_field_read_lines: BTreeMap::new(),
         reflective_returning_fns: BTreeSet::new(),
         top_level_reflective_returning: BTreeSet::new(),
         forwarded_return_callees: BTreeMap::new(),
@@ -1378,6 +1382,11 @@ pub fn parse_python_file(
         symbol_escaped_dyn_reflect: ctx.symbol_escaped_dyn_reflect,
         top_level_escaped_dyn_reflect: ctx.top_level_escaped_dyn_reflect,
         fn_escaped_dyn_reflect: ctx.fn_escaped_dyn_reflect,
+        dataclass_field_read_lines: ctx
+            .dataclass_field_read_lines
+            .into_iter()
+            .filter_map(|(qual, lines)| Some((qual, lines?)))
+            .collect(),
         reflective_returning_symbols: ctx.top_level_reflective_returning,
         forwarded_return_callees: ctx.forwarded_return_callees,
         invoked_return_callees: ctx.invoked_return_callees,
@@ -6529,6 +6538,7 @@ fn fallback_parsed(
         symbol_escaped_dyn_reflect: BTreeSet::new(),
         top_level_escaped_dyn_reflect: false,
         fn_escaped_dyn_reflect: BTreeSet::new(),
+        dataclass_field_read_lines: BTreeMap::new(),
         reflective_returning_symbols: BTreeSet::new(),
         forwarded_return_callees: BTreeMap::new(),
         invoked_return_callees: Vec::new(),
@@ -6945,6 +6955,8 @@ struct ExtractCtx<'a> {
     symbol_escaped_dyn_reflect: BTreeSet<String>,
     top_level_escaped_dyn_reflect: bool,
     fn_escaped_dyn_reflect: BTreeSet<String>,
+    // An unrelated escape invalidates the entire method's field-read plan.
+    dataclass_field_read_lines: BTreeMap<String, Option<BTreeSet<u32>>>,
     /// Function/symbol names visible in the current scope that return a dynamic reflective lookup.
     reflective_returning_fns: BTreeSet<String>,
     /// Top-level/class-method symbol names exported as returning a dynamic reflective lookup.
@@ -8953,6 +8965,7 @@ impl ExtractCtx<'_> {
                         let saved_sym_esc_dyn = self.symbol_escaped_dyn_reflect.clone();
                         let saved_top_esc_dyn = self.top_level_escaped_dyn_reflect;
                         let saved_fn_esc_dyn = self.fn_escaped_dyn_reflect.clone();
+                        let saved_field_reads = self.dataclass_field_read_lines.clone();
                         let saved_invoked_ret_len = self.invoked_return_callees.len();
                         let saved_fixtures_len = self.fixtures.len();
                         let saved_hook_symbols = self.hook_symbols.clone();
@@ -9002,6 +9015,7 @@ impl ExtractCtx<'_> {
                         self.symbol_escaped_dyn_reflect = saved_sym_esc_dyn;
                         self.top_level_escaped_dyn_reflect = saved_top_esc_dyn;
                         self.fn_escaped_dyn_reflect = saved_fn_esc_dyn;
+                        self.dataclass_field_read_lines = saved_field_reads;
                         self.invoked_return_callees.truncate(saved_invoked_ret_len);
                         self.fixtures.truncate(saved_fixtures_len);
                         self.hook_symbols = saved_hook_symbols;
@@ -10958,7 +10972,7 @@ impl ExtractCtx<'_> {
                         return;
                     }
                     if self.is_dynamic_reflective_expr_or_alias(inner) {
-                        self.record_unknown_receiver_dyn_reflect_escape();
+                        self.record_unknown_receiver_dyn_reflect_escape(inner);
                     }
                     if let Expr::Lambda(l) = inner
                         && self.is_dynamic_reflective_expr_or_alias(&l.body)
@@ -13031,17 +13045,57 @@ impl ExtractCtx<'_> {
         }
     }
 
-    fn record_unknown_receiver_dyn_reflect_escape(&mut self) {
+    fn record_unknown_receiver_dyn_reflect_escape(&mut self, expr: &Expr) {
         if let Some(ref sym) = self.current_enclosing_symbol {
             self.symbol_escaped_dyn_reflect.insert(sym.clone());
         } else {
             self.module_escaped_dyn_reflect = true;
         }
+        let in_post_init = self
+            .current_fn_qualname
+            .as_deref()
+            .is_some_and(|qual| qual.ends_with(".__post_init__"));
+        let field_line = in_post_init
+            .then(|| self.dataclass_field_read_line(expr))
+            .flatten();
         if let Some(ref qual) = self.current_fn_qualname {
             self.fn_escaped_dyn_reflect.insert(qual.clone());
+            if in_post_init {
+                let sites = self
+                    .dataclass_field_read_lines
+                    .entry(qual.clone())
+                    .or_insert_with(|| Some(BTreeSet::new()));
+                if let Some(line) = field_line {
+                    if let Some(sites) = sites {
+                        sites.insert(line);
+                    }
+                } else {
+                    *sites = None;
+                }
+            }
         } else {
             self.top_level_escaped_dyn_reflect = true;
         }
+    }
+
+    fn dataclass_field_read_line(&mut self, expr: &Expr) -> Option<u32> {
+        let Expr::Call(call) = expr else {
+            return None;
+        };
+        let [Expr::Name(_), Expr::Attribute(field_name)] = call.arguments.args.as_slice() else {
+            return None;
+        };
+        if !matches!(call.func.as_ref(), Expr::Name(name) if name.id.as_str() == "getattr")
+            || !call.arguments.keywords.is_empty()
+            || field_name.attr.as_str() != "name"
+            || !matches!(field_name.value.as_ref(), Expr::Name(_))
+        {
+            return None;
+        }
+        let range = call.range();
+        let start = self.byte_offset_to_line_1based(range.start().into());
+        let end = self.byte_offset_to_line_1based(u32::from(range.end()) - 1);
+        (start == end).then_some(start)
     }
 
     fn is_io_or_path_receiver_expr(&self, expr: &Expr) -> bool {

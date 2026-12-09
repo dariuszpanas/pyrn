@@ -172,6 +172,9 @@ pub struct DynamicTestTrace {
     /// Exact module attribute bindings checked while executing the reflection plan.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub verified_reexport_bindings: BTreeSet<String>,
+    /// Dataclass method scopes whose boot-time field reads were verified for this test.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub verified_dataclass_field_reads: BTreeSet<String>,
     /// Repository-relative non-Python assets opened/read during this test.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_assets: Vec<String>,
@@ -498,6 +501,7 @@ pub struct AggregatedDynamicDeps {
     pub executed_py_files: BTreeSet<String>,
     pub executed_symbols: BTreeSet<String>,
     pub verified_reexport_bindings: BTreeSet<String>,
+    pub verified_dataclass_field_reads: BTreeSet<String>,
     pub read_assets: BTreeSet<String>,
     pub listed_dirs: BTreeSet<String>,
     /// Observed environment variable names read dynamically (keys only; raw values are never stored).
@@ -536,13 +540,18 @@ pub struct AggregatedDynamicDeps {
 }
 
 impl AggregatedDynamicDeps {
-    fn merge_verified_reexports(&mut self, bindings: &BTreeSet<String>) {
+    fn merge_verified_reflection(&mut self, trace: &DynamicTestTrace) {
         // An observation from one parameter variant cannot verify another.
         if self.dynamic_test_count == 0 {
-            self.verified_reexport_bindings.clone_from(bindings);
+            self.verified_reexport_bindings
+                .clone_from(&trace.verified_reexport_bindings);
+            self.verified_dataclass_field_reads
+                .clone_from(&trace.verified_dataclass_field_reads);
         } else {
             self.verified_reexport_bindings
-                .retain(|binding| bindings.contains(binding));
+                .retain(|binding| trace.verified_reexport_bindings.contains(binding));
+            self.verified_dataclass_field_reads
+                .retain(|scope| trace.verified_dataclass_field_reads.contains(scope));
         }
     }
 
@@ -811,7 +820,7 @@ impl DynamicTraceIndex {
                 insert_str_if_absent(&mut file_agg.executed_symbols, sym);
                 insert_str_if_absent(&mut base_agg.executed_symbols, sym);
             }
-            base_agg.merge_verified_reexports(&t.verified_reexport_bindings);
+            base_agg.merge_verified_reflection(&t);
             for asset in &t.read_assets {
                 let norm = normalize_rel_path(asset);
                 insert_str_if_absent(&mut file_agg.read_assets, &norm);
