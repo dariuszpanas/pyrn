@@ -20,6 +20,7 @@ jobs:
     if: >-
       (
         github.event_name == 'pull_request_target' &&
+        (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
         github.event.pull_request.base.ref == github.event.repository.default_branch &&
         github.event.pull_request.draft == false &&
         github.event.pull_request.user.login != 'github-actions[bot]'
@@ -41,19 +42,23 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 1
-    permissions: {}
+    permissions:
+      pull-requests: read
     outputs:
       pull_request_number: ${{ steps.resolve.outputs.pull_request_number }}
       wait_seconds: ${{ steps.resolve.outputs.wait_seconds }}
     steps:
       - name: Extract bounded pull-request target
         id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 -I -S - <<'PY'
           import json
           import os
           import pathlib
           import re
+          import subprocess
 
           event_name = os.environ["GITHUB_EVENT_NAME"]
           repository = os.environ["GITHUB_REPOSITORY"]
@@ -68,6 +73,7 @@ jobs:
               pr = payload.get("pull_request") or {}
               repo = payload.get("repository") or {}
               base = pr.get("base") or {}
+              head_sha = (pr.get("head") or {}).get("sha")
               user = pr.get("user") or {}
               number = pr.get("number")
               if (
@@ -79,9 +85,23 @@ jobs:
                   and isinstance(number, int)
                   and not isinstance(number, bool)
                   and 1 <= number <= 10**18
+                  and isinstance(head_sha, str)
+                  and re.fullmatch(r"[0-9a-f]{40}", head_sha)
               ):
-                  pr_number = number
-                  wait_seconds = 600
+                  # Check the live target before entering the per-PR publication group.
+                  live = subprocess.check_output(
+                      [
+                          "gh", "api", f"repos/{repository}/pulls/{number}",
+                          "--jq", "[.head.sha,.base.ref,.state,.draft] | @tsv",
+                      ],
+                      text=True,
+                      timeout=20,
+                  ).strip().split("\t")
+                  if live == [head_sha, base.get("ref"), "open", "false"]:
+                      pr_number = number
+                      wait_seconds = 600
+                  else:
+                      print("Pull request target changed before review scheduling.")
           elif event_name == "workflow_run":
               run = payload.get("workflow_run") or {}
               repo = run.get("repository") or {}
@@ -127,7 +147,7 @@ jobs:
     if: needs.resolve.outputs.pull_request_number != ''
     concurrency:
       group: pyrn-pr-review-${{ needs.resolve.outputs.pull_request_number }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request_target' && github.event.action == 'synchronize' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
