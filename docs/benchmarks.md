@@ -303,6 +303,30 @@ The table uses the median wall times from pyrn's run reports over two cold and w
 All 981 case outcomes matched, including the 910 cached passes. The fixed binary also reused
 636 test families on a warm run using the cache directory created by the baseline.
 
+### Rich with guarded checkout paths on native Windows
+
+!!! note "Unreleased"
+    Native Windows checkout-path verification is an unreleased change.
+    [Unreleased changes](changelog.md#unreleased)
+
+Rich revision `3a109ccd` ran on native Windows with CPython 3.12.15 and pytest 9.2.0.
+Both release builds used Verify strict mode with result caching and symbol tracing. Each build
+ran three cold and warm pairs serially with 16 workers on 16 physical cores. Cold runs started
+with fresh state directories. Both builds used a fixture-local copy of `box.ASCII` in the
+test that edits the border. Every run matched the same 984 passes and 23 skips.
+[Rich table fixture](https://github.com/Textualize/rich/blob/3a109ccdffe5b2d0e30684a304fbd388e99ce57b/tests/test_table.py#L297-L309)
+
+| Build | Median cold | Median warm | Warm family hits | Passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| Main at `1da26d2` | 4.362 s | 4.277 s | 0 | 0 |
+| With Windows checkout-path verification | 4.422 s | 2.445 s | 568–594 | 671–697 |
+
+The three warm samples were 4.283 s, 4.277 s, and 4.233 s on main, and 2.369 s, 4.068 s,
+and 2.445 s with the fix. The baseline conservatively tainted all 694 families because of
+Rich's import-time `os.path.abspath(os.getcwd())` assignment. The fixed worker verified the
+stock Windows normalization on the checkout's drive-qualified path.
+[Windows cache reuse issue](https://github.com/dariuszpanas/pyrn/issues/255)
+
 ### Pydantic import tracing
 
 The import tracing comparison used Pydantic at `37dc34b4` on Ubuntu 24.04 and requested four workers.

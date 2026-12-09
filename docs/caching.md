@@ -200,6 +200,13 @@ checkout location. Other `abspath` calls retain their usual taint rules.
     reused in a sibling function can qualify for Verify cache reuse. Assignments through
     `global` and `nonlocal` declarations retain conservative filesystem escape tracking.
 
+    On native Windows CPython 3.12, the same module assignment can qualify when the
+    working directory matches the checkout's drive-qualified path. The worker verifies the
+    frozen standard-library code, live native function bindings, and that both Windows
+    path operations preserve the checkout path. Other path shapes and rebound functions
+    carry a reflective taint.
+    [Windows path normalization](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew)
+
 Namespace access inside a Python file read solely as data—or inside a verified unexecuted
 `if ... and __name__ == "__main__":` body (while any preceding guard operand is still analyzed at
 import time)—does not activate this policy.

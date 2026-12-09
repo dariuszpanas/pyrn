@@ -340,7 +340,6 @@ def test_depends_on_app():
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn guarded_cwd_abspath_caches_and_reruns_after_asset_change() {
     let Some(python) = test_python() else {
@@ -349,13 +348,18 @@ async fn guarded_cwd_abspath_caches_and_reruns_after_asset_change() {
     let capability = Command::new(&python)
         .args([
             "-c",
-            r#"import posix, posixpath, sys
+            r#"import os, sys
 
 if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
     print('skip')
-elif (posixpath.__spec__.origin == 'frozen'
-      and posixpath.normpath is getattr(posix, '_path_normpath', None)):
-    print('guarded')
+elif os.name in ('nt', 'posix'):
+    native = __import__(os.name)
+    guarded = (
+        os.path.__spec__.origin == 'frozen'
+        and os.path.normpath is getattr(native, '_path_normpath', None)
+        and (os.name != 'nt' or os.path._getfullpathname is native._getfullpathname)
+    )
+    print('guarded' if guarded else 'fallback')
 else:
     print('fallback')
 "#,
@@ -463,6 +467,54 @@ def test_version():
             outcomes["tests/test_independent.py::test_independent"],
             TestOutcome::Cached
         );
+    }
+
+    #[cfg(windows)]
+    if supports_guard {
+        // Rebind a native dependency only while the exact assignment runs.
+        // The replacement returns the same path, so only the proof changes.
+        write_text(&repo.join("VERSION"), "first\n");
+        write_text(
+            &repo.join("app/__init__.py"),
+            r#"import os
+
+original_fullpath = os.path._getfullpathname
+try:
+    os.path._getfullpathname = lambda path: original_fullpath(path)
+    ROOT = os.path.abspath(os.getcwd())
+finally:
+    os.path._getfullpathname = original_fullpath
+"#,
+        );
+        let rebound = execute_unified_run_with_env(&opts, Some(&env))
+            .await
+            .expect("run with rebound Windows path function");
+        assert_eq!(rebound.report.exit_code, 0, "{:?}", rebound.report.results);
+        let version_trace = rebound
+            .report
+            .traces
+            .iter()
+            .find(|trace| trace.nodeid == "tests/test_version.py::test_version")
+            .expect("trace for the path-dependent test");
+        assert!(
+            version_trace
+                .taint_reasons
+                .iter()
+                .any(|reason| reason == "dynamic:reflect_line:app/__init__.py::<module>"),
+            "{version_trace:?}"
+        );
+        let rebound_warm = execute_unified_run_with_env(&opts, Some(&env))
+            .await
+            .expect("repeat with rebound Windows path function");
+        assert_eq!(
+            rebound_warm.report.exit_code, 0,
+            "{:?}",
+            rebound_warm.report.results
+        );
+        assert!(rebound_warm.report.results.iter().any(|row| {
+            row.nodeid == "tests/test_version.py::test_version"
+                && row.outcome == TestOutcome::Passed
+        }));
     }
 }
 
