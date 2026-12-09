@@ -98,6 +98,34 @@ after accounting for one ID containing a runner-specific import path. The pytest
 inventory showed one package-scoped definition, `package_mocker`, with no collected tests
 requesting it. [Pydantic workload](https://github.com/pydantic/pydantic/tree/37dc34b4f001191b4f3db707cc52bac95baf17f0)
 
+The WSL 2 scheduler grouped all 244 files when either `devtools` or `pytest-memray` remained
+enabled. Discovery treated their setup and imports as potential package fixture registration.
+Disabling both plugins restored 125 scheduling units and 16 workers. The timing comparison kept
+the earlier display-ID and `inline_snapshot` controls. Both runners used the same Rust-backed
+`pydantic-core` 2.50.0 extension and matched the 13,573 case outcomes in each profile.
+
+| WSL 2 Pydantic control | pytest-xdist workers | pytest-xdist median | pyrn workers | pyrn median |
+| --- | ---: | ---: | ---: | ---: |
+| `devtools` and `pytest-memray` enabled | 16 | 16.001 s | 1 | 56.696 s |
+| Both plugins disabled for diagnosis | 16 | 15.779 s | 16 | 17.165 s |
+
+### Pydantic fixture scheduling on native Windows
+
+On the same workstation, a native Windows comparison used pyrn at `d3b0d3a` and Pydantic at
+`37dc34b4` with CPython 3.12.15, pytest 9.1.1, and `pydantic-core` 2.50.0. Pydantic's test
+dependencies omit `pytest-memray` on Windows. The four serial invocations requested 16 workers
+and used one hardware thread per physical core. Result caching and symbol tracing were disabled.
+Both profiles matched all 12,844 case outcomes after accounting for process-local addresses and
+two display IDs that included the worker's import path or serializer field order.
+
+| Native Windows Pydantic profile | Active workers | Cold wall samples | Median |
+| --- | ---: | ---: | ---: |
+| Standard plugins | 1 | 64.649 s, 46.695 s | 55.672 s |
+| `-p no:devtools` diagnostic | 16 | 10.742 s, 9.348 s | 10.045 s |
+
+The diagnostic changed only the active `devtools` plugin. The standard profile grouped all
+244 files into one unit, and the diagnostic scheduled 125 units.
+
 ## django-ray SQLite on four hosted vCPUs
 
 The benchmark uses the SQLite test lane at django-ray revision `d0719b0`. The lane excludes live
