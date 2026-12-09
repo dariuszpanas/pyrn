@@ -90,3 +90,7 @@ Every push to `main` builds and publishes the clean site to GitHub Pages via
 - **Keep docs synchronized with code:** update the owning reference page under `docs/` whenever
   CLI flags, config keys, receipt schemas, or public Rust APIs change, and summarize user-visible
   changes under `## [Unreleased]` in both `CHANGELOG.md` and [Changelog](changelog.md).
+- Use an `!!! note "Unreleased"` admonition beside behavior or benchmark results that depend on
+  changes after the latest release. Link the note to the changelog and identify the release or
+  commit used for each benchmark build. Update the label to the release version when the change
+  ships. [Unreleased changelog](changelog.md#unreleased)
