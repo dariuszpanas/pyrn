@@ -526,8 +526,7 @@ pub async fn execute_unified_run_with_env(
                 &executed_full,
             );
             let py_ver = resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
-            let backend =
-                merged_traces_backend(loaded_trace_in.as_ref(), &merged, Some(&report), false);
+            let backend = merged_traces_backend(loaded_trace_in.as_ref(), &merged, Some(&report));
             write_trace_file(
                 trace_out,
                 &merged,
@@ -587,8 +586,7 @@ pub async fn execute_unified_run_with_env(
                     );
                     let py_ver =
                         resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
-                    let backend =
-                        merged_traces_backend(loaded_trace_in.as_ref(), &merged, None, false);
+                    let backend = merged_traces_backend(loaded_trace_in.as_ref(), &merged, None);
                     write_trace_file(trace_out, &merged, wall_ms as f64, &py_ver, backend, false)?;
                 }
                 return Ok(UnifiedRunOutcome {
@@ -1876,7 +1874,7 @@ pub async fn execute_unified_run_with_env(
                 &executed_full_files,
             );
             let local_backend =
-                merged_traces_backend(Some(&dynamic_idx), &merged_list, Some(&report), false);
+                merged_traces_backend(Some(&dynamic_idx), &merged_list, Some(&report));
             let _ = write_trace_file(
                 &persisted_trace_path,
                 &merged_list,
@@ -1888,16 +1886,14 @@ pub async fn execute_unified_run_with_env(
             if shared_trace_path != persisted_trace_path {
                 let existing_shared = shared_trace_path
                     .is_file()
-                    .then(|| DynamicTraceIndex::load_json(&shared_trace_path).ok())
-                    .flatten();
+                    .then(|| fs::read_to_string(&shared_trace_path).ok())
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok());
+                let incoming_backend = merged_traces_backend(None, &report.traces, Some(&report));
+                let shared_backend =
+                    shared_traces_backend(existing_shared.as_ref(), incoming_backend);
                 let shared_merged =
-                    merge_traces_union_non_destructive(existing_shared.as_ref(), &report.traces);
-                let shared_backend = merged_traces_backend(
-                    existing_shared.as_ref(),
-                    &shared_merged,
-                    Some(&report),
-                    true,
-                );
+                    merge_traces_union_non_destructive(existing_shared, &report.traces);
                 let _ = write_trace_file(
                     &shared_trace_path,
                     &shared_merged,
@@ -2335,7 +2331,7 @@ pub async fn execute_unified_run_with_env(
                 runtime_fp_opt.as_ref(),
             )
         });
-        let backend = merged_traces_backend(export_base, &merged, Some(&report), false);
+        let backend = merged_traces_backend(export_base, &merged, Some(&report));
         write_trace_file(
             trace_out,
             &merged,
@@ -4581,11 +4577,17 @@ fn merge_executed_symbols_non_destructive(
 /// preserves absent-file entries from sibling branches and unions all dependency/taint sets per
 /// `nodeid` so a branch that drops a runtime dependency can never erase TIA edges for sibling worktrees.
 fn merge_traces_union_non_destructive(
-    base: Option<&DynamicTraceIndex>,
+    base: Option<DynamicTraceFile>,
     new_traces: &[DynamicTestTrace],
 ) -> Vec<DynamicTestTrace> {
-    let mut by_nodeid: BTreeMap<String, DynamicTestTrace> =
-        base.map(|idx| idx.by_nodeid.clone()).unwrap_or_default();
+    let mut by_nodeid: BTreeMap<String, DynamicTestTrace> = base
+        .into_iter()
+        .flat_map(|file| file.into_expanded().tests)
+        .map(|mut trace| {
+            trace.file_path = normalize_rel_path(&trace.file_path);
+            (trace.nodeid.clone(), trace)
+        })
+        .collect();
     for tr in new_traces {
         let norm_file = normalize_rel_path(&tr.file_path);
         if let Some(prev) = by_nodeid.get_mut(&tr.nodeid) {
@@ -4647,7 +4649,6 @@ fn merged_traces_backend(
     existing: Option<&DynamicTraceIndex>,
     merged: &[DynamicTestTrace],
     report: Option<&RunReport>,
-    is_union: bool,
 ) -> &'static str {
     let incoming = report.map_or(&[][..], |r| r.traces.as_slice());
     let incoming_nodeids: BTreeSet<&str> = incoming.iter().map(|t| t.nodeid.as_str()).collect();
@@ -4670,9 +4671,6 @@ fn merged_traces_backend(
             Some(prev) => merged.iter().all(|tr| {
                 if incoming_nodeids.contains(tr.nodeid.as_str()) {
                     incoming_ok
-                        && (!is_union
-                            || !prev.by_nodeid.contains_key(&tr.nodeid)
-                            || prev_base_ok(prev, &base_nodeid(&tr.nodeid)))
                 } else {
                     prev_base_ok(prev, &base_nodeid(&tr.nodeid))
                 }
@@ -4714,6 +4712,32 @@ fn merged_traces_backend(
         reflect_lines_backend(all_getattr_ctx, all_cwd_abspath)
     } else {
         "pyrn-worker.sys.monitoring+audit+environ+symbols"
+    }
+}
+
+fn shared_traces_backend(
+    previous: Option<&DynamicTraceFile>,
+    incoming_backend: &'static str,
+) -> &'static str {
+    let Some(previous) = previous.filter(|file| !file.tests.is_empty()) else {
+        return incoming_backend;
+    };
+    // A shared merge retains evidence from every prior case, including cases
+    // also present in the new run. Both file headers must attest each feature.
+    let both = |verified: fn(&str) -> bool| {
+        verified(&previous.monitoring_backend) && verified(incoming_backend)
+    };
+    if !both(pyrn_core::is_verified_pep669_audit_backend) {
+        ""
+    } else if !both(pyrn_core::is_verified_symbol_backend) {
+        "pyrn-worker.sys.monitoring+audit+environ"
+    } else if !both(pyrn_core::is_verified_reflect_lines_backend) {
+        "pyrn-worker.sys.monitoring+audit+environ+symbols"
+    } else {
+        reflect_lines_backend(
+            both(pyrn_core::is_verified_getattr_ctx_backend),
+            both(pyrn_core::is_verified_cwd_abspath_backend),
+        )
     }
 }
 
@@ -6163,14 +6187,14 @@ mod cas_config_tests {
             duration_ms: 0.5,
             ..DynamicTestTrace::default()
         };
-        let base = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        let base = DynamicTraceFile {
             schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
             python_version: "3.12".to_owned(),
             monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned(),
             total_wall_ms: 1.5,
             file_shared: BTreeMap::new(),
             tests: vec![prev_trace, sibling_only],
-        });
+        };
         let inc_trace = DynamicTestTrace {
             nodeid: "tests/test_a.py::test_mix".to_owned(),
             file_path: "tests\\test_a.py".to_owned(),
@@ -6198,7 +6222,7 @@ mod cas_config_tests {
             taint_reasons: vec!["dynamic:t2".to_owned()],
         };
 
-        let merged = merge_traces_union_non_destructive(Some(&base), &[inc_trace]);
+        let merged = merge_traces_union_non_destructive(Some(base), &[inc_trace]);
         assert_eq!(merged.len(), 2, "sibling-branch trace must be preserved");
         let mix = merged
             .iter()
@@ -6252,16 +6276,33 @@ mod cas_config_tests {
                 ..DynamicTestTrace::default()
             })
             .collect();
-        let bulk_base = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
-            schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
-            python_version: "3.12".to_owned(),
-            monitoring_backend: "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned(),
-            total_wall_ms: 150.0,
-            file_shared: BTreeMap::new(),
-            tests: bulk.clone(),
-        });
-        let bulk_merged = merge_traces_union_non_destructive(Some(&bulk_base), &bulk);
+        let bulk_base = DynamicTraceFile::compact_v2(
+            &bulk,
+            150.0,
+            "3.12".to_owned(),
+            "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned(),
+        );
+        let bulk_merged = merge_traces_union_non_destructive(Some(bulk_base), &bulk);
         assert_eq!(bulk_merged.len(), 150);
         assert_eq!(bulk_merged[0].executed_symbols.len(), 400);
+    }
+
+    #[test]
+    fn shared_trace_header_requires_both_runs_to_attest_retained_evidence() {
+        let incoming = reflect_lines_backend(true, true);
+        let mut previous = DynamicTraceFile::default();
+        assert_eq!(shared_traces_backend(Some(&previous), incoming), incoming);
+
+        previous.tests.push(DynamicTestTrace::default());
+        assert_eq!(shared_traces_backend(Some(&previous), incoming), "");
+        previous.monitoring_backend = reflect_lines_backend(false, true).to_owned();
+        assert_eq!(
+            shared_traces_backend(Some(&previous), incoming),
+            reflect_lines_backend(false, true),
+        );
+        assert_eq!(
+            shared_traces_backend(Some(&previous), reflect_lines_backend(true, false)),
+            reflect_lines_backend(false, false),
+        );
     }
 }

@@ -15,6 +15,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   verified symbol traces and function scopes are available. [Issue #267](https://github.com/dariuszpanas/pyrn/issues/267)
 - Scope cache results that use verified absolute interpreter-prefix normalization to the
   active interpreter prefix. [Issue #269](https://github.com/dariuszpanas/pyrn/issues/269)
+- Merge worktree-shared traces directly from case records and the existing verification header.
+  [Issue #272](https://github.com/dariuszpanas/pyrn/issues/272)
 
 ### Fixed
 

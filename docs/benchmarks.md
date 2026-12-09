@@ -446,6 +446,30 @@ hit telemetry subprocess timeouts and worker restarts. The standard plugins requ
 finalization in both successful pairs. [Worker group issue](https://github.com/dariuszpanas/pyrn/issues/257)
 · [Native telemetry timeouts](https://github.com/dariuszpanas/pyrn/issues/259)
 
+### FastAPI shared trace persistence
+
+!!! note "Unreleased diagnostic comparison"
+    Shared trace persistence is an unreleased optimization. Both builds used the same local
+    diagnostic change to allow reuse with inline-snapshot inactive.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Inline-snapshot investigation](https://github.com/dariuszpanas/pyrn/issues/271)
+
+FastAPI at `0124309e` ran with CPython 3.12.16, pytest 9.1.1, and
+`--no-logfire --inline-snapshot=disable`. Each sample ran serially with 16 active workers on
+16 physical cores in WSL 2. Each build ran two cold, first-warm, and repeat-warm sequences
+in opposite build order. All 12 samples matched the 5,222 case outcomes from pytest-xdist
+with `--dist=loadgroup` (5,210 passed, 11 skipped, one xfailed), with zero worker restarts.
+
+| Phase | Baseline elapsed | Updated elapsed | Baseline cache persistence | Updated cache persistence |
+| --- | ---: | ---: | ---: | ---: |
+| Cold from an empty cache | 18.42 s | 17.84 s | 2.18 s | 2.21 s |
+| First warm | 19.62 s | 18.82 s | 3.55 s | 2.70 s |
+| Repeat warm | 21.82 s | 20.87 s | 3.74 s | 2.79 s |
+
+The table reports medians. The updated build reused 821–927 passing cases across the four warm
+runs. Repeat-warm trace loading still took 2.74 s at the median, compared with 2.79 s on the
+baseline. [Trace overhead investigation](https://github.com/dariuszpanas/pyrn/issues/272)
+
 ### Rich with a checkout-local cache
 
 A separate comparison ran the same 981 Rich cases at `3a109ccd` with four workers, pytest
