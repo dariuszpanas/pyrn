@@ -64,6 +64,13 @@ If a repeat with `--cache` still runs every case, check `tests_cached`, `dynamic
 and `session_finalization_required` in the report. Late plugin registration or required session
 finalization can prevent reuse. [Cache eligibility rules](caching.md#what-a-cache-hit-verifies)
 
+In inline-snapshot 0.37.0, `--inline-snapshot=disable` leaves the plugin's session hook registered.
+For a run that can omit snapshot reporting, compare with `-p no:inline_snapshot` in the pytest
+arguments after `--`. Check case outcomes and elapsed time before keeping that profile. In the
+unreleased FastAPI comparison, excluding the plugin recovered warm cache hits. The profile with
+the plugin loaded in disable mode finished sooner.
+[FastAPI plugin comparison](benchmarks.md#fastapi-with-inline-snapshot-excluded)
+
 In the Pydantic benchmarks, the standard plugin set used one worker. The Windows diagnostic
 restored parallelism with `-p no:devtools`. The WSL 2 diagnostic also passed `-p no:memray`.
 Both diagnostics checked test outcomes before comparing times. [Pydantic benchmark profiles](benchmarks.md#other-oss-suites-on-16-physical-cores)

@@ -492,6 +492,30 @@ The table reports medians. The updated build reused 777–950 passing cases on w
 Repeat-warm cache persistence took 2.81 s at the median, compared with 2.80 s on the baseline.
 [Trace overhead investigation](https://github.com/dariuszpanas/pyrn/issues/272)
 
+### FastAPI with inline-snapshot excluded
+
+!!! note "Unreleased"
+    Both profiles used the same unreleased source build at `1c7f2b7`.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Worktree trace loading](https://github.com/dariuszpanas/pyrn/pull/274)
+
+FastAPI `0124309e` ran serially with CPython 3.12.16, pytest 9.1.1, inline-snapshot 0.37.0,
+and 16 active workers on 16 physical cores in WSL 2. Both profiles used `--no-logfire`.
+Each profile ran once under pytest-xdist 3.8.0 with `--dist=loadgroup` and twice under pyrn
+with Verify strict caching and symbol tracing. Pyrn ran from an empty cache, then ran
+first-warm and repeat-warm samples in each round. All runs matched the same 5,222 case
+outcomes with zero worker restarts.
+
+| Pytest flag | Xdist elapsed | Pyrn cold | Pyrn first warm | Pyrn repeat warm | Warm passing cases reused |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--inline-snapshot=disable` | 25.50 s | 16.16 s | 14.75 s | 14.78 s | 0 |
+| `-p no:inline_snapshot` | 24.12 s | 17.85 s | 18.78 s | 18.66 s | 627–869 |
+
+Pyrn times are medians. The loaded plugin required session finalization even in disable mode.
+Removing the plugin allowed result reuse in this comparison. The reuse profile spent about
+3.6 s on trace loading and cache persistence per warm run and had higher warm elapsed times.
+[Inline-snapshot investigation](https://github.com/dariuszpanas/pyrn/issues/271)
+
 ### Rich with a checkout-local cache
 
 A separate comparison ran the same 981 Rich cases at `3a109ccd` with four workers, pytest
