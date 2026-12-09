@@ -11,8 +11,9 @@ and Python environment.
 [Checkout-local cache fix](https://github.com/dariuszpanas/pyrn/pull/240)
 · [Resolved annotation tracking](https://github.com/dariuszpanas/pyrn/pull/241)
 
-The workstation comparisons primarily use WSL 2, with a separate native Windows Pydantic
-comparison. Hosted runs use Ubuntu 24.04. The initial comparisons use CPython 3.12.15.
+The workstation comparisons use WSL 2 and native Windows. Hosted runs use Ubuntu 24.04.
+The latest workstation comparison covers all five suites with 16 physical cores.
+[Unreleased workstation comparison](#unreleased-workstation-comparison)
 
 ## django-ray on 16 physical cores
 
@@ -281,6 +282,47 @@ The candidate's median cold time was **87.958 s**, 29.0% longer than 0.4.0's **6
 separately from its test requests. [Hosted django-ray comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48159544193/job/147808225610)
 
 ## Verify CAS on five public suites
+
+### Unreleased workstation comparison
+
+!!! note "Unreleased"
+    The pyrn build uses source at `79c3509`.
+    [Trace snapshot change](https://github.com/dariuszpanas/pyrn/pull/278)
+    · [Unreleased changes](changelog.md#unreleased)
+
+Each suite ran two cold and warm pairs serially with Verify strict caching and symbol tracing,
+using `--role verify --tier strict --cache --trace-granularity symbol`. Each cold run started
+with an empty cache. Each warm run reused that cache. Both runners requested 16 workers, with
+affinity set to one hardware thread per physical core. Flask used 15 active workers on warm
+runs. Every other pyrn sample used 16 active workers. Each suite matched a fresh pytest-xdist
+3.8.0 reference by case ID and outcome, with zero pyrn worker restarts.
+
+| Suite | Host | Cases | pytest-xdist | pyrn cold | pyrn warm | Warm passing cases reused |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| django-ray `d0719b0` | WSL 2 | 12,673 | 74.05 s | 41.97 s | 39.66 s | 0 |
+| Pydantic `37dc34b4` | Windows | 12,844 | 27.54 s | 16.57 s | 18.82 s | 0 |
+| FastAPI `0124309e` | WSL 2 | 5,222 | 24.30 s | 17.76 s | 18.28 s | 851–1,022 |
+| Rich `3a109ccd` | Windows | 1,007 | 6.68 s | 4.29 s | 2.23 s | 667–712 |
+| Flask `49943b5a` | WSL 2 | 494 | 2.52 s | 1.15 s | 0.96 s | 206 |
+
+The table shows process elapsed time with outcome recording enabled, including pyrn's detailed
+JSON report. The pyrn times are medians. The native Windows runs used CPython 3.12.15, and WSL 2
+used CPython 3.12.16. django-ray and Rich used pytest 9.2.0. The other suites used pytest 9.1.1.
+
+- django-ray ran the full default lane with `-m 'not real_ray and not live_cluster and not
+  postgresql'`. The standard profile required session finalization.
+  [Django-ray eligibility investigation](https://github.com/dariuszpanas/pyrn/issues/279)
+- Pydantic excluded Devtools, the Hypothesis pytest plugin, inline-snapshot, and Faker. The
+  xdist control normalized process-specific display IDs during collection, and the comparison
+  verified unique case IDs and matching outcomes.
+  [Pydantic trace snapshot profile](#pydantic-trace-snapshots-on-native-windows)
+- FastAPI used `--no-logfire -p no:inline_snapshot`, with grouped xdist scheduling. The row
+  uses first-warm samples. [FastAPI trace snapshot profile](#fastapi-parallel-trace-snapshots)
+- The unmodified Rich checkout reproduced four order-dependent failures after a test mutated
+  `box.ASCII`. Both runners used the documented fixture-local copy in a scratch checkout.
+  [Rich workload patch](https://github.com/dariuszpanas/pyrn/blob/fc82d0a4d888294ba6a1a853fcda5c7cf6adc450/scripts/benchmark-rich-isolation.patch)
+
+### 0.5.0 candidate comparison
 
 These runs use `--role verify --tier strict --cache --trace-granularity symbol`. Each cold run
 starts with an empty result cache. The warm run repeats the command with the same cache and
