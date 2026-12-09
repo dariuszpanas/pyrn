@@ -21,6 +21,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   from the retained local and shared records. [Issue #272](https://github.com/dariuszpanas/pyrn/issues/272)
 - Process independent records and file groups in parallel when compacting or expanding large
   Verify trace snapshots. [Issue #277](https://github.com/dariuszpanas/pyrn/issues/277)
+- Build the dependency index for independent test files in parallel when loading large Verify
+  trace snapshots. [Issue #285](https://github.com/dariuszpanas/pyrn/issues/285)
 
 ### Fixed
 

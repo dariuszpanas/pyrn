@@ -15,6 +15,87 @@ use pyrn_core::{
 };
 
 #[test]
+fn large_trace_index_preserves_family_evidence_across_normalized_and_legacy_paths() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .expect("two-thread trace index pool");
+    let mut traces = Vec::new();
+    for case in 0..256 {
+        let (node_file, recorded_file, asset) = if case % 2 == 0 {
+            ("tests\\test_main.py", "tests/test_main.py", "data/main.txt")
+        } else {
+            ("tests/test_aux.py", "tests\\test_aux.py", "data/aux.txt")
+        };
+        let mut trace = DynamicTestTrace {
+            nodeid: format!("{node_file}::test_value[{case}]"),
+            file_path: recorded_file.to_owned(),
+            read_assets: vec![asset.to_owned()],
+            duration_ms: f64::from(case),
+            outcome: "passed".to_owned(),
+            verified_reexport_bindings: BTreeSet::from(["binding".to_owned()]),
+            verified_dataclass_field_reads: BTreeSet::from(["field".to_owned()]),
+            ..DynamicTestTrace::default()
+        };
+        if case == 1 {
+            trace.outcome = "failed".to_owned();
+            trace.taint_reasons = vec!["dynamic:daemon_untraced_imports".to_owned()];
+            trace.verified_reexport_bindings.clear();
+            trace.verified_dataclass_field_reads.clear();
+        }
+        traces.push(trace);
+    }
+    let build = |tests| {
+        pool.install(|| {
+            DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+                schema_version: TRACE_SCHEMA_VERSION_V2,
+                python_version: "3.12".to_owned(),
+                monitoring_backend: "sys.monitoring+audit+environ+symbols+reflect_lines".to_owned(),
+                total_wall_ms: 0.0,
+                file_shared: BTreeMap::new(),
+                tests,
+            })
+        })
+    };
+    let index = build(traces.clone());
+    let main = &index.by_base_nodeid["tests/test_main.py::test_value"];
+    let aux = &index.by_base_nodeid["tests/test_aux.py::test_value"];
+    assert_eq!(index.trace_count, 256);
+    assert_eq!(index.by_test_file.len(), 2);
+    assert_eq!(index.by_nodeid.len(), 256);
+    assert_eq!(main.passed_count, 128);
+    assert_eq!(
+        main.read_assets,
+        BTreeSet::from(["data/main.txt".to_owned()])
+    );
+    assert!(main.verified_reflect_lines);
+    assert!(main.verified_reexport_bindings.contains("binding"));
+    assert!(main.verified_dataclass_field_reads.contains("field"));
+    assert_eq!(aux.failed_count, 1);
+    assert!(!aux.verified_reflect_lines);
+    assert!(aux.verified_reexport_bindings.is_empty());
+    assert!(aux.verified_dataclass_field_reads.is_empty());
+
+    traces.push(DynamicTestTrace {
+        nodeid: "tests/test_main.py::test_value[legacy]".to_owned(),
+        file_path: "tests/collected_as_a_different_file.py".to_owned(),
+        read_assets: vec!["data/legacy.txt".to_owned()],
+        outcome: "passed".to_owned(),
+        ..DynamicTestTrace::default()
+    });
+    let index = build(traces);
+    let main = &index.by_base_nodeid["tests/test_main.py::test_value"];
+    assert_eq!(main.passed_count, 129);
+    assert_eq!(
+        main.read_assets,
+        BTreeSet::from(["data/main.txt".to_owned(), "data/legacy.txt".to_owned()])
+    );
+    assert!(main.verified_reexport_bindings.is_empty());
+    assert!(main.verified_dataclass_field_reads.is_empty());
+    assert_eq!(index.by_test_file.len(), 3);
+}
+
+#[test]
 fn windows_env_folding_normalizes_reads_allowlist_prefixes_and_sandbox_keys_without_perturbing_posix()
  {
     let mut tree = InMemoryTree::default();

@@ -350,7 +350,9 @@ async fn compacted_large_trace_reruns_when_a_runtime_dependency_changes() {
         return;
     }
 
-    const CASES: usize = 256;
+    const CASES_PER_FILE: usize = 128;
+    const DEPENDENT_FILES: [&str; 2] = ["test_dependent_a.py", "test_dependent_b.py"];
+    const AFFECTED_CASES: usize = CASES_PER_FILE * DEPENDENT_FILES.len();
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
@@ -364,19 +366,19 @@ async fn compacted_large_trace_reruns_when_a_runtime_dependency_changes() {
         return int(data.read())
 "#,
     );
-    write_text(
-        &repo.join("test_dependent.py"),
-        &format!(
-            r#"import pytest
+    let test_source = format!(
+        r#"import pytest
 from dependency import factor
 
-@pytest.mark.parametrize('index', list(range({CASES})))
+@pytest.mark.parametrize('index', list(range({CASES_PER_FILE})))
 def test_factor(index):
     assert index >= 0
     assert factor() == 7
-"#
-        ),
+"#,
     );
+    for file in DEPENDENT_FILES {
+        write_text(&repo.join(file), &test_source);
+    }
     write_text(
         &repo.join("test_independent.py"),
         "def test_independent():\n    assert 2 + 2 == 4\n",
@@ -405,30 +407,32 @@ def test_factor(index):
     let cold = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("cold run");
-    assert_eq!(cold.report.passed, CASES + 1);
-    assert_eq!(cold.cache_seeded, 2);
+    assert_eq!(cold.report.passed, AFFECTED_CASES + 1);
+    assert_eq!(cold.cache_seeded, DEPENDENT_FILES.len() + 1);
     let saved: DynamicTraceFile = serde_json::from_slice(
         &fs::read(layout.project_dir.join("dynamic_traces.json")).expect("saved trace"),
     )
     .expect("parse compacted trace");
-    assert_eq!(saved.tests.len(), CASES + 1);
-    assert!(
-        saved.file_shared["test_dependent.py"]
-            .read_assets
-            .iter()
-            .any(|asset| asset == "data/factor.txt")
-    );
+    assert_eq!(saved.tests.len(), AFFECTED_CASES + 1);
+    for file in DEPENDENT_FILES {
+        assert!(
+            saved.file_shared[file]
+                .read_assets
+                .iter()
+                .any(|asset| asset == "data/factor.txt")
+        );
+    }
 
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
-    assert_eq!(warm.report.tests_cached, 2);
+    assert_eq!(warm.report.tests_cached, DEPENDENT_FILES.len() + 1);
 
     write_text(&asset, "99\n");
     let changed = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("run after editing the asset");
-    assert_eq!(changed.report.failed, CASES);
+    assert_eq!(changed.report.failed, AFFECTED_CASES);
     assert_eq!(changed.report.tests_cached, 1);
     assert!(changed.report.results.iter().any(|row| {
         row.nodeid == "test_independent.py::test_independent" && row.outcome == TestOutcome::Cached

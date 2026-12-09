@@ -206,6 +206,31 @@ less than the baseline control in this single pair.
 The candidate's warm control spent 5.39 s loading traces and 11.05 s in the CAS store phase.
 Its two trace snapshots totaled 109.5 MB. [Warm trace cost](https://github.com/dariuszpanas/pyrn/issues/285)
 
+### Django-ray parallel trace indexing
+
+!!! note "Unreleased diagnostic comparison"
+    Both builds use the local completion control from the field-read comparison and record
+    trace phase timings. [Unreleased changes](changelog.md#unreleased)
+    · [Warm trace cost](https://github.com/dariuszpanas/pyrn/issues/285)
+
+The unchanged django-ray `d0719b0` default lane ran one cold/warm pair per build, serially
+in WSL 2 with CPython 3.12.16, pytest 9.2.0, and one hardware thread per physical core.
+All four runs used 16 active workers, matched 12,624 passes and 49 skips, and had zero
+worker restarts.
+
+| Build | Cold elapsed | Warm elapsed | Warm passing cases reused |
+| --- | ---: | ---: | ---: |
+| Baseline `f65e366` | 49.84 s | 55.19 s | 2,525 |
+| Parallel trace indexing | 43.44 s | 45.70 s | 2,759 |
+
+| Warm index phase | Baseline | Parallel |
+| --- | ---: | ---: |
+| Build the lookup index | 5.342 s | 0.716 s |
+| Rebuild the index after test execution | 5.307 s | 0.735 s |
+
+The two index phases took 9.20 s less in the parallel build. The standard django-ray lane
+continues to require session completion. [Session completion follow-up](https://github.com/dariuszpanas/pyrn/issues/284)
+
 ## Other OSS suites on 16 physical cores
 
 Each invocation ran on its own on the same workstation with one hardware thread per physical core.
@@ -372,6 +397,7 @@ used CPython 3.12.16. django-ray and Rich used pytest 9.2.0. The other suites us
   [Django-ray eligibility investigation](https://github.com/dariuszpanas/pyrn/issues/279)
   · [Later re-export comparison](#django-ray-reflective-re-exports)
   · [Later field-read comparison](#django-ray-boot-time-dataclass-field-reads)
+  · [Trace indexing comparison](#django-ray-parallel-trace-indexing)
 - Pydantic excluded Devtools, the Hypothesis pytest plugin, inline-snapshot, and Faker. The
   xdist control normalized process-specific display IDs during collection, and the comparison
   verified unique case IDs and matching outcomes.
