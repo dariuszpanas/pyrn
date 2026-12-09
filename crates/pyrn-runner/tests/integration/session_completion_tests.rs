@@ -77,6 +77,110 @@ fn assert_failure(out: &pyrn_runner::UnifiedRunOutcome, expected_errors: usize) 
 }
 
 #[tokio::test]
+async fn stock_logging_restore_allows_cache_hits_until_a_dependency_changes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
+        ])
+        .status()
+        .unwrap()
+        .success()
+    {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    fixture(
+        &repo,
+        "",
+        r#"import pytest
+
+@pytest.fixture(autouse=True)
+def suspend_logging(pytestconfig):
+    manager = pytestconfig.pluginmanager
+    plugin = manager.unregister(name="logging-plugin")
+    assert plugin is not None
+    yield
+    assert manager.register(plugin, "logging-plugin") == "logging-plugin"
+
+def test_logging_is_suspended(pytestconfig):
+    assert pytestconfig.pluginmanager.get_plugin("logging-plugin") is None
+"#,
+    );
+    let dependency = repo.join("value_for_test.py");
+    fs::write(&dependency, "def value():\n    return 7\n").unwrap();
+    fs::write(
+        repo.join("tests/test_dependency.py"),
+        "from value_for_test import value\n\ndef test_dependency():\n    assert value() == 7\n",
+    )
+    .unwrap();
+
+    let opts = options(&repo, &cache, &python, false);
+    let cold = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert!(!cold.report.dynamic_plugin_registered);
+    assert_eq!(cold.cache_seeded, 1);
+
+    let outcome = |out: &pyrn_runner::UnifiedRunOutcome, suffix: &str| {
+        out.report
+            .results
+            .iter()
+            .find(|result| result.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing result {suffix}"))
+            .outcome
+    };
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert!(!warm.report.dynamic_plugin_registered);
+    assert_eq!(warm.report.tests_cached, 1);
+    assert_eq!(
+        outcome(&warm, "::test_dependency"),
+        pyrn_core::TestOutcome::Cached
+    );
+    assert_eq!(
+        outcome(&warm, "::test_logging_is_suspended"),
+        pyrn_core::TestOutcome::Passed
+    );
+
+    fs::write(&dependency, "def value():\n    return 999\n").unwrap();
+    let changed = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(changed.report.exit_code, 1, "{:?}", changed.report.results);
+    assert_eq!(changed.report.tests_cached, 0);
+    assert_eq!(
+        outcome(&changed, "::test_dependency"),
+        pyrn_core::TestOutcome::Failed
+    );
+
+    fs::write(&dependency, "def value():\n    return 7\n").unwrap();
+    fs::write(
+        repo.join("conftest.py"),
+        r#"registrations = []
+
+def pytest_plugin_registered(plugin_name):
+    if plugin_name == "logging-plugin":
+        registrations.append(plugin_name)
+"#,
+    )
+    .unwrap();
+    let observed = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        observed.report.exit_code, 0,
+        "{:?}",
+        observed.report.results
+    );
+    assert!(observed.report.dynamic_plugin_registered);
+    assert_eq!(
+        (observed.report.tests_cached, observed.cache_seeded),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
 async fn disabled_logfire_allows_cache_hits_until_a_dependency_changes() {
     disabled_logfire_cache_round_trip(false).await;
 }

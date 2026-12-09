@@ -186,6 +186,22 @@ the cold run. The remaining 70 cases reran with the same outcomes.
 Flask reported dynamic pytest plugin registration. FastAPI, Pydantic, and django-ray required
 session finalization. Work to improve cache reuse remains open. [Cache reuse tracking](https://github.com/dariuszpanas/pyrn/issues/219)
 
+### Flask with stock pytest logging restoration
+
+On native Windows, the published 0.5.0 binary and the proposed logging restoration change ran
+Flask at revision 49943b5a with CPython 3.12.15 and pytest 9.1.1. Each build ran three cold and
+warm pairs serially in Verify strict mode with result caching and symbol tracing enabled.
+Each pair used a fresh state directory, and all 12 runs used 16 workers on 16 physical cores
+and covered the same 494 passing cases. [Flask logging fixture](https://github.com/pallets/flask/blob/49943b5a94413a530761350f04e896f76e8d620e/tests/test_logging.py#L13-L31)
+
+| Build | Median cold | Median warm | Warm family hits | Passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| pyrn 0.5.0 | 1.927 s | 1.731 s | 0 | 0 |
+| With stock logging restoration | 2.120 s | 1.971 s | 17 | 28 |
+
+The six logging tests executed in every run. The candidate reused 28 passing cases on each warm
+run, and median warm wall time increased by 0.240 s relative to the published binary.
+
 ### FastAPI with stock pytest temporary-path cleanup
 
 A separate FastAPI comparison used `--no-logfire -p no:inline_snapshot` with both binaries.
