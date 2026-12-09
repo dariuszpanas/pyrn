@@ -61,6 +61,92 @@ fn clean_env() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
+async fn local_path_alias_allows_sibling_test_reuse_until_dependency_changes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
+        ])
+        .status()
+        .expect("check sys.monitoring support")
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let dependency = repo.join("dependency.py");
+    write_text(&dependency, "LABEL = 'ready'\n");
+    write_text(
+        &repo.join("paths.py"),
+        concat!(
+            "from pathlib import Path\n\n",
+            "def unused_namespace_path():\n",
+            "    package_path = Path('namespace')\n",
+            "    return package_path\n\n",
+            "def as_label(label):\n",
+            "    package_path = label\n",
+            "    return package_path\n\n",
+            "class Bag(dict):\n",
+            "    def __init__(self, value):\n",
+            "        super().__init__(value=value)\n\n",
+            "    def load(self, source, name):\n",
+            "        self[name] = getattr(source, name)\n",
+        ),
+    );
+    write_text(
+        &repo.join("test_paths.py"),
+        concat!(
+            "from dependency import LABEL\nfrom paths import Bag, as_label\n\n",
+            "def test_label():\n",
+            "    assert Bag(as_label(LABEL))['value'] == 'ready'\n",
+        ),
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(tmp.path().join("cache")),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(cold.report.exit_code, 0);
+    assert_eq!(cold.cache_seeded, 1, "{:?}", cold.report.bottlenecks);
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(warm.report.exit_code, 0);
+    assert_eq!(warm.report.tests_cached, 1);
+    assert_eq!(warm.report.results[0].outcome, TestOutcome::Cached);
+
+    write_text(&dependency, "LABEL = 'changed'\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(changed.report.exit_code, 1, "{:?}", changed.report.results);
+    assert_eq!(changed.report.tests_cached, 0);
+    assert_eq!(changed.report.results[0].outcome, TestOutcome::Failed);
+}
+
+#[tokio::test]
 async fn changing_an_installed_devtools_fixture_dependency_forces_a_rerun() {
     let Some(python) = test_python() else {
         return;

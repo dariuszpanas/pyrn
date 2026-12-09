@@ -235,6 +235,28 @@ and covered the same 494 passing cases. [Flask logging fixture](https://github.c
 The six logging tests executed in every run. The build with the fix reused 28 passing cases on
 each warm run, and median warm wall time increased by 0.228 s relative to the published binary.
 
+### Flask with function-local path aliases
+
+!!! note "Unreleased"
+    The path-alias fix is marked for the next release. The baseline uses main at `22d28ea`.
+    [Unreleased changes](changelog.md#unreleased)
+
+The pinned Flask workload at `49943b5a` ran on native Windows with CPython 3.12.15 and pytest
+9.1.1. Three cold and warm pairs per build ran serially with 16 workers pinned to 16 physical
+cores. Each pair started with an empty state directory and used Verify strict mode with result
+caching and symbol tracing. All 494 passing case IDs matched across every run.
+[Flask package discovery](https://github.com/pallets/flask/blob/49943b5a94413a530761350f04e896f76e8d620e/src/flask/sansio/scaffold.py#L717-L800)
+
+| Build | Median cold | Median warm | Warm family hits | Passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| Main at `22d28ea` | 2.188 s | 2.077 s | 17 | 28 |
+| With function-local path aliases | 2.345 s | 2.080 s | 17 | 28 |
+
+Analysis of the traces found the `call:reflect.dynamic_call` taint on 346 families with the
+baseline and 30 with the fix. The `os.path.abspath(sys.prefix)` call in Flask's package
+discovery still tainted 342 families. Warm reuse stayed at 28 passing cases.
+[Path alias issue](https://github.com/dariuszpanas/pyrn/issues/253)
+
 ### FastAPI with stock pytest temporary-path cleanup
 
 A separate FastAPI comparison used `--no-logfire -p no:inline_snapshot` with both binaries.

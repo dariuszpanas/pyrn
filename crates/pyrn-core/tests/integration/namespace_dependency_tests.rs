@@ -6585,6 +6585,58 @@ fn review_373_374_conditional_defs_class_fixture_os_di_inspect_and_reflect_escap
 }
 
 #[test]
+fn path_aliases_stay_in_their_function_and_preserve_shared_writes() {
+    let tree = tree(&[(
+        "mod.py",
+        r#"
+from pathlib import Path
+
+def local():
+    candidate = Path("loc")
+    return candidate
+
+def other():
+    candidate = "text"
+    return candidate
+
+if unknown:
+    def conditional():
+        guarded = Path("loc")
+        return guarded
+
+def after_conditional():
+    return guarded
+
+def assign_global():
+    def inner():
+        global shared
+        shared = Path("loc")
+    inner()
+
+def read_global():
+    return shared
+
+def use_nonlocal():
+    enclosing = "text"
+    def inner():
+        nonlocal enclosing
+        enclosing = Path("loc")
+    inner()
+    return enclosing
+"#,
+    )]);
+    let config = pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&tree));
+    let graph = pyrn_core::DependencyGraph::build(&tree, None, config);
+    let escapes = &graph.py_files["mod.py"].symbol_bare_os_escape;
+    for name in ["local", "conditional", "read_global", "use_nonlocal"] {
+        assert!(escapes.contains(name), "{name}: {escapes:?}");
+    }
+    for name in ["other", "after_conditional"] {
+        assert!(!escapes.contains(name), "{name}: {escapes:?}");
+    }
+}
+
+#[test]
 fn getattr_request_ctx_requires_verified_getattr_ctx_backend_and_keeps_general_sites_tainted() {
     let mut tree = InMemoryTree::default();
     tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
