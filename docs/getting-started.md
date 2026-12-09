@@ -158,6 +158,14 @@ Every `pyrn run` prints outcomes, wall/setup/DB-template timings, and a built-in
 Run Slow?"** breakdown (setup/call/teardown split, worker efficiency, tail skew, and top slowest
 tests and files).
 
+### Check pytest plugins on your first run
+
+Start with a plain `pyrn run` in the same Python environment you use for pytest. Compare the
+collected tests, outcomes, and worker count before adding caching or a daemon. Installed plugins
+can change collection, keep files together on one worker, or prevent result reuse. If your first
+run differs from pytest or uses fewer workers than expected, check which plugins are active.
+[Diagnose pytest plugin compatibility](troubleshooting.md#pytest-plugin-compatibility)
+
 ### Stable exit codes
 
 | Exit code | Meaning |

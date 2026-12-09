@@ -71,6 +71,9 @@ pip install pyrn          # inside a virtual environment
 cargo install --locked pyrn-cli
 ```
 
+Start with a plain run in your project's pytest environment. Installed plugins can affect
+collection, worker count, and result reuse. [Check pytest plugin compatibility](https://dariuszpanas.github.io/pyrn/troubleshooting.html#pytest-plugin-compatibility)
+
 ### Everyday CLI Usage
 
 ```sh

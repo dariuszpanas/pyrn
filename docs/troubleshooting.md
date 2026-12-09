@@ -31,6 +31,46 @@ If `pyrn` picked the wrong Python interpreter, pass `--python /path/to/python` o
 `PYRN_PYTHON`. By default, `pyrn` checks `.venv`, `venv`, and `VIRTUAL_ENV` inside `--repo` before
 falling back to `python` (Windows) or `python3` (POSIX).
 
+## Pytest plugin compatibility
+
+Start in the project's activated virtual environment. Keep the same target paths, markers, and
+keyword filters in all comparisons. Begin with a plain run before adding TIA, caching, or daemon reuse.
+
+1. **Confirm the interpreter and list plugins.** The pytest command shows active plugins,
+   including those loaded from `conftest.py`. Use the name by which pytest registered the plugin
+   when testing `-p no:NAME`. [Pytest plugin loading](https://docs.pytest.org/en/stable/how-to/plugins.html)
+
+   ```sh
+   pyrn doctor --repo . --python python
+   python -m pytest --trace-config --collect-only tests/
+   ```
+
+2. **Record a baseline and isolate one optional plugin.** For example, compare these runs if
+   your environment loads `devtools`. Keep the tests that depend on plugin fixtures, selection,
+   or assertions in your normal verification run. The example saves the reports outside the checkout.
+
+   ```sh
+   pyrn run --repo . --python python -w 4 --metrics-kv --json-out ../pyrn-baseline.json tests/
+   pyrn run --repo . --python python -w 4 --metrics-kv --json-out ../pyrn-no-devtools.json tests/ -- -p no:devtools
+   ```
+
+3. **Read the comparison.** Compare case IDs and outcomes before comparing elapsed times.
+   `workers_selected` in the metrics line reports the selected worker count, and
+   `results[].worker_id` in the JSON shows which workers executed tests. Check
+   `schedule_diagnostics.package_grouped_files` if the run used fewer workers than requested.
+   Package-scoped fixtures and plugins that may introduce them can keep files in a single work unit.
+
+If a repeat with `--cache` still runs every case, check `tests_cached`, `dynamic_plugin_registered`,
+and `session_finalization_required` in the report. Late plugin registration or required session
+finalization can prevent reuse. [Cache eligibility rules](caching.md#what-a-cache-hit-verifies)
+
+In the Pydantic benchmarks, the standard plugin set used one worker. The Windows diagnostic
+restored parallelism with `-p no:devtools`. The WSL 2 diagnostic also passed `-p no:memray`.
+Both diagnostics checked test outcomes before comparing times. [Pydantic benchmark profiles](benchmarks.md#other-oss-suites-on-16-physical-cores)
+
+For a bug report, include the exact commands, pyrn and Python versions, pytest and plugin versions,
+and the worker count or collection difference you observed.
+
 ## Windows `MAX_PATH` (260-character) errors
 
 Tests that create deeply nested `tmp_path` directories or SHA-256 filenames can hit Windows'
