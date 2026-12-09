@@ -7,7 +7,9 @@
 //! - Separate `git clone` checkouts sharing `--cache-dir` achieve 100% CAS hits while preserving
 //!   `SlotRole::{Agent, Verify}` segregation.
 
-use pyrn_core::{DependencyGraph, GraphConfig, InMemoryTree, TreeSource, git_common_dir};
+use pyrn_core::{
+    DependencyGraph, GraphConfig, InMemoryTree, TestOutcome, TreeSource, git_common_dir,
+};
 use pyrn_runner::{
     CacheLayout, ConfidenceTier, ExecVerdict, RunConfig, SlotRole, TimingHistory,
     UnifiedRunOptions, collect_doctor_report, execute_unified_run, remove_cas_db_files,
@@ -247,6 +249,29 @@ async fn linked_git_worktree_shares_default_cas_and_isolates_per_worktree_state(
     );
     let layout_wt2 = CacheLayout::prepare(None, SlotRole::Verify, &linked_main, &python, "")
         .expect("wt2 layout");
+
+    let warm_wt2 = execute_unified_run(&make_opts(&linked_main, false))
+        .await
+        .expect("reuse results from the shared snapshot");
+    assert!(warm_wt2.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_calc.py::test_compute" && row.outcome == TestOutcome::Cached
+    }));
+    fs::write(
+        linked_main.join("src/calc.py"),
+        "def compute(x: int) -> int:\n    return x * 3 + 10\n",
+    )
+    .expect("change an imported dependency in the fresh worktree");
+    let wt2_dep_changed = execute_unified_run(&make_opts(&linked_main, false))
+        .await
+        .expect("rerun affected test after dependency edit");
+    assert!(wt2_dep_changed.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_calc.py::test_compute" && row.outcome == TestOutcome::Failed
+    }));
+    assert!(wt2_dep_changed.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_other.py::test_other_ok" && row.outcome == TestOutcome::Cached
+    }));
+    fs::copy(primary.join("src/calc.py"), linked_main.join("src/calc.py"))
+        .expect("restore imported dependency");
 
     let mut tia_opts = make_opts(&linked_main, false);
     tia_opts.tia = true;
