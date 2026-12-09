@@ -6468,6 +6468,152 @@ def _stock_tmp_path_teardown_guard() -> Any:
     return check
 
 
+def _stock_logging_registration_snapshot(
+    trusted_pytest_dir: str, trusted_site_dirs: tuple[str, ...]
+) -> Any:
+    """Capture the stock registration callbacks before pytest loads project plugins."""
+    if not any(_is_under_dir(trusted_pytest_dir, directory) for directory in trusted_site_dirs):
+        return None
+
+    try:
+        from _pytest import legacypath
+        from _pytest.config import PytestPluginManager
+        from _pytest.fixtures import FixtureFunctionDefinition, FixtureManager
+        from _pytest.logging import LoggingPlugin
+        from _pytest.terminal import TerminalReporter
+        from pluggy import HookCaller, HookImpl, HookRelay, PluginManager
+
+        def stock(owner: Any, name: str, relative_source: str) -> tuple[Any, CodeType]:
+            fn = getattr(owner, name)
+            expected = os.path.normcase(os.path.join(trusted_pytest_dir, relative_source))
+            if (
+                type(fn) is not FunctionType
+                or os.path.normcase(os.path.realpath(fn.__code__.co_filename)) != expected
+            ):
+                raise ValueError(f"unexpected pytest implementation of {name}")
+            return fn, fn.__code__
+
+        fixture_observer = stock(FixtureManager, "pytest_plugin_registered", "fixtures.py")
+        parse_factories = stock(FixtureManager, "parsefactories", "fixtures.py")
+        terminal_observer = stock(TerminalReporter, "pytest_plugin_registered", "terminal.py")
+        legacy_observer = stock(legacypath, "pytest_plugin_registered", "legacypath.py")
+        logging_methods = {
+            name: stock(LoggingPlugin, name, "logging.py")
+            for name in vars(LoggingPlugin)
+            if name.startswith("pytest_")
+        }
+        class_members = dict(vars(LoggingPlugin))
+        if any(type(value) is FixtureFunctionDefinition for value in class_members.values()):
+            return None
+        dispatcher = PluginManager.__init__.__globals__.get("_multicall")
+        if type(dispatcher) is not FunctionType:
+            return None
+        dispatcher_code = dispatcher.__code__
+        methods = {
+            (owner, name): (fn, fn.__code__)
+            for owner, names in (
+                (PytestPluginManager, ("register", "parse_hookimpl_opts")),
+                (PluginManager, ("register", "unregister", "get_hookcallers", "_hookexec")),
+                (HookCaller, ("call_historic", "get_hookimpls")),
+            )
+            for name in names
+            for fn in (getattr(owner, name),)
+        }
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return None
+
+    def same_method(method: Any, definition: tuple[Any, CodeType], owner: Any) -> bool:
+        fn, code = definition
+        return (
+            type(method) is MethodType
+            and method.__self__ is owner
+            and method.__func__ is fn
+            and fn.__code__ is code
+        )
+
+    def snapshot(config: Any, session: Any, plugin: Any) -> tuple[Any, ...] | None:
+        manager = config.pluginmanager
+        relay = manager.hook
+        if (
+            type(plugin) is not LoggingPlugin
+            or type(manager) is not PytestPluginManager
+            or type(relay) is not HookRelay
+            or vars(LoggingPlugin).keys() != class_members.keys()
+            or any(vars(LoggingPlugin)[name] is not value for name, value in class_members.items())
+            or manager._inner_hookexec is not dispatcher
+            or dispatcher.__code__ is not dispatcher_code
+            or any(
+                getattr(owner, name) is not fn or fn.__code__ is not code
+                for (owner, name), (fn, code) in methods.items()
+            )
+        ):
+            return None
+
+        registered = relay.pytest_plugin_registered
+        if type(registered) is not HookCaller or not same_method(
+            registered._hookexec, methods[(PluginManager, "_hookexec")], manager
+        ):
+            return None
+        # The stock fixture parser finds no fixture definitions on LoggingPlugin.
+        # The terminal and legacy-path observers have no work for this event.
+        for impl in registered.get_hookimpls():
+            if type(impl) is not HookImpl:
+                return None
+            fn, observer = impl.function, impl.plugin
+            if type(observer) is FixtureManager and observer is session._fixturemanager:
+                if not (
+                    same_method(fn, fixture_observer, observer)
+                    and same_method(observer.parsefactories, parse_factories, observer)
+                    and observer.session is session
+                ):
+                    return None
+            elif type(observer) is TerminalReporter and observer.config is config:
+                if not (
+                    same_method(fn, terminal_observer, observer)
+                    and config.option.traceconfig is False
+                ):
+                    return None
+            elif observer is legacypath:
+                if fn is not legacy_observer[0] or fn.__code__ is not legacy_observer[1]:
+                    return None
+                if manager.get_plugin("pytester") is plugin:
+                    return None
+            else:
+                return None
+
+        order = []
+        for hook in manager.get_hookcallers(plugin) or ():
+            method = logging_methods.get(hook.name)
+            if type(hook) is not HookCaller or method is None:
+                return None
+            hooks = []
+            for impl in hook.get_hookimpls():
+                if type(impl) is not HookImpl:
+                    return None
+                fn = impl.function
+                if impl.plugin is plugin:
+                    if not same_method(fn, method, plugin):
+                        return None
+                    # Pluggy recreates the bound method and HookImpl on restore.
+                    fn = method[0]
+                hooks.append((
+                    id(impl.plugin), id(fn), getattr(fn, "__code__", None),
+                    impl.plugin_name, impl.argnames, impl.kwargnames,
+                    impl.wrapper, impl.hookwrapper, impl.tryfirst, impl.trylast,
+                ))
+            order.append((hook, tuple(hooks)))
+        return tuple(order)
+
+    def safe_snapshot(config: Any, session: Any, plugin: Any) -> tuple[Any, ...] | None:
+        try:
+            return snapshot(config, session, plugin)
+        except (AttributeError, TypeError):
+            # Missing or changed pytest internals leave the registration unverified.
+            return None
+
+    return safe_snapshot
+
+
 def _is_benign_session_completion_hook(
     hook_name: str,
     impl: Any,
@@ -8714,6 +8860,7 @@ def main() -> int:
     session_teardown = Session.teardown
     session_teardown_code = getattr(session_teardown, "__code__", None)
     stock_tmp_path_teardown = _stock_tmp_path_teardown_guard()
+    stock_logging_snapshot = _stock_logging_registration_snapshot(*_get_trusted_dirs())
     worker_plugin = _WorkerPlugin(root_str, root_lower, pytest.Module)
     extra_benign: list[str] = []
     if sqlite_template_path:
@@ -8890,12 +9037,68 @@ def main() -> int:
     )
     default_keyword: str = str(getattr(py_config.option, "keyword", "") or "")
 
-    baseline_plugins: set[int] = {id(p) for p in py_config.pluginmanager.get_plugins()}
-    saw_dynamic_plugin_register = [False]
-    orig_pm_register = py_config.pluginmanager.register
+    plugin_manager = py_config.pluginmanager
+    baseline_plugins: set[int] = {id(p) for p in plugin_manager.get_plugins()}
+    saw_dynamic_plugin_register = False
+    orig_pm_register = plugin_manager.register
+    orig_pm_unregister = plugin_manager.unregister
+    stock_logging = (
+        plugin_manager.get_plugin("logging-plugin")
+        if stock_logging_snapshot is not None
+        and not {"register", "unregister", "parse_hookimpl_opts", "get_hookcallers"}.intersection(
+            vars(plugin_manager)
+        )
+        else None
+    )
+    logging_restore: tuple[_ActiveTestCapture, tuple[Any, ...], dict[str, Any]] | None = None
+    restored_stock_logging = False
+
+    def _tracked_pm_unregister(plugin: Any = None, name: str | None = None) -> Any:
+        nonlocal logging_restore, saw_dynamic_plugin_register
+        if logging_restore is not None:
+            saw_dynamic_plugin_register = True
+        elif (
+            stock_logging is not None
+            and stock_logging_snapshot is not None
+            and plugin_manager.get_plugin("logging-plugin") is stock_logging
+            and (
+                (name == "logging-plugin" and (plugin is None or plugin is stock_logging))
+                or (name is None and plugin is stock_logging)
+            )
+        ):
+            capture = tracer.active
+            before = stock_logging_snapshot(py_config, session, stock_logging) if capture else None
+            if capture is None or not before:
+                saw_dynamic_plugin_register = True
+            else:
+                tracer._add_cap_taint(capture, "dynamic:pytest_logging_registration")
+                logging_restore = (capture, before, vars(stock_logging).copy())
+        return orig_pm_unregister(plugin=plugin, name=name)
 
     def _tracked_pm_register(plugin: Any, name: str | None = None) -> Any:
-        conftest_mods = getattr(py_config.pluginmanager, "_conftest_plugins", None) or ()
+        nonlocal logging_restore, restored_stock_logging, saw_dynamic_plugin_register
+        if (
+            logging_restore is not None
+            and plugin is stock_logging
+            and name == "logging-plugin"
+            and tracer.active is logging_restore[0]
+            and stock_logging_snapshot(py_config, session, stock_logging) == ()
+        ):
+            _, before, instance_state = logging_restore
+            registered_name = orig_pm_register(plugin, name=name)
+            if (
+                registered_name == name
+                and stock_logging_snapshot(py_config, session, stock_logging) == before
+                and vars(stock_logging).keys() == instance_state.keys()
+                and all(vars(stock_logging)[key] is value for key, value in instance_state.items())
+            ):
+                logging_restore = None
+                restored_stock_logging = True
+                return registered_name
+            saw_dynamic_plugin_register = True
+            return registered_name
+
+        conftest_mods = getattr(plugin_manager, "_conftest_plugins", None) or ()
         pfile = getattr(plugin, "__file__", None)
         is_repo_conftest = bool(
             isinstance(plugin, types.ModuleType)
@@ -8905,14 +9108,17 @@ def main() -> int:
             and _normalize_repo_rel(pfile, root_str, root_lower) is not None
             and _normalize_repo_rel(os.path.realpath(pfile), root_str, root_lower) is not None
         )
-        if not is_repo_conftest:
-            saw_dynamic_plugin_register[0] = True
+        # A later observer can replay the historic logging registration.
+        if not is_repo_conftest or restored_stock_logging or logging_restore is not None:
+            saw_dynamic_plugin_register = True
         return orig_pm_register(plugin, name=name)
 
-    py_config.pluginmanager.register = _tracked_pm_register  # type: ignore[method-assign]
+    plugin_manager.register = _tracked_pm_register  # type: ignore[method-assign]
+    if stock_logging is not None:
+        plugin_manager.unregister = _tracked_pm_unregister  # type: ignore[method-assign]
 
     def _has_dynamic_plugin_registered() -> bool:
-        if saw_dynamic_plugin_register[0]:
+        if saw_dynamic_plugin_register or logging_restore is not None:
             return True
         conftest_ids = {
             id(c)
@@ -9441,7 +9647,7 @@ def main() -> int:
             if all_unit_pure_static:
                 plugins_snapshot = (
                     tuple(id(p) for p in py_config.pluginmanager.get_plugins()),
-                    saw_dynamic_plugin_register[0],
+                    saw_dynamic_plugin_register,
                 )
                 if plugins_snapshot == cached_collection_hooks_key:
                     has_unverified_hooks = cached_has_unverified_hooks
