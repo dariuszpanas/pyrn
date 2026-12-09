@@ -132,6 +132,30 @@ two display IDs that included the worker's import path or serializer field order
 The diagnostic changed only the active `devtools` plugin. The standard profile grouped all
 244 files into one unit, and the diagnostic scheduled 125 units.
 
+#### Devtools enabled with Verify CAS
+
+Two cold and warm pairs per build ran serially on a Ryzen 9 5950X under native Windows.
+Each invocation requested `-w 16`, with process affinity limited to one hardware thread per
+physical core. Every pair started with a fresh state directory, and the warm run reused that
+directory. Both release builds used `--role verify --tier strict --cache --trace-granularity symbol`
+with Devtools 0.12.2 and Executing 2.2.0. The baseline was `e304f54`.
+[Baseline source](https://github.com/dariuszpanas/pyrn/tree/e304f54de4cabf93a92bd5899ce58c798c072ca9)
+
+Stock pytest reproduced an import-order failure when Pydantic's export test left entries in
+`sys.modules`. Both builds ran the same Pydantic checkout with `test_public_internal` using
+`monkeypatch.setitem(sys.modules, module_name, module)` so pytest restored those entries at
+teardown. All 12,844 case outcomes matched across the runs.
+[Original export test](https://github.com/pydantic/pydantic/blob/37dc34b4f001191b4f3db707cc52bac95baf17f0/tests/test_exports.py#L32-L47)
+
+| Build | Active workers | Cold median | Warm median |
+| --- | ---: | ---: | ---: |
+| Baseline | 1 | 81.438 s | 80.873 s |
+| Audited Devtools fixture summary | 16 | 15.812 s | 14.483 s |
+
+The baseline grouped all 244 files into one scheduling unit. The audited summary let the
+scheduler distribute them across all 16 workers. Both builds recorded zero warm result-cache
+hits because the suite required session finalization.
+
 ## django-ray SQLite on four hosted vCPUs
 
 The benchmark uses the SQLite test lane at django-ray revision `d0719b0`. The lane excludes live

@@ -20608,15 +20608,214 @@ fn is_installed_external_plugin_path(root_canon: &Path, target: &Path) -> bool {
     has_external_dist_info_anchor(root_canon, &canon)
 }
 
+// Source bytes from devtools 0.12.2 and executing 2.2.0. The audited devtools
+// entry point defines only function and session fixtures. Check its package
+// initializer and the modules it imports at startup as well as the entry point.
+const DEVTOOLS_PYTEST11_SOURCES: &[(&str, u64, &str)] = &[
+    (
+        "__init__.py",
+        301,
+        "3ce744babd31380eb5c359ac28949b99d49c4e88cbee177e0efb8679b12521d4",
+    ),
+    (
+        "ansi.py",
+        4118,
+        "f9fe86f5c89f91ae2f3808deefb0837b90ec8511d37565372d8d68045f8675ae",
+    ),
+    (
+        "debug.py",
+        7833,
+        "28480c8c74407da2bee447bad79c6c6bf540ceace2968f92ebd90c71f8a95e93",
+    ),
+    (
+        "prettier.py",
+        12185,
+        "0e0ad4f051a8f1ddd13e687ae9aa128527ff18eee875105a0cfc6454a1c8a991",
+    ),
+    (
+        "pytest_plugin.py",
+        9654,
+        "7d3779e023c905de28e379735e87cfe8522b6131c44c5d0ef1aac34bf8d53d42",
+    ),
+    (
+        "timer.py",
+        3039,
+        "377726a3cda800af6f9aee09a0f09a273283c3ea66c0287aa235070d06b15b9f",
+    ),
+    (
+        "utils.py",
+        4487,
+        "f516faddfed7f5bb51dd5e931f88d7605a8bbc2ad6d56d3ab0e78eafe60c51f7",
+    ),
+    (
+        "version.py",
+        19,
+        "a2872a93c46104662046d1364568a294943209a76bf74d26b9cba8ccee5f545d",
+    ),
+];
+
+const DEVTOOLS_EXECUTING_SOURCES: &[(&str, u64, &str)] = &[
+    (
+        "__init__.py",
+        831,
+        "3053914abb8a06631f8bff3507cd39283878fd2a8a3ff20997745aa7bfbe875e",
+    ),
+    (
+        "_exceptions.py",
+        568,
+        "d9aad1d9fdd075bedd8d101a85faccf79f7d90ddebbb7ad4ff667e990655eefd",
+    ),
+    (
+        "_position_node_finder.py",
+        34701,
+        "e32c36e469839aa0a1bc478aeb8172148da06ee60352e836721e45942f3a88b1",
+    ),
+    (
+        "_pytest_utils.py",
+        354,
+        "44e2917cbca6644b620562481123d4bd40a02386223a4ebaaadad3723964f28f",
+    ),
+    (
+        "executing.py",
+        42226,
+        "9c5728c6d41e419ac02fd2738d5dcffce8e47d7413706ab22fe97979a1e4c722",
+    ),
+    (
+        "version.py",
+        21,
+        "08fb0c281f1b80b00b33c2ea9e420c2ba2134244011b3c0f616ee9b3040fb5da",
+    ),
+];
+
+fn matches_audited_plugin_sources(package_dir: &Path, sources: &[(&str, u64, &str)]) -> bool {
+    let now_ns = current_time_ns();
+    sources.iter().all(|&(name, size, digest)| {
+        let path = package_dir.join(name);
+        fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == size)
+            && read_file_with_proof(&path, now_ns).is_some_and(|(_, proof)| {
+                proof.is_some_and(|proof| {
+                    Path::new(&proof.canon_path) == path && proof.blake3_hex == digest
+                })
+            })
+    })
+}
+
+fn verified_devtools_pytest11_summary(
+    root_canon: &Path,
+    target: &Path,
+    pythonpath: &[String],
+) -> Option<ConftestFixtureSummary> {
+    let devtools = target.parent()?;
+    let site_packages = devtools.parent()?;
+    if target != site_packages.join("devtools/pytest_plugin.py")
+        || !site_packages
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("site-packages")
+                    || name.eq_ignore_ascii_case("dist-packages")
+            })
+    {
+        return None;
+    }
+
+    // Core stdlib imports come from the interpreter rather than the plugin
+    // search roots. Reject project or search-path shadows, including the
+    // optional SQLAlchemy import normally supplied by the same installation.
+    const STDLIB_IMPORTS: &[&str] = &[
+        "__future__",
+        "ast",
+        "builtins",
+        "collections",
+        "contextvars",
+        "copy",
+        "ctypes",
+        "dataclasses",
+        "dis",
+        "enum",
+        "functools",
+        "inspect",
+        "io",
+        "itertools",
+        "linecache",
+        "msvcrt",
+        "operator",
+        "os",
+        "pathlib",
+        "re",
+        "sys",
+        "textwrap",
+        "threading",
+        "time",
+        "tokenize",
+        "types",
+        "typing",
+    ];
+    let alternatives = [
+        ("devtools", site_packages.join("devtools/__init__.py")),
+        ("executing", site_packages.join("executing/__init__.py")),
+        ("sqlalchemy", site_packages.join("sqlalchemy/__init__.py")),
+    ];
+    // Use the actual plugin search paths. The tests and src fallback
+    // directories matter here only when they are on the configured path.
+    let roots = std::iter::once(root_canon.to_path_buf())
+        .chain(pythonpath.iter().map(|entry| root_canon.join(entry)));
+    for root in roots {
+        if STDLIB_IMPORTS
+            .iter()
+            .any(|name| probe_module_under_base(&root, name, None, None).is_some())
+        {
+            return None;
+        }
+        for (module, expected) in &alternatives {
+            if let Some(found) = probe_module_under_base(&root, module, None, None)
+                && !fs::canonicalize(found)
+                    .is_ok_and(|path| clean_canonical_path(path) == *expected)
+            {
+                return None;
+            }
+        }
+    }
+    if !matches_audited_plugin_sources(devtools, DEVTOOLS_PYTEST11_SOURCES)
+        || !matches_audited_plugin_sources(
+            &site_packages.join("executing"),
+            DEVTOOLS_EXECUTING_SOURCES,
+        )
+    {
+        return None;
+    }
+
+    let mut summary = ConftestFixtureSummary {
+        dynamic_module_scope: true,
+        has_unresolved_wildcard_or_plugin: true,
+        ..ConftestFixtureSummary::default()
+    };
+    for (name, autouse, deps) in [
+        ("insert_assert", false, &[][..]),
+        ("insert_assert_add_to_builtins", true, &[][..]),
+        ("insert_assert_maybe_fail", true, &["pytestconfig"][..]),
+        ("insert_assert_session", true, &["pytestconfig"][..]),
+    ] {
+        summary.defs.push(make_plugin_fixture_with_deps(
+            name, false, false, false, autouse, deps,
+        ));
+    }
+    Some(summary)
+}
+
 fn known_installed_pytest11_summary(
     root_canon: &Path,
     plug: &str,
     target: &Path,
+    pythonpath: &[String],
 ) -> Option<ConftestFixtureSummary> {
     if !is_installed_external_plugin_path(root_canon, target) {
         return None;
     }
     match plug {
+        "devtools.pytest_plugin" => {
+            verified_devtools_pytest11_summary(root_canon, target, pythonpath)
+        }
         "pytest_asyncio" | "pytest_asyncio.plugin" => {
             let mut s = ConftestFixtureSummary {
                 has_pytest_asyncio_plugin: true,
@@ -21170,7 +21369,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
             let is_cacheable_plugin =
                 is_ext_plugin || !crate::isolation::path_is_within(&target_canon, root_canon);
             let sub = if let Some(known) = if is_ext_plugin {
-                known_installed_pytest11_summary(root_canon, plug, &target_canon)
+                known_installed_pytest11_summary(root_canon, plug, &target_canon, pythonpath)
             } else {
                 None
             } {
@@ -29357,6 +29556,42 @@ mod tests {
     }
 
     #[test]
+    fn audited_plugin_manifest_rechecks_dependency_contents() {
+        for &(_, _, hash) in DEVTOOLS_PYTEST11_SOURCES
+            .iter()
+            .chain(DEVTOOLS_EXECUTING_SOURCES)
+        {
+            assert!(
+                blake3::Hash::from_hex(hash).is_ok(),
+                "invalid source digest: {hash}"
+            );
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let entry_point = b"from .helper import sample\n";
+        let dependency = b"sample = 1\n";
+        let entry_hash = blake3::hash(entry_point).to_hex();
+        let dependency_hash = blake3::hash(dependency).to_hex();
+        let manifest = [
+            (
+                "pytest_plugin.py",
+                entry_point.len() as u64,
+                entry_hash.as_str(),
+            ),
+            (
+                "helper.py",
+                dependency.len() as u64,
+                dependency_hash.as_str(),
+            ),
+        ];
+        fs::write(tmp.path().join("pytest_plugin.py"), entry_point).unwrap();
+        fs::write(tmp.path().join("helper.py"), dependency).unwrap();
+        let canonical = clean_canonical_path(fs::canonicalize(tmp.path()).unwrap());
+        assert!(matches_audited_plugin_sources(&canonical, &manifest));
+        fs::write(tmp.path().join("helper.py"), b"sample = 2\n").unwrap();
+        assert!(!matches_audited_plugin_sources(&canonical, &manifest));
+    }
+
+    #[test]
     fn issue_216_known_pytest11_entries_and_in_repo_shadowing() {
         let make_pkg_repo = |root: &Path, conftest_src: &str| {
             fs::create_dir_all(root.join("tests/pkg")).unwrap();
@@ -29420,7 +29655,7 @@ mod tests {
             }
             fs::write(&target, src).unwrap();
 
-            let summary = known_installed_pytest11_summary(&repo, mod_name, &target)
+            let summary = known_installed_pytest11_summary(&repo, mod_name, &target, &[])
                 .unwrap_or_else(|| panic!("{mod_name}: expected known summary"));
             assert!(!summary.has_conftest_plugin_registration, "{mod_name}");
             assert_eq!(
@@ -29514,7 +29749,8 @@ mod tests {
             )
             .unwrap();
             assert!(
-                known_installed_pytest11_summary(&repo_shadow, mod_name, &shadow_target).is_none(),
+                known_installed_pytest11_summary(&repo_shadow, mod_name, &shadow_target, &[])
+                    .is_none(),
                 "{mod_name}: in-repo path must never match known_installed_pytest11_summary"
             );
             let addopts = format!("-p {mod_name}");
