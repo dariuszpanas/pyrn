@@ -1,13 +1,18 @@
 # Benchmarks
 
 The direct django-ray comparisons and the first five-suite Verify CAS comparison use the 0.5.0
-candidate through #238. The local OSS comparison uses the combined candidate with #240 and #241.
-Separate hosted comparisons measure the effect of each fix. Each comparison uses a pinned workload
-on the same machine with the same Python environment. Workstation runs use WSL 2 Linux. Hosted runs
-use Ubuntu 24.04. All use CPython 3.12.15.
-[Candidate through #238](https://github.com/dariuszpanas/pyrn/tree/5bde96cb8322a9782ce614019f879a2ef6b7098b)
-· [Checkout-local cache fix](https://github.com/dariuszpanas/pyrn/pull/240)
-· [Resolved-signature fix](https://github.com/dariuszpanas/pyrn/pull/241)
+candidate with the stock pytest temporary-path cleanup fix.
+[Initial benchmark revision](https://github.com/dariuszpanas/pyrn/tree/5bde96cb8322a9782ce614019f879a2ef6b7098b)
+· [Temporary-path cleanup change](https://github.com/dariuszpanas/pyrn/pull/238)
+
+The local OSS comparison adds checkout-local cache reuse and resolved annotation tracking.
+Separate hosted comparisons measure each change on a pinned workload with the same machine
+and Python environment.
+[Checkout-local cache fix](https://github.com/dariuszpanas/pyrn/pull/240)
+· [Resolved annotation tracking](https://github.com/dariuszpanas/pyrn/pull/241)
+
+The workstation comparisons primarily use WSL 2, with a separate native Windows Pydantic
+comparison. Hosted runs use Ubuntu 24.04. All use CPython 3.12.15.
 
 ## django-ray on 16 physical cores
 
@@ -90,13 +95,14 @@ Pyrn completed all 13,573 cases with the requested worker budget of 16, but its 
 244 files into one unit because of potential package-scoped fixture dependencies. The one active
 worker took 61.919 s and 52.545 s with caching disabled. The standard Verify CAS cold and warm
 runs took 76.382 s and 71.032 s, with zero warm cache hits.
+[Pydantic workload](https://github.com/pydantic/pydantic/tree/37dc34b4f001191b4f3db707cc52bac95baf17f0)
 
 A controlled Pydantic repeat normalized process-specific display IDs and disabled
 `inline_snapshot` for both runners. Xdist used 16 workers and took 16.262 s and 15.739 s.
 Pyrn still used one worker and took 62.677 s and 50.714 s. All 13,573 case outcomes matched
 after accounting for one ID containing a runner-specific import path. The pytest fixture
 inventory showed one package-scoped definition, `package_mocker`, with no collected tests
-requesting it. [Pydantic workload](https://github.com/pydantic/pydantic/tree/37dc34b4f001191b4f3db707cc52bac95baf17f0)
+requesting it.
 
 The WSL 2 scheduler grouped all 244 files when either `devtools` or `pytest-memray` remained
 enabled. Discovery treated their setup and imports as potential package fixture registration.
@@ -178,60 +184,70 @@ the cold run. The remaining 70 cases reran with the same outcomes.
 [Workload patch](https://github.com/dariuszpanas/pyrn/blob/fc82d0a4d888294ba6a1a853fcda5c7cf6adc450/scripts/benchmark-rich-isolation.patch)
 
 Flask reported dynamic pytest plugin registration. FastAPI, Pydantic, and django-ray required
-session finalization. Work to improve cache reuse remains open. [Issue #219](https://github.com/dariuszpanas/pyrn/issues/219)
+session finalization. Work to improve cache reuse remains open. [Cache reuse tracking](https://github.com/dariuszpanas/pyrn/issues/219)
+
+### FastAPI with stock pytest temporary-path cleanup
 
 A separate FastAPI comparison used `--no-logfire -p no:inline_snapshot` with both binaries.
-The baseline before #238 recorded zero hits, and the candidate reused 23 test families covering
+[Temporary-path cleanup change](https://github.com/dariuszpanas/pyrn/pull/238)
+· [Hosted FastAPI comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48161921626)
+
+The baseline recorded zero hits. The build with the cleanup fix reused 23 test families covering
 44 passing cases. The other 5,237 cases reran with identical outcomes. The candidate's warm run
 took 51.378 s, compared with the baseline's 45.717 s.
-[Hosted FastAPI comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48161921626)
 
 ### FastAPI with resolved annotations
 
-The #241 comparison used FastAPI at `0124309e`, pytest 9.1.1, and four workers. Both builds
-used Verify CAS and symbol tracing with `--no-logfire -p no:inline_snapshot`. Each row reports
-the median end-to-end command time across two cold and warm pairs. All 5,281 case IDs and
+The resolved annotation comparison used FastAPI at `0124309e`, pytest 9.1.1, and four workers.
+[Resolved annotation tracking](https://github.com/dariuszpanas/pyrn/pull/241)
+· [Hosted FastAPI comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48191492644)
+
+Both builds used Verify CAS and symbol tracing with `--no-logfire -p no:inline_snapshot`. Each row
+reports the median end-to-end command time across two cold and warm pairs. All 5,281 case IDs and
 outcomes matched after accounting for cached passing cases.
 
 | Profile | Median cold elapsed | Median warm elapsed | Warm test family hits | Passing cases reused |
 | --- | ---: | ---: | ---: | ---: |
-| Before #241 | 36.170 s | 50.467 s | 23 | 44 |
-| With #241 | 34.370 s | 48.858 s | 188–218 | 386–454 |
+| Baseline | 36.170 s | 50.467 s | 23 | 44 |
+| With resolved annotation tracking | 34.370 s | 48.858 s | 188–218 | 386–454 |
 
 The fixed binary's separate run with the standard plugins still required session finalization
-and recorded zero warm hits. [Hosted signature comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48191492644)
+and recorded zero warm hits.
 
 ### Rich with a checkout-local cache
 
 A separate comparison ran the same 981 Rich cases at `3a109ccd` with four workers, pytest
-9.2.0, and the same fixture-local copy of the shared table border. Both versions used Verify
-CAS and symbol tracing with `--cache-dir .pyrn-cache` inside the checkout. The table uses the
-median wall times from pyrn's run reports over two cold and warm pairs per version.
+9.2.0, and the same fixture-local copy of the shared table border.
+[Checkout-local cache fix](https://github.com/dariuszpanas/pyrn/pull/240)
+· [Hosted Rich comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48177504685)
+
+Both versions used Verify CAS and symbol tracing with `--cache-dir .pyrn-cache` inside the checkout.
+The table uses the median wall times from pyrn's run reports over two cold and warm pairs per version.
 
 | Profile | Median cold wall | Median warm wall | Warm test family hits | Passing cases reused |
 | --- | ---: | ---: | ---: | ---: |
-| Before #240 | 4.909 s | 3.352 s | 0 | 0 |
-| With #240 | 4.218 s | 1.435 s | 636 | 910 |
+| Baseline | 4.909 s | 3.352 s | 0 | 0 |
+| With checkout-local cache reuse | 4.218 s | 1.435 s | 636 | 910 |
 
 All 981 case outcomes matched, including the 910 cached passes. The fixed binary also reused
 636 test families on a warm run using the cache directory created by the baseline.
-[Checkout-local cache fix](https://github.com/dariuszpanas/pyrn/pull/240)
-· [Hosted comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48177504685)
 
 ### Pydantic import tracing
 
-The #242 comparison used Pydantic at `37dc34b4` on Ubuntu 24.04 and requested four workers.
+The import tracing comparison used Pydantic at `37dc34b4` on Ubuntu 24.04 and requested four workers.
+[Shared import tracing change](https://github.com/dariuszpanas/pyrn/pull/242)
+· [Hosted Pydantic comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48199641747)
+
 Both binaries used one worker and ran standard Verify CAS with symbol tracing. Every run matched
 the 13,573-case outcome inventory after normalizing process-specific IDs.
 
 | Build | Cold elapsed | Warm elapsed | Median warm |
 | --- | ---: | ---: | ---: |
-| Before #242 | 107.453 s, 82.679 s | 86.399 s, 84.184 s | 85.292 s |
-| With #242 | 83.398 s, 83.342 s | 82.394 s, 82.340 s | 82.367 s |
+| Baseline | 107.453 s, 82.679 s | 86.399 s, 84.184 s | 85.292 s |
+| With shared import evidence | 83.398 s, 83.342 s | 82.394 s, 82.340 s | 82.367 s |
 
 The candidate reduced warm elapsed time in both run orders. Both builds recorded zero cache hits.
 The first baseline cold run took longer than the other cold samples.
-[Hosted Pydantic comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48199641747)
 
 ## Performance trade-offs
 
