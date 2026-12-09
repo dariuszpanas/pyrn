@@ -1563,30 +1563,41 @@ def _abspath_guards() -> tuple[Any, Any]:
 
     os_dict = vars(os)
     path_dict = vars(path_module)
-    try:
-        frozen = _imp.get_frozen_object(path_module.__name__)
-        frozen_codes = tuple(
-            code for code in frozen.co_consts
-            if type(code) is CodeType
-            and code.co_name in names
-            and (not is_windows or "_getfullpathname" in code.co_names)
-        )
-        functions = tuple(path_dict[name] for name in names)
-        for name, fn in zip(names, functions):
-            if type(fn) is not FunctionType or not any(
-                code.co_name == name and marshal.dumps(fn.__code__, 2) == marshal.dumps(code, 2)
-                for code in frozen_codes
-            ):
-                return None, None
-    except (AttributeError, ImportError, KeyError, TypeError, ValueError):
-        return None, None
-
     native = {name: vars(native_os).get(name) for name in native_names}
     if any(
         type(fn) is not BuiltinFunctionType or fn.__self__ is not native_os or fn.__name__ != name
         for name, fn in native.items()
     ):
         return None, None
+    native_normpath = native["_path_normpath"]
+
+    try:
+        frozen = _imp.get_frozen_object(path_module.__name__)
+        frozen_codes = tuple(
+            code for code in frozen.co_consts
+            if type(code) is CodeType
+            and (
+                (code.co_name in names and (not is_windows or "_getfullpathname" in code.co_names))
+                or (code.co_name == "normpath" and "_path_normpath" in code.co_names)
+            )
+        )
+
+        def matches_frozen(name: str, fn: Any) -> bool:
+            return type(fn) is FunctionType and any(
+                code.co_name == name and marshal.dumps(fn.__code__, 2) == marshal.dumps(code, 2)
+                for code in frozen_codes
+            )
+
+        functions = tuple(path_dict[name] for name in names)
+        for name, fn in zip(names, functions):
+            if not matches_frozen(name, fn):
+                return None, None
+        path_normpath = path_dict["normpath"]
+        if path_normpath is not native_normpath and not matches_frozen("normpath", path_normpath):
+            return None, None
+    except (AttributeError, ImportError, KeyError, TypeError, ValueError):
+        return None, None
+
     if (
         type(isinstance) is not BuiltinFunctionType
         or isinstance.__self__ is not builtins
@@ -1594,9 +1605,11 @@ def _abspath_guards() -> tuple[Any, Any]:
     ):
         return None, None
     cwd = native["getcwd"]
-    normpath = native["_path_normpath"]
     os_bindings = {"path": path_module, "getcwd": cwd, "fspath": native["fspath"]}
-    path_bindings = dict(zip(names, functions), os=os, normpath=normpath)
+    path_bindings = dict(zip(names, functions), os=os, normpath=path_normpath)
+    if path_normpath is not native_normpath:
+        path_bindings["_path_normpath"] = native_normpath
+        functions += (path_normpath,)
     fullpath = native.get("_getfullpathname")
     if is_windows:
         path_bindings["_getfullpathname"] = fullpath
@@ -1697,7 +1710,7 @@ def _abspath_guards() -> tuple[Any, Any]:
 
     def stable_absolute_path(path: str) -> bool:
         if fullpath is None:
-            return path.startswith("/") and normpath(path) == path
+            return path.startswith("/") and native_normpath(path) == path
         # Require a normal drive path on which both native calls in ntpath's
         # primary branch succeed and preserve the path exactly.
         return (
@@ -1705,7 +1718,7 @@ def _abspath_guards() -> tuple[Any, Any]:
             and path[0].isascii()
             and path[0].isalpha()
             and path[1:3] == ":\\"
-            and normpath(path) == path
+            and native_normpath(path) == path
             and fullpath(path) == path
         )
 

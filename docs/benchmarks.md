@@ -376,20 +376,24 @@ pass until its imported dependency changes. [Interpreter path issue](https://git
     The candidate includes result keys scoped to the verified interpreter prefix.
     [Unreleased changes](changelog.md#unreleased)
 
-The unchanged Flask workload at `49943b5a` ran in WSL 2 with CPython 3.12.16 and pytest
-9.1.1. Two cold and warm pairs per x86-64 musl build ran serially in opposite build order.
-Each pair used fresh state, `--role verify --tier strict --cache --trace-granularity symbol`,
-and 16 requested workers pinned to 16 physical cores. All eight runs matched the 494
-pytest-xdist case IDs and outcomes with zero restarts. The pytest-xdist 3.8.0 reference
-took 2.524 s.
+The unchanged Flask workload at `49943b5a` ran in WSL 2 with pytest 9.1.1. CPython 3.12.3
+exercised the Python wrapper for path normalization, and 3.12.16 exercised the direct native
+binding. Two cold and warm pairs per x86-64 musl build and interpreter ran serially in
+opposite build order. Each pair used fresh state,
+`--role verify --tier strict --cache --trace-granularity symbol`, and 16 requested workers
+pinned to 16 physical cores. All 16 runs matched the 494 pytest-xdist case IDs and outcomes
+with zero restarts. The pytest-xdist 3.8.0 references took 2.822 s on Python 3.12.3 and 2.571 s
+on Python 3.12.16. [CPython 3.12.3 path implementation](https://github.com/python/cpython/blob/v3.12.3/Lib/posixpath.py#L370-L387)
 
-| Source build | Cold samples | Warm samples | Warm family hits | Passing cases reused |
-| --- | ---: | ---: | ---: | ---: |
-| Main at `80625e8` | 1.276 s, 1.027 s | 1.121 s, 0.976 s | 17 | 28 |
-| Prefix-scoped result reuse | 1.022 s, 1.022 s | 0.969 s, 0.972 s | 177 | 206 |
+| CPython | Source build | Cold samples | Warm samples | Warm family hits | Passing cases reused |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 3.12.3 | Main at `80625e8` | 1.530 s, 0.972 s | 1.127 s, 1.073 s | 17 | 28 |
+| 3.12.3 | Prefix-scoped result reuse | 1.073 s, 0.974 s | 1.069 s, 0.919 s | 177–178 | 206–207 |
+| 3.12.16 | Main at `80625e8` | 1.377 s, 1.079 s | 1.125 s, 1.125 s | 17 | 28 |
+| 3.12.16 | Prefix-scoped result reuse | 1.124 s, 1.078 s | 0.976 s, 1.022 s | 177 | 206 |
 
-Cold runs and baseline warm runs used all 16 workers. The candidate used 15 workers in
-each warm run after serving 206 cases from the cache. The regression also verifies that
+Cold runs and baseline warm runs used all 16 workers. The candidate used 15–16 workers in
+warm runs after serving 206–207 cases from the cache. The regression also verifies that
 switching virtual environments or editing an imported dependency forces the affected
 test to rerun. [Verified prefix normalization](https://github.com/dariuszpanas/pyrn/issues/269)
 
