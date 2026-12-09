@@ -190,6 +190,21 @@ All 981 case outcomes matched, including the 910 cached passes. The fixed binary
 [Checkout-local cache fix](https://github.com/dariuszpanas/pyrn/pull/240)
 · [Hosted comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48177504685)
 
+### Pydantic import tracing
+
+The #242 comparison used Pydantic at `37dc34b4` on Ubuntu 24.04 and requested four workers.
+Both binaries used one worker and ran standard Verify CAS with symbol tracing. Every run matched
+the 13,573-case outcome inventory after normalizing process-specific IDs.
+
+| Build | Cold elapsed | Warm elapsed | Median warm |
+| --- | ---: | ---: | ---: |
+| Before #242 | 107.453 s, 82.679 s | 86.399 s, 84.184 s | 85.292 s |
+| With #242 | 83.398 s, 83.342 s | 82.394 s, 82.340 s | 82.367 s |
+
+The candidate reduced warm elapsed time in both run orders. Both builds recorded zero cache hits.
+The first baseline cold run took longer than the other cold samples.
+[Hosted Pydantic comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48199641747)
+
 ## Performance trade-offs
 
 Runtime fingerprinting and dependency tracing let Verify CAS reuse passing results when their
