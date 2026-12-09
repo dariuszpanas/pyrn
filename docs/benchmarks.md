@@ -516,6 +516,30 @@ Removing the plugin allowed result reuse in this comparison. The reuse profile s
 3.6 s on trace loading and cache persistence per warm run and had higher warm elapsed times.
 [Inline-snapshot investigation](https://github.com/dariuszpanas/pyrn/issues/271)
 
+### FastAPI parallel trace snapshots
+
+!!! note "Unreleased"
+    This comparison measures parallel compaction and expansion of large dynamic trace snapshots.
+    [Trace snapshot change](https://github.com/dariuszpanas/pyrn/pull/278)
+    · [Unreleased changes](changelog.md#unreleased)
+
+FastAPI `0124309e` ran on WSL 2 with CPython 3.12.16, pytest 9.1.1, and 16 workers on 16
+physical cores. Both builds used Verify strict caching, symbol tracing, and
+`--no-logfire -p no:inline_snapshot`. The baseline used the production code at `1c7f2b7`.
+Each build ran two serial cold, first-warm, and repeat-warm sequences in opposite build order.
+
+A fresh pytest-xdist 3.8.0 run with `--dist=loadgroup` took 24.30 s using the same pytest
+flags. All 12 pyrn samples matched its 5,222 outcomes, with 16 active workers and zero restarts.
+
+| Phase | Baseline elapsed | Updated elapsed | Baseline cache persistence | Updated cache persistence |
+| --- | ---: | ---: | ---: | ---: |
+| Cold from an empty cache | 18.27 s | 17.76 s | 2.27 s | 1.97 s |
+| First warm | 18.82 s | 18.28 s | 2.72 s | 2.35 s |
+| Repeat warm | 18.74 s | 18.24 s | 2.74 s | 2.32 s |
+
+The table reports medians. The updated build reused 819–1,022 passing cases in the warm
+samples. [Trace processing issue](https://github.com/dariuszpanas/pyrn/issues/277)
+
 ### Rich with a checkout-local cache
 
 A separate comparison ran the same 981 Rich cases at `3a109ccd` with four workers, pytest
