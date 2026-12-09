@@ -17,6 +17,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Scope path-instance aliases to their Python function so unrelated bindings with the same
   name can qualify for Verify cache reuse. Track shared writes through global and nonlocal
   declarations. [Issue #253](https://github.com/dariuszpanas/pyrn/issues/253)
+- Verify the checkout's absolute working directory on native Windows CPython 3.12 to
+  recover cache reuse for stock import-time path normalization.
+  [Issue #255](https://github.com/dariuszpanas/pyrn/issues/255)
 
 ## [0.5.0] - 2026-12-08
 

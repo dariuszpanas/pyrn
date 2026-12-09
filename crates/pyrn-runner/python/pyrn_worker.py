@@ -1532,38 +1532,56 @@ _GCTX_PREFIX = "\x00gctx:"
 _CWD_ABSPATH_PREFIX = "\x00cwd:"
 
 
-def _posix_cwd_abspath_guard() -> Any:
-    """Capture the reviewed CPython 3.12 POSIX path functions before pytest starts."""
-    if os.name != "posix" or sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+def _cwd_abspath_guard() -> Any:
+    """Capture the reviewed CPython 3.12 path functions before pytest starts."""
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
         return None
 
     import _imp
     import _thread
     import builtins
     import marshal
-    import posix
-    import posixpath
     from dis import _unpack_opargs, opmap
 
-    try:
-        frozen = _imp.get_frozen_object("posixpath")
-        code_by_name = {
-            code.co_name: code for code in frozen.co_consts if type(code) is CodeType
-        }
+    is_windows = os.name == "nt"
+    if is_windows:
+        import nt as native_os
+        import ntpath as path_module
+
+        names = ("abspath",)
+        native_names = ("getcwd", "fspath", "_path_normpath", "_getfullpathname")
+    elif os.name == "posix":
+        import posix as native_os
+        import posixpath as path_module
+
         names = ("abspath", "isabs", "_get_sep")
-        functions = tuple(vars(posixpath)[name] for name in names)
-        if any(
-            type(fn) is not FunctionType
-            or marshal.dumps(fn.__code__, 2) != marshal.dumps(code_by_name[name], 2)
-            for name, fn in zip(names, functions)
-        ):
-            return None
+        native_names = ("getcwd", "fspath", "_path_normpath")
+    else:
+        return None
+
+    os_dict = vars(os)
+    path_dict = vars(path_module)
+    try:
+        frozen = _imp.get_frozen_object(path_module.__name__)
+        frozen_codes = tuple(
+            code for code in frozen.co_consts
+            if type(code) is CodeType
+            and code.co_name in names
+            and (not is_windows or "_getfullpathname" in code.co_names)
+        )
+        functions = tuple(path_dict[name] for name in names)
+        for name, fn in zip(names, functions):
+            if type(fn) is not FunctionType or not any(
+                code.co_name == name and marshal.dumps(fn.__code__, 2) == marshal.dumps(code, 2)
+                for code in frozen_codes
+            ):
+                return None
     except (AttributeError, ImportError, KeyError, TypeError, ValueError):
         return None
 
-    native = {name: vars(posix).get(name) for name in ("getcwd", "fspath", "_path_normpath")}
+    native = {name: vars(native_os).get(name) for name in native_names}
     if any(
-        type(fn) is not BuiltinFunctionType or fn.__self__ is not posix or fn.__name__ != name
+        type(fn) is not BuiltinFunctionType or fn.__self__ is not native_os or fn.__name__ != name
         for name, fn in native.items()
     ):
         return None
@@ -1574,8 +1592,12 @@ def _posix_cwd_abspath_guard() -> Any:
     ):
         return None
     cwd = native["getcwd"]
-    os_bindings = {"path": posixpath, "getcwd": cwd, "fspath": native["fspath"]}
-    path_bindings = dict(zip(names, functions), os=os, normpath=native["_path_normpath"])
+    normpath = native["_path_normpath"]
+    os_bindings = {"path": path_module, "getcwd": cwd, "fspath": native["fspath"]}
+    path_bindings = dict(zip(names, functions), os=os, normpath=normpath)
+    fullpath = native.get("_getfullpathname")
+    if is_windows:
+        path_bindings["_getfullpathname"] = fullpath
     builtins_dict = vars(builtins)
     builtin_bindings = {"isinstance": isinstance, "bytes": type(b"")}
     function_codes = tuple((fn, fn.__code__) for fn in functions)
@@ -1636,30 +1658,42 @@ def _posix_cwd_abspath_guard() -> Any:
         if (
             thread_count()
             or type(os) is not ModuleType
-            or type(posixpath) is not ModuleType
+            or type(path_module) is not ModuleType
             or type(frame.f_globals) is not dict
             or frame.f_locals is not frame.f_globals
             or not match_assignment(frame, line)
             or not match_bindings(frame.f_globals, {"os": os})
-            or not match_bindings(vars(os), os_bindings)
-            or not match_bindings(vars(posixpath), path_bindings, tuple(builtin_bindings))
+            or not match_bindings(os_dict, os_bindings)
+            or not match_bindings(path_dict, path_bindings, tuple(builtin_bindings))
             or not match_bindings(builtins_dict, builtin_bindings)
             or any(
                 fn.__code__ is not code
-                or fn.__globals__ is not vars(posixpath)
+                or fn.__globals__ is not path_dict
                 or fn.__builtins__ is not builtins_dict
                 for fn, code in function_codes
             )
         ):
             return False
-        # Native getcwd returns an absolute str. On this branch abspath only
-        # checks its prefix and applies the native lexical normpath.
-        return cwd() == root
+        if cwd() != root:
+            return False
+        if fullpath is None:
+            # POSIX abspath checks the absolute prefix and applies lexical normpath.
+            return True
+        # Require a normal drive path on which both native calls in ntpath's
+        # primary branch succeed and preserve the checkout path exactly.
+        return (
+            len(root) >= 3
+            and root[0].isascii()
+            and root[0].isalpha()
+            and root[1:3] == ":\\"
+            and normpath(root) == root
+            and fullpath(root) == root
+        )
 
     return check
 
 
-_CHECK_POSIX_CWD_ABSPATH = _posix_cwd_abspath_guard()
+_CHECK_CWD_ABSPATH = _cwd_abspath_guard()
 
 
 def _resolved_signature_guard() -> Any:
@@ -2370,7 +2404,7 @@ class _WorkerTracer:
                 line_suffix
                 and self._cwd_abspath_specs is not None
                 and self.repo_tool_id is not None
-                and _CHECK_POSIX_CWD_ABSPATH is not None
+                and _CHECK_CWD_ABSPATH is not None
             )
             else ""
         )
@@ -2491,11 +2525,11 @@ class _WorkerTracer:
             and self._cwd_abspath_specs
             and lineno in self._cwd_abspath_specs.get(sym_key, ())
             and lineno not in self._reflect_lines.get(sym_key, ())
-            and _CHECK_POSIX_CWD_ABSPATH is not None
+            and _CHECK_CWD_ABSPATH is not None
         ):
             try:
                 frame = sys._getframe(1)
-                if frame.f_code is code and _CHECK_POSIX_CWD_ABSPATH(frame, str(self.root), lineno):
+                if frame.f_code is code and _CHECK_CWD_ABSPATH(frame, str(self.root), lineno):
                     return None
             except Exception:
                 # A failed check leaves the ordinary reflective-line taint.
