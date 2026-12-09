@@ -3,6 +3,8 @@
 use std::fs;
 use std::process::Command;
 
+use crate::run_output_retry_busy;
+
 #[test]
 fn standalone_self_update_dry_run_preserves_install_dir_and_strips_v_prefix() {
     let dir = tempfile::tempdir().expect("temp standalone dir");
@@ -18,10 +20,10 @@ fn standalone_self_update_dry_run_preserves_install_dir_and_strips_v_prefix() {
     fs::create_dir_all(&stale_dir).expect("create stale backup dir");
     fs::write(stale_dir.join("previous.exe"), b"old binary").expect("write stale backup");
 
-    let status_out = Command::new(&copied_exe)
-        .args(["self", "status", "--json"])
-        .output()
-        .expect("run self status");
+    let status_out = run_output_retry_busy(
+        Command::new(&copied_exe).args(["self", "status", "--json"]),
+        "run self status",
+    );
     assert!(
         status_out.status.success(),
         "self status failed: {}",
@@ -38,10 +40,10 @@ fn standalone_self_update_dry_run_preserves_install_dir_and_strips_v_prefix() {
     );
 
     // Dry-run with a leading `v` must normalize to bare X.Y.Z and forward PYRN_INSTALL_DIR.
-    let dry_out = Command::new(&copied_exe)
-        .args(["self", "update", "--dry-run", "--version", "v0.2.3"])
-        .output()
-        .expect("run self update --dry-run");
+    let dry_out = run_output_retry_busy(
+        Command::new(&copied_exe).args(["self", "update", "--dry-run", "--version", "v0.2.3"]),
+        "run self update --dry-run",
+    );
     assert!(
         dry_out.status.success(),
         "self update --dry-run failed: {}",
@@ -70,10 +72,10 @@ fn standalone_self_update_dry_run_preserves_install_dir_and_strips_v_prefix() {
     );
 
     // Invalid standalone version must fail cleanly with exit code 2.
-    let bad_out = Command::new(&copied_exe)
-        .args(["self", "update", "--dry-run", "--version", "v0.2"])
-        .output()
-        .expect("run self update with invalid version");
+    let bad_out = run_output_retry_busy(
+        Command::new(&copied_exe).args(["self", "update", "--dry-run", "--version", "v0.2"]),
+        "run self update with invalid version",
+    );
     assert!(!bad_out.status.success());
 }
 

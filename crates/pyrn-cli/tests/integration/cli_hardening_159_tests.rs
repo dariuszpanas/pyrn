@@ -275,10 +275,10 @@ fn external_binary_without_native_receipt_is_classified_external_and_declines_ov
     let unowned_exe = dir.path().join(exe_name);
     fs::copy(env!("CARGO_BIN_EXE_pyrn"), &unowned_exe).expect("copy pyrn binary");
 
-    let status_out = Command::new(&unowned_exe)
-        .args(["self", "status", "--json"])
-        .output()
-        .expect("self status on unowned binary");
+    let status_out = crate::run_output_retry_busy(
+        Command::new(&unowned_exe).args(["self", "status", "--json"]),
+        "self status on unowned binary",
+    );
     assert!(
         status_out.status.success(),
         "self status failed: {}",
@@ -291,10 +291,10 @@ fn external_binary_without_native_receipt_is_classified_external_and_declines_ov
         "binary without .pyrn-native-receipt must report external owner: {parsed}"
     );
 
-    let upd_out = Command::new(&unowned_exe)
-        .args(["--plain", "self", "update"])
-        .output()
-        .expect("self update on unowned binary");
+    let upd_out = crate::run_output_retry_busy(
+        Command::new(&unowned_exe).args(["--plain", "self", "update"]),
+        "self update on unowned binary",
+    );
     assert!(
         !upd_out.status.success(),
         "external unowned binary must decline automatic self update"
