@@ -22,13 +22,16 @@
 
 ## Benchmarks
 
-On a 16-physical-core workstation, the 0.5.0 release candidate ran django-ray's 12,673-case
-default-resource lane in a median of 24.1 s cold, compared with 25.7 s for pyrn 0.4.0 and 39.8 s for
-pytest-xdist with identical outcomes. On four hosted vCPUs, the separate 8,145-case SQLite lane
-took 88.0 s with the candidate, 68.2 s with 0.4.0, and 77.4 s with pytest-xdist.
-The combined candidate ran all 5,281 FastAPI cases in 16.4 s cold versus 27.6 s for pytest-xdist
-with 16 workers and identical outcomes.
-[Benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html)
+On WSL 2, the published pyrn 0.5.0 Linux wheel ran django-ray's 12,673-case default lane in
+75.7 s cold and 74.4 s warm. Pytest-xdist took 78.8 s. Each run used 16 workers on 16 physical
+cores and matched every case outcome. The pyrn runs enabled Verify strict result caching and
+symbol tracing. The suite required session finalization, so both runs collected the full suite
+and reused zero results.
+[Benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html#django-ray-published-wheel-and-source-build)
+
+An earlier 0.5.0 candidate ran all 5,281 FastAPI cases in 16.4 s cold with result caching
+and symbol tracing disabled. Pytest-xdist took 27.6 s, with identical outcomes at 16 workers.
+[FastAPI benchmark](https://dariuszpanas.github.io/pyrn/benchmarks.html#other-oss-suites-on-16-physical-cores)
 
 ## Documentation
 

@@ -1,6 +1,6 @@
 # Benchmarks
 
-The direct django-ray comparisons and the first five-suite Verify CAS comparison use the 0.5.0
+The initial django-ray comparisons and the first five-suite Verify CAS comparison use the 0.5.0
 candidate with the stock pytest temporary-path cleanup fix.
 [Initial benchmark revision](https://github.com/dariuszpanas/pyrn/tree/5bde96cb8322a9782ce614019f879a2ef6b7098b)
 · [Temporary-path cleanup change](https://github.com/dariuszpanas/pyrn/pull/238)
@@ -12,7 +12,7 @@ and Python environment.
 · [Resolved annotation tracking](https://github.com/dariuszpanas/pyrn/pull/241)
 
 The workstation comparisons primarily use WSL 2, with a separate native Windows Pydantic
-comparison. Hosted runs use Ubuntu 24.04. All use CPython 3.12.15.
+comparison. Hosted runs use Ubuntu 24.04. The initial comparisons use CPython 3.12.15.
 
 ## django-ray on 16 physical cores
 
@@ -53,6 +53,33 @@ commit selected a different set of cases and hit local-Ray ownership errors on t
 so its runs are ineligible for the performance comparison.
 [Historical benchmark report](https://github.com/dariuszpanas/pyrn/blob/af93ffba5830e0c4aef6b81927b20462fe849aa7/docs/benchmarks.md)
 · [Historical public workload source](https://github.com/dariuszpanas/django-ray/tree/76ec3213fdc8811d998fe964b1e18f2d1a453ad8)
+
+### django-ray published wheel and source build
+
+!!! note "Unreleased source comparison"
+    The PyPI row uses the published 0.5.0 wheel. The source row uses unreleased `main` at
+    [revision `521a49b`](https://github.com/dariuszpanas/pyrn/tree/521a49bf1b541706c741dc043870589f3c95ea9b).
+
+A separate WSL 2 comparison used the same 12,673-case default lane at django-ray `d0719b0`,
+including tooling. It used CPython 3.12.16, pytest 9.2.0, pytest-xdist 3.8.0, and kubectl 1.35.8.
+Each invocation ran alone with 16 active workers and one hardware thread per physical core.
+All runs matched all case IDs and outcomes, with 12,624 passes and 49 skips. The benchmark
+processes used `RAY_AUTH_MODE=disabled` so the mocked Ray client pool was independent of
+the workstation's Ray credentials. [Lane selection](https://github.com/dariuszpanas/django-ray/blob/d0719b0cab789a55228b72446e08e5cab5fe0509/Makefile#L140-L143)
+
+Both pyrn builds used Verify strict mode with result caching and symbol tracing. Each cold run
+started with a fresh state directory. The corresponding warm run kept that directory. Times
+include collection and receipt writing.
+
+| Runner | Cold elapsed | Warm elapsed | Warm result hits |
+| --- | ---: | ---: | ---: |
+| pytest-xdist `-n 16` | 78.841 s | | |
+| Published pyrn 0.5.0 wheel (musl target) | 75.685 s | 74.364 s | 0 |
+| Unreleased source build at `521a49b` (GNU target) | 45.141 s | 43.292 s | 0 |
+
+The suite required session finalization for both pyrn builds. The wheel spent 13.926 s cold
+and 14.282 s warm in dependency parsing. The source build spent 0.201 s and 0.206 s in that
+phase. The comparison varies both revision and build target. [Linux wheel investigation](https://github.com/dariuszpanas/pyrn/issues/260)
 
 ## Other OSS suites on 16 physical cores
 
