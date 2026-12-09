@@ -1,9 +1,10 @@
 # Benchmarks
 
 The django-ray and five-suite comparisons use the 0.5.0 release candidate through #238.
-The checkout-local Rich comparison measures the follow-up fix in #240. Each comparison uses
-a pinned workload on the same machine with the same Python environment. The workstation runs
-use WSL 2 Linux. The hosted runs use Ubuntu 24.04. All use CPython 3.12.15.
+The later comparisons measure the checkout-local cache fix in #240 and the resolved-signature
+fix in #241. Each comparison uses a pinned workload on the same machine with the same Python
+environment. The workstation runs use WSL 2 Linux. The hosted runs use Ubuntu 24.04.
+All use CPython 3.12.15.
 [Candidate source](https://github.com/dariuszpanas/pyrn/tree/5bde96cb8322a9782ce614019f879a2ef6b7098b)
 
 ## django-ray on 16 physical cores
@@ -98,6 +99,21 @@ The baseline before #238 recorded zero hits, and the candidate reused 23 test fa
 44 passing cases. The other 5,237 cases reran with identical outcomes. The candidate's warm run
 took 51.378 s, compared with the baseline's 45.717 s.
 [Hosted FastAPI comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48161921626)
+
+### FastAPI with resolved annotations
+
+The #241 comparison used FastAPI at `0124309e`, pytest 9.1.1, and four workers. Both builds
+used Verify CAS and symbol tracing with `--no-logfire -p no:inline_snapshot`. Each row reports
+the median end-to-end command time across two cold and warm pairs. All 5,281 case IDs and
+outcomes matched after accounting for cached passing cases.
+
+| Profile | Median cold elapsed | Median warm elapsed | Warm test family hits | Passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| Before #241 | 36.170 s | 50.467 s | 23 | 44 |
+| With #241 | 34.370 s | 48.858 s | 188–218 | 386–454 |
+
+The fixed binary's separate run with the standard plugins still required session finalization
+and recorded zero warm hits. [Hosted signature comparison](https://github.com/dariuszpanas/pyrn/actions/runs/48191492644)
 
 ### Rich with a checkout-local cache
 
