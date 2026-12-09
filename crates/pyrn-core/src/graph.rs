@@ -1071,17 +1071,41 @@ fn is_pure_pep578_process_exec(p: &ParsedPyFile) -> bool {
     saw_process
 }
 
+fn qual_contains_execution(scope: &str, executed: &str) -> bool {
+    scope == executed
+        || executed
+            .strip_prefix(scope)
+            .is_some_and(|suffix| suffix.starts_with('.'))
+}
+
 fn qual_matches_executed(entry: &str, executed_quals: &HashSet<&str>) -> bool {
-    executed_quals.iter().any(|qn| {
-        *qn == entry
-            || (qn.len() > entry.len()
-                && qn.starts_with(entry)
-                && qn.as_bytes()[entry.len()] == b'.')
-    })
+    executed_quals
+        .iter()
+        .any(|qual| qual_contains_execution(entry, qual))
 }
 
 fn top_sym_of_qual(qual: &str) -> &str {
     qual.split('.').next().unwrap_or("")
+}
+
+fn executed_symbol_has_escape(
+    qual: &str,
+    module_escape: bool,
+    symbol_escapes: &BTreeSet<String>,
+    function_escapes: Option<&BTreeSet<String>>,
+) -> bool {
+    if let Some(function_escapes) = function_escapes.filter(|scopes| !scopes.is_empty()) {
+        // A class body and its methods have distinct monitoring qualnames.
+        return function_escapes
+            .iter()
+            .any(|scope| qual_contains_execution(scope, qual));
+    }
+    let top = top_sym_of_qual(qual);
+    if top.is_empty() || top.starts_with('<') {
+        module_escape
+    } else {
+        symbol_escapes.contains(top)
+    }
 }
 
 fn dynamic_source_reasons(parsed: &ParsedPyFile) -> Vec<String> {
@@ -4470,6 +4494,7 @@ impl DependencyGraph {
         let node_index_ref = &graph.node_index;
         let tests_ref = &graph.tests;
         let py_files_ref = &graph.py_files;
+        let tests_by_file_ref = &graph.tests_by_file;
         graph
             .test_safety
             .par_iter_mut()
@@ -4666,17 +4691,17 @@ impl DependencyGraph {
                                 let Some((raw_rel, qualname)) = sym_entry.split_once("::") else {
                                     return false;
                                 };
-                                let top_sym = qualname.split('.').next().unwrap_or("");
                                 let norm = normalize_rel_path(raw_rel);
                                 py_files_ref.get(&norm).is_some_and(|p| {
-                                    if top_sym.is_empty()
-                                        || top_sym == "<module>"
-                                        || top_sym.starts_with('<')
-                                    {
-                                        p.module_bare_os_escape
-                                    } else {
-                                        p.symbol_bare_os_escape.contains(top_sym)
-                                    }
+                                    let use_function_scopes = !p.top_level_bare_os_escape
+                                        && (norm == test.file_path
+                                            || !tests_by_file_ref.contains_key(&norm));
+                                    executed_symbol_has_escape(
+                                        qualname,
+                                        p.module_bare_os_escape,
+                                        &p.symbol_bare_os_escape,
+                                        use_function_scopes.then_some(&p.fn_bare_os_escape),
+                                    )
                                 })
                             })
                     } else {
@@ -4704,17 +4729,18 @@ impl DependencyGraph {
                                     else {
                                         return false;
                                     };
-                                    let top_sym = qualname.split('.').next().unwrap_or("");
                                     let norm = normalize_rel_path(raw_rel);
                                     py_files_ref.get(&norm).is_some_and(|p| {
-                                        if top_sym.is_empty()
-                                            || top_sym == "<module>"
-                                            || top_sym.starts_with('<')
-                                        {
-                                            p.module_escaped_dyn_reflect
-                                        } else {
-                                            p.symbol_escaped_dyn_reflect.contains(top_sym)
-                                        }
+                                        let use_function_scopes = !p.top_level_escaped_dyn_reflect
+                                            && (norm == test.file_path
+                                                || !tests_by_file_ref.contains_key(&norm));
+                                        executed_symbol_has_escape(
+                                            qualname,
+                                            p.module_escaped_dyn_reflect,
+                                            &p.symbol_escaped_dyn_reflect,
+                                            use_function_scopes
+                                                .then_some(&p.fn_escaped_dyn_reflect),
+                                        )
                                     })
                                 })
                         } else {
@@ -8386,13 +8412,15 @@ impl DependencyGraph {
                         })
                         || executed_syms_by_file.iter().any(|(rel, qns)| {
                             self.py_files.get(rel).is_some_and(|p| {
+                                let use_function_scopes = !p.top_level_bare_os_escape
+                                    && (rel == tf_name || !self.tests_by_file.contains_key(rel));
                                 qns.iter().any(|qn| {
-                                    let top = top_sym_of_qual(qn);
-                                    if top.is_empty() || top.starts_with('<') {
-                                        p.module_bare_os_escape
-                                    } else {
-                                        p.symbol_bare_os_escape.contains(top)
-                                    }
+                                    executed_symbol_has_escape(
+                                        qn,
+                                        p.module_bare_os_escape,
+                                        &p.symbol_bare_os_escape,
+                                        use_function_scopes.then_some(&p.fn_bare_os_escape),
+                                    )
                                 })
                             })
                         });

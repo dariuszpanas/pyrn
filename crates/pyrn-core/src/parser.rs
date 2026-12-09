@@ -347,6 +347,12 @@ pub struct ParsedPyFile {
     /// Top-level symbols that escape bare `os` or a non-`__file__` `Path(...)` instance.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub symbol_bare_os_escape: BTreeSet<String>,
+    /// True when such a value escapes outside a tracked function body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub top_level_bare_os_escape: bool,
+    /// Function and method qualnames that escape bare `os` or a non-`__file__` path instance.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fn_bare_os_escape: BTreeSet<String>,
     /// True when module-level code escapes an uninvoked dynamic reflective lookup on an unknown
     /// (parameter/arbitrary) receiver (gated on `has_bare_os_escape` in `DependencyGraph::build`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -883,6 +889,8 @@ pub fn parse_python_file(
         has_bare_os_escape: false,
         module_bare_os_escape: false,
         symbol_bare_os_escape: BTreeSet::new(),
+        top_level_bare_os_escape: false,
+        fn_bare_os_escape: BTreeSet::new(),
         module_escaped_dyn_reflect: false,
         symbol_escaped_dyn_reflect: BTreeSet::new(),
         top_level_escaped_dyn_reflect: false,
@@ -1282,6 +1290,8 @@ pub fn parse_python_file(
         has_bare_os_escape: ctx.has_bare_os_escape,
         module_bare_os_escape: ctx.module_bare_os_escape,
         symbol_bare_os_escape: ctx.symbol_bare_os_escape,
+        top_level_bare_os_escape: ctx.top_level_bare_os_escape,
+        fn_bare_os_escape: ctx.fn_bare_os_escape,
         module_escaped_dyn_reflect: ctx.module_escaped_dyn_reflect,
         symbol_escaped_dyn_reflect: ctx.symbol_escaped_dyn_reflect,
         top_level_escaped_dyn_reflect: ctx.top_level_escaped_dyn_reflect,
@@ -6428,6 +6438,8 @@ fn fallback_parsed(
         has_bare_os_escape: false,
         module_bare_os_escape: false,
         symbol_bare_os_escape: BTreeSet::new(),
+        top_level_bare_os_escape: false,
+        fn_bare_os_escape: BTreeSet::new(),
         module_escaped_dyn_reflect: false,
         symbol_escaped_dyn_reflect: BTreeSet::new(),
         top_level_escaped_dyn_reflect: false,
@@ -6839,6 +6851,8 @@ struct ExtractCtx<'a> {
     has_bare_os_escape: bool,
     module_bare_os_escape: bool,
     symbol_bare_os_escape: BTreeSet<String>,
+    top_level_bare_os_escape: bool,
+    fn_bare_os_escape: BTreeSet<String>,
     module_escaped_dyn_reflect: bool,
     symbol_escaped_dyn_reflect: BTreeSet<String>,
     top_level_escaped_dyn_reflect: bool,
@@ -8844,6 +8858,8 @@ impl ExtractCtx<'_> {
                         let saved_bare_os = self.has_bare_os_escape;
                         let saved_mod_bare_os = self.module_bare_os_escape;
                         let saved_sym_bare_os = self.symbol_bare_os_escape.clone();
+                        let saved_top_bare_os = self.top_level_bare_os_escape;
+                        let saved_fn_bare_os = self.fn_bare_os_escape.clone();
                         let saved_mod_esc_dyn = self.module_escaped_dyn_reflect;
                         let saved_sym_esc_dyn = self.symbol_escaped_dyn_reflect.clone();
                         let saved_top_esc_dyn = self.top_level_escaped_dyn_reflect;
@@ -8890,6 +8906,8 @@ impl ExtractCtx<'_> {
                         self.has_bare_os_escape = saved_bare_os;
                         self.module_bare_os_escape = saved_mod_bare_os;
                         self.symbol_bare_os_escape = saved_sym_bare_os;
+                        self.top_level_bare_os_escape = saved_top_bare_os;
+                        self.fn_bare_os_escape = saved_fn_bare_os;
                         self.module_escaped_dyn_reflect = saved_mod_esc_dyn;
                         self.symbol_escaped_dyn_reflect = saved_sym_esc_dyn;
                         self.top_level_escaped_dyn_reflect = saved_top_esc_dyn;
@@ -12808,6 +12826,11 @@ impl ExtractCtx<'_> {
             self.symbol_bare_os_escape.insert(sym.clone());
         } else {
             self.module_bare_os_escape = true;
+        }
+        if let Some(ref qual) = self.current_fn_qualname {
+            self.fn_bare_os_escape.insert(qual.clone());
+        } else {
+            self.top_level_bare_os_escape = true;
         }
     }
 
