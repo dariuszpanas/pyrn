@@ -15,6 +15,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [PR #248](https://github.com/dariuszpanas/pyrn/pull/248)
 - Preserve parallel scheduling when the installed Devtools 0.12.2 and Executing 2.2.0 sources
   match the audited versions. [PR #249](https://github.com/dariuszpanas/pyrn/pull/249)
+- Scope path-instance aliases to their Python function so unrelated bindings with the same
+  name can qualify for Verify cache reuse. Track shared writes through global and nonlocal
+  declarations. [Issue #253](https://github.com/dariuszpanas/pyrn/issues/253)
 
 ## [0.5.0] - 2026-12-08
 

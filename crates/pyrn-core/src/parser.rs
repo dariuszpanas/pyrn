@@ -4635,6 +4635,8 @@ pub(crate) const GETATTR_REQUEST_CTX_TAINT: &str = "network:getattr.request.ctx"
 /// Cleared only by a trace that verifies the POSIX cwd normalization at runtime.
 pub(crate) const CWD_ABSPATH_TAINT: &str = "call:cwd_abspath";
 
+const PATH_INSTANCE_ALIAS: &str = "__pyrn_path__.instance";
+
 fn is_benign_getattr_ctx_default(expr: &Expr, for_request: bool) -> bool {
     match expr {
         Expr::NoneLiteral(_)
@@ -7780,6 +7782,7 @@ impl ExtractCtx<'_> {
             .iter()
             .map(|(s, _)| s.clone())
             .collect();
+        let outer_path_aliases = self.path_instance_aliases();
         let prev_mod_aliases = self.loader_module_aliases.clone();
         let prev_fn_aliases = self.loader_fn_aliases.clone();
         let allow_getattr = self.can_use_unshadowed_scoped_getattr();
@@ -7861,6 +7864,7 @@ impl ExtractCtx<'_> {
         self.scoped_module_registry_attrs = prev_scoped_reg;
         self.loader_module_aliases = prev_mod_aliases;
         self.loader_fn_aliases = prev_fn_aliases;
+        self.restore_local_path_instance_aliases(body, &outer_path_aliases);
         self.reflective_returning_fns = prev_refl_fns;
         self.local_callable_aliases = prev_call_aliases;
         self.local_io_call_result_origins = prev_io_call_origins;
@@ -8293,6 +8297,7 @@ impl ExtractCtx<'_> {
                 } else {
                     BTreeSet::new()
                 };
+                let outer_path_aliases = self.path_instance_aliases();
                 let prev_mod_aliases = self.loader_module_aliases.clone();
                 let prev_fn_aliases = self.loader_fn_aliases.clone();
                 let allow_getattr = !is_local && self.can_use_unshadowed_scoped_getattr();
@@ -8492,6 +8497,7 @@ impl ExtractCtx<'_> {
                 self.scoped_module_registry_attrs = prev_scoped_reg;
                 self.loader_module_aliases = prev_mod_aliases;
                 self.loader_fn_aliases = prev_fn_aliases;
+                self.restore_local_path_instance_aliases(&f.body, &outer_path_aliases);
                 self.reflective_returning_fns = prev_refl_fns;
                 if local_fn_became_reflective
                     || (!is_local
@@ -11266,6 +11272,61 @@ impl ExtractCtx<'_> {
         }
     }
 
+    fn path_instance_aliases(&self) -> BTreeSet<String> {
+        self.module_import_aliases
+            .iter()
+            .filter(|(_, targets)| targets.contains(PATH_INSTANCE_ALIAS))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn restore_local_path_instance_aliases(&mut self, body: &[Stmt], outer: &BTreeSet<String>) {
+        use ruff_python_ast::visitor::{self, Visitor};
+
+        struct RemoveSharedBindings<'a>(&'a mut BTreeSet<String>);
+
+        impl<'ast> Visitor<'ast> for RemoveSharedBindings<'_> {
+            fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+                let names = match stmt {
+                    Stmt::Global(decl) => &decl.names,
+                    Stmt::Nonlocal(decl) => &decl.names,
+                    _ => {
+                        visitor::walk_stmt(self, stmt);
+                        return;
+                    }
+                };
+                for name in names {
+                    self.0.remove(name.as_str());
+                }
+            }
+
+            fn visit_expr(&mut self, _expr: &'ast Expr) {}
+        }
+
+        let mut locals: BTreeSet<_> = self
+            .path_instance_aliases()
+            .difference(outer)
+            .cloned()
+            .collect();
+        if locals.is_empty() {
+            return;
+        }
+
+        // A bare assignment has function scope. Keep potential shared writes
+        // from global/nonlocal declarations, including those in nested code.
+        let mut shared = RemoveSharedBindings(&mut locals);
+        for stmt in body {
+            shared.visit_stmt(stmt);
+        }
+        self.module_import_aliases.retain(|name, targets| {
+            if !locals.contains(name) {
+                return true;
+            }
+            targets.remove(PATH_INSTANCE_ALIAS);
+            !targets.is_empty()
+        });
+    }
+
     fn is_path_like_expr(&self, expr: &Expr) -> bool {
         match unwrap_named_expr(expr) {
             Expr::Call(c) => {
@@ -11282,10 +11343,10 @@ impl ExtractCtx<'_> {
             inner => dotted_expr_name(inner).is_some_and(|raw| {
                 self.module_import_aliases
                     .get(&raw)
-                    .is_some_and(|s| s.contains("__pyrn_path__.instance"))
+                    .is_some_and(|s| s.contains(PATH_INSTANCE_ALIAS))
                     || self
                         .expand_literal_getattr_bases(&raw)
-                        .contains("__pyrn_path__.instance")
+                        .contains(PATH_INSTANCE_ALIAS)
             }),
         }
     }
@@ -12093,7 +12154,7 @@ impl ExtractCtx<'_> {
                 self.module_import_aliases
                     .entry((*name).to_owned())
                     .or_default()
-                    .insert("__pyrn_path__.instance".to_owned());
+                    .insert(PATH_INSTANCE_ALIAS.to_owned());
             }
         }
         if self.is_os_path_like_expr(inner_val) {
@@ -12229,7 +12290,7 @@ impl ExtractCtx<'_> {
                 || cand == "__pyrn_reflect__.io_dyn_attr"
                 || cand == "__pyrn_reflect__.fs_dyn_attr"
                 || cand == "__pyrn_reflect__.exists_3arg"
-                || cand == "__pyrn_path__.instance"
+                || cand == PATH_INSTANCE_ALIAS
                 || cand == "__pyrn_os_path__.alias"
                 || cand == "__pyrn_operator__.attrgetter_dyn"
                 || cand
