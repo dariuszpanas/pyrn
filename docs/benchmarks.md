@@ -575,6 +575,31 @@ the 13,573-case outcome inventory after normalizing process-specific IDs.
 The candidate reduced warm elapsed time in both run orders. Both builds recorded zero cache hits.
 The first baseline cold run took longer than the other cold samples.
 
+### Pydantic trace snapshots on native Windows
+
+!!! note "Unreleased"
+    Parallel compaction and expansion of large trace snapshots is an unreleased change.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Trace processing issue](https://github.com/dariuszpanas/pyrn/issues/277)
+
+Pydantic `37dc34b4` ran unmodified under CPython 3.12.15, pytest 9.1.1, and pydantic-core
+2.50.0. The baseline used the production code at `1c7f2b7`. Both builds used Verify strict
+caching and symbol tracing with `-p no:devtools -p no:hypothesispytest -p no:inline_snapshot
+-p no:faker`.
+
+Two cold and warm pairs per build ran serially in opposite build order on 16 physical cores.
+All eight samples used 16 workers with zero restarts and matched the same 12,844 normalized
+outcomes (12,356 passed, 451 skipped, and 37 xfailed). Both builds reused zero results.
+[Pydantic cache eligibility investigation](https://github.com/dariuszpanas/pyrn/issues/276)
+
+| Phase | Baseline elapsed | Updated elapsed | Baseline cache persistence | Updated cache persistence |
+| --- | ---: | ---: | ---: | ---: |
+| Cold from an empty cache | 17.48 s | 16.57 s | 4.87 s | 3.67 s |
+| Warm | 20.20 s | 18.82 s | 6.53 s | 5.25 s |
+
+The table reports medians. Process elapsed time includes writing the detailed JSON report.
+Median warm trace loading fell from 1.52 s to 1.32 s.
+
 ## Performance trade-offs
 
 Runtime fingerprinting and dependency tracing let Verify CAS reuse passing results when their

@@ -15,9 +15,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pyrn_core::{DynamicTraceIndex, TestOutcome};
+use pyrn_core::{DynamicTraceFile, DynamicTraceIndex, TestOutcome};
 use pyrn_runner::{
-    ConfidenceTier, ENV_REMOVE_SENTINEL, RunConfig, SlotRole, UnifiedRunOptions,
+    CacheLayout, ConfidenceTier, ENV_REMOVE_SENTINEL, RunConfig, SlotRole, UnifiedRunOptions,
     execute_unified_run, execute_unified_run_with_env,
 };
 
@@ -58,6 +58,108 @@ fn clean_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("PYTEST_ADDOPTS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
     env
+}
+
+#[tokio::test]
+async fn compacted_large_trace_reruns_when_a_runtime_dependency_changes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
+        ])
+        .status()
+        .expect("check sys.monitoring support")
+        .success()
+    {
+        return;
+    }
+
+    const CASES: usize = 256;
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let asset = repo.join("data/factor.txt");
+    write_text(&asset, "7\n");
+    write_text(
+        &repo.join("dependency.py"),
+        r#"def factor():
+    path = '/'.join(['da' + 'ta', 'fac' + 'tor.txt'])
+    with open(path, encoding='utf-8') as data:
+        return int(data.read())
+"#,
+    );
+    write_text(
+        &repo.join("test_dependent.py"),
+        &format!(
+            r#"import pytest
+from dependency import factor
+
+@pytest.mark.parametrize('index', list(range({CASES})))
+def test_factor(index):
+    assert index >= 0
+    assert factor() == 7
+"#
+        ),
+    );
+    write_text(
+        &repo.join("test_independent.py"),
+        "def test_independent():\n    assert 2 + 2 == 4\n",
+    );
+
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Verify, &repo, &python, "")
+        .expect("cache layout");
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(cache),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.passed, CASES + 1);
+    assert_eq!(cold.cache_seeded, 2);
+    let saved: DynamicTraceFile = serde_json::from_slice(
+        &fs::read(layout.project_dir.join("dynamic_traces.json")).expect("saved trace"),
+    )
+    .expect("parse compacted trace");
+    assert_eq!(saved.tests.len(), CASES + 1);
+    assert!(
+        saved.file_shared["test_dependent.py"]
+            .read_assets
+            .iter()
+            .any(|asset| asset == "data/factor.txt")
+    );
+
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert_eq!(warm.report.tests_cached, 2);
+
+    write_text(&asset, "99\n");
+    let changed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after editing the asset");
+    assert_eq!(changed.report.failed, CASES);
+    assert_eq!(changed.report.tests_cached, 1);
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "test_independent.py::test_independent" && row.outcome == TestOutcome::Cached
+    }));
 }
 
 #[tokio::test]

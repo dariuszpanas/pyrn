@@ -19,6 +19,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   [Issue #272](https://github.com/dariuszpanas/pyrn/issues/272)
 - Keep checkout-local trace records for matching cases and build the dependency index once
   from the retained local and shared records. [Issue #272](https://github.com/dariuszpanas/pyrn/issues/272)
+- Process independent records and file groups in parallel when compacting or expanding large
+  Verify trace snapshots. [Issue #277](https://github.com/dariuszpanas/pyrn/issues/277)
 
 ### Fixed
 
