@@ -3,6 +3,7 @@
 
 use crate::discovery::{DiscoveredFile, FileConftestScope};
 use crate::protocol::{ResourceLane, ScheduleDiagnostics, TestRecord};
+use crate::worker_groups::WorkerGroups;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -469,6 +470,7 @@ pub struct AffinityWorkQueue {
     schedule_diagnostics: ScheduleDiagnostics,
     sharded_files: HashSet<String>,
     package_fixture_files: HashSet<String>,
+    worker_group_files: HashSet<String>,
     module_fixture_files: HashSet<String>,
     serial_files: HashSet<String>,
     allow_module_fixture_sharding: bool,
@@ -598,6 +600,33 @@ impl AffinityWorkQueue {
         empty_candidates: Option<&BTreeSet<String>>,
         file_conftest_scopes: HashMap<String, FileConftestScope>,
     ) -> (Self, usize, usize) {
+        Self::build_with_worker_groups(
+            files,
+            history,
+            workers,
+            shard_heavy,
+            nodeid_filters_by_file,
+            exclude_nodeids_by_file,
+            priority_files,
+            empty_candidates,
+            file_conftest_scopes,
+            &WorkerGroups::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_worker_groups(
+        files: &[DiscoveredFile],
+        history: &TimingHistory,
+        workers: usize,
+        shard_heavy: bool,
+        nodeid_filters_by_file: &BTreeMap<String, Vec<String>>,
+        exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+        priority_files: Option<&BTreeSet<String>>,
+        empty_candidates: Option<&BTreeSet<String>>,
+        file_conftest_scopes: HashMap<String, FileConftestScope>,
+        worker_groups: &WorkerGroups,
+    ) -> (Self, usize, usize) {
         let mut hermetic_units = Vec::new();
         let mut sqlite_units = Vec::new();
         let mut serial_units = Vec::new();
@@ -653,35 +682,44 @@ impl AffinityWorkQueue {
             }
         }
 
-        // Group files sharing any active pytest `Package` fixture scope into connected
-        // lifecycle-aware WorkUnits so package fixtures set up once, stay alive across
-        // all selected files/nodeids in the package (including nested packages and
-        // parametrized package fixtures), and run their finalizer once at unit end.
-        let pkg_indices: Vec<usize> = files
+        // Keep package-fixture lifetimes and explicit pytest worker groups in the
+        // same unsharded unit. Files that connect two components join them.
+        let needs_grouping = |f: &DiscoveredFile| {
+            !f.package_fixture_roots.is_empty() || worker_groups.contains_key(&f.rel_path)
+        };
+        let grouped_indices: Vec<usize> = files
             .iter()
             .enumerate()
-            .filter_map(|(idx, f)| (!f.package_fixture_roots.is_empty()).then_some(idx))
+            .filter_map(|(idx, f)| needs_grouping(f).then_some(idx))
             .collect();
-        if !pkg_indices.is_empty() {
-            let mut parent: Vec<usize> = (0..pkg_indices.len()).collect();
+        if !grouped_indices.is_empty() {
+            let mut parent: Vec<usize> = (0..grouped_indices.len()).collect();
             let mut first_by_root: HashMap<&str, usize> = HashMap::new();
-            for (pos, &file_idx) in pkg_indices.iter().enumerate() {
-                for root in &files[file_idx].package_fixture_roots {
-                    if let Some(&other_pos) = first_by_root.get(root.as_str()) {
-                        dsu_union(&mut parent, pos, other_pos);
-                    } else {
-                        first_by_root.insert(root.as_str(), pos);
+            let mut first_by_group: HashMap<&str, usize> = HashMap::new();
+            for (pos, &file_idx) in grouped_indices.iter().enumerate() {
+                let file = &files[file_idx];
+                for root in &file.package_fixture_roots {
+                    let first = *first_by_root.entry(root.as_str()).or_insert(pos);
+                    dsu_union(&mut parent, pos, first);
+                }
+                if let Some(groups) = worker_groups.get(&file.rel_path) {
+                    for group in groups {
+                        let first = *first_by_group.entry(group.as_str()).or_insert(pos);
+                        dsu_union(&mut parent, pos, first);
                     }
                 }
             }
             let mut components: BTreeMap<usize, Vec<&DiscoveredFile>> = BTreeMap::new();
-            for (pos, &file_idx) in pkg_indices.iter().enumerate() {
+            for (pos, &file_idx) in grouped_indices.iter().enumerate() {
                 let rep = dsu_find(&mut parent, pos);
                 components.entry(rep).or_default().push(&files[file_idx]);
             }
             for mut group in components.into_values() {
                 if group.len() >= 2 {
-                    package_grouped_files += group.len();
+                    package_grouped_files += group
+                        .iter()
+                        .filter(|f| !f.package_fixture_roots.is_empty())
+                        .count();
                     for f in &group {
                         let unique_roots: BTreeSet<&str> =
                             f.package_fixture_roots.iter().map(String::as_str).collect();
@@ -765,7 +803,7 @@ impl AffinityWorkQueue {
         }
 
         for f in files {
-            if !f.package_fixture_roots.is_empty() {
+            if needs_grouping(f) {
                 continue;
             }
             let explicit = nodeid_filters_by_file
@@ -1020,6 +1058,7 @@ impl AffinityWorkQueue {
             schedule_diagnostics,
             sharded_files,
             package_fixture_files,
+            worker_group_files: worker_groups.keys().cloned().collect(),
             module_fixture_files,
             serial_files,
             allow_module_fixture_sharding: env_shard_module_fixtures(),
@@ -1071,6 +1110,12 @@ impl AffinityWorkQueue {
             return Some("module_fixture");
         }
         None
+    }
+
+    pub(crate) fn has_worker_group(&self, paths: &[String]) -> bool {
+        paths
+            .iter()
+            .any(|path| self.worker_group_files.contains(path))
     }
 
     pub fn register_worker_slot(

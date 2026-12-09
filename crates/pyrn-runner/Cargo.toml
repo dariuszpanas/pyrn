@@ -19,6 +19,8 @@ getrandom.workspace = true
 num_cpus.workspace = true
 pyrn-core = { workspace = true, features = ["fs", "cache", "process"] }
 rayon.workspace = true
+ruff_python_ast.workspace = true
+ruff_python_parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

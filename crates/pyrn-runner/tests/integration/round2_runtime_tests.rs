@@ -985,6 +985,70 @@ async fn batch_collection_crash_bisects_siblings_and_names_crashing_file() {
 }
 
 #[tokio::test]
+async fn collection_crash_retries_the_entire_worker_group() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("group_retry_repo");
+    fs::create_dir_all(&repo).expect("repo");
+
+    write_file(
+        &repo,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths = ['tests']\nmarkers = ['xdist_group(name): worker affinity']\n",
+    );
+    write_file(
+        &repo,
+        "conftest.py",
+        r#"def pytest_collection_modifyitems(items):
+    names = {item.name for item in items}
+    group = {'test_alpha', 'test_beta'}
+    if names & group:
+        assert group <= names, 'worker group was split during collection recovery'
+"#,
+    );
+    write_file(
+        &repo,
+        "tests/test_alpha.py",
+        r#"import os
+from pathlib import Path
+import pytest
+
+pytestmark = pytest.mark.xdist_group('shared')
+marker = Path('collection-attempted')
+if not marker.exists():
+    marker.touch()
+    os._exit(17)
+
+
+def test_alpha():
+    pass
+"#,
+    );
+    write_file(
+        &repo,
+        "tests/test_beta.py",
+        "import pytest\n\n@pytest.mark.xdist_group('shared')\ndef test_beta(): pass\n",
+    );
+
+    let report = execute_cold_run(&RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(tmp.path().join("cache")),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .expect("cold run with worker group collection crash");
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert_eq!(report.passed, 2, "{report:?}");
+    assert_eq!(report.worker_restarts, 1, "{report:?}");
+}
+
+#[tokio::test]
 async fn find_conftest_seed_dir_never_leaks_sibling_subdir_conftest_when_root_has_no_files() {
     let Some(python) = find_test_python() else {
         return;

@@ -21,6 +21,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - Verify the checkout's absolute working directory on native Windows CPython 3.12 to
   recover cache reuse for stock import-time path normalization.
   [Issue #255](https://github.com/dariuszpanas/pyrn/issues/255)
+- Keep files that declare the same pytest `xdist_group` on one worker, including simple
+  imported marker aliases. [Issue #257](https://github.com/dariuszpanas/pyrn/issues/257)
 
 ## [0.5.0] - 2026-12-08
 

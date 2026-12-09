@@ -65,6 +65,18 @@ Worker allocation differs by mode:
 - **Cold runs (`plan_worker_split`)**: splits `effective_workers` proportionally to total estimated CPU time across `hermetic` vs `sqlite_django`, clamping both lanes to `[1, total - 1]` when both have work (and adds 1 dedicated `serial_external` worker if `serial_external` units exist).
 - **Warm daemon (`serve_daemon`)**: pre-allocates `sqlite_w = max(1, (w * 2) / 5)` (or `1` when `w == 1`) `sqlite_django` workers and `w - sqlite_w` `hermetic` workers, and lazily spawns a dedicated `serial_external` worker whenever a warm run schedules `serial_external` units.
 
+!!! note "Unreleased"
+    Pyrn keeps files that declare the same `xdist_group("name")` on one worker. Static discovery
+    recognizes literal markers in decorators, `pytestmark`, and literal parameter lists. It also
+    follows a `from … import …` alias to a direct marker assignment in the repository.
+    The bare marker and an empty call use pytest-xdist's `default` group. A named marker alias
+    keeps its name when called without arguments. If collection crashes before reporting any
+    tests, Pyrn retries a multi-file worker group together once.
+    A group covers the whole file, so files with multiple group names connect those groups.
+    The resulting work unit stays unsharded and uses the strongest resource lane required by its
+    files. Computed markers and marks added by collection hooks are outside static discovery's
+    coverage. [Issue #257](https://github.com/dariuszpanas/pyrn/issues/257)
+
 ## LPT scheduling, heavy-file sharding, adaptive batching, and sticky work-stealing
 
 1. **Historical EWMA timing (`timings.json`)**:

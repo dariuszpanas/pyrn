@@ -1740,18 +1740,23 @@ async fn execute_cold_run_inner(
         &conftest_pythonpath,
     );
 
-    let (queue, herm_units, sqlite_units) =
-        AffinityWorkQueue::build_with_nodeid_filters_priority_empty_and_conftests(
-            &files,
-            &history,
-            initial_budget.selected_workers,
-            cfg.shard_heavy,
-            &nodeid_filters_by_file,
-            exclude_nodeids_by_file,
-            priority_files.as_ref(),
-            cfg.priority_empty_candidates.as_ref(),
-            file_conftest_scopes,
-        );
+    let worker_groups = crate::worker_groups::collect_worker_groups(
+        &cfg.project_root,
+        &files,
+        &conftest_pythonpath,
+    );
+    let (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
+        &files,
+        &history,
+        initial_budget.selected_workers,
+        cfg.shard_heavy,
+        &nodeid_filters_by_file,
+        exclude_nodeids_by_file,
+        priority_files.as_ref(),
+        cfg.priority_empty_candidates.as_ref(),
+        file_conftest_scopes,
+        &worker_groups,
+    );
     let has_serial = queue.has_serial_external();
     let total_units = queue.remaining();
 
@@ -4149,7 +4154,13 @@ async fn run_worker_loop(
             worker.hard_kill().await;
 
             let blamed = current_test.clone();
-            let mut bisected_count = 0usize;
+            let recover_collection = blamed.is_none()
+                && collected_nodeids.is_empty()
+                && unit.paths.len() > 1
+                && unit.retry_attempt < 8
+                && !maxfail_reached(&failure_count, maxfail);
+            let grouped = recover_collection && queue.lock().await.has_worker_group(&unit.paths);
+            let mut requeued_paths = 0usize;
             if let Some(ref culprit_nodeid) = blamed {
                 let outcome = if kind == "timed_out" {
                     TestOutcome::TimedOut
@@ -4181,11 +4192,18 @@ async fn run_worker_loop(
                     attempts: 1,
                     longrepr: Some(reason.clone()),
                 });
-            } else if collected_nodeids.is_empty()
-                && unit.paths.len() > 1
-                && unit.retry_attempt < 8
-                && !maxfail_reached(&failure_count, maxfail)
-            {
+            } else if grouped && unit.retry_attempt == 0 {
+                // Retry a transient collection fault once without splitting the worker group.
+                let rseq = recovery_seq.fetch_add(1, Ordering::Relaxed);
+                let retry = WorkUnit {
+                    unit_id: format!("recover-{rseq:04}"),
+                    retry_attempt: 1,
+                    priority: true,
+                    ..unit.clone()
+                };
+                requeued_paths = retry.paths.len();
+                queue.lock().await.push_front(retry);
+            } else if recover_collection && !grouped {
                 // Pre-`UnitCollected` crash/timeout on a multi-file batch: bisect and requeue both
                 // halves so healthy sibling files still execute and the single crashing file is
                 // isolated cleanly instead of silently dropping siblings.
@@ -4208,7 +4226,7 @@ async fn run_worker_loop(
                         .cloned()
                         .collect();
                     let rseq = recovery_seq.fetch_add(1, Ordering::Relaxed);
-                    bisected_count += half_paths.len();
+                    requeued_paths += half_paths.len();
                     q.push_front(WorkUnit {
                         unit_id: format!("bisect-{rseq:04}"),
                         lane: unit.lane,
@@ -4262,7 +4280,7 @@ async fn run_worker_loop(
                 });
             }
 
-            let requeued_count = requeued_nodeids + bisected_count;
+            let requeued_count = requeued_nodeids + requeued_paths;
 
             if ndjson {
                 emit_stream(&StreamEvent::WorkerFault {

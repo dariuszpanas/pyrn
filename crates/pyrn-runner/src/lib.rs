@@ -24,6 +24,7 @@ pub mod protocol;
 pub mod resources;
 pub mod scheduler;
 pub mod supervisor;
+mod worker_groups;
 
 pub use daemon::{
     DaemonServeConfig, DaemonStateFile, daemon_status, daemon_stop, execute_via_daemon,
@@ -3193,6 +3194,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.runtime-env.v2");
     // Older workers and CAS passes predate fail-closed Hypothesis marker detection.
     write_lp(&mut h, b"pyrn.hypothesis-taint.v1");
+    // A cache entry can predate worker affinity for pytest's named groups.
+    write_lp(&mut h, b"pyrn.pytest-worker-groups.v1");
     write_lp(&mut h, interp_fp.fingerprint.as_bytes());
     match config_file_hash.as_deref() {
         Some(ch) => {
