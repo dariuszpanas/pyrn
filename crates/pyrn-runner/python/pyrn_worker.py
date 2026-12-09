@@ -713,6 +713,73 @@ class _CollectionCapture:
         self.taint_reasons: set[str] = set()
 
 
+class _ImportCapture(_CollectionCapture):
+    __slots__ = ("executed_symbols",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.executed_symbols: set[str] = set()
+
+    def merge_into(
+        self, target: _ImportCapture | _ActiveTestCapture, capture_symbols: bool
+    ) -> None:
+        target.read_assets.update(self.read_assets)
+        target.listed_dirs.update(self.listed_dirs)
+        target.env_vars_read.update(self.env_vars_read)
+        target.taint_reasons.update(self.taint_reasons)
+        if capture_symbols:
+            target.executed_symbols.update(self.executed_symbols)
+
+
+class _ImportCaptures:
+    """Persistent import evidence from modules already loaded in this worker."""
+
+    def __init__(self) -> None:
+        self._modules: dict[str, _ImportCapture] = {}
+        self._tests: dict[str, _ImportCapture] = {}
+        self._module_revision = object()
+        self._shared: tuple[object | None, _ImportCapture] = (None, _ImportCapture())
+
+    def record(self, path: str, field: str, value: str) -> None:
+        capture = self._modules.get(path)
+        shared = capture is not None
+        if capture is None:
+            capture = self._tests.get(path)
+            if capture is None:
+                shared = not _looks_like_test_rel(path)
+                captures = self._modules if shared else self._tests
+                capture = captures.setdefault(path, _ImportCapture())
+        values = getattr(capture, field)
+        if value not in values:
+            values.add(value)
+            if shared:
+                self._module_revision = object()
+
+    def discard(self, path: str) -> None:
+        self._tests.pop(path, None)
+        if self._modules.pop(path, None) is not None:
+            self._module_revision = object()
+
+    def merge_into(self, target: _ActiveTestCapture, capture_symbols: bool) -> None:
+        revision = self._module_revision
+        summarized_revision, common = self._shared
+        if summarized_revision is not revision:
+            common = _ImportCapture()
+            for capture in list(self._modules.values()):
+                capture.merge_into(common, capture_symbols=True)
+            # Keep the revision from before the merge so any observation added
+            # by another thread during the merge invalidates the next lookup.
+            self._shared = (revision, common)
+        common.merge_into(target, capture_symbols)
+
+        # Inherit test-module reads only from this file or a test file the case
+        # actually entered, such as a helper imported from a sibling module.
+        for path in target.executed_py_files | {target.file_path}:
+            capture = self._tests.get(path)
+            if capture is not None:
+                capture.merge_into(target, capture_symbols)
+
+
 _ACTIVE_TRACER: _WorkerTracer | None = None
 _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
@@ -2179,13 +2246,7 @@ class _WorkerTracer:
         self.collect_cap: _CollectionCapture | None = None
         self._unit_collect_cap: _CollectionCapture | None = None
         self._boot_collect_cap = _CollectionCapture()
-        # Persistent worker-level import-time captures keyed by repo-relative module path
-        # so modules already cached in sys.modules from earlier units remain tracked.
-        self._import_env_by_file: dict[str, set[str]] = {}
-        self._import_assets_by_file: dict[str, set[str]] = {}
-        self._import_dirs_by_file: dict[str, set[str]] = {}
-        self._import_taints_by_file: dict[str, set[str]] = {}
-        self._import_syms_by_file: dict[str, set[str]] = {}
+        self._import_captures = _ImportCaptures()
         self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs = (
             _expand_reflect_symbol_lines(reflect_symbol_lines)
         )
@@ -2237,16 +2298,16 @@ class _WorkerTracer:
         return self._non_benign_venv_src_prefixes
 
     def record_import_env(self, caller_rel: str, key: str) -> None:
-        self._import_env_by_file.setdefault(caller_rel, set()).add(key)
+        self._import_captures.record(caller_rel, "env_vars_read", key)
 
     def record_import_asset(self, caller_rel: str, rel: str) -> None:
-        self._import_assets_by_file.setdefault(caller_rel, set()).add(rel)
+        self._import_captures.record(caller_rel, "read_assets", rel)
 
     def record_import_dir(self, caller_rel: str, rel: str) -> None:
-        self._import_dirs_by_file.setdefault(caller_rel, set()).add(rel)
+        self._import_captures.record(caller_rel, "listed_dirs", rel)
 
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
-        self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
+        self._import_captures.record(caller_rel, "taint_reasons", reason)
 
     def _repo_code_path(self, code: CodeType) -> tuple[str | None, bool]:
         filename = code.co_filename
@@ -2357,7 +2418,7 @@ class _WorkerTracer:
             for frame in self._fixture_capture_stack:
                 frame["taint"].add(tag)
         else:
-            self._import_taints_by_file.setdefault(rel, set()).add(tag)
+            self.record_import_taint(rel, tag)
             if self.collect_cap is not None:
                 self.collect_cap.taint_reasons.add(tag)
 
@@ -2502,13 +2563,9 @@ class _WorkerTracer:
             for sym_key in list(self._boot_unlined_syms):
                 rel = sym_key.rsplit("::", 1)[0]
                 if sym_key in new_map or (new_cwd is not None and sym_key in new_cwd):
-                    self._import_taints_by_file.setdefault(rel, set()).add(
-                        f"dynamic:reflect_line:{sym_key}"
-                    )
+                    self.record_import_taint(rel, f"dynamic:reflect_line:{sym_key}")
                 if new_gctx is not None and sym_key in new_gctx:
-                    self._import_taints_by_file.setdefault(rel, set()).add(
-                        f"dynamic:getattr_request:{sym_key}"
-                    )
+                    self.record_import_taint(rel, f"dynamic:getattr_request:{sym_key}")
             self._boot_unlined_syms.clear()
         repo_tid = self.repo_tool_id
         mon = sys.monitoring if hasattr(sys, "monitoring") else None
@@ -2696,11 +2753,7 @@ class _WorkerTracer:
         if not changed_rels:
             return
         for rel in changed_rels:
-            self._import_env_by_file.pop(rel, None)
-            self._import_assets_by_file.pop(rel, None)
-            self._import_dirs_by_file.pop(rel, None)
-            self._import_taints_by_file.pop(rel, None)
-            self._import_syms_by_file.pop(rel, None)
+            self._import_captures.discard(rel)
             if self._reflect_lines is not None:
                 prefix = f"{rel}::"
                 for k in [k for k in self._reflect_lines if k.startswith(prefix)]:
@@ -2743,15 +2796,13 @@ class _WorkerTracer:
         top_sym = _top_sym_from_qualname(qn)
         sym_key = f"{rel}::{top_sym}"
         if self.capture_symbols:
-            self._import_syms_by_file.setdefault(rel, set()).add(f"{rel}::{qn}")
+            self._import_captures.record(rel, "executed_symbols", f"{rel}::{qn}")
         if is_symlink:
-            self._import_taints_by_file.setdefault(rel, set()).add("dynamic:symlink_code")
+            self.record_import_taint(rel, "dynamic:symlink_code")
         if self._reflect_lines is None:
             self._boot_unlined_syms.add(sym_key)
         elif rel in self._stale_reflect_files:
-            self._import_taints_by_file.setdefault(rel, set()).add(
-                f"dynamic:reflect_line:{sym_key}"
-            )
+            self.record_import_taint(rel, f"dynamic:reflect_line:{sym_key}")
 
     def _record_repo_hit(
         self, cap: _ActiveTestCapture, rel: str, code: Any, is_symlink: bool = False
@@ -2972,30 +3023,7 @@ class _WorkerTracer:
             cap.taint_reasons.update(col.taint_reasons)
             cap.env_vars_read.update(col.env_vars_read)
 
-        # Merge prior-unit import-time env/asset/taint/symbol reads from this test file itself,
-        # any imported non-test repository modules, and any sibling test module actually executed
-        # by this test (e.g. `test_b.py` calling a helper imported from `test_a.py`).
-        exec_py = cap.executed_py_files
-        for src_rel, env_keys in list(self._import_env_by_file.items()):
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
-                cap.env_vars_read.update(env_keys)
-        for src_rel, assets in list(self._import_assets_by_file.items()):
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
-                cap.read_assets.update(assets)
-        for src_rel, dirs in list(self._import_dirs_by_file.items()):
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
-                cap.listed_dirs.update(dirs)
-        for src_rel, taints in list(self._import_taints_by_file.items()):
-            if src_rel == cap.file_path or not _looks_like_test_rel(src_rel) or src_rel in exec_py:
-                cap.taint_reasons.update(taints)
-        if self.capture_symbols:
-            for src_rel, syms in list(self._import_syms_by_file.items()):
-                if (
-                    src_rel == cap.file_path
-                    or not _looks_like_test_rel(src_rel)
-                    or src_rel in exec_py
-                ):
-                    cap.executed_symbols.update(syms)
+        self._import_captures.merge_into(cap, self.capture_symbols)
 
     def _hypothesis_taint(self, item: Any, markers: list[str]) -> str | None:
         if any(type(marker) is str and marker == "hypothesis" for marker in markers):
