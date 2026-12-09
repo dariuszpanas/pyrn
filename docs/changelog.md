@@ -7,6 +7,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
 ### Added
 
 - Add repeatable `--tia-exclude` and `--exempt-dynamic-import` flags on `pyrn run` and `pyrn plan`,
@@ -19,7 +21,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 ### Changed
 
 - Publish hosted cold and warm Verify CAS measurements for five public suites and compare
-  the 0.5.0 candidate, 0.4.0, and pytest-xdist in two pinned django-ray configurations (`#219`).
+  the 0.5.0 candidate, 0.4.0, and pytest-xdist in two pinned django-ray configurations.
+  [Benchmarks and trade-offs](benchmarks.md#performance-trade-offs)
+- Document how to diagnose pytest plugin effects on collection, worker count, and warm reuse.
+  [Plugin troubleshooting](troubleshooting.md#pytest-plugin-compatibility)
 - Pin all repository YAGA actions to the verified v0.7.2 release commit (`213c7dc`), adding
   tiered bounded `gh` stdout limits (`8 MiB` collection pages, `32 MiB` inline review-comment
   pages) so multi-round PR review checks do not hit the 512 KiB output cap.
@@ -60,6 +65,7 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Keep `pyrn.__version__`, the Python package metadata, and the CLI on the same release version.
 - Keep Verify CAS eligible with a checkout-local cache directory by resolving relative
   cache paths before worker startup and separating worker code from project dependency
   traces (`#219`).

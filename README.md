@@ -33,7 +33,7 @@ with 16 workers and identical outcomes.
 ## Documentation
 
 - [Get started](https://dariuszpanas.github.io/pyrn/getting-started.html) — install via standalone script, PyPI (`uvx`/`pip`), or Cargo, then run `pyrn doctor`, `pyrn plan`, and a warm daemon.
-- [GitHub Actions](https://dariuszpanas.github.io/pyrn/github-actions.html) — drop-in composite action (`uses: dariuszpanas/pyrn@v0.4.0`) with SHA-256 verified native binaries, `$GITHUB_OUTPUT` metrics, and step summaries.
+- [GitHub Actions](https://dariuszpanas.github.io/pyrn/github-actions.html) — drop-in composite action (`uses: dariuszpanas/pyrn@v0.5.0`) with SHA-256 verified native binaries, `$GITHUB_OUTPUT` metrics, and step summaries.
 - [Assess and adopt in CI](https://dariuszpanas.github.io/pyrn/ci-adoption.html) — move from `pytest-xdist` / C-trace coverage to a staged `pyrn` rollout.
 - [Recipes](https://dariuszpanas.github.io/pyrn/recipes.html) — copy-paste workflows for warm local loops, Django + SQLite, GitHub Actions, container pods, and `--cov-sysmon`.
 - [Command reference](https://dariuszpanas.github.io/pyrn/commands.html) — complete flags, defaults, and exit codes for every subcommand.
@@ -121,7 +121,7 @@ pyrn completion bash
 Drop `pyrn` directly into any CI workflow with verified standalone release binaries and rich step summaries:
 
 ```yaml
-- uses: dariuszpanas/pyrn@v0.4.0
+- uses: dariuszpanas/pyrn@v0.5.0
   with:
     command: run
     workers: "4"

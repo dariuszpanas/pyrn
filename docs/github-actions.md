@@ -16,7 +16,7 @@ Pin to a full commit SHA (recommended for supply-chain hygiene) or a release tag
 ```yaml
 - name: Run pytest suite via pyrn
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.4.0
+  uses: dariuszpanas/pyrn@v0.5.0
   with:
     command: run
     workers: "4"
@@ -53,7 +53,7 @@ Combine `actions/checkout@v4` (`fetch-depth: 0`) and `actions/cache@v4` with `ti
       pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-
 
 - name: Run impacted tests with CAS cache
-  uses: dariuszpanas/pyrn@v0.4.0
+  uses: dariuszpanas/pyrn@v0.5.0
   with:
     command: run
     tia: "true"
@@ -99,7 +99,7 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
 
 - name: Run impacted tests and update dynamic trace
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.4.0
+  uses: dariuszpanas/pyrn@v0.5.0
   with:
     command: run
     tia: "true"
