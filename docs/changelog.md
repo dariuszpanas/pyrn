@@ -22,6 +22,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   [Issue #255](https://github.com/dariuszpanas/pyrn/issues/255)
 - Keep files that declare the same pytest `xdist_group` on one worker, including simple
   imported marker aliases. [Issue #257](https://github.com/dariuszpanas/pyrn/issues/257)
+- Reduce dependency-analysis time in the x86-64 musl wheel and standalone binary by using
+  mimalloc for Rust allocations. [Issue #260](https://github.com/dariuszpanas/pyrn/issues/260)
 
 ## [0.5.0] - 2026-12-08
 

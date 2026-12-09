@@ -76,6 +76,77 @@ fn find_files_named(root: &Path, name: &str, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
+fn cli_cache_reruns_after_an_imported_dependency_changes() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
+        ])
+        .status()
+        .expect("check sys.monitoring support")
+        .success()
+    {
+        return;
+    }
+
+    let repo = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let dependency = repo.path().join("dependency.py");
+    let receipt = state.path().join("receipt.json");
+    fs::write(&dependency, "EXPECTED = 42\n").unwrap();
+    fs::write(
+        repo.path().join("test_dependency.py"),
+        "from dependency import EXPECTED\n\ndef test_dependency():\n    assert EXPECTED == 42\n",
+    )
+    .unwrap();
+
+    let run = || {
+        let output = Command::new(pyrn_bin())
+            .args(["run", "--repo"])
+            .arg(repo.path())
+            .args(["--python", &python, "--cache-dir"])
+            .arg(state.path())
+            .args([
+                "--role",
+                "verify",
+                "--tier",
+                "strict",
+                "--cache",
+                "--trace-granularity",
+                "symbol",
+                "-w",
+                "1",
+                "--json",
+                "--json-out",
+            ])
+            .arg(&receipt)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .env_remove("PYTEST_PLUGINS")
+            .env_remove("PYTEST_ADDOPTS")
+            .output()
+            .expect("run pyrn");
+        let report = parse_json_stdout(&fs::read(&receipt).expect("run receipt"));
+        (output.status.code(), report)
+    };
+
+    let (exit, cold) = run();
+    assert_eq!(exit, Some(0), "{cold}");
+    assert_eq!(cold["passed"].as_u64(), Some(1));
+    let (exit, warm) = run();
+    assert_eq!(exit, Some(0), "{warm}");
+    assert_eq!(warm["tests_cached"].as_u64(), Some(1));
+
+    fs::write(&dependency, "EXPECTED = -1\n").unwrap();
+    let (exit, changed) = run();
+    assert_eq!(exit, Some(1), "{changed}");
+    assert_eq!(changed["tests_cached"].as_u64(), Some(0));
+    assert_eq!(changed["failed"].as_u64(), Some(1));
+}
+
+#[test]
 fn r2_03_maxfail_parametrize_does_not_poison_cas() {
     let Some(python) = find_test_python() else {
         eprintln!("skipping: no Python with pytest found");
