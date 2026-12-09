@@ -84,7 +84,7 @@ async fn stock_logging_restore_allows_cache_hits_until_a_dependency_changes() {
     if !Command::new(&python)
         .args([
             "-c",
-            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
+            "import sys, pytest; raise SystemExit(not (hasattr(sys, 'monitoring') and pytest.version_tuple[:2] >= (9, 1)))",
         ])
         .status()
         .unwrap()
