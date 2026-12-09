@@ -1,0 +1,86 @@
+name: Benchmark shared import evidence
+
+on:
+  push:
+    branches: [feat/bench-219-import-capture]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pyrn-219-import-captures
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Paired Pydantic Verify CAS comparisons
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      BASELINE: d8d88732339e40bb518d9af63e749b0c14f237d5
+      CANDIDATE: 1c75216365d348fa7016adce7af8936beed53e82
+      WORKLOAD: 37dc34b4f001191b4f3db707cc52bac95baf17f0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          python-version: "3.12.15"
+          version: "0.13.13"
+      - name: Install Python and verify the candidate
+        run: |
+          set -euo pipefail
+          uv python install 3.12.15
+          python="$(uv python find 3.12.15)"
+          uv venv --python "$python" "$RUNNER_TEMP/integration-python"
+          uv pip install --python "$RUNNER_TEMP/integration-python/bin/python" pytest==9.1.1 coverage
+          mkdir -p "$RUNNER_TEMP/benchmark-results"
+          git diff --exit-code "$CANDIDATE" HEAD -- Cargo.toml Cargo.lock .cargo crates src pyproject.toml
+          CARGO_TARGET_DIR="$RUNNER_TEMP/build-candidate" \
+            PYRN_TEST_PYTHON="$RUNNER_TEMP/integration-python/bin/python" \
+            cargo test --release --locked -p pyrn-runner --test integration \
+            dynamic_taint_env_cas_tests -- --test-threads 2
+      - name: Build and record both binaries
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/binaries"
+          git archive "$BASELINE" | tar -xf - -C "$RUNNER_TEMP/baseline"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/build-baseline" cargo build --release --locked \
+            --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" -p pyrn-cli
+          CARGO_TARGET_DIR="$RUNNER_TEMP/build-candidate" cargo build --release --locked -p pyrn-cli
+          cp "$RUNNER_TEMP/build-baseline/release/pyrn" "$RUNNER_TEMP/binaries/pyrn-baseline"
+          cp "$RUNNER_TEMP/build-candidate/release/pyrn" "$RUNNER_TEMP/binaries/pyrn-candidate"
+          sha256sum "$RUNNER_TEMP"/binaries/* > "$RUNNER_TEMP/benchmark-results/binaries.sha256"
+          test "$(cut -d ' ' -f 1 "$RUNNER_TEMP/benchmark-results/binaries.sha256" | sort -u | wc -l)" -eq 2
+          rustc -Vv > "$RUNNER_TEMP/benchmark-results/rustc.txt"
+          lscpu > "$RUNNER_TEMP/benchmark-results/host.txt"
+      - name: Install locked Pydantic checkout
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/workload"
+          git init --quiet "$repo"
+          git -C "$repo" fetch --depth=1 https://github.com/pydantic/pydantic.git "$WORKLOAD"
+          git -C "$repo" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = "$WORKLOAD"
+          python="$(uv python find 3.12.15)"
+          export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/benchmark-python"
+          export UV_PYTHON_DOWNLOADS=never
+          uv sync --project "$repo" --frozen --python "$python" \
+            --all-packages --all-extras --group testing-extra
+          uv pip freeze --python "$UV_PROJECT_ENVIRONMENT/bin/python" \
+            > "$RUNNER_TEMP/benchmark-results/dependencies.txt"
+      - name: Measure two cold and warm pairs per build
+        run: |
+          "$RUNNER_TEMP/benchmark-python/bin/python" scripts/benchmark_pydantic.py \
+            "$RUNNER_TEMP/workload" "$RUNNER_TEMP/binaries" "$RUNNER_TEMP/benchmark-results" \
+            "$RUNNER_TEMP/benchmark-state"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: pydantic-import-capture-comparison
+          path: ${{ runner.temp }}/benchmark-results
+          if-no-files-found: error
+          retention-days: 30
