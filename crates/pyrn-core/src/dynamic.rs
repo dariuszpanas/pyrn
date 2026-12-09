@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use rayon::prelude::*;
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -18,6 +19,8 @@ use crate::tree::normalize_rel_path;
 
 /// Current dynamic trace schema version (keys-only `env_vars_read`, `file_shared` deduplication).
 pub const TRACE_SCHEMA_VERSION_V2: u32 = 2;
+
+const PARALLEL_TRACE_RECORDS: usize = 256;
 
 /// Return `true` when `monitoring_backend` attests active Python 3.12+ PEP 669 `sys.monitoring`
 /// bytecode tracing paired with PEP 578 `sys.addaudithook` and `os.environ` read-proxy capture.
@@ -338,81 +341,78 @@ impl DynamicTraceFile {
         python_version: String,
         monitoring_backend: String,
     ) -> Self {
-        let mut tests: Vec<DynamicTestTrace> = traces
-            .iter()
-            .map(|t| {
-                let mut norm = t.clone();
-                norm.file_path = normalize_rel_path(&norm.file_path);
-                norm.executed_py_files = sort_dedup_vec(
-                    norm.executed_py_files
-                        .into_iter()
-                        .map(|p| normalize_rel_path(&p))
-                        .collect(),
-                );
-                norm.executed_symbols = sort_dedup_vec(norm.executed_symbols);
-                norm.read_assets = sort_dedup_vec(
-                    norm.read_assets
-                        .into_iter()
-                        .map(|p| normalize_rel_path(&p))
-                        .collect(),
-                );
-                norm.listed_dirs = sort_dedup_vec(
-                    norm.listed_dirs
-                        .into_iter()
-                        .map(|p| {
-                            let n = normalize_rel_path(&p);
-                            if n == "." {
-                                n
-                            } else {
-                                n.trim_end_matches('/').to_owned()
-                            }
-                        })
-                        .collect(),
-                );
-                norm.fixtures = sort_dedup_vec(norm.fixtures);
-                norm.markers = sort_dedup_vec(norm.markers);
-                norm.taint_reasons = sort_dedup_vec(norm.taint_reasons);
-                norm
-            })
-            .collect();
+        let normalize = |trace: &DynamicTestTrace| {
+            let mut norm = trace.clone();
+            norm.file_path = normalize_rel_path(&norm.file_path);
+            norm.executed_py_files = sort_dedup_vec(
+                norm.executed_py_files
+                    .into_iter()
+                    .map(|p| normalize_rel_path(&p))
+                    .collect(),
+            );
+            norm.executed_symbols = sort_dedup_vec(norm.executed_symbols);
+            norm.read_assets = sort_dedup_vec(
+                norm.read_assets
+                    .into_iter()
+                    .map(|p| normalize_rel_path(&p))
+                    .collect(),
+            );
+            norm.listed_dirs = sort_dedup_vec(
+                norm.listed_dirs
+                    .into_iter()
+                    .map(|p| {
+                        let n = normalize_rel_path(&p);
+                        if n == "." {
+                            n
+                        } else {
+                            n.trim_end_matches('/').to_owned()
+                        }
+                    })
+                    .collect(),
+            );
+            norm.fixtures = sort_dedup_vec(norm.fixtures);
+            norm.markers = sort_dedup_vec(norm.markers);
+            norm.taint_reasons = sort_dedup_vec(norm.taint_reasons);
+            norm
+        };
+        let parallel = traces.len() >= PARALLEL_TRACE_RECORDS;
+        let mut tests: Vec<_> = if parallel {
+            traces.par_iter().map(normalize).collect()
+        } else {
+            traces.iter().map(normalize).collect()
+        };
 
-        let mut by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (idx, t) in tests.iter().enumerate() {
+        let mut by_file: BTreeMap<String, Vec<&mut DynamicTestTrace>> = BTreeMap::new();
+        for t in &mut tests {
             if !t.file_path.is_empty() {
-                by_file.entry(t.file_path.clone()).or_default().push(idx);
+                by_file.entry(t.file_path.clone()).or_default().push(t);
             }
         }
 
-        let mut file_shared: BTreeMap<String, SharedFileTrace> = BTreeMap::new();
-        for (file_path, idxs) in by_file {
-            if idxs.len() < 2 {
-                continue;
+        let factor = |(file_path, group): (String, Vec<&mut DynamicTestTrace>)| {
+            if group.len() < 2 {
+                return None;
             }
             let shared = SharedFileTrace {
                 executed_py_files: intersect_sorted_vecs(
-                    idxs.iter().map(|&i| tests[i].executed_py_files.as_slice()),
+                    group.iter().map(|t| t.executed_py_files.as_slice()),
                 ),
                 executed_symbols: intersect_sorted_vecs(
-                    idxs.iter().map(|&i| tests[i].executed_symbols.as_slice()),
+                    group.iter().map(|t| t.executed_symbols.as_slice()),
                 ),
-                read_assets: intersect_sorted_vecs(
-                    idxs.iter().map(|&i| tests[i].read_assets.as_slice()),
-                ),
-                listed_dirs: intersect_sorted_vecs(
-                    idxs.iter().map(|&i| tests[i].listed_dirs.as_slice()),
-                ),
-                env_vars_read: intersect_sets(idxs.iter().map(|&i| &tests[i].env_vars_read)),
-                fixtures: intersect_sorted_vecs(idxs.iter().map(|&i| tests[i].fixtures.as_slice())),
-                markers: intersect_sorted_vecs(idxs.iter().map(|&i| tests[i].markers.as_slice())),
+                read_assets: intersect_sorted_vecs(group.iter().map(|t| t.read_assets.as_slice())),
+                listed_dirs: intersect_sorted_vecs(group.iter().map(|t| t.listed_dirs.as_slice())),
+                env_vars_read: intersect_sets(group.iter().map(|t| &t.env_vars_read)),
+                fixtures: intersect_sorted_vecs(group.iter().map(|t| t.fixtures.as_slice())),
+                markers: intersect_sorted_vecs(group.iter().map(|t| t.markers.as_slice())),
                 taint_reasons: intersect_sorted_vecs(
-                    idxs.iter().map(|&i| tests[i].taint_reasons.as_slice()),
+                    group.iter().map(|t| t.taint_reasons.as_slice()),
                 ),
             };
             if shared.is_empty() {
-                continue;
+                return None;
             }
-            for &i in &idxs {
-                let t = &mut tests[i];
+            for t in group {
                 subtract_sorted_vec(&mut t.executed_py_files, &shared.executed_py_files);
                 subtract_sorted_vec(&mut t.executed_symbols, &shared.executed_symbols);
                 subtract_sorted_vec(&mut t.read_assets, &shared.read_assets);
@@ -424,8 +424,13 @@ impl DynamicTraceFile {
                 subtract_sorted_vec(&mut t.markers, &shared.markers);
                 subtract_sorted_vec(&mut t.taint_reasons, &shared.taint_reasons);
             }
-            file_shared.insert(file_path, shared);
-        }
+            Some((file_path, shared))
+        };
+        let file_shared = if parallel {
+            by_file.into_par_iter().filter_map(factor).collect()
+        } else {
+            by_file.into_iter().filter_map(factor).collect()
+        };
 
         Self {
             schema_version: TRACE_SCHEMA_VERSION_V2,
@@ -448,7 +453,7 @@ impl DynamicTraceFile {
                 .into_iter()
                 .map(|(k, v)| (normalize_rel_path(&k), v))
                 .collect();
-        for t in &mut self.tests {
+        let expand = |t: &mut DynamicTestTrace| {
             let norm_file = normalize_rel_path(&t.file_path);
             if let Some(shared) = normalized_shared.get(&norm_file) {
                 union_into_sorted_vec(&mut t.executed_py_files, &shared.executed_py_files);
@@ -460,6 +465,11 @@ impl DynamicTraceFile {
                 union_into_sorted_vec(&mut t.markers, &shared.markers);
                 union_into_sorted_vec(&mut t.taint_reasons, &shared.taint_reasons);
             }
+        };
+        if self.tests.len() >= PARALLEL_TRACE_RECORDS {
+            self.tests.par_iter_mut().for_each(expand);
+        } else {
+            self.tests.iter_mut().for_each(expand);
         }
         self
     }
