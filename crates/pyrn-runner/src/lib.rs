@@ -805,91 +805,7 @@ pub async fn execute_unified_run_with_env(
     let mut dynamic_idx = if let Some(ref loaded) = loaded_trace_in {
         loaded.clone()
     } else {
-        let local_raw = persisted_trace_path
-            .is_file()
-            .then(|| fs::read_to_string(&persisted_trace_path).ok())
-            .flatten();
-        let shared_raw = (shared_trace_path != persisted_trace_path && shared_trace_path.is_file())
-            .then(|| fs::read_to_string(&shared_trace_path).ok())
-            .flatten();
-        match (local_raw, shared_raw) {
-            (Some(local_str), Some(shared_str)) if local_str == shared_str => {
-                DynamicTraceIndex::from_json_str(&local_str).unwrap_or_default()
-            }
-            (local_raw, shared_raw) => {
-                let local_opt = local_raw.and_then(|s| DynamicTraceIndex::from_json_str(&s).ok());
-                let shared_opt = shared_raw.and_then(|s| DynamicTraceIndex::from_json_str(&s).ok());
-                match (local_opt, shared_opt) {
-                    (Some(local), Some(shared)) => {
-                        let non_empty =
-                            !local.by_base_nodeid.is_empty() || !shared.by_base_nodeid.is_empty();
-                        let check_combined_tier =
-                            |all_ok: fn(&DynamicTraceIndex) -> bool,
-                             base_ok: fn(&DynamicTraceIndex, &str) -> bool|
-                             -> bool {
-                                if !non_empty {
-                                    return false;
-                                }
-                                if all_ok(&local) && all_ok(&shared) {
-                                    return true;
-                                }
-                                local
-                                    .by_nodeid
-                                    .keys()
-                                    .all(|nid| base_ok(&local, &base_nodeid(nid)))
-                                    && shared
-                                        .by_nodeid
-                                        .keys()
-                                        .filter(|nid| !local.by_nodeid.contains_key(*nid))
-                                        .all(|nid| base_ok(&shared, &base_nodeid(nid)))
-                            };
-                        let backend = if !check_combined_tier(
-                            DynamicTraceIndex::is_all_backend_verified,
-                            DynamicTraceIndex::has_verified_backend_base_trace,
-                        ) {
-                            String::new()
-                        } else if !check_combined_tier(
-                            DynamicTraceIndex::is_all_symbols_backend_verified,
-                            DynamicTraceIndex::has_verified_symbols_backend_base_trace,
-                        ) {
-                            "pyrn-worker.sys.monitoring+audit+environ".to_owned()
-                        } else if check_combined_tier(
-                            DynamicTraceIndex::is_all_reflect_lines_backend_verified,
-                            DynamicTraceIndex::has_verified_reflect_lines_backend_base_trace,
-                        ) {
-                            reflect_lines_backend(
-                                check_combined_tier(
-                                    DynamicTraceIndex::is_all_getattr_ctx_backend_verified,
-                                    DynamicTraceIndex::has_verified_getattr_ctx_backend_base_trace,
-                                ),
-                                check_combined_tier(
-                                    DynamicTraceIndex::is_all_cwd_abspath_backend_verified,
-                                    DynamicTraceIndex::has_verified_cwd_abspath_backend_base_trace,
-                                ),
-                            )
-                            .to_owned()
-                        } else {
-                            "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned()
-                        };
-                        let mut combined = shared.by_nodeid;
-                        for (nid, tr) in local.by_nodeid {
-                            combined.insert(nid, tr);
-                        }
-                        DynamicTraceIndex::from_trace_file(DynamicTraceFile {
-                            schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
-                            python_version: String::new(),
-                            monitoring_backend: backend,
-                            total_wall_ms: 0.0,
-                            file_shared: BTreeMap::new(),
-                            tests: combined.into_values().collect(),
-                        })
-                    }
-                    (Some(local), None) => local,
-                    (None, Some(shared)) => shared,
-                    (None, None) => DynamicTraceIndex::default(),
-                }
-            }
-        }
+        load_worktree_trace_index(&persisted_trace_path, &shared_trace_path)
     };
     let trace_load_ms = trace_in_load_ms.saturating_add(t_trace_load.elapsed().as_millis() as u64);
 
@@ -1884,10 +1800,7 @@ pub async fn execute_unified_run_with_env(
                 true,
             );
             if shared_trace_path != persisted_trace_path {
-                let existing_shared = shared_trace_path
-                    .is_file()
-                    .then(|| fs::read_to_string(&shared_trace_path).ok())
-                    .flatten()
+                let existing_shared = read_trace_text(&shared_trace_path)
                     .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok());
                 let incoming_backend = merged_traces_backend(None, &report.traces, Some(&report));
                 let shared_backend =
@@ -4715,6 +4628,62 @@ fn merged_traces_backend(
     }
 }
 
+fn read_trace_text(path: &Path) -> Option<String> {
+    path.is_file()
+        .then(|| fs::read_to_string(path).ok())
+        .flatten()
+}
+
+fn load_worktree_trace_index(local_path: &Path, shared_path: &Path) -> DynamicTraceIndex {
+    let local = read_trace_text(local_path);
+    let shared = (local_path != shared_path)
+        .then(|| read_trace_text(shared_path))
+        .flatten();
+    let parse = |raw: String| serde_json::from_str::<DynamicTraceFile>(&raw).ok();
+    let retained = match (local, shared) {
+        (Some(local), Some(shared)) if local == shared => parse(local),
+        (local, shared) => match (local.and_then(parse), shared.and_then(parse)) {
+            (Some(local), Some(shared)) => retain_worktree_trace_records(local, shared),
+            (local, shared) => local.or(shared),
+        },
+    };
+    retained
+        .map(DynamicTraceIndex::from_trace_file)
+        .unwrap_or_default()
+}
+
+fn retain_worktree_trace_records(
+    local: DynamicTraceFile,
+    mut shared: DynamicTraceFile,
+) -> Option<DynamicTraceFile> {
+    // A checkout's own record wins when both files contain the same case.
+    let mut local = local.into_expanded();
+    let mut by_nodeid: BTreeMap<_, _> = std::mem::take(&mut local.tests)
+        .into_iter()
+        .map(|trace| (trace.nodeid.clone(), trace))
+        .collect();
+    shared
+        .tests
+        .retain(|trace| !by_nodeid.contains_key(&trace.nodeid));
+    local.monitoring_backend = match (by_nodeid.is_empty(), shared.tests.is_empty()) {
+        (true, true) => return None,
+        (true, false) => shared.monitoring_backend.clone(),
+        (false, true) => local.monitoring_backend,
+        (false, false) => {
+            common_trace_backend(&local.monitoring_backend, &shared.monitoring_backend).to_owned()
+        }
+    };
+    by_nodeid.extend(
+        shared
+            .into_expanded()
+            .tests
+            .into_iter()
+            .map(|trace| (trace.nodeid.clone(), trace)),
+    );
+    local.tests = by_nodeid.into_values().collect();
+    Some(local)
+}
+
 fn shared_traces_backend(
     previous: Option<&DynamicTraceFile>,
     incoming_backend: &'static str,
@@ -4724,9 +4693,11 @@ fn shared_traces_backend(
     };
     // A shared merge retains evidence from every prior case, including cases
     // also present in the new run. Both file headers must attest each feature.
-    let both = |verified: fn(&str) -> bool| {
-        verified(&previous.monitoring_backend) && verified(incoming_backend)
-    };
+    common_trace_backend(&previous.monitoring_backend, incoming_backend)
+}
+
+fn common_trace_backend(first: &str, second: &str) -> &'static str {
+    let both = |verified: fn(&str) -> bool| verified(first) && verified(second);
     if !both(pyrn_core::is_verified_pep669_audit_backend) {
         ""
     } else if !both(pyrn_core::is_verified_symbol_backend) {
@@ -6304,5 +6275,45 @@ mod cas_config_tests {
             shared_traces_backend(Some(&previous), reflect_lines_backend(true, false)),
             reflect_lines_backend(false, false),
         );
+    }
+
+    #[test]
+    fn checkout_trace_load_verifies_only_retained_records() {
+        let case = |name: &str, asset: &str| DynamicTestTrace {
+            nodeid: format!("tests/test_worktree.py::{name}"),
+            file_path: "tests/test_worktree.py".to_owned(),
+            read_assets: vec![asset.to_owned()],
+            ..DynamicTestTrace::default()
+        };
+        let verified = reflect_lines_backend(true, true);
+        let local = DynamicTraceFile::compact_v2(
+            &[case("test_local", "data/local.txt")],
+            0.0,
+            String::new(),
+            verified.to_owned(),
+        );
+        let shared = DynamicTraceFile::compact_v2(
+            &[
+                case("test_local", "data/shared.txt"),
+                case("test_sibling", "data/shared.txt"),
+            ],
+            0.0,
+            String::new(),
+            String::new(),
+        );
+        assert!(!shared.file_shared.is_empty());
+
+        let combined = retain_worktree_trace_records(local.clone(), shared.clone()).unwrap();
+        assert_eq!(combined.tests.len(), 2);
+        assert_eq!(combined.tests[0].read_assets, ["data/local.txt"]);
+        assert_eq!(combined.tests[1].read_assets, ["data/shared.txt"]);
+        assert_eq!(combined.monitoring_backend, "");
+
+        let mut all_replaced = shared;
+        all_replaced.tests.pop();
+        let combined = retain_worktree_trace_records(local, all_replaced).unwrap();
+        assert_eq!(combined.tests.len(), 1);
+        assert_eq!(combined.tests[0].read_assets, ["data/local.txt"]);
+        assert_eq!(combined.monitoring_backend, verified);
     }
 }

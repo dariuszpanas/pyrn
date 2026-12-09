@@ -250,12 +250,27 @@ async fn linked_git_worktree_shares_default_cas_and_isolates_per_worktree_state(
     let layout_wt2 = CacheLayout::prepare(None, SlotRole::Verify, &linked_main, &python, "")
         .expect("wt2 layout");
 
+    fs::write(
+        linked_main.join("tests/test_local_only.py"),
+        "def test_local_only():\n    assert True\n",
+    )
+    .expect("add a fresh test to create a checkout-local trace");
     let warm_wt2 = execute_unified_run(&make_opts(&linked_main, false))
         .await
         .expect("reuse results from the shared snapshot");
     assert!(warm_wt2.report.results.iter().any(|row| {
         row.nodeid == "tests/test_calc.py::test_compute" && row.outcome == TestOutcome::Cached
     }));
+    let local_trace = layout_wt2.project_dir.join("dynamic_traces.json");
+    let shared_trace = layout_wt2.cas_db_path.with_file_name(format!(
+        "dynamic_traces_{}.json",
+        &g_primary.project_fingerprint[..16]
+    ));
+    assert!(
+        fs::read(local_trace).expect("local trace")
+            != fs::read(shared_trace).expect("shared trace"),
+        "the dependency edit must load distinct local and shared trace files"
+    );
     fs::write(
         linked_main.join("src/calc.py"),
         "def compute(x: int) -> int:\n    return x * 3 + 10\n",

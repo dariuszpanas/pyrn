@@ -470,6 +470,28 @@ The table reports medians. The updated build reused 821–927 passing cases acro
 runs. Repeat-warm trace loading still took 2.74 s at the median, compared with 2.79 s on the
 baseline. [Trace overhead investigation](https://github.com/dariuszpanas/pyrn/issues/272)
 
+### FastAPI loading checkout and shared traces
+
+!!! note "Unreleased diagnostic comparison"
+    Both builds used the inactive inline-snapshot diagnostic profile from the preceding comparison.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Shared trace persistence](https://github.com/dariuszpanas/pyrn/pull/273)
+
+FastAPI `0124309e` ran twice per build in opposite build order on the same WSL 2 host, with
+CPython 3.12.16, pytest 9.1.1, and 16 active workers on 16 physical cores. Each round ran from an
+empty cache, then ran first-warm and repeat-warm samples serially. All 12 samples matched
+5,222 grouped pytest-xdist case outcomes with zero worker restarts.
+
+| Phase | Baseline elapsed | Updated elapsed | Baseline trace load | Updated trace load |
+| --- | ---: | ---: | ---: | ---: |
+| Cold from an empty cache | 18.67 s | 18.28 s | 0 s | 0 s |
+| First warm | 18.66 s | 19.17 s | 0.95 s | 0.96 s |
+| Repeat warm | 20.81 s | 19.04 s | 2.78 s | 0.98 s |
+
+The table reports medians. The updated build reused 777–950 passing cases on warm runs.
+Repeat-warm cache persistence took 2.81 s at the median, compared with 2.80 s on the baseline.
+[Trace overhead investigation](https://github.com/dariuszpanas/pyrn/issues/272)
+
 ### Rich with a checkout-local cache
 
 A separate comparison ran the same 981 Rich cases at `3a109ccd` with four workers, pytest

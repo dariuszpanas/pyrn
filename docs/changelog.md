@@ -17,6 +17,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   active interpreter prefix. [Issue #269](https://github.com/dariuszpanas/pyrn/issues/269)
 - Merge worktree-shared traces directly from case records and the existing verification header.
   [Issue #272](https://github.com/dariuszpanas/pyrn/issues/272)
+- Keep checkout-local trace records for matching cases and build the dependency index once
+  from the retained local and shared records. [Issue #272](https://github.com/dariuszpanas/pyrn/issues/272)
 
 ### Fixed
 
