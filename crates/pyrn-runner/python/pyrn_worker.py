@@ -1055,6 +1055,14 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         return
     if event == "exec" and getattr(tracer, "_guarded_signatures", None):
         tracer.record_guarded_signature_evaluation()
+    if (
+        event == "object.__setattr__"
+        and len(args) == 3
+        and type(args[1]) is str
+        and args[1] == "__code__"
+        and getattr(tracer, "_verified_reexports", None)
+    ):
+        tracer.invalidate_reexport_code(args[0])
     if event not in _AUDIT_EVENTS:
         return
     cap = tracer.active
@@ -1530,6 +1538,7 @@ def _top_sym_from_qualname(qualname: str) -> str:
 
 _GCTX_PREFIX = "\x00gctx:"
 _CWD_ABSPATH_PREFIX = "\x00cwd:"
+_REEXPORT_PREFIX = "\x00reexport:"
 _INTERPRETER_PREFIX_LINES = "\x00prefix:"
 _INTERPRETER_PREFIX_VALUE = "\x00prefix-value:"
 
@@ -2217,6 +2226,8 @@ def _expand_reflect_symbol_lines(
         if not isinstance(sym_key, str):
             gctx_valid = False
             continue
+        if sym_key.startswith(_REEXPORT_PREFIX):
+            continue
         if sym_key.startswith(_INTERPRETER_PREFIX_VALUE):
             value = sym_key[len(_INTERPRETER_PREFIX_VALUE):]
             if spans != [] or not value or len(value) % 2 or not all(c in "0123456789abcdef" for c in value):
@@ -2288,6 +2299,117 @@ def _expand_reflect_symbol_lines(
     return out, gctx_out, cwd_out, prefix_out, prefix_value
 
 
+def _reexport_plans(raw: Any) -> dict[str, dict[int, tuple[str, ...] | None]]:
+    plans: dict[str, dict[int, tuple[str, ...] | None]] = {}
+    if not isinstance(raw, dict):
+        return plans
+    for key, spans in raw.items():
+        if type(key) is not str or not key.startswith(_REEXPORT_PREFIX):
+            continue
+        witness = key[len(_REEXPORT_PREFIX):]
+        parts = witness.split("\x00")
+        if len(parts) != 8 or not all(parts):
+            continue
+        owner, line, binding, receiver, member, owner_module, provider_file, provider_module = parts
+        if (
+            not all(name.isidentifier() for name in (binding, receiver, member))
+            or (member.startswith("__") and member.endswith("__"))
+            or not line.isascii()
+            or not line.isdigit()
+            or len(line) > 10
+        ):
+            continue
+        lineno = int(line)
+        if lineno < 1 or spans != [[lineno, lineno]]:
+            continue
+        sites = plans.setdefault(f"{owner}::<module>", {})
+        sites[lineno] = (
+            None if lineno in sites else (witness, binding, receiver, member, owner_module, provider_file, provider_module)
+        )
+    return plans
+
+
+def _passive_reexport_guard() -> Any:
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+    import _thread
+    from dis import _unpack_opargs, opmap
+
+    thread_count = _thread._count
+    load_name, load_attr, store_name = (opmap[name] for name in ("LOAD_NAME", "LOAD_ATTR", "STORE_NAME"))
+    extended_arg = opmap["EXTENDED_ARG"]
+    return_const = opmap["RETURN_CONST"]
+
+    def check(
+        frame: Any, line: int, binding: str, receiver: str, member: str,
+        owner_module: str, provider_module: str,
+    ) -> tuple[FunctionType, CodeType] | None:
+        if thread_count() or type(frame.f_globals) is not dict or frame.f_locals is not frame.f_globals:
+            return None
+        globals_dict = frame.f_globals
+        # Replacing an existing value can execute a finalizer during STORE_NAME.
+        if any(type(name) is not str or name == binding for name in globals_dict):
+            return None
+        module = globals_dict.get(receiver)
+        if type(module) is not ModuleType or type(sys.modules) is not dict:
+            return None
+        if any(type(name) is not str for name in sys.modules):
+            return None
+        owner = sys.modules.get(owner_module)
+        if type(owner) is not ModuleType or vars(owner) is not globals_dict or sys.modules.get(provider_module) is not module:
+            return None
+        namespace = vars(module)
+        if any(type(name) is not str for name in namespace):
+            return None
+        fn = namespace.get(member)
+        if type(fn) is not FunctionType or fn.__globals__ is not namespace:
+            return None
+        target = fn.__code__
+        if target.co_qualname != member:
+            return None
+
+        # The line must only load the checked module member and store the alias.
+        # Decode names directly so an unrelated constant cannot run its repr.
+        code = frame.f_code
+        if any(type(name) is not str for name in code.co_names):
+            return None
+        ranges = [(start, end) for start, end, lineno in code.co_lines() if lineno == line]
+        if (
+            not ranges
+            or ranges[0][0] != frame.f_lasti
+            or any(previous[1] != current[0] for previous, current in zip(ranges, ranges[1:]))
+        ):
+            return None
+        start, end = ranges[0][0], ranges[-1][1]
+        ops = []
+        for offset, op, arg in _unpack_opargs(code.co_code):
+            if offset < start:
+                continue
+            if offset >= end:
+                break
+            if op == extended_arg:
+                continue
+            ops.append((op, arg))
+        if len(ops) == 4 and ops[3][0] == return_const and code.co_consts[ops[3][1]] is None:
+            ops.pop()
+        if len(ops) != 3 or [op for op, _ in ops] != [load_name, load_attr, store_name]:
+            return None
+        receiver_arg, member_arg, binding_arg = [arg for _, arg in ops]
+        if (
+            code.co_names[receiver_arg] == receiver
+            and member_arg & 1 == 0
+            and code.co_names[member_arg >> 1] == member
+            and code.co_names[binding_arg] == binding
+        ):
+            return fn, target
+        return None
+
+    return check
+
+
+_CHECK_PASSIVE_REEXPORT = _passive_reexport_guard()
+
+
 def _code_overlaps_lines(code: Any, lines: frozenset[int]) -> bool:
     if not lines:
         return True
@@ -2357,6 +2479,9 @@ class _WorkerTracer:
             self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs,
             self._interpreter_prefix_specs, self._interpreter_prefix_value,
         ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
+        self._reexport_specs = _reexport_plans(reflect_symbol_lines)
+        self._verified_reexports: dict[str, tuple[dict[str, Any], str, FunctionType, CodeType]] = {}
+        self._invalid_reexports: set[str] = set()
         self._getattr_ctx_failed: bool = (
             reflect_symbol_lines is not None and self._getattr_ctx_specs is None
         )
@@ -2548,6 +2673,10 @@ class _WorkerTracer:
         cwd_lines = self._cwd_abspath_specs.get(sym_key) if self._cwd_abspath_specs else None
         if cwd_lines:
             tainted_lines = (tainted_lines or frozenset()) | cwd_lines
+        if _CHECK_PASSIVE_REEXPORT is not None and self.capture_symbols and self.repo_tool_id is not None:
+            reexport_sites = self._reexport_specs.get(sym_key)
+            if reexport_sites:
+                tainted_lines = (tainted_lines or frozenset()) | frozenset(reexport_sites)
         need_line = tainted_lines is not None and _code_overlaps_lines(code, tainted_lines)
         gctx_lines = (
             self._getattr_ctx_specs.get(sym_key) if self._getattr_ctx_specs is not None else None
@@ -2586,6 +2715,33 @@ class _WorkerTracer:
             self._emit_getattr_ctx_taint(rel, sym_key)
         return True
 
+    def _observe_passive_reexport(self, code: CodeType, line: int, reexport: tuple[str, ...]) -> None:
+        witness, binding, receiver, member, owner_module, provider_file, provider_module = reexport
+        self._verified_reexports.pop(witness, None)
+        if witness in self._invalid_reexports:
+            return
+        try:
+            frame = sys._getframe(2)
+            verified = (
+                _CHECK_PASSIVE_REEXPORT(frame, line, binding, receiver, member, owner_module, provider_module)
+                if frame.f_code is code and _CHECK_PASSIVE_REEXPORT is not None
+                else None
+            )
+            if verified is not None:
+                fn, target = verified
+                source, is_symlink = self._repo_code_path(target)
+                if source == provider_file and not is_symlink and any(
+                    rel == source and loaded.co_name == "<module>"
+                    and any(const is target for const in loaded.co_consts)
+                    for loaded, rel, _ in self._repo_code_rels.values()
+                ):
+                    self._verified_reexports[witness] = (frame.f_globals, binding, fn, target)
+                    return
+        except Exception:
+            # An unverified binding keeps the original conservative analysis.
+            pass
+        self._invalid_reexports.add(witness)
+
     def _on_repo_line(self, code: Any, lineno: int | None) -> Any:
         entry = self._line_armed_codes.get(id(code))
         if entry is None:
@@ -2593,6 +2749,28 @@ class _WorkerTracer:
         _, rel, sym_key, tainted_lines = entry
         if lineno is not None and lineno not in tainted_lines:
             return sys.monitoring.DISABLE
+        if code.co_name == "<module>" and lineno is not None:
+            reexports = self._reexport_specs.get(sym_key, {})
+            if lineno in reexports:
+                reexport = reexports[lineno]
+                if (
+                    reexport is not None
+                    and rel not in self._stale_reflect_files
+                    and reexport[5] not in self._stale_reflect_files
+                    and lineno not in self._reflect_lines.get(sym_key, ())
+                    and lineno not in (self._cwd_abspath_specs or {}).get(sym_key, ())
+                ):
+                    self._observe_passive_reexport(code, lineno, reexport)
+                    return None
+                if reexport is not None:
+                    witness = reexport[0]
+                    self._verified_reexports.pop(witness, None)
+                    self._invalid_reexports.add(witness)
+                if (
+                    lineno not in self._reflect_lines.get(sym_key, ())
+                    and lineno not in (self._cwd_abspath_specs or {}).get(sym_key, ())
+                ):
+                    return None
         if (
             code.co_name == "<module>"
             and self._cwd_abspath_specs
@@ -2679,6 +2857,11 @@ class _WorkerTracer:
         if raw is None:
             return
         new_map, new_gctx, new_cwd, new_prefix, prefix_value = _expand_reflect_symbol_lines(raw)
+        reexports = _reexport_plans(raw)
+        if reexports != self._reexport_specs:
+            self._verified_reexports.clear()
+            self._invalid_reexports.clear()
+        self._reexport_specs = reexports
         self._interpreter_prefix_specs = new_prefix
         self._interpreter_prefix_value = prefix_value
         if new_map is None:
@@ -2807,6 +2990,9 @@ class _WorkerTracer:
                     self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs,
                     self._interpreter_prefix_specs, self._interpreter_prefix_value,
                 ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
+                self._reexport_specs = _reexport_plans(reflect_symbol_lines)
+                self._verified_reexports.clear()
+                self._invalid_reexports.clear()
                 if self._getattr_ctx_specs is None:
                     self._getattr_ctx_failed = True
             self.install()
@@ -2860,6 +3046,8 @@ class _WorkerTracer:
         self._line_armed_codes.clear()
         self._getattr_ctx_armed_codes.clear()
         self._guarded_signatures.clear()
+        self._verified_reexports.clear()
+        self._invalid_reexports.clear()
         self._getattr_ctx_failed = False
 
     def on_invalidate(self, changed_paths: list[str]) -> None:
@@ -2883,6 +3071,8 @@ class _WorkerTracer:
                 changed_rels.add(rel)
         if not changed_rels:
             return
+        self._verified_reexports.clear()
+        self._invalid_reexports.clear()
         for rel in changed_rels:
             self._import_captures.discard(rel)
             if self._reflect_lines is not None:
@@ -3232,6 +3422,12 @@ class _WorkerTracer:
         if should_restart:
             self._rearm_fired_repo_codes()
 
+    def invalidate_reexport_code(self, fn: Any) -> None:
+        for witness, (_, _, bound, _) in list(self._verified_reexports.items()):
+            if fn is bound:
+                self._verified_reexports.pop(witness)
+                self._invalid_reexports.add(witness)
+
     def end_test(self, outcome: str) -> dict[str, Any] | None:
         cap = self.active
         self.active = None
@@ -3267,6 +3463,20 @@ class _WorkerTracer:
             rec["executed_py_files"] = exec_py
         if exec_sym:
             rec["executed_symbols"] = exec_sym
+        verified_reexports = []
+        if self._verified_reexports:
+            try:
+                verified_reexports = [
+                    witness for witness, (scope, name, fn, code) in self._verified_reexports.items()
+                    if all(type(key) is str for key in scope)
+                    and scope.get(name) is fn
+                    and fn.__code__ is code
+                ]
+            except Exception:
+                # A failed lookup or audit hook must not stop test reporting.
+                self._verified_reexports.clear()
+        if verified_reexports:
+            rec["verified_reexport_bindings"] = sorted(verified_reexports)
         if cap.read_assets:
             rec["read_assets"] = sorted(cap.read_assets)
         if cap.listed_dirs:

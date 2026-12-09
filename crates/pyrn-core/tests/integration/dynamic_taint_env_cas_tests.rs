@@ -227,6 +227,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             listed_dirs: Vec::new(),
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),
+            verified_reexport_bindings: BTreeSet::new(),
             fixtures: Vec::new(),
             markers: Vec::new(),
             duration_ms: 1.0,

@@ -148,6 +148,34 @@ diagnostic run isolated that guard and still found zero warm hits.
 [Method-scope investigation](https://github.com/dariuszpanas/pyrn/issues/267)
 · [Flagship cache reuse tracking](https://github.com/dariuszpanas/pyrn/issues/219)
 
+### Django-ray reflective re-exports
+
+!!! note "Unreleased"
+    The candidate adds verification for passive re-exports of reflective helpers.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Re-export investigation](https://github.com/dariuszpanas/pyrn/issues/282)
+
+The x86-64 musl builds ran unmodified django-ray at `d0719b0` in WSL 2 with CPython 3.12.16
+and pytest 9.2.0. The full default lane used `-m 'not real_ray and not live_cluster and not
+postgresql'` and Verify strict caching with symbol tracing. Two cold/warm pairs per build
+ran serially in opposite build order. All eight invocations used 16 active workers with one
+hardware thread per physical core and matched 12,673 outcomes (12,624 passes and 49 skips),
+with zero worker restarts.
+
+| Build | Median cold elapsed | Median warm elapsed | Warm passing cases reused |
+| --- | ---: | ---: | ---: |
+| Baseline production code at `2d14175` | 40.71 s | 39.29 s | 0 |
+| Verified re-exports | 41.57 s | 39.38 s | 0 |
+
+The candidate's warm traces verified both admin aliases for all 12,673 cases. Session
+finalization remained required in both builds. The cold samples ranged from 40.60 to 40.83 s
+for the baseline and from 40.88 to 42.25 s for the candidate.
+
+Both new pytest-xdist attempts failed the working-directory fingerprint test. Outcome parity
+uses the previous clean pytest-xdist inventory at the same revision and worker count.
+[Previous workstation comparison](#unreleased-workstation-comparison)
+· [Django-ray fingerprint issue](https://github.com/dariuszpanas/django-ray/issues/875)
+
 ## Other OSS suites on 16 physical cores
 
 Each invocation ran on its own on the same workstation with one hardware thread per physical core.
@@ -312,6 +340,7 @@ used CPython 3.12.16. django-ray and Rich used pytest 9.2.0. The other suites us
 - django-ray ran the full default lane with `-m 'not real_ray and not live_cluster and not
   postgresql'`. The standard profile required session finalization.
   [Django-ray eligibility investigation](https://github.com/dariuszpanas/pyrn/issues/279)
+  · [Later re-export comparison](#django-ray-reflective-re-exports)
 - Pydantic excluded Devtools, the Hypothesis pytest plugin, inline-snapshot, and Faker. The
   xdist control normalized process-specific display IDs during collection, and the comparison
   verified unique case IDs and matching outcomes.
