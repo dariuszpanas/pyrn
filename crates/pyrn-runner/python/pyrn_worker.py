@@ -2079,6 +2079,157 @@ def _resolved_type_eval_guard() -> Any:
     return check
 
 
+def _signature_timeout_guard(sha256: Any, dump_code: Any) -> Any:
+    """Check whether the active pytest-timeout timer stays in one blocking wait."""
+    import _thread
+    import threading
+
+    current_frames = sys._current_frames
+    get_frame = sys._getframe
+    thread_count = _thread._count
+    thread_identity = _thread.get_ident
+    allocate_lock = _thread.allocate_lock
+    monitoring = sys.monitoring
+    set_local_events = monitoring.set_local_events
+    register_callback = monitoring.register_callback
+    return_event = monitoring.events.PY_RETURN
+    if type(return_event) is not int or return_event != 4:
+        return None
+    if any(
+        type(fn) is not BuiltinFunctionType or fn.__self__ is not owner or fn.__name__ != name
+        for fn, owner, name in (
+            (current_frames, sys, "_current_frames"),
+            (get_frame, sys, "_getframe"),
+            (thread_count, _thread, "_count"),
+            (thread_identity, _thread, "get_ident"),
+            (allocate_lock, _thread, "allocate_lock"),
+            (set_local_events, monitoring, "set_local_events"),
+            (register_callback, monitoring, "register_callback"),
+        )
+    ):
+        return None
+
+    def normalized(code: CodeType) -> CodeType:
+        return code.replace(co_filename="", co_consts=tuple(
+            normalized(value) if type(value) is CodeType else value for value in code.co_consts
+        ))
+
+    def digest(code: CodeType) -> str:
+        return sha256(dump_code(normalized(code), 2)).hexdigest()
+
+    timer_type, thread_type, condition_type, event_type = (
+        threading.Timer, threading.Thread, threading.Condition, threading.Event
+    )
+    if any(type(cls) is not type for cls in (timer_type, thread_type, condition_type, event_type)):
+        return None
+    thread_dict = vars(thread_type).get("__dict__")
+    lock_type = type(allocate_lock())
+    if type(thread_dict) is not GetSetDescriptorType or thread_dict.__objclass__ is not thread_type:
+        return None
+    condition_wait = vars(condition_type).get("wait")
+    event_wait = vars(event_type).get("wait")
+    timer_run = vars(timer_type).get("run")
+    if any(
+        type(fn) is not FunctionType or digest(fn.__code__) != expected
+        for fn, expected in (
+            (condition_wait, "a7585c57b79912ed54fd164c07d921fa4bfb6aef2f2ea9804eef81d64a1abc41"),
+            (event_wait, "ba2cd1bbd0e1bb92777413ef94e8828bd96e5351664d72b25934909ea6622651"),
+            (timer_run, "ea7611319ee87a3478ec064a58e977e0a85161926c81902cb4530c25543b70f8"),
+        )
+    ):
+        return None
+    wait_code, event_code, timer_code = (
+        condition_wait.__code__, event_wait.__code__, timer_run.__code__
+    )
+    # The reviewed CPython 3.12 Condition.wait calls the exact native lock
+    # once at this offset when given a positive timeout.
+    timed_acquire = 278
+    approved_callback: CodeType | None = None
+
+    def still_blocked(ticket: tuple[int, Any]) -> bool:
+        ident, waiter = ticket
+        frames = current_frames()
+        return (
+            thread_count() == 1
+            and len(frames) == 2
+            and thread_identity() in frames
+            and frames.get(ident) is waiter
+            and waiter.f_lasti == timed_acquire
+        )
+
+    def checkpoint(item: Any) -> tuple[int, Any] | None:
+        nonlocal approved_callback
+        if item is None or thread_count() != 1:
+            return None
+        frames = current_frames()
+        frames.pop(thread_identity(), None)
+        if len(frames) != 1:
+            return None
+        ident, waiter = frames.popitem()
+        event = waiter.f_back
+        running_timer = event.f_back if event is not None else None
+        if (
+            waiter.f_code is not wait_code
+            or waiter.f_lasti != timed_acquire
+            or event is None
+            or event.f_code is not event_code
+            or running_timer is None
+            or running_timer.f_code is not timer_code
+        ):
+            return None
+        wait_locals, timer_locals = waiter.f_locals, running_timer.f_locals
+        if any(
+            type(values) is not dict or any(type(key) is not str for key in values)
+            for values in (wait_locals, timer_locals)
+        ):
+            return None
+        lock = wait_locals.get("waiter")
+        interval = wait_locals.get("timeout")
+        timer = timer_locals.get("self")
+        if type(lock) is not lock_type or type(interval) not in (float, int) or not interval > 0:
+            return None
+        if type(timer) is not timer_type:
+            return None
+        fields = thread_dict.__get__(timer, timer_type)
+        if type(fields) is not dict or any(type(key) is not str for key in fields):
+            return None
+        callback = fields.get("function")
+        args = fields.get("args")
+        kwargs = fields.get("kwargs")
+        if (
+            type(callback) is not FunctionType
+            or type(args) is not tuple
+            or len(args) != 2
+            or args[0] is not item
+            or type(kwargs) is not dict
+            or kwargs
+        ):
+            return None
+        scope = callback.__globals__
+        if any(type(key) is not str for key in scope):
+            return None
+        module_name = scope.get("__name__")
+        if (
+            type(module_name) is not str or module_name != "pytest_timeout"
+            or scope.get("timeout_timer") is not callback
+        ):
+            return None
+        callback_code = callback.__code__
+        if callback_code is not approved_callback:
+            # Stock pytest-timeout 2.4.0 thread callback.
+            if digest(callback_code) != "35c4d2bb4a5707516d213964521d3e9ddb2cd16fe668a70c3662f4c2eb7f5359":
+                return None
+            approved_callback = callback_code
+        ticket = (ident, waiter)
+        return ticket if still_blocked(ticket) else None
+
+    def watch_return(tool_id: int, code: CodeType, callback: Any) -> None:
+        register_callback(tool_id, return_event, callback)
+        set_local_events(tool_id, code, return_event if callback is not None else 0)
+
+    return checkpoint, still_blocked, get_frame, watch_return
+
+
 def _resolved_signature_guard() -> Any:
     """Verify the branch of CPython signature inspection that reads resolved annotations."""
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
@@ -2447,16 +2598,26 @@ def _resolved_signature_guard() -> Any:
             return lookup(frame.f_globals, name) if type(name) is str else None
         return None
 
-    def check(frame: Any, line: int, tool_ids: tuple[int | None, int | None]) -> CodeType | None:
+    timeout_guard = None
+    with contextlib.suppress(Exception):
+        timeout_guard = _signature_timeout_guard(sha256, dump_code)
+
+    def check(
+        frame: Any, line: int, tool_ids: tuple[int | None, int | None], active_item: Any,
+    ) -> tuple[CodeType, tuple[int, Any] | None] | None:
         fn = operand(frame, line)
         if type(fn) is not FunctionType:
             return None
+        ticket = None
+        if thread_count():
+            ticket = timeout_guard[0](active_item) if timeout_guard is not None else None
+            if ticket is None or operand(frame, line) is not fn:
+                return None
         annotations = fn.__annotations__
         kwdefaults = fn.__kwdefaults__
         member_map = vars(kind).get("_member_map_")
         if (
-            thread_count()
-            or sys_bindings["gettrace"]() is not None
+            sys_bindings["gettrace"]() is not None
             or sys_bindings["getprofile"]() is not None
             or any(get_tool(index) is not None for index in range(6) if index not in tool_ids)
             or any(type(module) is not ModuleType for module in (inspect, types, functools, sys))
@@ -2517,9 +2678,13 @@ def _resolved_signature_guard() -> Any:
             )
         ):
             return None
-        return fn.__code__
+        return fn.__code__, ticket
 
-    return check, module_dict["get_annotations"].__code__
+    timeout_proof = (
+        (module_dict["signature"].__code__, *timeout_guard[1:])
+        if timeout_guard is not None else None
+    )
+    return check, module_dict["get_annotations"].__code__, timeout_proof
 
 
 def _expand_reflect_symbol_lines(
@@ -3155,6 +3320,9 @@ class _WorkerTracer:
         self._check_type_registry: Any = None
         self._check_resolved_signature: Any = None
         self._signature_evaluation_code: CodeType | None = None
+        self._signature_timeout_proof: tuple[CodeType, Any, Any, Any] | None = None
+        self._signature_return_armed = False
+        self._pending_signature_timeout: tuple[Any, tuple[int, Any], str, str] | None = None
         self._guarded_signatures: dict[tuple[int, int], tuple[str, str]] = {}
         if self.capture_symbols:
             with contextlib.suppress(Exception):
@@ -3164,7 +3332,10 @@ class _WorkerTracer:
             with contextlib.suppress(Exception):
                 guard = _resolved_signature_guard()
                 if guard is not None:
-                    self._check_resolved_signature, self._signature_evaluation_code = guard
+                    (
+                        self._check_resolved_signature, self._signature_evaluation_code,
+                        self._signature_timeout_proof,
+                    ) = guard
         self.tainted_markers = tainted_markers
         self.tainted_fixtures = tainted_fixtures
         self.active: _ActiveTestCapture | None = None
@@ -3606,17 +3777,22 @@ class _WorkerTracer:
         if self._check_resolved_signature is not None and lineno is not None:
             try:
                 frame = sys._getframe(1)
-                target = (
-                    self._check_resolved_signature(frame, lineno, (self.tool_id, self.repo_tool_id))
+                checked = (
+                    self._check_resolved_signature(
+                        frame, lineno, (self.tool_id, self.repo_tool_id), self._active_item,
+                    )
                     if frame.f_code is code
                     else None
                 )
-                if target is not None:
+                if checked is not None:
+                    target, ticket = checked
                     source, is_symlink = _normalize_trace_repo_rel(
                         target.co_filename, self.root_str, self.root_lower,
                         self.real_root_str, self.real_root_lower, self.raw_root_str, self.raw_root_lower,
                     )
-                    if source is not None and not is_symlink:
+                    if source is not None and not is_symlink and (
+                        ticket is None or self._watch_signature_return(frame, ticket, rel, sym_key)
+                    ):
                         # Reading annotations depends on source even when the function body never runs.
                         if self.active is not None:
                             self._add_cap_asset(self.active, source)
@@ -3631,6 +3807,43 @@ class _WorkerTracer:
                 pass
         self._emit_reflect_line_taint(rel, sym_key)
         return None
+
+    def _watch_signature_return(
+        self, frame: Any, ticket: tuple[int, Any], rel: str, sym_key: str,
+    ) -> bool:
+        if self.active is None or self.repo_tool_id is None or self._signature_timeout_proof is None:
+            return False
+        self._taint_unfinished_signature()
+        if not self._signature_return_armed:
+            code, _, _, watch_return = self._signature_timeout_proof
+            watch_return(self.repo_tool_id, code, self._on_signature_return)
+            self._signature_return_armed = True
+        self._pending_signature_timeout = (frame, ticket, rel, sym_key)
+        return True
+
+    def _on_signature_return(self, code: CodeType, _offset: int, _result: Any) -> None:
+        pending = self._pending_signature_timeout
+        proof = self._signature_timeout_proof
+        if pending is None or proof is None or proof[0] is not code:
+            return
+        caller, ticket, _, _ = pending
+        _, still_blocked, get_frame, _ = proof
+        try:
+            frame = get_frame(1)
+            if frame.f_code is not code or frame.f_back is not caller:
+                return
+            if still_blocked(ticket):
+                self._pending_signature_timeout = None
+                return
+        except Exception:
+            pass
+        self._taint_unfinished_signature()
+
+    def _taint_unfinished_signature(self) -> None:
+        pending = self._pending_signature_timeout
+        if pending is not None:
+            self._pending_signature_timeout = None
+            self._emit_reflect_line_taint(pending[2], pending[3])
 
     def record_guarded_signature_evaluation(self) -> None:
         if not self._guarded_signatures:
@@ -3837,6 +4050,9 @@ class _WorkerTracer:
                     for code, _, _ in list(self._repo_code_rels.values()):
                         with contextlib.suppress(Exception):
                             mon.set_local_events(self.repo_tool_id, code, 0)
+                    if self._signature_timeout_proof is not None:
+                        code, _, _, watch_return = self._signature_timeout_proof
+                        watch_return(self.repo_tool_id, code, None)
                     mon.set_events(self.repo_tool_id, 0)
                     mon.register_callback(self.repo_tool_id, mon.events.PY_START, None)
                     mon.register_callback(self.repo_tool_id, mon.events.LINE, None)
@@ -3853,6 +4069,8 @@ class _WorkerTracer:
         self._line_armed_codes.clear()
         self._getattr_ctx_armed_codes.clear()
         self._guarded_signatures.clear()
+        self._signature_return_armed = False
+        self._pending_signature_timeout = None
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
         self._type_registry_snapshots.clear()
@@ -4249,6 +4467,7 @@ class _WorkerTracer:
                 self._invalid_reexports.add(witness)
 
     def end_test(self, outcome: str) -> dict[str, Any] | None:
+        self._taint_unfinished_signature()
         cap = self.active
         self.active = None
         if cap is None:

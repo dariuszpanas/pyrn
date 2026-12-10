@@ -439,6 +439,7 @@ used CPython 3.12.16. django-ray and Rich used pytest 9.2.0. The other suites us
   · [Checkout trace persistence comparison](#pydantic-checkout-trace-persistence-on-native-windows)
 - FastAPI used `--no-logfire -p no:inline_snapshot`, with grouped xdist scheduling. The row
   uses first-warm samples. [FastAPI trace snapshot profile](#fastapi-parallel-trace-snapshots)
+  · [Later native Windows timer comparison](#fastapi-signature-reuse-with-pytest-timeout-on-native-windows)
 - The unmodified Rich checkout reproduced four order-dependent failures after a test mutated
   `box.ASCII`. Both runners used the documented fixture-local copy in a scratch checkout.
   [Rich workload patch](https://github.com/dariuszpanas/pyrn/blob/fc82d0a4d888294ba6a1a853fcda5c7cf6adc450/scripts/benchmark-rich-isolation.patch)
@@ -712,6 +713,34 @@ With `--inline-snapshot=report`, the candidate took 31.94 s cold and 27.56 s war
 Both runs matched the same inventory and required full execution, with zero warm hits.
 Inline-snapshot rejects active report mode under xdist, so these pyrn runs used the
 grouped explicit-disable reference to check outcomes.
+
+### FastAPI signature reuse with pytest-timeout on native Windows
+
+!!! note "Unreleased comparison"
+    The updated pyrn build verifies the stock pytest-timeout timer during resolved
+    signature reads. [Unreleased changes](changelog.md#unreleased)
+    · [Timer verification](https://github.com/dariuszpanas/pyrn/issues/297)
+
+FastAPI `0124309e` ran on native Windows with CPython 3.12.15, pytest 9.1.1,
+inline-snapshot 0.37.0, and pytest-timeout 2.4.0. Both builds used
+`--no-logfire --inline-snapshot=disable`, Verify strict caching, and symbol tracing.
+The suite's default 20-second pytest timeout stayed active.
+
+The baseline ran two cold/warm pairs. The updated build ran one fresh pair on
+the same workstation. All six invocations ran serially with 16 active workers on
+16 physical cores, matched all 5,222 grouped pytest-xdist outcomes, and had zero
+worker restarts. The loopback TCP connections returned near idle between runs.
+[Grouped outcome reference](#fastapi-with-verified-inline-snapshot-disable-on-native-windows)
+
+| pyrn build | Cold elapsed | Warm elapsed | Warm cache store | Warm passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| Main `65721a3` (medians) | 29.93 s | 30.40 s | 2.585 s | 411–515 |
+| Verified parked timer | 30.60 s | 30.50 s | 2.285 s | 822 |
+
+The updated build reused 306 test families. A diagnostic pair using the baseline
+with `--timeout=0` reused 821 passing cases in 30.04 s warm. The timer-enabled
+run recovered similar reuse, with warm elapsed close to the timed baseline.
+[Timer control](https://github.com/dariuszpanas/pyrn/issues/297)
 
 ### FastAPI parallel trace snapshots
 

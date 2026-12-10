@@ -5973,7 +5973,22 @@ def test_2_sibling_inherits_file_taint():
 
 #[tokio::test]
 async fn resolved_signature_cache_invalidates_when_an_annotation_changes() {
+    resolved_signature_round_trip(false).await;
+}
+
+#[tokio::test]
+async fn parked_pytest_timeout_preserves_signature_dependency_invalidation() {
+    resolved_signature_round_trip(true).await;
+}
+
+async fn resolved_signature_round_trip(with_timeout: bool) {
+    let require_timer =
+        with_timeout && std::env::var_os("PYRN_REQUIRE_PYTEST_TIMEOUT_TESTS").is_some();
     let Some(python) = test_python() else {
+        assert!(
+            !require_timer,
+            "pytest-timeout regression requires Python and pytest"
+        );
         return;
     };
     let capability = Command::new(&python)
@@ -5993,7 +6008,36 @@ else:
     if String::from_utf8_lossy(&capability.stdout).trim()
         != "5c54ebf0bfdc25397750e5d0f63800751650ee50e65325ff3ea4069c9bfa5f75"
     {
+        assert!(
+            !require_timer,
+            "expected the reviewed CPython 3.12 inspect implementation"
+        );
         return;
+    }
+    if with_timeout {
+        let timer_support = Command::new(&python)
+            .args([
+                "-c",
+                r#"import hashlib, pathlib, threading
+from importlib.metadata import version
+source = pathlib.Path(threading.__file__).read_bytes().replace(b'\r\n', b'\n')
+raise SystemExit(not (
+    version('pytest-timeout') == '2.4.0'
+    and hashlib.sha256(source).hexdigest() == '846f450ae794e4aab823a163f8c71d27751148af33e91dd3de886686a4e8ebfb'
+))
+"#,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("probe pytest-timeout timer");
+        if !timer_support.success() {
+            assert!(
+                !require_timer,
+                "expected pytest-timeout 2.4.0 and stock thread waits"
+            );
+            return;
+        }
     }
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -6033,8 +6077,32 @@ def test_requires_evaluation():
         &repo.join("tests/test_independent.py"),
         "def test_independent():\n    assert len('abc') == 3\n",
     );
+    if with_timeout {
+        write_text(
+            &repo.join("tests/test_custom_timer.py"),
+            r#"import inspect
+import threading
 
-    let opts = UnifiedRunOptions {
+import pytest
+
+from app import handle
+
+
+@pytest.mark.timeout(0)
+def test_custom_timer():
+    timer = threading.Timer(20, lambda: None)
+    timer.start()
+    try:
+        info = inspect.signature(handle, eval_str=True)
+        assert "value" in info.parameters
+    finally:
+        timer.cancel()
+        timer.join()
+"#,
+        );
+    }
+
+    let mut opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo,
             python_exe: python,
@@ -6048,7 +6116,23 @@ def test_requires_evaluation():
         cache: true,
         ..UnifiedRunOptions::default()
     };
-    let env = clean_env();
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert(
+        "PYTEST_PLUGINS".to_owned(),
+        if with_timeout {
+            "pytest_timeout"
+        } else {
+            ENV_REMOVE_SENTINEL
+        }
+        .to_owned(),
+    );
+    if with_timeout {
+        opts.run.extra_pytest_args = vec![
+            "--timeout=20".to_owned(),
+            "--timeout-method=thread".to_owned(),
+        ];
+    }
     let cold = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("cold run");
@@ -6071,8 +6155,21 @@ def test_requires_evaluation():
         outcomes["tests/test_string.py::test_requires_evaluation"],
         TestOutcome::Passed
     );
+    if with_timeout {
+        assert_eq!(
+            outcomes["tests/test_custom_timer.py::test_custom_timer"],
+            TestOutcome::Passed
+        );
+        assert!(warm.report.traces.iter().any(|trace| {
+            trace.nodeid == "tests/test_custom_timer.py::test_custom_timer"
+                && trace
+                    .taint_reasons
+                    .iter()
+                    .any(|reason| reason.starts_with("dynamic:reflect_line:"))
+        }));
+    }
 
-    write_text(&app, "def handle(value: str):\n    return value\n");
+    write_text(&app, "def handle(value: bytes):\n    return value\n");
     let changed = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("run after changing only the annotation");
