@@ -12,8 +12,8 @@ and Python environment.
 · [Resolved annotation tracking](https://github.com/dariuszpanas/pyrn/pull/241)
 
 The workstation comparisons use WSL 2 and native Windows. Hosted runs use Ubuntu 24.04.
-The latest workstation comparison covers all five suites with 16 physical cores.
-[Unreleased workstation comparison](#unreleased-workstation-comparison)
+The native Windows comparison covers all five suites with 16 physical cores.
+[Unreleased native Windows comparison](#verify-cas-on-native-windows)
 
 ## django-ray on 16 physical cores
 
@@ -1168,6 +1168,55 @@ Pydantic's first cold pyrn invocation in each block took longer than the second.
 FastAPI reference also varied between blocks. Both builds reused 28 of 494 Flask cases
 with a prestarted daemon. Main took 1.20 s with an empty result cache and 0.93 s on repeat.
 The updated build took 1.20 s and 0.92 s respectively.
+
+### Verify CAS on native Windows
+
+!!! note "Unreleased comparison"
+    The pyrn build uses the source tree merged at `9834c8b`.
+    [Source revision](https://github.com/dariuszpanas/pyrn/tree/9834c8b5c353a0978224f7db5eb82f22cfdde502)
+    · [Unreleased changes](changelog.md#unreleased)
+
+Each invocation ran alone with 16 workers on 16 physical cores of the same Ryzen 9 5950X.
+The comparisons used CPython 3.12.15, pytest-xdist 3.8.0, and Verify strict with symbol tracing.
+Each pyrn cold sample started with an empty result cache. Its warm sample reused that
+directory. Every case ID and outcome matched the corresponding fresh pytest-xdist run,
+including skips and expected failures. Pyrn reported zero worker restarts. The times include
+writing the outcome receipts.
+
+| Suite | Matched cases | pytest-xdist | Pyrn cold | Pyrn warm | Warm passing cases reused |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Flask](#flask-with-prefix-scoped-result-reuse) | 494 | 4.23 s | 2.70 s | 2.16 s | 207 |
+| [Rich](#rich-with-guarded-checkout-paths-on-native-windows) | 1,007 | 6.40 s | 4.49 s | 2.49 s | 669 |
+| [Pydantic](#pydantic-with-verified-metaclass-type-evaluation-on-native-windows) | 12,844 | 30.05 s | 17.95 s | 14.15 s | 1,252 |
+| [FastAPI](#fastapi-with-verified-annotation-lookups-on-native-windows) | 5,222 | 42.01 s | 30.01 s | 29.56 s | 2,001 |
+| [django-ray](#django-ray-conditional-completion-and-shared-traces) | 12,673 | 91.34 s | 69.17 s | 64.10 s | 2,320 |
+
+These are individual serial comparisons. Repeated FastAPI runs on the same build can reuse
+different families depending on which signature calls each worker encounters during
+collection. [FastAPI repeatability investigation](https://github.com/dariuszpanas/pyrn/issues/317)
+
+The django-ray run used the full default lane at `5d25a05`, including tooling, with pytest
+9.2.0, Django 6.1.3, Ray 2.61.0, and kubectl 1.34.3. All three invocations recorded 12,609
+passes and 64 skips. The conditional session hooks let pyrn seed the warm cache on this
+selection. [Workload revision](https://github.com/dariuszpanas/django-ray/tree/5d25a05beb10dd65812025afeb5b2fe8941d8ae5)
+
+An initial xdist run at django-ray `d0719b0` with the workstation's default temporary root
+failed ten Ray Data manifest tests when creating deeply nested temporary files. The matched
+comparison used a short temporary root and cleared inherited Git configuration overrides
+from the benchmark subprocesses for both runners. [Windows temporary paths](troubleshooting.md#windows-max_path-260-character-errors)
+
+### Django-ray dependency edit on native Windows
+
+The edited control started from the warm native Windows state above. Changing
+`EXPECTED_MIGRATION_LEAF` in `scripts/verify_wheel.py` made the previously cached
+`test_release_boundary_tracks_latest_schema_migration` rerun and fail.
+`test_expired_is_a_terminal_workflow_summary_state` remained cached, and pyrn retained
+920 of the original 924 cached families. [Edited dependency](https://github.com/dariuszpanas/django-ray/blob/5d25a05beb10dd65812025afeb5b2fe8941d8ae5/scripts/verify_wheel.py#L161-L164)
+
+The edited samples matched all 12,673 outcomes with 16 workers, including two expected
+release-boundary failures and a Windows filesystem race that occurred in both runners.
+Pyrn took 61.11 s with zero worker restarts and pytest-xdist took 89.15 s.
+[Django-ray filesystem race](https://github.com/dariuszpanas/django-ray/issues/878)
 
 ## Performance trade-offs
 
