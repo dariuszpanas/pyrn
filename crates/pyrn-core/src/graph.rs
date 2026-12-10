@@ -3697,10 +3697,37 @@ impl DependencyGraph {
         {
             has_dynamic_traces = true;
             file_durations_ms = dyn_idx.file_durations_ms.clone();
-            for (test_file, agg) in &dyn_idx.by_test_file {
-                if !py_files.contains_key(test_file) {
-                    continue;
-                }
+            // A test file only contributes to its own forward edges. Give each task
+            // the existing edges for that file, then merge the reverse lookups below.
+            let inputs: Vec<_> = dyn_idx
+                .by_test_file
+                .iter()
+                .filter(|(test_file, _)| py_files.contains_key(*test_file))
+                .map(|(test_file, agg)| {
+                    let (file, edges) = match forward_deps.remove_entry(test_file) {
+                        Some((file, edges)) => (file, Some(edges)),
+                        None => (test_file.clone(), None),
+                    };
+                    (file, agg, edges)
+                })
+                .collect();
+            let build_overlay = |(test_file, agg, existing): (
+                String,
+                &AggregatedDynamicDeps,
+                Option<BTreeMap<String, EdgeDetail>>,
+            )| {
+                let had_edges = existing.is_some();
+                let mut edges = existing.unwrap_or_default();
+                let mut file_refs = BTreeSet::new();
+                let mut watched_dirs = BTreeSet::new();
+                let mut add_dynamic_edge = |to: &str, kind: EdgeKind, filter: SymbolFilter| {
+                    if test_file.as_str() != to {
+                        edges
+                            .entry(to.to_owned())
+                            .or_default()
+                            .record(kind, filter, None);
+                    }
+                };
                 // Group observed `rel_path::qualname` symbols by target file when available
                 let mut syms_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
                 for sym_entry in &agg.executed_symbols {
@@ -3718,10 +3745,7 @@ impl DependencyGraph {
                 for py_dep in &agg.executed_py_files {
                     let norm_py = normalize_rel_path(py_dep);
                     if !norm_py.is_empty() {
-                        dynamic_file_refs
-                            .entry(norm_py.clone())
-                            .or_default()
-                            .insert(test_file.clone());
+                        file_refs.insert(norm_py.clone());
                     }
                     if let Some(target_parsed) = py_files.get(&norm_py) {
                         let filter = match syms_by_file.get(&norm_py) {
@@ -3745,44 +3769,24 @@ impl DependencyGraph {
                             }
                             _ => SymbolFilter::All,
                         };
-                        add_edge(
-                            &mut forward_deps,
-                            test_file,
-                            &norm_py,
-                            EdgeKind::DynamicTracePy,
-                            filter,
-                            None,
-                        );
+                        add_dynamic_edge(&norm_py, EdgeKind::DynamicTracePy, filter);
                     } else if raw_hashes.contains_key(&norm_py) {
                         // Compiled templates (e.g. Jinja2/Mako `.html` code objects whose
                         // `co_filename` resolves to an indexed non-Python asset) appear in
                         // PEP 669 `executed_py_files`; wire them into TIA and CAS closures.
-                        add_edge(
-                            &mut forward_deps,
-                            test_file,
-                            &norm_py,
-                            EdgeKind::DynamicTraceAsset,
-                            SymbolFilter::All,
-                            None,
-                        );
+                        add_dynamic_edge(&norm_py, EdgeKind::DynamicTraceAsset, SymbolFilter::All);
                     }
                 }
                 for asset_dep in &agg.read_assets {
                     let norm_asset = normalize_rel_path(asset_dep);
                     if !norm_asset.is_empty() {
-                        dynamic_file_refs
-                            .entry(norm_asset.clone())
-                            .or_default()
-                            .insert(test_file.clone());
+                        file_refs.insert(norm_asset.clone());
                     }
                     if raw_hashes.contains_key(&norm_asset) {
-                        add_edge(
-                            &mut forward_deps,
-                            test_file,
+                        add_dynamic_edge(
                             &norm_asset,
                             EdgeKind::DynamicTraceAsset,
                             SymbolFilter::All,
-                            None,
                         );
                     }
                 }
@@ -3791,43 +3795,50 @@ impl DependencyGraph {
                     if norm_dir.is_empty() {
                         continue;
                     }
+                    watched_dirs.insert(norm_dir.clone());
                     if norm_dir == "." {
-                        dir_watchers
-                            .entry(".".to_owned())
-                            .or_default()
-                            .insert(test_file.clone());
                         for &path in &sorted_paths {
                             if !path.contains('/') {
-                                add_edge(
-                                    &mut forward_deps,
-                                    test_file,
+                                add_dynamic_edge(
                                     path,
                                     EdgeKind::DynamicTraceAsset,
                                     SymbolFilter::All,
-                                    None,
                                 );
                             }
                         }
                         continue;
                     }
-                    dir_watchers
-                        .entry(norm_dir.clone())
-                        .or_default()
-                        .insert(test_file.clone());
                     let prefix = format!("{norm_dir}/");
                     for &path in sorted_paths
                         .range(prefix.as_str()..)
                         .take_while(|p| p.starts_with(prefix.as_str()))
                     {
-                        add_edge(
-                            &mut forward_deps,
-                            test_file,
-                            path,
-                            EdgeKind::DynamicTraceAsset,
-                            SymbolFilter::All,
-                            None,
-                        );
+                        add_dynamic_edge(path, EdgeKind::DynamicTraceAsset, SymbolFilter::All);
                     }
+                }
+                (
+                    test_file,
+                    (had_edges || !edges.is_empty()).then_some(edges),
+                    file_refs,
+                    watched_dirs,
+                )
+            };
+            let overlays: Vec<_> = inputs.into_par_iter().map(build_overlay).collect();
+            for (test_file, edges, file_refs, watched_dirs) in overlays {
+                for path in file_refs {
+                    dynamic_file_refs
+                        .entry(path)
+                        .or_default()
+                        .insert(test_file.clone());
+                }
+                for path in watched_dirs {
+                    dir_watchers
+                        .entry(path)
+                        .or_default()
+                        .insert(test_file.clone());
+                }
+                if let Some(edges) = edges {
+                    forward_deps.insert(test_file, edges);
                 }
             }
         }
