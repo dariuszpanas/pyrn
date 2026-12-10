@@ -41,8 +41,8 @@ use crate::scheduler::{
 };
 use crate::supervisor::{
     ENV_REMOVE_SENTINEL, LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports,
-    empty_report, execute_on_pool, finalize_worker_sessions, find_daemon_root_seed_anchor,
-    spawn_worker, spawn_worker_pool, spawn_worker_with_generation,
+    empty_report, execute_on_pool_with_session_finalization, finalize_worker_sessions,
+    find_daemon_root_seed_anchor, spawn_worker, spawn_worker_pool, spawn_worker_with_generation,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
@@ -2296,28 +2296,28 @@ async fn execute_daemon_run_locked(
         w.restarts = 0;
     }
     let taken_pool: Vec<LiveWorker> = std::mem::take(&mut rt.pool);
-    let (mut report, mut surviving) = Box::pin(execute_on_pool(
-        taken_pool,
-        queue,
-        &rt.spawn_spec,
-        &rt.worker_listener,
-        &run_cfg,
-        &changed_tests,
-        "warm-daemon",
-        &rt.budget.limiting_factor,
-        discovery_ms,
-        pool_ready_ms,
-        t_run,
-        cov_shard_dir.as_deref(),
-    ))
-    .await?;
+    let (mut report, mut surviving, finalized_sessions) =
+        Box::pin(execute_on_pool_with_session_finalization(
+            taken_pool,
+            queue,
+            &rt.spawn_spec,
+            &rt.worker_listener,
+            &run_cfg,
+            &changed_tests,
+            "warm-daemon",
+            &rt.budget.limiting_factor,
+            discovery_ms,
+            pool_ready_ms,
+            t_run,
+            cov_shard_dir.as_deref(),
+        ))
+        .await?;
 
     rt.pool_has_executed_runs = true;
 
     // Custom completion validation must run before the client sees success. Such
     // sessions cannot stay warm; once the reply flushes, the daemon pre-warms a
     // fresh replacement pool using the active `spawn_spec` and `base_lanes`.
-    let finalized_sessions = report.session_finalization_required == Some(true);
     if finalized_sessions {
         finalize_worker_sessions(std::mem::take(&mut surviving), &mut report, &run_cfg).await;
         rt.pool_has_executed_runs = false;

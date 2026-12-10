@@ -679,6 +679,40 @@ Removing the plugin allowed result reuse in this comparison. The reuse profile s
 3.6 s on trace loading and cache persistence per warm run and had higher warm elapsed times.
 [Inline-snapshot investigation](https://github.com/dariuszpanas/pyrn/issues/271)
 
+### FastAPI with verified inline-snapshot disable on native Windows
+
+!!! note "Unreleased comparison"
+    Both pyrn builds use source after the 0.5.0 release.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Inline-snapshot completion](https://github.com/dariuszpanas/pyrn/issues/271)
+
+FastAPI `0124309e` ran on native Windows with CPython 3.12.15, pytest 9.1.1,
+inline-snapshot 0.37.0, Rich 14.3.2, and Trio 0.32.0. Both builds used
+`--no-logfire --inline-snapshot=disable`, Verify strict caching, and symbol tracing.
+Grouped pytest-xdist 3.8.0 took 31.17 s with the same pytest flags.
+
+Each pyrn build ran one serial cold/warm pair on 16 physical cores. All four samples
+used 16 workers, matched all 5,222 xdist outcomes, and had zero worker restarts.
+The timed reruns started after the Windows loopback TCP `TIME_WAIT` count returned near
+idle. Two background desktop processes together averaged about two logical CPUs during the
+explicit-disable batch. An earlier warm attempt recorded 27 worker restarts and telemetry
+subprocess timeouts.
+[Native Windows worker exits](https://github.com/dariuszpanas/pyrn/issues/259)
+
+| pyrn build | Cold elapsed | Warm elapsed | Warm passing cases reused |
+| --- | ---: | ---: | ---: |
+| Main `613ca8e` | 27.48 s | 25.55 s | 0 |
+| Verified inline-snapshot disable | 29.83 s | 29.71 s | 415 |
+
+The candidate reused 212 test families. Warm elapsed increased by 4.15 s. The warm
+cache-store phase grew from 0.001 s to 2.322 s, and dependency graph construction grew
+from 0.119 s to 0.677 s. [FastAPI warm cache overhead](https://github.com/dariuszpanas/pyrn/issues/295)
+
+With `--inline-snapshot=report`, the candidate took 31.94 s cold and 27.56 s warm.
+Both runs matched the same inventory and required full execution, with zero warm hits.
+Inline-snapshot rejects active report mode under xdist, so these pyrn runs used the
+grouped explicit-disable reference to check outcomes.
+
 ### FastAPI parallel trace snapshots
 
 !!! note "Unreleased"

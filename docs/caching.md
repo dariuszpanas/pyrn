@@ -17,8 +17,19 @@ environment inputs. Each role (`agent` or `verify`) has independent passing resu
 | `full` | Uses the same raw-byte closure rules as `transitive`. | Selects the full suite within configured test targets and pytest selectors. |
 
 All tiers require passing, untainted results and a fingerprinted Python runtime. Dynamic plugin
-registration and required session completion prevent seeding. When a worker detects either
-condition, the runner also reruns the selection with its provisional cache exclusions removed.
+registration and completion hooks that need the selected test bodies to run prevent seeding.
+When a worker detects either condition, the runner also reruns the selection with its provisional
+cache exclusions removed.
+
+!!! note "Unreleased"
+    Verify on CPython 3.12 can reuse results with inline-snapshot 0.37.0 and an explicit
+    `--inline-snapshot=disable`. It checks the live reporting hook, inactive state,
+    pytest input capture, and pending session cleanup. The check covers stock assertion rewriting
+    and the verified idle waits in Trio and CPython's thread pool. Started worker sessions still
+    run the completion and cleanup hooks before returning, including in daemon mode.
+
+    Active reporting, implicit CI diagnostics, changed hooks, and unchecked cleanup can require
+    the full selection to execute. [Issue #271](https://github.com/dariuszpanas/pyrn/issues/271)
 
 !!! note "Unreleased"
     With the fix on `main`, a test can temporarily unregister and restore pytest's stock logging

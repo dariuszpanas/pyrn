@@ -60,6 +60,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - Recover Verify cache reuse on CPython 3.12 for module-level sets and tuples of types that
   are verified at membership or instance checks. Imported type changes invalidate the result.
   [Issue #276](https://github.com/dariuszpanas/pyrn/issues/276)
+- Allow Verify cache reuse with verified, explicitly disabled inline-snapshot 0.37.0 on
+  CPython 3.12. Worker sessions still finish reporting and cleanup before returning.
+  [Issue #271](https://github.com/dariuszpanas/pyrn/issues/271)
 
 ## [0.5.0] - 2026-12-08
 
