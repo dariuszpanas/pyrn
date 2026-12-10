@@ -26962,7 +26962,7 @@ fn resolve_via_existing_ancestor(path: &Path) -> PathBuf {
     lexically_normalize_path(&base)
 }
 
-fn normalize_excluded_repo_rel_paths(
+pub(crate) fn normalize_excluded_repo_rel_paths(
     root_canon: &Path,
     excluded_outputs: &[PathBuf],
 ) -> Vec<String> {
@@ -27000,7 +27000,7 @@ fn normalize_excluded_repo_rel_paths(
     out
 }
 
-fn is_excluded_report_output(rel: &str, excluded_rels: &[String]) -> bool {
+pub(crate) fn is_excluded_report_output(rel: &str, excluded_rels: &[String]) -> bool {
     if excluded_rels.is_empty() {
         return false;
     }
@@ -27035,6 +27035,28 @@ pub fn scan_repo_fingerprint_excluding(
     config: &PyrnConfig,
     excluded_outputs: &[PathBuf],
 ) -> RepoFingerprint {
+    scan_repo_fingerprint_impl(project_root, config, excluded_outputs, false)
+}
+
+/// A live daemon can retain a module imported between two byte-identical checkouts.
+/// Include file versions so a save and restore still invalidates resident imports.
+pub(crate) fn scan_daemon_repo_fingerprint(
+    project_root: &Path,
+    config: &PyrnConfig,
+    excluded_outputs: &[PathBuf],
+) -> RepoFingerprint {
+    scan_repo_fingerprint_impl(project_root, config, excluded_outputs, true)
+}
+
+fn scan_repo_fingerprint_impl(
+    project_root: &Path,
+    config: &PyrnConfig,
+    excluded_outputs: &[PathBuf],
+    include_file_versions: bool,
+) -> RepoFingerprint {
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+
     let root_canon = clean_canonical_path(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
@@ -27052,6 +27074,8 @@ pub fn scan_repo_fingerprint_excluding(
         is_symlink: bool,
         size: u64,
         mtime_ns: u128,
+        #[cfg(windows)]
+        creation_time: u64,
         #[cfg(unix)]
         dev: u64,
         #[cfg(unix)]
@@ -27179,6 +27203,8 @@ pub fn scan_repo_fingerprint_excluding(
                     is_symlink: true,
                     size,
                     mtime_ns,
+                    #[cfg(windows)]
+                    creation_time: meta.creation_time(),
                     #[cfg(unix)]
                     dev,
                     #[cfg(unix)]
@@ -27228,6 +27254,8 @@ pub fn scan_repo_fingerprint_excluding(
                 is_symlink: false,
                 size,
                 mtime_ns,
+                #[cfg(windows)]
+                creation_time: meta.creation_time(),
                 #[cfg(unix)]
                 dev,
                 #[cfg(unix)]
@@ -27356,9 +27384,24 @@ pub fn scan_repo_fingerprint_excluding(
     let mut core_entries: Vec<(String, [u8; 32])> = Vec::new();
     let mut test_files = BTreeMap::new();
     for (ent, maybe_hash) in entries.into_iter().zip(resolved_hashes) {
-        let Some(content_hash) = maybe_hash else {
+        let Some(mut content_hash) = maybe_hash else {
             continue;
         };
+        if include_file_versions {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"pyrn.daemon-file-version.v1\0");
+            hash.update(&content_hash);
+            hash.update(&ent.mtime_ns.to_le_bytes());
+            #[cfg(windows)]
+            hash.update(&ent.creation_time.to_le_bytes());
+            #[cfg(unix)]
+            {
+                hash.update(&ent.ctime_ns.to_le_bytes());
+                hash.update(&ent.dev.to_le_bytes());
+                hash.update(&ent.ino.to_le_bytes());
+            }
+            content_hash = *hash.finalize().as_bytes();
+        }
         if ent.is_test_case_file {
             test_files.insert(
                 ent.rel,

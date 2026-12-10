@@ -107,6 +107,22 @@ impl InMemoryTree {
     /// and load relevant source/test/config/asset files in parallel.
     #[cfg(feature = "fs")]
     pub fn load_from_fs(root: &std::path::Path) -> anyhow::Result<Self> {
+        Ok(Self::load_fs_tree(root, false)?.0)
+    }
+
+    /// Load the tree used for cache keys and record file versions around each read.
+    #[cfg(feature = "fs")]
+    pub fn load_from_fs_with_versions(
+        root: &std::path::Path,
+    ) -> anyhow::Result<(Self, FsTreeVersions)> {
+        Self::load_fs_tree(root, true)
+    }
+
+    #[cfg(feature = "fs")]
+    fn load_fs_tree(
+        root: &std::path::Path,
+        capture_versions: bool,
+    ) -> anyhow::Result<(Self, FsTreeVersions)> {
         use anyhow::Context;
         use ignore::WalkBuilder;
         use rayon::prelude::*;
@@ -135,8 +151,8 @@ impl InMemoryTree {
             .build();
 
         enum LoadedEntry {
-            Blob(String, Vec<u8>),
-            StreamedHash(String, String),
+            Blob(Vec<u8>),
+            StreamedHash(String),
         }
 
         for entry in walker.flatten() {
@@ -252,31 +268,44 @@ impl InMemoryTree {
             candidate_paths.push((tracked_rel, abs, stream_only));
         }
 
-        let loaded: Vec<LoadedEntry> = candidate_paths
+        let loaded: Vec<_> = candidate_paths
             .into_par_iter()
             .filter_map(|(rel, abs, stream_only)| {
-                if stream_only {
-                    let digest = blake3_domain_file_hex(DOMAIN_RAW_BLOB, &abs).ok()?;
-                    Some(LoadedEntry::StreamedHash(rel, digest))
+                let before = capture_versions
+                    .then(|| FsFileVersion::read(&abs))
+                    .flatten();
+                let data = if stream_only {
+                    blake3_domain_file_hex(DOMAIN_RAW_BLOB, &abs)
+                        .ok()
+                        .map(LoadedEntry::StreamedHash)
                 } else {
-                    let bytes = std::fs::read(&abs).ok()?;
-                    Some(LoadedEntry::Blob(rel, bytes))
-                }
+                    std::fs::read(&abs).ok().map(LoadedEntry::Blob)
+                };
+                let version = before.filter(|before| {
+                    data.is_some() && FsFileVersion::read(&abs).as_ref() == Some(before)
+                });
+                (capture_versions || data.is_some()).then_some((rel, data, version))
             })
             .collect();
 
         let mut blobs = BTreeMap::new();
         let mut streamed_hashes = BTreeMap::new();
-        for item in loaded {
+        let mut versions = BTreeMap::new();
+        for (rel, item, version) in loaded {
+            if capture_versions {
+                versions.insert(rel.clone(), version);
+            }
             match item {
-                LoadedEntry::Blob(rel, bytes) => {
+                Some(LoadedEntry::Blob(bytes)) => {
                     blobs.insert(rel, bytes);
                 }
-                LoadedEntry::StreamedHash(rel, digest) => {
+                Some(LoadedEntry::StreamedHash(digest)) => {
                     streamed_hashes.insert(rel, digest);
                 }
+                None => {}
             }
         }
+
         let mut paths: Vec<String> = blobs
             .keys()
             .chain(streamed_hashes.keys())
@@ -284,10 +313,85 @@ impl InMemoryTree {
             .collect();
         paths.sort();
         paths.dedup();
-        Ok(Self {
-            paths,
-            blobs,
-            streamed_hashes,
+        Ok((
+            Self {
+                paths,
+                blobs,
+                streamed_hashes,
+            },
+            FsTreeVersions(versions),
+        ))
+    }
+}
+
+/// The indexed file versions observed while taking a filesystem tree snapshot.
+#[cfg(feature = "fs")]
+pub struct FsTreeVersions(BTreeMap<String, Option<FsFileVersion>>);
+
+#[cfg(feature = "fs")]
+impl FsTreeVersions {
+    /// Return a changed or unreadable indexed path, including paths added since the initial read.
+    /// Rewalk with the same indexing rules so new inputs and changes to ignore rules are visible.
+    /// Compare contents as well as versions to catch writes that preserve size and timestamps.
+    pub fn first_changed_path(
+        &self,
+        root: &std::path::Path,
+        before: &InMemoryTree,
+        ignore_output: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<Option<String>> {
+        let (after, versions) = InMemoryTree::load_from_fs_with_versions(root)?;
+        for (path, version) in &self.0 {
+            if (version.is_none()
+                || versions.0.get(path) != Some(version)
+                || before.get(path) != after.get(path)
+                || before.streamed_hashes.get(path) != after.streamed_hashes.get(path))
+                && !ignore_output(path)
+            {
+                return Ok(Some(path.clone()));
+            }
+        }
+        Ok(versions
+            .0
+            .keys()
+            .find(|path| !self.0.contains_key(*path) && !ignore_output(path))
+            .cloned())
+    }
+}
+
+#[cfg(feature = "fs")]
+#[derive(PartialEq, Eq)]
+struct FsFileVersion {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+#[cfg(feature = "fs")]
+impl FsFileVersion {
+    fn read(path: &std::path::Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(windows)]
+            creation_time: metadata.creation_time(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
     }
 }

@@ -18,7 +18,7 @@ use crate::discovery::{
     compute_migrations_hash, detect_pytest_supports_isolated_subdir_conftests,
     diff_changed_test_files, discover_test_files_with_config_root_and_cache,
     merge_explicit_allowlists, normalize_ignore_entries, resolve_effective_discovery_for_root,
-    resolve_targets, scan_repo_fingerprint_excluding, to_rel_posix,
+    resolve_targets, scan_daemon_repo_fingerprint, to_rel_posix,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
@@ -122,7 +122,7 @@ fn absolutize_runtime_path(path: &Path) -> PathBuf {
 /// `PYRN_CACHE_DIR` / `PYTHONPYCACHEPREFIX`) plus Hypothesis's runtime storage directory
 /// (`.hypothesis` and effective `HYPOTHESIS_STORAGE_DIRECTORY`, which Hypothesis writes to during
 /// normal test runs via `constants/`, `examples/`, `tmp/`, `unicode_data/`, and `patches/`) so
-/// `scan_repo_fingerprint_excluding` ignores them whenever they lie strictly inside the repository
+/// `scan_daemon_repo_fingerprint` ignores them whenever they lie strictly inside the repository
 /// (while `normalize_excluded_repo_rel_paths` guarantees the repository root itself is never
 /// excluded).
 fn collect_pyrn_runtime_excluded_paths(
@@ -1059,6 +1059,28 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         auth_token: worker_token,
     };
 
+    // Bind the file versions before workers can import from the worktree.
+    let initial_env_cov_file = env_fp::env_get(&active_env_normalized, "COVERAGE_FILE");
+    let initial_runtime_exclusions = collect_pyrn_runtime_excluded_paths(
+        cfg.cache_dir.as_deref(),
+        &cache,
+        &spawn_spec.sandbox_parent,
+        &active_env_normalized,
+    );
+    let initial_excluded_outputs = collect_configured_report_output_paths_with_env(
+        &cfg.project_root,
+        &pyrn_cfg,
+        config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        initial_env_addopts,
+        initial_env_cov_file,
+        &initial_runtime_exclusions,
+        &[],
+    );
+    let repo_fp: RepoFingerprint =
+        scan_daemon_repo_fingerprint(&cfg.project_root, &pyrn_cfg, &initial_excluded_outputs);
+    let excluded_report_outputs: BTreeSet<PathBuf> = initial_excluded_outputs.into_iter().collect();
+
     let t_boot = Instant::now();
     let (pool, active_initial_conftests) = if default_initial_conftests.is_empty() {
         (
@@ -1087,27 +1109,6 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
             }
         }
     };
-    let initial_env_addopts = env_fp::env_get(&active_env_normalized, "PYTEST_ADDOPTS");
-    let initial_env_cov_file = env_fp::env_get(&active_env_normalized, "COVERAGE_FILE");
-    let initial_runtime_exclusions = collect_pyrn_runtime_excluded_paths(
-        cfg.cache_dir.as_deref(),
-        &cache,
-        &spawn_spec.sandbox_parent,
-        &active_env_normalized,
-    );
-    let initial_excluded_outputs = collect_configured_report_output_paths_with_env(
-        &cfg.project_root,
-        &pyrn_cfg,
-        config_file.as_deref(),
-        &cfg.extra_pytest_args,
-        initial_env_addopts,
-        initial_env_cov_file,
-        &initial_runtime_exclusions,
-        &[],
-    );
-    let repo_fp: RepoFingerprint =
-        scan_repo_fingerprint_excluding(&cfg.project_root, &pyrn_cfg, &initial_excluded_outputs);
-    let excluded_report_outputs: BTreeSet<PathBuf> = initial_excluded_outputs.into_iter().collect();
     let history = TimingHistory::load(&cache.timings_path);
 
     let rpc_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1787,7 +1788,7 @@ async fn execute_daemon_run_locked(
     rt.excluded_report_outputs.extend(configured_outputs);
     let excluded_outputs: Vec<PathBuf> = rt.excluded_report_outputs.iter().cloned().collect();
     let new_fp =
-        scan_repo_fingerprint_excluding(&rt.cfg.project_root, &rt.pyrn_cfg, &excluded_outputs);
+        scan_daemon_repo_fingerprint(&rt.cfg.project_root, &rt.pyrn_cfg, &excluded_outputs);
 
     let new_runtime_env = compute_runtime_env_fingerprint(
         &rt.cfg.project_root,
@@ -2858,6 +2859,7 @@ async fn write_daemon_resp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::scan_repo_fingerprint_excluding;
 
     #[test]
     fn pr94_in_repo_cache_dir_and_runtime_env_paths_are_excluded_without_excluding_repo_root() {

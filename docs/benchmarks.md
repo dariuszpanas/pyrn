@@ -1143,6 +1143,32 @@ after importing a native-metaclass class. A real forward reference still trigger
 reflective fallback in that control. The dependency-edit regression checks both the
 direct and forwarded evaluator calls.
 
+### Input stability checks on native Windows
+
+!!! note "Unreleased comparison"
+    The updated build checks indexed inputs before publishing cache results and traces, and
+    invalidates bytecode and daemon imports after observed file version changes.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Concurrent dependency edit](https://github.com/dariuszpanas/pyrn/issues/315)
+
+The Verify strict comparisons used CPython 3.12.15 and 16 active workers on 16 physical
+cores. Every run matched a fresh pytest-xdist 3.8.0 reference, and no pyrn worker restarted.
+The main build was `b32794a`. Flask, Rich, and Pydantic ran two pairs per build in opposite
+build order. FastAPI used separate serial blocks with a loopback cooldown before each
+sample. Each cold invocation started with an empty result cache.
+
+| Suite | Cases | pytest-xdist | Main cold / warm | Updated cold / warm | Warm cases reused, main / updated |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flask | 494 | 4.07–4.10 s | 2.42–2.57 s / 2.07–2.09 s | 2.42–2.94 s / 2.12–2.17 s | 207 / 207 |
+| Rich | 1,007 | 6.45–6.83 s | 4.28–4.30 s / 2.25–2.27 s | 4.37–5.92 s / 2.29–2.38 s | 663–670 / 654–677 |
+| Pydantic | 12,844 | 31.22–35.10 s | 13.91–17.08 s / 13.92–14.19 s | 14.63–18.81 s / 14.13–14.21 s | 1,423–1,597 / 1,377–1,402 |
+| FastAPI | 5,222 | 31.20–42.01 s | 30.39 s / 28.93 s | 33.18 s / 28.69 s | 1,947 / 1,780 |
+
+Pydantic's first cold pyrn invocation in each block took longer than the second. The
+FastAPI reference also varied between blocks. Both builds reused 28 of 494 Flask cases
+with a prestarted daemon. Main took 1.20 s with an empty result cache and 0.93 s on repeat.
+The updated build took 1.20 s and 0.92 s respectively.
+
 ## Performance trade-offs
 
 Runtime fingerprinting and dependency tracing let Verify CAS reuse passing results when their
