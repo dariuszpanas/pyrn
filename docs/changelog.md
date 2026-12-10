@@ -27,6 +27,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   of each case retain their order. [Issue #288](https://github.com/dariuszpanas/pyrn/issues/288)
 - Select the retained Verify trace records before copying them and copy large snapshots in parallel.
   [Issue #290](https://github.com/dariuszpanas/pyrn/issues/290)
+- Apply dynamic trace edges in parallel by test file and merge their directory watchers and
+  dependency references into the graph. [Issue #295](https://github.com/dariuszpanas/pyrn/issues/295)
 
 ### Fixed
 

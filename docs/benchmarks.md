@@ -440,6 +440,7 @@ used CPython 3.12.16. django-ray and Rich used pytest 9.2.0. The other suites us
 - FastAPI used `--no-logfire -p no:inline_snapshot`, with grouped xdist scheduling. The row
   uses first-warm samples. [FastAPI trace snapshot profile](#fastapi-parallel-trace-snapshots)
   · [Later native Windows timer comparison](#fastapi-signature-reuse-with-pytest-timeout-on-native-windows)
+  · [Parallel dynamic edges](#fastapi-parallel-dynamic-edge-assembly-on-native-windows)
 - The unmodified Rich checkout reproduced four order-dependent failures after a test mutated
   `box.ASCII`. Both runners used the documented fixture-local copy in a scratch checkout.
   [Rich workload patch](https://github.com/dariuszpanas/pyrn/blob/fc82d0a4d888294ba6a1a853fcda5c7cf6adc450/scripts/benchmark-rich-isolation.patch)
@@ -741,6 +742,34 @@ The updated build reused 306 test families. A diagnostic pair using the baseline
 with `--timeout=0` reused 821 passing cases in 30.04 s warm. The timer-enabled
 run recovered similar reuse, with warm elapsed close to the timed baseline.
 [Timer control](https://github.com/dariuszpanas/pyrn/issues/297)
+
+### FastAPI parallel dynamic edge assembly on native Windows
+
+!!! note "Unreleased comparison"
+    The updated build assembles each test file's dynamic edges in parallel.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Graph profiling](https://github.com/dariuszpanas/pyrn/issues/295)
+
+Both builds replayed the same 5,222-case trace snapshot from FastAPI `0124309e` with
+`pyrn plan --tier strict --changed fastapi/dependencies/utils.py --trace-in <snapshot>`.
+The build order alternated across six measured runs per build on 16 physical cores.
+Every replay selected the same 2,829 test nodes and reported identical impact decisions.
+The graph timer starts after Python parsing and hashing.
+
+| pyrn build | Median graph build | Median plan elapsed |
+| --- | ---: | ---: |
+| Main `35ec5a8` | 733 ms | 1,843 ms |
+| Parallel dynamic edge assembly | 504 ms | 1,570 ms |
+
+Each build also ran one fresh cold/warm pair with the [same FastAPI and pytest profile](#fastapi-signature-reuse-with-pytest-timeout-on-native-windows).
+All four samples ran serially with 16 active workers on 16 physical cores, matched
+all 5,222 grouped pytest-xdist outcomes, and had zero restarts. The Windows loopback
+connections returned near idle before each invocation.
+
+| pyrn build | Cold elapsed | Warm elapsed | Warm graph build | Warm cache store | Warm passing cases reused |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Main `35ec5a8` | 30.04 s | 30.44 s | 761 ms | 2.578 s | 797 |
+| Parallel dynamic edge assembly | 29.90 s | 29.46 s | 474 ms | 2.020 s | 809 |
 
 ### FastAPI parallel trace snapshots
 

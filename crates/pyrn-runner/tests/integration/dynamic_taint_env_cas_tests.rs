@@ -2097,6 +2097,14 @@ async fn symbol_trace_granularity_prunes_unused_functions_while_invalidating_con
         &repo.join("tests/test_rates.py"),
         "from plugins import loader\ndef test_total_rate():\n    assert loader.MOD.compute_base(5) + loader.MOD.FLAT_FEE == 15\n",
     );
+    write_text(
+        &repo.join("tests/test_quote.py"),
+        "from plugins import loader\ndef test_quote():\n    assert loader.MOD.compute_base(3) + loader.MOD.FLAT_FEE == 11\n",
+    );
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert 2 + 2 == 4\n",
+    );
 
     let make_opts = || UnifiedRunOptions {
         run: RunConfig {
@@ -2119,7 +2127,7 @@ async fn symbol_trace_granularity_prunes_unused_functions_while_invalidating_con
     // Run 1: executes and seeds CAS with symbol-level `DynamicTracePy` closure.
     let out1 = execute_unified_run(&make_opts()).await.expect("run 1");
     assert_eq!(out1.report.exit_code, 0);
-    assert!(out1.cache_seeded >= 1);
+    assert_eq!(out1.cache_seeded, 3);
 
     // Run 2: edit uncalled `unused_helper()` -> CAS key stays valid (`TestOutcome::Cached`)!
     write_text(
@@ -2129,9 +2137,8 @@ async fn symbol_trace_granularity_prunes_unused_functions_while_invalidating_con
     let out2 = execute_unified_run(&make_opts()).await.expect("run 2");
     assert_eq!(out2.report.exit_code, 0);
     assert_eq!(
-        out2.report.results[0].outcome,
-        TestOutcome::Cached,
-        "editing uncalled function under --trace-symbols must still hit CAS"
+        out2.report.tests_cached, 3,
+        "editing an uncalled function must retain the passing results"
     );
 
     // Run 3: edit `FLAT_FEE = 99` (`SymbolKind::Constant`, never seen by PEP 669 `PY_START`) ->
@@ -2145,6 +2152,22 @@ async fn symbol_trace_granularity_prunes_unused_functions_while_invalidating_con
         out3.report.exit_code, 1,
         "editing SymbolKind::Constant on DynamicTracePy target must invalidate CAS and catch failure"
     );
+    assert_eq!(out3.report.failed, 2);
+    assert_eq!(out3.report.tests_cached, 1);
+
+    write_text(
+        &repo.join("plugins/rates.py"),
+        "FLAT_FEE = 5\n\ndef compute_base(x):\n    return x * 3\n\ndef unused_helper():\n    return 9999\n",
+    );
+    let changed = execute_unified_run(&make_opts())
+        .await
+        .expect("run after editing the symbol shared by both files");
+    assert_eq!(changed.report.failed, 2);
+    assert_eq!(changed.report.tests_cached, 1);
+    assert!(changed.report.results.iter().any(|test| {
+        test.nodeid == "tests/test_independent.py::test_independent"
+            && test.outcome == TestOutcome::Cached
+    }));
 }
 
 #[tokio::test]
