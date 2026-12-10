@@ -224,6 +224,9 @@ pub struct ParsedPyFile {
     pub symbols: BTreeMap<String, SymbolDef>,
     /// Names referenced directly in module-level executable preamble statements.
     pub preamble_referenced_names: BTreeSet<String>,
+    /// Preamble dependencies used with a verified module-only initializer trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) initializer_preamble_referenced_names: Option<BTreeSet<String>>,
     /// Names referenced eagerly at module import time for taint reachability (excludes bodies of
     /// functions decorated strictly with proven lazy wrappers such as `@pytest.fixture`,
     /// `@pytest_asyncio.fixture`, `@pytest.mark.*`, or pure stdlib decorators, while retaining
@@ -267,9 +270,13 @@ pub struct ParsedPyFile {
     pub uses_django_tasks: bool,
     pub uses_source_introspection: bool,
     /// Namespace access whose runtime targets cannot be proved from a constant lookup.
-    /// Consumers must disable symbol pruning and cannot reuse passing cached results.
+    /// Retained for module-wide impact analysis and conservative cache eligibility.
     #[serde(default)]
     pub uses_unresolved_namespace: bool,
+    /// Owners of unresolved namespace accesses when every site is in a deferred body.
+    /// An empty set provides no scope proof for a reflective module.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) namespace_scoped_symbols: BTreeSet<String>,
     /// True when the file may execute other files dynamically (subprocess, runpy, exec, etc.),
     /// keeping `RepoAssetLiteral`/`RepoAssetDirPrefix` edges transitively expanded.
     #[serde(default)]
@@ -489,6 +496,10 @@ impl ParsedPyFile {
         if self.uses_unresolved_namespace {
             return self.symbols.keys().cloned().collect();
         }
+        self.lexical_symbol_deps(seed_names)
+    }
+
+    pub(crate) fn lexical_symbol_deps(&self, seed_names: &BTreeSet<String>) -> BTreeSet<String> {
         let mut visited = BTreeSet::new();
         let mut queue = VecDeque::new();
         for name in seed_names {
@@ -860,12 +871,19 @@ pub(crate) fn parse_python_file_with_registry_scan(
     for stmt in &suite {
         collect_stmt_bound_names_shallow(stmt, &mut module_bound_names);
     }
-    let (
+    let SymbolTable {
         module_preamble_hash,
         mut symbols,
         preamble_referenced_names,
         eager_taint_referenced_names,
-    ) = extract_symbol_table(&suite, source, &provenance, &nested_rebindings);
+        initializer_preamble_referenced_names,
+    } = extract_symbol_table(
+        &suite,
+        source,
+        &provenance,
+        &nested_rebindings,
+        rel_path.rsplit('/').next() == Some("__init__.py"),
+    );
     let pure_surface = compute_pure_static_surface(&suite, config);
 
     let verified_builtins_aliases = collect_verified_whole_module_aliases(
@@ -947,6 +965,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         symbol_content_asset_io: BTreeSet::new(),
         symbol_audited_asset_io: BTreeSet::new(),
         symbol_existence_asset_io: BTreeSet::new(),
+        symbol_unresolved_namespace: BTreeSet::new(),
         current_class_is_eager: true,
         plain_top_classes: BTreeSet::new(),
         top_level_bound_names: BTreeSet::new(),
@@ -1286,6 +1305,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         content_io: ctx.uses_unresolvable_asset_io,
         audited_io: ctx.uses_unresolvable_audited_asset_io,
         existence_io: ctx.uses_unresolvable_existence_asset_io,
+        unresolved_namespace: ctx.uses_unresolved_namespace,
     }
     .to_mask();
     let mut module_dynamic_import =
@@ -1315,6 +1335,23 @@ pub(crate) fn parse_python_file_with_registry_scan(
         &mut module_existence_asset_io,
         &mut ctx.symbol_existence_asset_io,
     );
+    let mut module_unresolved_namespace =
+        ctx.uses_unresolved_namespace || ctx.non_lazy_fn_dynamic_flags.unresolved_namespace;
+    promote_eager_dynamic(
+        &mut module_unresolved_namespace,
+        &mut ctx.symbol_unresolved_namespace,
+    );
+    let uses_unresolved_namespace =
+        module_unresolved_namespace || ctx.any_dynamic_flags.unresolved_namespace;
+    let namespace_scoped_symbols = if module_unresolved_namespace {
+        BTreeSet::new()
+    } else {
+        ctx.symbol_unresolved_namespace
+            .iter()
+            .filter_map(|qual| qual.split('.').next())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
     let uses_dynamic_file_exec = module_dynamic_file_exec || ctx.any_dynamic_flags.dyn_exec;
     let uses_unresolvable_dynamic_import =
         module_dynamic_import || ctx.any_dynamic_flags.dyn_import;
@@ -1344,6 +1381,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         module_preamble_hash,
         symbols,
         preamble_referenced_names,
+        initializer_preamble_referenced_names,
         eager_taint_referenced_names,
         parse_fallback: false,
         imports: ctx.imports,
@@ -1367,7 +1405,8 @@ pub(crate) fn parse_python_file_with_registry_scan(
         uses_django_settings: ctx.uses_django_settings,
         uses_django_tasks: ctx.uses_django_tasks,
         uses_source_introspection: ctx.uses_source_introspection,
-        uses_unresolved_namespace: ctx.uses_unresolved_namespace,
+        uses_unresolved_namespace,
+        namespace_scoped_symbols,
         uses_dynamic_file_exec,
         uses_unresolvable_asset_io,
         uses_unresolvable_content_asset_io,
@@ -1793,20 +1832,25 @@ fn collect_class_taint_and_eager_refs(
     }
 }
 
+struct SymbolTable {
+    module_preamble_hash: String,
+    symbols: BTreeMap<String, SymbolDef>,
+    preamble_referenced_names: BTreeSet<String>,
+    eager_taint_referenced_names: BTreeSet<String>,
+    initializer_preamble_referenced_names: Option<BTreeSet<String>>,
+}
+
 fn extract_symbol_table(
     suite: &[Stmt],
     source: &str,
     provenance: &TopLevelProvenance,
     nested_rebindings: &BTreeSet<String>,
-) -> (
-    String,
-    BTreeMap<String, SymbolDef>,
-    BTreeSet<String>,
-    BTreeSet<String>,
-) {
+    is_initializer: bool,
+) -> SymbolTable {
     let mut symbols: BTreeMap<String, SymbolDef> = BTreeMap::new();
     let mut preamble_indices = BTreeSet::new();
     let mut preamble_refs = BTreeSet::new();
+    let mut initializer_body_refs = BTreeSet::new();
     let mut eager_taint_refs = BTreeSet::new();
     let mut same_file_plain_classes = BTreeSet::new();
     let mut preceding_bindings: BTreeMap<String, BoundSymbolValue> = BTreeMap::new();
@@ -1872,7 +1916,22 @@ fn extract_symbol_table(
                     &preceding_bindings,
                     nested_rebindings,
                 ) {
-                    preamble_refs.extend(refs.iter().cloned());
+                    // A verified initializer trace can distinguish an ordinary function's
+                    // eager header from its deferred body. Keep the broad references for
+                    // static selection and the regular module preamble hash.
+                    if is_initializer && f.decorator_list.is_empty() && f.type_params.is_none() {
+                        collect_func_header_eager_refs(
+                            &[],
+                            &f.parameters,
+                            f.returns.as_deref(),
+                            None,
+                            has_future_annotations,
+                            &mut preamble_refs,
+                        );
+                        initializer_body_refs.extend(refs.iter().cloned());
+                    } else {
+                        preamble_refs.extend(refs.iter().cloned());
+                    }
                     preamble_indices.insert(idx);
                 } else {
                     record_preceding(
@@ -2156,6 +2215,10 @@ fn extract_symbol_table(
         }
     }
 
+    let initializer_preamble_refs =
+        (!initializer_body_refs.is_subset(&preamble_refs)).then(|| preamble_refs.clone());
+    preamble_refs.extend(initializer_body_refs);
+
     // Import-time statements may invoke a helper whose body is otherwise a separate
     // symbol. Hash that closure as well: merely recording its name selects tests on
     // edits, but would still let the selected test reuse the old passing cache entry.
@@ -2188,7 +2251,13 @@ fn extract_symbol_table(
     }
     let preamble_hash = pre_hasher.finalize().to_hex().to_string();
 
-    (preamble_hash, symbols, preamble_refs, eager_taint_refs)
+    SymbolTable {
+        module_preamble_hash: preamble_hash,
+        symbols,
+        preamble_referenced_names: preamble_refs,
+        eager_taint_referenced_names: eager_taint_refs,
+        initializer_preamble_referenced_names: initializer_preamble_refs,
+    }
 }
 
 fn insert_or_merge_symbol(
@@ -6500,6 +6569,7 @@ fn fallback_parsed(
         module_preamble_hash: raw_hash.to_string(),
         symbols: BTreeMap::new(),
         preamble_referenced_names: BTreeSet::new(),
+        initializer_preamble_referenced_names: None,
         eager_taint_referenced_names: BTreeSet::new(),
         parse_fallback: true,
         imports,
@@ -6530,6 +6600,7 @@ fn fallback_parsed(
         uses_django_tasks: source.contains("django.tasks") || source.contains("task_backends"),
         uses_source_introspection: true,
         uses_unresolved_namespace: false,
+        namespace_scoped_symbols: BTreeSet::new(),
         uses_dynamic_file_exec: true,
         uses_unresolvable_asset_io: false,
         uses_unresolvable_content_asset_io: false,
@@ -6666,6 +6737,7 @@ struct DynamicSiteFlags {
     content_io: bool,
     audited_io: bool,
     existence_io: bool,
+    unresolved_namespace: bool,
 }
 
 impl DynamicSiteFlags {
@@ -6675,6 +6747,7 @@ impl DynamicSiteFlags {
         self.content_io |= other.content_io;
         self.audited_io |= other.audited_io;
         self.existence_io |= other.existence_io;
+        self.unresolved_namespace |= other.unresolved_namespace;
     }
 
     fn to_mask(self) -> u8 {
@@ -6965,6 +7038,7 @@ struct ExtractCtx<'a> {
     symbol_content_asset_io: BTreeSet<String>,
     symbol_audited_asset_io: BTreeSet<String>,
     symbol_existence_asset_io: BTreeSet<String>,
+    symbol_unresolved_namespace: BTreeSet<String>,
     current_class_is_eager: bool,
     plain_top_classes: BTreeSet<String>,
     top_level_bound_names: BTreeSet<String>,
@@ -8990,6 +9064,7 @@ impl ExtractCtx<'_> {
                         let saved_dyn_import = self.uses_unresolvable_dynamic_import;
                         let saved_dyn_reasons = self.dynamic_import_reasons.clone();
                         let saved_unresolved_ns = self.uses_unresolved_namespace;
+                        let saved_sym_unresolved_ns = self.symbol_unresolved_namespace.clone();
                         let saved_reflect_lines = self.symbol_reflect_lines.clone();
                         let saved_reflect_inc = self.symbol_reflect_lines_incomplete.clone();
                         let saved_gctx_lines = self.symbol_getattr_ctx_lines.clone();
@@ -9040,6 +9115,7 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_dynamic_import = saved_dyn_import;
                         self.dynamic_import_reasons = saved_dyn_reasons;
                         self.uses_unresolved_namespace = saved_unresolved_ns;
+                        self.symbol_unresolved_namespace = saved_sym_unresolved_ns;
                         self.symbol_reflect_lines = saved_reflect_lines;
                         self.symbol_reflect_lines_incomplete = saved_reflect_inc;
                         self.symbol_getattr_ctx_lines = saved_gctx_lines;
@@ -13878,6 +13954,7 @@ impl ExtractCtx<'_> {
             content_io: std::mem::take(&mut self.uses_unresolvable_asset_io),
             audited_io: std::mem::take(&mut self.uses_unresolvable_audited_asset_io),
             existence_io: std::mem::take(&mut self.uses_unresolvable_existence_asset_io),
+            unresolved_namespace: std::mem::take(&mut self.uses_unresolved_namespace),
         }
     }
 
@@ -13887,6 +13964,7 @@ impl ExtractCtx<'_> {
         self.uses_unresolvable_asset_io = saved.content_io;
         self.uses_unresolvable_audited_asset_io = saved.audited_io;
         self.uses_unresolvable_existence_asset_io = saved.existence_io;
+        self.uses_unresolved_namespace = saved.unresolved_namespace;
     }
 
     fn record_fn_dynamic_site_flags(
@@ -13896,14 +13974,16 @@ impl ExtractCtx<'_> {
         is_static_lazy: bool,
     ) {
         let bm = body.to_mask();
-        if bm == 0 {
+        if bm == 0 && !body.unresolved_namespace {
             return;
         }
         self.any_dynamic_flags.or_assign(body);
-        self.fn_dynamic_sites
-            .entry(qual.to_owned())
-            .and_modify(|m| *m |= bm)
-            .or_insert(bm);
+        if bm != 0 {
+            self.fn_dynamic_sites
+                .entry(qual.to_owned())
+                .and_modify(|m| *m |= bm)
+                .or_insert(bm);
+        }
         if is_static_lazy {
             if body.dyn_import {
                 self.symbol_dynamic_import.insert(qual.to_owned());
@@ -13919,6 +13999,9 @@ impl ExtractCtx<'_> {
             }
             if body.existence_io {
                 self.symbol_existence_asset_io.insert(qual.to_owned());
+            }
+            if body.unresolved_namespace {
+                self.symbol_unresolved_namespace.insert(qual.to_owned());
             }
         } else {
             self.non_lazy_fn_dynamic_flags.or_assign(body);

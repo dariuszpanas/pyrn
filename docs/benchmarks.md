@@ -455,6 +455,29 @@ source closure invalidated every warm hit after the edit to `rich/color.py`. In 
 probe, `test_blend_rgb` stayed cached. [Mutation evidence](https://github.com/dariuszpanas/pyrn/issues/219)
 · [Rich source-edit investigation](https://github.com/dariuszpanas/pyrn/issues/305)
 
+#### Rich source edits with verified initializer traces
+
+!!! note "Unreleased measurements"
+    The scoped build uses symbol traces to distinguish the package initializer's import-time
+    dependencies from lazy imports inside functions that did not run.
+    [Unreleased changes](changelog.md#unreleased) · [Issue #305](https://github.com/dariuszpanas/pyrn/issues/305)
+
+The same Rich checkout ran two order-reversed comparisons on native Windows and 16 physical
+cores. Each sample used 16 active workers with zero restarts. Each unchanged and edited control
+started from the same warmed cache for that build. The sole edit changed `blend_rgb`'s default
+`cross_fade` from `0.5` to `0.0`. Each control matched all 1,007 outcomes against pytest-xdist 3.8.0.
+[Main runtime revision](https://github.com/dariuszpanas/pyrn/tree/5affdda7c633775f1fe41f628bddaa5e312f38de)
+· [Pinned Rich source](https://github.com/Textualize/rich/blob/3a109ccdffe5b2d0e30684a304fbd388e99ce57b/rich/color.py#L580-L601)
+
+| Build | Cold | First warm | Cached families, unchanged | Cached families, edited | After edit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Main | 4.27–4.56 s | 2.22–3.95 s | 610–622 | 0 | 4.05–4.06 s |
+| Verified initializer scope | 4.27 s | 2.19–2.21 s | 608–621 | 36 | 4.01 s |
+
+Times are runner wall times. The scoped build kept `test_color_triplet.py::test_hex` cached
+in both edited controls. In every edited run, `test_color.py::test_blend_rgb` reran and failed
+as expected. [Initializer cache requirements](caching.md#reflective-namespaces-and-generic-declarations)
+
 ### Unreleased workstation comparison
 
 !!! note "Unreleased"

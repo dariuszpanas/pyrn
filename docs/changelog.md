@@ -9,6 +9,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- Preserve independent strict cache hits when verified symbol traces show a package initializer
+  ran only its preamble and all unresolved namespace access is deferred. Eager header dependencies
+  still invalidate affected tests. [Issue #305](https://github.com/dariuszpanas/pyrn/issues/305)
 - Skip checkout scoping for tainted Verify results and avoid empty-collection key work for
   files with an impure collection surface. [Issue #265](https://github.com/dariuszpanas/pyrn/issues/265)
 - Attribute escaped reflective lookups and filesystem objects to the functions that ran when

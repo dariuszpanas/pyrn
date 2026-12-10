@@ -10,6 +10,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- Preserve independent strict cache hits after package initializer tracing proves namespace access
+  is deferred. [Issue #305](https://github.com/dariuszpanas/pyrn/issues/305)
 - Skip checkout scoping for tainted Verify results and avoid empty-collection key work for
   files with an impure collection surface. [Issue #265](https://github.com/dariuszpanas/pyrn/issues/265)
 - Attribute escaped reflective lookups and filesystem objects to the functions that ran when
