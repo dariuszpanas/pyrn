@@ -78,6 +78,11 @@ the plugin loaded in disable mode finished sooner.
     [Cache eligibility rules](caching.md#what-a-cache-hit-verifies)
     · [Native Windows comparison](benchmarks.md#fastapi-with-verified-inline-snapshot-disable-on-native-windows)
 
+On Windows, pytest-timeout's background timer can contribute to `dynamic:reflect_line`
+taints on calls to `inspect.signature`. The Unreleased build verifies stock timers
+that stay parked during a resolved signature read.
+[FastAPI timer comparison](benchmarks.md#fastapi-signature-reuse-with-pytest-timeout-on-native-windows)
+
 In the Pydantic benchmarks, the standard plugin set used one worker. The Windows diagnostic
 restored parallelism with `-p no:devtools`. The WSL 2 diagnostic also passed `-p no:memray`.
 Both diagnostics checked test outcomes before comparing times. [Pydantic benchmark profiles](benchmarks.md#other-oss-suites-on-16-physical-cores)

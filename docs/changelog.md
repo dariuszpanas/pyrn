@@ -62,6 +62,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Allow Verify cache reuse with verified, explicitly disabled inline-snapshot 0.37.0 on
   CPython 3.12. Worker sessions still finish reporting and cleanup before returning.
   [Issue #271](https://github.com/dariuszpanas/pyrn/issues/271)
+- Allow resolved-signature reuse with pytest-timeout 2.4.0 when its stock timer stays in the
+  same native wait during the CPython 3.12 signature call.
+  [Issue #297](https://github.com/dariuszpanas/pyrn/issues/297)
 
 ## [0.5.0] - 2026-12-08
 

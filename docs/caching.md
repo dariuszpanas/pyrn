@@ -204,6 +204,13 @@ String annotations, wrapped callables, and other unverified calls use ordinary r
 tracing.
 
 !!! note "Unreleased"
+    The stock pytest-timeout 2.4.0 timer can stay active during a checked signature read.
+    The worker verifies that the timer is the only background Python thread and that it
+    stays in the same native lock wait from before the call through its return.
+    Custom callbacks, other active threads, and unobserved returns retain the reflection
+    taint. [Issue #297](https://github.com/dariuszpanas/pyrn/issues/297)
+
+!!! note "Unreleased"
     Verify symbol tracing can accept a direct call to CPython 3.12's `typing._eval_type`
     or a verified forwarding call when the evaluator returns the original, already resolved
     class. The worker checks the call instructions and live bindings, including each traced
