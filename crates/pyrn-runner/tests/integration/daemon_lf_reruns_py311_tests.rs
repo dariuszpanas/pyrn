@@ -892,7 +892,7 @@ async fn reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_er
                 "    if not FLAG.exists():\n",
                 "        FLAG.write_text('1', encoding='utf-8')\n",
                 "        assert False, 'attempt 1 fast fail'\n",
-                "    time.sleep(10)\n",
+                "    time.sleep(30)\n",
             ),
             to_flag.display()
         ),
@@ -905,12 +905,15 @@ async fn reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_er
         workers: Some(1),
         role: SlotRole::Verify,
         cache_dir: Some(to_cache.clone()),
-        test_timeout_secs: 1,
+        // The collection watchdog gets twice this budget. Allow pytest to initialize on
+        // busy CI workers before checking the timeout on the deliberately slow rerun.
+        test_timeout_secs: 5,
         reruns: 3,
         ..RunConfig::default()
     })
     .await
     .unwrap();
+    assert!(to_rep.collection_errors.is_empty(), "{to_rep:?}");
     assert_eq!(to_rep.timed_out, 1, "{to_rep:?}");
     let rec = to_rep
         .results
