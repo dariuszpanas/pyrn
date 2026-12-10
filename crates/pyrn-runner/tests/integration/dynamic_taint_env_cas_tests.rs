@@ -595,6 +595,200 @@ def test_reflect_only():
 }
 
 #[tokio::test]
+async fn resolved_typing_eval_reruns_when_the_imported_type_changes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let capability = Command::new(&python)
+        .args([
+            "-c",
+            r#"import sys
+if sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12):
+    import typing
+    print(typing._eval_type.__code__.co_argcount)
+"#,
+        ])
+        .output()
+        .expect("inspect the CPython evaluator");
+    assert!(capability.status.success());
+    let argument_count = String::from_utf8_lossy(&capability.stdout);
+    if argument_count.trim().is_empty() {
+        return;
+    }
+    // Earlier CPython 3.12 builds have no type_params argument and keep the ordinary taint.
+    let resolved_warm = if argument_count.trim() == "4" {
+        TestOutcome::Cached
+    } else {
+        TestOutcome::Passed
+    };
+
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    let dependency = repo.join("dependency.py");
+    write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+    write_text(&dependency, "VALUE_TYPE = str\n");
+    write_text(
+        &repo.join("test_resolved.py"),
+        r#"import typing
+from dependency import VALUE_TYPE
+
+def test_resolved():
+    result = typing._eval_type(
+        VALUE_TYPE,
+        {},
+        {},
+    )
+    assert result is str
+"#,
+    );
+    write_text(
+        &repo.join("test_forwarding.py"),
+        r#"import sys
+import typing
+from dependency import VALUE_TYPE
+
+def _eval_type(value, globals_, locals_, type_params=None):
+    if sys.version_info >= (3, 14):
+        return typing._eval_type(value, globals_, locals_, type_params=type_params)
+    elif sys.version_info >= (3, 13):
+        return typing._eval_type(value, globals_, locals_, type_params=type_params)
+    return typing._eval_type(
+        value, globals_, locals_
+    )
+
+def test_forwarding():
+    result = _eval_type(VALUE_TYPE, {}, {}, None)
+    assert result is str
+"#,
+    );
+
+    write_text(
+        &repo.join("test_forward.py"),
+        r#"import typing
+from dependency import VALUE_TYPE
+
+def evaluate(value, globalns):
+    return typing._eval_type(
+        value,
+        globalns,
+        {},
+    )
+
+def test_forward():
+    globalns = {"VALUE_TYPE": VALUE_TYPE}
+    assert evaluate(VALUE_TYPE, globalns) is str
+    assert evaluate(typing.ForwardRef("VALUE_TYPE"), globalns) is str
+"#,
+    );
+    write_text(
+        &repo.join("test_rebound.py"),
+        r#"import typing
+from dependency import VALUE_TYPE
+
+def identity(value, globalns, localns):
+    return value
+
+def test_rebound(monkeypatch):
+    monkeypatch.setattr(typing, "_eval_type", identity)
+    result = typing._eval_type(VALUE_TYPE, {}, {})
+    assert result is str
+"#,
+    );
+    write_text(
+        &repo.join("test_independent.py"),
+        "def test_independent():\n    assert 6 * 7 == 42\n",
+    );
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.passed, 5);
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    let outcome = |report: &pyrn_runner::protocol::RunReport, nodeid: &str| {
+        report
+            .results
+            .iter()
+            .find(|row| row.nodeid == nodeid)
+            .expect("case outcome")
+            .outcome
+    };
+    assert_eq!(
+        outcome(&warm.report, "test_resolved.py::test_resolved"),
+        resolved_warm
+    );
+    assert_eq!(
+        outcome(&warm.report, "test_forwarding.py::test_forwarding"),
+        resolved_warm
+    );
+    assert_eq!(
+        outcome(&warm.report, "test_forward.py::test_forward"),
+        TestOutcome::Passed
+    );
+    assert!(warm.report.traces.iter().any(|trace| {
+        trace.nodeid == "test_forward.py::test_forward"
+            && trace
+                .taint_reasons
+                .iter()
+                .any(|reason| reason == "dynamic:reflect_line:test_forward.py::evaluate")
+    }));
+    assert_eq!(
+        outcome(&warm.report, "test_rebound.py::test_rebound"),
+        TestOutcome::Passed
+    );
+    assert!(warm.report.traces.iter().any(|trace| {
+        trace.nodeid == "test_rebound.py::test_rebound"
+            && trace
+                .taint_reasons
+                .iter()
+                .any(|reason| reason == "dynamic:reflect_line:test_rebound.py::test_rebound")
+    }));
+
+    write_text(&dependency, "VALUE_TYPE = int\n");
+    let edited = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("edited dependency");
+    assert_eq!(
+        outcome(&edited.report, "test_resolved.py::test_resolved"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&edited.report, "test_forwarding.py::test_forwarding"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&edited.report, "test_forward.py::test_forward"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&edited.report, "test_rebound.py::test_rebound"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&edited.report, "test_independent.py::test_independent"),
+        TestOutcome::Cached
+    );
+}
+
+#[tokio::test]
 async fn previously_tainted_checkout_key_is_rebuilt_and_tracks_dependency_edits() {
     let Some(python) = test_python() else {
         return;

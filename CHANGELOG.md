@@ -54,6 +54,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - Allow Verify cache reuse after verified boot-time reads of integer dataclass fields on
   CPython 3.12. Cases that run the reflective validation themselves stay conservative.
   [Issue #279](https://github.com/dariuszpanas/pyrn/issues/279)
+- Allow Verify cache reuse when a checked CPython 3.12 annotation call returns an already
+  resolved class. Keep forward-reference evaluation and unverified calls conservative.
+  [Issue #292](https://github.com/dariuszpanas/pyrn/issues/292)
 
 ## [0.5.0] - 2026-12-08
 

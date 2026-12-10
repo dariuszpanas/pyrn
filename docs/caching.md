@@ -192,6 +192,15 @@ function's source as a raw dependency, including edits that only change annotati
 String annotations, wrapped callables, and other unverified calls use ordinary reflective
 tracing.
 
+!!! note "Unreleased"
+    Verify symbol tracing can accept a direct call to CPython 3.12's `typing._eval_type`
+    or a verified forwarding call when the evaluator returns the original, already resolved
+    class. The worker checks the call instructions and live bindings, including each traced
+    line of a multiline call. Imported code and any other observed inputs remain cache
+    dependencies. Forward references, aliases that require evaluation, and calls with
+    missing evidence keep the ordinary reflection taint.
+    [Issue #292](https://github.com/dariuszpanas/pyrn/issues/292)
+
 Tests carrying the collected pytest `hypothesis` marker or the callable attribute
 `is_hypothesis_test = True` emit `dynamic:hypothesis` and always run. The tracers inspect the
 already collected callable without resolving properties or evaluating marker truthiness.

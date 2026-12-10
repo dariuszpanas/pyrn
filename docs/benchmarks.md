@@ -821,6 +821,37 @@ Four additional serial replays per build built the checkout snapshot from the sa
 They produced byte-for-byte identical records. Median time for that operation
 fell from 393 ms to 63 ms.
 
+### Pydantic resolved annotations on native Windows
+
+!!! note "Unreleased comparison"
+    Both pyrn builds use source after the 0.5.0 release.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Annotation tracing issue](https://github.com/dariuszpanas/pyrn/issues/292)
+
+The Pydantic `37dc34b4` comparison used CPython 3.12.15, pytest 9.1.1, pydantic-core
+2.50.0, and the Verify strict, symbol tracing, plugin, and export-order settings described
+above. The original registry profile kept Pydantic's type registry expressions. A control
+used expressions that produce the same type objects in three module registries to isolate
+annotation tracing from the separate registry eligibility blocker.
+[Registry eligibility issue](https://github.com/dariuszpanas/pyrn/issues/276)
+
+The fresh pytest-xdist 3.8.0 reference took 28.92 s with the original registries. Each pyrn
+build ran two cold and warm pairs per profile in opposite build order. All runs were serial
+with 16 active workers on 16 physical cores, matched all 12,844 xdist outcomes, and had zero
+worker restarts. Cold runs started with empty caches.
+
+| Registry profile | pyrn build | Cold median | Warm median | Passing cases reused per warm run |
+| --- | --- | ---: | ---: | ---: |
+| Original expressions | Main `2b27df4` | 14.91 s | 14.70 s | 0, 0 |
+| Original expressions | Resolved annotation tracing | 14.89 s | 14.82 s | 0, 0 |
+| Equivalent type objects | Main `2b27df4` | 14.81 s | 14.69 s | 373, 543 |
+| Equivalent type objects | Resolved annotation tracing | 15.07 s | 14.87 s | 1,043, 1,112 |
+
+The additional reuse required isolating the registry blocker. Warm medians were within 0.2 s
+of each other in both profiles. The dependency regression edits an imported annotation type
+and confirms that the two affected cached cases rerun while the unrelated case remains cached.
+[Cache tracing rules](caching.md)
+
 ## Performance trade-offs
 
 Runtime fingerprinting and dependency tracing let Verify CAS reuse passing results when their
