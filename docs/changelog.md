@@ -70,6 +70,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Verify resolved signature annotations that use native metaclass lookup or exact built-in
   generic aliases and unions on CPython 3.12.
   [Issue #301](https://github.com/dariuszpanas/pyrn/issues/301)
+- Verify CPython 3.12 type evaluation of resolved classes with native metaclass lookup.
+  [Issue #302](https://github.com/dariuszpanas/pyrn/issues/302)
 
 ## [0.5.0] - 2026-12-08
 

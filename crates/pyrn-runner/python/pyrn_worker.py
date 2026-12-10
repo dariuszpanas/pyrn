@@ -1771,8 +1771,43 @@ def _abspath_guards() -> tuple[Any, Any]:
 _CHECK_CWD_ABSPATH, _CHECK_INTERPRETER_PREFIX = _abspath_guards()
 
 
+def _native_class_lookup_guard() -> Any:
+    """Recognize the native __class__ descriptor and its attribute lookup."""
+    native_type, native_str = type, type("")
+    class_dict = vars(type)["__dict__"]
+    class_mro = vars(type)["__mro__"]
+    native_class = vars(object)["__class__"]
+    native_getattr = vars(object)["__getattribute__"]
+    native_type_getattr = vars(type)["__getattribute__"]
+
+    def check(cls: type, *, require_metaclass: bool = False) -> bool:
+        parents = class_mro.__get__(cls)
+        metaclass = any(parent is native_type for parent in parents)
+        if require_metaclass and not metaclass:
+            return False
+        getter = native_type_getattr if metaclass else native_getattr
+        resolved_class = resolved_getattr = False
+        for parent in parents:
+            if parent is native_str:
+                return False
+            for name, member in class_dict.__get__(parent).items():
+                if type(name) is not native_str:
+                    return False
+                if name == "__class__" and not resolved_class:
+                    if member is not native_class:
+                        return False
+                    resolved_class = True
+                if name == "__getattribute__" and not resolved_getattr:
+                    if member is not getter:
+                        return False
+                    resolved_getattr = True
+        return resolved_class and resolved_getattr
+
+    return check
+
+
 def _resolved_type_eval_guard() -> Any:
-    """Verify the CPython 3.12 typing evaluator branch that returns a plain type."""
+    """Verify the CPython 3.12 typing evaluator branch that returns a resolved class."""
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
         return None
 
@@ -1985,6 +2020,8 @@ def _resolved_type_eval_guard() -> Any:
             return None
         return tail[0].argval
 
+    native_class_lookup = _native_class_lookup_guard()
+
     def check(
         frame: Any, line: int, tool_ids: tuple[int | None, int | None], tainted_lines: frozenset[int]
     ) -> bool:
@@ -2024,7 +2061,12 @@ def _resolved_type_eval_guard() -> Any:
         if not plain_namespace(globals_) or (locals_ is not globals_ and not plain_namespace(locals_)):
             return False
         value = locals_.get(arg_name)
-        if type(value) is not type or type(typing) is not ModuleType or type(types) is not ModuleType:
+        cls = type(value)
+        if (
+            (cls is not type and not native_class_lookup(cls, require_metaclass=True))
+            or type(typing) is not ModuleType
+            or type(types) is not ModuleType
+        ):
             return False
         module_name = target_name
         if forwarded:
@@ -2345,11 +2387,7 @@ def _resolved_signature_guard() -> Any:
     except (AttributeError, KeyError, OSError, StopIteration, TypeError, ValueError):
         return None
 
-    class_dict = vars(type)["__dict__"]
-    class_mro = vars(type)["__mro__"]
-    native_class = vars(object)["__class__"]
-    native_getattr = vars(object)["__getattribute__"]
-    native_type_getattr = vars(type)["__getattribute__"]
+    native_class_lookup = _native_class_lookup_guard()
     generic_alias_type = type(type([])[type(0)])
     union_type = type(type(0) | type(""))
     builtin_dict = vars(builtins)
@@ -2533,24 +2571,7 @@ def _resolved_signature_guard() -> Any:
             return True
         # CPython isinstance can consult __class__ on a non-string value. Allow
         # native lookup only when __class__ has its ordinary data descriptor.
-        parents = class_mro.__get__(cls)
-        getter = native_type_getattr if any(parent is type for parent in parents) else native_getattr
-        resolved_class = resolved_getattr = False
-        for parent in parents:
-            if parent is str:
-                return False
-            for name, member in class_dict.__get__(parent).items():
-                if type(name) is not str:
-                    return False
-                if name == "__class__" and not resolved_class:
-                    if member is not native_class:
-                        return False
-                    resolved_class = True
-                if name == "__getattribute__" and not resolved_getattr:
-                    if member is not getter:
-                        return False
-                    resolved_getattr = True
-        return resolved_class and resolved_getattr
+        return native_class_lookup(cls)
 
     def operand(frame: Any, line: int) -> Any:
         code = frame.f_code
