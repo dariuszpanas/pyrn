@@ -71,6 +71,13 @@ unreleased FastAPI comparison, excluding the plugin recovered warm cache hits. T
 the plugin loaded in disable mode finished sooner.
 [FastAPI plugin comparison](benchmarks.md#fastapi-with-inline-snapshot-excluded)
 
+!!! note "Unreleased"
+    Verify can reuse results with the verified inline-snapshot 0.37.0 implementation on CPython
+    3.12 when you explicitly pass `--inline-snapshot=disable`. CI's implicit disable mode
+    can still print a diagnostic at session finish and keeps the full-execution requirement.
+    [Cache eligibility rules](caching.md#what-a-cache-hit-verifies)
+    · [Native Windows comparison](benchmarks.md#fastapi-with-verified-inline-snapshot-disable-on-native-windows)
+
 In the Pydantic benchmarks, the standard plugin set used one worker. The Windows diagnostic
 restored parallelism with `-p no:devtools`. The WSL 2 diagnostic also passed `-p no:memray`.
 Both diagnostics checked test outcomes before comparing times. [Pydantic benchmark profiles](benchmarks.md#other-oss-suites-on-16-physical-cores)

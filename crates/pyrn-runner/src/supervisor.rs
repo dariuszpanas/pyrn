@@ -2198,6 +2198,21 @@ pub(crate) async fn finalize_worker_sessions(
     }
 }
 
+#[derive(Default)]
+struct SessionFinalization {
+    requested: AtomicBool,
+    needs_results: AtomicBool,
+}
+
+impl SessionFinalization {
+    fn record(&self, needs_results: bool) {
+        self.requested.store(true, Ordering::Release);
+        if needs_results {
+            self.needs_results.store(true, Ordering::Release);
+        }
+    }
+}
+
 struct PoolExecState {
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
@@ -2207,7 +2222,7 @@ struct PoolExecState {
     shared_empty_files: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     shared_zero_test_files: Arc<Mutex<BTreeSet<String>>>,
     shared_dynamic_plugin: Arc<AtomicBool>,
-    shared_session_finalization: Arc<AtomicBool>,
+    shared_session_finalization: Arc<SessionFinalization>,
     shared_trace_backend: Arc<TraceBackendTracker>,
     shared_deselected: Arc<AtomicUsize>,
     shared_failures: Arc<AtomicUsize>,
@@ -2301,7 +2316,7 @@ impl PoolExecState {
             shared_empty_files: Arc::new(Mutex::new(Vec::new())),
             shared_zero_test_files: Arc::new(Mutex::new(BTreeSet::new())),
             shared_dynamic_plugin: Arc::new(AtomicBool::new(false)),
-            shared_session_finalization: Arc::new(AtomicBool::new(false)),
+            shared_session_finalization: Arc::default(),
             shared_trace_backend: Arc::new(TraceBackendTracker::new()),
             shared_deselected: Arc::new(AtomicUsize::new(0)),
             shared_failures: Arc::new(AtomicUsize::new(0)),
@@ -2834,9 +2849,8 @@ impl PoolExecState {
                                 self.shared_dynamic_plugin.store(true, Ordering::Release);
                                 w.tainted_dynamic_plugin = true;
                             }
-                            if rerun.session_finalization_required {
-                                self.shared_session_finalization
-                                    .store(true, Ordering::Release);
+                            if let Some(needs_results) = rerun.session_finalization {
+                                self.shared_session_finalization.record(needs_results);
                             }
                             if !rerun.worker_errors.is_empty() {
                                 self.shared_collect_errors
@@ -3131,7 +3145,9 @@ impl PoolExecState {
             trace_getattr_ctx_verified,
             trace_cwd_abspath_verified,
             session_finalization_required: Some(
-                self.shared_session_finalization.load(Ordering::Acquire),
+                self.shared_session_finalization
+                    .needs_results
+                    .load(Ordering::Acquire),
             ),
             schedule_diagnostics: Some(schedule_diagnostics),
             bottlenecks: Vec::new(),
@@ -3522,6 +3538,44 @@ pub async fn execute_on_pool(
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
 ) -> Result<(RunReport, Vec<LiveWorker>)> {
+    let (mut report, surviving, finalization_requested) =
+        Box::pin(execute_on_pool_with_session_finalization(
+            workers,
+            queue,
+            spawn_spec,
+            listener,
+            cfg,
+            changed_paths,
+            mode,
+            worker_limit_reason,
+            discovery_ms,
+            pool_ready_ms,
+            t_start,
+            run_cov_shard_dir,
+        ))
+        .await?;
+    // Callers of this API use the original flag to decide when sessions must finish.
+    if finalization_requested {
+        report.session_finalization_required = Some(true);
+    }
+    Ok((report, surviving))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_on_pool_with_session_finalization(
+    workers: Vec<LiveWorker>,
+    queue: AffinityWorkQueue,
+    spawn_spec: &WorkerSpawnSpec,
+    listener: &Arc<Mutex<TcpListener>>,
+    cfg: &RunConfig,
+    changed_paths: &[String],
+    mode: &str,
+    worker_limit_reason: &str,
+    discovery_ms: u64,
+    pool_ready_ms: u64,
+    t_start: Instant,
+    run_cov_shard_dir: Option<&Path>,
+) -> Result<(RunReport, Vec<LiveWorker>, bool)> {
     let workers_requested = workers.len();
     if !changed_paths.is_empty() {
         let mut prefixes = BTreeSet::new();
@@ -3565,7 +3619,8 @@ pub async fn execute_on_pool(
         ));
     }
 
-    Box::pin(state.finalize(
+    let completion = Arc::clone(&state.shared_session_finalization);
+    let (report, surviving) = Box::pin(state.finalize(
         handles,
         spawn_spec,
         listener,
@@ -3577,7 +3632,12 @@ pub async fn execute_on_pool(
         pool_ready_ms,
         t_start,
     ))
-    .await
+    .await?;
+    Ok((
+        report,
+        surviving,
+        completion.requested.load(Ordering::Acquire),
+    ))
 }
 
 /// Determine `ExecVerdict` from failure/timeout/flake counts.
@@ -3647,7 +3707,7 @@ async fn run_worker_loop(
     empty_files_store: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     zero_test_files_store: Arc<Mutex<BTreeSet<String>>>,
     dynamic_plugin_flag: Arc<AtomicBool>,
-    session_finalization_flag: Arc<AtomicBool>,
+    session_finalization_flag: Arc<SessionFinalization>,
     trace_backend_tracker: Arc<TraceBackendTracker>,
     deselected_counter: Arc<AtomicUsize>,
     failure_count: Arc<AtomicUsize>,
@@ -4083,8 +4143,10 @@ async fn run_worker_loop(
                         progress.on_unit_finished();
                         unit_finished = true;
                     }
-                    WorkerEvent::SessionFinalizationRequired => {
-                        session_finalization_flag.store(true, Ordering::Release);
+                    WorkerEvent::SessionFinalizationRequired
+                    | WorkerEvent::SessionFinalizationRequested => {
+                        session_finalization_flag
+                            .record(matches!(ev, WorkerEvent::SessionFinalizationRequired));
                     }
                     WorkerEvent::WorkerError { message } => {
                         collect_errors.lock().await.push(message);
@@ -4446,8 +4508,8 @@ async fn run_worker_loop(
                                 true,
                             );
                         }
-                        if rerun.session_finalization_required {
-                            session_finalization_flag.store(true, Ordering::Release);
+                        if let Some(needs_results) = rerun.session_finalization {
+                            session_finalization_flag.record(needs_results);
                         }
                         if !rerun.worker_errors.is_empty() {
                             collect_errors.lock().await.extend(rerun.worker_errors);
@@ -4725,7 +4787,7 @@ struct FlakeRerunResult {
     fault_kind: Option<&'static str>,
     blamed_nodeid: Option<String>,
     dynamic_plugin_registered: bool,
-    session_finalization_required: bool,
+    session_finalization: Option<bool>,
     trace_backend: Option<String>,
 }
 
@@ -4753,7 +4815,7 @@ async fn run_single_unit_for_flake(
         fault_kind: None,
         blamed_nodeid: None,
         dynamic_plugin_registered: false,
-        session_finalization_required: false,
+        session_finalization: None,
         trace_backend: None,
     };
     let cmd = WorkerCommand::RunUnit {
@@ -4798,8 +4860,10 @@ async fn run_single_unit_for_flake(
                         res.dynamic_plugin_registered = true;
                     }
                 }
-                WorkerEvent::SessionFinalizationRequired => {
-                    res.session_finalization_required = true;
+                WorkerEvent::SessionFinalizationRequired
+                | WorkerEvent::SessionFinalizationRequested => {
+                    *res.session_finalization.get_or_insert(false) |=
+                        matches!(ev, WorkerEvent::SessionFinalizationRequired);
                 }
                 WorkerEvent::TestStart { nodeid, .. } => {
                     current_test = Some(nodeid);

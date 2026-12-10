@@ -223,8 +223,10 @@ pub enum WorkerEvent {
     WorkerError {
         message: String,
     },
-    /// A project/plugin sessionfinish hook requires finalization before accepting this run.
+    /// A completion hook needs all selected test bodies to run during this session.
     SessionFinalizationRequired,
+    /// Completion must run before returning, even if some test results were reused.
+    SessionFinalizationRequested,
 }
 
 /// Per-test completed record retained by the Rust orchestrator.

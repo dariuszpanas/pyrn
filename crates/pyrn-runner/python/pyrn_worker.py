@@ -7386,6 +7386,283 @@ def _logfire_completion_disabled(
     return True
 
 
+def _inline_snapshot_completion_guard() -> Any:
+    """Recognize inline-snapshot 0.37.0's explicitly disabled reporting path."""
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+
+    import _thread
+    from abc import ABCMeta
+    from argparse import Namespace
+    from hashlib import sha256
+    from inspect import getattr_static
+    from io import TextIOWrapper
+    from marshal import dumps
+    from _queue import SimpleQueue
+    from tempfile import TemporaryDirectory
+    from threading import Thread
+    from types import MemberDescriptorType
+
+    from _pytest.capture import CaptureManager, FDCapture, MultiCapture, SysCapture
+    from _pytest.config import Config, ExitCode, PytestPluginManager
+    from _pytest.config.argparsing import Parser
+
+    thread_count, thread_identity, current_frames = _thread._count, _thread.get_ident, sys._current_frames
+    if not all(
+        type(fn) is BuiltinFunctionType and fn.__self__ is owner and fn.__name__ == name
+        for fn, owner, name in (
+            (thread_count, _thread, "_count"), (thread_identity, _thread, "get_ident"),
+            (current_frames, sys, "_current_frames"),
+        )
+    ):
+        return None
+
+    # CPython 3.12 code from inline-snapshot 0.37.0, Rich 14.3.2, pytest 9.1.1,
+    # and pluggy 1.6.0. These checks include live code replacements.
+    code_digests = {
+        "snapshot_finish": "5f89b9bb03cca362c87fc9fe6f3655de669b9dee71f5fd87144d870506b2ff67",
+        "snapshot_unconfigure": "f0b827b1b4096a3bdafeac24637617e7b6acab1d4ef7452a0c7fbeebfe54ed2c",
+        "snapshot_report": "9e41a5b3b5a2e04c469111b6a50431e484dadcaf05a06d17eec8b74e3a57abb1",
+        "snapshot_report_rewritten": "b82b25bd3fe7de635396baaf4ae648f97bb45c4c6cd5a49da65105cfea57565e",
+        "snapshot_call_once": "6e0b53fecdb384e3dd4b6f53729e29fb126a8eea435c2ca045ff62c66295a4d1",
+        "snapshot_state": "e73956730c941e1146bab89a63efcf07647e0350b7185d8d27db872f06908821",
+        "snapshot_leave": "19022a550c818a6139efc58e541401a4edd8a70416227eaf9e47af6f98a3d483",
+        "rich_console": "e0f6e24a7b886a7b798a234bc2236eb27a0d4004a75c9f61e0b526d7708b9a7e",
+        "fd_suspend": "d72d4b6e9ac2ba5760d0c283b59de0b2a7a36f51091479e820837fcc610a6032",
+        "fd_resume": "11eff39828da4a8f2d522c486dff83679f03307fe230691a6a9dc6a0e6ca2966",
+        "fd_assert_state": "0362a8a3e809cd7dc4784567aef10b6434a3f76b9d0f1696b86636e12952c0c7",
+        "sys_suspend": "7301acba2647e0f8f1456f45f9f0c5dc7f9a96e31aa98f98fb3f18f1666241b5",
+        "sys_resume": "4bef70a27d467b5b6c365d075afdba272cedbeb53f92b6f212db91ec1ae4a0b5",
+        "sys_assert_state": "61d8de629b176fb4022bb4904ace8f21e6ff44ad7f97874fb5ef41c2990f8708",
+        "getoption": "48848a1f81757f7e5bdf4a6178a23efe691986876f1bf9866522c73feb5c1ec4",
+        "get_plugin": "d0a239e18722d97af0e884f06ac1262bcb85c19204602af429eb25302991a791",
+        "getplugin": "46780d04ede8d85585c29de0d223e48d40cf050c51ac456dbfa656a538b41022",
+        # Wait loops and exit paths from CPython 3.12.15 and Trio 0.32.0.
+        "thread_pool_worker": "3f072ce748e3ec43bea8138872b03e17c31f24dac3d567b02de6a7dfead03c12",
+        "trio_thread_worker": "d6034cc5602110c90e75bba7668b219b830dcec3af0324dcaf44ef4f3e7d0713",
+        "thread_run": "84fa1c2fec561534e9ad53b11e3f652997f200af5d0086d19b75e47206403dc7",
+        "thread_bootstrap": "943239ea3b5fd8f9e402a28201608a8f84b563d096e083e607604ad57b8694e1",
+        "thread_bootstrap_inner": "c8b9216fd7781cd840702c779a01110219f0205de49e8bef7cff72072365479f",
+        "thread_delete": "32a69099d456e081aaa3fba1be49e1d396500cd489f579005df0d475398f0ae0",
+        "temporary_directory_cleanup": "f01da8e53bc95c153b3fe0508e75c8ba85b4037a74622e09e80870d99cd918b9",
+    }
+    cache: dict[int, tuple[CodeType, str]] = {}
+
+    def normalized(code: CodeType) -> CodeType:
+        return code.replace(co_filename="", co_consts=tuple(
+            normalized(value) if type(value) is CodeType else value for value in code.co_consts
+        ))
+
+    def matches(fn: Any, expected: str, bindings: dict[str, Any] | None = None) -> bool:
+        if type(fn) is not FunctionType or (bindings is not None and fn.__globals__ is not bindings):
+            return False
+        code = fn.__code__
+        key = id(code)
+        if key not in cache:
+            cache[key] = (code, sha256(dumps(normalized(code), 2)).hexdigest())
+        return cache[key][1] == code_digests[expected]
+
+    def namespace(module_name: str) -> dict[str, Any]:
+        module = sys.modules.get(module_name)
+        if type(module) is not ModuleType:
+            return {}
+        data = vars(module)
+        return data if all(type(key) is str for key in data) else {}
+
+    def stock_instance(value: Any, cls: Any) -> bool:
+        return type(cls) in (type, ABCMeta) and type(value) is cls and cls.__getattribute__ is object.__getattribute__
+
+    def frame_matches(frame: Any, fn: Any, code_name: str) -> bool:
+        return frame is not None and matches(fn, code_name) and frame.f_code is fn.__code__
+
+    def slot(owner: type, instance: Any, name: str) -> Any:
+        member = getattr_static(owner, name)
+        if type(member) is not MemberDescriptorType or member.__objclass__ is not owner:
+            raise ValueError("unexpected slot descriptor")
+        return member.__get__(instance, owner)
+
+    def thread_parked(frame: Any) -> bool:
+        thread_run = frame.f_back
+        if (
+            not frame_matches(thread_run, getattr_static(Thread, "run"), "thread_run")
+            or thread_run.f_lasti != 100
+            or not stock_instance(thread_run.f_locals.get("self"), Thread)
+            or Thread.__delattr__ is not object.__delattr__
+        ):
+            return False
+        bootstrap = thread_run.f_back
+        if (
+            not frame_matches(bootstrap, getattr_static(Thread, "_bootstrap_inner"), "thread_bootstrap_inner")
+            or not frame_matches(bootstrap.f_back, getattr_static(Thread, "_bootstrap"), "thread_bootstrap")
+            or not matches(getattr_static(Thread, "_delete"), "thread_delete")
+        ):
+            return False
+
+        thread_pool = namespace("concurrent.futures.thread")
+        if frame_matches(frame, thread_pool.get("_worker"), "thread_pool_worker") and frame.f_lasti == 490:
+            queue = frame.f_locals.get("work_queue")
+            return type(queue) is SimpleQueue and queue.empty()
+
+        trio_cache = namespace("trio._core._thread_cache")
+        worker = frame.f_locals.get("self")
+        worker_type = trio_cache.get("WorkerThread")
+        if (
+            not stock_instance(worker, worker_type)
+            or not frame_matches(frame, getattr_static(worker_type, "_work"), "trio_thread_worker")
+            or frame.f_lasti != 58 or worker_type.__hash__ is not object.__hash__
+            or worker_type.__eq__ is not object.__eq__
+            or getattr_static(worker_type, "__del__", None) is not None
+        ):
+            return False
+        lock = slot(worker_type, worker, "_worker_lock")
+        cache_owner = slot(worker_type, worker, "_thread_cache")
+        cache_type = trio_cache.get("ThreadCache")
+        if not stock_instance(cache_owner, cache_type):
+            return False
+        idle = slot(cache_type, cache_owner, "_idle_workers")
+        return (
+            type(lock) is _thread.LockType and lock.locked()
+            and slot(worker_type, worker, "_job") is None
+            and type(idle) is dict and all(type(thread) is worker_type and item is None
+                                          for thread, item in idle.items())
+            and any(thread is worker for thread in idle)
+        )
+
+    def other_threads_idle() -> bool:
+        count = thread_count()
+        if count == 0:
+            return True
+        frames = current_frames()
+        frames.pop(thread_identity(), None)
+        return len(frames) == count and all(thread_parked(frame) for frame in frames.values())
+
+    def stock_input_capture(config: Any) -> bool:
+        manager = getattr_static(config, "pluginmanager")
+        if (
+            not stock_instance(manager, PytestPluginManager)
+            or not matches(getattr_static(manager, "get_plugin"), "get_plugin")
+            or not matches(getattr_static(manager, "getplugin"), "getplugin")
+        ):
+            return False
+        plugins = getattr_static(manager, "_name2plugin")
+        if type(plugins) is not dict or any(type(key) is not str for key in plugins):
+            return False
+        capture = plugins.get("capturemanager")
+        if capture is None:
+            return True
+        if not stock_instance(capture, CaptureManager):
+            return False
+        captures = getattr_static(capture, "_global_capturing")
+        if captures is None:
+            return True
+        if not stock_instance(captures, MultiCapture):
+            return False
+        input_capture = getattr_static(captures, "in_")
+        if input_capture is None:
+            return True
+        if stock_instance(input_capture, FDCapture):
+            if not (
+                matches(getattr_static(input_capture, "suspend"), "fd_suspend")
+                and matches(getattr_static(input_capture, "resume"), "fd_resume")
+                and matches(getattr_static(input_capture, "_assert_state"), "fd_assert_state")
+            ):
+                return False
+            input_capture = getattr_static(input_capture, "syscapture")
+        return (
+            stock_instance(input_capture, SysCapture)
+            and matches(getattr_static(input_capture, "suspend"), "sys_suspend")
+            and matches(getattr_static(input_capture, "resume"), "sys_resume")
+            and matches(getattr_static(input_capture, "_assert_state"), "sys_assert_state")
+        )
+
+    def check(impl: Any, config: Any, trusted_getoption: tuple[Any, Any, Any]) -> bool:
+        if (
+            not other_threads_idle() or type(sys.stdout) not in (TextIOWrapper, _DevNullStream)
+            or not stock_instance(config, Config)
+        ):
+            return False
+        option = getattr_static(config, "option")
+        getoption = getattr_static(config, "getoption")
+        profile = getattr_static(option, "inline_snapshot", None)
+        color = getattr_static(option, "color", None)
+        parser = getattr_static(config, "_parser")
+        if (
+            not stock_instance(option, Namespace)
+            or type(profile) is not str or profile != "disable"
+            or type(color) is not str or color not in ("yes", "no", "auto")
+            or not stock_instance(parser, Parser)
+            or getoption is not trusted_getoption[0]
+            or getoption.__code__ is not trusted_getoption[1]
+            or not matches(getoption, "getoption")
+            or "getattr" in getoption.__globals__
+            or getoption.__builtins__.get("getattr") is not trusted_getoption[2]
+        ):
+            return False
+        destinations = getattr_static(parser, "_opt2dest")
+        if type(destinations) is not dict or any(type(key) is not str for key in destinations):
+            return False
+        color_dest = destinations.get("color", "color")
+        if type(color_dest) is not str or color_dest != "color":
+            return False
+
+        hooks = namespace("inline_snapshot.pytest_plugin")
+        reports = namespace("inline_snapshot._core._snapshot_session")
+        states = namespace("inline_snapshot._core._global_state")
+        console = namespace("rich.console").get("Console")
+        plugin, finish = impl.plugin, impl.function
+        if (
+            not stock_instance(plugin, hooks.get("InlineSnapshotPlugin"))
+            or type(finish) is not MethodType or finish.__self__ is not plugin
+            or finish.__func__ is not getattr_static(plugin, "pytest_sessionfinish")
+            or not matches(finish.__func__, "snapshot_finish", hooks)
+            or not matches(getattr_static(plugin, "pytest_unconfigure"), "snapshot_unconfigure", hooks)
+            or any(type(getattr_static(plugin, name)) is not bool for name in (
+                "test_failed", "test_selection", "trim_explicitly_requested",
+            ))
+            or type(hooks.get("pytest")) is not ModuleType
+            or vars(hooks["pytest"]).get("ExitCode") is not ExitCode
+            or hooks.get("leave_snapshot_context") is not states.get("leave_snapshot_context")
+            or not matches(states.get("leave_snapshot_context"), "snapshot_leave", states)
+            or type(console) is not type or hooks.get("Console") is not console
+            or not matches(getattr_static(console, "__init__"), "rich_console")
+        ):
+            return False
+
+        snapshot = getattr_static(plugin, "session")
+        report = getattr_static(snapshot, "show_report", None)
+        if (
+            not stock_instance(snapshot, reports.get("SnapshotSession"))
+            or getattr_static(snapshot, "configured") is not True
+            or not (
+                matches(report, "snapshot_report", reports)
+                or matches(report, "snapshot_report_rewritten", reports)
+            )
+            or not matches(reports.get("call_once"), "snapshot_call_once", reports)
+            or reports.get("state") is not states.get("state")
+            or not matches(states.get("state"), "snapshot_state", states)
+        ):
+            return False
+        state = states.get("_current")
+        if not stock_instance(state, states.get("State")):
+            return False
+        flags = getattr_static(state, "flags")
+        previous_states = states.get("_latest_global_states")
+        temporary = getattr_static(state, "tmp_dir")
+        return (
+            getattr_static(state, "active") is False
+            and getattr_static(state, "disable_reason") is None
+            and type(flags) is set and all(type(flag) is str for flag in flags) and flags == {"disable"}
+            and type(previous_states) is list and bool(previous_states)
+            and stock_instance(previous_states[-1], states.get("State"))
+            and stock_instance(temporary, TemporaryDirectory)
+            and "cleanup" not in vars(temporary)
+            and matches(getattr_static(temporary, "cleanup"), "temporary_directory_cleanup")
+            and stock_input_capture(config)
+        )
+
+    return check
+
+
 def _stock_tmp_path_teardown_guard() -> Any:
     """Recognize pytest's own tmp_path_factory cleanup without running it."""
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
@@ -7830,6 +8107,7 @@ def _is_benign_session_completion_hook(
     root_str: str | None,
     root_lower: str | None,
     logfire_is_inactive: Any = None,
+    inline_snapshot_is_inactive: Any = None,
 ) -> bool:
     """Return True only when a completion hook is a verified built-in, display-only, or inactive plugin no-op."""
     import inspect
@@ -7864,6 +8142,13 @@ def _is_benign_session_completion_hook(
 
     fn_name = getattr(fn, "__name__", "")
     try:
+        if (hook_name, module, fn_name) == (
+            "pytest_sessionfinish",
+            "inline_snapshot.pytest_plugin",
+            "pytest_sessionfinish",
+        ):
+            return inline_snapshot_is_inactive is not None and inline_snapshot_is_inactive(impl)
+
         if (hook_name, module, fn_name) == (
             "pytest_sessionfinish",
             "logfire._internal.integrations.pytest",
@@ -7958,6 +8243,7 @@ def _requires_session_finalization(
     root_str: str | None = None,
     root_lower: str | None = None,
     logfire_is_inactive: Any = None,
+    inline_snapshot_is_inactive: Any = None,
 ) -> bool:
     """Project/plugin completion hooks must finish before a run can be accepted."""
     # TerminalReporter dispatches terminal_summary from its built-in sessionfinish
@@ -7976,6 +8262,7 @@ def _requires_session_finalization(
                 root_str,
                 root_lower,
                 logfire_is_inactive,
+                inline_snapshot_is_inactive,
             ):
                 return True
     return False
@@ -10210,11 +10497,8 @@ def main() -> int:
         if restored_env_addopts:
             os.environ["PYTEST_ADDOPTS"] = orig_env_addopts  # type: ignore[assignment]
 
-    def _logfire_is_inactive(impl: Any) -> bool:
-        if not _logfire_completion_disabled(impl, py_config, trusted_getoption):
-            return False
-        # Session callbacks can change Logfire's option during shutdown. Only
-        # permit the stock node teardown and verified pytest temporary-path cleanup.
+    def _stock_session_finalizers_only() -> bool:
+        # A session callback can change a plugin's reporting state during shutdown.
         finalizers, _ = session._setupstate.stack.get(session, ([], None))
         return not finalizers or (
             type(finalizers[0]) is MethodType
@@ -10232,11 +10516,43 @@ def main() -> int:
             )
         )
 
-    def _worker_requires_session_finalization() -> bool:
+    def _logfire_is_inactive(impl: Any) -> bool:
+        return _logfire_completion_disabled(
+            impl, py_config, trusted_getoption
+        ) and _stock_session_finalizers_only()
+
+    inline_snapshot_guard = None
+    inline_snapshot_guard_initialized = False
+
+    def _record_session_finalization_requirement() -> None:
+        nonlocal finalize_cov_on_shutdown, inline_snapshot_guard, inline_snapshot_guard_initialized
+        finalize_without_results = False
+
+        def inline_snapshot_is_inactive(impl: Any) -> bool:
+            nonlocal finalize_without_results, inline_snapshot_guard, inline_snapshot_guard_initialized
+            if not inline_snapshot_guard_initialized:
+                inline_snapshot_guard = _inline_snapshot_completion_guard()
+                inline_snapshot_guard_initialized = True
+            if (
+                inline_snapshot_guard is None
+                or not inline_snapshot_guard(impl, py_config, trusted_getoption)
+                or not _stock_session_finalizers_only()
+            ):
+                return False
+            # The plugin still owns input capture and temporary-directory cleanup.
+            finalize_without_results = True
+            return True
+
         trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
-        return _requires_session_finalization(
-            py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower, _logfire_is_inactive
+        needs_results = _requires_session_finalization(
+            py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower,
+            _logfire_is_inactive, inline_snapshot_is_inactive,
         )
+        if needs_results or finalize_without_results:
+            if active_cov is not None and not continuous_cold_cov:
+                finalize_cov_on_shutdown = True
+            event = "session_finalization_required" if needs_results else "session_finalization_requested"
+            chan.send({"event": event})
 
     # Preserve marker/keyword expressions loaded from project addopts or extra_pytest_args
     # when per-unit commands omit explicit CLI `-m`/`-k`.
@@ -10756,10 +11072,7 @@ def main() -> int:
                     tracer.end_collect()
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
 
-            if _worker_requires_session_finalization():
-                if active_cov is not None and not continuous_cold_cov:
-                    finalize_cov_on_shutdown = True
-                chan.send({"event": "session_finalization_required"})
+            _record_session_finalization_requirement()
 
             if collect_error or worker_plugin.collection_errors:
                 tracer.pause()
@@ -11213,10 +11526,7 @@ def main() -> int:
                 done_payload["trace_backend"] = tracer.backend
             if _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
-            if _worker_requires_session_finalization():
-                if active_cov is not None and not continuous_cold_cov:
-                    finalize_cov_on_shutdown = True
-                chan.send({"event": "session_finalization_required"})
+            _record_session_finalization_requirement()
             chan.send(done_payload)
     finally:
         tracer.uninstall()

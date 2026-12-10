@@ -186,6 +186,129 @@ async fn disabled_logfire_allows_cache_hits_until_a_dependency_changes() {
 }
 
 #[tokio::test]
+async fn explicitly_disabled_inline_snapshot_reruns_after_a_dependency_changes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; from importlib.metadata import version; raise SystemExit(not (sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12) and version('inline-snapshot') == '0.37.0' and version('pytest') == '9.1.1' and version('rich') == '14.3.2'))",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("check installed inline-snapshot profile")
+        .success()
+    {
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("test directory");
+    let repo = temp.path().join("repo");
+    let dependency = repo.join("dependency.py");
+    fixture(
+        &repo,
+        "",
+        "from dependency import VALUE\n\ndef test_dependency():\n    assert VALUE == 1\n",
+    );
+    fs::write(&dependency, "VALUE = 1\n").expect("write dependency");
+    fs::write(
+        repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert 8 * 5 == 40\n",
+    )
+    .expect("write independent case");
+    let mut opts = options(&repo, &temp.path().join("cache"), &python, false);
+    opts.run.trace_granularity = "symbol".to_owned();
+    opts.run.env_overrides.extend([
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+        (
+            "PYTEST_PLUGINS".to_owned(),
+            "inline_snapshot.pytest_plugin".to_owned(),
+        ),
+        (
+            "PYTEST_ADDOPTS".to_owned(),
+            pyrn_runner::ENV_REMOVE_SENTINEL.to_owned(),
+        ),
+        ("GITHUB_ACTIONS".to_owned(), "true".to_owned()),
+    ]);
+    opts.run.extra_pytest_args = vec!["--inline-snapshot=disable".to_owned()];
+
+    let cold = execute_unified_run(&opts).await.expect("cold Verify run");
+    assert_eq!(cold.report.passed, 2);
+    assert_eq!(cold.report.session_finalization_required, Some(false));
+    let warm = execute_unified_run(&opts).await.expect("warm Verify run");
+    assert_eq!(warm.report.tests_cached, 2);
+
+    fs::write(&dependency, "VALUE = 2\n").expect("change dependency");
+    let edited = execute_unified_run(&opts)
+        .await
+        .expect("run after dependency edit");
+    assert_eq!(edited.report.failed, 1);
+    assert_eq!(edited.report.tests_cached, 1);
+    assert!(edited.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_completion.py::test_dependency"
+            && row.outcome == pyrn_core::TestOutcome::Failed
+    }));
+
+    fs::write(&dependency, "VALUE = 1\n").expect("restore dependency");
+    for args in [vec!["--inline-snapshot=report".to_owned()], Vec::new()] {
+        opts.run.extra_pytest_args = args;
+        for _ in 0..2 {
+            let run = execute_unified_run(&opts)
+                .await
+                .expect("run reporting profile");
+            assert_eq!(run.report.passed, 2);
+            assert_eq!(run.report.tests_cached, 0);
+            assert_eq!(run.report.session_finalization_required, Some(true));
+        }
+    }
+
+    opts.run.extra_pytest_args = vec!["--inline-snapshot=disable".to_owned()];
+    for conftest in [
+        r#"import pytest
+from inline_snapshot.pytest_plugin import state
+
+@pytest.fixture(scope="session", autouse=True)
+def completion_diagnostic():
+    yield
+    state().disable_reason = "ci"
+"#,
+        r#"from inline_snapshot._core._snapshot_session import SnapshotSession
+
+original_report = SnapshotSession.show_report
+
+def replaced_report(self, console, **kwargs):
+    return original_report(self, console, **kwargs)
+
+SnapshotSession.show_report = replaced_report
+"#,
+        r#"import threading
+
+finished = threading.Event()
+background = threading.Thread(target=finished.wait, daemon=True)
+
+def pytest_configure():
+    background.start()
+
+def pytest_unconfigure():
+    finished.set()
+    background.join()
+"#,
+    ] {
+        fs::write(repo.join("conftest.py"), conftest).expect("change session completion");
+        for _ in 0..2 {
+            let run = execute_unified_run(&opts)
+                .await
+                .expect("run with a changed completion path");
+            assert_eq!(run.report.passed, 2);
+            assert_eq!(run.report.tests_cached, 0);
+            assert_eq!(run.report.session_finalization_required, Some(true));
+        }
+    }
+}
+
+#[tokio::test]
 async fn stock_tmp_path_teardown_allows_cache_hits_until_a_dependency_changes() {
     disabled_logfire_cache_round_trip(true).await;
 }
