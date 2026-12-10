@@ -103,7 +103,12 @@ Tests that create deeply nested `tmp_path` directories or SHA-256 filenames can 
 2. Canonicalized repository and cache paths strip Windows verbatim `\\?\` prefixes
    (`clean_canonical_path`) so Python, Git, and child processes receive standard native paths.
 
-If you still see path-length failures on Windows:
+For failures inside paths produced by `tmp_path`, set `TMPDIR`, `TEMP`, and `TMP` to the same
+short, writable directory in the PowerShell session that launches pytest or pyrn. Use the same
+temporary root for both runners when comparing performance. An xdist temporary directory adds
+worker and session names, which can make its paths longer than pyrn's for the same test.
+
+The repository checkout and cache path can also contribute.
 
 - Check whether `--cache-dir` or `PYRN_CACHE_DIR` points to a deeply nested path; move it to a
   short directory such as `C:\pyrn-cache`.
