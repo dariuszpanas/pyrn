@@ -39,6 +39,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Preserve fixtures from the root `conftest.py` when workers collect multiple units under
+  pytest 9.1. [Issue #332](https://github.com/dariuszpanas/pyrn/issues/332)
+- Keep files sharing a package fixture together when the checkout root is a Python package.
+  [Issue #331](https://github.com/dariuszpanas/pyrn/issues/331)
 - Keep tests sharing a package fixture together when parametrization can select package scope.
   [Issue #326](https://github.com/dariuszpanas/pyrn/issues/326)
 - Keep a test file on one worker when pytest parametrization supplies a computed fixture scope.

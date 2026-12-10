@@ -38,6 +38,7 @@ pub struct DiscoveredFile {
     /// fixtures (directly, transitively, or via fail-closed dynamic/autouse conftest definitions)
     /// are active for this test file. Files sharing any package root are scheduled as a
     /// lifecycle-aware group so package fixtures set up and tear down once per package.
+    /// An empty relative path denotes the repository root package.
     pub package_fixture_roots: Vec<String>,
     /// `true` strictly when this non-`.py` file was included speculatively by Rust directory
     /// traversal under an ancestor `pytest_collect_file` hook rather than targeted explicitly as a
@@ -24198,11 +24199,10 @@ fn resolve_effective_conftest_module_scope<'a>(
             root_plugin_summary.has_conftest_plugin_registration;
         let mut has_dynamic_startup_hook = root_plugin_summary.has_dynamic_startup_hook;
         for dir in chain_dirs {
-            let pkg_dir_rel = if dir != root_canon && dir.join("__init__.py").is_file() {
+            let pkg_dir_rel = if dir.join("__init__.py").is_file() {
                 dir.strip_prefix(root_canon)
                     .ok()
                     .map(|p| normalize_rel_path(&p.to_string_lossy()))
-                    .filter(|s| !s.is_empty())
             } else {
                 None
             };

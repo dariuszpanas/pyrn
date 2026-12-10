@@ -222,6 +222,15 @@ jobs:
             PYRN_REQUIRE_TRIO_SIGNATURE_TESTS=1 \
             cargo test -p pyrn-runner --test integration trio_signature --locked
 
+      - name: Verify root fixtures on pytest 9.1
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
+            cargo test -p pyrn-cli --test integration round2_cli_tests::root_ --locked
+          PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
+            cargo test -p pyrn-runner --test integration parallel_workers_keep_each_package_single_worker_and_run_non_package_scope_per_worker --locked
+
       - name: Run Django SQLite template regressions
         shell: bash
         run: |

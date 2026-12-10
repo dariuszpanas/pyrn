@@ -199,12 +199,13 @@ fn run_scoped_fixture_suite(
     python: &str,
     repo: &Path,
     state: &Path,
+    workers: &str,
     shard_module_fixtures: &str,
 ) -> (Option<i32>, serde_json::Value) {
     let report_path = state.join("run.json");
     let output = Command::new(pyrn_bin())
         .current_dir(repo)
-        .args(["run", "--python", python, "-w", "4", "--role", "verify"])
+        .args(["run", "--python", python, "-w", workers, "--role", "verify"])
         .args([
             "--tier",
             "strict",
@@ -281,7 +282,13 @@ def test_value(value):
     )
     .unwrap();
     let run = |shard_module_fixtures| {
-        run_scoped_fixture_suite(&python, repo.path(), state.path(), shard_module_fixtures)
+        run_scoped_fixture_suite(
+            &python,
+            repo.path(),
+            state.path(),
+            "4",
+            shard_module_fixtures,
+        )
     };
     let (exit, cold) = run("0");
     assert_eq!(exit, Some(0), "{cold}");
@@ -384,7 +391,7 @@ def test_add(bucket):
             .unwrap();
         }
     }
-    let run = || run_scoped_fixture_suite(&python, repo.path(), state.path(), "0");
+    let run = || run_scoped_fixture_suite(&python, repo.path(), state.path(), "4", "0");
     let (exit, cold) = run();
     assert_eq!(exit, Some(0), "{cold}");
     assert_eq!(cold["passed"].as_u64(), Some(4));
@@ -425,6 +432,173 @@ def test_add(bucket):
             })
             .count(),
         2,
+    );
+}
+
+#[test]
+fn root_package_fixture_keeps_files_together_and_checks_dependency() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    for (fixture_marker, parametrize) in [
+        ("@pytest.fixture(scope=\"package\")", ""),
+        (
+            "@pytest.fixture",
+            "@pytest.mark.parametrize(\"bucket\", [None], indirect=True, scope=\"package\")\n",
+        ),
+    ] {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("root_package");
+        let state = parent.path().join("state");
+        fs::create_dir_all(repo.join("examples")).unwrap();
+        fs::write(repo.join("__init__.py"), "").unwrap();
+        let dependency = repo.join("fixture_inputs.py");
+        fs::write(&dependency, "VALUE = 'before'\n").unwrap();
+        fs::write(
+            repo.join("conftest.py"),
+            format!(
+                r#"import pytest
+
+{fixture_marker}
+def bucket(request):
+    from .fixture_inputs import VALUE
+
+    assert request.scope == "package"
+    labels = []
+    yield labels, VALUE
+    assert sorted(labels) == ["a", "b"], "root package fixture saw different cases"
+"#,
+            ),
+        )
+        .unwrap();
+        for (file, label) in [("test_a.py", "a"), ("examples/test_b.py", "b")] {
+            fs::write(
+                repo.join(file),
+                format!(
+                    r#"import pytest
+
+{parametrize}def test_add(bucket):
+    labels, value = bucket
+    labels.append("{label}")
+    assert value == "before", "root fixture input changed"
+"#,
+                ),
+            )
+            .unwrap();
+        }
+        fs::write(
+            repo.join("examples/test_other.py"),
+            "def test_independent():\n    assert True\n",
+        )
+        .unwrap();
+
+        let run = || run_scoped_fixture_suite(&python, &repo, &state, "4", "0");
+        let (exit, cold) = run();
+        assert_eq!(exit, Some(0), "{cold}");
+        assert_eq!(cold["passed"], 3);
+        assert_eq!(cold["schedule_diagnostics"]["package_grouped_files"], 2);
+        assert_eq!(
+            cold["schedule_diagnostics"]["package_fixture_roots"],
+            serde_json::json!(["."]),
+        );
+
+        let (exit, warm) = run();
+        assert_eq!(exit, Some(0), "{warm}");
+        assert_eq!(warm["tests_cached"], 3);
+
+        fs::write(&dependency, "VALUE = 'after'\n").unwrap();
+        let (exit, changed) = run();
+        assert_eq!(exit, Some(1), "{changed}");
+        let results = changed["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3, "{changed}");
+        for row in results {
+            if row["nodeid"] == "examples/test_other.py::test_independent" {
+                assert_eq!(row["outcome"], "cached", "{changed}");
+            } else {
+                assert_eq!(row["outcome"], "failed", "{changed}");
+                assert!(
+                    row["longrepr"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("root fixture input changed")),
+                    "{changed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn root_conftest_fixture_survives_work_units_and_checks_dependency() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let dependency = repo.path().join("fixture_inputs.py");
+    fs::write(&dependency, "VALUE = 'before'\n").unwrap();
+    fs::write(
+        repo.path().join("conftest.py"),
+        r#"import pytest
+
+calls = []
+
+def fixture_scope(fixture_name, config):
+    return "package"
+
+@pytest.fixture(scope=fixture_scope)
+def bucket(request):
+    from fixture_inputs import VALUE
+    assert type(request.node).__name__ == "Session"
+    calls.append(1)
+    return VALUE, len(calls)
+"#,
+    )
+    .unwrap();
+    for file in ["test_a.py", "test_b.py"] {
+        fs::write(
+            repo.path().join(file),
+            "def test_fixture(bucket):\n    assert bucket == ('before', 1)\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        repo.path().join("test_other.py"),
+        "def test_independent():\n    assert True\n",
+    )
+    .unwrap();
+
+    let run = || run_scoped_fixture_suite(&python, repo.path(), state.path(), "1", "0");
+    let (exit, cold) = run();
+    assert_eq!(exit, Some(0), "{cold}");
+    assert_eq!(cold["passed"], 3);
+    assert_eq!(cold["worker_stats"][0]["units_run"], 3, "{cold}");
+
+    let (exit, warm) = run();
+    assert_eq!(exit, Some(0), "{warm}");
+    assert_eq!(warm["tests_cached"], 3);
+
+    fs::write(&dependency, "VALUE = 'after'\n").unwrap();
+    let (exit, changed) = run();
+    assert_eq!(exit, Some(1), "{changed}");
+    let results: std::collections::BTreeMap<_, _> = changed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["nodeid"].as_str().unwrap(),
+                item["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        results,
+        std::collections::BTreeMap::from([
+            ("test_a.py::test_fixture", "failed"),
+            ("test_b.py::test_fixture", "failed"),
+            ("test_other.py::test_independent", "cached"),
+        ]),
+        "{changed}"
     );
 }
 
