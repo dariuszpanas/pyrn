@@ -1249,6 +1249,37 @@ In a one-worker control, the baseline reran a collection-time signature test wit
 parked Trio workers. The candidate cached it. Changing its imported annotation from `int`
 to `str` made the test rerun and fail while the independent test still hit the cache.
 
+### FastAPI telemetry sharding control
+
+!!! note "Unreleased diagnostic comparison"
+
+    This comparison used pyrn source at `11159f4`. The second profile set
+    `PYRN_SHARD_MODULE_FIXTURES=1` for the run.
+
+FastAPI `0124309e` ran in Verify strict mode with symbol tracing, CPython 3.12.15,
+and `--no-logfire --inline-snapshot=disable`. Each profile started with an empty
+cache. The four invocations ran serially with 16 workers on 16 physical cores.
+They matched all 5,222 outcomes from the fresh grouped pytest-xdist reference
+at 29.58 s, with zero pyrn worker restarts.
+
+| Profile | Cold | Warm | Warm cases reused | Workers running the telemetry file in the warm run | Longest warm worker |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 30.97 s | 30.28 s | 1,935 | 1 | 20.44 s |
+| Module fixture sharding opt-in | 30.67 s | 24.13 s | 2,208 | 4 | 14.01 s |
+
+The default scheduler kept all 44 cases from
+`tests/test_telemetry/test_runtime.py` on one worker.
+Stock pytest collection reported only function-scoped fixtures for those cases.
+Conservative plugin and async discovery still kept the file together.
+The timings describe one cold and warm pair per profile.
+[Fixture classification and benchmark evidence](https://github.com/dariuszpanas/pyrn/issues/322) ·
+[Sharding options](configuration.md#runtime-cli-and-scheduler-variables)
+
+With sharding enabled, changing the decimal encoder made its previously cached
+test rerun and fail. The edited run matched all 5,222 fresh pytest-xdist outcomes
+and retained four of 1,213 previously cached families.
+[Encoder edit investigation](https://github.com/dariuszpanas/pyrn/issues/314)
+
 ## Performance trade-offs
 
 Runtime fingerprinting and dependency tracing let Verify CAS reuse passing results when their

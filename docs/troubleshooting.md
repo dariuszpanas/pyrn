@@ -250,6 +250,19 @@ protocol (`fast_path_tests = 0`) unless explicitly disabled via
 fixture behaves unexpectedly when fast-path is opted into, re-run with `--no-fast-path` and remove
 any non-pure fixture from `pure_autouse_guards`.
 
+## One worker finishes much later than the others
+
+In a `--json-out` report, check `worker_stats` for the longest worker and
+`schedule_diagnostics.slowest_file_unsharded_reason` for the scheduler's reason.
+A value of `module_fixture` can come from a declared fixture or from conservative
+discovery of an async test or plugin. Keeping the file together preserves its
+fixture lifecycle on one worker.
+
+The module fixture sharding opt-in applies to the suite. Review the affected
+fixtures and compare case IDs and outcomes before using it.
+[Scheduler environment variables](configuration.md#runtime-cli-and-scheduler-variables) ·
+[FastAPI telemetry comparison](benchmarks.md#fastapi-telemetry-sharding-control)
+
 ## Unexpected full-suite TIA fallbacks
 
 When `pyrn plan` or `pyrn run --tia` selects the entire suite unexpectedly, inspect the fallback
