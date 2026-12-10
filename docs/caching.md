@@ -225,6 +225,10 @@ tracing.
     missing evidence keep the ordinary reflection taint.
     [Issue #292](https://github.com/dariuszpanas/pyrn/issues/292)
 
+    The resolved class can use a metaclass with native lookup and the standard
+    `__class__` descriptor. Custom lookup keeps the reflection taint.
+    [Issue #302](https://github.com/dariuszpanas/pyrn/issues/302)
+
 !!! note "Unreleased"
     Verify with symbol tracing can reuse passing results when CPython 3.12 confirms that a
     module-level set containing `types.CodeType` or `types.FunctionType` is read only for

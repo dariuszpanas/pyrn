@@ -626,7 +626,11 @@ if sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12):
     let repo = temp.path().join("repo");
     let dependency = repo.join("dependency.py");
     write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
-    write_text(&dependency, "VALUE_TYPE = str\n");
+    let native_annotation = "class NativeMeta(type):\n    pass\n\nclass Model(metaclass=NativeMeta):\n    expected = True\n";
+    write_text(
+        &dependency,
+        &format!("VALUE_TYPE = str\n\n{native_annotation}"),
+    );
     write_text(
         &repo.join("test_resolved.py"),
         r#"import typing
@@ -645,7 +649,7 @@ def test_resolved():
         &repo.join("test_forwarding.py"),
         r#"import sys
 import typing
-from dependency import VALUE_TYPE
+from dependency import Model, VALUE_TYPE
 
 def _eval_type(value, globals_, locals_, type_params=None):
     if sys.version_info >= (3, 14):
@@ -659,6 +663,35 @@ def _eval_type(value, globals_, locals_, type_params=None):
 def test_forwarding():
     result = _eval_type(VALUE_TYPE, {}, {}, None)
     assert result is str
+    model = _eval_type(Model, {}, {}, None)
+    assert model.expected is True
+"#,
+    );
+    write_text(
+        &repo.join("test_metaclass.py"),
+        r#"import typing
+from dependency import Model
+
+def test_native_lookup():
+    result = typing._eval_type(Model, {}, {})
+    assert result.expected is True
+"#,
+    );
+    write_text(
+        &repo.join("test_custom_lookup.py"),
+        r#"import typing
+
+class CustomMeta(type):
+    @property
+    def __class__(cls):
+        return type
+
+class Model(metaclass=CustomMeta):
+    expected = True
+
+def test_custom_lookup():
+    result = typing._eval_type(Model, {}, {})
+    assert result.expected is True
 "#,
     );
 
@@ -719,7 +752,7 @@ def test_rebound(monkeypatch):
     let cold = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("cold run");
-    assert_eq!(cold.report.passed, 5);
+    assert_eq!(cold.report.passed, 7);
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
@@ -739,6 +772,20 @@ def test_rebound(monkeypatch):
         outcome(&warm.report, "test_forwarding.py::test_forwarding"),
         resolved_warm
     );
+    assert_eq!(
+        outcome(&warm.report, "test_metaclass.py::test_native_lookup"),
+        resolved_warm
+    );
+    assert_eq!(
+        outcome(&warm.report, "test_custom_lookup.py::test_custom_lookup"),
+        TestOutcome::Passed
+    );
+    assert!(warm.report.traces.iter().any(|trace| {
+        trace.nodeid == "test_custom_lookup.py::test_custom_lookup"
+            && trace.taint_reasons.iter().any(|reason| {
+                reason == "dynamic:reflect_line:test_custom_lookup.py::test_custom_lookup"
+            })
+    }));
     assert_eq!(
         outcome(&warm.report, "test_forward.py::test_forward"),
         TestOutcome::Passed
@@ -762,7 +809,13 @@ def test_rebound(monkeypatch):
                 .any(|reason| reason == "dynamic:reflect_line:test_rebound.py::test_rebound")
     }));
 
-    write_text(&dependency, "VALUE_TYPE = int\n");
+    write_text(
+        &dependency,
+        &format!(
+            "VALUE_TYPE = int\n\n{}",
+            native_annotation.replace("True", "False")
+        ),
+    );
     let edited = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("edited dependency");
@@ -772,6 +825,10 @@ def test_rebound(monkeypatch):
     );
     assert_eq!(
         outcome(&edited.report, "test_forwarding.py::test_forwarding"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&edited.report, "test_metaclass.py::test_native_lookup"),
         TestOutcome::Failed
     );
     assert_eq!(

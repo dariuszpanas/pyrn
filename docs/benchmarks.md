@@ -402,9 +402,9 @@ separately from its test requests. [Hosted django-ray comparison](https://github
 ### Warm reuse on qualified suite profiles
 
 !!! note "Unreleased measurements"
-    The native Windows checks use the build with verified native annotation
-    lookup. The django-ray row comes from a separate WSL 2 comparison using
-    the shared trace merge build.
+    Flask, Rich, and FastAPI use the native signature lookup build. The Pydantic
+    row uses the later verified metaclass type evaluator. The django-ray row comes
+    from a separate WSL 2 comparison using the shared trace merge build.
     [Unreleased changes](changelog.md#unreleased)
 
 Each cold/warm pair ran serially with 16 active workers on 16 physical cores
@@ -416,18 +416,15 @@ gives its revision, selection, and plugin or fixture settings.
 | --- | --- | ---: | ---: | ---: | ---: |
 | [Flask](#flask-with-prefix-scoped-result-reuse) | Windows | 494 | 2.43 s | 2.08 s | 207 |
 | [Rich](#rich-with-guarded-checkout-paths-on-native-windows) | Windows | 1,007 | 4.30–4.37 s | 2.30–3.92 s | 672–775 |
-| [Pydantic](#pydantic-passive-type-registries-on-native-windows) | Windows | 12,844 | 14.76–15.09 s | 14.52–14.91 s | 1,023–1,090 |
+| [Pydantic](#pydantic-with-verified-metaclass-type-evaluation-on-native-windows) | Windows | 12,844 | 15.02 s | 14.67 s | 1,350–1,737 |
 | [FastAPI](#fastapi-with-verified-annotation-lookups-on-native-windows) | Windows | 5,222 | 30.73 s | 29.46 s | 1,888–2,028 |
 | [django-ray](#django-ray-conditional-completion-and-shared-traces) | WSL 2 | 12,673 | 44.12 s | 46.99 s | 2,897–2,922 |
 
 Flask matched its prior native Windows inventory. Rich, Pydantic, FastAPI,
 and django-ray matched the respective pytest-xdist outcome references.
-The FastAPI and django-ray elapsed times are medians from two cold/warm pairs per build.
+The FastAPI, Pydantic, and django-ray times are medians from two cold/warm pairs per build.
 Rich's two order-reversed comparisons took 2.30 s warm on main and 2.30–2.37 s with
 the updated build. The displayed range also includes the first 3.92 s warm check.
-Pydantic's order-reversed main pairs took 14.31–14.96 s warm and reused 1,143–1,552 cases.
-The changed hit counts were concentrated in the existing type-evaluation and registry
-traces. [Pydantic worker-schedule investigation](https://github.com/dariuszpanas/pyrn/issues/302)
 [Cache tier guarantees](caching.md#what-a-cache-hit-verifies)
 
 ### Unreleased workstation comparison
@@ -1035,6 +1032,29 @@ The two warm runs reused results from 351 and 373 test families. Median warm ela
 regression changes an imported type and confirms that both dependent cases rerun while the
 unrelated result stays cached. The constructor cases still run on warm passes.
 [Cache tracing rules](caching.md)
+
+### Pydantic with verified metaclass type evaluation on native Windows
+
+!!! note "Unreleased comparison"
+    The updated build verifies native metaclass lookup when the CPython 3.12
+    typing evaluator returns an already-resolved class.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Collection-order investigation](https://github.com/dariuszpanas/pyrn/issues/302)
+
+Pydantic `37dc34b4` ran with the [same native Windows profile and original registries](#pydantic-passive-type-registries-on-native-windows).
+Both builds ran two serial cold/warm pairs, in opposite build order, with 16 active
+workers on 16 physical cores. All eight invocations matched the 12,844 pytest-xdist
+outcomes and had zero worker restarts.
+
+| pyrn build | Median cold | Median warm | Warm passing cases reused |
+| --- | ---: | ---: | ---: |
+| Native signature lookup baseline | 15.20 s | 14.72 s | 1,085–1,409 |
+| Verified metaclass type evaluation | 15.02 s | 14.67 s | 1,350–1,737 |
+
+The collection-order control retained both the resolved and independent warm results
+after importing a native-metaclass class. A real forward reference still triggered the
+reflective fallback in that control. The dependency-edit regression checks both the
+direct and forwarded evaluator calls.
 
 ## Performance trade-offs
 
