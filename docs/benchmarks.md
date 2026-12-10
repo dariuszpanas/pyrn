@@ -402,10 +402,9 @@ separately from its test requests. [Hosted django-ray comparison](https://github
 ### Warm reuse on qualified suite profiles
 
 !!! note "Unreleased measurements"
-    These comparisons use pyrn source and the workload profiles linked below.
-    The native Windows checks used the tree reviewed in
-    [PR #299](https://github.com/dariuszpanas/pyrn/pull/299). The django-ray row
-    comes from a separate WSL 2 comparison using the shared trace merge build.
+    The native Windows checks use the build with verified native annotation
+    lookup. The django-ray row comes from a separate WSL 2 comparison using
+    the shared trace merge build.
     [Unreleased changes](changelog.md#unreleased)
 
 Each cold/warm pair ran serially with 16 active workers on 16 physical cores
@@ -415,19 +414,20 @@ gives its revision, selection, and plugin or fixture settings.
 
 | Suite profile | Host | Cases matched | pyrn cold | pyrn warm | Warm passing cases reused |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [Flask](#flask-with-prefix-scoped-result-reuse) | Windows | 494 | 2.76 s | 2.05 s | 207 |
-| [Rich](#rich-with-guarded-checkout-paths-on-native-windows) | Windows | 1,007 | 4.90 s | 2.28 s | 676 |
-| [Pydantic](#pydantic-passive-type-registries-on-native-windows) | Windows | 12,844 | 14.80–19.68 s | 14.47–14.63 s | 1,334–1,422 |
-| [FastAPI](#fastapi-parallel-dynamic-edge-assembly-on-native-windows) | Windows | 5,222 | 29.74–29.90 s | 29.46–29.63 s | 809–1,194 |
+| [Flask](#flask-with-prefix-scoped-result-reuse) | Windows | 494 | 2.43 s | 2.08 s | 207 |
+| [Rich](#rich-with-guarded-checkout-paths-on-native-windows) | Windows | 1,007 | 4.30–4.37 s | 2.30–3.92 s | 672–775 |
+| [Pydantic](#pydantic-passive-type-registries-on-native-windows) | Windows | 12,844 | 14.76–15.09 s | 14.52–14.91 s | 1,023–1,090 |
+| [FastAPI](#fastapi-with-verified-annotation-lookups-on-native-windows) | Windows | 5,222 | 30.73 s | 29.46 s | 1,888–2,028 |
 | [django-ray](#django-ray-conditional-completion-and-shared-traces) | WSL 2 | 12,673 | 44.12 s | 46.99 s | 2,897–2,922 |
 
 Flask matched its prior native Windows inventory. Rich, Pydantic, FastAPI,
 and django-ray matched the respective pytest-xdist outcome references.
-The django-ray elapsed times are medians from two pairs. The Pydantic range
-shows both Windows pairs on the reviewed tree. The same-workstation Pydantic recheck
-measured 15.03 s cold and 14.79 s warm with the passive-registry build
-and 14.80 s cold and 14.47 s warm with the reviewed build.
-[Passive registry comparison](#pydantic-passive-type-registries-on-native-windows)
+The FastAPI and django-ray elapsed times are medians from two cold/warm pairs per build.
+Rich's two order-reversed comparisons took 2.30 s warm on main and 2.30–2.37 s with
+the updated build. The displayed range also includes the first 3.92 s warm check.
+Pydantic's order-reversed main pairs took 14.31–14.96 s warm and reused 1,143–1,552 cases.
+The changed hit counts were concentrated in the existing type-evaluation and registry
+traces. [Pydantic worker-schedule investigation](https://github.com/dariuszpanas/pyrn/issues/302)
 [Cache tier guarantees](caching.md#what-a-cache-hit-verifies)
 
 ### Unreleased workstation comparison
@@ -811,6 +811,28 @@ and 9% for both pyrn invocations. The loopback `TIME_WAIT` count was at most
 36 at each start. Recovery took about two minutes between invocations and
 is excluded from the timings.
 [Native Windows benchmark procedure](#reproducing-the-measurements)
+
+### FastAPI with verified annotation lookups on native Windows
+
+!!! note "Unreleased comparison"
+    The updated build verifies resolved annotations with native class lookup and
+    exact built-in generic aliases and unions on CPython 3.12.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Signature trace investigation](https://github.com/dariuszpanas/pyrn/issues/301)
+
+FastAPI `0124309e` used the [same Windows and pytest profile](#fastapi-signature-reuse-with-pytest-timeout-on-native-windows)
+with the stock 20-second timer. Two serial cold/warm pairs per build used 16 active
+workers on 16 physical cores. Build order was reversed for the second comparison.
+All eight runs matched 5,222 grouped pytest-xdist outcomes, with zero worker restarts
+and loopback TCP connections near idle at the start of each sample.
+
+| pyrn build | Median cold | Median warm | Median cold cache store | Warm passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| Main runtime `878a1c5` | 29.75 s | 29.64 s | 1.670 s | 839–842 |
+| Verified native annotation lookups | 30.73 s | 29.46 s | 2.034 s | 1,888–2,028 |
+
+A separate collection diagnostic observed 1,915 calls to the signature helper with
+each worker implementation. Verified calls increased from 1,346 to 1,786.
 
 ### FastAPI parallel trace snapshots
 

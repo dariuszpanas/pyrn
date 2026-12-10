@@ -6070,7 +6070,21 @@ raise SystemExit(not (
         "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
     );
     let app = repo.join("app/__init__.py");
-    write_text(&app, "def handle(value: int):\n    return value\n");
+    let annotation_type = repo.join("app/annotation_type.py");
+    let dependency_source = concat!(
+        "class NativeLookup(type):\n    pass\n\n",
+        "class Annotation(metaclass=NativeLookup):\n    expected = True\n"
+    );
+    write_text(&annotation_type, dependency_source);
+    write_text(
+        &app,
+        r#"from .annotation_type import Annotation
+
+
+def handle(value: Annotation, items: list[Annotation], union: int | None, primitive: int):
+    return value
+"#,
+    );
     write_text(
         &repo.join("tests/test_annotation.py"),
         r#"import inspect
@@ -6079,7 +6093,7 @@ from app import handle
 
 def test_resolved():
     info = inspect.signature(handle, eval_str=True)
-    assert info.parameters["value"].annotation is int
+    assert info.parameters["value"].annotation.expected is True
 "#,
     );
     write_text(
@@ -6094,6 +6108,46 @@ def handle(value: "int"):
 def test_requires_evaluation():
     info = inspect.signature(handle, eval_str=True)
     assert info.parameters["value"].annotation is int
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_custom_lookup.py"),
+        r#"import inspect
+
+import pytest
+
+
+class DescriptorLookup(type):
+    @property
+    def __class__(cls):
+        return type
+
+
+class AttributeLookup(type):
+    def __getattribute__(cls, name):
+        return type.__getattribute__(cls, name)
+
+
+class WithDescriptor(metaclass=DescriptorLookup):
+    pass
+
+
+class WithAttributeLookup(metaclass=AttributeLookup):
+    pass
+
+
+def descriptor_target(value: WithDescriptor):
+    return value
+
+
+def attribute_target(value: WithAttributeLookup):
+    return value
+
+
+@pytest.mark.parametrize("target", [descriptor_target, attribute_target])
+def test_custom_lookup(target):
+    info = inspect.signature(target, eval_str=True)
+    assert "value" in info.parameters
 "#,
     );
     write_text(
@@ -6178,6 +6232,24 @@ def test_custom_timer():
         outcomes["tests/test_string.py::test_requires_evaluation"],
         TestOutcome::Passed
     );
+    let custom_lookups: Vec<_> = warm
+        .report
+        .traces
+        .iter()
+        .filter(|trace| trace.file_path == "tests/test_custom_lookup.py")
+        .collect();
+    assert_eq!(custom_lookups.len(), 2, "{:?}", warm.report.results);
+    for trace in custom_lookups {
+        assert_eq!(outcomes[trace.nodeid.as_str()], TestOutcome::Passed);
+        assert!(
+            trace
+                .taint_reasons
+                .iter()
+                .any(|reason| reason.starts_with("dynamic:reflect_line:")),
+            "{:?}",
+            trace.taint_reasons
+        );
+    }
     if with_timeout {
         assert_eq!(
             outcomes["tests/test_custom_timer.py::test_custom_timer"],
@@ -6192,7 +6264,10 @@ def test_custom_timer():
         }));
     }
 
-    write_text(&app, "def handle(value: bytes):\n    return value\n");
+    write_text(
+        &annotation_type,
+        &dependency_source.replace("True", "False"),
+    );
     let changed = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("run after changing only the annotation");
