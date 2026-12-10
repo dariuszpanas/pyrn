@@ -6180,6 +6180,231 @@ def test_2_sibling_inherits_file_taint():
     }
 }
 
+fn trio_signature_python() -> Option<String> {
+    let required = std::env::var_os("PYRN_REQUIRE_TRIO_SIGNATURE_TESTS").is_some();
+    let python = test_python().filter(|python| {
+        Command::new(python)
+            .args([
+                "-c",
+                r#"import hashlib, inspect, sys
+from importlib.metadata import version
+from pathlib import Path
+
+assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12)
+assert version("trio") == "0.32.0"
+source = Path(inspect.__file__).read_bytes().replace(b"\r\n", b"\n")
+assert hashlib.sha256(source).hexdigest() == "5c54ebf0bfdc25397750e5d0f63800751650ee50e65325ff3ea4069c9bfa5f75"
+"#,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    assert!(
+        !required || python.is_some(),
+        "Trio signature regressions require the reviewed CPython 3.12 and Trio 0.32.0"
+    );
+    python
+}
+
+#[tokio::test]
+async fn trio_signature_reuses_collection_and_invalidates_edited_dependency() {
+    let Some(python) = trio_signature_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let annotation = repo.join("app/annotation.py");
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    );
+    write_text(&repo.join("app/__init__.py"), "");
+    write_text(&annotation, "ExpectedType = int\n");
+    write_text(
+        &repo.join("app/endpoint.py"),
+        "from .annotation import ExpectedType\n\ndef handle(value: ExpectedType):\n    return value\n",
+    );
+    write_text(
+        &repo.join("tests/test_signature.py"),
+        r#"import inspect
+import sys
+import threading
+import time
+
+from trio._core._thread_cache import ThreadCache, WorkerThread
+from app.endpoint import handle
+
+pool = ThreadCache()
+released = threading.Event()
+finished = (threading.Event(), threading.Event())
+for event in finished:
+    pool.start_thread_soon(released.wait, lambda result, event=event: event.set())
+released.set()
+assert all(event.wait(5) for event in finished)
+wait_code = WorkerThread._work.__code__
+deadline = time.monotonic() + 5
+while sum(frame.f_code is wait_code and frame.f_lasti == 58
+          for frame in sys._current_frames().values()) != 2:
+    assert time.monotonic() < deadline
+    time.sleep(0.005)
+
+def read_signature(target):
+    return inspect.signature(target, eval_str=True)
+
+signature = read_signature(handle)
+
+def test_resolved_annotation():
+    assert signature.parameters["value"].annotation is int
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert len('abc') == 3\n",
+    );
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    assert!(cold.report.traces.iter().any(|trace| {
+        trace.nodeid == "tests/test_signature.py::test_resolved_annotation"
+            && trace
+                .read_assets
+                .iter()
+                .any(|path| path == "app/endpoint.py")
+    }));
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+
+    write_text(&annotation, "ExpectedType = str\n");
+    let edited = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("run after changing the annotation provider");
+    let outcomes: BTreeMap<_, _> = edited
+        .report
+        .results
+        .iter()
+        .map(|test| (test.nodeid.as_str(), test.outcome))
+        .collect();
+    assert_eq!(
+        outcomes["tests/test_signature.py::test_resolved_annotation"],
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcomes["tests/test_independent.py::test_independent"],
+        TestOutcome::Cached
+    );
+}
+
+#[test]
+fn trio_signature_wait_observation_does_not_survive_a_job_or_callback_change() {
+    let Some(python) = trio_signature_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let worker = tmp.path().join("pyrn_worker.py");
+    write_text(&worker, pyrn_runner::EMBEDDED_WORKER_PY);
+    let output = Command::new(python)
+        .args([
+            "-c",
+            r#"import hashlib
+import marshal
+import runpy
+import sys
+import threading
+import time
+
+from trio._core._thread_cache import ThreadCache, WorkerThread
+
+worker = runpy.run_path(sys.argv[1])
+arm, checkpoint, disarm = worker["_signature_trio_guard"](hashlib.sha256, marshal.dumps)
+sys.addaudithook(worker["_audit_hook"])
+mon = sys.monitoring
+target = WorkerThread._work.__code__
+
+def discover(code, _offset):
+    if code is target:
+        arm(code, 4, lambda: True)
+    return mon.DISABLE
+
+def parked():
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        still_parked = checkpoint()
+        if still_parked is not None:
+            return still_parked
+        time.sleep(0.005)
+    raise AssertionError("Trio did not reach an observed lock wait")
+
+mon.use_tool_id(4, "pyrn-worker-tia-repo")
+mon.use_tool_id(5, "signature-discovery")
+mon.register_callback(5, mon.events.PY_START, discover)
+mon.set_events(5, mon.events.PY_START)
+cache = ThreadCache()
+done = threading.Event()
+
+def finish_job():
+    done.clear()
+    cache.start_thread_soon(lambda: 5, lambda outcome: done.set())
+    assert done.wait(5)
+
+try:
+    finish_job()
+    first = parked()
+    assert first()
+    finish_job()
+    second = parked()
+    assert second() and not first()
+    unobserved = threading.Event()
+    thread = threading.Thread(target=unobserved.wait)
+    thread.start()
+    try:
+        assert checkpoint() is None and not second()
+    finally:
+        unobserved.set()
+        thread.join(5)
+        assert not thread.is_alive()
+    mon.register_callback(4, mon.events.C_RETURN, None)
+    assert checkpoint() is None and not second()
+finally:
+    disarm()
+    mon.set_events(5, 0)
+    mon.register_callback(5, mon.events.PY_START, None)
+    mon.free_tool_id(5)
+    mon.free_tool_id(4)
+"#,
+        ])
+        .arg(worker)
+        .output()
+        .expect("probe real Trio lock acquisitions");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
 async fn resolved_signature_cache_invalidates_when_an_annotation_changes() {
     resolved_signature_round_trip(false).await;

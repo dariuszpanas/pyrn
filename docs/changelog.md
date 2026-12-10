@@ -9,6 +9,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- Reuse resolved signature reads during collection while reviewed Trio workers stay in the
+  same observed native lock calls. Woken workers and incomplete monitoring retain reflection
+  taints. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
 - Serialize detailed JSON reports directly from the run results and traces to reduce report-writing work.
   [Issue #309](https://github.com/dariuszpanas/pyrn/issues/309)
 - Preserve independent strict cache hits when verified symbol traces show a package initializer

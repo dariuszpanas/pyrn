@@ -1218,6 +1218,37 @@ release-boundary failures and a Windows filesystem race that occurred in both ru
 Pyrn took 61.11 s with zero worker restarts and pytest-xdist took 89.15 s.
 [Django-ray filesystem race](https://github.com/dariuszpanas/django-ray/issues/878)
 
+### FastAPI signature reads with parked Trio workers
+
+!!! note "Unreleased comparison"
+    Collection can reuse verified signature reads while Trio workers remain in observed
+    native lock waits. [Unreleased changes](changelog.md#unreleased)
+    · [Signature reuse investigation](https://github.com/dariuszpanas/pyrn/issues/317)
+
+Two cold/warm pairs per build ran serially on native Windows with 16 active workers on
+16 physical cores. The workload was FastAPI `0124309e` with CPython 3.12.15, pytest 9.1.1,
+Trio 0.32.0, Verify strict symbol tracing, `--no-logfire`, and `--inline-snapshot=disable`.
+Each pair started with an empty result cache. Loopback connections drained before each
+invocation. All 5,222 case outcomes matched the fresh pytest-xdist 3.8.0 reference, which
+took 29.58 s. Pyrn recorded zero worker restarts.
+[Baseline source](https://github.com/dariuszpanas/pyrn/tree/4ab2ed27e04e6092ced7c428829d9762a2a80e32)
+
+| Build | Pair | Cold elapsed | Warm elapsed | Warm passing cases reused | Warm families reused |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 1 | 27.84 s | 27.05 s | 1,436 | 665 |
+| Baseline | 2 | 27.99 s | 26.69 s | 2,282 | 1,200 |
+| Collection wait observation | 1 | 30.18 s | 26.98 s | 2,287 | 1,213 |
+| Collection wait observation | 2 | 27.73 s | 26.55 s | 2,127 | 1,116 |
+
+The candidate reused 899 of the same families on both warm runs. The baseline pairs shared
+556. Of the 899 candidate families, 151 missed both baseline warm runs. They had a signature taint in both
+baseline cold traces and had no signature taint in either candidate cold trace. The warm
+case counts still varied with worker assignment.
+
+In a one-worker control, the baseline reran a collection-time signature test with two
+parked Trio workers. The candidate cached it. Changing its imported annotation from `int`
+to `str` made the test rerun and fail while the independent test still hit the cache.
+
 ## Performance trade-offs
 
 Runtime fingerprinting and dependency tracing let Verify CAS reuse passing results when their
