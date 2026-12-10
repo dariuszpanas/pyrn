@@ -545,6 +545,13 @@ async fn restored_import_forces_dependency_rerun(daemon: bool) {
     let signal = temp.path().join("worker.txt");
     let module = repo.join("sampledep.py");
     let signal_literal = serde_json::to_string(&signal.to_string_lossy()).unwrap();
+    let stale_source = "# unchanged\nvalue = \"stale\"\n";
+    let transient_source = "# transient\nvalue = \"fresh\"\n";
+    let stable_source = "value = \"fresh\"\n";
+    assert_eq!(stale_source.len(), transient_source.len());
+    let stale_literal = serde_json::to_string(stale_source).unwrap();
+    let transient_literal = serde_json::to_string(transient_source).unwrap();
+    let stable_literal = serde_json::to_string(stable_source).unwrap();
     fs::create_dir_all(&repo).unwrap();
     fs::write(
         repo.join("pytest.ini"),
@@ -564,17 +571,17 @@ def test_import():
     signal = Path({signal_literal})
     source = Path("sampledep.py")
     signal.write_text("waiting", encoding="ascii")
+    contents = source.read_text(encoding="ascii")
     deadline = monotonic() + 2
-    while "fresh" not in source.read_text(encoding="ascii") and monotonic() < deadline:
+    while contents not in ({transient_literal}, {stable_literal}) and monotonic() < deadline:
         sleep(0.01)
+        contents = source.read_text(encoding="ascii")
     from sampledep import value
-    if value == "fresh":
+    if contents == {transient_literal} and value == "fresh":
         signal.write_text("observed", encoding="ascii")
-        deadline = monotonic() + 2
-        while "fresh" in source.read_text(encoding="ascii") and monotonic() < deadline:
+        while source.read_text(encoding="ascii") != {stale_literal}:
             sleep(0.01)
-        if "stale" in source.read_text(encoding="ascii"):
-            signal.write_text("restored", encoding="ascii")
+        signal.write_text("restored", encoding="ascii")
     assert value == "fresh"
 "#
         ),
@@ -585,7 +592,6 @@ def test_import():
     // header truncates the modification time, so equal-sized edits can share its key.
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let second = UNIX_EPOCH + Duration::from_secs(now.as_secs() - 10);
-    let stale_source = "value = \"stale\"\n";
     write_source_version(&module, stale_source, second + Duration::from_millis(100));
     let handle = if daemon {
         Some(start(&repo, &cache, &python, "fast").await)
@@ -598,10 +604,13 @@ def test_import():
         wait_for_payload_test(&signal, "waiting").await;
         write_source_version(
             &module,
-            "value = \"fresh\"\n",
+            transient_source,
             second + Duration::from_millis(200),
         );
         wait_for_payload_test(&signal, "observed").await;
+        // A truncating write can expose an empty file before old contents are restored.
+        fs::write(&module, b"").unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
         write_source_version(&module, stale_source, second + Duration::from_millis(300));
     });
     let edited = edited.unwrap();
@@ -628,7 +637,7 @@ def test_import():
         );
     }
 
-    fs::write(&module, "value = \"fresh\"\n").unwrap();
+    fs::write(&module, stable_source).unwrap();
     let stable = execute_unified_run(&opts).await.unwrap();
     assert_eq!(
         (stable.report.exit_code, stable.cache_seeded),
