@@ -427,6 +427,34 @@ Rich's two order-reversed comparisons took 2.30 s warm on main and 2.30–2.37 s
 the updated build. The displayed range also includes the first 3.92 s warm check.
 [Cache tier guarantees](caching.md#what-a-cache-hit-verifies)
 
+### Cache reuse after dependency edits
+
+!!! note "Unreleased measurements"
+    These native Windows checks used pyrn at `5affdda`.
+    [Benchmark source revision](https://github.com/dariuszpanas/pyrn/tree/5affdda7c633775f1fe41f628bddaa5e312f38de)
+    · [Unreleased changes](changelog.md#unreleased)
+
+Each edit and its unchanged control started from the same warmed Verify CAS cache in the same
+checkout. The runs used strict caching and symbol tracing, requested 16 workers, and pinned both
+runners to one hardware thread per physical core. A cached family counts a passing test and all
+of its parameterized cases together. The Rich profile used the fixture-local table adjustment.
+[Workstation comparison](#unreleased-workstation-comparison)
+
+| Suite and input change | Cases matched to pytest-xdist | Unchanged cached families | After-edit cached families |
+| --- | ---: | ---: | ---: |
+| Flask `49943b5` · Change the separator in `tests/templates/context_template.html` | 494 | 176 | 28 |
+| Rich `3a109cc` · Change the `blend_rgb` default from `0.5` to `0.0` | 1,007 | 616 | 0 |
+| Rich `3a109cc` · Set `COLUMNS=8` | 1,007 | 604 | 383 |
+
+The affected tests passed from cache in the unchanged controls. The corresponding changes made
+`test_context_processing`, `test_blend_rgb`, and `test_markup_switch` rerun and fail as expected.
+All outcomes matched fresh pytest-xdist 3.8.0 runs, with zero pyrn worker restarts.
+
+A recorded directory listing contributed to the broader Flask reruns. Rich's conservative
+source closure invalidated every warm hit after the edit to `rich/color.py`. In the environment
+probe, `test_blend_rgb` stayed cached. [Mutation evidence](https://github.com/dariuszpanas/pyrn/issues/219)
+· [Rich source-edit investigation](https://github.com/dariuszpanas/pyrn/issues/305)
+
 ### Unreleased workstation comparison
 
 !!! note "Unreleased"
