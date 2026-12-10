@@ -245,6 +245,77 @@ fn run_scoped_fixture_suite_with_args(
 }
 
 #[test]
+fn warm_trace_rebuild_retains_cached_dependency_witnesses() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    fs::write(
+        repo.path().join(".pyrn.toml"),
+        "tainted_markers = [\"always_run\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\nmarkers = always_run: execute on every run\n",
+    )
+    .unwrap();
+    let dependency = repo.path().join("trace_input.py");
+    fs::write(&dependency, "VALUE = 'before'\n").unwrap();
+    fs::write(
+        repo.path().join("test_dependent.py"),
+        "from trace_input import VALUE\n\ndef test_dependent():\n    assert VALUE == 'before', 'trace input changed'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_independent.py"),
+        "import pytest\n\n@pytest.mark.parametrize('value', range(270))\ndef test_independent(value):\n    assert value >= 0\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_fresh.py"),
+        "import pytest\n\n@pytest.mark.always_run\ndef test_fresh():\n    assert True\n",
+    )
+    .unwrap();
+
+    let run = || run_scoped_fixture_suite(&python, repo.path(), state.path(), "4", "0");
+    let (status, cold) = run();
+    assert_eq!(status, Some(0), "{cold}");
+    assert_eq!(cold["passed"], 272, "{cold}");
+    assert_eq!(cold["traces"].as_array().unwrap().len(), 272, "{cold}");
+
+    let (status, warm) = run();
+    assert_eq!(status, Some(0), "{warm}");
+    assert_eq!(warm["tests_cached"], 2, "{warm}");
+    assert_eq!(warm["passed"], 1, "{warm}");
+    assert_eq!(warm["traces"].as_array().unwrap().len(), 1, "{warm}");
+
+    fs::write(&dependency, "VALUE = 'after'\n").unwrap();
+    let (status, changed) = run();
+    assert_eq!(status, Some(1), "{changed}");
+    assert_eq!(changed["tests_cached"], 1, "{changed}");
+    assert_eq!(changed["failed"], 1, "{changed}");
+    let results = changed["results"].as_array().unwrap();
+    assert!(
+        results.iter().any(|row| {
+            row["nodeid"] == "test_independent.py::test_independent" && row["outcome"] == "cached"
+        }),
+        "{changed}"
+    );
+    assert!(
+        results.iter().any(|row| {
+            row["nodeid"] == "test_dependent.py::test_dependent"
+                && row["outcome"] == "failed"
+                && row["longrepr"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("trace input changed"))
+        }),
+        "{changed}"
+    );
+}
+
+#[test]
 fn computed_parametrization_scope_keeps_fixture_together_and_checks_dependency() {
     let Some(python) = find_test_python() else {
         return;

@@ -9,6 +9,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- Release the previous dynamic trace index before persisting new traces and rebuilding the index.
+  Free large per-case and per-family maps in parallel. [Issue #337](https://github.com/dariuszpanas/pyrn/issues/337)
 - Reuse resolved signature reads during collection while reviewed Trio workers stay in the
   same observed native lock calls. Woken workers and incomplete monitoring retain reflection
   taints. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
