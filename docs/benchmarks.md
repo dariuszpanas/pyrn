@@ -1217,6 +1217,29 @@ failed ten Ray Data manifest tests when creating deeply nested temporary files. 
 comparison used a short temporary root and cleared inherited Git configuration overrides
 from the benchmark subprocesses for both runners. [Windows temporary paths](troubleshooting.md#windows-max_path-260-character-errors)
 
+### Django-ray warm trace index replacement
+
+!!! note "Unreleased diagnostic comparison"
+    The control uses pyrn `aa57a89`. The change releases the previous trace index
+    before writing and rebuilding the replacement.
+    [Django-ray cache storage issue](https://github.com/dariuszpanas/pyrn/issues/337)
+
+The full default Django-ray lane at `589cb1a` ran serially on native Windows with
+one worker per physical core across 16 physical cores. Each warm invocation began with
+a copy of the same cold cache, and the runner order was reversed for the second pair.
+The updated build's cold run took 74.68 s. Each passing comparison matched the 12,675-case
+pytest-xdist reference at 87.46 s. Every warm invocation reused 2,804 passing cases, and
+there were zero worker restarts.
+
+| Warm pair | Control elapsed | Updated elapsed | Control CAS storage | Updated CAS storage |
+| --- | ---: | ---: | ---: | ---: |
+| First | 73.37 s | 64.66 s | 8.21 s | 5.88 s |
+| Second | 64.94 s | 61.12 s | 7.74 s | 5.64 s |
+
+An earlier attempt at the second control failed because a Django-ray test depended on
+import order. The control was repeated from the original cold cache copy.
+[Django-ray test fix](https://github.com/dariuszpanas/django-ray/pull/883)
+
 ### Django-ray dependency edit on native Windows
 
 This earlier control started from a warm native Windows cache at pyrn `9834c8b` and

@@ -10,6 +10,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- Release the previous dynamic trace index before persisting new traces and rebuilding the index.
+  Free large per-case and per-family maps in parallel. [Issue #337](https://github.com/dariuszpanas/pyrn/issues/337)
 - Retain collection-time signature reuse while reviewed Trio workers stay in observed native
   lock waits. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
 - Serialize detailed JSON reports directly from the run results and traces.

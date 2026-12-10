@@ -1883,6 +1883,9 @@ pub async fn execute_unified_run_with_env(
             );
             let local_backend =
                 merged_traces_backend(Some(&dynamic_idx), &merged_list, Some(&report));
+            // Release the superseded index before serializing the snapshots and
+            // constructing replacement aggregates. Large indexes can own millions of strings.
+            release_dynamic_trace_index(std::mem::take(&mut dynamic_idx));
             let _ = write_trace_file(
                 &persisted_trace_path,
                 &merged_list,
@@ -4546,6 +4549,26 @@ fn collect_executed_full_files(
 }
 
 const PARALLEL_TRACE_RECORDS: usize = 256;
+
+fn release_dynamic_trace_index(index: DynamicTraceIndex) {
+    if index.trace_count < PARALLEL_TRACE_RECORDS || rayon::current_num_threads() <= 1 {
+        return;
+    }
+    let DynamicTraceIndex {
+        by_nodeid,
+        by_base_nodeid,
+        by_test_file,
+        file_durations_ms,
+        trace_count: _,
+    } = index;
+    rayon::join(
+        || by_nodeid.into_par_iter().for_each(drop),
+        || {
+            by_base_nodeid.into_par_iter().for_each(drop);
+            drop((by_test_file, file_durations_ms));
+        },
+    );
+}
 
 fn merge_traces_for_export(
     base: Option<&DynamicTraceIndex>,
