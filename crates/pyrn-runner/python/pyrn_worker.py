@@ -1758,6 +1758,314 @@ def _abspath_guards() -> tuple[Any, Any]:
 _CHECK_CWD_ABSPATH, _CHECK_INTERPRETER_PREFIX = _abspath_guards()
 
 
+def _resolved_type_eval_guard() -> Any:
+    """Verify the CPython 3.12 typing evaluator branch that returns a plain type."""
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+
+    import _thread
+    import builtins
+    import types
+    import typing
+    from dis import get_instructions
+
+    if type(typing) is not ModuleType or type(types) is not ModuleType:
+        return None
+    evaluator = typing._eval_type
+    if type(evaluator) is not FunctionType or evaluator.__globals__ is not vars(typing):
+        return None
+    code = evaluator.__code__
+    eval_defaults = evaluator.__defaults__
+    eval_kwdefaults = evaluator.__kwdefaults__
+    if (
+        code.co_argcount != 4
+        or code.co_kwonlyargcount != 1
+        or code.co_freevars
+        or code.co_exceptiontable
+        or type(eval_defaults) is not tuple
+        or len(eval_defaults) != 1
+        or eval_defaults[0] is not None
+        or type(eval_kwdefaults) is not dict
+        or len(eval_kwdefaults) != 1
+        or any(type(key) is not str for key in eval_kwdefaults)
+    ):
+        return None
+    recursive_guard = eval_kwdefaults.get("recursive_guard")
+    if type(recursive_guard) is not frozenset or recursive_guard:
+        return None
+
+    literal_types = (bool, int, float, complex, str, bytes, CodeType, type(None), type(Ellipsis))
+
+    def instructions(code: CodeType) -> tuple[Any, ...]:
+        # dis formats constant operands. Verify their types before it can call repr().
+        pending = list(code.co_consts)
+        while pending:
+            value = pending.pop()
+            cls = type(value)
+            if cls is tuple or cls is frozenset:
+                pending.extend(value)
+            elif not any(cls is literal for literal in literal_types):
+                raise ValueError("unknown code constant")
+        return tuple(op for op in get_instructions(code) if op.opname != "EXTENDED_ARG")
+
+    def operands(ops: tuple[Any, ...]) -> tuple[tuple[str, Any], ...]:
+        return tuple((op.opname, op.argval) for op in ops)
+
+    operations = instructions(code)
+    entry = next(i for i, op in enumerate(operations) if op.opname != "MAKE_CELL")
+    argument = code.co_varnames[0]
+    first_check = operations[entry : entry + 6]
+    if operands(first_check[:5]) != (
+        ("RESUME", 0), ("LOAD_GLOBAL", "isinstance"), ("LOAD_FAST", argument),
+        ("LOAD_GLOBAL", "ForwardRef"), ("CALL", 2),
+    ) or first_check[5].opname != "POP_JUMP_IF_FALSE":
+        return None
+    by_offset = {op.offset: index for index, op in enumerate(operations)}
+    second_start = by_offset[first_check[5].argval]
+    second_check = operations[second_start : second_start + 9]
+    if operands(second_check[:8]) != (
+        ("LOAD_GLOBAL", "isinstance"), ("LOAD_FAST", argument),
+        ("LOAD_GLOBAL", "_GenericAlias"), ("LOAD_GLOBAL", "GenericAlias"),
+        ("LOAD_GLOBAL", "types"), ("LOAD_ATTR", "UnionType"), ("BUILD_TUPLE", 3), ("CALL", 2),
+    ) or second_check[8].opname != "POP_JUMP_IF_FALSE":
+        return None
+    return_start = by_offset[second_check[8].argval]
+    if operands(operations[return_start : return_start + 2]) != (
+        ("LOAD_FAST", argument), ("RETURN_VALUE", None),
+    ):
+        return None
+
+    native_isinstance = builtins.isinstance
+    thread_count = _thread._count
+    gettrace = sys.gettrace
+    getprofile = sys.getprofile
+    get_tool = sys.monitoring.get_tool
+    for function, owner, name in (
+        (native_isinstance, builtins, "isinstance"), (thread_count, _thread, "_count"),
+        (gettrace, sys, "gettrace"), (getprofile, sys, "getprofile"),
+        (get_tool, sys.monitoring, "get_tool"),
+    ):
+        if type(function) is not BuiltinFunctionType or function.__self__ is not owner or function.__name__ != name:
+            return None
+
+    stock_typing = vars(typing)
+    stock_types = vars(types)
+    stock_builtins = evaluator.__builtins__
+    class_bindings = ("ForwardRef", "_GenericAlias", "GenericAlias")
+    checked_types = tuple(stock_typing[name] for name in class_bindings) + (types.UnionType,)
+    if any(type(klass) is not type for klass in checked_types):
+        return None
+
+    plans: dict[tuple[int, int], tuple[CodeType, Any]] = {}
+    forwarding_plans: dict[int, tuple[CodeType, str | None]] = {}
+    pending: tuple[int, CodeType, frozenset[int], Any, tuple[tuple[int, int], ...]] | None = None
+    stock_sys = vars(sys)
+    version_info = stock_sys["version_info"]
+    version_type = type(version_info)
+    native_version = (
+        type(version_type) is type
+        and version_type.__module__ == "sys"
+        and version_type.__name__ == "version_info"
+        and bool(version_type.__flags__ & (1 << 8))
+    )
+
+    def load_value(op: Any) -> bool:
+        return op.opname == "LOAD_FAST" or (op.opname == "LOAD_GLOBAL" and not op.arg & 1)
+
+    def passive_namespace(op: Any) -> bool:
+        # Loading an arbitrary global could fall through to custom builtins.
+        return (
+            op.opname == "LOAD_FAST" or (op.opname, op.arg) == ("BUILD_MAP", 0)
+            or (op.opname == "LOAD_CONST" and op.argval is None)
+        )
+
+    def direct_call(ops: tuple[Any, ...]) -> bool:
+        if len(ops) != 7:
+            return False
+        module, attribute, argument, namespace1, namespace2, call, finish = ops
+        return (
+            module.opname == "LOAD_GLOBAL"
+            and attribute.opname == "LOAD_ATTR"
+            and attribute.argval == "_eval_type"
+            and (module.arg & 1) != (attribute.arg & 1)
+            and load_value(argument)
+            and passive_namespace(namespace1)
+            and passive_namespace(namespace2)
+            and call.opname == "CALL"
+            and call.arg == 3
+            and finish.opname in ("STORE_FAST", "RETURN_VALUE")
+        )
+
+    def plan(caller: CodeType, line: int) -> Any:
+        ops = instructions(caller)
+        for index, start in enumerate(ops):
+            if start.positions.lineno != line or start.opname != "LOAD_GLOBAL":
+                continue
+            site = ops[index : index + 7]
+            if (
+                len(site) != 7
+                or any(op.is_jump_target for op in site[1:])
+                or (index and ops[index - 1].positions.lineno == line)
+                or (index + 7 < len(ops) and ops[index + 7].positions.lineno == line)
+            ):
+                return None
+            # CPython emits a LINE event on argument lines and again when
+            # CALL returns to the expression's opening source line.
+            continuations = tuple(
+                (op.offset, op.positions.lineno)
+                for previous, op in zip(site, site[1:])
+                if op.positions.lineno is not None and op.positions.lineno != previous.positions.lineno
+            )
+            if direct_call(site):
+                arg = site[2]
+                return start.offset, start.argval, arg.opname, arg.argval, False, continuations
+            argument, globalns, localns, type_params, call, finish = site[1:]
+            if (
+                start.argval == "_eval_type"
+                and start.arg & 1
+                and load_value(argument)
+                and all(passive_namespace(load) for load in (globalns, localns, type_params))
+                and call.opname == "CALL"
+                and call.arg == 4
+                and finish.opname in ("STORE_FAST", "RETURN_VALUE")
+            ):
+                return start.offset, start.argval, argument.opname, argument.argval, True, continuations
+            return None
+        return None
+
+    def forwarded_typing_module(wrapper_code: CodeType) -> str | None:
+        if (
+            wrapper_code.co_argcount != 4
+            or wrapper_code.co_kwonlyargcount
+            or wrapper_code.co_freevars
+            or wrapper_code.co_exceptiontable
+        ):
+            return None
+        ops = instructions(wrapper_code)
+        if operands(ops[:1]) != (("RESUME", 0),):
+            return None
+        index = 1
+        positions = {op.offset: i for i, op in enumerate(ops)}
+        # A version-dispatch wrapper can forward through the identical direct call.
+        for version in ((3, 14), (3, 13)):
+            branch = ops[index : index + 5]
+            if (
+                len(branch) != 5
+                or operands(branch[:4]) != (
+                    ("LOAD_GLOBAL", "sys"), ("LOAD_ATTR", "version_info"),
+                    ("LOAD_CONST", version), ("COMPARE_OP", ">="),
+                )
+                or branch[0].arg & 1
+                or branch[1].arg & 1
+                or branch[4].opname != "POP_JUMP_IF_FALSE"
+            ):
+                return None
+            index = positions[branch[4].argval]
+        tail = ops[index:]
+        if (
+            not direct_call(tail)
+            or tail[-1].opname != "RETURN_VALUE"
+            or operands(tail[2:5]) != tuple(
+                ("LOAD_FAST", name) for name in wrapper_code.co_varnames[:3]
+            )
+        ):
+            return None
+        return tail[0].argval
+
+    def check(
+        frame: Any, line: int, tool_ids: tuple[int | None, int | None], tainted_lines: frozenset[int]
+    ) -> bool:
+        nonlocal pending
+        previous, pending = pending, None
+        caller = frame.f_code
+        offset = frame.f_lasti
+        frame_id = id(frame)
+        if (
+            previous is not None
+            and previous[0] == frame_id
+            and previous[1] is caller
+            and previous[2] is tainted_lines
+            and previous[4][0] == (offset, line)
+        ):
+            result = previous[3]
+            remaining = previous[4][1:]
+        else:
+            key = id(caller), line
+            entry = plans.get(key)
+            if entry is None:
+                entry = caller, plan(caller, line)
+                if len(plans) >= 128:
+                    plans.clear()
+                plans[key] = entry
+            result = entry[1]
+            if result is None or offset != result[0]:
+                return False
+            remaining = tuple(event for event in result[5] if event[1] in tainted_lines)
+        _, target_name, arg_op, arg_name, forwarded, _ = result
+        if thread_count() or gettrace() is not None or getprofile() is not None:
+            return False
+        if any(get_tool(i) is not None for i in range(6) if i not in tool_ids):
+            return False
+        globals_ = frame.f_globals
+        locals_ = frame.f_locals if arg_op == "LOAD_FAST" else globals_
+        if not plain_namespace(globals_) or (locals_ is not globals_ and not plain_namespace(locals_)):
+            return False
+        value = locals_.get(arg_name)
+        if type(value) is not type or type(typing) is not ModuleType or type(types) is not ModuleType:
+            return False
+        module_name = target_name
+        if forwarded:
+            wrapper = globals_.get(target_name)
+            if (
+                not native_version
+                or type(wrapper) is not FunctionType
+                or wrapper.__globals__ is not globals_
+                or globals_.get("sys") is not sys
+                or type(sys) is not ModuleType
+                or not plain_namespace(stock_sys)
+                or stock_sys.get("version_info") is not version_info
+            ):
+                return False
+            wrapper_code = wrapper.__code__
+            forward_entry = forwarding_plans.get(id(wrapper_code))
+            if forward_entry is None:
+                forward_entry = wrapper_code, forwarded_typing_module(wrapper_code)
+                if len(forwarding_plans) >= 128:
+                    forwarding_plans.clear()
+                forwarding_plans[id(wrapper_code)] = forward_entry
+            module_name = forward_entry[1]
+            if module_name is None:
+                return False
+        verified = (
+            globals_.get(module_name) is typing
+            and all(plain_namespace(namespace) for namespace in (stock_typing, stock_types, stock_builtins))
+            and all(type(klass) is type for klass in checked_types)
+            and not native_isinstance(value, checked_types)
+            and stock_typing.get("_eval_type") is evaluator
+            and evaluator.__code__ is code
+            and evaluator.__builtins__ is stock_builtins
+            and evaluator.__defaults__ is eval_defaults
+            and evaluator.__kwdefaults__ is eval_kwdefaults
+            and len(eval_kwdefaults) == 1
+            and all(type(key) is str for key in eval_kwdefaults)
+            and eval_kwdefaults.get("recursive_guard") is recursive_guard
+            and stock_typing.get("isinstance", stock_builtins.get("isinstance")) is native_isinstance
+            and stock_typing.get("types") is types
+            and stock_types.get("UnionType") is checked_types[3]
+            and all(stock_typing.get(name) is value for name, value in zip(class_bindings, checked_types))
+        )
+        # Record only the next events of this straight-line expression. Any
+        # mismatch consumes the witness, and we never hold the frame alive.
+        if verified and remaining:
+            pending = frame_id, caller, tainted_lines, result, remaining
+        return verified
+
+    def plain_namespace(namespace: Any) -> bool:
+        return type(namespace) is dict and all(type(key) is str for key in namespace)
+
+    return check
+
+
 def _resolved_signature_guard() -> Any:
     """Verify the branch of CPython signature inspection that reads resolved annotations."""
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
@@ -2635,10 +2943,13 @@ class _WorkerTracer:
         self._non_benign_venv_src_prefixes: tuple[str, ...] | None = None
         self.granularity = granularity
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
+        self._check_resolved_type_eval: Any = None
         self._check_resolved_signature: Any = None
         self._signature_evaluation_code: CodeType | None = None
         self._guarded_signatures: dict[tuple[int, int], tuple[str, str]] = {}
         if self.capture_symbols:
+            with contextlib.suppress(Exception):
+                self._check_resolved_type_eval = _resolved_type_eval_guard()
             with contextlib.suppress(Exception):
                 guard = _resolved_signature_guard()
                 if guard is not None:
@@ -3017,6 +3328,18 @@ class _WorkerTracer:
                     return None
             except Exception:
                 pass
+        if (
+            self._check_resolved_type_eval is not None
+            and lineno is not None
+            and "_eval_type" in code.co_names
+            and rel not in self._stale_reflect_files
+        ):
+            with contextlib.suppress(Exception):
+                frame = sys._getframe(1)
+                if frame.f_code is code and self._check_resolved_type_eval(
+                    frame, lineno, (self.tool_id, self.repo_tool_id), tainted_lines
+                ):
+                    return None
         if self._check_resolved_signature is not None and lineno is not None:
             try:
                 frame = sys._getframe(1)
