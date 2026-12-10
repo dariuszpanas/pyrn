@@ -1050,7 +1050,13 @@ def _glob_wildcard_dir_probe(target_path: str) -> str:
     return dir_probe
 
 
+_SIGNATURE_MONITOR_EPOCH = 0
+
+
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    global _SIGNATURE_MONITOR_EPOCH
+    if event in ("sys.monitoring.register_callback", "sys.setprofile", "sys.settrace"):
+        _SIGNATURE_MONITOR_EPOCH += 1
     tracer = _ACTIVE_TRACER
     if tracer is None:
         return
@@ -2272,6 +2278,146 @@ def _signature_timeout_guard(sha256: Any, dump_code: Any) -> Any:
     return checkpoint, still_blocked, get_frame, watch_return
 
 
+_TRIO_WORKER_CODE_DIGEST = "d6034cc5602110c90e75bba7668b219b830dcec3af0324dcaf44ef4f3e7d0713"
+_TRIO_LOCK_WAIT_OFFSET = 58
+
+
+def _signature_trio_guard(sha256: Any, dump_code: Any) -> Any:
+    """Observe native lock calls in the reviewed Trio 0.32.0 worker loop."""
+    import _thread
+
+    mon = sys.monitoring
+    register, set_local = mon.register_callback, mon.set_local_events
+    get_local, get_global, get_tool = mon.get_local_events, mon.get_events, mon.get_tool
+    get_frame, frames_now, get_trace, get_profile = (
+        sys._getframe, sys._current_frames, sys.gettrace, sys.getprofile,
+    )
+    count, ident, allocate = _thread._count, _thread.get_ident, _thread.allocate_lock
+    if any(
+        type(fn) is not BuiltinFunctionType or fn.__self__ is not owner or fn.__name__ != name
+        for fn, owner, name in (
+            (register, mon, "register_callback"), (set_local, mon, "set_local_events"),
+            (get_local, mon, "get_local_events"), (get_global, mon, "get_events"),
+            (get_tool, mon, "get_tool"), (get_frame, sys, "_getframe"),
+            (frames_now, sys, "_current_frames"), (get_trace, sys, "gettrace"),
+            (get_profile, sys, "getprofile"), (count, _thread, "_count"),
+            (ident, _thread, "get_ident"), (allocate, _thread, "allocate_lock"),
+        )
+    ):
+        return None
+    call, c_return, c_raise = mon.events.CALL, mon.events.C_RETURN, mon.events.C_RAISE
+    events = (call, c_return, c_raise)
+    if any(type(event) is not int for event in events) or events != (16, 32768, 65536):
+        return None
+
+    lock_type = type(allocate())
+    acquire, locked = lock_type.acquire, lock_type.locked
+    code: CodeType | None = None
+    tool: int | None = None
+    epoch = -1
+    waiting: dict[int, tuple[Any, Any]] = {}
+
+    def entered(frame_code: CodeType, offset: int, callee: Any, receiver: Any) -> None:
+        if frame_code is not code or offset != _TRIO_LOCK_WAIT_OFFSET:
+            return
+        thread = ident()
+        waiting.pop(thread, None)
+        if (
+            epoch == _SIGNATURE_MONITOR_EPOCH
+            and callee is acquire and type(receiver) is lock_type
+            and get_trace() is None and get_profile() is None
+        ):
+            frame = get_frame(1)
+            if frame.f_code is code and frame.f_lasti == offset:
+                # Each acquisition gets its own identity, even when a job leaves
+                # the worker in the same frame, at the same offset, on the same lock.
+                waiting[thread] = (frame, receiver)
+
+    def exited(frame_code: CodeType, offset: int, _callee: Any, _receiver: Any) -> None:
+        if frame_code is code and offset == _TRIO_LOCK_WAIT_OFFSET:
+            waiting.pop(ident(), None)
+
+    callbacks = ((call, entered), (c_return, exited), (c_raise, exited))
+
+    def arm(candidate: CodeType, tool_id: int, arm_return: Any) -> None:
+        nonlocal code, tool, epoch
+        if (
+            code is not None
+            or type(candidate.co_filename) is not str
+            or not candidate.co_filename.replace(chr(92), "/").endswith("/trio/_core/_thread_cache.py")
+            or sha256(dump_code(candidate.replace(co_filename=""), 2)).hexdigest() != _TRIO_WORKER_CODE_DIGEST
+            or get_tool(tool_id) != "pyrn-worker-tia-repo"
+            or get_local(tool_id, candidate) or get_global(tool_id)
+            or not arm_return()
+        ):
+            return
+        previous = []
+        try:
+            for event, callback in callbacks:
+                old = register(tool_id, event, callback)
+                previous.append((event, old))
+                if old is not None:
+                    return
+            # Arm on PY_START, before any acquisition. A C call already in
+            # progress when CALL is enabled need not emit a return event.
+            set_local(tool_id, candidate, call)
+            code, tool, epoch = candidate, tool_id, _SIGNATURE_MONITOR_EPOCH
+        finally:
+            if code is None:
+                for event, old in reversed(previous):
+                    register(tool_id, event, old)
+
+    def disarm() -> None:
+        nonlocal code, tool
+        waiting.clear()
+        if tool is not None:
+            with contextlib.suppress(Exception):
+                set_local(tool, code, 0)
+            for event, _ in callbacks:
+                with contextlib.suppress(Exception):
+                    register(tool, event, None)
+            code, tool = None, None
+
+    def observed_frames() -> dict | None:
+        if tool is None or epoch != _SIGNATURE_MONITOR_EPOCH:
+            return None
+        frames = frames_now()
+        if (
+            frames.pop(ident(), None) is None
+            or not frames or len(frames) != count()
+            or epoch != _SIGNATURE_MONITOR_EPOCH
+            or sys.monitoring is not mon or get_tool(tool) != "pyrn-worker-tia-repo"
+            or get_local(tool, code) != call or get_global(tool)
+        ):
+            return None
+        return frames
+
+    def still_waiting(frame: Any, call: tuple[Any, Any]) -> bool:
+        return frame is call[0] and frame.f_lasti == _TRIO_LOCK_WAIT_OFFSET and locked(call[1])
+
+    def checkpoint() -> Any:
+        frames = observed_frames()
+        if frames is None:
+            return None
+        calls = {}
+        for thread, frame in frames.items():
+            call = waiting.get(thread)
+            if call is None or not still_waiting(frame, call):
+                return None
+            calls[thread] = call
+
+        def uninterrupted() -> bool:
+            current = observed_frames()
+            return current is not None and current.keys() == calls.keys() and all(
+                waiting.get(thread) is call and still_waiting(current[thread], call)
+                for thread, call in calls.items()
+            )
+
+        return uninterrupted
+
+    return arm, checkpoint, disarm
+
+
 def _resolved_signature_guard() -> Any:
     """Verify the branch of CPython signature inspection that reads resolved annotations."""
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
@@ -2625,20 +2771,29 @@ def _resolved_signature_guard() -> Any:
             return lookup(frame.f_globals, name) if type(name) is str else None
         return None
 
-    timeout_guard = None
+    timeout_guard = trio_guard = None
     with contextlib.suppress(Exception):
         timeout_guard = _signature_timeout_guard(sha256, dump_code)
+    if timeout_guard is not None:
+        with contextlib.suppress(Exception):
+            trio_guard = _signature_trio_guard(sha256, dump_code)
 
     def check(
         frame: Any, line: int, tool_ids: tuple[int | None, int | None], active_item: Any,
-    ) -> tuple[CodeType, tuple[int, Any] | None] | None:
+        collecting: bool,
+    ) -> tuple[CodeType, Any] | None:
         fn = operand(frame, line)
         if type(fn) is not FunctionType:
             return None
-        ticket = None
+        still_parked = None
         if thread_count():
-            ticket = timeout_guard[0](active_item) if timeout_guard is not None else None
-            if ticket is None or operand(frame, line) is not fn:
+            if collecting and trio_guard is not None:
+                still_parked = trio_guard[1]()
+            elif active_item is not None and timeout_guard is not None:
+                ticket = timeout_guard[0](active_item)
+                if ticket is not None:
+                    still_parked = lambda: timeout_guard[1](ticket)
+            if still_parked is None or operand(frame, line) is not fn:
                 return None
         annotations = fn.__annotations__
         kwdefaults = fn.__kwdefaults__
@@ -2705,13 +2860,13 @@ def _resolved_signature_guard() -> Any:
             )
         ):
             return None
-        return fn.__code__, ticket
+        return fn.__code__, still_parked
 
-    timeout_proof = (
-        (module_dict["signature"].__code__, *timeout_guard[1:])
+    return_proof = (
+        (module_dict["signature"].__code__, *timeout_guard[2:])
         if timeout_guard is not None else None
     )
-    return check, module_dict["get_annotations"].__code__, timeout_proof
+    return check, module_dict["get_annotations"].__code__, return_proof, trio_guard
 
 
 def _expand_reflect_symbol_lines(
@@ -3347,9 +3502,10 @@ class _WorkerTracer:
         self._check_type_registry: Any = None
         self._check_resolved_signature: Any = None
         self._signature_evaluation_code: CodeType | None = None
-        self._signature_timeout_proof: tuple[CodeType, Any, Any, Any] | None = None
+        self._signature_return_proof: tuple[CodeType, Any, Any] | None = None
+        self._signature_trio_guard: Any = None
         self._signature_return_armed = False
-        self._pending_signature_timeout: tuple[Any, tuple[int, Any], str, str] | None = None
+        self._pending_signature: tuple[Any, Any, str, str] | None = None
         self._guarded_signatures: dict[tuple[int, int], tuple[str, str]] = {}
         if self.capture_symbols:
             with contextlib.suppress(Exception):
@@ -3361,7 +3517,7 @@ class _WorkerTracer:
                 if guard is not None:
                     (
                         self._check_resolved_signature, self._signature_evaluation_code,
-                        self._signature_timeout_proof,
+                        self._signature_return_proof, self._signature_trio_guard,
                     ) = guard
         self.tainted_markers = tainted_markers
         self.tainted_fixtures = tainted_fixtures
@@ -3807,18 +3963,19 @@ class _WorkerTracer:
                 checked = (
                     self._check_resolved_signature(
                         frame, lineno, (self.tool_id, self.repo_tool_id), self._active_item,
+                        self.active is None and self.collect_cap is not None,
                     )
                     if frame.f_code is code
                     else None
                 )
                 if checked is not None:
-                    target, ticket = checked
+                    target, still_parked = checked
                     source, is_symlink = _normalize_trace_repo_rel(
                         target.co_filename, self.root_str, self.root_lower,
                         self.real_root_str, self.real_root_lower, self.raw_root_str, self.raw_root_lower,
                     )
                     if source is not None and not is_symlink and (
-                        ticket is None or self._watch_signature_return(frame, ticket, rel, sym_key)
+                        still_parked is None or self._watch_signature_return(frame, still_parked, rel, sym_key)
                     ):
                         # Reading annotations depends on source even when the function body never runs.
                         if self.active is not None:
@@ -3835,41 +3992,44 @@ class _WorkerTracer:
         self._emit_reflect_line_taint(rel, sym_key)
         return None
 
-    def _watch_signature_return(
-        self, frame: Any, ticket: tuple[int, Any], rel: str, sym_key: str,
-    ) -> bool:
-        if self.active is None or self.repo_tool_id is None or self._signature_timeout_proof is None:
+    def _arm_signature_return(self) -> bool:
+        if self.repo_tool_id is None or self._signature_return_proof is None:
             return False
-        self._taint_unfinished_signature()
         if not self._signature_return_armed:
-            code, _, _, watch_return = self._signature_timeout_proof
+            code, _, watch_return = self._signature_return_proof
             watch_return(self.repo_tool_id, code, self._on_signature_return)
             self._signature_return_armed = True
-        self._pending_signature_timeout = (frame, ticket, rel, sym_key)
+        return True
+
+    def _watch_signature_return(self, frame: Any, still_parked: Any, rel: str, sym_key: str) -> bool:
+        self._taint_unfinished_signature()
+        if not self._arm_signature_return():
+            return False
+        self._pending_signature = (frame, still_parked, rel, sym_key)
         return True
 
     def _on_signature_return(self, code: CodeType, _offset: int, _result: Any) -> None:
-        pending = self._pending_signature_timeout
-        proof = self._signature_timeout_proof
+        pending = self._pending_signature
+        proof = self._signature_return_proof
         if pending is None or proof is None or proof[0] is not code:
             return
-        caller, ticket, _, _ = pending
-        _, still_blocked, get_frame, _ = proof
+        caller, still_parked, _, _ = pending
+        _, get_frame, _ = proof
         try:
             frame = get_frame(1)
             if frame.f_code is not code or frame.f_back is not caller:
                 return
-            if still_blocked(ticket):
-                self._pending_signature_timeout = None
+            if still_parked():
+                self._pending_signature = None
                 return
         except Exception:
             pass
         self._taint_unfinished_signature()
 
     def _taint_unfinished_signature(self) -> None:
-        pending = self._pending_signature_timeout
+        pending = self._pending_signature
         if pending is not None:
-            self._pending_signature_timeout = None
+            self._pending_signature = None
             self._emit_reflect_line_taint(pending[2], pending[3])
 
     def record_guarded_signature_evaluation(self) -> None:
@@ -3959,6 +4119,7 @@ class _WorkerTracer:
 
     def end_boot_capture(self) -> None:
         global _ACTIVE_TRACER
+        self._taint_unfinished_signature()
         self.collect_cap = None
         if not self._installed and _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
@@ -4015,6 +4176,7 @@ class _WorkerTracer:
 
     def pause(self) -> None:
         global _ACTIVE_TRACER
+        self._taint_unfinished_signature()
         self.active = None
         self.collect_cap = None
         if _ACTIVE_TRACER is self:
@@ -4059,6 +4221,7 @@ class _WorkerTracer:
         self._needs_restart = True
 
     def end_collect(self) -> None:
+        self._taint_unfinished_signature()
         self.collect_cap = None
 
     def uninstall(self) -> None:
@@ -4077,8 +4240,10 @@ class _WorkerTracer:
                     for code, _, _ in list(self._repo_code_rels.values()):
                         with contextlib.suppress(Exception):
                             mon.set_local_events(self.repo_tool_id, code, 0)
-                    if self._signature_timeout_proof is not None:
-                        code, _, _, watch_return = self._signature_timeout_proof
+                    if self._signature_trio_guard is not None:
+                        self._signature_trio_guard[2]()
+                    if self._signature_return_armed and self._signature_return_proof is not None:
+                        code, _, watch_return = self._signature_return_proof
                         watch_return(self.repo_tool_id, code, None)
                     mon.set_events(self.repo_tool_id, 0)
                     mon.register_callback(self.repo_tool_id, mon.events.PY_START, None)
@@ -4097,7 +4262,7 @@ class _WorkerTracer:
         self._getattr_ctx_armed_codes.clear()
         self._guarded_signatures.clear()
         self._signature_return_armed = False
-        self._pending_signature_timeout = None
+        self._pending_signature = None
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
         self._type_registry_snapshots.clear()
@@ -4333,6 +4498,12 @@ class _WorkerTracer:
 
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
+        if (
+            code.co_qualname == "WorkerThread._work"
+            and self._signature_trio_guard is not None and self.repo_tool_id is not None
+        ):
+            with contextlib.suppress(Exception):
+                self._signature_trio_guard[0](code, self.repo_tool_id, self._arm_signature_return)
         rel, is_symlink = self._repo_code_path(code)
         if rel is not None:
             cid = id(code)
@@ -7685,7 +7856,7 @@ def _inline_snapshot_completion_guard() -> Any:
         "getplugin": "46780d04ede8d85585c29de0d223e48d40cf050c51ac456dbfa656a538b41022",
         # Wait loops and exit paths from CPython 3.12.15 and Trio 0.32.0.
         "thread_pool_worker": "3f072ce748e3ec43bea8138872b03e17c31f24dac3d567b02de6a7dfead03c12",
-        "trio_thread_worker": "d6034cc5602110c90e75bba7668b219b830dcec3af0324dcaf44ef4f3e7d0713",
+        "trio_thread_worker": _TRIO_WORKER_CODE_DIGEST,
         "thread_run": "84fa1c2fec561534e9ad53b11e3f652997f200af5d0086d19b75e47206403dc7",
         "thread_bootstrap": "943239ea3b5fd8f9e402a28201608a8f84b563d096e083e607604ad57b8694e1",
         "thread_bootstrap_inner": "c8b9216fd7781cd840702c779a01110219f0205de49e8bef7cff72072365479f",
@@ -7755,7 +7926,7 @@ def _inline_snapshot_completion_guard() -> Any:
         if (
             not stock_instance(worker, worker_type)
             or not frame_matches(frame, getattr_static(worker_type, "_work"), "trio_thread_worker")
-            or frame.f_lasti != 58 or worker_type.__hash__ is not object.__hash__
+            or frame.f_lasti != _TRIO_LOCK_WAIT_OFFSET or worker_type.__hash__ is not object.__hash__
             or worker_type.__eq__ is not object.__eq__
             or getattr_static(worker_type, "__del__", None) is not None
         ):

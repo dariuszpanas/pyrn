@@ -226,8 +226,15 @@ tracing.
     The stock pytest-timeout 2.4.0 timer can stay active during a checked signature read.
     The worker verifies that the timer is the only background Python thread and that it
     stays in the same native lock wait from before the call through its return.
-    Custom callbacks, other active threads, and unobserved returns retain the reflection
-    taint. [Issue #297](https://github.com/dariuszpanas/pyrn/issues/297)
+    Custom timer callbacks and unobserved returns retain the reflection taint.
+    [Issue #297](https://github.com/dariuszpanas/pyrn/issues/297)
+
+!!! note "Unreleased"
+    Collection can reuse the same resolved signature read with verified Trio 0.32.0 workers
+    parked on native locks. The worker observes each lock invocation before it blocks and
+    requires the same invocations through signature return. A worker that wakes and parks
+    again, an unobserved thread, or a changed monitoring callback retains the reflection
+    taint. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
 
 !!! note "Unreleased"
     Verify symbol tracing can accept a direct call to CPython 3.12's `typing._eval_type`

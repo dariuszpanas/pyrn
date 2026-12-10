@@ -10,6 +10,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- Retain collection-time signature reuse while reviewed Trio workers stay in observed native
+  lock waits. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
 - Serialize detailed JSON reports directly from the run results and traces.
   [Issue #309](https://github.com/dariuszpanas/pyrn/issues/309)
 - Preserve independent strict cache hits after package initializer tracing proves namespace access
