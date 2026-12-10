@@ -4313,6 +4313,8 @@ fn collect_executed_full_files(
     candidates
 }
 
+const PARALLEL_TRACE_RECORDS: usize = 256;
+
 fn merge_traces_for_export(
     base: Option<&DynamicTraceIndex>,
     new_traces: &[DynamicTestTrace],
@@ -4321,7 +4323,7 @@ fn merge_traces_for_export(
 ) -> Vec<DynamicTestTrace> {
     let mut file_exists_cache: std::collections::HashMap<String, bool> =
         std::collections::HashMap::new();
-    let mut by_nodeid: BTreeMap<String, DynamicTestTrace> = base
+    let mut by_nodeid: BTreeMap<_, _> = base
         .map(|idx| {
             idx.by_nodeid
                 .iter()
@@ -4334,16 +4336,32 @@ fn merge_traces_for_export(
                         .entry(norm_file.clone())
                         .or_insert_with(|| project_root.join(&norm_file).is_file())
                 })
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .map(|(nodeid, trace)| (nodeid.as_str(), (trace, false)))
                 .collect()
         })
         .unwrap_or_default();
-    for tr in new_traces {
-        let mut normalized = tr.clone();
-        normalized.file_path = normalize_rel_path(&normalized.file_path);
-        by_nodeid.insert(normalized.nodeid.clone(), normalized);
+    for trace in new_traces {
+        by_nodeid.insert(trace.nodeid.as_str(), (trace, true));
     }
-    by_nodeid.into_values().collect()
+
+    // Choose the latest observation first, then copy each retained record once.
+    let copy_trace = |(trace, incoming): (&DynamicTestTrace, bool)| {
+        let mut record = trace.clone();
+        if incoming {
+            record.file_path = normalize_rel_path(&trace.file_path);
+        }
+        record
+    };
+    if by_nodeid.len() >= PARALLEL_TRACE_RECORDS {
+        by_nodeid
+            .into_values()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(copy_trace)
+            .collect()
+    } else {
+        by_nodeid.into_values().map(copy_trace).collect()
+    }
 }
 
 fn compute_project_fp_prefix(tree: &InMemoryTree, project: &PyrnConfig) -> String {
@@ -4496,7 +4514,6 @@ fn merge_traces_union_non_destructive(
     base: Option<DynamicTraceFile>,
     new_traces: &[DynamicTestTrace],
 ) -> Vec<DynamicTestTrace> {
-    const PARALLEL_TRACE_RECORDS: usize = 256;
     let mut by_nodeid: BTreeMap<_, (Option<DynamicTestTrace>, Vec<&DynamicTestTrace>)> = base
         .into_iter()
         .flat_map(|file| file.into_expanded().tests)

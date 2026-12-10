@@ -409,10 +409,10 @@ def test_factor(index):
         .expect("cold run");
     assert_eq!(cold.report.passed, AFFECTED_CASES + 1);
     assert_eq!(cold.cache_seeded, DEPENDENT_FILES.len() + 1);
-    let saved: DynamicTraceFile = serde_json::from_slice(
-        &fs::read(layout.project_dir.join("dynamic_traces.json")).expect("saved trace"),
-    )
-    .expect("parse compacted trace");
+    let local_trace_path = layout.project_dir.join("dynamic_traces.json");
+    let mut saved: DynamicTraceFile =
+        serde_json::from_slice(&fs::read(&local_trace_path).expect("saved trace"))
+            .expect("parse compacted trace");
     assert_eq!(saved.tests.len(), AFFECTED_CASES + 1);
     for file in DEPENDENT_FILES {
         assert!(
@@ -431,6 +431,23 @@ def test_factor(index):
                 .is_some_and(|name| name.starts_with("dynamic_traces_"))
         })
         .expect("shared trace snapshot");
+
+    // Older snapshots can contain relative segments and Windows separators.
+    for file in DEPENDENT_FILES {
+        let mut group = saved.file_shared.remove(file).expect("shared dependencies");
+        let factor = group
+            .read_assets
+            .iter_mut()
+            .find(|asset| *asset == "data/factor.txt")
+            .expect("factor dependency");
+        *factor = r"./data\factor.txt".to_owned();
+        saved.file_shared.insert(format!("./{file}"), group);
+    }
+    fs::write(
+        &local_trace_path,
+        serde_json::to_vec(&saved).expect("serialize legacy trace"),
+    )
+    .expect("write legacy trace");
 
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
