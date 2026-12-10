@@ -605,21 +605,21 @@ async fn resolved_typing_eval_reruns_when_the_imported_type_changes() {
             r#"import sys
 if sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12):
     import typing
-    print(typing._eval_type.__code__.co_argcount)
+    code = typing._eval_type.__code__
+    has_type_params = (code.co_argcount == 4 and code.co_kwonlyargcount == 1
+                       and code.co_varnames[3:5] == ('type_params', 'recursive_guard'))
+    print('resolved' if has_type_params else 'legacy')
 "#,
         ])
         .output()
         .expect("inspect the CPython evaluator");
     assert!(capability.status.success());
-    let argument_count = String::from_utf8_lossy(&capability.stdout);
-    if argument_count.trim().is_empty() {
-        return;
-    }
     // Earlier CPython 3.12 builds have no type_params argument and keep the ordinary taint.
-    let resolved_warm = if argument_count.trim() == "4" {
-        TestOutcome::Cached
-    } else {
-        TestOutcome::Passed
+    let resolved_warm = match String::from_utf8_lossy(&capability.stdout).trim() {
+        "resolved" => TestOutcome::Cached,
+        "legacy" => TestOutcome::Passed,
+        "" => return,
+        output => panic!("unexpected evaluator capability: {output}"),
     };
 
     let temp = tempfile::tempdir().expect("temporary project");
