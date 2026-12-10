@@ -14,6 +14,8 @@ use crate::protocol::ResourceLane;
 use anyhow::{Context, Result, bail};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::tree::normalize_rel_path;
+use ruff_python_ast::Expr;
+use ruff_python_ast::visitor::{self, Visitor};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -312,6 +314,7 @@ pub(crate) struct FileHints {
     pub has_strict_module_hook: bool,
     pub has_stateful_class: bool,
     pub has_blocking_io: bool,
+    has_shared_parametrization_scope: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -388,11 +391,70 @@ fn contains_assigned_class_hook(content: &str) -> bool {
         .any(|cls| cls.has_own_stateful_hook)
 }
 
+#[derive(Default)]
+struct ParametrizationScopes {
+    module: bool,
+    requires_whole_file: bool,
+}
+
+impl<'ast> Visitor<'ast> for ParametrizationScopes {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if self.requires_whole_file {
+            return;
+        }
+        if let Expr::Call(call) = expr
+            && match call.func.as_ref() {
+                Expr::Attribute(attribute) => attribute.attr.as_str() == "parametrize",
+                Expr::Name(name) => name.id.as_str() == "parametrize",
+                _ => false,
+            }
+        {
+            let arguments = &call.arguments;
+            if arguments
+                .keywords
+                .iter()
+                .any(|keyword| keyword.arg.is_none())
+                || arguments
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg, Expr::Starred(_)))
+            {
+                // Expanded arguments can supply a scope of their own.
+                self.requires_whole_file = true;
+            } else {
+                let scope = arguments
+                    .find_keyword("scope")
+                    .map(|keyword| &keyword.value)
+                    .or_else(|| arguments.args.get(4));
+                match scope {
+                    None | Some(Expr::NoneLiteral(_)) => {}
+                    Some(Expr::StringLiteral(scope)) => match scope.value.to_str() {
+                        "function" | "session" => {}
+                        "module" => self.module = true,
+                        _ => self.requires_whole_file = true,
+                    },
+                    Some(_) => self.requires_whole_file = true,
+                }
+            }
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
 fn detect_file_hints(content: &str) -> FileHints {
     let parsed_scopes = classify_parsed_fixture_scopes(content);
+    let mut overrides = ParametrizationScopes::default();
+    if content.contains("parametrize") {
+        if let Ok(parsed) = ruff_python_parser::parse_module(content) {
+            overrides.visit_body(&parsed.syntax().body);
+        } else {
+            overrides.requires_whole_file = true;
+        }
+    }
     let has_strict_module_hook = contains_strict_module_hook(content)
         || parsed_scopes.has_package
-        || contains_imported_or_assigned_module_hook(content);
+        || contains_imported_or_assigned_module_hook(content)
+        || overrides.requires_whole_file;
     let has_stateful_class = contains_stateful_class_hook(content)
         || parsed_scopes.has_class
         || contains_assigned_class_hook(content);
@@ -404,6 +466,7 @@ fn detect_file_hints(content: &str) -> FileHints {
         has_strict_module_hook,
         has_stateful_class,
         has_blocking_io,
+        has_shared_parametrization_scope: overrides.module || overrides.requires_whole_file,
     }
 }
 
@@ -25320,6 +25383,11 @@ fn discover_test_files_inner(
             && (content.contains("async def ")
                 || content.contains("mark.anyio")
                 || content.contains("anyio_backend"));
+        let mut file_hints = if is_py {
+            detect_file_hints(&content)
+        } else {
+            FileHints::default()
+        };
         let has_module_fixture = inline_module_fixture
             || uses_conftest_module
             || uses_conftest_package
@@ -25329,12 +25397,8 @@ fn discover_test_files_inner(
             || direct_pkg
             || extracted_fixtures.has_dynamic_request
             || asyncio_stateful_loop
-            || anyio_stateful_loop;
-        let mut file_hints = if is_py {
-            detect_file_hints(&content)
-        } else {
-            FileHints::default()
-        };
+            || anyio_stateful_loop
+            || file_hints.has_shared_parametrization_scope;
         if uses_conftest_package || direct_pkg || !package_fixture_roots.is_empty() {
             file_hints.has_strict_module_hook = true;
         }

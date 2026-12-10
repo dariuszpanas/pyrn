@@ -40,6 +40,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Keep a test file on one worker when pytest parametrization supplies a computed fixture scope.
+  [Issue #324](https://github.com/dariuszpanas/pyrn/issues/324)
 - Recheck indexed project inputs after cached runs. A detected edit prevents result and trace
   publication, and rejects runs that used cache hits or impact selection. Invalidate stale
   Python bytecode and daemon imports when a file was edited and restored.

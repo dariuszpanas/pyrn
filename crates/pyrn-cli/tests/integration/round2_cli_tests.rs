@@ -196,6 +196,140 @@ fn detailed_json_reports_cache_hits_and_dependency_reruns() {
 }
 
 #[test]
+fn computed_parametrization_scope_keeps_fixture_together_and_checks_dependency() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let dependency = repo.path().join("fixture_inputs.py");
+    fs::write(
+        &dependency,
+        "WORKER_SCOPE = 'module'\nEXPECTED_STEPS = 64\n",
+    )
+    .unwrap();
+    let mut shared = String::from(
+        r#"import pytest
+from fixture_inputs import EXPECTED_STEPS, WORKER_SCOPE
+
+pytestmark = pytest.mark.parametrize(
+    "bucket", [None], indirect=True, scope=WORKER_SCOPE,
+)
+
+@pytest.fixture
+def bucket(request):
+    seen = []
+    yield seen
+    assert len(seen) == EXPECTED_STEPS, f"saw {len(seen)} of {EXPECTED_STEPS} steps"
+"#,
+    );
+    for index in 0..64 {
+        shared.push_str(&format!(
+            "\ndef test_step_{index:02}(bucket):\n    bucket.append({index})\n"
+        ));
+    }
+    fs::write(repo.path().join("test_shared.py"), shared).unwrap();
+    fs::write(
+        repo.path().join("test_function_scope.py"),
+        r#"import pytest
+
+@pytest.mark.parametrize("value", list(range(48)), scope="function")
+def test_value(value):
+    assert value >= 0
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    )
+    .unwrap();
+    let report_path = state.path().join("run.json");
+    let run = |shard_module_fixtures| {
+        let output = Command::new(pyrn_bin())
+            .current_dir(repo.path())
+            .args(["run", "--python", &python, "-w", "4", "--role", "verify"])
+            .args([
+                "--tier",
+                "strict",
+                "--cache",
+                "--trace-granularity",
+                "symbol",
+            ])
+            .args(["--test-timeout", "20", "--cache-dir"])
+            .arg(state.path())
+            .args(["--json", "--json-out"])
+            .arg(&report_path)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .env("PYRN_SHARD_MODULE_FIXTURES", shard_module_fixtures)
+            .env_remove("PYTEST_PLUGINS")
+            .env_remove("PYTEST_ADDOPTS")
+            .output()
+            .expect("run pyrn with computed parametrization scope");
+        let report = parse_json_stdout(&fs::read(&report_path).unwrap_or_else(|error| {
+            panic!(
+                "missing run report ({error}). stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        }));
+        (output.status.code(), report)
+    };
+    let (exit, cold) = run("0");
+    assert_eq!(exit, Some(0), "{cold}");
+    assert_eq!(cold["passed"].as_u64(), Some(113));
+    let worker_count = |report: &serde_json::Value, file: &str| {
+        report["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["nodeid"].as_str().unwrap().starts_with(file) && row["outcome"] != "cached"
+            })
+            .map(|row| row["worker_id"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    assert_eq!(worker_count(&cold, "test_shared.py::"), 1);
+    assert!(worker_count(&cold, "test_function_scope.py::") > 1);
+
+    let (exit, warm) = run("0");
+    assert_eq!(exit, Some(0), "{warm}");
+    assert!(warm["results"].as_array().unwrap().iter().any(|row| {
+        row["nodeid"]
+            .as_str()
+            .unwrap()
+            .starts_with("test_shared.py::test_step_00")
+            && row["outcome"] == "cached"
+    }));
+
+    fs::write(
+        &dependency,
+        "WORKER_SCOPE = 'module'\nEXPECTED_STEPS = 640\n",
+    )
+    .unwrap();
+    let (exit, changed) = run("1");
+    assert_eq!(exit, Some(1), "{changed}");
+    assert_eq!(worker_count(&changed, "test_shared.py::"), 1);
+    let cases = changed["results"].as_array().unwrap();
+    assert!(
+        cases.iter().any(|row| {
+            row["nodeid"]
+                .as_str()
+                .unwrap()
+                .starts_with("test_shared.py::")
+                && row["outcome"] == "error"
+                && row["longrepr"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("saw 64 of 640 steps"))
+        }),
+        "{changed}"
+    );
+    assert!(cases.iter().any(|row| {
+        row["nodeid"] == "test_independent.py::test_independent" && row["outcome"] == "cached"
+    }));
+}
+
+#[test]
 fn r2_03_maxfail_parametrize_does_not_poison_cas() {
     let Some(python) = find_test_python() else {
         eprintln!("skipping: no Python with pytest found");
