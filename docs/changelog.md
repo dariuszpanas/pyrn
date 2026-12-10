@@ -25,6 +25,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   trace snapshots. [Issue #285](https://github.com/dariuszpanas/pyrn/issues/285)
 - Merge shared Verify traces in parallel by test case on large runs. Repeated observations
   of each case retain their order. [Issue #288](https://github.com/dariuszpanas/pyrn/issues/288)
+- Select the retained Verify trace records before copying them and copy large snapshots in parallel.
+  [Issue #290](https://github.com/dariuszpanas/pyrn/issues/290)
 
 ### Fixed
 

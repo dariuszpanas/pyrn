@@ -436,6 +436,7 @@ used CPython 3.12.16. django-ray and Rich used pytest 9.2.0. The other suites us
   xdist control normalized process-specific display IDs during collection, and the comparison
   verified unique case IDs and matching outcomes.
   [Pydantic trace snapshot profile](#pydantic-trace-snapshots-on-native-windows)
+  · [Checkout trace persistence comparison](#pydantic-checkout-trace-persistence-on-native-windows)
 - FastAPI used `--no-logfire -p no:inline_snapshot`, with grouped xdist scheduling. The row
   uses first-warm samples. [FastAPI trace snapshot profile](#fastapi-parallel-trace-snapshots)
 - The unmodified Rich checkout reproduced four order-dependent failures after a test mutated
@@ -785,6 +786,40 @@ outcomes (12,356 passed, 451 skipped, and 37 xfailed). Both builds reused zero r
 
 The table reports medians. Process elapsed time includes writing the detailed JSON report.
 Median warm trace loading fell from 1.52 s to 1.32 s.
+
+### Pydantic checkout trace persistence on native Windows
+
+!!! note "Unreleased comparison"
+    Both pyrn builds use source after the 0.5.0 release.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Checkout trace export issue](https://github.com/dariuszpanas/pyrn/issues/290)
+
+Pydantic `37dc34b4` used CPython 3.12.15, pytest 9.1.1, and pydantic-core 2.50.0.
+Both pyrn builds used the same Verify strict settings and plugin flags as the snapshot
+comparison above. The scratch Pydantic checkout used pytest's monkeypatch fixture to
+restore the temporary `sys.modules` entries created by the export test. This removed
+a test-order failure that also occurred in plain pytest.
+[Original Pydantic export test](https://github.com/pydantic/pydantic/blob/37dc34b4f001191b4f3db707cc52bac95baf17f0/tests/test_exports.py#L32-L47)
+
+A fresh pytest-xdist 3.8.0 reference took 29.85 s. Both pyrn builds ran
+two serial cold and warm pairs in opposite build order, with 16 workers and process affinity
+set to one hardware thread per physical core. All eight pyrn runs used
+16 active workers,
+matched all 12,844 xdist outcomes, and had zero worker restarts. Both builds reused
+zero test results.
+
+| Phase | Main `d8e63a5` elapsed | Updated elapsed | Main cache store | Updated cache store |
+| --- | ---: | ---: | ---: | ---: |
+| Cold from an empty cache | 14.47 s | 14.45 s | 2.03 s | 1.72 s |
+| Warm | 14.16 s | 14.10 s | 2.56 s | 2.27 s |
+
+The cache-store phase took less time in every matched pair. Warm elapsed ranged
+from 13.971 s to 14.351 s on main and from 13.997 s to 14.196 s with the change.
+
+Four additional serial replays per build built the checkout snapshot from the same
+12,844 prior records and 12,844 incoming observations on 16 physical cores.
+They produced byte-for-byte identical records. Median time for that operation
+fell from 393 ms to 63 ms.
 
 ## Performance trade-offs
 
