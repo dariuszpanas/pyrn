@@ -399,10 +399,41 @@ separately from its test requests. [Hosted django-ray comparison](https://github
 
 ## Verify CAS on five public suites
 
+### Warm reuse on qualified suite profiles
+
+!!! note "Unreleased measurements"
+    These comparisons use pyrn source and the workload profiles linked below.
+    The native Windows checks used the tree reviewed in
+    [PR #299](https://github.com/dariuszpanas/pyrn/pull/299). The django-ray row
+    comes from a separate WSL 2 comparison using the shared trace merge build.
+    [Unreleased changes](changelog.md#unreleased)
+
+Each cold/warm pair ran serially with 16 active workers on 16 physical cores
+and matched the recorded case IDs and outcomes with zero worker restarts.
+Reused cases count passing parametrized cases individually. Each workload link
+gives its revision, selection, and plugin or fixture settings.
+
+| Suite profile | Host | Cases matched | pyrn cold | pyrn warm | Warm passing cases reused |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Flask](#flask-with-prefix-scoped-result-reuse) | Windows | 494 | 2.76 s | 2.05 s | 207 |
+| [Rich](#rich-with-guarded-checkout-paths-on-native-windows) | Windows | 1,007 | 4.90 s | 2.28 s | 676 |
+| [Pydantic](#pydantic-passive-type-registries-on-native-windows) | Windows | 12,844 | 14.80–19.68 s | 14.47–14.63 s | 1,334–1,422 |
+| [FastAPI](#fastapi-parallel-dynamic-edge-assembly-on-native-windows) | Windows | 5,222 | 29.74–29.90 s | 29.46–29.63 s | 809–1,194 |
+| [django-ray](#django-ray-conditional-completion-and-shared-traces) | WSL 2 | 12,673 | 44.12 s | 46.99 s | 2,897–2,922 |
+
+Flask matched its prior native Windows inventory. Rich, Pydantic, FastAPI,
+and django-ray matched the respective pytest-xdist outcome references.
+The django-ray elapsed times are medians from two pairs. The Pydantic range
+shows both Windows pairs on the reviewed tree. The same-workstation Pydantic recheck
+measured 15.03 s cold and 14.79 s warm with the passive-registry build
+and 14.80 s cold and 14.47 s warm with the reviewed build.
+[Passive registry comparison](#pydantic-passive-type-registries-on-native-windows)
+[Cache tier guarantees](caching.md#what-a-cache-hit-verifies)
+
 ### Unreleased workstation comparison
 
 !!! note "Unreleased"
-    The pyrn build uses source at `79c3509`.
+    This earlier comparison used pyrn source at `79c3509`.
     [Trace snapshot change](https://github.com/dariuszpanas/pyrn/pull/278)
     · [Unreleased changes](changelog.md#unreleased)
 
@@ -771,6 +802,16 @@ connections returned near idle before each invocation.
 | Main `35ec5a8` | 30.04 s | 30.44 s | 761 ms | 2.578 s | 797 |
 | Parallel dynamic edge assembly | 29.90 s | 29.46 s | 474 ms | 2.020 s | 809 |
 
+A repeat ran grouped pytest-xdist, a cold/warm pyrn pair on the same updated
+build, and grouped pytest-xdist again. All four invocations matched 5,222
+outcomes with zero worker exits or restarts. The pyrn pair took 29.74 s cold
+and 29.63 s warm and reused 1,194 passing cases. The two xdist runs took
+30.45 s and 32.61 s. Pre-run total CPU utilization was 10% and 21% for xdist,
+and 9% for both pyrn invocations. The loopback `TIME_WAIT` count was at most
+36 at each start. Recovery took about two minutes between invocations and
+is excluded from the timings.
+[Native Windows benchmark procedure](#reproducing-the-measurements)
+
 ### FastAPI parallel trace snapshots
 
 !!! note "Unreleased"
@@ -1021,6 +1062,19 @@ For a cold and warm CAS pair, start with an empty cache directory and run the sa
 ```sh
 pyrn run --repo . --workers 4 --role verify --tier strict --cache \
   --trace-granularity symbol --cache-dir /path/to/benchmark-cache tests
+```
+
+On native Windows, repeated FastAPI invocations can stall in asyncio's
+loopback socket setup. Both pyrn and pytest-xdist reproduced the stall on
+this workstation. Start each timed sample after the TCP `TIME_WAIT` count
+for loopback connections returns near its idle level. Keep the wait outside
+the measured process elapsed time, and check both runners for matching
+outcomes and worker exits. [Windows FastAPI investigation](https://github.com/dariuszpanas/pyrn/issues/259)
+
+```powershell
+@(netstat.exe -n | Where-Object {
+    $_ -match 'TIME_WAIT\s*$' -and $_ -match '127\.0\.0\.1:|\[::1\]:'
+}).Count
 ```
 
 Each hosted artifact includes the raw timings, test outcomes, dependency versions, and runner
