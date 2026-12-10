@@ -1172,8 +1172,8 @@ The updated build took 1.20 s and 0.92 s respectively.
 ### Verify CAS on native Windows
 
 !!! note "Unreleased comparison"
-    The pyrn build uses `37d3b60`, after the fixes for computed module and package fixture scope.
-    [Source revision](https://github.com/dariuszpanas/pyrn/tree/37d3b6093a2d7a189e123e412bf760c810a472e8)
+    The pyrn build uses `bc037ce`, including the root fixture lifetime fixes.
+    [Source revision](https://github.com/dariuszpanas/pyrn/tree/bc037ce7afc20e31057d658ab184a37e083993b3)
     · [Unreleased changes](changelog.md#unreleased)
 
 Each invocation ran alone with 16 workers on 16 physical cores of the same Ryzen 9 5950X.
@@ -1185,21 +1185,26 @@ writing the outcome receipts.
 
 | Suite | Matched cases | pytest-xdist | Pyrn cold | Pyrn warm | Warm passing cases reused |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [Flask](#flask-with-prefix-scoped-result-reuse) | 494 | 5.37 s | 2.80 s | 2.24 s | 207 |
-| [Rich](#rich-with-guarded-checkout-paths-on-native-windows) | 1,007 | 7.42 s | 4.41 s | 2.33 s | 755 |
-| [Pydantic](#pydantic-with-verified-metaclass-type-evaluation-on-native-windows) | 12,844 | 30.24 s | 17.64 s | 15.20 s | 1,593 |
-| [FastAPI](#fastapi-with-verified-annotation-lookups-on-native-windows) | 5,222 | 31.44 s | 28.17 s | 29.56 s | 2,373 |
-| [django-ray](#django-ray-conditional-completion-and-shared-traces) | 12,673 | 86.75 s | 68.68 s | 65.20 s | 3,050 |
+| [Flask](#flask-with-prefix-scoped-result-reuse) | 494 | 3.97 s | 2.47 s | 2.08 s | 207 |
+| [Rich](#rich-with-guarded-checkout-paths-on-native-windows) | 1,007 | 6.19 s | 4.22 s | 2.19 s | 760 |
+| [Pydantic](#pydantic-with-verified-metaclass-type-evaluation-on-native-windows) | 12,844 | 28.65 s | 16.08 s | 13.61 s | 1,469 |
+| [FastAPI](#fastapi-with-verified-annotation-lookups-on-native-windows) | 5,222 | 30.04 s | 28.36 s | 27.05 s | 2,069 |
+| [django-ray](#django-ray-conditional-completion-and-shared-traces) | 12,675 | 88.62 s | 65.44 s | 62.25 s | 2,697 |
 
 These are individual serial comparisons. Repeated FastAPI runs on the same build can reuse
 different families depending on which signature calls each worker encounters during
 collection. [FastAPI repeatability investigation](https://github.com/dariuszpanas/pyrn/issues/317) ·
-[Earlier comparison at `9834c8b`](https://github.com/dariuszpanas/pyrn/pull/318#benchmark)
+[Earlier comparison at `37d3b60`](https://github.com/dariuszpanas/pyrn/pull/330#benchmark)
 
-The django-ray run used the full default lane at `5d25a05`, including tooling, with pytest
-9.2.0, Django 6.1.3, Ray 2.61.0, and kubectl 1.34.3. All three invocations recorded 12,609
+The django-ray run used the full default lane at `589cb1a`, including tooling, with pytest
+9.2.0, Django 6.1.3, Ray 2.61.0, and kubectl 1.34.3. All three invocations recorded 12,611
 passes and 64 skips. The conditional session hooks let pyrn seed the warm cache on this
-selection. [Workload revision](https://github.com/dariuszpanas/django-ray/tree/5d25a05beb10dd65812025afeb5b2fe8941d8ae5)
+selection. [Workload revision](https://github.com/dariuszpanas/django-ray/tree/589cb1acb530c687ae3675f5e3fad476dbb71744)
+
+The pinned Django-ray tree includes fixes for two races encountered during native qualification.
+A concurrent first write could leave an extended Windows path prefix, and a simulated heartbeat
+could have the same timestamp as the queue event. [Result storage fix](https://github.com/dariuszpanas/django-ray/pull/879) ·
+[Deterministic heartbeat test](https://github.com/dariuszpanas/django-ray/pull/881)
 
 An initial xdist run at django-ray `d0719b0` with the workstation's default temporary root
 failed ten Ray Data manifest tests when creating deeply nested temporary files. The matched
