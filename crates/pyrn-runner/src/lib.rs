@@ -97,6 +97,7 @@ use pyrn_core::graph::{
 };
 use pyrn_core::key::{FileCollectionKeyRecord, TestCacheKeyRecord};
 use pyrn_core::tree::{InMemoryTree, TreeSource, normalize_rel_path};
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -4495,17 +4496,32 @@ fn merge_traces_union_non_destructive(
     base: Option<DynamicTraceFile>,
     new_traces: &[DynamicTestTrace],
 ) -> Vec<DynamicTestTrace> {
-    let mut by_nodeid: BTreeMap<String, DynamicTestTrace> = base
+    const PARALLEL_TRACE_RECORDS: usize = 256;
+    let mut by_nodeid: BTreeMap<_, (Option<DynamicTestTrace>, Vec<&DynamicTestTrace>)> = base
         .into_iter()
         .flat_map(|file| file.into_expanded().tests)
         .map(|mut trace| {
             trace.file_path = normalize_rel_path(&trace.file_path);
-            (trace.nodeid.clone(), trace)
+            (trace.nodeid.clone(), (Some(trace), Vec::new()))
         })
         .collect();
     for tr in new_traces {
-        let norm_file = normalize_rel_path(&tr.file_path);
-        if let Some(prev) = by_nodeid.get_mut(&tr.nodeid) {
+        by_nodeid.entry(tr.nodeid.clone()).or_default().1.push(tr);
+    }
+
+    // Each node is independent, but repeated observations of one node must be merged
+    // in their original order to preserve the outcome and whole-file fallbacks.
+    let merge_node = |(previous, updates): (Option<DynamicTestTrace>, Vec<&DynamicTestTrace>)| {
+        let mut updates = updates.into_iter();
+        let mut prev = previous.unwrap_or_else(|| {
+            let mut first = updates
+                .next()
+                .expect("new node must have an observation")
+                .clone();
+            first.file_path = normalize_rel_path(&first.file_path);
+            first
+        });
+        for tr in updates {
             let merged_py = sorted_vec_union(&prev.executed_py_files, &tr.executed_py_files);
             let merged_syms = merge_executed_symbols_non_destructive(
                 &prev.executed_py_files,
@@ -4513,7 +4529,7 @@ fn merge_traces_union_non_destructive(
                 &tr.executed_py_files,
                 &tr.executed_symbols,
             );
-            prev.file_path = norm_file;
+            prev.file_path = normalize_rel_path(&tr.file_path);
             prev.outcome.clone_from(&tr.outcome);
             prev.duration_ms = tr.duration_ms;
             prev.executed_py_files = merged_py;
@@ -4532,13 +4548,19 @@ fn merge_traces_union_non_destructive(
             prev.fixtures = sorted_vec_union(&prev.fixtures, &tr.fixtures);
             prev.markers = sorted_vec_union(&prev.markers, &tr.markers);
             prev.taint_reasons = sorted_vec_union(&prev.taint_reasons, &tr.taint_reasons);
-        } else {
-            let mut inc = tr.clone();
-            inc.file_path = norm_file;
-            by_nodeid.insert(inc.nodeid.clone(), inc);
         }
+        prev
+    };
+    if new_traces.len() < PARALLEL_TRACE_RECORDS {
+        return by_nodeid.into_values().map(merge_node).collect();
     }
-    by_nodeid.into_values().collect()
+    // The indexed iterator keeps the snapshot in node ID order.
+    by_nodeid
+        .into_values()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(merge_node)
+        .collect()
 }
 
 fn resolve_python_version_for_trace(
@@ -6249,14 +6271,14 @@ mod cas_config_tests {
         assert_eq!(mix.markers, vec!["slow", "unit"]);
         assert_eq!(mix.taint_reasons, vec!["dynamic:t1", "dynamic:t2"]);
 
-        // Regression guard against O(T * S^2) quadratic merge (#217): 150 tests x 400 symbols.
+        // Exercise the parallel path with 256 tests and 400 symbols per test.
         let py_files: Vec<String> = (0..20).map(|i| format!("pkg/mod_{i:02}.py")).collect();
         let syms: Vec<String> = (0..400)
             .map(|i| format!("pkg/mod_{:02}.py::fn_{i:03}", i % 20))
             .collect();
         let mut syms_sorted = syms;
         syms_sorted.sort();
-        let bulk: Vec<DynamicTestTrace> = (0..150)
+        let mut bulk: Vec<DynamicTestTrace> = (0..256)
             .map(|t| DynamicTestTrace {
                 nodeid: format!("tests/test_bulk.py::test_{t:03}"),
                 file_path: "tests/test_bulk.py".to_owned(),
@@ -6267,15 +6289,36 @@ mod cas_config_tests {
                 ..DynamicTestTrace::default()
             })
             .collect();
+        bulk[0].verified_reexport_bindings =
+            BTreeSet::from(["shared".to_owned(), "once".to_owned()]);
         let bulk_base = DynamicTraceFile::compact_v2(
             &bulk,
-            150.0,
+            256.0,
             "3.12".to_owned(),
             "pyrn-worker.sys.monitoring+audit+environ+symbols".to_owned(),
         );
+        let mut repeated = bulk[0].clone();
+        bulk[0].verified_reexport_bindings.remove("once");
+        bulk[0].read_assets.push("data/first.json".to_owned());
+        repeated.read_assets.push("data/second.json".to_owned());
+        repeated.duration_ms = 2.0;
+        repeated.outcome = "failed".to_owned();
+        bulk.push(repeated);
+
         let bulk_merged = merge_traces_union_non_destructive(Some(bulk_base), &bulk);
-        assert_eq!(bulk_merged.len(), 150);
+        assert_eq!(bulk_merged.len(), 256);
+        assert_eq!(bulk_merged[0].nodeid, bulk[0].nodeid);
         assert_eq!(bulk_merged[0].executed_symbols.len(), 400);
+        assert_eq!(
+            bulk_merged[0].read_assets,
+            ["data/first.json", "data/second.json"]
+        );
+        assert_eq!(
+            bulk_merged[0].verified_reexport_bindings,
+            BTreeSet::from(["shared".to_owned()])
+        );
+        assert_eq!(bulk_merged[0].duration_ms, 2.0);
+        assert_eq!(bulk_merged[0].outcome, "failed");
     }
 
     #[test]

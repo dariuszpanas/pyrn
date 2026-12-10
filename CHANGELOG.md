@@ -24,6 +24,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   Verify trace snapshots. [Issue #277](https://github.com/dariuszpanas/pyrn/issues/277)
 - Build the dependency index for independent test files in parallel when loading large Verify
   trace snapshots. [Issue #285](https://github.com/dariuszpanas/pyrn/issues/285)
+- Merge shared Verify traces in parallel by test case on large runs. Repeated observations
+  of each case retain their order. [Issue #288](https://github.com/dariuszpanas/pyrn/issues/288)
 
 ### Fixed
 

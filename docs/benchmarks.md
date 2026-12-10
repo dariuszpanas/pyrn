@@ -197,7 +197,7 @@ same clean pytest-xdist inventory as the reflective re-export measurement.
 | Local completion control | Baseline `c0787fe` | 48.63 s | 56.02 s | 0 |
 | Local completion control | Verified field reads | 48.44 s | 55.63 s | 2,991 |
 
-The standard profile still requires session finalization. Both local control binaries classify
+The standard profile at `d0719b0` required session finalization. Both local control binaries classify
 the two django-ray completion hooks as benign for this pinned profile and still execute them.
 The candidate reused 1,238 passing test families in the control. Its warm control took 0.39 s
 less than the baseline control in this single pair.
@@ -229,7 +229,40 @@ worker restarts.
 | Rebuild the index after test execution | 5.307 s | 0.735 s |
 
 The two index phases took 9.20 s less in the parallel build. The standard django-ray lane
-continues to require session completion. [Session completion follow-up](https://github.com/dariuszpanas/pyrn/issues/284)
+at `d0719b0` required session completion. [Session completion follow-up](https://github.com/dariuszpanas/pyrn/issues/284)
+
+### Django-ray conditional completion and shared traces
+
+!!! note "Unreleased comparison"
+    The two pyrn builds use unreleased source. The workload includes the merged
+    django-ray test-harness change that registers finish hooks only for active lanes.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Django-ray hook change](https://github.com/dariuszpanas/django-ray/pull/877)
+
+The default django-ray lane used the tree of `5d25a05` with CPython 3.12.16, pytest 9.2.0,
+and pytest-xdist 3.8.0 in WSL 2. One pytest-xdist reference and two cold/warm pairs per
+pyrn build ran serially with 16 workers on 16 physical cores. Build order was reversed
+for the second pair. All nine runs matched 12,624 passes and 49 skips. Each pyrn run used
+16 active workers with zero restarts. The pytest-xdist reference took 78.18 s.
+
+| Build | Median cold | Median warm | Median warm cache store | Warm passing cases reused |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline `9e79aa1` | 44.94 s | 45.19 s | 5.68 s | 2,569–2,696 |
+| Parallel shared trace merge | 44.12 s | 46.99 s | 4.70 s | 2,897–2,922 |
+
+The warm cache store took less time in both candidate pairs. Warm elapsed times were
+44.80–45.59 s for the baseline and 44.64–49.35 s for the candidate. Both builds reused
+results with the default django-ray hooks after conditional registration.
+[Shared trace merge](https://github.com/dariuszpanas/pyrn/issues/288)
+
+Three replays per build used the same 12,673 prior records and 9,977 incoming records
+on 16 physical cores. The Linux replay used the shipped CLI allocator. All replays
+produced identical records.
+
+| Replay environment | Baseline expansion and merge | Parallel expansion and merge |
+| --- | ---: | ---: |
+| WSL 2 with the Linux CLI allocator | 1.509 s | 0.192 s |
+| Native Windows | 1.976 s | 0.395 s |
 
 ## Other OSS suites on 16 physical cores
 
@@ -398,6 +431,7 @@ used CPython 3.12.16. django-ray and Rich used pytest 9.2.0. The other suites us
   · [Later re-export comparison](#django-ray-reflective-re-exports)
   · [Later field-read comparison](#django-ray-boot-time-dataclass-field-reads)
   · [Trace indexing comparison](#django-ray-parallel-trace-indexing)
+  · [Conditional completion comparison](#django-ray-conditional-completion-and-shared-traces)
 - Pydantic excluded Devtools, the Hypothesis pytest plugin, inline-snapshot, and Faker. The
   xdist control normalized process-specific display IDs during collection, and the comparison
   verified unique case IDs and matching outcomes.

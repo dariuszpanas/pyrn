@@ -422,6 +422,15 @@ def test_factor(index):
                 .any(|asset| asset == "data/factor.txt")
         );
     }
+    let shared_trace_path = fs::read_dir(layout.cas_db_path.parent().expect("cache directory"))
+        .expect("shared cache files")
+        .map(|entry| entry.expect("cache entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("dynamic_traces_"))
+        })
+        .expect("shared trace snapshot");
 
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
@@ -437,6 +446,18 @@ def test_factor(index):
     assert!(changed.report.results.iter().any(|row| {
         row.nodeid == "test_independent.py::test_independent" && row.outcome == TestOutcome::Cached
     }));
+    let shared: DynamicTraceFile =
+        serde_json::from_slice(&fs::read(shared_trace_path).expect("updated shared trace"))
+            .expect("parse shared trace");
+    assert_eq!(shared.tests.len(), AFFECTED_CASES + 1);
+    assert_eq!(
+        shared
+            .tests
+            .iter()
+            .filter(|trace| trace.outcome == "failed")
+            .count(),
+        AFFECTED_CASES
+    );
 }
 
 #[tokio::test]
