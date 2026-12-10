@@ -2349,6 +2349,9 @@ def _resolved_signature_guard() -> Any:
     class_mro = vars(type)["__mro__"]
     native_class = vars(object)["__class__"]
     native_getattr = vars(object)["__getattribute__"]
+    native_type_getattr = vars(type)["__getattribute__"]
+    generic_alias_type = type(type([])[type(0)])
+    union_type = type(type(0) | type(""))
     builtin_dict = vars(builtins)
     builtin_types = {
         "type": type,
@@ -2525,12 +2528,15 @@ def _resolved_signature_guard() -> Any:
 
     def resolved_value(value: Any) -> bool:
         cls = type(value)
-        if cls is type or value is None:
+        # These exact native annotation types use their own __class__ descriptor.
+        if cls is type or cls is generic_alias_type or cls is union_type or value is None:
             return True
         # CPython isinstance can consult __class__ on a non-string value. Allow
-        # native object lookup only when __class__ is its ordinary data descriptor.
+        # native lookup only when __class__ has its ordinary data descriptor.
+        parents = class_mro.__get__(cls)
+        getter = native_type_getattr if any(parent is type for parent in parents) else native_getattr
         resolved_class = resolved_getattr = False
-        for parent in class_mro.__get__(cls):
+        for parent in parents:
             if parent is str:
                 return False
             for name, member in class_dict.__get__(parent).items():
@@ -2541,7 +2547,7 @@ def _resolved_signature_guard() -> Any:
                         return False
                     resolved_class = True
                 if name == "__getattribute__" and not resolved_getattr:
-                    if member is not native_getattr:
+                    if member is not getter:
                         return False
                     resolved_getattr = True
         return resolved_class and resolved_getattr

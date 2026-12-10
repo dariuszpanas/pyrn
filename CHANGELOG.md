@@ -68,6 +68,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - Allow resolved-signature reuse with pytest-timeout 2.4.0 when its stock timer stays in the
   same native wait during the CPython 3.12 signature call.
   [Issue #297](https://github.com/dariuszpanas/pyrn/issues/297)
+- Verify resolved signature annotations that use native metaclass lookup or exact built-in
+  generic aliases and unions on CPython 3.12.
+  [Issue #301](https://github.com/dariuszpanas/pyrn/issues/301)
 
 ## [0.5.0] - 2026-12-08
 

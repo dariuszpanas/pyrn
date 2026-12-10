@@ -204,6 +204,12 @@ String annotations, wrapped callables, and other unverified calls use ordinary r
 tracing.
 
 !!! note "Unreleased"
+    The resolved annotation check covers classes with native metaclass lookup and the
+    standard `__class__` descriptor, plus exact `types.GenericAlias` and `types.UnionType`
+    objects. Overridden attribute lookups retain the reflection taint.
+    [Issue #301](https://github.com/dariuszpanas/pyrn/issues/301)
+
+!!! note "Unreleased"
     The stock pytest-timeout 2.4.0 timer can stay active during a checked signature read.
     The worker verifies that the timer is the only background Python thread and that it
     stays in the same native lock wait from before the call through its return.
