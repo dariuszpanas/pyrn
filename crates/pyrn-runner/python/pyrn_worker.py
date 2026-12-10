@@ -9434,11 +9434,12 @@ def _install_session_fixture_preserver(
 
             fm.parsefactories = _reusing_parsefactories_legacy
             return
-        # pytest 9.1.x removed `_holderobjseen` before switching to `_arg2node2fixturedefs`,
-        # registering duplicate `FixtureDef`s on fresh collector nodes across warm runs.
+        # Pytest 9.1 registers fresh FixtureDefs on each collector. Keep definitions whose
+        # cached instance survived the previous unit's teardown to Session.
         orig_register = getattr(fm, "_register_fixture", None)
         if not callable(orig_register):
             return
+        from _pytest.nodes import Directory
 
         def _reusing_register_fixture(*args: Any, **kwargs: Any) -> Any:
             name = kwargs.get("name")
@@ -9446,35 +9447,48 @@ def _install_session_fixture_preserver(
             scope = kwargs.get("scope", "function")
             params = kwargs.get("params")
             node = kwargs.get("node")
-            if scope == "session" and isinstance(name, str) and node is not None and node is not session:
-                new_dir = _normalize_collector_dir_key(node)
-                new_nid = _safe_getattr(node, "nodeid")
-                faclist = arg2defs.get(name)
-                if new_dir is not None and isinstance(faclist, list):
-                    for old_fdef in faclist:
-                        old_node = _safe_getattr(old_fdef, "node")
-                        if (
-                            getattr(old_fdef, "scope", None) == "session"
-                            and _same_fixture_func(getattr(old_fdef, "func", None), func)
-                            and _fixture_params_equal(getattr(old_fdef, "params", None), params)
-                            and (
-                                getattr(old_fdef, "cached_result", None) is not None
-                                or bool(getattr(old_fdef, "_finalizers", None))
-                            )
-                            and _normalize_collector_dir_key(old_node) == new_dir
-                            and _safe_getattr(old_node, "nodeid") == new_nid
-                        ):
-                            old_fdef.node = node
-                            if isinstance(new_nid, str):
-                                old_fdef.baseid = new_nid
-                            if kwargs.get("autouse"):
-                                node_auto = getattr(fm, "_node_autousenames", None)
-                                if isinstance(node_auto, dict):
-                                    auto_list = node_auto.setdefault(node, [])
-                                    if name not in auto_list:
-                                        auto_list.append(name)
-                            return None
-            return orig_register(*args, **kwargs)
+            if not isinstance(name, str) or node is None or node is session:
+                return orig_register(*args, **kwargs)
+            if not isinstance(node, Directory) and scope != "session":
+                return orig_register(*args, **kwargs)
+            faclist = arg2defs.get(name)
+            if not isinstance(faclist, list) or not faclist:
+                return orig_register(*args, **kwargs)
+            new_dir = _normalize_collector_dir_key(node)
+            new_nid = _safe_getattr(node, "nodeid")
+            prior = [
+                fdef for fdef in faclist
+                if (
+                    getattr(fdef, "cached_result", None) is not None
+                    or getattr(fdef, "_finalizers", None)
+                )
+                and _same_fixture_func(getattr(fdef, "func", None), func)
+                and _fixture_params_equal(getattr(fdef, "params", None), params)
+                and new_dir is not None
+                and _normalize_collector_dir_key(_safe_getattr(fdef, "node")) == new_dir
+                and _fdef_owner_nodeid(fdef) == new_nid
+            ]
+            result = orig_register(*args, **kwargs)
+            if not prior:
+                return result
+            # Let pytest evaluate a callable scope and register autouse on the new collector.
+            for fresh in reversed(faclist):
+                if _safe_getattr(fresh, "node") is not node or fresh in prior:
+                    continue
+                for active in prior:
+                    if (
+                        active.scope == fresh.scope
+                        and active.argnames == fresh.argnames
+                        and _same_fixture_func(active.func, fresh.func)
+                    ):
+                        active.node = node
+                        active.baseid = fresh.baseid
+                        faclist[:] = [
+                            active if fdef is fresh else fdef for fdef in faclist if fdef is not active
+                        ]
+                        return result
+                break
+            return result
 
         fm._register_fixture = _reusing_register_fixture
         return
@@ -9607,8 +9621,11 @@ def _prepare_fixturemanager_for_unit(
     pm = py_config.pluginmanager
     conftest_plugins = getattr(pm, "_conftest_plugins", None)
     if isinstance(pending, dict) and conftest_plugins:
-        # Use pytest's registered (un-resolved) conftest path so symlinked/junctioned
-        # subdirectory conftest.py modules match pytest 9.2's un-resolved `collector.path`.
+        # Use pytest's registered path so symlinked conftests match the collector path.
+        # Pytest 9.1 binds the root conftest to the directory. Pytest 9.2 binds it to
+        # Session, where its fixture definitions are already retained across units.
+        legacy_defs = getattr(fm, "_arg2fixturedefs", None)
+        rebind_root = isinstance(legacy_defs, dict) and not isinstance(arg2node2defs, dict)
         raw_rootpath = Path(os.path.abspath(str(py_config.rootpath)))
         resolved_rootpath = Path(str(py_config.rootpath)).resolve()
         for cf_mod in conftest_plugins:
@@ -9617,7 +9634,7 @@ def _prepare_fixturemanager_for_unit(
             placed = False
             if isinstance(reg_name, str) and reg_name and os.path.isabs(reg_name):
                 cf_dir_raw = Path(os.path.abspath(reg_name)).parent
-                if cf_dir_raw != raw_rootpath:
+                if rebind_root or cf_dir_raw != raw_rootpath:
                     try:
                         cf_dir_raw.relative_to(raw_rootpath)
                         pending[cf_dir_raw] = cf_mod
@@ -9629,7 +9646,7 @@ def _prepare_fixturemanager_for_unit(
                     cf_dir_abs = Path(os.path.abspath(str(cf_file))).parent
                 except OSError:
                     cf_dir_abs = None
-                if cf_dir_abs is not None and cf_dir_abs != raw_rootpath:
+                if cf_dir_abs is not None and (rebind_root or cf_dir_abs != raw_rootpath):
                     try:
                         cf_dir_abs.relative_to(raw_rootpath)
                         pending[cf_dir_abs] = cf_mod
@@ -9641,12 +9658,24 @@ def _prepare_fixturemanager_for_unit(
                         cf_dir_res = Path(str(cf_file)).resolve().parent
                     except OSError:
                         continue
-                    if cf_dir_res != resolved_rootpath:
+                    if rebind_root or cf_dir_res != resolved_rootpath:
                         try:
                             cf_dir_res.relative_to(resolved_rootpath)
                             pending[cf_dir_res] = cf_mod
                         except ValueError:
                             pass
+        if rebind_root and (raw_rootpath in pending or resolved_rootpath in pending):
+            # Fresh collectors register the root definitions again. Drop inactive
+            # definitions on old root collectors to keep repeated collections bounded.
+            for definitions in legacy_defs.values():
+                if isinstance(definitions, list):
+                    definitions[:] = [
+                        fd for fd in definitions
+                        if fd.node is session
+                        or getattr(fd.node, "path", None) not in (raw_rootpath, resolved_rootpath)
+                        or fd.cached_result is not None
+                        or fd._finalizers
+                    ]
 
 
 _IMPORT_TOKENS_CACHE: dict[int, frozenset[str]] = {}

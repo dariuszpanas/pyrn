@@ -40,6 +40,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Rebind root `conftest.py` fixtures on new directory collectors in pytest 9.1 while preserving
+  each worker's active session fixtures. [Issue #332](https://github.com/dariuszpanas/pyrn/issues/332)
+- Keep files sharing a package fixture together when the checkout root is a Python package.
+  [Issue #331](https://github.com/dariuszpanas/pyrn/issues/331)
 - Keep tests sharing a package fixture together when parametrization can select package scope.
   [Issue #326](https://github.com/dariuszpanas/pyrn/issues/326)
 - Keep a test file on one worker when pytest parametrization supplies a computed fixture scope.
