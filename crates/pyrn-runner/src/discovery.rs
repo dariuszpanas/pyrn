@@ -348,6 +348,28 @@ fn is_module_hook_name(name: &str) -> bool {
     )
 }
 
+pub(crate) fn package_initializer_has_hooks(content: &str) -> bool {
+    if ![
+        "setup_module",
+        "teardown_module",
+        "setUpModule",
+        "tearDownModule",
+    ]
+    .iter()
+    .any(|name| content.contains(name))
+    {
+        return false;
+    }
+    let mut scope = ModuleScopeTracker::default();
+    split_python_logical_lines(content)
+        .into_iter()
+        .any(|(indent, stmt)| {
+            let code = stmt.trim();
+            scope.step(indent, code) && extract_def_name(code).is_some_and(is_module_hook_name)
+        })
+        || contains_imported_or_assigned_module_hook(content)
+}
+
 fn contains_imported_or_assigned_module_hook(content: &str) -> bool {
     if !content.contains("setup_module")
         && !content.contains("teardown_module")
@@ -25247,6 +25269,11 @@ fn discover_test_files_inner(
     let shared_discovery_cache =
         use_shared_cache.then(|| SharedDiscoveryCache::new(&root_canon, &search_pythonpath));
     let seen_entries: Vec<(String, PathBuf)> = seen.into_iter().collect();
+    let initializer_lifecycles = crate::package_lifecycle::PackageLifecycles::scan(
+        &root_canon,
+        seen_entries.iter().map(|(file, _)| file.as_str()),
+        None,
+    );
     let mut conftest_summary_cache = HashMap::<PathBuf, ConftestFixtureSummary>::new();
     let mut conftest_effective_cache = HashMap::<PathBuf, EffectiveConftestModuleScope>::new();
     for (_, abs_path) in &seen_entries {
@@ -25338,6 +25365,9 @@ fn discover_test_files_inner(
             FileHints::default()
         };
         let mut package_fixture_roots_set: BTreeSet<String> = local_pkg_roots;
+        if let Some(root) = initializer_lifecycles.root(rel_path) {
+            package_fixture_roots_set.insert(root.to_owned());
+        }
         if let Some(scope) = conftest_scope {
             package_fixture_roots_set.extend(scope.autouse_package_roots.iter().cloned());
             if file_hints.may_parametrize_package_fixture {

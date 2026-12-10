@@ -24,6 +24,13 @@ Pytest 9.1 attaches fixtures from the root `conftest.py` to its directory collec
 Pyrn refreshes that binding for each work unit and carries over any active fixture instance
 whose lifetime reaches the worker session. Pytest 9.2 binds the root conftest to Session.
 
+!!! note "Unreleased"
+    Pytest also runs `setup_module` and `teardown_module` hooks from a package's
+    `__init__.py`. When discovery finds those hooks or their unittest-style names,
+    Pyrn keeps the package's selected files on one worker, including nested tests.
+    Packages with independent lifecycles can run in parallel.
+    [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
+
 ## Completion hooks and warm runs
 
 Project and third-party `pytest_sessionfinish` and `pytest_terminal_summary` hooks must complete

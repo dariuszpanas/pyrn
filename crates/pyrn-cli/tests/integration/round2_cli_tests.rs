@@ -202,6 +202,17 @@ fn run_scoped_fixture_suite(
     workers: &str,
     shard_module_fixtures: &str,
 ) -> (Option<i32>, serde_json::Value) {
+    run_scoped_fixture_suite_with_args(python, repo, state, workers, shard_module_fixtures, &[])
+}
+
+fn run_scoped_fixture_suite_with_args(
+    python: &str,
+    repo: &Path,
+    state: &Path,
+    workers: &str,
+    shard_module_fixtures: &str,
+    extra_args: &[&str],
+) -> (Option<i32>, serde_json::Value) {
     let report_path = state.join("run.json");
     let output = Command::new(pyrn_bin())
         .current_dir(repo)
@@ -217,6 +228,7 @@ fn run_scoped_fixture_suite(
         .arg(state)
         .args(["--json", "--json-out"])
         .arg(&report_path)
+        .args(extra_args)
         .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
         .env("PYRN_SHARD_MODULE_FIXTURES", shard_module_fixtures)
         .env_remove("PYTEST_PLUGINS")
@@ -520,6 +532,135 @@ def bucket(request):
                     row["longrepr"]
                         .as_str()
                         .is_some_and(|text| text.contains("root fixture input changed")),
+                    "{changed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn root_and_nested_package_initializer_hooks_share_execution_and_cache() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    for at_root in [true, false] {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("initializer_suite");
+        let state = parent.path().join("state");
+        let package_name = if at_root { "" } else { "managed" };
+        let package = repo.join(package_name);
+        fs::create_dir_all(package.join("nested")).unwrap();
+        fs::write(package.join("nested/__init__.py"), "").unwrap();
+        let hooks = r#"
+def setup_module():
+    from . import seen
+    from .seed import VALUE
+    seen[:] = [VALUE]
+
+def teardown_module():
+    from . import seen
+    assert sorted(seen[1:]) == ["a", "b"], f"package lifecycle saw {seen!r}"
+"#;
+        let init = if at_root {
+            format!("seen = []\n{hooks}")
+        } else {
+            fs::write(package.join("hooks.py"), hooks).unwrap();
+            "seen = []\nfrom .hooks import setup_module as setUpModule\nfrom .hooks import teardown_module as tearDownModule\n".to_owned()
+        };
+        fs::write(package.join("__init__.py"), init).unwrap();
+        let dependency = package.join("seed.py");
+        fs::write(&dependency, "VALUE = 'before'\n").unwrap();
+        let member_dependency = package.join("member_input.py");
+        fs::write(&member_dependency, "TOKEN = 'before'\n").unwrap();
+        for (file, package_import, label) in
+            [("test_a.py", ".", "a"), ("nested/test_b.py", "..", "b")]
+        {
+            let member_check = if label == "a" {
+                "    from .member_input import TOKEN\n    assert TOKEN == 'before'\n"
+            } else {
+                ""
+            };
+            fs::write(
+                package.join(file),
+                format!(
+                    r#"from {package_import} import seen
+
+def test_package():
+    seen.append("{label}")
+    assert seen[0] == "before", "package initializer input changed"
+{member_check}
+"#,
+                ),
+            )
+            .unwrap();
+        }
+        if !at_root {
+            fs::write(
+                repo.join("test_independent.py"),
+                "def test_independent():\n    assert True\n",
+            )
+            .unwrap();
+        }
+        let run = |args: &[&str]| {
+            run_scoped_fixture_suite_with_args(&python, &repo, &state, "4", "1", args)
+        };
+        let total = if at_root { 2 } else { 3 };
+        let (exit, cold) = run(&[]);
+        assert_eq!(exit, Some(0), "{cold}");
+        assert_eq!(cold["passed"], total, "{cold}");
+        assert_eq!(cold["schedule_diagnostics"]["package_grouped_files"], 2);
+        assert_eq!(
+            cold["schedule_diagnostics"]["package_fixture_roots"],
+            serde_json::json!([if at_root { "." } else { package_name }]),
+        );
+        let (exit, warm) = run(&[]);
+        assert_eq!(exit, Some(0), "{warm}");
+        assert_eq!(warm["tests_cached"], total, "{warm}");
+
+        if !at_root {
+            fs::write(&member_dependency, "TOKEN = 'after'\n").unwrap();
+            let (exit, impacted) = run(&["--changed", "managed/member_input.py"]);
+            assert_eq!(exit, Some(1), "{impacted}");
+            assert_eq!(impacted["failed"], 1, "{impacted}");
+            assert_eq!(impacted["passed"], 1, "{impacted}");
+            assert_eq!(impacted["errors"], 0, "{impacted}");
+            assert_eq!(impacted["tests_cached"], 0, "{impacted}");
+            assert_eq!(
+                impacted["results"].as_array().unwrap().len(),
+                2,
+                "{impacted}"
+            );
+            fs::write(&member_dependency, "TOKEN = 'before'\n").unwrap();
+        }
+
+        let target = package.join("nested/test_b.py");
+        let (exit, subset) = run(&[target.to_str().unwrap()]);
+        assert_eq!(exit, Some(1), "{subset}");
+        assert_eq!(subset["tests_cached"], 0, "{subset}");
+        assert!(
+            subset["results"].as_array().unwrap().iter().any(|row| {
+                row["longrepr"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("package lifecycle saw"))
+            }),
+            "{subset}"
+        );
+
+        fs::write(&dependency, "VALUE = 'after'\n").unwrap();
+        let (exit, changed) = run(&[]);
+        assert_eq!(exit, Some(1), "{changed}");
+        let results = changed["results"].as_array().unwrap();
+        assert_eq!(results.len(), total, "{changed}");
+        for row in results {
+            if row["nodeid"] == "test_independent.py::test_independent" {
+                assert_eq!(row["outcome"], "cached", "{changed}");
+            } else {
+                assert_eq!(row["outcome"], "failed", "{changed}");
+                assert!(
+                    row["longrepr"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("package initializer input changed")),
                     "{changed}"
                 );
             }
