@@ -40,6 +40,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Preserve package initializer setup and teardown across test files. Reuse passing results
+  only for the same selection and dependencies. [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
 - Rebind root `conftest.py` fixtures on new directory collectors in pytest 9.1 while preserving
   each worker's active session fixtures. [Issue #332](https://github.com/dariuszpanas/pyrn/issues/332)
 - Keep files sharing a package fixture together when the checkout root is a Python package.

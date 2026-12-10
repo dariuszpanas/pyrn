@@ -18,6 +18,7 @@ pub mod diagnostics;
 pub mod discovery;
 pub mod env_fp;
 pub mod isolation;
+mod package_lifecycle;
 mod plugin_cache;
 pub mod progress;
 pub mod protocol;
@@ -831,11 +832,33 @@ pub async fn execute_unified_run_with_env(
     // 1. Determine selected files (either via TIA impact analysis or full discovery).
     // Include ALL discovered test files when `!opts.tia` so files with 0 static `def test_*`
     // functions (e.g. inherited `unittest.TestCase` subclasses or `pytest_generate_tests`) are NEVER dropped!
-    let (impact_opt, selected_files, discovered_speculative_custom): (
-        Option<ImpactResult>,
-        BTreeSet<String>,
-        BTreeSet<String>,
-    ) = if opts.tia {
+    let (mut discovered_paths, discovered_speculative_custom, unindexed_alias_targets) =
+        discover_test_paths_without_reread(
+            &project_root,
+            &resolved_targets,
+            &effective_discovery,
+            &tree,
+        );
+    let file_selected = |file: &str| {
+        resolved_targets.matches_file(file)
+            && run_cfg
+                .explicit_nodeids_by_file
+                .as_ref()
+                .is_none_or(|files| files.get(file).is_some_and(|nodeids| !nodeids.is_empty()))
+    };
+    let initializer_lifecycles = if opts.cache || opts.tia {
+        package_lifecycle::PackageLifecycles::scan(
+            &project_root,
+            discovered_paths
+                .iter()
+                .map(String::as_str)
+                .filter(|file| file_selected(file)),
+            Some(&tree),
+        )
+    } else {
+        package_lifecycle::PackageLifecycles::default()
+    };
+    let (impact_opt, selected_files) = if opts.tia {
         let (changed_specs, imp): (Vec<ChangedFileSpec>, ImpactResult) = match precomputed_tia_diff
         {
             Some(Ok(specs)) => {
@@ -852,13 +875,6 @@ pub async fn execute_unified_run_with_env(
             }
             None => unreachable!("precomputed_tia_diff is always Some when opts.tia"),
         };
-        let (discovered_paths, spec_custom, unindexed_alias_targets) =
-            discover_test_paths_without_reread(
-                &project_root,
-                &resolved_targets,
-                &effective_discovery,
-                &tree,
-            );
         let impacted_set: BTreeSet<String> = imp
             .impacted
             .iter()
@@ -933,27 +949,12 @@ pub async fn execute_unified_run_with_env(
                 }
             }
         }
-        if !resolved_targets.is_empty() {
-            files.retain(|f| resolved_targets.matches_file(f));
-        }
-        if let Some(ref caller_map) = run_cfg.explicit_nodeids_by_file {
-            files.retain(|f| caller_map.get(f).is_some_and(|v| !v.is_empty()));
-        }
-        (Some(imp), files, spec_custom)
+        files.retain(|file| file_selected(file));
+        initializer_lifecycles.include_siblings(&mut files);
+        (Some(imp), files)
     } else {
-        let (mut files, spec_custom, _) = discover_test_paths_without_reread(
-            &project_root,
-            &resolved_targets,
-            &effective_discovery,
-            &tree,
-        );
-        if !resolved_targets.is_empty() {
-            files.retain(|f| resolved_targets.matches_file(f));
-        }
-        if let Some(ref caller_map) = run_cfg.explicit_nodeids_by_file {
-            files.retain(|f| caller_map.get(f).is_some_and(|v| !v.is_empty()));
-        }
-        (None, files, spec_custom)
+        discovered_paths.retain(|file| file_selected(file));
+        (None, discovered_paths)
     };
     let effective_speculative_custom = run_cfg
         .speculative_custom_files
@@ -1121,6 +1122,8 @@ pub async fn execute_unified_run_with_env(
                 .and_then(|m| m.get(file))
                 .is_some_and(|v| !v.is_empty())
     };
+    let package_file_cacheable =
+        |file: &str| !run_cfg.last_failed && !run_cfg.failed_first && !has_per_file_selector(file);
 
     let file_collection_keys: BTreeMap<String, FileCollectionKeyRecord> =
         if collection_env_fp_opt.is_some() {
@@ -1145,6 +1148,7 @@ pub async fn execute_unified_run_with_env(
     let mut static_total_by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut static_cached_by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut key_by_base_nodeid: BTreeMap<String, TestCacheKeyRecord> = BTreeMap::new();
+    let mut package_hit_records = Vec::new();
 
     let mut cas_opt = if cas_env_fp_opt.is_some() {
         match open_cas_cache_recovering(&layout.cas_db_path) {
@@ -1173,10 +1177,17 @@ pub async fn execute_unified_run_with_env(
     if let (Some(cas), Some(cas_env_fp)) = (cas_opt.as_mut(), cas_env_fp_opt.as_deref())
         && !bypass_cas_reads
     {
+        let package_keys = initializer_lifecycles.cache_keys(
+            &selected_files,
+            &selected_key_records,
+            package_file_cacheable,
+            |_| true,
+        );
         let cacheable_keys: Vec<String> = selected_key_records
             .iter()
             .filter(|r| !r.safety.is_tainted())
-            .map(|r| r.cache_key.clone())
+            .filter_map(|r| initializer_lifecycles.cache_key(r, &package_keys))
+            .map(str::to_owned)
             .collect();
 
         let hits = cas.lookup_passing_hits(
@@ -1192,7 +1203,9 @@ pub async fn execute_unified_run_with_env(
                 .entry(rec.file_path.clone())
                 .or_insert(0) += 1;
             if !rec.safety.is_tainted()
-                && let Some(hit) = hits.get(&rec.cache_key)
+                && let Some(hit) = initializer_lifecycles
+                    .cache_key(&rec, &package_keys)
+                    .and_then(|key| hits.get(key))
             {
                 *static_cached_by_file
                     .entry(rec.file_path.clone())
@@ -1215,6 +1228,9 @@ pub async fn execute_unified_run_with_env(
                     attempts: 0,
                     longrepr: Some(format!("CAS hit (saved {:.1}ms)", hit.duration_ms)),
                 });
+                if initializer_lifecycles.root(&rec.file_path).is_some() {
+                    package_hit_records.push(rec);
+                }
                 continue;
             }
             key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
@@ -1241,6 +1257,7 @@ pub async fn execute_unified_run_with_env(
         for (file, rec) in &file_collection_keys {
             if !rec.pure_static_collection_surface
                 || has_per_file_selector(file)
+                || initializer_lifecycles.root(file).is_some()
                 || static_cached_by_file.get(file).copied().unwrap_or(0) > 0
             {
                 continue;
@@ -1287,7 +1304,7 @@ pub async fn execute_unified_run_with_env(
     //   (2) `--cache` is enabled, AND it has >= 1 static AST test node AND 100% of its static AST
     //       test nodes hit CAS, AND its source has no custom subclassed `Test*` classes or dynamic
     //       test generators, AND every dynamically observed base nodeid for this file is in CAS hits!
-    let mut files_to_run: Vec<String> = Vec::new();
+    let mut files_to_run = Vec::new();
     for file in &selected_files {
         if empty_cached_by_file.contains_key(file) {
             continue;
@@ -1349,6 +1366,22 @@ pub async fn execute_unified_run_with_env(
             continue;
         }
         files_to_run.push(file.clone());
+    }
+
+    // One miss (or a file that still needs collection) requires real execution of all
+    // selected siblings. Pytest must see the same item set at setup and teardown.
+    if !package_hit_records.is_empty() {
+        let mut required_files: BTreeSet<String> = files_to_run.into_iter().collect();
+        initializer_lifecycles.include_siblings(&mut required_files);
+        for rec in package_hit_records {
+            if required_files.contains(&rec.file_path) {
+                exclude_by_file.remove(&rec.file_path);
+                cached_base_nodeids.remove(&rec.nodeid);
+                key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
+            }
+        }
+        files_to_run = required_files.into_iter().collect();
+        cached_records.retain(|rec| cached_base_nodeids.contains(&rec.nodeid));
     }
 
     let mut cached_count = cached_records.len();
@@ -1432,6 +1465,7 @@ pub async fn execute_unified_run_with_env(
                     .iter()
                     .filter(|f| {
                         !has_per_file_selector(f)
+                            && initializer_lifecycles.root(f).is_none()
                             && file_collection_keys
                                 .get(*f)
                                 .is_some_and(|r| r.pure_static_collection_surface)
@@ -1985,6 +2019,21 @@ pub async fn execute_unified_run_with_env(
                 .unwrap_or_else(|| "working-tree".to_owned());
             let mut to_seed = Vec::new();
             let mut seeded_nodeids: BTreeSet<String> = BTreeSet::new();
+            let eligible_set: BTreeSet<&str> = eligible_families
+                .iter()
+                .map(|(nid, _)| nid.as_str())
+                .collect();
+            let package_seed_keys =
+                if total_run_failures == 0 && report.collection_errors.is_empty() {
+                    initializer_lifecycles.cache_keys(
+                        &selected_files,
+                        key_by_base_nodeid.values(),
+                        package_file_cacheable,
+                        |rec| eligible_set.contains(rec.nodeid.as_str()),
+                    )
+                } else {
+                    BTreeMap::new()
+                };
 
             for (base_nid, dur_ms) in &eligible_families {
                 let Some(key_rec) = key_by_base_nodeid.get(base_nid) else {
@@ -1993,9 +2042,13 @@ pub async fn execute_unified_run_with_env(
                 if key_rec.safety.is_tainted() {
                     continue;
                 }
+                let Some(cache_key) = initializer_lifecycles.cache_key(key_rec, &package_seed_keys)
+                else {
+                    continue;
+                };
                 seeded_nodeids.insert(base_nid.clone());
                 to_seed.push(CachedTestEntry {
-                    cache_key: key_rec.cache_key.clone(),
+                    cache_key: cache_key.to_owned(),
                     role: run_cfg.role,
                     project_fp: graph.project_fingerprint.clone(),
                     env_fingerprint: cas_env_fp.to_owned(),
@@ -2017,10 +2070,6 @@ pub async fn execute_unified_run_with_env(
             // stronger tiers.
             let lower_tiers = lower_tiers_to_dual_seed(effective_tier);
             if !lower_tiers.is_empty() {
-                let eligible_set: BTreeSet<&str> = eligible_families
-                    .iter()
-                    .map(|(nid, _)| nid.as_str())
-                    .collect();
                 let eligible_files: BTreeSet<String> = eligible_families
                     .iter()
                     .filter_map(|(nid, _)| nid.split("::").next().map(normalize_rel_path))
@@ -2080,6 +2129,12 @@ pub async fn execute_unified_run_with_env(
                         lower_tier,
                         &checkout_id,
                     );
+                    let tier_package_keys = initializer_lifecycles.cache_keys(
+                        &selected_files,
+                        &tier_key_vec,
+                        package_file_cacheable,
+                        |rec| package_seed_keys.contains_key(&rec.nodeid),
+                    );
                     let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_key_vec
                         .into_iter()
                         .map(|rec| (rec.nodeid.clone(), rec))
@@ -2092,9 +2147,14 @@ pub async fn execute_unified_run_with_env(
                         if key_rec.safety.is_tainted() {
                             continue;
                         }
+                        let Some(cache_key) =
+                            initializer_lifecycles.cache_key(key_rec, &tier_package_keys)
+                        else {
+                            continue;
+                        };
                         seeded_nodeids.insert(base_nid.clone());
                         to_seed.push(CachedTestEntry {
-                            cache_key: key_rec.cache_key.clone(),
+                            cache_key: cache_key.to_owned(),
                             role: run_cfg.role,
                             project_fp: tier_graph.project_fingerprint.clone(),
                             env_fingerprint: tier_cas_env_fp.clone(),
@@ -2148,6 +2208,7 @@ pub async fn execute_unified_run_with_env(
             .filter(|ecf| {
                 ecf.clean_unexecuted_worker
                     && !has_per_file_selector(&ecf.file_path)
+                    && initializer_lifecycles.root(&ecf.file_path).is_none()
                     && !files_with_results.contains(&ecf.file_path)
                     && file_collection_keys
                         .get(&ecf.file_path)

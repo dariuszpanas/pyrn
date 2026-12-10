@@ -22,6 +22,14 @@ When a worker detects either condition, the runner also reruns the selection wit
 cache exclusions removed.
 
 !!! note "Unreleased"
+    Passing results for a package with initializer hooks are reused together. The keys
+    include the selected files and the dependency keys of all their tests. A miss in
+    one file reruns the selected tests in the package. An explicit node ID runs the
+    package selection without result reuse, and independent files keep their own cache hits.
+    Impact analysis includes the other eligible files when it selects a package member.
+    [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
+
+!!! note "Unreleased"
     Verify on CPython 3.12 can reuse results with inline-snapshot 0.37.0 and an explicit
     `--inline-snapshot=disable`. It checks the live reporting hook, inactive state,
     pytest input capture, and pending session cleanup. The check covers stock assertion rewriting

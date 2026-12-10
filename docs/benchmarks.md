@@ -1287,6 +1287,32 @@ test rerun and fail. The edited run matched all 5,222 fresh pytest-xdist outcome
 and retained four of 1,213 previously cached families.
 [Encoder edit investigation](https://github.com/dariuszpanas/pyrn/issues/314)
 
+### Package initializer lifecycle
+
+!!! note "Unreleased diagnostic comparison"
+    These results cover a synthetic package on the fix for
+    [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334).
+
+On native Windows with CPython 3.12.15 and pytest 9.1.1, the suite ran serially with
+a 16-worker budget and one hardware thread per physical core. Two files had 40 tests
+sharing `__init__.py` hooks, and 40 tests were independent. The reference used
+pytest-xdist with `--dist=loadgroup` and grouped the two package files.
+
+| Run | Elapsed | Outcome |
+| --- | ---: | --- |
+| Grouped pytest-xdist | 2.80 s | 80 passed |
+| Pyrn `bc037ce`, empty cache | 1.71 s | 78 passed, two package teardown errors |
+| Pyrn with package initializer affinity, empty cache | 1.67 s | 80 passed |
+| Pyrn with package initializer affinity, warm cache | 0.44 s | 80 passing results reused |
+| Pyrn after editing the initializer's imported dependency | 1.15 s | 40 reran and failed as expected, 40 independent results reused |
+
+The cold and warm candidate times are medians of three pairs. The grouped
+pytest-xdist repeat took 2.67 s. The candidate ran the package on one worker,
+matched fresh pytest-xdist outcomes before and after the edit, and had zero
+worker restarts. The warm cache could also distinguish a request for one file
+from a request for the full package. The one-file selection ran and reported
+its own teardown error.
+
 ## Performance trade-offs
 
 Runtime fingerprinting and dependency tracing let Verify CAS reuse passing results when their

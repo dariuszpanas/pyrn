@@ -39,6 +39,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Preserve package initializer setup and teardown across test files. Reuse passing results
+  only for the same selection and dependencies. [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
 - Preserve fixtures from the root `conftest.py` when workers collect multiple units under
   pytest 9.1. [Issue #332](https://github.com/dariuszpanas/pyrn/issues/332)
 - Keep files sharing a package fixture together when the checkout root is a Python package.
