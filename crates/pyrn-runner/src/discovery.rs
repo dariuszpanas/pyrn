@@ -26962,6 +26962,18 @@ fn resolve_via_existing_ancestor(path: &Path) -> PathBuf {
     lexically_normalize_path(&base)
 }
 
+/// Hypothesis resolves its default and configured storage directories against the worker CWD.
+pub(crate) fn hypothesis_storage_paths(env_map: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    let mut paths = vec![PathBuf::from(".hypothesis")];
+    if let Some(storage) = crate::env_fp::env_get(env_map, "HYPOTHESIS_STORAGE_DIRECTORY")
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        paths.push(PathBuf::from(storage));
+    }
+    paths
+}
+
 pub(crate) fn normalize_excluded_repo_rel_paths(
     root_canon: &Path,
     excluded_outputs: &[PathBuf],

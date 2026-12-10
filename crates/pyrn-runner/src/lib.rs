@@ -1627,6 +1627,7 @@ pub async fn execute_unified_run_with_env(
         && (cas_opt.is_some() || opts.trace_out.is_some())
     {
         let mut outputs = effective_discovery.configured_report_outputs.clone();
+        outputs.extend(discovery::hypothesis_storage_paths(&env_map));
         outputs.extend(run_cfg.report_outputs.iter().cloned());
         outputs.push(layout.project_dir.clone());
         outputs.push(layout.cas_db_path.clone());
@@ -1641,23 +1642,20 @@ pub async fn execute_unified_run_with_env(
         let outputs = discovery::normalize_excluded_repo_rel_paths(&project_root, &outputs);
         let changed = versions
             .first_changed_path(&project_root, &tree, |path| {
-                discovery::is_excluded_report_output(path, &outputs)
-                    && !path.ends_with(".py")
+                !path.ends_with(".py")
                     && !path.ends_with(".pyi")
                     && !graph.global_trigger_files.contains(path)
-                    && !graph.reverse_deps.contains_key(path)
                     && !graph
                         .dir_watchers
                         .keys()
                         .any(|dir| listed_dir_contains(dir, path))
-                    && !report.traces.iter().any(|trace| {
-                        trace.read_assets.iter().any(|asset| asset == path)
-                            || trace.executed_py_files.iter().any(|file| file == path)
-                            || trace
-                                .listed_dirs
-                                .iter()
-                                .any(|dir| listed_dir_contains(dir, path))
-                    })
+                    && ((discovery::is_excluded_report_output(path, &outputs)
+                        && !graph.reverse_deps.contains_key(path)
+                        && !report
+                            .traces
+                            .iter()
+                            .any(|trace| trace_observes_path(trace, path)))
+                        || is_sqlite_bookkeeping(path, &graph, &dynamic_idx, &report.traces))
             })
             .context("recheck project inputs used by the test cache")?;
         if let Some(path) = changed {
@@ -3287,6 +3285,107 @@ fn listed_dir_contains(dir: &str, path: &str) -> bool {
     }
     path.strip_prefix(dir)
         .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn trace_observes_path(trace: &DynamicTestTrace, path: &str) -> bool {
+    trace.read_assets.iter().any(|asset| asset == path)
+        || trace.executed_py_files.iter().any(|file| file == path)
+        || trace
+            .listed_dirs
+            .iter()
+            .any(|dir| listed_dir_contains(dir, path))
+}
+
+fn is_sqlite_bookkeeping(
+    path: &str,
+    graph: &DependencyGraph,
+    prior: &DynamicTraceIndex,
+    traces: &[DynamicTestTrace],
+) -> bool {
+    let Some(database) = path.strip_suffix("-shm") else {
+        return false;
+    };
+    let sidecar_registered_by_sqlite = |trace: &DynamicTestTrace| {
+        trace
+            .taint_reasons
+            .iter()
+            .any(|reason| reason == "dynamic:sqlite3.connect")
+            && trace.read_assets.iter().any(|asset| asset == database)
+            && trace.read_assets.iter().any(|asset| asset == path)
+    };
+    // SQLite can update read locks in shared memory during a query. The audit hook records
+    // that sidecar together with the database on a trace that is already ineligible for CAS.
+    if !traces.iter().any(sidecar_registered_by_sqlite) {
+        return false;
+    }
+    if graph.reverse_deps.get(path).is_some_and(|files| {
+        files.iter().any(|file| {
+            graph
+                .forward_deps
+                .get(file)
+                .and_then(|edges| edges.get(path))
+                .is_none_or(|edge| {
+                    edge.kinds
+                        .iter()
+                        .any(|kind| *kind != EdgeKind::DynamicTraceAsset)
+                })
+        })
+    }) {
+        return false;
+    }
+    // Keep independent traced reads, including evidence for cases skipped in this run.
+    !traces
+        .iter()
+        .chain(prior.by_nodeid.values())
+        .any(|trace| trace_observes_path(trace, path) && !sidecar_registered_by_sqlite(trace))
+}
+
+#[test]
+fn sqlite_bookkeeping_keeps_independent_sidecar_reads_guarded() {
+    let sidecar = "data.sqlite-shm";
+    let sqlite = DynamicTestTrace {
+        read_assets: vec!["data.sqlite".to_owned(), sidecar.to_owned()],
+        taint_reasons: vec!["dynamic:sqlite3.connect".to_owned()],
+        ..DynamicTestTrace::default()
+    };
+    let traces = [sqlite];
+    let graph = DependencyGraph::build(&InMemoryTree::default(), None, GraphConfig::default());
+    let mut prior = DynamicTraceIndex::default();
+    assert!(is_sqlite_bookkeeping(sidecar, &graph, &prior, &traces));
+    assert!(!is_sqlite_bookkeeping(sidecar, &graph, &prior, &[]));
+    assert!(!is_sqlite_bookkeeping(
+        "data.sqlite-wal",
+        &graph,
+        &prior,
+        &traces
+    ));
+
+    let reader = DynamicTestTrace {
+        read_assets: vec![sidecar.to_owned()],
+        ..DynamicTestTrace::default()
+    };
+    let together = [traces[0].clone(), reader.clone()];
+    assert!(!is_sqlite_bookkeeping(sidecar, &graph, &prior, &together));
+    prior
+        .by_nodeid
+        .insert("test_reader.py::test_reader".to_owned(), reader);
+    assert!(!is_sqlite_bookkeeping(sidecar, &graph, &prior, &traces));
+
+    let tree = InMemoryTree::from_map(BTreeMap::from([
+        (sidecar.to_owned(), b"shared memory".to_vec()),
+        (
+            "test_reader.py".to_owned(),
+            b"def test_reader():\n    assert open('data.sqlite-shm').read()\n".to_vec(),
+        ),
+    ]));
+    let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+    assert!(graph.reverse_deps.contains_key(sidecar));
+    assert!(!is_sqlite_bookkeeping(
+        sidecar,
+        &graph,
+        &DynamicTraceIndex::default(),
+        &traces
+    ));
 }
 
 fn compute_cas_env_fingerprint(

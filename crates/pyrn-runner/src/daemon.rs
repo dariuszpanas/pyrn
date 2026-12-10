@@ -146,22 +146,8 @@ fn collect_pyrn_runtime_excluded_paths(
         push_unique(absolutize_runtime_path(cas_parent));
     }
     push_unique(absolutize_runtime_path(sandbox_parent));
-    // Default Hypothesis storage dir under worker CWD (`project_root/.hypothesis`).
-    // Relative entries resolve strictly against `root_canon` in `normalize_excluded_repo_rel_paths`.
-    push_unique(PathBuf::from(".hypothesis"));
-    if let Some(raw) = env_fp::env_get(env_map, "HYPOTHESIS_STORAGE_DIRECTORY") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = Path::new(trimmed);
-            if p.is_absolute() {
-                push_unique(clean_canonical_path(p.to_path_buf()));
-            } else {
-                // Hypothesis resolves relative `HYPOTHESIS_STORAGE_DIRECTORY` against worker CWD
-                // (`project_root`), never daemon CWD; avoid `absolutize_runtime_path` so `.`
-                // started from a repo subdirectory cannot exclude that subdirectory.
-                push_unique(p.to_path_buf());
-            }
-        }
+    for path in crate::discovery::hypothesis_storage_paths(env_map) {
+        push_unique(path);
     }
     for env_key in ["PYRN_CACHE_DIR", "PYTHONPYCACHEPREFIX"] {
         if let Some(raw) = env_fp::env_get(env_map, env_key) {
