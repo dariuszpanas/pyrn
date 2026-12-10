@@ -218,7 +218,7 @@ impl DependencyGraph {
                 hasher.update(b"pyrn.closure.v1\0");
 
                 let (closure_len, use_sym) = if let Some(indexed) =
-                    self.dependency_closure_indexed(tf, symbol_aware && !uses_raw)
+                    self.cache_dependency_closure_indexed(tf, symbol_aware && !uses_raw)
                 {
                     uses_raw =
                         uses_raw || indexed.source_introspection || indexed.has_unresolved_ns;

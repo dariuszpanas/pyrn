@@ -76,6 +76,104 @@ fn assert_change(base: &InMemoryTree, path: &str, replacement: &str, tainted: bo
 }
 
 #[test]
+fn initializer_cache_scope_requires_complete_module_only_observations() {
+    use pyrn_core::graph::{DependencyGraph, GraphConfig};
+    use std::collections::BTreeMap;
+
+    let project = tree(&[
+        ("mod.py", "from sample.triplet import value\n"),
+        (
+            "sample/__init__.py",
+            "def describe():\n    from .color import Color\n    return Color().__dict__['detail']\n",
+        ),
+        (
+            "sample/color.py",
+            "class Color:\n    def __init__(self):\n        self.detail = 1\n",
+        ),
+        ("sample/triplet.py", "def value():\n    return 1\n"),
+    ]);
+    let mut extra_family = project.clone();
+    extra_family.insert(
+        TEST,
+        format!("{TEST_SOURCE}\ndef test_extra():\n    assert value() == 1\n").into_bytes(),
+    );
+
+    let key = |tree: &InMemoryTree, trace: &DynamicTraceIndex| {
+        DependencyGraph::build(tree, Some(trace), GraphConfig::default())
+            .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|key| key.nodeid == format!("{TEST}::test_value"))
+            .expect("primary test cache key")
+            .cache_key
+    };
+    let verified = "pyrn-worker.sys.monitoring+audit+environ+symbols";
+    for (label, backend, observed, before, preserves_key) in [
+        (
+            "module code only",
+            verified,
+            &["sample/__init__.py::<module>"][..],
+            &project,
+            true,
+        ),
+        (
+            "boot-time callable entry",
+            verified,
+            &[
+                "sample/__init__.py::<module>",
+                "sample\\__init__.py::describe",
+            ][..],
+            &project,
+            false,
+        ),
+        ("initializer absent", verified, &[][..], &project, false),
+        (
+            "unverified symbols",
+            "pyrn-worker.sys.monitoring+audit+environ",
+            &["sample/__init__.py::<module>"][..],
+            &project,
+            false,
+        ),
+        (
+            "missing test-family trace",
+            verified,
+            &["sample/__init__.py::<module>"][..],
+            &extra_family,
+            false,
+        ),
+    ] {
+        let trace = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+            schema_version: 2,
+            python_version: "3.12".to_owned(),
+            monitoring_backend: backend.to_owned(),
+            tests: vec![DynamicTestTrace {
+                nodeid: format!("{TEST}::test_value"),
+                file_path: TEST.to_owned(),
+                outcome: "passed".to_owned(),
+                executed_py_files: vec!["sample/triplet.py".to_owned()],
+                executed_symbols: observed
+                    .iter()
+                    .copied()
+                    .chain(["sample/triplet.py::value"])
+                    .map(ToOwned::to_owned)
+                    .collect(),
+                ..DynamicTestTrace::default()
+            }],
+            ..DynamicTraceFile::default()
+        });
+        let mut edited = before.clone();
+        edited.insert(
+            "sample/color.py",
+            b"class Color:\n    def __init__(self):\n        self.detail = 2\n".to_vec(),
+        );
+        assert_eq!(
+            key(before, &trace) == key(&edited, &trace),
+            preserves_key,
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn interpreter_paths_taint_direct_imported_and_reflective_reads() {
     for module in [
         "import sys\ndef value():\n    return sys.prefix\n",

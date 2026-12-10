@@ -1512,6 +1512,8 @@ pub struct DependencyGraph {
     /// Safety classification per test node (parallel to `self.tests`).
     pub test_safety: Vec<CacheSafety>,
     pub(crate) test_reads_interpreter_prefix: Vec<bool>,
+    /// Initializers observed only entering module code in each verified test file.
+    initializer_preamble_traces: BTreeMap<String, BTreeSet<String>>,
     /// Environment fingerprint (64-hex BLAKE3 of platform + python + lockfile + settings).
     pub env_fingerprint: String,
     /// Project fingerprint (64-hex BLAKE3 of project identity + package roots).
@@ -3692,6 +3694,7 @@ impl DependencyGraph {
         let mut has_dynamic_traces = false;
         let mut file_durations_ms = BTreeMap::new();
         let mut dynamic_file_refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut initializer_preamble_traces = BTreeMap::new();
         if let Some(dyn_idx) = dynamic
             && !dyn_idx.is_empty()
         {
@@ -3730,12 +3733,28 @@ impl DependencyGraph {
                 };
                 // Group observed `rel_path::qualname` symbols by target file when available
                 let mut syms_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                let mut initializer_entries = BTreeMap::new();
                 for sym_entry in &agg.executed_symbols {
                     if let Some((f, q)) = sym_entry.split_once("::") {
+                        let path = normalize_rel_path(f);
+                        if agg.verified_symbols
+                            && (path == "__init__.py" || path.ends_with("/__init__.py"))
+                            && py_files.get(&path).is_some_and(|p| {
+                                !p.defines_module_getattr && !p.namespace_scoped_symbols.is_empty()
+                            })
+                        {
+                            // Collection can enter a function before a test has an active
+                            // capture. Include its symbol even if the trace's file set omits it.
+                            let module = q == "<module>";
+                            initializer_entries
+                                .entry(path.clone())
+                                .and_modify(|only_module| *only_module &= module)
+                                .or_insert(module);
+                        }
                         let top_sym = q.split('.').next().unwrap_or(q);
                         if !top_sym.is_empty() && !top_sym.starts_with('<') {
                             syms_by_file
-                                .entry(normalize_rel_path(f))
+                                .entry(path)
                                 .or_default()
                                 .insert(top_sym.to_string());
                         }
@@ -3821,10 +3840,17 @@ impl DependencyGraph {
                     (had_edges || !edges.is_empty()).then_some(edges),
                     file_refs,
                     watched_dirs,
+                    initializer_entries
+                        .into_iter()
+                        .filter_map(|(path, only_module)| only_module.then_some(path))
+                        .collect::<BTreeSet<_>>(),
                 )
             };
             let overlays: Vec<_> = inputs.into_par_iter().map(build_overlay).collect();
-            for (test_file, edges, file_refs, watched_dirs) in overlays {
+            for (test_file, edges, file_refs, watched_dirs, initializers) in overlays {
+                if !initializers.is_empty() {
+                    initializer_preamble_traces.insert(test_file.clone(), initializers);
+                }
                 for path in file_refs {
                     dynamic_file_refs
                         .entry(path)
@@ -4641,6 +4667,13 @@ impl DependencyGraph {
         } else {
             Vec::new()
         };
+        initializer_preamble_traces.retain(|path, _| {
+            tests_by_file.get(path).is_some_and(|indices| {
+                indices.iter().all(|&idx| {
+                    verified_trace_flags[idx].1 && !test_has_untraced_non_fn_fixture[idx]
+                })
+            })
+        });
         let mut graph = Self {
             config,
             timings,
@@ -4656,6 +4689,7 @@ impl DependencyGraph {
             tests_by_file,
             test_safety,
             test_reads_interpreter_prefix,
+            initializer_preamble_traces,
             env_fingerprint,
             project_fingerprint,
             global_trigger_files,
@@ -5291,15 +5325,37 @@ impl DependencyGraph {
         start_file: &str,
         symbol_aware: bool,
     ) -> Option<IndexedClosure> {
+        self.dependency_closure_with_scope(start_file, symbol_aware, None)
+    }
+
+    pub(crate) fn cache_dependency_closure_indexed(
+        &self,
+        start_file: &str,
+        symbol_aware: bool,
+    ) -> Option<IndexedClosure> {
+        self.dependency_closure_with_scope(
+            start_file,
+            symbol_aware,
+            self.initializer_preamble_traces.get(start_file),
+        )
+    }
+
+    fn dependency_closure_with_scope(
+        &self,
+        start_file: &str,
+        symbol_aware: bool,
+        initializer_preambles: Option<&BTreeSet<String>>,
+    ) -> Option<IndexedClosure> {
         let &start_id = self.node_index.get(start_file)?;
-        let mut closure = self.walk_dependency_closure_indexed(start_id, symbol_aware);
+        let mut closure =
+            self.walk_dependency_closure_indexed(start_id, symbol_aware, initializer_preambles);
         if closure.source_introspection || closure.has_unresolved_ns {
             // A helper may inspect an object supplied by its caller, including a dependency
             // reached through a sibling edge. Without argument-level dataflow, the entire
             // executable closure is observable. Repeat without symbol pruning so selection
             // and hashing use the same conservative dependency set.
             if symbol_aware {
-                closure = self.walk_dependency_closure_indexed(start_id, false);
+                closure = self.walk_dependency_closure_indexed(start_id, false, None);
             }
             if closure.source_introspection {
                 for (i, slot) in closure.visited.iter().enumerate() {
@@ -5312,7 +5368,12 @@ impl DependencyGraph {
         Some(closure)
     }
 
-    fn walk_dependency_closure_indexed(&self, start_id: u32, symbol_aware: bool) -> IndexedClosure {
+    fn walk_dependency_closure_indexed(
+        &self,
+        start_id: u32,
+        symbol_aware: bool,
+        initializer_preambles: Option<&BTreeSet<String>>,
+    ) -> IndexedClosure {
         let n = self.node_names.len();
         // Maps node_id -> (only_via_synthetic_settings, expanded_transitive, merged_symbol_filter)
         let mut visited: Vec<Option<(bool, bool, SymbolFilter)>> = vec![None; n];
@@ -5330,11 +5391,13 @@ impl DependencyGraph {
                 // Only expanded (executed) nodes can activate introspection. Reading a Python
                 // file as data must not execute the introspection calls or imports it contains.
                 source_introspection |= meta.uses_source_introspection;
-                has_unresolved_ns |= meta.uses_unresolved_namespace;
             }
 
+            let can_scope_namespace = matches!(curr_filter, SymbolFilter::PreambleOnly)
+                && initializer_preambles.is_some_and(|paths| paths.contains(&self.node_names[cid]));
             let edges = &self.fwd_adj[cid];
-            if edges.is_empty() {
+            if edges.is_empty() && !can_scope_namespace {
+                has_unresolved_ns |= meta.uses_unresolved_namespace;
                 continue;
             }
 
@@ -5342,6 +5405,13 @@ impl DependencyGraph {
                 self.py_files.get(&self.node_names[cid])
             } else {
                 None
+            };
+            let resolve_active = |p: &ParsedPyFile, seeds: &BTreeSet<String>| {
+                if can_scope_namespace {
+                    p.lexical_symbol_deps(seeds)
+                } else {
+                    p.intra_symbol_deps(seeds)
+                }
             };
             let active_caller_syms: Option<BTreeSet<String>> = match (&curr_filter, curr_parsed) {
                 (SymbolFilter::Named(s), Some(p)) if symbol_aware && !p.parse_fallback => {
@@ -5352,22 +5422,34 @@ impl DependencyGraph {
                                 seeds.insert(pref.clone());
                             }
                         }
-                        Some(p.intra_symbol_deps(&seeds))
+                        Some(resolve_active(p, &seeds))
                     } else {
                         None
                     }
                 }
                 (SymbolFilter::PreambleOnly, Some(p)) if symbol_aware && !p.parse_fallback => {
-                    let seeds: BTreeSet<String> = p
-                        .preamble_referenced_names
+                    let preamble = if can_scope_namespace {
+                        p.initializer_preamble_referenced_names
+                            .as_ref()
+                            .unwrap_or(&p.preamble_referenced_names)
+                    } else {
+                        &p.preamble_referenced_names
+                    };
+                    let seeds = preamble
                         .iter()
                         .filter(|pref| p.symbols.contains_key(*pref))
                         .cloned()
                         .collect();
-                    Some(p.intra_symbol_deps(&seeds))
+                    Some(resolve_active(p, &seeds))
                 }
                 _ => None,
             };
+
+            let dormant_namespace = can_scope_namespace
+                && curr_parsed
+                    .zip(active_caller_syms.as_ref())
+                    .is_some_and(|(p, active)| active.is_disjoint(&p.namespace_scoped_symbols));
+            has_unresolved_ns |= meta.uses_unresolved_namespace && !dormant_namespace;
 
             for edge in edges {
                 if restricted && !meta.is_hub && !edge.allows_restricted {
@@ -9313,9 +9395,9 @@ impl DependencyGraph {
                     let Some(&tf_id) = self.node_index.get(tf) else {
                         return Some((tf.clone(), entries.clone()));
                     };
-                    let mut closure = self.walk_dependency_closure_indexed(tf_id, true);
+                    let mut closure = self.walk_dependency_closure_indexed(tf_id, true, None);
                     if closure.has_unresolved_ns {
-                        closure = self.walk_dependency_closure_indexed(tf_id, false);
+                        closure = self.walk_dependency_closure_indexed(tf_id, false, None);
                     }
                     let mut out = Vec::with_capacity(entries.len());
                     for (imp, mask) in entries {

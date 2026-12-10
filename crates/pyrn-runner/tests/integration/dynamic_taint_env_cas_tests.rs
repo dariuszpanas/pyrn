@@ -61,6 +61,135 @@ fn clean_env() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
+async fn verified_initializer_preserves_cache_for_unentered_lazy_imports() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check symbol tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let initializer = repo.join("probe/__init__.py");
+    write_text(
+        &initializer,
+        r#"from .settings import set_prefix
+
+def describe(prefix=set_prefix()):
+    from .console import Console
+    return Console().__dict__["color"]
+"#,
+    );
+    let settings = repo.join("probe/settings.py");
+    let settings_source = r#"prefix = ""
+
+def set_prefix():
+    global prefix
+    prefix = "rgb:"
+    return prefix
+
+def get_prefix():
+    return prefix
+"#;
+    write_text(&settings, settings_source);
+    let color = repo.join("probe/color.py");
+    let color_source = "def blend(value=0):\n    return value\n";
+    write_text(&color, color_source);
+    write_text(
+        &repo.join("probe/console.py"),
+        "from .color import blend\n\nclass Console:\n    def __init__(self):\n        self.color = blend()\n",
+    );
+    write_text(
+        &repo.join("probe/triplet.py"),
+        "from .settings import get_prefix\n\ndef hex_string():\n    return get_prefix() + 'ffffff'\n",
+    );
+    write_text(
+        &repo.join("test_direct.py"),
+        "from probe.color import blend\n\ndef test_direct():\n    assert blend() == 0\n",
+    );
+    write_text(
+        &repo.join("test_independent.py"),
+        "from probe.triplet import hex_string\n\ndef test_independent():\n    assert hex_string() == 'rgb:ffffff'\n",
+    );
+    write_text(
+        &repo.join("test_lazy.py"),
+        "from probe import describe
+
+def test_lazy():
+    assert describe() == 0
+",
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+
+    let cold = run().await.expect("cold run");
+    assert_eq!(cold.report.passed, 3);
+    assert!(cold.report.trace_symbols_verified);
+
+    let warm = run().await.expect("warm run");
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+
+    write_text(&color, "def blend(value=1):\n    return value\n");
+    let edited = run()
+        .await
+        .expect("run after changing the color dependency");
+    for (nodeid, outcome) in [
+        ("test_direct.py::test_direct", TestOutcome::Failed),
+        ("test_lazy.py::test_lazy", TestOutcome::Failed),
+        ("test_independent.py::test_independent", TestOutcome::Cached),
+    ] {
+        assert!(
+            edited
+                .report
+                .results
+                .iter()
+                .any(|row| row.nodeid == nodeid && row.outcome == outcome),
+            "{nodeid} expected {outcome:?}, got {:?}",
+            edited.report.results
+        );
+    }
+
+    write_text(&color, color_source);
+    write_text(&settings, &settings_source.replace("rgb:", "rgba:"));
+    let eager = run()
+        .await
+        .expect("run after changing the eager default dependency");
+    assert!(
+        eager.report.results.iter().any(|row| {
+            row.nodeid == "test_independent.py::test_independent"
+                && row.outcome == TestOutcome::Failed
+        }),
+        "{:?}",
+        eager.report.results
+    );
+}
+
+#[tokio::test]
 async fn passive_reflective_reexport_preserves_independent_cache_reuse() {
     let Some(python) = test_python() else {
         return;

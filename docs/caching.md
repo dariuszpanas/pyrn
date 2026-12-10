@@ -94,7 +94,11 @@ readable; old entries can be pruned normally and are never reused as v3 evidence
 
 ### Mathematical duality with symbol-level TIA
 
-Under `StrictImpacted` with `symbol_level_tia = true`, the transitive closure digest uses `SymbolFilter` identically to `compute_impact_with_symbols`:
+Under `StrictImpacted` with `symbol_level_tia = true`, dependency hashing and impact analysis use
+the same symbolic dependency filters. Verify CAS can refine a package initializer's closure
+with verified symbol traces. [Initializer trace requirements](#reflective-namespaces-and-generic-declarations)
+
+The closure digests use these filters.
 
 - `SymbolFilter::All` -> hashes full `parsed.ast_hash`.
 - `SymbolFilter::Named(names)` -> hashes `parsed.symbol_scoped_digest(names)` (`pyrn.sym-slice.v2`: `module_preamble_hash` + intra-file symbol closure of `names`). Fails closed to full `ast_hash` if any requested name is unknown or `parse_fallback` is set.
@@ -175,7 +179,16 @@ a test under verified PEP 669 + PEP 578 tracing with zero runtime taints (and no
 `dynamic:sys_monitoring_unavailable` / `dynamic:daemon_untraced_imports` gap), `unresolved_namespace:<path>`
 and PEP-578-audited static `call:*` taints (`subprocess.*`, `Popen`, `os.popen`,
 `create_subprocess_*`) are cleared before seeding so cold run #1 populates CAS and run #2 hits
-immediately while retaining full whole-module AST closure hashing. Unaudited process-spawning calls
+immediately. Under strict caching, a package reached only through its initializer can retain a
+scoped dependency closure when every unresolved namespace access belongs to a deferred body.
+Every test family in the file must have a verified symbol trace with observed fixtures, and the
+trace must record the initializer's module entry without entering any of its other code objects.
+The scoped initializer closure retains eager header dependencies and hashes the whole initializer.
+For undecorated, non-generic functions, calls inside the body stay associated with that function.
+Callable entries in the initializer, reachable namespace access, source inspection, and incomplete
+traces retain conservative hashing.
+
+Unaudited process-spawning calls
 (`os.system`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `os.fork*`, `os.startfile`, `pty.spawn`,
 `_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`), computed/namespace
 reflection and first-class value escapes of process/FFI/network/meta (`builtins`, `importlib`,
@@ -395,7 +408,7 @@ A test is marked `tainted_always_run` if **any** of the following apply:
 - **Static calls (`call:<callee>`)**: `subprocess.run`, `subprocess.Popen`, `subprocess.call`, `subprocess.check_output`, `subprocess.check_call`, `os.system`, `os.popen`, `os.exec*`, `os.spawn*`, `pty.spawn`, `create_subprocess_exec`, `create_subprocess_shell` (propagated across module-level preambles, fixture bodies, `TestCase` methods, and symbol-scoped helper closures; bodies guarded by unshadowed `if ... and __name__ == "__main__":` are excluded while preceding guard expressions remain checked). Calls audited via PEP 578 `subprocess.Popen` (`subprocess.*`, `Popen`, `os.popen`, `create_subprocess_*`) may be cleared by an exact per-test verified PEP 669 + PEP 578 trace with zero runtime taints; `os.system`, `os.exec*`, `os.spawn*`, and `pty.spawn` always stay tainted.
 - **Static network calls (`network:<callee>`)**: `socket.create_connection`, `urllib.request.urlopen`, `requests.get`, `requests.post`, `requests.put`, `requests.delete`, `requests.patch`, `requests.request`, `httpx.get`, `httpx.post` (propagated across module-level preambles, fixture bodies, and symbol-scoped helper closures; always stay tainted because offline DNS failures emit `socket.getaddrinfo` before `socket.connect`).
 - **Parse fallback (`parse_fallback`)**: AST parsing failed for the test file or a reachable dependency (never exempted by `--exempt-dynamic-import` or verified traces).
-- **Unresolved namespace (`unresolved_namespace:<path>`)**: an execution-reachable dependency performs non-constant reflective access (when not exempted via `--exempt-dynamic-import` and without an exact per-test verified PEP 669 + PEP 578 trace). Full whole-module AST closure hashing remains active regardless.
+- **Unresolved namespace (`unresolved_namespace:<path>`)**: an execution-reachable dependency performs non-constant reflective access (when not exempted via `--exempt-dynamic-import` and without an exact per-test verified PEP 669 + PEP 578 trace). A narrower initializer closure requires the verified preamble trace described above.
 - **Dynamic audit hooks**: `dynamic:subprocess.Popen`, `dynamic:socket.connect` (exempting CPython stdlib `socketpair` / `_fallback_socketpair` / `_make_self_pipe` loopback setup used by Windows `asyncio` while keeping user sockets tainted), and `dynamic:external_file_read` (reading a non-benign file outside the repository, including `<venv>/src/` editable VCS checkouts) captured by PEP 578 `sys.addaudithook` across test execution, boot/collection, and imported non-test modules cached in `sys.modules` across persistent worker units.
 - **Bulk or non-UTF-8 `os.environ` access (`dynamic:environ_iter`, `dynamic:environ_bytes`)**: iterating or snapshotting `os.environ` / `os.environb` (`for k in os.environ`, `os.environ.keys()`, `os.environ.items()`, `dict(os.environ)`, `os.environ.copy()`, while exempting `unittest.mock.patch.dict` save/restore bookkeeping) or looking up non-UTF-8 byte keys on `os.environb`.
 - **Repo-interior and out-of-repo symlinks (`dynamic:symlink_code`, `dynamic:symlink_read`)**: executing code or reading files through any repo-interior or out-of-repo symlink (including `__editable__.*` symlinks) preserves lexical paths and taints the test fail-closed so symlink retargeting never serves stale CAS hits; only pure repo-root aliases (`raw_lex_rel == real_rel`) stay untainted.
