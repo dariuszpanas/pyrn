@@ -1107,6 +1107,8 @@ struct PyFileStamp {
     size: u64,
     mtime_secs: u64,
     mtime_nanos: u32,
+    #[serde(default)]
+    metadata_time: i128,
     blake3: String,
     /// True when the file's `mtime` fell inside the racy window when recorded, forcing content
     /// re-verification on the next run even if `(size, mtime_secs, mtime_nanos)` looks identical.
@@ -2002,6 +2004,16 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
         };
         let size = meta.len();
         let (mtime_secs, mtime_nanos) = file_mtime_parts(&meta);
+        #[cfg(unix)]
+        let metadata_time = {
+            use std::os::unix::fs::MetadataExt;
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec())
+        };
+        #[cfg(windows)]
+        let metadata_time = {
+            use std::os::windows::fs::MetadataExt;
+            i128::from(meta.creation_time())
+        };
         let mtime_ns = u128::from(mtime_secs) * 1_000_000_000 + u128::from(mtime_nanos);
         let is_racy = mtime_ns == 0
             || now_ns <= mtime_ns
@@ -2010,14 +2022,16 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
         let prev_entry = prev.files.get(&rel);
         // Always content-hash symlinked `.py` files so target edits or retargeted symlinks never
         // bypass invalidation even when target size/mtime appear unchanged.
+        let same_file_version = prev_entry.is_some_and(|p| {
+            p.size == size
+                && p.mtime_secs == mtime_secs
+                && p.mtime_nanos == mtime_nanos
+                && p.metadata_time == metadata_time
+        });
         let stat_clean = !is_symlink
             && !is_racy
-            && prev_entry.is_some_and(|p| {
-                !p.racily_clean
-                    && p.size == size
-                    && p.mtime_secs == mtime_secs
-                    && p.mtime_nanos == mtime_nanos
-            });
+            && same_file_version
+            && prev_entry.is_some_and(|p| !p.racily_clean);
 
         if stat_clean {
             if let Some(p) = prev_entry {
@@ -2033,7 +2047,9 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
         let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
         let content_changed = prev_entry.is_none_or(|p| p.blake3 != blake3_hex);
 
-        if content_changed {
+        // CPython also accepts timestamp-based bytecode compiled from an intermediate edit.
+        // If the file version moved, matching the previous source digest cannot verify it.
+        if content_changed || !same_file_version {
             unlinked += unlink_pyc_for_source(pycache_prefix, path);
             if raw_differs {
                 unlinked += unlink_pyc_for_source(pycache_prefix, &raw_root.join(rel_path));
@@ -2046,6 +2062,7 @@ pub fn invalidate_stale_pycache(pycache_prefix: &Path, project_root: &Path) -> u
                 size,
                 mtime_secs,
                 mtime_nanos,
+                metadata_time,
                 blake3: blake3_hex,
                 racily_clean: is_racy,
             },

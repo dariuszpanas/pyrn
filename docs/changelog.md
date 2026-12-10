@@ -37,6 +37,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Recheck indexed project inputs after cached runs. A detected edit prevents result and trace
+  publication, and rejects runs that used cache hits or impact selection. Invalidate stale
+  Python bytecode and daemon imports when a file was edited and restored.
+  [Issue #315](https://github.com/dariuszpanas/pyrn/issues/315)
 - Retry worker script verification when Windows briefly denies shared reads during publication.
   Report the failing verification step when the script remains inaccessible.
   [Issue #311](https://github.com/dariuszpanas/pyrn/issues/311)

@@ -614,8 +614,13 @@ pub async fn execute_unified_run_with_env(
     let norm_tia_exclude = normalize_ignore_entries(&project_root, &opts.tia_exclude);
     let norm_exempt_dyn = normalize_ignore_entries(&project_root, &opts.exempt_dynamic_imports);
     pyrn_cfg.extend_tia_exclusions(&norm_tia_exclude, &norm_exempt_dyn);
-    let tree = InMemoryTree::load_from_fs(&project_root)
-        .with_context(|| format!("load repo tree {}", project_root.display()))?;
+    let (tree, input_versions) = if opts.cache {
+        InMemoryTree::load_from_fs_with_versions(&project_root)
+            .map(|(tree, versions)| (tree, Some(versions)))
+    } else {
+        InMemoryTree::load_from_fs(&project_root).map(|tree| (tree, None))
+    }
+    .with_context(|| format!("load repo tree {}", project_root.display()))?;
 
     let persisted_trace_path = layout.project_dir.join("dynamic_traces.json");
 
@@ -1615,7 +1620,60 @@ pub async fn execute_unified_run_with_env(
         }
     };
 
-    if !run_cfg.collect_only {
+    // Keys and exclusions use the tree captured before pytest starts. An edit can make a
+    // genuine pass witness a different input, or make an exclusion skip a now-failing test.
+    let mut inputs_unchanged = true;
+    if let Some(versions) = input_versions
+        && (cas_opt.is_some() || opts.trace_out.is_some())
+    {
+        let mut outputs = effective_discovery.configured_report_outputs.clone();
+        outputs.extend(run_cfg.report_outputs.iter().cloned());
+        outputs.push(layout.project_dir.clone());
+        outputs.push(layout.cas_db_path.clone());
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut state_file = layout.cas_db_path.clone().into_os_string();
+            state_file.push(suffix);
+            outputs.push(PathBuf::from(state_file));
+        }
+        if let Some(coverage_file) = env_fp::env_get(&env_map, "COVERAGE_FILE") {
+            outputs.push(PathBuf::from(coverage_file));
+        }
+        let outputs = discovery::normalize_excluded_repo_rel_paths(&project_root, &outputs);
+        let changed = versions
+            .first_changed_path(&project_root, &tree, |path| {
+                discovery::is_excluded_report_output(path, &outputs)
+                    && !path.ends_with(".py")
+                    && !path.ends_with(".pyi")
+                    && !graph.global_trigger_files.contains(path)
+                    && !graph.reverse_deps.contains_key(path)
+                    && !graph
+                        .dir_watchers
+                        .keys()
+                        .any(|dir| listed_dir_contains(dir, path))
+                    && !report.traces.iter().any(|trace| {
+                        trace.read_assets.iter().any(|asset| asset == path)
+                            || trace.executed_py_files.iter().any(|file| file == path)
+                            || trace
+                                .listed_dirs
+                                .iter()
+                                .any(|dir| listed_dir_contains(dir, path))
+                    })
+            })
+            .context("recheck project inputs used by the test cache")?;
+        if let Some(path) = changed {
+            if report.tests_cached > 0 || report.empty_collection_cached > 0 || opts.tia {
+                bail!(
+                    "project input '{path}' changed during the run. Retry once edits are complete so test selection and cache hits use the current inputs"
+                );
+            }
+            inputs_unchanged = false;
+            eprintln!(
+                "pyrn warning: project input '{path}' changed during the run. Skipping cache and trace writes"
+            );
+        }
+    }
+
+    if !run_cfg.collect_only && inputs_unchanged {
         let mut lf_store = LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
         let ran_partial_subset = opts.tia
             || !run_cfg.targets.is_empty()
@@ -1746,7 +1804,8 @@ pub async fn execute_unified_run_with_env(
         cas_opt.as_mut(),
         cas_env_fp_opt.as_deref(),
         runtime_fp_opt.as_ref(),
-    ) && daemon_env_matches
+    ) && inputs_unchanged
+        && daemon_env_matches
         && !sysmon_unavailable_in_worker
         && !has_session_teardown_error
         && report.session_finalization_required == Some(false)
@@ -2067,7 +2126,8 @@ pub async fn execute_unified_run_with_env(
         cas_opt.as_mut(),
         collection_env_fp_opt.as_deref(),
         runtime_fp_opt.as_ref(),
-    ) && !use_daemon
+    ) && inputs_unchanged
+        && !use_daemon
         && !sysmon_unavailable_in_worker
         && !run_cfg.collect_only
         && !run_cfg.last_failed
@@ -2224,7 +2284,9 @@ pub async fn execute_unified_run_with_env(
         },
     );
 
-    if let Some(ref trace_out) = opts.trace_out {
+    if let Some(ref trace_out) = opts.trace_out
+        && inputs_unchanged
+    {
         let export_base = if loaded_trace_in.is_some() {
             loaded_trace_in.as_ref()
         } else if opts.cache {
@@ -3219,6 +3281,14 @@ fn compute_authoritative_config_digest(cfg_tree: &InMemoryTree) -> String {
     h.finalize().to_hex().to_string()
 }
 
+fn listed_dir_contains(dir: &str, path: &str) -> bool {
+    if dir == "." {
+        return !path.contains('/');
+    }
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn compute_cas_env_fingerprint(
     base_env_fp: &str,
     runtime_env_fp: &str,
@@ -3231,7 +3301,8 @@ fn compute_cas_env_fingerprint(
         hasher.update(&(data.len() as u64).to_le_bytes());
         hasher.update(data);
     };
-    write_lp(&mut h, b"pyrn.cas-env.v4");
+    // Discard entries written before the post-run input stability check.
+    write_lp(&mut h, b"pyrn.cas-env.v5");
     // Invalidate passes/empty-collection records created before completion hooks
     // were finalized and excluded from caching, before attempting any lookup.
     write_lp(&mut h, b"pyrn.session-completion.v1");

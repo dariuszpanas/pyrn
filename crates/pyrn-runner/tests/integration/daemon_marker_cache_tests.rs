@@ -2,7 +2,11 @@ use pyrn_runner::{
     ConfidenceTier, DaemonResponse, DaemonServeConfig, ExecVerdict, RunConfig, SlotRole,
     UnifiedRunOptions, daemon_status, daemon_stop, execute_unified_run, serve_daemon,
 };
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 fn test_python() -> Option<String> {
     if let Ok(python) = std::env::var("PYRN_TEST_PYTHON") {
@@ -353,4 +357,302 @@ async fn run_report_exposes_cache_phase_timings_and_compact_v2_roundtrips() {
         ),
         (0, 0, 0)
     );
+}
+
+async fn wait_for_payload_test(signal: &Path, value: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fs::read_to_string(signal).as_deref().ok() != Some(value) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker reached the asset read");
+}
+
+fn python_with_symbol_tracing() -> Option<String> {
+    let python = test_python()?;
+    std::process::Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check Python tracing")
+        .status
+        .success()
+        .then_some(python)
+}
+
+async fn concurrent_asset_edit_keeps_cas_consistent(daemon: bool) {
+    let Some(python) = python_with_symbol_tracing() else {
+        return;
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    let signal = temp.path().join("worker.txt");
+    let asset = repo.join("payload.txt");
+    let trace = temp.path().join("trace.json");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\nmarkers =\n    fast: selected tests\n",
+    )
+    .unwrap();
+    let signal_literal = serde_json::to_string(&signal.to_string_lossy()).unwrap();
+    fs::write(
+        repo.join("tests/test_payload.py"),
+        format!(
+            r#"from pathlib import Path
+from time import monotonic, sleep
+
+import pytest
+
+@pytest.mark.fast
+def test_payload():
+    signal = Path({signal_literal})
+    payload = Path("payload.txt")
+    value = payload.read_text(encoding="ascii")
+    if value != "fresh":
+        signal.write_text("waiting", encoding="ascii")
+        deadline = monotonic() + 3
+        while value != "fresh" and monotonic() < deadline:
+            sleep(0.01)
+            value = payload.read_text(encoding="ascii")
+        if value == "fresh":
+            signal.write_text("observed", encoding="ascii")
+            # Let the caller optionally restore the file before pytest finishes.
+            deadline = monotonic() + 2
+            while payload.read_text(encoding="ascii") == "fresh" and monotonic() < deadline:
+                sleep(0.01)
+            current = payload.read_text(encoding="ascii")
+            signal.write_text("restored" if current == "stale" else "still-edited", encoding="ascii")
+    assert value == "fresh"
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_independent.py"),
+        "import pytest\n\n@pytest.mark.fast\ndef test_independent():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(&asset, "stale").unwrap();
+
+    let handle = if daemon {
+        Some(start(&repo, &cache, &python, "fast").await)
+    } else {
+        None
+    };
+    let opts = UnifiedRunOptions {
+        trace_out: Some(trace.clone()),
+        ..options(&repo, &cache, &python, daemon, Some("fast"))
+    };
+
+    // Exercise the first seed with a save that remains in place until pytest exits.
+    let (changed, ()) = tokio::join!(execute_unified_run(&opts), async {
+        wait_for_payload_test(&signal, "waiting").await;
+        fs::write(&asset, "fresh").unwrap();
+    });
+    let changed = changed.unwrap();
+    assert_eq!((changed.report.exit_code, changed.report.passed), (0, 2));
+    assert_eq!(changed.cache_seeded, 0, "{changed:?}");
+    assert!(!trace.exists());
+    fs::write(&asset, "stale").unwrap();
+    let restored = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (
+            restored.report.exit_code,
+            restored.report.failed,
+            restored.report.tests_cached
+        ),
+        (1, 1, 0),
+        "{restored:?}"
+    );
+
+    // A stable run can seed, and a stable warm run can use both passes.
+    fs::write(&asset, "fresh").unwrap();
+    let stable = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(stable.report.exit_code, 0, "{stable:?}");
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (warm.report.exit_code, warm.report.tests_cached),
+        (0, 2),
+        "{warm:?}"
+    );
+    let trusted_trace = fs::read(&trace).unwrap();
+
+    // With an independent hit, a mixed run must fail closed even when the changed asset is
+    // restored before the worker exits. The restored bytes alone would match the starting tree.
+    fs::write(&asset, "stale").unwrap();
+    fs::remove_file(&signal).unwrap();
+    let (changed, ()) = tokio::join!(execute_unified_run(&opts), async {
+        wait_for_payload_test(&signal, "waiting").await;
+        fs::write(&asset, "fresh").unwrap();
+        wait_for_payload_test(&signal, "observed").await;
+        fs::write(&asset, "stale").unwrap();
+    });
+    assert_eq!(fs::read_to_string(&signal).unwrap(), "restored");
+    let error = changed.expect_err("mixed run must reject speculative hits");
+    assert!(
+        error
+            .to_string()
+            .contains("project input 'payload.txt' changed during the run"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read(&trace).unwrap(), trusted_trace);
+    let rerun = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (
+            rerun.report.exit_code,
+            rerun.report.failed,
+            rerun.report.tests_cached
+        ),
+        (1, 1, 1),
+        "{rerun:?}"
+    );
+
+    if let Some(handle) = handle {
+        stop(&repo, &cache, &python, handle).await;
+    }
+}
+
+#[tokio::test]
+async fn concurrent_asset_edit_keeps_cold_cas_consistent() {
+    concurrent_asset_edit_keeps_cas_consistent(false).await;
+}
+
+#[tokio::test]
+async fn concurrent_asset_edit_keeps_daemon_cas_consistent() {
+    concurrent_asset_edit_keeps_cas_consistent(true).await;
+}
+
+fn write_source_version(path: &Path, source: &str, modified: SystemTime) {
+    fs::write(path, source).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+async fn restored_import_forces_dependency_rerun(daemon: bool) {
+    let Some(python) = python_with_symbol_tracing() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    let signal = temp.path().join("worker.txt");
+    let module = repo.join("sampledep.py");
+    let signal_literal = serde_json::to_string(&signal.to_string_lossy()).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\npythonpath = .\nmarkers =\n    fast: selected tests\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_sample.py"),
+        format!(
+            r#"from pathlib import Path
+from time import monotonic, sleep
+
+import pytest
+
+@pytest.mark.fast
+def test_import():
+    signal = Path({signal_literal})
+    source = Path("sampledep.py")
+    signal.write_text("waiting", encoding="ascii")
+    deadline = monotonic() + 2
+    while "fresh" not in source.read_text(encoding="ascii") and monotonic() < deadline:
+        sleep(0.01)
+    from sampledep import value
+    if value == "fresh":
+        signal.write_text("observed", encoding="ascii")
+        deadline = monotonic() + 2
+        while "fresh" in source.read_text(encoding="ascii") and monotonic() < deadline:
+            sleep(0.01)
+        if "stale" in source.read_text(encoding="ascii"):
+            signal.write_text("restored", encoding="ascii")
+    assert value == "fresh"
+"#
+        ),
+    )
+    .unwrap();
+
+    // The file versions differ within a single second. Python's timestamp-based bytecode
+    // header truncates the modification time, so equal-sized edits can share its key.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let second = UNIX_EPOCH + Duration::from_secs(now.as_secs() - 10);
+    let stale_source = "value = \"stale\"\n";
+    write_source_version(&module, stale_source, second + Duration::from_millis(100));
+    let handle = if daemon {
+        Some(start(&repo, &cache, &python, "fast").await)
+    } else {
+        None
+    };
+    let opts = options(&repo, &cache, &python, daemon, Some("fast"));
+
+    let (edited, ()) = tokio::join!(execute_unified_run(&opts), async {
+        wait_for_payload_test(&signal, "waiting").await;
+        write_source_version(
+            &module,
+            "value = \"fresh\"\n",
+            second + Duration::from_millis(200),
+        );
+        wait_for_payload_test(&signal, "observed").await;
+        write_source_version(&module, stale_source, second + Duration::from_millis(300));
+    });
+    let edited = edited.unwrap();
+    assert_eq!(fs::read_to_string(&signal).unwrap(), "restored");
+    assert_eq!(
+        (edited.report.exit_code, edited.cache_seeded),
+        (0, 0),
+        "{edited:?}"
+    );
+
+    // Repeated runs of the restored source must import it again. The first run after restoring
+    // must not seed a pass from the old bytecode or the daemon's resident module.
+    for _ in 0..2 {
+        let restored = execute_unified_run(&opts).await.unwrap();
+        assert_eq!(
+            (
+                restored.report.exit_code,
+                restored.report.failed,
+                restored.report.tests_cached,
+                restored.cache_seeded
+            ),
+            (1, 1, 0, 0),
+            "{restored:?}"
+        );
+    }
+
+    fs::write(&module, "value = \"fresh\"\n").unwrap();
+    let stable = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (stable.report.exit_code, stable.cache_seeded),
+        (0, 1),
+        "{stable:?}"
+    );
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (warm.report.exit_code, warm.report.tests_cached),
+        (0, 1),
+        "{warm:?}"
+    );
+
+    if let Some(handle) = handle {
+        stop(&repo, &cache, &python, handle).await;
+    }
+}
+
+#[tokio::test]
+async fn restored_import_forces_cold_rerun() {
+    restored_import_forces_dependency_rerun(false).await;
+}
+
+#[tokio::test]
+async fn restored_import_forces_daemon_rerun() {
+    restored_import_forces_dependency_rerun(true).await;
 }
