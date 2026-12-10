@@ -321,9 +321,12 @@ Non-Python repository files read by tests or imported modules—including root-l
 
 !!! note "Unreleased"
     Cached runs recheck the indexed worktree after execution. A detected edit suppresses
-    cache entries and reusable trace writes from that run. If the run reused a passing or
-    empty-collection entry, or used impact selection, it reports an error so a retry can
-    select tests from the current inputs. File version changes also invalidate mirrored Python
+    cache entries and reusable trace writes from that run. Hypothesis's default and
+    configured runtime storage can change during a run, as can SQLite's shared-memory read
+    bookkeeping for a connection that already prevents caching. Files read as inputs remain
+    subject to the recheck. If the run reused a passing or empty-collection entry, or used
+    impact selection, it reports an error so a retry can select tests from the current inputs.
+    File version changes also invalidate mirrored Python
     bytecode and resident daemon imports, including edits followed by a restore. The first run
     after upgrading seeds fresh entries under a new cache partition. Restart any daemon that
     predates this change to use the updated file version checks. [Unreleased changes](changelog.md#unreleased)

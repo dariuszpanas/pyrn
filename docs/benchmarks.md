@@ -1153,8 +1153,8 @@ direct and forwarded evaluator calls.
 
 The Verify strict comparisons used CPython 3.12.15 and 16 active workers on 16 physical
 cores. Every run matched a fresh pytest-xdist 3.8.0 reference, and no pyrn worker restarted.
-The main build was `b32794a`. Flask, Rich, and Pydantic ran two pairs per build in opposite
-build order. FastAPI used separate serial blocks with a loopback cooldown before each
+The builds were main `b32794a` and the input stability check at `a5adff9`. Flask, Rich, and
+Pydantic ran two pairs per build in opposite build order. FastAPI used separate serial blocks with a loopback cooldown before each
 sample. Each cold invocation started with an empty result cache.
 
 | Suite | Cases | pytest-xdist | Main cold / warm | Updated cold / warm | Warm cases reused, main / updated |

@@ -656,3 +656,97 @@ async fn restored_import_forces_cold_rerun() {
 async fn restored_import_forces_daemon_rerun() {
     restored_import_forces_dependency_rerun(true).await;
 }
+
+#[tokio::test]
+async fn hypothesis_storage_can_change_until_a_test_reads_it() {
+    let Some(python) = python_with_symbol_tracing() else {
+        return;
+    };
+
+    for override_dir in [None, Some("property-state")] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let stage = repo.join("stage.txt");
+        let writer = repo.join("tests/test_writer.py");
+        let storage = override_dir.unwrap_or(".hypothesis");
+        let generated = repo.join(storage).join("constants/record");
+        let trace = temp.path().join("trace.json");
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::write(
+            repo.join("pytest.ini"),
+            "[pytest]\ntestpaths = tests\nmarkers =\n    fast: selected tests\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/test_independent.py"),
+            "import pytest\n\n@pytest.mark.fast\ndef test_independent():\n    assert True\n",
+        )
+        .unwrap();
+        let source = r#"import os
+from pathlib import Path
+
+import pytest
+
+@pytest.mark.fast
+def test_update_storage():
+    record = Path(os.environ["PYRN_TEST_HYPOTHESIS_RECORD"])
+    record.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path("stage.txt").read_text(encoding="ascii")
+    record.write_text(stage, encoding="ascii")
+"#;
+        fs::write(&writer, source).unwrap();
+        fs::write(&stage, "first").unwrap();
+
+        let cache = temp.path().join("cache");
+        let mut opts = options(&repo, &cache, &python, false, Some("fast"));
+        opts.trace_out = Some(trace.clone());
+        opts.run.env_overrides.insert(
+            "HYPOTHESIS_STORAGE_DIRECTORY".to_owned(),
+            override_dir
+                .unwrap_or(pyrn_runner::ENV_REMOVE_SENTINEL)
+                .to_owned(),
+        );
+
+        opts.run.env_overrides.insert(
+            "PYRN_TEST_HYPOTHESIS_RECORD".to_owned(),
+            generated.to_string_lossy().into_owned(),
+        );
+
+        let cold = execute_unified_run(&opts).await.unwrap();
+        assert_eq!(cold.report.exit_code, 0, "{cold:?}");
+        assert!(cold.cache_seeded > 0, "{cold:?}");
+        assert_eq!(fs::read_to_string(&generated).unwrap(), "first");
+
+        fs::write(&stage, "second").unwrap();
+        let warm = execute_unified_run(&opts).await.unwrap();
+        assert_eq!(
+            (
+                warm.report.exit_code,
+                warm.report.passed,
+                warm.report.tests_cached
+            ),
+            (0, 1, 1),
+            "{warm:?}"
+        );
+        assert_eq!(fs::read_to_string(&generated).unwrap(), "second");
+        let trusted_trace = fs::read(&trace).unwrap();
+
+        // A file under the same storage directory is an input when the test reads it.
+        fs::write(
+            &writer,
+            format!("{source}    assert record.read_text(encoding=\"ascii\") == stage\n"),
+        )
+        .unwrap();
+        fs::write(&stage, "third").unwrap();
+        opts.run.cache_dir = Some(temp.path().join("fresh-cache"));
+        let observed = execute_unified_run(&opts).await.unwrap();
+        assert_eq!((observed.report.exit_code, observed.cache_seeded), (0, 0));
+        assert!(observed.report.traces.iter().any(|entry| {
+            entry
+                .read_assets
+                .contains(&format!("{storage}/constants/record"))
+        }));
+        assert_eq!(fs::read_to_string(&generated).unwrap(), "third");
+        assert_eq!(fs::read(&trace).unwrap(), trusted_trace);
+    }
+}
