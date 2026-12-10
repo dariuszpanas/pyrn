@@ -132,6 +132,12 @@ If a worker fails during startup (for example, a syntax error in `conftest.py` o
 `pytest` plugin), `pyrn` polls child process exit status during the handshake and fails fast with
 the captured Python `stderr` instead of waiting for the 60-second startup timeout.
 
+!!! note "Unreleased"
+    On Windows, worker script verification retries briefly if another process holds the file
+    with a sharing mode that blocks reads. A persistent sharing failure identifies the failing
+    operation and includes the Windows error.
+    [Unreleased changes](changelog.md#unreleased)
+
 ## Warm daemon invalidation and stale state
 
 The warm daemon (`pyrn daemon start`) tracks repository state automatically:

@@ -156,6 +156,32 @@ fn detailed_json_reports_cache_hits_and_dependency_reruns() {
     assert!(warm.get("traces").is_none());
 
     fs::write(&dependency, "def expected():\n    return 420\n").unwrap();
+    #[cfg(windows)]
+    let (exit, changed) = {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let layout = pyrn_runner::CacheLayout::prepare(
+            Some(state.path()),
+            pyrn_runner::SlotRole::Verify,
+            repo.path(),
+            &python,
+            "",
+        )
+        .expect("locate the existing CLI worker script");
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&layout.worker_script)
+            .expect("temporarily hold the published worker script");
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(reader);
+            });
+            run()
+        })
+    };
+    #[cfg(not(windows))]
     let (exit, changed) = run();
     assert_eq!(exit, Some(1), "{changed}");
     assert_eq!(changed["tests_cached"].as_u64(), Some(1));
