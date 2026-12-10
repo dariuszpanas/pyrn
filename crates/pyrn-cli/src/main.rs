@@ -23,16 +23,16 @@ use pyrn_core::git_replay::{
 use pyrn_core::graph::is_django_synthetic_path_for_tree;
 use pyrn_core::{
     ChangedFileSpec, ConfidenceTier, DEFAULT_METRICS_PREFIX, DependencyGraph, DynamicTraceIndex,
-    ExecVerdict, GraphConfig, InMemoryTree, PlanOptions, PyrnConfig, SlotRole, TreeSource,
-    plan_python_tests, replay_git_history,
+    ExecVerdict, GraphConfig, ImpactResult, InMemoryTree, PlanOptions, PyrnConfig, SlotRole,
+    TreeSource, plan_python_tests, replay_git_history,
 };
 use pyrn_runner::{
-    CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, TimingHistory,
-    UnifiedRunOptions, analyze_plan_bottlenecks, build_compact_receipt, clean_canonical_path,
-    collect_doctor_report, daemon_status, daemon_stop, detect_live_progress_enabled,
-    emit_metrics_kv, execute_unified_run, format_metrics_kv, normalize_ignore_entries,
-    open_cas_cache_recovering, remove_cas_db_files, resolve_python_exe_for_project, serve_daemon,
-    write_junit_xml,
+    CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, RunReport,
+    TimingHistory, UnifiedRunOptions, UnifiedRunOutcome, analyze_plan_bottlenecks,
+    build_compact_receipt, clean_canonical_path, collect_doctor_report, daemon_status, daemon_stop,
+    detect_live_progress_enabled, emit_metrics_kv, execute_unified_run, format_metrics_kv,
+    normalize_ignore_entries, open_cas_cache_recovering, remove_cas_db_files,
+    resolve_python_exe_for_project, serve_daemon, write_junit_xml,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -1029,6 +1029,32 @@ fn write_bytes_creating_parents(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(path, bytes).with_context(|| format!("write '{}'", path.display()))
 }
 
+#[derive(serde::Serialize)]
+struct DetailedRunReport<'a> {
+    #[serde(flatten)]
+    report: &'a RunReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    impact: Option<&'a ImpactResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_fallback_reasons: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cas_reads_bypassed: Option<bool>,
+}
+
+fn write_detailed_run_report(path: &Path, outcome: &UnifiedRunOutcome, cache: bool) -> Result<()> {
+    let impact = outcome.impact.as_ref();
+    let report = DetailedRunReport {
+        report: &outcome.report,
+        impact,
+        full_fallback_reasons: impact.map(|impact| impact.full_fallback_reasons.as_slice()),
+        cas_reads_bypassed: (cache || outcome.cas_reads_bypassed)
+            .then_some(outcome.cas_reads_bypassed),
+    };
+    // Complete serialization before publishing the report path for Action consumers.
+    let bytes = serde_json::to_vec_pretty(&report)?;
+    write_bytes_creating_parents(path, &bytes)
+}
+
 fn load_file_durations_csv(path: &Path) -> Result<BTreeMap<String, f64>> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("read durations CSV '{}'", path.display()))?;
@@ -1364,24 +1390,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         write_bytes_creating_parents(receipt_path, &receipt_bytes)?;
     }
     if let Some(ref json_path) = args.json_out {
-        let mut full_val = serde_json::to_value(&outcome.report)?;
-        if let Some(obj) = full_val.as_object_mut() {
-            if let Some(ref impact) = outcome.impact {
-                obj.insert("impact".to_owned(), serde_json::to_value(impact)?);
-                obj.insert(
-                    "full_fallback_reasons".to_owned(),
-                    serde_json::to_value(&impact.full_fallback_reasons)?,
-                );
-            }
-            if args.cache || outcome.cas_reads_bypassed {
-                obj.insert(
-                    "cas_reads_bypassed".to_owned(),
-                    json!(outcome.cas_reads_bypassed),
-                );
-            }
-        }
-        let full = serde_json::to_vec_pretty(&full_val)?;
-        write_bytes_creating_parents(json_path, &full)?;
+        write_detailed_run_report(json_path, &outcome, args.cache)?;
     }
     if let Some(ref junit_path) = args.junitxml {
         write_junit_xml(junit_path, &outcome.report, &args.junit_suite_name)

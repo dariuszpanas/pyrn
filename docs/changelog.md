@@ -9,6 +9,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- Serialize detailed JSON reports directly from the run results and traces to reduce report-writing work.
+  [Issue #309](https://github.com/dariuszpanas/pyrn/issues/309)
 - Preserve independent strict cache hits when verified symbol traces show a package initializer
   ran only its preamble and all unresolved namespace access is deferred. Eager header dependencies
   still invalidate affected tests. [Issue #305](https://github.com/dariuszpanas/pyrn/issues/305)
