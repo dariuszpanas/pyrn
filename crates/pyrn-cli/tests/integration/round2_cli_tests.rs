@@ -195,6 +195,42 @@ fn detailed_json_reports_cache_hits_and_dependency_reruns() {
     }));
 }
 
+fn run_scoped_fixture_suite(
+    python: &str,
+    repo: &Path,
+    state: &Path,
+    shard_module_fixtures: &str,
+) -> (Option<i32>, serde_json::Value) {
+    let report_path = state.join("run.json");
+    let output = Command::new(pyrn_bin())
+        .current_dir(repo)
+        .args(["run", "--python", python, "-w", "4", "--role", "verify"])
+        .args([
+            "--tier",
+            "strict",
+            "--cache",
+            "--trace-granularity",
+            "symbol",
+        ])
+        .args(["--test-timeout", "20", "--cache-dir"])
+        .arg(state)
+        .args(["--json", "--json-out"])
+        .arg(&report_path)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .env("PYRN_SHARD_MODULE_FIXTURES", shard_module_fixtures)
+        .env_remove("PYTEST_PLUGINS")
+        .env_remove("PYTEST_ADDOPTS")
+        .output()
+        .expect("run pyrn with a parametrized fixture scope");
+    let report = parse_json_stdout(&fs::read(&report_path).unwrap_or_else(|error| {
+        panic!(
+            "missing run report ({error}). stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }));
+    (output.status.code(), report)
+}
+
 #[test]
 fn computed_parametrization_scope_keeps_fixture_together_and_checks_dependency() {
     let Some(python) = find_test_python() else {
@@ -244,35 +280,8 @@ def test_value(value):
         "def test_independent():\n    assert True\n",
     )
     .unwrap();
-    let report_path = state.path().join("run.json");
     let run = |shard_module_fixtures| {
-        let output = Command::new(pyrn_bin())
-            .current_dir(repo.path())
-            .args(["run", "--python", &python, "-w", "4", "--role", "verify"])
-            .args([
-                "--tier",
-                "strict",
-                "--cache",
-                "--trace-granularity",
-                "symbol",
-            ])
-            .args(["--test-timeout", "20", "--cache-dir"])
-            .arg(state.path())
-            .args(["--json", "--json-out"])
-            .arg(&report_path)
-            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-            .env("PYRN_SHARD_MODULE_FIXTURES", shard_module_fixtures)
-            .env_remove("PYTEST_PLUGINS")
-            .env_remove("PYTEST_ADDOPTS")
-            .output()
-            .expect("run pyrn with computed parametrization scope");
-        let report = parse_json_stdout(&fs::read(&report_path).unwrap_or_else(|error| {
-            panic!(
-                "missing run report ({error}). stderr: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        }));
-        (output.status.code(), report)
+        run_scoped_fixture_suite(&python, repo.path(), state.path(), shard_module_fixtures)
     };
     let (exit, cold) = run("0");
     assert_eq!(exit, Some(0), "{cold}");
@@ -327,6 +336,96 @@ def test_value(value):
     assert!(cases.iter().any(|row| {
         row["nodeid"] == "test_independent.py::test_independent" && row["outcome"] == "cached"
     }));
+}
+
+#[test]
+fn parametrization_package_scope_keeps_files_on_the_fixture_owner() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    for name in ["dependent", "independent"] {
+        let package = repo.path().join(name);
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        fs::write(
+            package.join("fixture_inputs.py"),
+            "def expected():\n    return ['a', 'b']\n",
+        )
+        .unwrap();
+        fs::write(
+            package.join("conftest.py"),
+            r#"import pytest
+from .fixture_inputs import expected
+
+@pytest.fixture
+def bucket(request):
+    seen = []
+    yield seen
+    assert sorted(seen) == expected(), "shared package fixture saw different cases"
+"#,
+        )
+        .unwrap();
+        for (file, scope) in [("a", "'package'"), ("b", "PACKAGE_SCOPE")] {
+            fs::write(
+                package.join(format!("test_{file}.py")),
+                format!(
+                    r#"import pytest
+
+PACKAGE_SCOPE = "package"
+
+@pytest.mark.parametrize("bucket", [None], indirect=True, scope={scope})
+def test_add(bucket):
+    bucket.append("{file}")
+"#,
+                ),
+            )
+            .unwrap();
+        }
+    }
+    let run = || run_scoped_fixture_suite(&python, repo.path(), state.path(), "0");
+    let (exit, cold) = run();
+    assert_eq!(exit, Some(0), "{cold}");
+    assert_eq!(cold["passed"].as_u64(), Some(4));
+    assert_eq!(cold["schedule_diagnostics"]["package_grouped_files"], 4);
+    assert_eq!(
+        cold["schedule_diagnostics"]["package_fixture_roots"],
+        serde_json::json!(["dependent", "independent"]),
+    );
+
+    let (exit, warm) = run();
+    assert_eq!(exit, Some(0), "{warm}");
+    assert_eq!(warm["tests_cached"].as_u64(), Some(4));
+
+    fs::write(
+        repo.path().join("dependent/fixture_inputs.py"),
+        "def expected():\n    return ['a', 'changed']\n",
+    )
+    .unwrap();
+    let (exit, changed) = run();
+    assert_eq!(exit, Some(1), "{changed}");
+    let results = changed["results"].as_array().unwrap();
+    assert!(
+        results.iter().any(|row| {
+            row["nodeid"].as_str().unwrap().starts_with("dependent/")
+                && row["outcome"] == "error"
+                && row["longrepr"].as_str().is_some_and(|message| {
+                    message.contains("shared package fixture saw different cases")
+                })
+        }),
+        "{changed}"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|row| {
+                row["nodeid"].as_str().unwrap().starts_with("independent/")
+                    && row["outcome"] == "cached"
+            })
+            .count(),
+        2,
+    );
 }
 
 #[test]

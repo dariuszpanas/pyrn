@@ -315,6 +315,7 @@ pub(crate) struct FileHints {
     pub has_stateful_class: bool,
     pub has_blocking_io: bool,
     has_shared_parametrization_scope: bool,
+    may_parametrize_package_fixture: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -394,12 +395,13 @@ fn contains_assigned_class_hook(content: &str) -> bool {
 #[derive(Default)]
 struct ParametrizationScopes {
     module: bool,
-    requires_whole_file: bool,
+    class: bool,
+    package_or_unknown: bool,
 }
 
 impl<'ast> Visitor<'ast> for ParametrizationScopes {
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        if self.requires_whole_file {
+        if self.package_or_unknown {
             return;
         }
         if let Expr::Call(call) = expr
@@ -420,7 +422,7 @@ impl<'ast> Visitor<'ast> for ParametrizationScopes {
                     .any(|arg| matches!(arg, Expr::Starred(_)))
             {
                 // Expanded arguments can supply a scope of their own.
-                self.requires_whole_file = true;
+                self.package_or_unknown = true;
             } else {
                 let scope = arguments
                     .find_keyword("scope")
@@ -431,9 +433,10 @@ impl<'ast> Visitor<'ast> for ParametrizationScopes {
                     Some(Expr::StringLiteral(scope)) => match scope.value.to_str() {
                         "function" | "session" => {}
                         "module" => self.module = true,
-                        _ => self.requires_whole_file = true,
+                        "class" => self.class = true,
+                        _ => self.package_or_unknown = true,
                     },
-                    Some(_) => self.requires_whole_file = true,
+                    Some(_) => self.package_or_unknown = true,
                 }
             }
         }
@@ -448,13 +451,14 @@ fn detect_file_hints(content: &str) -> FileHints {
         if let Ok(parsed) = ruff_python_parser::parse_module(content) {
             overrides.visit_body(&parsed.syntax().body);
         } else {
-            overrides.requires_whole_file = true;
+            overrides.package_or_unknown = true;
         }
     }
+    let parametrization_requires_whole_file = overrides.class || overrides.package_or_unknown;
     let has_strict_module_hook = contains_strict_module_hook(content)
         || parsed_scopes.has_package
         || contains_imported_or_assigned_module_hook(content)
-        || overrides.requires_whole_file;
+        || parametrization_requires_whole_file;
     let has_stateful_class = contains_stateful_class_hook(content)
         || parsed_scopes.has_class
         || contains_assigned_class_hook(content);
@@ -466,7 +470,8 @@ fn detect_file_hints(content: &str) -> FileHints {
         has_strict_module_hook,
         has_stateful_class,
         has_blocking_io,
-        has_shared_parametrization_scope: overrides.module || overrides.requires_whole_file,
+        has_shared_parametrization_scope: overrides.module || parametrization_requires_whole_file,
+        may_parametrize_package_fixture: overrides.package_or_unknown,
     }
 }
 
@@ -5849,6 +5854,8 @@ struct EffectiveConftestModuleScope {
     /// All enclosing pytest `Package` directories defining any package-scoped or unresolved
     /// fixture, used fail-closed when a test file performs dynamic fixture requests.
     all_package_roots: BTreeSet<String>,
+    /// Package ancestors that may own fixtures promoted to package scope by parametrization.
+    enclosing_package_dirs: Vec<String>,
     applies_to_all_module: bool,
     applies_to_all_package: bool,
     applies_to_all_class: bool,
@@ -24259,7 +24266,7 @@ fn resolve_effective_conftest_module_scope<'a>(
         }
         if has_conftest_plugin_registration {
             autouse_package_roots.extend(enclosing_package_dirs.iter().cloned());
-            all_package_roots.extend(enclosing_package_dirs);
+            all_package_roots.extend(enclosing_package_dirs.iter().cloned());
         }
         if has_dynamic_startup_hook {
             autouse_package_roots.extend(all_package_roots.iter().cloned());
@@ -24395,6 +24402,7 @@ fn resolve_effective_conftest_module_scope<'a>(
                 package_fixture_owners,
                 autouse_package_roots,
                 all_package_roots,
+                enclosing_package_dirs,
                 applies_to_all_module,
                 applies_to_all_package,
                 applies_to_all_class,
@@ -25324,9 +25332,18 @@ fn discover_test_files_inner(
             (false, false, false, BTreeSet::new())
         };
 
+        let mut file_hints = if is_py {
+            detect_file_hints(&content)
+        } else {
+            FileHints::default()
+        };
         let mut package_fixture_roots_set: BTreeSet<String> = local_pkg_roots;
         if let Some(scope) = conftest_scope {
             package_fixture_roots_set.extend(scope.autouse_package_roots.iter().cloned());
+            if file_hints.may_parametrize_package_fixture {
+                // A scope override can promote a function fixture from any package conftest.
+                package_fixture_roots_set.extend(scope.enclosing_package_dirs.iter().cloned());
+            }
             if is_py {
                 if extracted_fixtures.has_dynamic_request {
                     package_fixture_roots_set.extend(scope.all_package_roots.iter().cloned());
@@ -25383,11 +25400,6 @@ fn discover_test_files_inner(
             && (content.contains("async def ")
                 || content.contains("mark.anyio")
                 || content.contains("anyio_backend"));
-        let mut file_hints = if is_py {
-            detect_file_hints(&content)
-        } else {
-            FileHints::default()
-        };
         let has_module_fixture = inline_module_fixture
             || uses_conftest_module
             || uses_conftest_package
