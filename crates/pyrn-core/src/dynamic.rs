@@ -172,6 +172,9 @@ pub struct DynamicTestTrace {
     /// Exact module attribute bindings checked while executing the reflection plan.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub verified_reexport_bindings: BTreeSet<String>,
+    /// Passive constructor registries with a verified declaration and no unverified read.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub verified_type_registries: BTreeSet<String>,
     /// Dataclass method scopes whose boot-time field reads were verified for this test.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub verified_dataclass_field_reads: BTreeSet<String>,
@@ -501,6 +504,7 @@ pub struct AggregatedDynamicDeps {
     pub executed_py_files: BTreeSet<String>,
     pub executed_symbols: BTreeSet<String>,
     pub verified_reexport_bindings: BTreeSet<String>,
+    pub verified_type_registries: BTreeSet<String>,
     pub verified_dataclass_field_reads: BTreeSet<String>,
     pub read_assets: BTreeSet<String>,
     pub listed_dirs: BTreeSet<String>,
@@ -545,11 +549,15 @@ impl AggregatedDynamicDeps {
         if self.dynamic_test_count == 0 {
             self.verified_reexport_bindings
                 .clone_from(&trace.verified_reexport_bindings);
+            self.verified_type_registries
+                .clone_from(&trace.verified_type_registries);
             self.verified_dataclass_field_reads
                 .clone_from(&trace.verified_dataclass_field_reads);
         } else {
             self.verified_reexport_bindings
                 .retain(|binding| trace.verified_reexport_bindings.contains(binding));
+            self.verified_type_registries
+                .retain(|binding| trace.verified_type_registries.contains(binding));
             self.verified_dataclass_field_reads
                 .retain(|scope| trace.verified_dataclass_field_reads.contains(scope));
         }

@@ -852,6 +852,35 @@ of each other in both profiles. The dependency regression edits an imported anno
 and confirms that the two affected cached cases rerun while the unrelated case remains cached.
 [Cache tracing rules](caching.md)
 
+### Pydantic passive type registries on native Windows
+
+!!! note "Unreleased comparison"
+    Both pyrn builds use source after the 0.5.0 release.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Registry eligibility issue](https://github.com/dariuszpanas/pyrn/issues/276)
+
+Pydantic `37dc34b4` ran with its original type registries, the export-order test fix
+described above, CPython 3.12.15, pytest 9.1.1, and pydantic-core 2.50.0. Every lane
+excluded the same plugins using `-p no:devtools -p no:hypothesispytest -p no:inline_snapshot
+-p no:faker`. The fresh pytest-xdist 3.8.0 reference took 27.86 s.
+
+Each pyrn build ran two Verify strict cold and warm pairs serially in opposite build order
+with symbol tracing, 16 active workers, and affinity to 16 physical cores. Cold runs started
+with empty result caches. All runs matched the 12,844 xdist outcomes and had zero worker
+restarts. Two background desktop processes together averaged about two logical CPUs across
+the batch.
+
+| pyrn build | Cold median | Warm median | Passing cases reused per warm run |
+| --- | ---: | ---: | ---: |
+| Main `2721865` | 13.45 s | 13.53 s | 0, 0 |
+| Verified passive type registries | 13.81 s | 13.96 s | 1,055, 1,275 |
+
+The two warm runs reused results from 351 and 373 test families. Median warm elapsed was
+0.43 s higher than main, and the warm cache-store phase took 0.11–0.13 s longer. The
+regression changes an imported type and confirms that both dependent cases rerun while the
+unrelated result stays cached. The constructor cases still run on warm passes.
+[Cache tracing rules](caching.md)
+
 ## Performance trade-offs
 
 Runtime fingerprinting and dependency tracing let Verify CAS reuse passing results when their

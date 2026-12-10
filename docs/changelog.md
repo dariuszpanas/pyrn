@@ -56,6 +56,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Allow Verify cache reuse when a checked CPython 3.12 annotation call returns an already
   resolved class. Keep forward-reference evaluation and unverified calls conservative.
   [Issue #292](https://github.com/dariuszpanas/pyrn/issues/292)
+- Recover Verify cache reuse on CPython 3.12 for module-level sets and tuples of types that
+  are verified at membership or instance checks. Imported type changes invalidate the result.
+  [Issue #276](https://github.com/dariuszpanas/pyrn/issues/276)
 
 ## [0.5.0] - 2026-12-08
 

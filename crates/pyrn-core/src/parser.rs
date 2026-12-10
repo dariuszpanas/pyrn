@@ -12,7 +12,13 @@ use ruff_text_size::Ranged;
 use serde::{Deserialize, Serialize};
 
 mod canonical;
+mod type_registry;
 use canonical::{hash_length, hash_stmt, hash_stmts, hash_text};
+use type_registry::TypeRegistryExposures;
+pub(crate) use type_registry::can_contain_registry;
+pub use type_registry::{TypeRegistryCandidate, TypeRegistryKind};
+
+pub(crate) const TYPE_REGISTRY_TAINT_PREFIX: &str = "call:reflect.type_registry.";
 
 use crate::config::PyrnConfig;
 use crate::tree::{DOMAIN_AST_BLOB, DOMAIN_AST_PREAMBLE, DOMAIN_AST_SYMBOL};
@@ -422,6 +428,11 @@ pub struct ParsedPyFile {
     /// Conditional reflective escapes whose original taint remains until verified at runtime.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub guarded_reflective_reexports: BTreeMap<u32, GuardedReflectiveReexport>,
+    /// Module-level constructor registries whose local reads are confined to type checks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub passive_type_registries: BTreeMap<String, TypeRegistryCandidate>,
+    #[serde(skip)]
+    pub(crate) type_registry_exposures: TypeRegistryExposures,
     /// True when module-level code, module-scoped hooks (`pytest_*`, `setup_module`, etc.), or
     /// source introspection may observe the checkout's filesystem path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -777,6 +788,16 @@ pub fn parse_python_file(
     raw_hash: &str,
     config: &PyrnConfig,
 ) -> ParsedPyFile {
+    parse_python_file_with_registry_scan(rel_path, bytes, raw_hash, config, false)
+}
+
+pub(crate) fn parse_python_file_with_registry_scan(
+    rel_path: &str,
+    bytes: &[u8],
+    raw_hash: &str,
+    config: &PyrnConfig,
+    scan_registry_exposures: bool,
+) -> ParsedPyFile {
     let owned_decoded: String;
     let source: &str = if bytes.is_ascii() {
         // Fast path: pure ASCII is valid UTF-8, Latin-1, and Windows-1252 identically.
@@ -858,6 +879,8 @@ pub fn parse_python_file(
         && (nested_rebindings.contains("__file__")
             || module_bound_names.contains("__file__")
             || suite_binds_ident_anywhere(&suite, "__file__"));
+    let passive_type_registries =
+        type_registry::collect_candidates(&suite, source, &provenance, &nested_rebindings);
     let mut ctx = ExtractCtx {
         rel_path: rel_path.to_string(),
         source,
@@ -865,6 +888,8 @@ pub fn parse_python_file(
         provenance: &provenance,
         nested_rebindings: &nested_rebindings,
         namespace_bindings: &module_bound_names,
+        passive_type_registries,
+        current_type_registry: None,
         verified_builtins_aliases,
         dunder_file_shadowed,
         is_conftest: rel_path == "conftest.py" || rel_path.ends_with("/conftest.py"),
@@ -1392,6 +1417,12 @@ pub fn parse_python_file(
         invoked_return_callees: ctx.invoked_return_callees,
         module_attribute_bindings,
         guarded_reflective_reexports: BTreeMap::new(),
+        passive_type_registries: ctx.passive_type_registries,
+        type_registry_exposures: if scan_registry_exposures {
+            type_registry::collect_exposures(&suite, source)
+        } else {
+            TypeRegistryExposures::default()
+        },
         module_uses_checkout_location: mod_uses_checkout_location,
         bare_value_names: ctx.bare_value_names,
         has_pure_static_collection_surface: pure_surface.has_pure_static_collection_surface,
@@ -6544,6 +6575,8 @@ fn fallback_parsed(
         invoked_return_callees: Vec::new(),
         module_attribute_bindings: BTreeMap::new(),
         guarded_reflective_reexports: BTreeMap::new(),
+        passive_type_registries: BTreeMap::new(),
+        type_registry_exposures: TypeRegistryExposures::default(),
         module_uses_checkout_location: true,
         bare_value_names: BTreeSet::new(),
         has_pure_static_collection_surface: false,
@@ -6869,6 +6902,8 @@ struct ExtractCtx<'a> {
     provenance: &'a TopLevelProvenance,
     nested_rebindings: &'a BTreeSet<String>,
     namespace_bindings: &'a BTreeSet<String>,
+    passive_type_registries: BTreeMap<String, TypeRegistryCandidate>,
+    current_type_registry: Option<String>,
     /// Top-level `import builtins [as alias]` bindings proved never shadowed, mutated, deleted,
     /// escaped outside direct read-only attribute access (`alias.<attr>` in `Load` ctx with
     /// non-dunder `<attr>`), or rebound anywhere in the file.
@@ -7565,7 +7600,14 @@ impl ExtractCtx<'_> {
             }
             _ => {
                 let mut top_taints = Vec::new();
+                self.current_type_registry =
+                    type_registry::assignment(stmt).and_then(|(name, _)| {
+                        self.passive_type_registries
+                            .contains_key(name.id.as_str())
+                            .then(|| name.id.to_string())
+                    });
                 self.visit_stmt_deep(stmt, false, false, false, None, None, &mut top_taints);
+                self.current_type_registry = None;
                 self.module_taint_reasons.extend(top_taints);
             }
         }
@@ -11092,12 +11134,20 @@ impl ExtractCtx<'_> {
                                 self.uses_dynamic_file_exec = true;
                                 self.dynamic_import_reasons
                                     .insert(format!("escape({cand})"));
-                                let tag = if cand == "builtins.compile" {
-                                    "call:reflect.compile"
+                                if matches!(cand.as_str(), "types.FunctionType" | "types.CodeType")
+                                    && let Some(binding) = &self.current_type_registry
+                                {
+                                    // A separate binding receipt gates this reason. Other
+                                    // reflective effects at the statement keep their line taints.
+                                    taints.push(format!("{TYPE_REGISTRY_TAINT_PREFIX}{binding}"));
+                                } else if cand == "builtins.compile" {
+                                    self.push_taint_unique(
+                                        taints,
+                                        "call:reflect.compile".to_owned(),
+                                    );
                                 } else {
-                                    "call:reflect.exec"
-                                };
-                                self.push_taint_unique(taints, tag.to_owned());
+                                    self.push_taint_unique(taints, "call:reflect.exec".to_owned());
+                                }
                             } else if is_escapable_network_module(&cand)
                                 || is_direct_network_callee(&cand)
                             {

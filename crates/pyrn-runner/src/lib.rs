@@ -3376,6 +3376,7 @@ fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, report: &RunReport) 
             || prev.executed_py_files != tr.executed_py_files
             || prev.executed_symbols != tr.executed_symbols
             || prev.verified_reexport_bindings != tr.verified_reexport_bindings
+            || prev.verified_type_registries != tr.verified_type_registries
             || prev.verified_dataclass_field_reads != tr.verified_dataclass_field_reads
             || prev.read_assets != tr.read_assets
             || prev.listed_dirs != tr.listed_dirs
@@ -4553,6 +4554,8 @@ fn merge_traces_union_non_destructive(
             prev.executed_symbols = merged_syms;
             prev.verified_reexport_bindings
                 .retain(|binding| tr.verified_reexport_bindings.contains(binding));
+            prev.verified_type_registries
+                .retain(|binding| tr.verified_type_registries.contains(binding));
             prev.verified_dataclass_field_reads
                 .retain(|scope| tr.verified_dataclass_field_reads.contains(scope));
             prev.read_assets = sorted_vec_union(&prev.read_assets, &tr.read_assets);
@@ -6200,6 +6203,10 @@ mod cas_config_tests {
                 "shared".to_owned(),
                 "previous".to_owned(),
             ]),
+            verified_type_registries: BTreeSet::from([
+                "shared-registry".to_owned(),
+                "previous-registry".to_owned(),
+            ]),
         };
         let sibling_only = DynamicTestTrace {
             nodeid: "tests/test_other_branch.py::test_keep".to_owned(),
@@ -6246,6 +6253,10 @@ mod cas_config_tests {
                 "shared".to_owned(),
                 "incoming".to_owned(),
             ]),
+            verified_type_registries: BTreeSet::from([
+                "shared-registry".to_owned(),
+                "incoming-registry".to_owned(),
+            ]),
         };
 
         let merged = merge_traces_union_non_destructive(Some(base), &[inc_trace]);
@@ -6258,6 +6269,10 @@ mod cas_config_tests {
         assert_eq!(
             mix.verified_reexport_bindings,
             BTreeSet::from(["shared".to_owned()])
+        );
+        assert_eq!(
+            mix.verified_type_registries,
+            BTreeSet::from(["shared-registry".to_owned()])
         );
         assert_eq!(
             mix.executed_py_files,
