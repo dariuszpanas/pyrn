@@ -10,6 +10,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- Serialize detailed JSON reports directly from the run results and traces.
+  [Issue #309](https://github.com/dariuszpanas/pyrn/issues/309)
 - Preserve independent strict cache hits after package initializer tracing proves namespace access
   is deferred. [Issue #305](https://github.com/dariuszpanas/pyrn/issues/305)
 - Skip checkout scoping for tainted Verify results and avoid empty-collection key work for

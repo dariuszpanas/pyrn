@@ -76,7 +76,7 @@ fn find_files_named(root: &Path, name: &str, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn cli_cache_reruns_after_an_imported_dependency_changes() {
+fn detailed_json_reports_cache_hits_and_dependency_reruns() {
     let Some(python) = find_test_python() else {
         return;
     };
@@ -95,11 +95,16 @@ fn cli_cache_reruns_after_an_imported_dependency_changes() {
     let repo = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let dependency = repo.path().join("dependency.py");
-    let receipt = state.path().join("receipt.json");
-    fs::write(&dependency, "EXPECTED = 42\n").unwrap();
+    let report_path = state.path().join("reports/run.json");
+    fs::write(&dependency, "def expected():\n    return 42\n").unwrap();
     fs::write(
         repo.path().join("test_dependency.py"),
-        "from dependency import EXPECTED\n\ndef test_dependency():\n    assert EXPECTED == 42\n",
+        "from dependency import expected\n\ndef test_dependency():\n    assert expected() == 42\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_independent.py"),
+        "def test_independent():\n    assert 2 + 2 == 4\n",
     )
     .unwrap();
 
@@ -122,28 +127,46 @@ fn cli_cache_reruns_after_an_imported_dependency_changes() {
                 "--json",
                 "--json-out",
             ])
-            .arg(&receipt)
+            .arg(&report_path)
             .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
             .env_remove("PYTEST_PLUGINS")
             .env_remove("PYTEST_ADDOPTS")
             .output()
             .expect("run pyrn");
-        let report = parse_json_stdout(&fs::read(&receipt).expect("run receipt"));
+        let report = parse_json_stdout(&fs::read(&report_path).expect("detailed run report"));
         (output.status.code(), report)
     };
 
     let (exit, cold) = run();
     assert_eq!(exit, Some(0), "{cold}");
-    assert_eq!(cold["passed"].as_u64(), Some(1));
+    assert_eq!(cold["passed"].as_u64(), Some(2));
+    assert_eq!(cold["cas_reads_bypassed"].as_bool(), Some(false));
+    assert!(cold.get("impact").is_none());
+    assert!(cold.get("full_fallback_reasons").is_none());
+    assert!(cold["traces"].as_array().unwrap().iter().any(|trace| {
+        trace["nodeid"] == "test_dependency.py::test_dependency"
+            && trace["executed_py_files"]
+                .as_array()
+                .is_some_and(|files| files.iter().any(|file| file == "dependency.py"))
+    }));
+
     let (exit, warm) = run();
     assert_eq!(exit, Some(0), "{warm}");
-    assert_eq!(warm["tests_cached"].as_u64(), Some(1));
+    assert_eq!(warm["tests_cached"].as_u64(), Some(2));
+    assert!(warm.get("traces").is_none());
 
-    fs::write(&dependency, "EXPECTED = -1\n").unwrap();
+    fs::write(&dependency, "def expected():\n    return 420\n").unwrap();
     let (exit, changed) = run();
     assert_eq!(exit, Some(1), "{changed}");
-    assert_eq!(changed["tests_cached"].as_u64(), Some(0));
+    assert_eq!(changed["tests_cached"].as_u64(), Some(1));
     assert_eq!(changed["failed"].as_u64(), Some(1));
+    let results = changed["results"].as_array().unwrap();
+    assert!(results.iter().any(|row| {
+        row["nodeid"] == "test_dependency.py::test_dependency" && row["outcome"] == "failed"
+    }));
+    assert!(results.iter().any(|row| {
+        row["nodeid"] == "test_independent.py::test_independent" && row["outcome"] == "cached"
+    }));
 }
 
 #[test]
@@ -920,6 +943,11 @@ def test_xpass():
     let file_j: serde_json::Value =
         serde_json::from_slice(&fs::read(&json_out_path).unwrap()).unwrap();
     assert!(file_j.get("impact").is_some(), "missing impact: {file_j}");
+    assert!(file_j.get("cas_reads_bypassed").is_none());
+    assert_eq!(
+        file_j["full_fallback_reasons"],
+        file_j["impact"]["full_fallback_reasons"]
+    );
     assert!(
         file_j["full_fallback_reasons"]
             .as_array()

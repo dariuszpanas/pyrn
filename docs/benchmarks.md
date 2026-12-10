@@ -1024,6 +1024,42 @@ Four additional serial replays per build built the checkout snapshot from the sa
 They produced byte-for-byte identical records. Median time for that operation
 fell from 393 ms to 63 ms.
 
+### Pydantic detailed JSON report output
+
+!!! note "Unreleased comparison"
+    Both builds use source after the 0.5.0 release.
+    [Unreleased changes](changelog.md#unreleased)
+    · [Detailed report issue](https://github.com/dariuszpanas/pyrn/issues/309)
+
+Pydantic `37dc34b4` used the same native Windows interpreter, plugin selection, export
+adjustment, and Verify strict settings as the [checkout trace comparison](#pydantic-checkout-trace-persistence-on-native-windows).
+Main at `8e4f3f3` and the direct report writer each ran two serial cold and warm pairs in
+opposite build order. Each invocation used 16 active workers, pinned to one hardware
+thread per physical core. All eight runs matched all 12,844 outcomes from a fresh
+30.34 s pytest-xdist 3.8.0 run, with zero pyrn worker restarts.
+
+| Phase | Main elapsed | Direct report elapsed | Main time outside the runner | Direct report time outside the runner |
+| --- | ---: | ---: | ---: | ---: |
+| Cold from an empty cache | 14.83–19.01 s | 14.05–14.27 s | 2.33–2.39 s | 1.63–1.72 s |
+| Warm | 14.37–15.16 s | 13.90–14.08 s | 2.17–2.49 s | 1.49–1.55 s |
+
+The ranges span both samples. The outside-runner column subtracts the reported runner
+wall time from process elapsed and includes writing `--json-out`. The slower main cold
+sample spent 16.62 s inside the runner, compared with 12.43–12.55 s for the other cold
+samples. Warm runs reused 1,207–1,422 passing cases on main and 1,256–1,533 with direct
+serialization. Warm peak working sets for the pyrn process were 2,256–2,260 MiB on main
+and 2,259–2,279 MiB with direct serialization.
+
+Three isolated replays per writer encoded and saved the same 208 MiB warm report while
+pinned to the same physical cores. The parsed reports matched in every pair. Median
+encode-and-write time fell from 1.14 s to 0.47 s, and median replay peak working set fell
+from 1,048 MiB to 594 MiB.
+
+Changing the prefix returned by `Color.as_hex()` in `pydantic/color.py` made the
+previously cached `tests/test_color.py::test_as_hex` rerun and fail. The edited report
+matched all 12,844 fresh pytest-xdist outcomes, including six expected failures.
+[Pinned color implementation](https://github.com/pydantic/pydantic/blob/37dc34b4f001191b4f3db707cc52bac95baf17f0/pydantic/color.py#L139-L155)
+
 ### Pydantic resolved annotations on native Windows
 
 !!! note "Unreleased comparison"
