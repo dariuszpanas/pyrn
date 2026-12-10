@@ -37,6 +37,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Retry worker script verification when Windows briefly denies shared reads during publication.
+  Report the failing verification step when the script remains inaccessible.
+  [Issue #311](https://github.com/dariuszpanas/pyrn/issues/311)
 - Keep unrelated Verify cache results reusable when a test restores pytest's stock logging
   plugin and hook order. The test that changes the registration still runs each time.
   [PR #248](https://github.com/dariuszpanas/pyrn/pull/248)

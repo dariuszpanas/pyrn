@@ -1022,30 +1022,57 @@ pub(crate) fn write_private_file_atomic(target: &Path, bytes: &[u8]) -> Result<(
     )
 }
 
-fn verify_worker_script_file(path: &Path, expected_hash: &blake3::Hash) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() != EMBEDDED_WORKER_PY.len() as u64
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Some(expected_uid) = current_unix_uid() else {
-            return false;
-        };
-        if meta.uid() != expected_uid || (meta.mode() & 0o077) != 0 {
-            return false;
+fn is_worker_script_sharing_violation(error: &anyhow::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            == Some(ERROR_SHARING_VIOLATION)
+}
+
+fn verify_worker_script_file(path: &Path, expected_hash: &blake3::Hash) -> Result<()> {
+    let verify = || {
+        let meta = fs::symlink_metadata(path).context("read worker script metadata")?;
+        anyhow::ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "worker script is not a regular file"
+        );
+        anyhow::ensure!(
+            meta.len() == EMBEDDED_WORKER_PY.len() as u64,
+            "worker script size does not match the embedded script"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let expected_uid = current_unix_uid().context("determine worker script owner")?;
+            anyhow::ensure!(
+                meta.uid() == expected_uid && (meta.mode() & 0o077) == 0,
+                "worker script owner or permissions do not match"
+            );
         }
-    }
-    let Ok(bytes) = fs::read(path) else {
-        return false;
+        let bytes = fs::read(path).context("read worker script bytes")?;
+        anyhow::ensure!(
+            blake3::hash(&bytes) == *expected_hash,
+            "worker script digest does not match the embedded script"
+        );
+        Ok(())
     };
-    blake3::hash(&bytes) == *expected_hash
+
+    // On Windows, a reader of the temporary file can allow the rename while
+    // denying new reads. Recheck both metadata and contents after the handle closes.
+    #[cfg(windows)]
+    for delay_ms in [5, 10, 20, 40, 80, 160, 320] {
+        let result = verify();
+        if !result
+            .as_ref()
+            .is_err_and(is_worker_script_sharing_violation)
+        {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    }
+    verify()
 }
 
 /// Ensure the persistent `PYTHONPYCACHEPREFIX` directory exists on disk with private user-only
@@ -2175,7 +2202,11 @@ impl CacheLayout {
         let worker_hash_full = worker_digest.to_hex();
         let worker_hash = &worker_hash_full.as_str()[..16];
         let worker_script = runtime_dir.join(format!("pyrn_worker_{worker_hash}.py"));
-        if !verify_worker_script_file(&worker_script, &worker_digest) {
+        if let Err(error) = verify_worker_script_file(&worker_script, &worker_digest) {
+            if is_worker_script_sharing_violation(&error) {
+                return Err(error)
+                    .with_context(|| format!("verify worker script {}", worker_script.display()));
+            }
             if let Ok(existing) = fs::symlink_metadata(&worker_script)
                 && existing.is_dir()
                 && !existing.file_type().is_symlink()
@@ -2187,20 +2218,19 @@ impl CacheLayout {
                     )
                 })?;
             }
-            if let Err(err) =
-                write_private_file_atomic(&worker_script, EMBEDDED_WORKER_PY.as_bytes())
-                && !verify_worker_script_file(&worker_script, &worker_digest)
-            {
-                return Err(err).with_context(|| {
-                    format!("materialize worker script {}", worker_script.display())
-                });
-            }
-            if !verify_worker_script_file(&worker_script, &worker_digest) {
-                bail!(
-                    "worker script {} failed post-write integrity or permission verification",
-                    worker_script.display()
-                );
-            }
+            let publication =
+                write_private_file_atomic(&worker_script, EMBEDDED_WORKER_PY.as_bytes());
+            // A simultaneous publisher can install the exact script even if this
+            // write failed. Every caller still verifies the published path.
+            verify_worker_script_file(&worker_script, &worker_digest).with_context(|| {
+                match publication {
+                    Ok(()) => format!("verify published worker script {}", worker_script.display()),
+                    Err(error) => format!(
+                        "materialize worker script {}: {error:#}",
+                        worker_script.display()
+                    ),
+                }
+            })?;
         }
 
         // SQLite template remains strictly keyed by `migrations_hash` so schema edits
@@ -3487,6 +3517,39 @@ pub fn generate_auth_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn verify_worker_script_waits_for_reader_across_publication() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let unpublished = temp.path().join("worker.tmp");
+        let published = temp.path().join("worker.py");
+        let script = EMBEDDED_WORKER_PY.as_bytes();
+        let digest = blake3::hash(script);
+        fs::write(&unpublished, script).unwrap();
+
+        const FILE_SHARE_WRITE: u32 = 2;
+        const FILE_SHARE_DELETE: u32 = 4;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&unpublished)
+            .unwrap();
+        fs::rename(&unpublished, &published).unwrap();
+        let read_error = fs::read(&published).unwrap_err();
+        assert!(is_worker_script_sharing_violation(&read_error.into()));
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(reader);
+            });
+            verify_worker_script_file(&published, &digest).expect("verify published script");
+        });
+    }
 
     #[test]
     fn parse_cov_report_spec_and_fail_under_validation() {
