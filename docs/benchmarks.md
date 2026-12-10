@@ -1172,34 +1172,40 @@ The updated build took 1.20 s and 0.92 s respectively.
 ### Verify CAS on native Windows
 
 !!! note "Unreleased comparison"
-    The pyrn build uses `bc037ce`, including the root fixture lifetime fixes.
-    [Source revision](https://github.com/dariuszpanas/pyrn/tree/bc037ce7afc20e31057d658ab184a37e083993b3)
+    The pyrn build uses `aa57a89`, including the package initializer lifetime fix.
+    [Source revision](https://github.com/dariuszpanas/pyrn/tree/aa57a89f12876d4b53395b2d05c311306147dc81)
     · [Unreleased changes](changelog.md#unreleased)
 
 Each invocation ran alone with 16 workers on 16 physical cores of the same Ryzen 9 5950X.
 The comparisons used CPython 3.12.15, pytest-xdist 3.8.0, and Verify strict with symbol tracing.
 Each pyrn cold sample started with an empty result cache. Its warm sample reused that
-directory. Every case ID and outcome matched the corresponding fresh pytest-xdist run,
-including skips and expected failures. Pyrn reported zero worker restarts. The times include
-writing the outcome receipts.
+directory. All 32,242 cases across the five suites matched fresh pytest-xdist outcomes,
+including skips and expected failures. The comparison normalized process-local addresses
+and xdist worker-group suffixes in case IDs. Pyrn reported zero worker restarts. The times
+include writing the outcome receipts.
 
 | Suite | Matched cases | pytest-xdist | Pyrn cold | Pyrn warm | Warm passing cases reused |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [Flask](#flask-with-prefix-scoped-result-reuse) | 494 | 3.97 s | 2.47 s | 2.08 s | 207 |
-| [Rich](#rich-with-guarded-checkout-paths-on-native-windows) | 1,007 | 6.19 s | 4.22 s | 2.19 s | 760 |
-| [Pydantic](#pydantic-with-verified-metaclass-type-evaluation-on-native-windows) | 12,844 | 28.65 s | 16.08 s | 13.61 s | 1,469 |
-| [FastAPI](#fastapi-with-verified-annotation-lookups-on-native-windows) | 5,222 | 30.04 s | 28.36 s | 27.05 s | 2,069 |
-| [django-ray](#django-ray-conditional-completion-and-shared-traces) | 12,675 | 88.62 s | 65.44 s | 62.25 s | 2,697 |
+| [Flask](#flask-with-prefix-scoped-result-reuse) | 494 | 4.06 s | 2.69 s | 2.17 s | 207 |
+| [Rich](#rich-with-guarded-checkout-paths-on-native-windows) | 1,007 | 6.38 s | 4.38 s | 2.37 s | 664 |
+| [Pydantic](#pydantic-with-verified-metaclass-type-evaluation-on-native-windows) | 12,844 | 31.39 s | 17.93 s | 14.78 s | 1,508 |
+| [FastAPI](#fastapi-with-verified-annotation-lookups-on-native-windows) | 5,222 | 32.07 s | 33.15 s | 29.07 s | 1,975 |
+| [django-ray](#django-ray-conditional-completion-and-shared-traces) | 12,675 | 87.46 s | 64.98–80.99 s | 70.57–75.22 s | 2,203–2,726 |
 
-These are individual serial comparisons. Repeated FastAPI runs on the same build can reuse
-different families depending on which signature calls each worker encounters during
-collection. [FastAPI repeatability investigation](https://github.com/dariuszpanas/pyrn/issues/317) ·
-[Earlier comparison at `37d3b60`](https://github.com/dariuszpanas/pyrn/pull/330#benchmark)
+Flask, Rich, Pydantic, and FastAPI each report one cold and warm pair. Repeated FastAPI runs
+on the same build can reuse different families depending on which signature calls each worker
+encounters during collection. [FastAPI repeatability investigation](https://github.com/dariuszpanas/pyrn/issues/317) ·
+[Earlier comparison at `bc037ce`](https://github.com/dariuszpanas/pyrn/pull/335)
 
-The django-ray run used the full default lane at `589cb1a`, including tooling, with pytest
-9.2.0, Django 6.1.3, Ray 2.61.0, and kubectl 1.34.3. All three invocations recorded 12,611
+The django-ray runs used the full default lane at `589cb1a`, including tooling, with pytest
+9.2.0, Django 6.1.3, Ray 2.61.0, and kubectl 1.34.3. All five invocations recorded 12,611
 passes and 64 skips. The conditional session hooks let pyrn seed the warm cache on this
 selection. [Workload revision](https://github.com/dariuszpanas/django-ray/tree/589cb1acb530c687ae3675f5e3fad476dbb71744)
+
+Both django-ray pairs matched the same fresh pytest-xdist reference. The first pair took
+64.98 s cold and 70.57 s warm. The second took 80.99 s cold and 75.22 s warm. The CAS
+storage phase took 4.63–5.52 s cold and 9.70–10.09 s warm.
+[Django-ray cache storage investigation](https://github.com/dariuszpanas/pyrn/issues/337)
 
 The pinned Django-ray tree includes fixes for two races encountered during native qualification.
 A concurrent first write could leave an extended Windows path prefix, and a simulated heartbeat
@@ -1290,8 +1296,8 @@ and retained four of 1,213 previously cached families.
 ### Package initializer lifecycle
 
 !!! note "Unreleased diagnostic comparison"
-    These results cover a synthetic package on the fix for
-    [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334).
+    These results cover a synthetic package on the
+    [package initializer fix](https://github.com/dariuszpanas/pyrn/pull/336).
 
 On native Windows with CPython 3.12.15 and pytest 9.1.1, the suite ran serially with
 a 16-worker budget and one hardware thread per physical core. Two files had 40 tests
