@@ -789,6 +789,182 @@ def test_rebound(monkeypatch):
 }
 
 #[tokio::test]
+async fn passive_type_registries_rerun_when_an_imported_type_changes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(not (sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)))",
+        ])
+        .status()
+        .expect("check CPython version")
+        .success()
+    {
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    let dependency = repo.join("dependency.py");
+    write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+    write_text(&dependency, "EXTRA_TYPE = str\n");
+    for (file, source) in [
+        (
+            "registry_set.py",
+            r#"from types import CodeType
+from dependency import EXTRA_TYPE
+
+IMMUTABLE_TYPES = {CodeType, EXTRA_TYPE, int}
+
+def accepts(value):
+    value_type = type(value)
+    return value_type in IMMUTABLE_TYPES
+"#,
+        ),
+        (
+            "registry_tuple.py",
+            r#"import types
+from dependency import EXTRA_TYPE
+
+_function_like = (types.FunctionType, EXTRA_TYPE)
+
+def accepts(value):
+    return isinstance(value, _function_like)
+"#,
+        ),
+        (
+            "test_registry_set.py",
+            "from registry_set import accepts\n\ndef test_set():\n    assert accepts('text')\n",
+        ),
+        (
+            "test_registry_tuple.py",
+            "from registry_tuple import accepts\n\ndef test_tuple():\n    assert accepts('text')\n",
+        ),
+        (
+            "test_independent.py",
+            "def test_independent():\n    assert 6 * 7 == 42\n",
+        ),
+        (
+            "test_indirect_constructor.py",
+            r#"from registry_tuple import accepts
+
+def test_constructor():
+    def original():
+        return 7
+    assert accepts(original)
+    create_function = type(original)
+    assert create_function(original.__code__, {})() == 7
+"#,
+        ),
+    ] {
+        write_text(&repo.join(file), source);
+    }
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("cold run");
+    assert_eq!(cold.report.passed, 4);
+    assert!(cold.report.trace_symbols_verified);
+    assert!(cold.report.trace_reflect_lines_verified);
+
+    let set = "test_registry_set.py::test_set";
+    let tuple = "test_registry_tuple.py::test_tuple";
+    let independent = "test_independent.py::test_independent";
+    let outcome = |report: &pyrn_runner::protocol::RunReport, nodeid: &str| {
+        report
+            .results
+            .iter()
+            .find(|row| row.nodeid == nodeid)
+            .expect("case outcome")
+            .outcome
+    };
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm run");
+    for nodeid in [set, tuple, independent] {
+        assert_eq!(
+            outcome(&warm.report, nodeid),
+            TestOutcome::Cached,
+            "{nodeid}"
+        );
+    }
+    assert_eq!(
+        outcome(
+            &warm.report,
+            "test_indirect_constructor.py::test_constructor"
+        ),
+        TestOutcome::Passed
+    );
+    write_text(&dependency, "EXTRA_TYPE = bytes\n");
+    let edited = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("edited dependency");
+    for nodeid in [set, tuple] {
+        assert_eq!(
+            outcome(&edited.report, nodeid),
+            TestOutcome::Failed,
+            "{nodeid}"
+        );
+    }
+    assert_eq!(outcome(&edited.report, independent), TestOutcome::Cached);
+
+    write_text(&dependency, "EXTRA_TYPE = str\n");
+    let restored = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("restore the original dependency");
+    assert!(matches!(
+        outcome(&restored.report, tuple),
+        TestOutcome::Passed | TestOutcome::Cached
+    ));
+    let rewarmed = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("warm the restored registry");
+    assert_eq!(outcome(&rewarmed.report, tuple), TestOutcome::Cached);
+
+    // A newly added consumer can expose a registry even when its defining source is unchanged.
+    write_text(
+        &opts.run.project_root.join("test_constructor.py"),
+        r#"from registry_tuple import _function_like
+
+def test_constructor():
+    create_function = _function_like[0]
+    function = create_function((lambda: 7).__code__, {})
+    assert function() == 7
+"#,
+    );
+    for _ in 0..2 {
+        let escaped = execute_unified_run_with_env(&opts, Some(&env))
+            .await
+            .expect("run with an exposed registry");
+        assert_eq!(outcome(&escaped.report, tuple), TestOutcome::Passed);
+        assert_eq!(
+            outcome(&escaped.report, "test_constructor.py::test_constructor"),
+            TestOutcome::Passed
+        );
+    }
+}
+
+#[tokio::test]
 async fn previously_tainted_checkout_key_is_rebuilt_and_tracks_dependency_edits() {
     let Some(python) = test_python() else {
         return;

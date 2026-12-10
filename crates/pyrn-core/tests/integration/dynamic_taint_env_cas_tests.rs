@@ -15,6 +15,64 @@ use pyrn_core::{
 };
 
 #[test]
+fn type_registry_plans_require_confined_source_uses() {
+    let mut tree = InMemoryTree::default();
+    tree.insert("package/__init__.py", Vec::new());
+    tree.insert(
+        "package/registry.py",
+        br#"from types import FunctionType
+
+_passive_types = (FunctionType, str)
+
+def accepts(value):
+    return isinstance(value, _passive_types)
+"#
+        .to_vec(),
+    );
+    let exports = br#"import package
+
+def test_exports():
+    assert hasattr(package, '__name__')
+    for member in dir(package):
+        getattr(package, member)
+"#;
+    tree.insert("test_exports.py", exports.to_vec());
+    let has_registry_plan = |tree: &InMemoryTree| {
+        DependencyGraph::build(tree, None, GraphConfig::default())
+            .collect_reflect_symbol_lines()
+            .keys()
+            .any(|key| key.starts_with("\0type-registry:"))
+    };
+    assert!(has_registry_plan(&tree));
+
+    for (label, source) in [
+        ("escaped spelling", r#"member = '\x5fpassive_types'"#),
+        (
+            "normalized attribute",
+            "import package\nalias = package.registry._ｐassive_types",
+        ),
+        (
+            "owner dictionary",
+            "import package\nalias = package.registry.__dict__",
+        ),
+        ("package value", "import package\nalias = package"),
+        (
+            "retained attribute",
+            "import package\nalias = getattr(package, 'registry')",
+        ),
+        ("wildcard", "from package.registry import *"),
+        (
+            "late destructor",
+            "class Finalizer:\n    def __del__(self):\n        pass\n",
+        ),
+    ] {
+        let mut exposed = tree.clone();
+        exposed.insert("other.py", source.as_bytes().to_vec());
+        assert!(!has_registry_plan(&exposed), "{label}");
+    }
+}
+
+#[test]
 fn large_trace_index_preserves_family_evidence_across_normalized_and_legacy_paths() {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
@@ -34,6 +92,7 @@ fn large_trace_index_preserves_family_evidence_across_normalized_and_legacy_path
             duration_ms: f64::from(case),
             outcome: "passed".to_owned(),
             verified_reexport_bindings: BTreeSet::from(["binding".to_owned()]),
+            verified_type_registries: BTreeSet::from(["registry".to_owned()]),
             verified_dataclass_field_reads: BTreeSet::from(["field".to_owned()]),
             ..DynamicTestTrace::default()
         };
@@ -41,6 +100,7 @@ fn large_trace_index_preserves_family_evidence_across_normalized_and_legacy_path
             trace.outcome = "failed".to_owned();
             trace.taint_reasons = vec!["dynamic:daemon_untraced_imports".to_owned()];
             trace.verified_reexport_bindings.clear();
+            trace.verified_type_registries.clear();
             trace.verified_dataclass_field_reads.clear();
         }
         traces.push(trace);
@@ -70,10 +130,12 @@ fn large_trace_index_preserves_family_evidence_across_normalized_and_legacy_path
     );
     assert!(main.verified_reflect_lines);
     assert!(main.verified_reexport_bindings.contains("binding"));
+    assert!(main.verified_type_registries.contains("registry"));
     assert!(main.verified_dataclass_field_reads.contains("field"));
     assert_eq!(aux.failed_count, 1);
     assert!(!aux.verified_reflect_lines);
     assert!(aux.verified_reexport_bindings.is_empty());
+    assert!(aux.verified_type_registries.is_empty());
     assert!(aux.verified_dataclass_field_reads.is_empty());
 
     traces.push(DynamicTestTrace {
@@ -91,6 +153,7 @@ fn large_trace_index_preserves_family_evidence_across_normalized_and_legacy_path
         BTreeSet::from(["data/main.txt".to_owned(), "data/legacy.txt".to_owned()])
     );
     assert!(main.verified_reexport_bindings.is_empty());
+    assert!(main.verified_type_registries.is_empty());
     assert!(main.verified_dataclass_field_reads.is_empty());
     assert_eq!(index.by_test_file.len(), 3);
 }
@@ -309,6 +372,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),
             verified_reexport_bindings: BTreeSet::new(),
+            verified_type_registries: BTreeSet::new(),
             verified_dataclass_field_reads: BTreeSet::new(),
             fixtures: Vec::new(),
             markers: Vec::new(),

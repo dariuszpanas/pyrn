@@ -16,7 +16,9 @@ use crate::dynamic::{AggregatedDynamicDeps, DynamicTraceIndex, base_nodeid};
 use crate::parser::{
     ChangedSymbols, DB_FIXTURES, DYN_MASK_AUDITED_IO, DYN_MASK_CONTENT_IO, DYN_MASK_EXEC,
     DYN_MASK_EXISTENCE_IO, DYN_MASK_IMPORT, DYN_MASK_PARSE_FALLBACK, GuardedReflectiveReexport,
-    ParsedPyFile, SymbolKind, TestNode, is_reflect_taint_reason, parse_python_file,
+    ParsedPyFile, SymbolKind, TYPE_REGISTRY_TAINT_PREFIX, TestNode, TypeRegistryKind,
+    can_contain_registry, is_reflect_taint_reason, parse_python_file,
+    parse_python_file_with_registry_scan,
 };
 use crate::receipt::ConfidenceTier;
 use crate::tree::{
@@ -1117,6 +1119,227 @@ fn dataclass_field_witness(file: &str, qualname: &str, lines: &BTreeSet<u32>) ->
     witness
 }
 
+fn verified_type_registry_reason(
+    file: &ParsedPyFile,
+    reason: &str,
+    trace: &AggregatedDynamicDeps,
+) -> bool {
+    reason
+        .strip_prefix(TYPE_REGISTRY_TAINT_PREFIX)
+        .and_then(|binding| file.passive_type_registries.get(binding))
+        .is_some_and(|registry| trace.verified_type_registries.contains(&registry.witness))
+}
+
+fn registry_binding_mentions(source: &[u8], binding: &str) -> usize {
+    let ident_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii();
+    let decoded = String::from_utf8_lossy(source);
+    let bytes = decoded.as_bytes();
+    decoded
+        .match_indices(binding)
+        .filter(|&(index, word)| {
+            (index == 0 || !ident_byte(bytes[index - 1]))
+                && !bytes
+                    .get(index + word.len())
+                    .is_some_and(|&byte| ident_byte(byte))
+        })
+        .count()
+}
+
+fn module_suffix<'a>(module: &'a str, root: &str) -> Option<&'a str> {
+    module
+        .strip_prefix(root)
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+}
+
+fn registry_namespace_value(importer: &ParsedPyFile, alias: &str, suffix: &str) -> bool {
+    // Passing the package or owner as a value exposes the owner. Ordinary reads of its
+    // other attributes leave the registry confined.
+    let owner = format!("{alias}{suffix}");
+    let exposure = &importer.type_registry_exposures;
+    exposure
+        .namespace_values
+        .iter()
+        .any(|read| module_suffix(&owner, read).is_some())
+        || exposure.namespace_receivers.iter().any(|read| {
+            module_suffix(&owner, read).is_some() || module_suffix(read, &owner).is_some()
+        })
+}
+
+fn import_exposes_registry(
+    importer: &ParsedPyFile,
+    import: &crate::parser::ImportRef,
+    current_module: &str,
+    owner: &str,
+    module: &str,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
+    py_files: &BTreeMap<String, ParsedPyFile>,
+) -> bool {
+    let importer_path = &importer.rel_path;
+    let is_package = importer_path == "__init__.py" || importer_path.ends_with("/__init__.py");
+    let base = if import.level > 0 {
+        resolve_relative_module(
+            current_module,
+            is_package,
+            import.level,
+            import.module.as_deref(),
+        )
+    } else {
+        import.module.clone()
+    };
+    if import.is_wildcard {
+        return base
+            .as_ref()
+            .is_some_and(|base| module_suffix(module, base).is_some())
+            || resolve_import_targets_with_symbols(
+                import,
+                importer_path,
+                current_module,
+                is_package,
+                module_to_all_paths,
+                py_files,
+            )
+            .iter()
+            .any(|(file, _)| file == owner);
+    }
+    import.names.iter().any(|name| {
+        let head = name.split('.').next().unwrap_or(name);
+        let escapes = |alias, root: &str| {
+            module_suffix(module, root)
+                .is_some_and(|suffix| registry_namespace_value(importer, alias, suffix))
+        };
+        let canonical = if let Some(base) = &base {
+            if base == module
+                && matches!(
+                    name.as_str(),
+                    "__dict__" | "__getattribute__" | "__getattr__"
+                )
+            {
+                return true;
+            }
+            format!("{base}.{name}")
+        } else if resolve_sibling_bare_module(importer_path, name, py_files).as_deref()
+            == Some(owner)
+        {
+            module.to_owned()
+        } else {
+            name.clone()
+        };
+        let aliases = import.aliases.get(name);
+        let inspected = |name| {
+            importer
+                .type_registry_exposures
+                .namespace_receivers
+                .contains(name)
+        };
+        let escaped_alias =
+            aliases.is_some_and(|aliases| aliases.iter().any(|alias| escapes(alias, &canonical)));
+        let binding_root = if import.is_whole_module && canonical == *name {
+            head
+        } else {
+            &canonical
+        };
+        // A mixed import can bind both the original name and one or more aliases.
+        escaped_alias
+            || escapes(head, binding_root)
+            || (base.as_deref() == Some(module)
+                && (inspected(name)
+                    || aliases.is_some_and(|aliases| aliases.iter().any(inspected))))
+    })
+}
+
+fn retain_unexposed_type_registries(
+    tree: &dyn TreeSource,
+    py_files: &mut BTreeMap<String, ParsedPyFile>,
+    path_to_module: &BTreeMap<String, String>,
+    module_to_all_paths: &BTreeMap<String, Vec<String>>,
+) {
+    let mut allowed_mentions = BTreeMap::<String, usize>::new();
+    for parsed in py_files.values() {
+        for (name, registry) in &parsed.passive_type_registries {
+            *allowed_mentions.entry(name.clone()).or_default() += 1 + registry.consumers.len();
+        }
+    }
+    if allowed_mentions.is_empty() {
+        return;
+    }
+    let sources = tree
+        .paths()
+        .iter()
+        .filter(|path| path.ends_with(".py") || path.ends_with(".pyi"));
+    // Source-visible exit hooks can outlive the worker's line callbacks.
+    // Missing constructor events during shutdown do not establish confinement.
+    if tree.paths().iter().any(|path| {
+        path.ends_with(".pyw") || (path.ends_with(".py") && !py_files.contains_key(path))
+    }) || py_files
+        .values()
+        .any(|file| file.parse_fallback || file.type_registry_exposures.shutdown_or_gc_hook)
+    {
+        allowed_mentions.clear();
+    } else {
+        allowed_mentions.retain(|binding, allowed| {
+            !py_files.values().any(|file| {
+                file.type_registry_exposures
+                    .transformed_names
+                    .contains(binding)
+            }) && sources
+                .clone()
+                .filter_map(|path| tree.get(path))
+                .map(|source| registry_binding_mentions(source, binding))
+                .sum::<usize>()
+                == *allowed
+        });
+    }
+
+    let mut exposed = BTreeSet::new();
+    for (owner, parsed) in py_files.iter().filter(|(_, parsed)| {
+        parsed
+            .passive_type_registries
+            .keys()
+            .any(|name| allowed_mentions.contains_key(name))
+    }) {
+        let Some(module) = path_to_module.get(owner) else {
+            exposed.insert(owner.clone());
+            continue;
+        };
+        if parsed.defines_module_getattr
+            || parsed.type_registry_exposures.current_namespace
+            || module_to_all_paths
+                .get(module)
+                .is_none_or(|paths| paths.len() != 1 || paths.first() != Some(owner))
+            || py_files.iter().any(|(rel, importer)| {
+                importer.string_module_refs.contains(module)
+                    || importer
+                        .explicit_module_refs
+                        .iter()
+                        .any(|(name, _)| name.split(':').next() == Some(module.as_str()))
+                    || importer.imports.iter().any(|import| {
+                        import_exposes_registry(
+                            importer,
+                            import,
+                            path_to_module.get(rel).map_or("", String::as_str),
+                            owner,
+                            module,
+                            module_to_all_paths,
+                            py_files,
+                        )
+                    })
+            })
+        {
+            exposed.insert(owner.clone());
+        }
+    }
+    for (path, parsed) in py_files.iter_mut() {
+        parsed.passive_type_registries.retain(|name, registry| {
+            if exposed.contains(path) || !allowed_mentions.contains_key(name) {
+                return false;
+            }
+            let identity = format!("{path}\0{name}\0{}", parsed.raw_hash);
+            registry.witness = blake3_domain_hex("pyrn-type-registry-v1", identity.as_bytes());
+            true
+        });
+    }
+}
+
 fn trace_verified_dataclass_fields(
     file: &ParsedPyFile,
     scope: &str,
@@ -1642,13 +1865,25 @@ impl DependencyGraph {
         // 1. Parallel raw hashing + Python 3.12 AST parsing + per-symbol AST table
         let parse_start = Instant::now();
         let proj_ref = &config.project;
+        let scan_registry_exposures = all_paths.par_iter().any(|rel| {
+            rel.ends_with(".py")
+                && tree
+                    .get(rel)
+                    .is_some_and(|bytes| can_contain_registry(&String::from_utf8_lossy(bytes)))
+        });
         let parsed_results: Vec<(String, String, Option<ParsedPyFile>)> = all_paths
             .par_iter()
             .filter_map(|rel| {
                 if let Some(bytes) = tree.get(rel) {
                     let raw_hash = blake3_domain_hex(DOMAIN_RAW_BLOB, bytes);
                     let parsed = if rel.ends_with(".py") {
-                        Some(parse_python_file(rel, bytes, &raw_hash, proj_ref))
+                        Some(parse_python_file_with_registry_scan(
+                            rel,
+                            bytes,
+                            &raw_hash,
+                            proj_ref,
+                            scan_registry_exposures,
+                        ))
                     } else {
                         None
                     };
@@ -1716,6 +1951,17 @@ impl DependencyGraph {
             if let Some(winner) = paths.first() {
                 module_to_path.insert(mod_name.clone(), winner.clone());
                 module_to_all_paths.insert(mod_name, paths);
+            }
+        }
+        retain_unexposed_type_registries(
+            tree,
+            &mut py_files,
+            &path_to_module,
+            &module_to_all_paths,
+        );
+        if scan_registry_exposures {
+            for parsed in py_files.values_mut() {
+                parsed.type_registry_exposures = Default::default();
             }
         }
 
@@ -3942,6 +4188,12 @@ impl DependencyGraph {
                             {
                                 return false;
                             }
+                            if has_verified_reflect_lines
+                                && !deferred_teardown
+                                && self_py.is_some_and(|p| verified_type_registry_reason(p, r, d))
+                            {
+                                return false;
+                            }
                             if self_covered_by_reflect_lines
                                 && is_reflect_taint_reason(r)
                                 && self_py.is_some_and(|p| {
@@ -4607,6 +4859,14 @@ impl DependencyGraph {
                     .then(|| per_test_dep_taints[idx].as_ref())
                     .flatten();
                 let mut exec_reflect_reasons: Vec<String> = Vec::new();
+                if has_verified_reflect_lines && test_has_untraced_non_fn_fixture[idx] {
+                    exec_reflect_reasons.extend(
+                        test.taint_reasons
+                            .iter()
+                            .filter(|reason| reason.starts_with(TYPE_REGISTRY_TAINT_PREFIX))
+                            .cloned(),
+                    );
+                }
                 if has_verified_getattr_ctx
                     && !deferred_teardown
                     && test_has_untraced_non_fn_fixture[idx]
@@ -4638,7 +4898,11 @@ impl DependencyGraph {
                         }
                         if let Some(p) = py_files_ref.get(rel) {
                             for r in &p.module_taint_reasons {
-                                if is_reflect_taint_reason(r) {
+                                if is_reflect_taint_reason(r)
+                                    && !(has_verified_reflect_lines
+                                        && !deferred_teardown
+                                        && verified_type_registry_reason(p, r, d))
+                                {
                                     out.push(r.clone());
                                 }
                             }
@@ -4946,6 +5210,23 @@ impl DependencyGraph {
                     format!("\0reexport:{}", reexport.witness(rel, line)),
                     vec![(line, line)],
                 );
+            }
+            if let Some(module) = self.path_to_module.get(rel) {
+                for (name, registry) in &py.passive_type_registries {
+                    let kind = match registry.kind {
+                        TypeRegistryKind::MembershipSet => "set",
+                        TypeRegistryKind::InstanceCheckTuple => "tuple",
+                    };
+                    out.insert(
+                        format!(
+                            "\0type-registry:{rel}\0{name}\0{}\0{module}\0{kind}",
+                            registry.witness
+                        ),
+                        std::iter::once(registry.declaration)
+                            .chain(registry.consumers.iter().copied())
+                            .collect(),
+                    );
+                }
             }
             for (qualname, lines) in &py.dataclass_field_read_lines {
                 out.insert(

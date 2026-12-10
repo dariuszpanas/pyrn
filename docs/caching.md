@@ -201,6 +201,19 @@ tracing.
     missing evidence keep the ordinary reflection taint.
     [Issue #292](https://github.com/dariuszpanas/pyrn/issues/292)
 
+!!! note "Unreleased"
+    Verify with symbol tracing can reuse passing results when CPython 3.12 confirms that a
+    module-level set containing `types.CodeType` or `types.FunctionType` is read only for
+    type membership, or that a tuple containing either constructor type is passed to native
+    `isinstance`. The worker checks the live initializer, type identities, and consumer
+    instructions. Imports used to build the registry remain ordinary cache dependencies.
+
+    Registry exports, namespace escapes, detected repository exit hooks, and incomplete
+    verification retain conservative cache behavior. Once a worker verifies a registry,
+    observed direct code and function construction adds a runtime taint. Each reflective
+    expression uses its own verification rules.
+    [Issue #276](https://github.com/dariuszpanas/pyrn/issues/276)
+
 Tests carrying the collected pytest `hypothesis` marker or the callable attribute
 `is_hypothesis_test = True` emit `dynamic:hypothesis` and always run. The tracers inspect the
 already collected callable without resolving properties or evaluating marker truthiness.

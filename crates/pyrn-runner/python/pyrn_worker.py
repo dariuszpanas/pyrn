@@ -35,6 +35,7 @@ import os
 import socket
 import sys
 import time
+from collections import namedtuple
 from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType, MemberDescriptorType, MethodType, ModuleType
 
@@ -1055,6 +1056,17 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         return
     if event == "exec" and getattr(tracer, "_guarded_signatures", None):
         tracer.record_guarded_signature_evaluation()
+    if event in ("code.__new__", "function.__new__") and tracer._type_registry_snapshots:
+        if tracer.active is not None:
+            tracer._add_cap_taint(tracer.active, f"dynamic:{event}")
+        elif tracer.collect_cap is not None:
+            rel = _repo_caller_rel(
+                tracer.root_str, tracer.root_lower, tracer.real_root_str, tracer.real_root_lower,
+                tracer.raw_root_str, tracer.raw_root_lower, tracer._caller_filename_cache,
+            )
+            if rel is not None:
+                tracer._emit_repo_code_taint(rel, f"dynamic:{event}")
+        return
     if (
         event == "object.__setattr__"
         and len(args) == 3
@@ -1539,6 +1551,7 @@ def _top_sym_from_qualname(qualname: str) -> str:
 _GCTX_PREFIX = "\x00gctx:"
 _CWD_ABSPATH_PREFIX = "\x00cwd:"
 _REEXPORT_PREFIX = "\x00reexport:"
+_TYPE_REGISTRY_PREFIX = "\x00type-registry:"
 _DATACLASS_FIELDS_PREFIX = "\x00dataclass-fields:"
 _INTERPRETER_PREFIX_LINES = "\x00prefix:"
 _INTERPRETER_PREFIX_VALUE = "\x00prefix-value:"
@@ -2535,7 +2548,7 @@ def _expand_reflect_symbol_lines(
         if not isinstance(sym_key, str):
             gctx_valid = False
             continue
-        if sym_key.startswith((_REEXPORT_PREFIX, _DATACLASS_FIELDS_PREFIX)):
+        if sym_key.startswith((_REEXPORT_PREFIX, _DATACLASS_FIELDS_PREFIX, _TYPE_REGISTRY_PREFIX)):
             continue
         if sym_key.startswith(_INTERPRETER_PREFIX_VALUE):
             value = sym_key[len(_INTERPRETER_PREFIX_VALUE):]
@@ -2636,6 +2649,201 @@ def _reexport_plans(raw: Any) -> dict[str, dict[int, tuple[str, ...] | None]]:
             None if lineno in sites else (witness, binding, receiver, member, owner_module, provider_file, provider_module)
         )
     return plans
+
+
+_TypeRegistryPlan = namedtuple(
+    "_TypeRegistryPlan", "witness rel binding module shape declaration consumers"
+)
+_TypeRegistrySnapshot = namedtuple(
+    "_TypeRegistrySnapshot", "plan owner scope code expected members"
+)
+
+
+def _type_registry_plans(raw: Any) -> dict[str, list[_TypeRegistryPlan]]:
+    plans: dict[str, list[_TypeRegistryPlan]] = {}
+    if type(raw) is not dict:
+        return plans
+    for key, spans in raw.items():
+        if type(key) is not str or not key.startswith(_TYPE_REGISTRY_PREFIX):
+            continue
+        parts = key[len(_TYPE_REGISTRY_PREFIX):].split("\x00")
+        if len(parts) != 5 or not all(parts):
+            continue
+        rel, name, witness, module, shape = parts
+        if (
+            not name.isascii() or not name.isidentifier() or shape not in ("set", "tuple")
+            or len(witness) != 64 or any(c not in "0123456789abcdef" for c in witness)
+        ):
+            continue
+        if type(spans) is not list or len(spans) < 2 or not all(
+            type(span) is list and len(span) == 2
+            and all(type(line) is int for line in span)
+            and 1 <= span[0] <= span[1] <= span[0] + 128
+            for span in spans
+        ):
+            continue
+        plan = _TypeRegistryPlan(
+            witness, rel, name, module, shape, tuple(spans[0]),
+            tuple(tuple(span) for span in spans[1:]),
+        )
+        plans.setdefault(rel, []).append(plan)
+    return plans
+
+
+def _type_registry_guard() -> Any:
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+    import _thread
+    import builtins
+    from dis import _unpack_opargs, opname
+    import types
+    import weakref
+
+    stock_isinstance = builtins.isinstance
+    native_thread_count = _thread._count
+    native_gettrace, native_getprofile = sys.gettrace, sys.getprofile
+    monitoring = sys.monitoring
+    native_get_tool = monitoring.get_tool
+    if not all(
+        type(function) is BuiltinFunctionType and function.__self__ is owner and function.__name__ == name
+        for function, owner, name in (
+            (stock_isinstance, builtins, "isinstance"), (native_thread_count, _thread, "_count"),
+            (native_gettrace, sys, "gettrace"), (native_getprofile, sys, "getprofile"),
+            (native_get_tool, monitoring, "get_tool"),
+        )
+    ):
+        return None
+    passive_modules = (types, weakref)
+    safe_instance_types = (
+        object, type, str, bytes, int, bool, float, list, tuple, dict, set, frozenset,
+        type(None), FunctionType, BuiltinFunctionType, MethodType, CodeType,
+    )
+    cache: dict[int, tuple[CodeType, dict[int, int], list[tuple[str, int]]]] = {}
+
+    def plain_dict(scope):
+        return type(scope) is dict and all(type(key) is str for key in scope)
+
+    def instruction_entry(frame):
+        code = frame.f_code
+        entry = cache.get(id(code))
+        if entry is None:
+            indexes, ops = {}, []
+            for offset, opcode, argument in _unpack_opargs(code.co_code):
+                if opname[opcode] == "EXTENDED_ARG":
+                    continue
+                indexes[offset] = len(ops)
+                ops.append((opname[opcode], argument))
+            entry = cache[id(code)] = (code, indexes, ops)
+        _, indexes, ops = entry
+        return ops, indexes.get(frame.f_lasti)
+
+    def quiet_interpreter(tools):
+        return (
+            native_thread_count() == 0 and native_gettrace() is None and native_getprofile() is None
+            and all(native_get_tool(index) is None for index in range(6) if index not in tools)
+        )
+
+    def lookup_owner(plan, scope):
+        if not plain_dict(scope) or not plain_dict(sys.modules):
+            return None
+        owner = sys.modules.get(plan.module)
+        return owner if type(owner) is ModuleType and vars(owner) is scope else None
+
+    def declaration(frame, plan, tools):
+        scope, builtin_scope = frame.f_globals, frame.f_builtins
+        if (
+            not quiet_interpreter(tools) or frame.f_code.co_name != "<module>"
+            or frame.f_locals is not scope or not plain_dict(builtin_scope)
+        ):
+            return None
+        owner = lookup_owner(plan, scope)
+        if owner is None or plan.binding in scope:
+            return None
+        instructions, index = instruction_entry(frame)
+        if index is None:
+            return None
+        names = frame.f_code.co_names
+        elements = []
+        for op_index in range(index, min(index + 96, len(instructions) - 1)):
+            op, arg = instructions[op_index]
+            if op == "LOAD_NAME":
+                name = names[arg]
+                elements.append(scope[name] if name in scope else builtin_scope[name])
+            elif op == "LOAD_ATTR" and not arg & 1 and elements:
+                member = names[arg >> 1]
+                value = elements.pop()
+                if member == "__class__" and (value is Ellipsis or value is NotImplemented):
+                    elements.append(type(value))
+                elif type(value) is ModuleType and any(value is module for module in passive_modules) and plain_dict(vars(value)):
+                    elements.append(vars(value)[member])
+                else:
+                    return None
+            elif op == ("BUILD_SET" if plan.shape == "set" else "BUILD_TUPLE"):
+                next_op, target = instructions[op_index + 1]
+                if (
+                    next_op == "STORE_NAME" and names[target] == plan.binding
+                    and len(elements) == arg and all(type(value) is type for value in elements)
+                    and any(value is FunctionType or value is CodeType for value in elements)
+                ):
+                    expected = frozenset(map(id, elements)) if plan.shape == "set" else tuple(map(id, elements))
+                    # Keep the original elements alive for identity comparisons.
+                    return _TypeRegistrySnapshot(plan, owner, scope, frame.f_code, expected, tuple(elements))
+                return None
+            else:
+                return None
+        return None
+
+    def matches(snapshot):
+        plan, owner, scope, _, expected, _ = snapshot
+        if type(owner) is not ModuleType or not plain_dict(scope):
+            return False
+        value = scope.get(plan.binding)
+        if plan.shape == "set":
+            return type(value) is set and len(value) == len(expected) and all(
+                id(member) in expected for member in value
+            )
+        return type(value) is tuple and len(value) == len(expected) and all(
+            id(member) == identity for member, identity in zip(value, expected)
+        )
+
+    def consumer(frame, plan, snapshot, tools):
+        if (
+            not quiet_interpreter(tools) or frame.f_globals is not snapshot.scope
+            or not matches(snapshot) or not plain_dict(frame.f_locals)
+            or not plain_dict(frame.f_builtins)
+        ):
+            return False
+        instructions, index = instruction_entry(frame)
+        if index is None:
+            return False
+        names = frame.f_code.co_names
+        if plan.shape == "tuple":
+            prefix = instructions[index:index + 1]
+            if not prefix or prefix[0][0] != "LOAD_GLOBAL" or not prefix[0][1] & 1:
+                return False
+            if names[prefix[0][1] >> 1] != "isinstance" or frame.f_globals.get(
+                "isinstance", frame.f_builtins.get("isinstance")
+            ) is not stock_isinstance:
+                return False
+            index += 1
+        use = instructions[index:index + 3]
+        if len(use) != 3:
+            return False
+        (operand, arg), (load, binding), operation = use
+        if load != "LOAD_GLOBAL" or binding & 1 or names[binding >> 1] != plan.binding:
+            return False
+        if operand == "LOAD_FAST":
+            value = frame.f_locals[frame.f_code.co_varnames[arg]]
+        elif operand == "LOAD_GLOBAL" and not arg & 1:
+            name = names[arg >> 1]
+            value = frame.f_globals[name] if name in frame.f_globals else frame.f_builtins[name]
+        else:
+            return False
+        if plan.shape == "set":
+            return operation == ("CONTAINS_OP", 0) and type(value) is type
+        return operation == ("CALL", 2) and any(type(value) is cls for cls in safe_instance_types)
+
+    return declaration, matches, consumer
 
 
 def _passive_reexport_guard() -> Any:
@@ -2944,10 +3152,13 @@ class _WorkerTracer:
         self.granularity = granularity
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         self._check_resolved_type_eval: Any = None
+        self._check_type_registry: Any = None
         self._check_resolved_signature: Any = None
         self._signature_evaluation_code: CodeType | None = None
         self._guarded_signatures: dict[tuple[int, int], tuple[str, str]] = {}
         if self.capture_symbols:
+            with contextlib.suppress(Exception):
+                self._check_type_registry = _type_registry_guard()
             with contextlib.suppress(Exception):
                 self._check_resolved_type_eval = _resolved_type_eval_guard()
             with contextlib.suppress(Exception):
@@ -2966,6 +3177,8 @@ class _WorkerTracer:
             self._interpreter_prefix_specs, self._interpreter_prefix_value,
         ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
         self._reexport_specs = _reexport_plans(reflect_symbol_lines)
+        self._type_registry_specs = _type_registry_plans(reflect_symbol_lines)
+        self._type_registry_snapshots: dict[str, _TypeRegistrySnapshot] = {}
         self._verified_reexports: dict[str, tuple[dict[str, Any], str, FunctionType, CodeType]] = {}
         self._invalid_reexports: set[str] = set()
         self._dataclass_field_specs = _dataclass_field_plans(reflect_symbol_lines)
@@ -3167,6 +3380,11 @@ class _WorkerTracer:
             reexport_sites = self._reexport_specs.get(sym_key)
             if reexport_sites:
                 tainted_lines = (tainted_lines or frozenset()) | frozenset(reexport_sites)
+        for plan in self._type_registry_specs.get(rel, ()):
+            spans = (plan.declaration,) if code.co_name == "<module>" else plan.consumers
+            tainted_lines = (tainted_lines or frozenset()) | frozenset(
+                lineno for start, end in spans for lineno in range(start, end + 1)
+            )
         if (
             self._dataclass_field_specs and _CHECK_BOOT_DATACLASS_FIELD is not None
             and self.capture_symbols and self.repo_tool_id is not None
@@ -3253,6 +3471,44 @@ class _WorkerTracer:
         else:
             self._unverified_boot_fields.add(qualified)
 
+    def _observe_type_registry_line(self, code, rel, lineno) -> bool:
+        plans = self._type_registry_specs.get(rel)
+        if not plans or lineno is None:
+            return False
+        module_body = code.co_name == "<module>"
+        matched = False
+        for plan in plans:
+            spans = (plan.declaration,) if module_body else plan.consumers
+            if not any(start <= lineno <= end for start, end in spans):
+                continue
+            matched = True
+            snapshot = self._type_registry_snapshots.get(plan.witness)
+            try:
+                frame = sys._getframe(2)
+                if (
+                    frame.f_code is code and rel not in self._stale_reflect_files
+                    and self._check_type_registry is not None
+                ):
+                    declaration, _, consumer = self._check_type_registry
+                    tools = (self.tool_id, self.repo_tool_id)
+                    if module_body:
+                        if snapshot is not None and (
+                            snapshot.scope is not frame.f_globals or snapshot.code is not code
+                        ):
+                            self._type_registry_snapshots.pop(plan.witness)
+                            snapshot = None
+                        if snapshot is None:
+                            observed = declaration(frame, plan, tools)
+                            if observed is not None:
+                                self._type_registry_snapshots[plan.witness] = observed
+                        continue
+                    if snapshot is not None and consumer(frame, plan, snapshot, tools):
+                        continue
+            except Exception:
+                pass
+            self._emit_repo_code_taint(rel, f"dynamic:type_registry:{rel}::{plan.binding}")
+        return matched
+
     def _on_repo_line(self, code: Any, lineno: int | None) -> Any:
         entry = self._line_armed_codes.get(id(code))
         if entry is None:
@@ -3260,6 +3516,13 @@ class _WorkerTracer:
         _, rel, sym_key, tainted_lines = entry
         if lineno is not None and lineno not in tainted_lines:
             return sys.monitoring.DISABLE
+        if (
+            self._observe_type_registry_line(code, rel, lineno)
+            and lineno not in self._reflect_lines.get(sym_key, ())
+            and lineno not in (self._cwd_abspath_specs or {}).get(sym_key, ())
+            and lineno not in self._interpreter_prefix_specs.get(f"{rel}::{code.co_qualname}", ())
+        ):
+            return None
         if self._dataclass_field_specs:
             qualified = f"{rel}::{code.co_qualname}"
             fields = self._dataclass_field_specs.get(qualified)
@@ -3396,6 +3659,10 @@ class _WorkerTracer:
             self._verified_reexports.clear()
             self._invalid_reexports.clear()
         self._reexport_specs = reexports
+        registries = _type_registry_plans(raw)
+        if registries != self._type_registry_specs:
+            self._type_registry_snapshots.clear()
+        self._type_registry_specs = registries
         field_specs = _dataclass_field_plans(raw)
         if field_specs != self._dataclass_field_specs or new_map != self._reflect_lines:
             self._clear_boot_field_observations()
@@ -3588,6 +3855,7 @@ class _WorkerTracer:
         self._guarded_signatures.clear()
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
+        self._type_registry_snapshots.clear()
         self._clear_boot_field_observations()
         self._getattr_ctx_failed = False
 
@@ -3619,6 +3887,7 @@ class _WorkerTracer:
             return
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
+        self._type_registry_snapshots.clear()
         self._clear_boot_field_observations()
         for rel in changed_rels:
             self._import_captures.discard(rel)
@@ -4036,6 +4305,16 @@ class _WorkerTracer:
                 self._verified_reexports.clear()
         if verified_reexports:
             rec["verified_reexport_bindings"] = sorted(verified_reexports)
+        if self._type_registry_snapshots and self._check_type_registry is not None:
+            _, matches, _ = self._check_type_registry
+            registries = []
+            for witness, snapshot in self._type_registry_snapshots.items():
+                if snapshot.plan.rel not in self._stale_reflect_files:
+                    with contextlib.suppress(Exception):
+                        if matches(snapshot):
+                            registries.append(witness)
+            if registries:
+                rec["verified_type_registries"] = sorted(registries)
         if verified_fields:
             rec["verified_dataclass_field_reads"] = sorted(verified_fields)
         if cap.read_assets:
