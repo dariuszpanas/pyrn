@@ -273,9 +273,10 @@ tracing.
     resolved annotations, and records the underlying function's source dependency.
     Signatures with a custom tuple subclass for positional defaults retain the reflection taint.
 
-    Checked signature and type evaluation calls also retain the reflection taint when the
-    garbage collection callback list captured at worker startup contains a callback.
-    [GC callback issue](https://github.com/dariuszpanas/pyrn/issues/375)
+    Checked signatures, type evaluation calls, and boot-time dataclass field reads retain the
+    reflection taint when the garbage collection callback list captured at worker startup
+    contains a callback. [Signature and typing callbacks](https://github.com/dariuszpanas/pyrn/issues/375)
+    · [Dataclass callbacks](https://github.com/dariuszpanas/pyrn/issues/383)
 
 !!! note "Unreleased"
     Verify symbol tracing can accept a direct call to CPython 3.12's `typing._eval_type`

@@ -78,9 +78,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   or reviewed Trio threads stay in their observed native waits. Verify exact positional partials
   with resolved annotations when the worker has only one Python thread.
   Positional default tuples that can invoke custom callbacks retain the reflection taint.
-  Checked signature and type evaluation calls retain the taint when the worker observes
-  a registered garbage collection callback. The reflection policy starts a fresh runtime
-  cache partition so earlier cached passes are verified again.
+  Checked signatures, type evaluation calls, and boot-time dataclass field reads retain
+  the taint when the worker observes a registered garbage collection callback. The
+  reflection policy starts a fresh runtime cache partition so earlier passes are verified again.
   [Annotation checks](https://github.com/dariuszpanas/pyrn/issues/302)
   · [Signature reuse](https://github.com/dariuszpanas/pyrn/issues/317)
 - **Plugin compatibility** allows Verify cache reuse with reviewed inline-snapshot 0.37.0 in explicit

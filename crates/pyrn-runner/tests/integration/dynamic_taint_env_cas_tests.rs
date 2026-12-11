@@ -952,7 +952,7 @@ def test_intercepted():
     let mut env = clean_env();
     env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
     env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
-    let opts = UnifiedRunOptions {
+    let mut opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo,
             python_exe: python,
@@ -1020,6 +1020,51 @@ def test_intercepted():
             .iter()
             .all(|trace| { trace.verified_dataclass_field_reads.is_empty() })
     );
+
+    write_text(&opts.run.project_root.join("limits.py"), limits_source);
+    for (profile, rebind) in [("registered", ""), ("rebound", "gc.callbacks = []")] {
+        opts.run.cache_dir = Some(tmp.path().join(profile));
+        write_text(
+            &opts.run.project_root.join("conftest.py"),
+            &format!(
+                r#"import gc
+
+saved_callbacks = gc.callbacks
+
+def observe_collection(phase, info):
+    pass
+
+saved_callbacks.append(observe_collection)
+{rebind}
+try:
+    import limits
+finally:
+    gc.callbacks = saved_callbacks
+    saved_callbacks.remove(observe_collection)
+
+import registry
+"#
+            ),
+        );
+        let callback_run = execute_unified_run_with_env(&opts, Some(&env))
+            .await
+            .expect("cold run with a registered callback");
+        assert_eq!(callback_run.report.passed, 2);
+        assert!(
+            callback_run.report.traces.iter().any(|trace| {
+                trace.nodeid == "test_default.py::test_default"
+                    && trace.verified_dataclass_field_reads.is_empty()
+            }),
+            "{profile}: {:?}",
+            callback_run.report.traces
+        );
+        assert_eq!(callback_run.cache_seeded, 0, "{profile}");
+        let repeat = execute_unified_run_with_env(&opts, Some(&env))
+            .await
+            .expect("repeat run with a registered callback");
+        assert_eq!(repeat.report.passed, 2, "{profile}");
+        assert_eq!(repeat.report.tests_cached, 0, "{profile}");
+    }
 }
 
 #[tokio::test]
