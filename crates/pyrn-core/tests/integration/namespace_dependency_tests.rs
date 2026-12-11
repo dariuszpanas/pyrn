@@ -5096,6 +5096,22 @@ fn sys_modules_chained_submodules_line_offset_readers_and_unresolved_ns_comment_
             "import dis as bytecode\nfrom target import fn\nread = getattr(bytecode, 'findlinestarts')\ndef test_r():\n    assert max(line for _, line in read(fn.__code__)) == 2\n",
         ),
         (
+            "dis_dis",
+            "import dis\nfrom io import StringIO\nfrom target import fn\ndef test_r():\n    output = StringIO()\n    dis.dis(fn, file=output)\n    assert output.getvalue().split()[0] == '1'\n",
+        ),
+        (
+            "dis_disassemble_alias",
+            "from dis import disassemble as render\nfrom io import StringIO\nfrom target import fn\ndef test_r():\n    output = StringIO()\n    render(fn.__code__, file=output)\n    assert output.getvalue().split()[0] == '1'\n",
+        ),
+        (
+            "dis_disco",
+            "import dis\nfrom io import StringIO\nfrom target import fn\ndef test_r():\n    output = StringIO()\n    dis.disco(fn.__code__, file=output)\n    assert output.getvalue().split()[0] == '1'\n",
+        ),
+        (
+            "dis_distb",
+            "import dis\nfrom io import StringIO\nfrom types import SimpleNamespace\nfrom target import fn\ndef test_r():\n    frame = SimpleNamespace(f_code=fn.__code__)\n    tb = SimpleNamespace(tb_frame=frame, tb_lasti=-1, tb_next=None)\n    output = StringIO()\n    dis.distb(tb, file=output)\n    assert output.getvalue().split()[0] == '1'\n",
+        ),
+        (
             "linecache_getline",
             "from linecache import getline\nimport target\ndef test_r():\n    assert getline(target.__file__, 1)\n",
         ),
@@ -5111,7 +5127,8 @@ fn sys_modules_chained_submodules_line_offset_readers_and_unresolved_ns_comment_
         b.insert("tests/test_r.py", src.as_bytes().to_vec());
         b.insert(
             "tests/test_plain.py",
-            b"from target import fn\ndef test_p():\n    assert fn() == 1\n".to_vec(),
+            b"import dis\nfrom target import fn\ndef test_p():\n    assert fn() == 1\n    assert dis.findlabels(fn.__code__.co_code) == []\n"
+                .to_vec(),
         );
         let mut c = b.clone();
         c.insert(
@@ -5165,6 +5182,10 @@ fn sys_modules_chained_submodules_line_offset_readers_and_unresolved_ns_comment_
         assert_ne!(
             kb.cache_key, kc.cache_key,
             "comment/line-shift edit in target.py must rotate raw CAS key for {label}"
+        );
+        assert!(
+            !gb.py_files["tests/test_plain.py"].uses_source_introspection,
+            "dis.findlabels reads bytecode offsets"
         );
         let ordinary = "tests/test_plain.py::test_p";
         let kb = before.iter().find(|k| k.nodeid == ordinary).unwrap();

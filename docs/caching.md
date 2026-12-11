@@ -217,7 +217,8 @@ traces retain conservative hashing.
 Verify hashes raw source dependencies for readers of source line information. A comment-only edit
 can shift the observed lines or columns. Source readers include code objects' `co_linetable` and
 `co_lnotab` attributes and the standard-library APIs `dis.findlinestarts`, `dis.get_instructions`,
-and `dis.Bytecode`, including imported aliases.
+and `dis.Bytecode`. The same check covers formatted output from `dis.dis`, `dis.disassemble`,
+`dis.disco`, and `dis.distb`. Imports of these readers under aliases retain source dependencies.
 
 Unaudited process-spawning calls
 (`os.system`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `os.fork*`, `os.startfile`, `pty.spawn`,
