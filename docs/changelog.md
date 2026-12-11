@@ -72,6 +72,7 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   and dataclass field reads on CPython 3.12. Use resolved signature reads when stock pytest-timeout
   or reviewed Trio threads stay in their observed native waits. Verify exact positional partials
   with resolved annotations when the worker has only one Python thread.
+  Positional default tuples that can invoke custom callbacks retain the reflection taint.
   [Annotation checks](https://github.com/dariuszpanas/pyrn/issues/302)
   · [Signature reuse](https://github.com/dariuszpanas/pyrn/issues/317)
 - **Plugin compatibility** allows Verify cache reuse with reviewed inline-snapshot 0.37.0 in explicit

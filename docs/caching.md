@@ -265,6 +265,7 @@ tracing.
     A worker with a single Python thread can also verify an exact `functools.partial` on the
     reviewed CPython 3.12 path. It checks one bound immutable positional argument and
     resolved annotations, and records the underlying function's source dependency.
+    Signatures with a custom tuple subclass for positional defaults retain the reflection taint.
 
 !!! note "Unreleased"
     Verify symbol tracing can accept a direct call to CPython 3.12's `typing._eval_type`

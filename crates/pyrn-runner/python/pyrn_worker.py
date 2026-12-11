@@ -3163,6 +3163,10 @@ def _resolved_signature_guard() -> Any:
         target_is_function = type(target) is FunctionType
         if target_is_function:
             fn = target
+            positional_defaults = fn.__defaults__
+            # Inspect evaluates the truth, length and indexed values of these defaults.
+            if positional_defaults is not None and type(positional_defaults) is not type(()):
+                return None
         else:
             if (
                 check_partial is None
