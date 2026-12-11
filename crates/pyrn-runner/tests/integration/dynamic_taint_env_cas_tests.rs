@@ -7014,15 +7014,13 @@ async fn parked_pytest_timeout_preserves_signature_dependency_invalidation() {
     resolved_signature_round_trip(true).await;
 }
 
-async fn resolved_signature_round_trip(with_timeout: bool) {
-    let require_timer =
-        with_timeout && std::env::var_os("PYRN_REQUIRE_PYTEST_TIMEOUT_TESTS").is_some();
+fn reviewed_signature_python(require_timer: bool) -> Option<String> {
     let Some(python) = test_python() else {
         assert!(
             !require_timer,
             "pytest-timeout regression requires Python and pytest"
         );
-        return;
+        return None;
     };
     let capability = Command::new(&python)
         .args([
@@ -7045,8 +7043,265 @@ else:
             !require_timer,
             "expected the reviewed CPython 3.12 inspect implementation"
         );
-        return;
+        return None;
     }
+    Some(python)
+}
+
+#[tokio::test]
+async fn positional_partial_signature_invalidates_an_edited_annotation() {
+    let Some(python) = reviewed_signature_python(false) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    write_text(
+        &repo.join("pytest.ini"),
+        "[pytest]\npythonpath = .\ntestpaths = tests\n",
+    );
+    write_text(
+        &repo.join("signature_reader.py"),
+        "import inspect\n\ndef read_signature(target):\n    return inspect.signature(target, eval_str=True)\n",
+    );
+    let dependency = repo.join("annotation_dependency.py");
+    write_text(&dependency, "annotation_type = int\n");
+    write_text(
+        &repo.join("partial_route.py"),
+        r#"from functools import partial
+from annotation_dependency import annotation_type
+from signature_reader import read_signature
+
+def endpoint(first, q: str | None = None) -> annotation_type:
+    return q
+
+TARGET = partial(endpoint, "bound")
+ANNOTATION = read_signature(TARGET).return_annotation
+"#,
+    );
+    write_text(
+        &repo.join("resolved_route.py"),
+        r#"from signature_reader import read_signature
+
+def endpoint() -> int:
+    return 1
+
+ANNOTATION = read_signature(endpoint).return_annotation
+"#,
+    );
+    write_text(
+        &repo.join("tests/unit_0/test_partial.py"),
+        "from partial_route import ANNOTATION\n\ndef test_partial():\n    assert ANNOTATION is int\n",
+    );
+    write_text(
+        &repo.join("tests/unit_1/test_resolved.py"),
+        "from resolved_route import ANNOTATION\n\ndef test_resolved():\n    assert ANNOTATION is int\n",
+    );
+    write_text(
+        &repo.join("tests/unit_2/test_unsupported.py"),
+        r#"from functools import partial
+import enum
+import inspect
+
+import pytest
+
+def endpoint(first, value: int) -> int:
+    return value
+
+class PartialSubclass(partial):
+    pass
+
+class RaisingEquality(type):
+    def __eq__(self, other):
+        raise AssertionError("the verifier compared a class by equality")
+
+class BoundValue(metaclass=RaisingEquality):
+    pass
+
+class Defaults(tuple):
+    def __len__(self):
+        return super().__len__()
+
+def endpoint_with_default(first, value: int = 1) -> int:
+    return value
+
+endpoint_with_default.__defaults__ = Defaults((1,))
+
+class AnnotationString(str):
+    pass
+
+def endpoint_with_string(first, value: "int") -> int:
+    return value
+
+def endpoint_with_string_subclass(first, value: AnnotationString("int")) -> int:
+    return value
+
+explicit = partial(endpoint, "bound")
+explicit.__signature__ = inspect.Signature(return_annotation=int)
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        PartialSubclass(endpoint, "bound"),
+        partial(endpoint, []),
+        partial(endpoint, BoundValue()),
+        partial(endpoint_with_default, "bound"),
+        partial(endpoint_with_string, "bound"),
+        partial(endpoint_with_string_subclass, "bound"),
+        explicit,
+    ],
+    ids=[
+        "subclass", "mutable-argument", "custom-equality", "defaults-subclass",
+        "string-annotation", "string-subclass", "signature-hook",
+    ],
+)
+def test_unsupported(target):
+    observed = inspect.signature(target, eval_str=True)
+    assert observed.return_annotation is int
+
+def test_replaced_binding_helper(monkeypatch):
+    original = inspect._signature_get_partial
+
+    def binding(signature, value, extra_args=()):
+        return original(signature, value, extra_args)
+
+    monkeypatch.setattr(inspect, "_signature_get_partial", binding)
+    target = partial(endpoint, "bound")
+    observed = inspect.signature(target, eval_str=True)
+    assert observed.return_annotation is int
+
+def test_replaced_arguments_class(monkeypatch):
+    class ObservedArguments(inspect.BoundArguments):
+        pass
+
+    monkeypatch.setattr(inspect.Signature, "_bound_arguments_cls", ObservedArguments)
+    target = partial(endpoint, "bound")
+    observed = inspect.signature(target, eval_str=True)
+    assert observed.return_annotation is int
+
+@pytest.mark.parametrize(
+    "owner, name",
+    [(inspect._ParameterKind, "__gt__"), (enum.IntEnum, "__lt__")],
+    ids=["direct", "inherited"],
+)
+def test_replaced_kind_comparator(monkeypatch, owner, name):
+    native = getattr(int, name)
+
+    def compare(self, other):
+        return native(self, other)
+
+    monkeypatch.setattr(owner, name, compare)
+    target = partial(endpoint, "bound")
+    observed = inspect.signature(target, eval_str=True)
+    assert observed.return_annotation is int
+
+def test_substituted_annotation_eval(monkeypatch):
+    def evaluate(value, globals, locals):
+        assert value == "int"
+        return int
+
+    monkeypatch.setattr(inspect, "eval", evaluate, raising=False)
+    target = partial(endpoint_with_string, "bound")
+    observed = inspect.signature(target, eval_str=True)
+    assert observed.parameters["value"].annotation is int
+
+def test_injected_destructor(monkeypatch):
+    released = []
+
+    def cleanup(self):
+        released.append(True)
+
+    monkeypatch.setattr(inspect.BoundArguments, "__del__", cleanup, raising=False)
+    target = partial(endpoint, "bound")
+    observed = inspect.signature(target, eval_str=True)
+    assert observed.return_annotation is int
+    assert released
+"#,
+    );
+    write_text(
+        &repo.join("tests/unit_9/test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    );
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("collect signature dependencies");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert_eq!(cold.report.passed, 16, "{:?}", cold.report.results);
+    let expect_outcome = |out: &pyrn_runner::UnifiedRunOutcome, nodeid: &str, outcome| {
+        assert!(
+            out.report
+                .results
+                .iter()
+                .any(|row| row.nodeid == nodeid && row.outcome == outcome),
+            "{nodeid} expected {outcome:?}, got {:?}",
+            out.report.results
+        );
+    };
+    let partial = "tests/unit_0/test_partial.py::test_partial";
+    let resolved = "tests/unit_1/test_resolved.py::test_resolved";
+    let independent = "tests/unit_9/test_independent.py::test_independent";
+    let warm = run().await.expect("warm signature results");
+    for test in [partial, resolved, independent] {
+        expect_outcome(&warm, test, TestOutcome::Cached);
+    }
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+    for test in [
+        "test_unsupported[subclass]",
+        "test_unsupported[mutable-argument]",
+        "test_unsupported[custom-equality]",
+        "test_unsupported[defaults-subclass]",
+        "test_unsupported[string-annotation]",
+        "test_unsupported[string-subclass]",
+        "test_unsupported[signature-hook]",
+        "test_replaced_binding_helper",
+        "test_replaced_arguments_class",
+        "test_replaced_kind_comparator[direct]",
+        "test_replaced_kind_comparator[inherited]",
+        "test_substituted_annotation_eval",
+        "test_injected_destructor",
+    ] {
+        let nodeid = format!("tests/unit_2/test_unsupported.py::{test}");
+        let symbol = test.split('[').next().expect("test symbol");
+        let line_taint = format!("dynamic:reflect_line:tests/unit_2/test_unsupported.py::{symbol}");
+        expect_outcome(&warm, nodeid.as_str(), TestOutcome::Passed);
+        assert!(
+            warm.report.traces.iter().any(|trace| {
+                trace.nodeid == nodeid && trace.taint_reasons.contains(&line_taint)
+            }),
+            "expected a signature fallback for {nodeid}: {:?}",
+            warm.report.traces
+        );
+    }
+    write_text(&dependency, "annotation_type = str\n");
+    let edited = run().await.expect("run after imported annotation edit");
+    expect_outcome(&edited, partial, TestOutcome::Failed);
+    expect_outcome(&edited, independent, TestOutcome::Cached);
+}
+
+async fn resolved_signature_round_trip(with_timeout: bool) {
+    let require_timer =
+        with_timeout && std::env::var_os("PYRN_REQUIRE_PYTEST_TIMEOUT_TESTS").is_some();
+    let Some(python) = reviewed_signature_python(require_timer) else {
+        return;
+    };
     if with_timeout {
         let timer_support = Command::new(&python)
             .args([

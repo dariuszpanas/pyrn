@@ -262,6 +262,10 @@ tracing.
     again, an unobserved thread, or a changed monitoring callback retains the reflection
     taint. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
 
+    A worker with a single Python thread can also verify an exact `functools.partial` on the
+    reviewed CPython 3.12 path. It checks one bound immutable positional argument and
+    resolved annotations, and records the underlying function's source dependency.
+
 !!! note "Unreleased"
     Verify symbol tracing can accept a direct call to CPython 3.12's `typing._eval_type`
     or a verified forwarding call when the evaluator returns the original, already resolved

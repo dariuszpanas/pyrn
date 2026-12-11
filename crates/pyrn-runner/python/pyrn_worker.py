@@ -2885,6 +2885,217 @@ def _resolved_signature_guard() -> Any:
         # native lookup only when __class__ has its ordinary data descriptor.
         return native_class_lookup(cls)
 
+    def positional_partial_guard() -> Any:
+        """Verify CPython's additional branch for one bound positional argument."""
+        import itertools
+
+        if any(type(module) is not ModuleType for module in (itertools, enum, types)):
+            return None
+
+        # These helpers run before and during partial binding, even for a
+        # simple positional argument. Keep their checks off the plain-function path.
+        module_helpers = (
+            "isclass", "ismethod", "ismethoddescriptor", "isbuiltin",
+            "_signature_is_functionlike", "_signature_is_builtin", "_signature_get_partial",
+        )
+        bound_type = module_dict["BoundArguments"]
+        void = module_dict["_void"]
+        chain = vars(itertools)["chain"]
+        int_enum = enum_dict["IntEnum"]
+        type_dict = vars(type)
+        native_bases, native_mro, native_class_dict = (
+            type_dict["__bases__"], type_dict["__mro__"], type_dict["__dict__"],
+        )
+        member_type = types.MemberDescriptorType
+        non_user_callables = module_dict["_NonUserDefinedCallables"]
+        native_callable_types = (
+            type(object.__repr__), type(object().__repr__), type(vars(dict)["fromkeys"]),
+            BuiltinFunctionType,
+        )
+        if (
+            type(bound_type) is not type
+            or type(void) is not type
+            or type(int_enum) is not type(kind)
+            or type(member_type) is not type
+            or not member_type.__flags__ & (1 << 8)
+            or member_type.__module__ != "builtins" or member_type.__name__ != "member_descriptor"
+            or type(chain) is not type
+            or not chain.__flags__ & (1 << 8)
+            or chain.__module__ != "itertools" or chain.__name__ != "chain"
+            or partial.__module__ != "functools" or partial.__name__ != "partial"
+            or type(non_user_callables) is not tuple
+            or len(non_user_callables) != len(native_callable_types)
+            or any(
+                actual is not native
+                for actual, native in zip(non_user_callables, native_callable_types)
+            )
+        ):
+            return None
+
+        def native_members(cls, names):
+            namespace = native_class_dict.__get__(cls)
+            members = {name: namespace[name] for name in names}
+            if any(
+                type(member) is not member_type
+                or member.__objclass__ is not cls or member.__name__ != name
+                for name, member in members.items()
+            ):
+                raise ValueError("unrecognized member descriptor in partial binding")
+            return members
+
+        native_members(partial, ("func", "args", "keywords"))
+        signature_namespace = native_class_dict.__get__(signature_type)
+        parameter_namespace = native_class_dict.__get__(parameter_type)
+        signature_extra = {
+            name: signature_namespace[name]
+            for name in ("parameters", "bind_partial", "_bind", "replace")
+        }
+        signature_extra["_bound_arguments_cls"] = bound_type
+        parameter_extra = {name: parameter_namespace[name] for name in ("kind", "default")}
+        bound_members = native_members(bound_type, ("arguments", "_signature"))
+        bound_members["__init__"] = native_class_dict.__get__(bound_type)["__init__"]
+        helper_bindings = {name: module_dict[name] for name in module_helpers}
+        helper_specs = [
+            (fn, module_codes[name], ((),) if name == "_signature_get_partial" else None, None)
+            for name, fn in helper_bindings.items()
+        ]
+        for cls, scope, name in (
+            ("Signature", signature_extra, "parameters"),
+            ("Parameter", parameter_extra, "kind"),
+            ("Parameter", parameter_extra, "default"),
+        ):
+            getter = scope[name]
+            if type(getter) is not property:
+                return None
+            helper_specs.append((getter.fget, method_code(module_codes, cls, name), None, None))
+        helper_specs.extend(
+            (
+                signature_extra[name], method_code(module_codes, "Signature", name), None, defaults,
+            )
+            for name, defaults in (
+                ("bind_partial", None),
+                ("_bind", {"partial": False}),
+                ("replace", {"parameters": void, "return_annotation": void}),
+            )
+        )
+        bound_init_code = method_code(module_codes, "BoundArguments", "__init__")
+        helper_specs.append((bound_members["__init__"], bound_init_code, None, None))
+        if any(
+            type(fn) is not FunctionType or dump_code(fn.__code__, 2) != dump_code(expected, 2)
+            for fn, expected, _, _ in helper_specs
+        ):
+            return None
+        helper_codes = tuple(
+            (fn, fn.__code__, defaults, keywords) for fn, _, defaults, keywords in helper_specs
+        )
+        helper_bindings.update(BoundArguments=bound_type, itertools=itertools, _void=void)
+        helper_bindings["_NonUserDefinedCallables"] = non_user_callables
+
+        native_iterators = {name: builtin_dict.get(name) for name in ("iter", "next")}
+        if any(
+            type(fn) is not BuiltinFunctionType or fn.__self__ is not builtins or fn.__name__ != name
+            for name, fn in native_iterators.items()
+        ):
+            return None
+        partial_builtins = {
+            "object": object, "tuple": tuple, "TypeError": TypeError, "ValueError": ValueError,
+            "StopIteration": StopIteration, "KeyError": KeyError, **native_iterators,
+        }
+        if any(
+            type(cls) is not type or not cls.__flags__ & (1 << 8)
+            or cls.__module__ != "builtins" or cls.__name__ != name
+            for name, cls in partial_builtins.items() if name not in native_iterators
+        ):
+            return None
+        kind_lookup_hooks = ("__getattribute__", "__getattr__")
+        int_namespace = native_class_dict.__get__(int)
+        native_comparisons = {
+            name: int_namespace[name] for name in ("__eq__", "__ne__", "__lt__", "__gt__")
+        }
+        native_str = type("")
+        primitive_types = (type(None), type(False), type(0), native_str, type(b""))
+
+        def directly_inherits(cls, base):
+            bases = native_bases.__get__(cls)
+            return len(bases) == 1 and bases[0] is base
+
+        def stock_kind_comparisons():
+            # Signature.replace builds another Signature and validates the order
+            # of its retained parameters, including reflected comparisons.
+            mro = native_mro.__get__(kind)
+            for name, expected in native_comparisons.items():
+                for cls in mro:
+                    scope = native_class_dict.__get__(cls)
+                    if name in scope:
+                        if scope[name] is not expected:
+                            return False
+                        break
+                else:
+                    return False
+            return True
+
+        def unwrap_partial(target):
+            if (
+                type(target) is not partial or thread_count()
+                or any(type(module) is not ModuleType for module in (itertools, enum, types, inspect))
+            ):
+                return None
+            fn, args, keywords = target.func, target.args, target.keywords
+            if (
+                type(target.__dict__) is not dict or target.__dict__
+                or type(fn) is not FunctionType
+                or type(fn.__dict__) is not dict
+                or (fn.__defaults__ is not None and type(fn.__defaults__) is not tuple)
+                or type(args) is not tuple or len(args) != 1
+                or not any(type(args[0]) is primitive for primitive in primitive_types)
+                or type(keywords) is not dict or keywords
+            ):
+                return None
+            code = fn.__code__
+            annotations = fn.__annotations__
+            int_enum_bases = native_bases.__get__(int_enum)
+            if (
+                not code.co_argcount or code.co_kwonlyargcount
+                or code.co_flags & (4 | 8)  # CO_VARARGS | CO_VARKEYWORDS
+                or any(
+                    type(name) is not str or not name.isidentifier() or iskeyword(name)
+                    for name in code.co_varnames[:code.co_argcount]
+                )
+                or type(annotations) is not dict
+                or any(
+                    any(base is native_str for base in native_mro.__get__(type(annotation)))
+                    for annotation in dict.values(annotations)
+                )
+                or not directly_inherits(bound_type, object) or not directly_inherits(void, object)
+                or not directly_inherits(kind, int_enum) or not int_enum_bases or int_enum_bases[0] is not int
+                or not matching(native_class_dict.__get__(kind), {}, kind_lookup_hooks)
+                or not matching(native_class_dict.__get__(int_enum), {}, kind_lookup_hooks)
+                or not stock_kind_comparisons()
+                or not matching(module_dict, helper_bindings, partial_builtins)
+                or not matching(builtin_dict, partial_builtins)
+                or not matching(vars(types), {"CodeType": CodeType, "BuiltinFunctionType": BuiltinFunctionType})
+                or not matching(vars(itertools), {"chain": chain})
+                or not matching(native_class_dict.__get__(signature_type), signature_extra, ("__del__",))
+                or not matching(native_class_dict.__get__(parameter_type), parameter_extra, ("__del__",))
+                or not matching(
+                    native_class_dict.__get__(bound_type), bound_members, (*extra_methods, "__del__"),
+                )
+                or any(
+                    helper.__code__ is not code or helper.__globals__ is not module_dict
+                    or helper.__builtins__ is not builtin_dict
+                    or not matches_defaults(helper, positional, named)
+                    for helper, code, positional, named in helper_codes
+                )
+            ):
+                return None
+            return fn
+
+        return unwrap_partial
+
+    check_partial = None
+    with contextlib.suppress(AttributeError, KeyError, StopIteration, TypeError, ValueError):
+        check_partial = positional_partial_guard()
+
     def operand(frame: Any, line: int) -> Any:
         code = frame.f_code
         if frame.f_lasti < 0 or code.co_code[frame.f_lasti] != load_global:
@@ -2948,11 +3159,25 @@ def _resolved_signature_guard() -> Any:
         frame: Any, line: int, tool_ids: tuple[int | None, int | None], active_item: Any,
         collecting: bool,
     ) -> tuple[CodeType, Any] | None:
-        fn = operand(frame, line)
-        if type(fn) is not FunctionType:
-            return None
+        target = operand(frame, line)
+        target_is_function = type(target) is FunctionType
+        if target_is_function:
+            fn = target
+        else:
+            if (
+                check_partial is None
+                or sys_bindings["gettrace"]() is not None
+                or sys_bindings["getprofile"]() is not None
+                or any(get_tool(index) is not None for index in range(6) if index not in tool_ids)
+            ):
+                return None
+            fn = check_partial(target)
+            if fn is None:
+                return None
         still_parked = None
         if thread_count():
+            if not target_is_function:
+                return None
             if collecting and trio_guard is not None:
                 still_parked = trio_guard[1]()
             elif active_item is not None and timeout_guard is not None:
