@@ -76,6 +76,9 @@ pub struct PyrnConfig {
     /// are pure and deterministic under `collection_empty_cache` (default empty -> fail closed).
     #[serde(default)]
     pub pure_collection_hooks: Vec<String>,
+    /// Exact Git-ignored text outputs whose contents affect only tests with traced reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_cache_output_paths: Vec<String>,
     /// Pytest markers whose test files route to the dedicated `serial_external` worker lane
     /// (unless excluded via `-m "not <marker>"`).
     #[serde(default)]
@@ -178,6 +181,7 @@ impl Default for PyrnConfig {
             config_errors: Vec::new(),
             pure_autouse_guards: Vec::new(),
             pure_collection_hooks: Vec::new(),
+            verify_cache_output_paths: Vec::new(),
             serial_markers: Vec::new(),
             tainted_markers: Vec::new(),
             tainted_fixtures: vec!["live_server".to_string()],
@@ -223,6 +227,8 @@ struct PyrnTomlFile {
     #[serde(default)]
     pure_collection_hooks: Option<Vec<String>>,
     #[serde(default)]
+    verify_cache_output_paths: Option<Vec<String>>,
+    #[serde(default)]
     serial_markers: Option<Vec<String>>,
     #[serde(default)]
     tainted_markers: Option<Vec<String>>,
@@ -265,6 +271,8 @@ struct PyrnRunnerSection {
     pure_autouse_guards: Option<Vec<String>>,
     #[serde(default)]
     pure_collection_hooks: Option<Vec<String>>,
+    #[serde(default)]
+    verify_cache_output_paths: Option<Vec<String>>,
     #[serde(default)]
     serial_markers: Option<Vec<String>>,
     #[serde(default)]
@@ -912,6 +920,9 @@ impl PyrnConfig {
         if let Some(v) = parsed.pure_collection_hooks {
             self.pure_collection_hooks = normalize_pure_collection_hooks(v);
         }
+        if let Some(v) = parsed.verify_cache_output_paths {
+            self.verify_cache_output_paths = v;
+        }
         if let Some(v) = parsed.serial_markers {
             self.serial_markers = v;
         }
@@ -963,6 +974,9 @@ impl PyrnConfig {
             }
             if let Some(v) = runner.pure_collection_hooks {
                 self.pure_collection_hooks = normalize_pure_collection_hooks(v);
+            }
+            if let Some(v) = runner.verify_cache_output_paths {
+                self.verify_cache_output_paths = v;
             }
             if let Some(v) = runner.serial_markers {
                 self.serial_markers = v;

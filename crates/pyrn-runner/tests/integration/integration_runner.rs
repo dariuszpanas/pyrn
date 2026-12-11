@@ -8,8 +8,9 @@
 //! - `pyrn doctor` (`collect_doctor_report`)
 
 use pyrn_runner::{
-    ConfidenceTier, ExecVerdict, RunConfig, SlotRole, TestOutcome, UnifiedRunOptions,
-    collect_doctor_report, execute_cold_run, execute_unified_run, execute_unified_run_with_env,
+    ConfidenceTier, ENV_REMOVE_SENTINEL, ExecVerdict, RunConfig, SlotRole, TestOutcome,
+    UnifiedRunOptions, collect_doctor_report, execute_cold_run, execute_unified_run,
+    execute_unified_run_with_env,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -3714,6 +3715,146 @@ while queue:
     );
 
     (venv_py_str, venv_site)
+}
+
+#[tokio::test]
+async fn verify_result_cache_scopes_declared_ignored_output_bytes() {
+    let Some(base_python) = find_test_python() else {
+        return;
+    };
+    if !std::process::Command::new(&base_python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temp project");
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let (python, site) = create_offline_child_venv(&base_python, &tmp.path().join("venv"));
+    fs::write(site.join("editable.pth"), format!("{}\n", repo.display())).unwrap();
+    fs::write(repo.join(".gitignore"), "generated.txt\n").unwrap();
+    fs::write(
+        repo.join(".pyrn.toml"),
+        "[runner]\nverify_cache_output_paths = [\"generated.txt\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_reader.py"),
+        r#"
+from pathlib import Path
+
+def test_reader():
+    try:
+        value = Path('generated.txt').read_text(encoding='utf-8')
+    except FileNotFoundError:
+        value = 'expected'
+    assert value == 'expected'
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    let env = BTreeMap::from([
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+        ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
+        ("PYTHONPATH".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTEST_ADDOPTS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+    ]);
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(tmp.path().join("cas")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let expect_outcome = |out: &pyrn_runner::UnifiedRunOutcome, nodeid, outcome| {
+        assert!(
+            out.report
+                .results
+                .iter()
+                .any(|row| row.nodeid == nodeid && row.outcome == outcome),
+            "{nodeid} expected {outcome:?}, got {:?}",
+            out.report.results
+        );
+    };
+    let reader = "test_reader.py::test_reader";
+    let independent = "test_independent.py::test_independent";
+    let output = repo.join("generated.txt");
+    let absent = run().await.expect("run before creating output");
+    assert_eq!(absent.report.exit_code, 0);
+
+    fs::write(&output, "expected").unwrap();
+    let created = run().await.expect("run after creating output");
+    assert_ne!(absent.env_fingerprint, created.env_fingerprint);
+    assert_eq!(created.report.tests_cached, 0);
+    let warm = run().await.expect("warm scoped run");
+    expect_outcome(&warm, independent, TestOutcome::Cached);
+    expect_outcome(&warm, reader, TestOutcome::Passed);
+
+    fs::write(&output, "changed and longer").unwrap();
+    let edited = run().await.expect("run after editing output");
+    assert_eq!(warm.env_fingerprint, edited.env_fingerprint);
+    expect_outcome(&edited, independent, TestOutcome::Cached);
+    expect_outcome(&edited, reader, TestOutcome::Failed);
+
+    fs::remove_file(&output).unwrap();
+    let deleted = run().await.expect("run after deleting output");
+    assert_eq!(absent.env_fingerprint, deleted.env_fingerprint);
+    expect_outcome(&deleted, reader, TestOutcome::Passed);
+
+    fs::write(&output, "expected").unwrap();
+    fs::write(
+        repo.join("sitecustomize.py"),
+        "from pathlib import Path\nvalue = Path(__file__).with_name('generated.txt').read_bytes()\n",
+    )
+    .unwrap();
+    let opaque = run().await.expect("run with startup code");
+    assert_eq!(opaque.report.exit_code, 0);
+    let opaque_warm = run().await.expect("warm run with startup code");
+    expect_outcome(&opaque_warm, independent, TestOutcome::Cached);
+    fs::write(&output, "changed and longer").unwrap();
+    let opaque_edited = run().await.expect("run after opaque startup input changed");
+    assert_ne!(opaque_warm.env_fingerprint, opaque_edited.env_fingerprint);
+    expect_outcome(&opaque_edited, independent, TestOutcome::Passed);
+    expect_outcome(&opaque_edited, reader, TestOutcome::Failed);
+
+    fs::remove_file(repo.join("sitecustomize.py")).unwrap();
+    fs::write(repo.join(".pyrn.toml"), "").unwrap();
+    fs::write(&output, "expected").unwrap();
+    let default = run().await.expect("run without the opt-in");
+    assert_eq!(default.report.exit_code, 0);
+    let default_warm = run().await.expect("warm run without the opt-in");
+    expect_outcome(&default_warm, independent, TestOutcome::Cached);
+    fs::write(&output, "changed and longer").unwrap();
+    let default_edited = run().await.expect("edit output without the opt-in");
+    assert_ne!(default_warm.env_fingerprint, default_edited.env_fingerprint);
+    expect_outcome(&default_edited, independent, TestOutcome::Passed);
+    expect_outcome(&default_edited, reader, TestOutcome::Failed);
 }
 
 #[tokio::test]

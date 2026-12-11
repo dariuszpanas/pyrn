@@ -7,6 +7,12 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Added
+
+- **Verify cache outputs** can preserve independent results when the bytes of a declared
+  Git-ignored text output change. The setting is opt-in and applies to cold Verify result caching.
+  [Generated asset investigation](https://github.com/dariuszpanas/pyrn/issues/344)
+
 ### Changed
 
 - **Verify CAS** does less work when loading and storing dependency traces.
