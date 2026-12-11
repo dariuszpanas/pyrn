@@ -14,8 +14,8 @@ use crate::protocol::ResourceLane;
 use anyhow::{Context, Result, bail};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::tree::normalize_rel_path;
-use ruff_python_ast::Expr;
 use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{Expr, Stmt};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -465,6 +465,42 @@ impl<'ast> Visitor<'ast> for ParametrizationScopes {
         }
         visitor::walk_expr(self, expr);
     }
+}
+
+#[derive(Default)]
+struct AsyncFunctionFinder {
+    found: bool,
+}
+
+impl<'a> Visitor<'a> for AsyncFunctionFinder {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.found {
+            return;
+        }
+        if matches!(stmt, Stmt::FunctionDef(definition) if definition.is_async) {
+            self.found = true;
+        } else {
+            visitor::walk_stmt(self, stmt);
+        }
+    }
+}
+
+fn mentions_async_function(content: &str) -> bool {
+    // Preserve the existing conservative signal for ordinary spelling. Parse the less common
+    // token layouts, including tabs and explicit line continuations, using Python's grammar.
+    if content.contains("async def ") {
+        return true;
+    }
+    if !identifier_in_source(content, "async") {
+        return false;
+    }
+    let Ok(parsed) = ruff_python_parser::parse_module(content) else {
+        // Unsupported syntax cannot prove that a potential async definition is absent.
+        return true;
+    };
+    let mut finder = AsyncFunctionFinder::default();
+    finder.visit_body(&parsed.syntax().body);
+    finder.found
 }
 
 fn detect_file_hints(content: &str) -> FileHints {
@@ -25420,17 +25456,9 @@ fn discover_test_files_inner(
         let inline_module_fixture = is_py
             && (contains_module_or_package_fixture(&content)
                 || inline_fixture_scopes.has_module_or_dynamic);
-        let asyncio_stateful_loop = is_py
-            && (effective.asyncio_stateful_loop_scope
-                || conftest_scope.is_some_and(|s| s.has_pytest_asyncio_plugin))
-            && (content.contains("async def ")
-                || content.contains("mark.asyncio")
-                || content.contains("pytest_asyncio"));
-        let anyio_stateful_loop = is_py
-            && conftest_scope.is_some_and(|s| s.has_anyio_plugin)
-            && (content.contains("async def ")
-                || content.contains("mark.anyio")
-                || content.contains("anyio_backend"));
+        let has_asyncio_loop = effective.asyncio_stateful_loop_scope
+            || conftest_scope.is_some_and(|s| s.has_pytest_asyncio_plugin);
+        let has_anyio_loop = conftest_scope.is_some_and(|s| s.has_anyio_plugin);
         let has_module_fixture = inline_module_fixture
             || uses_conftest_module
             || uses_conftest_package
@@ -25439,9 +25467,16 @@ fn discover_test_files_inner(
             || direct_mod
             || direct_pkg
             || extracted_fixtures.has_dynamic_request
-            || asyncio_stateful_loop
-            || anyio_stateful_loop
-            || file_hints.has_shared_parametrization_scope;
+            || file_hints.has_shared_parametrization_scope
+            || (is_py
+                && has_asyncio_loop
+                && (content.contains("mark.asyncio") || content.contains("pytest_asyncio")))
+            || (is_py
+                && has_anyio_loop
+                && (content.contains("mark.anyio") || content.contains("anyio_backend")))
+            || (is_py
+                && (has_asyncio_loop || has_anyio_loop)
+                && mentions_async_function(&content));
         if uses_conftest_package || direct_pkg || !package_fixture_roots.is_empty() {
             file_hints.has_strict_module_hook = true;
         }
@@ -29209,11 +29244,24 @@ mod tests {
         let sync_32: String = (0..32)
             .map(|i| format!("def test_sync_{i:02}():\n    assert {i} >= 0\n"))
             .collect();
-        fs::write(root.join("tests/test_sync.py"), &sync_32).unwrap();
+        fs::write(
+            root.join("tests/test_sync.py"),
+            format!("# async notes\n{sync_32}"),
+        )
+        .unwrap();
         let async_32: String = (0..32)
             .map(|i| format!("async def test_async_{i:02}():\n    assert {i} >= 0\n"))
             .collect();
         fs::write(root.join("tests/test_async.py"), &async_32).unwrap();
+        let async_header_variants = [
+            ("spaces", "async  def "),
+            ("tabs", "async\tdef\t"),
+            ("continued", concat!("async ", "\\", "\n", "def ")),
+        ];
+        for (variant, header) in async_header_variants {
+            let content = async_32.replace("async def ", header);
+            fs::write(root.join(format!("tests/test_async_{variant}.py")), content).unwrap();
+        }
         let anyio_32: String = "import pytest\n".to_owned()
             + &(0..32)
                 .map(|i| {
@@ -29280,6 +29328,12 @@ mod tests {
             find("tests/test_async.py").has_module_fixture,
             "async test file must pin when pytest_asyncio is active"
         );
+        for (variant, _) in async_header_variants {
+            assert!(
+                find(&format!("tests/test_async_{variant}.py")).has_module_fixture,
+                "async declarations using {variant} must keep shared fixture affinity"
+            );
+        }
         assert!(
             find("tests/test_anyio.py").has_module_fixture,
             "@pytest.mark.anyio test file must pin when anyio plugin is active"
