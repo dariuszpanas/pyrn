@@ -3782,7 +3782,7 @@ def _boot_dataclass_field_guard() -> Any:
         return receiver, locals_names[field[1]], locals_names[store[1]]
 
     def check(frame: Any, line: int) -> bool:
-        if thread_count():
+        if thread_count() or not _observed_gc_callbacks_empty():
             return False
         operands = checked_names(frame, line)
         if operands is None:
