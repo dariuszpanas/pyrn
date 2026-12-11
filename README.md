@@ -36,7 +36,7 @@ and symbol tracing disabled. Pytest-xdist took 27.6 s, with identical outcomes a
 ## Documentation
 
 - [Get started](https://dariuszpanas.github.io/pyrn/getting-started.html) — install via standalone script, PyPI (`uvx`/`pip`), or Cargo, then run `pyrn doctor`, `pyrn plan`, and a warm daemon.
-- [GitHub Actions](https://dariuszpanas.github.io/pyrn/github-actions.html) — drop-in composite action (`uses: dariuszpanas/pyrn@v0.5.0`) with SHA-256 verified native binaries, `$GITHUB_OUTPUT` metrics, and step summaries.
+- [GitHub Actions](https://dariuszpanas.github.io/pyrn/github-actions.html) — drop-in composite action with SHA-256 verified native binaries, `$GITHUB_OUTPUT` metrics, and step summaries.
 - [Assess and adopt in CI](https://dariuszpanas.github.io/pyrn/ci-adoption.html) — move from `pytest-xdist` / C-trace coverage to a staged `pyrn` rollout.
 - [Recipes](https://dariuszpanas.github.io/pyrn/recipes.html) — copy-paste workflows for warm local loops, Django + SQLite, GitHub Actions, container pods, and `--cov-sysmon`.
 - [Command reference](https://dariuszpanas.github.io/pyrn/commands.html) — complete flags, defaults, and exit codes for every subcommand.
@@ -121,11 +121,12 @@ pyrn completion bash
 
 ### GitHub Actions
 
-Drop `pyrn` directly into any CI workflow with verified standalone release binaries and rich step summaries:
+Set `version: "0.5.0"` when using the `v0.5.0` action. That tag defaults to the 0.4.0 binary.
 
 ```yaml
 - uses: dariuszpanas/pyrn@v0.5.0
   with:
+    version: "0.5.0"
     command: run
     workers: "4"
     role: verify

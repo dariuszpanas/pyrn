@@ -280,9 +280,9 @@ inputs:
     required: false
     default: ""
   version:
-    description: Release version of pyrn to install and verify (e.g. 0.4.0)
+    description: Release version to install and verify. Defaults to the version in this action's checkout.
     required: false
-    default: "0.4.0"
+    default: ""
   step-summary:
     description: Append a structured Markdown summary table to GITHUB_STEP_SUMMARY (true/false)
     required: false
@@ -329,10 +329,11 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Display pyrn banner
+    - name: Resolve pyrn version and display banner
       id: banner
       shell: bash
       env:
+        PYRN_ACTION_PATH: ${{ github.action_path }}
         PYRN_INPUT_COMMAND: ${{ inputs.command }}
         PYRN_INPUT_VERSION: ${{ inputs.version }}
         PYRN_INPUT_WORKERS: ${{ inputs.workers }}
@@ -341,6 +342,25 @@ runs:
       run: |
         set -euo pipefail
         unset GITHUB_TOKEN GH_TOKEN
+        VERSION="$PYRN_INPUT_VERSION"
+        if [[ -z "$VERSION" ]]; then
+          MANIFEST="$PYRN_ACTION_PATH/pyproject.toml"
+          if [[ ! -r "$MANIFEST" ]]; then
+            printf '::error title=pyrn action::Cannot read the action package manifest. Set the version input explicitly.\n' >&2
+            exit 2
+          fi
+          VERSION="$(awk -F '"' '
+            /^[[:space:]]*\[/ { project = ($0 ~ /^[[:space:]]*\[project\][[:space:]]*($|#)/) }
+            project && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"/ { print $2; exit }
+          ' "$MANIFEST")"
+        fi
+        VER="${VERSION#v}"
+        if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$ ]]; then
+          printf '::error title=pyrn action::Expected a release version such as 1.2.3. Check the version input or the action package manifest.\n' >&2
+          exit 2
+        fi
+        printf 'version=%s\n' "$VER" >> "$GITHUB_OUTPUT"
+
         if [[ -z "${NO_COLOR:-}" && "${PYRN_INPUT_PLAIN:-false}" != "true" ]]; then
           A=$'\033[38;2;230;81;0m'
           G=$'\033[38;2;255;167;38m'
@@ -356,23 +376,19 @@ runs:
         printf '  %s    %s\n' "${G}  ██████╔╝ ╚████╔╝ ██████╔╝██╔██╗ ██║${R}" "${G}Rust TIA · BLAKE3 CAS · Isolated Workers${R}"
         printf '  %s    %s\n' "${G}  ██╔═══╝   ╚██╔╝  ██╔══██╗██║╚██╗██║${R}" "${L}----------------------------------------${R}"
         printf '  %s    %s\n' "${A}  ██║        ██║   ██║  ██║██║ ╚████║${R}" "${G}>${R} ${D}command: ${R} ${B}${PYRN_INPUT_COMMAND}${R}  ${D}(role=${PYRN_INPUT_ROLE}, workers=${PYRN_INPUT_WORKERS})${R}"
-        printf '  %s    %s\n' "${A}  ╚═╝        ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═══╝${R}" "${G}>${R} ${D}version: ${R} ${B}v${PYRN_INPUT_VERSION#v}${R}  ${D}https://dariuszpanas.github.io/pyrn/${R}"
+        printf '  %s    %s\n' "${A}  ╚═╝        ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═══╝${R}" "${G}>${R} ${D}version: ${R} ${B}v${VER}${R}  ${D}https://dariuszpanas.github.io/pyrn/${R}"
         printf '\n'
 
     - name: Install and verify native pyrn binary
       id: setup
       shell: bash
       env:
-        PYRN_INPUT_VERSION: ${{ inputs.version }}
+        PYRN_VERSION: ${{ steps.banner.outputs.version }}
       run: |
         set -euo pipefail
         unset GITHUB_TOKEN GH_TOKEN
 
-        VER="${PYRN_INPUT_VERSION#v}"
-        if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$ ]]; then
-          printf '::error title=pyrn action::Invalid version format: %s\n' "$PYRN_INPUT_VERSION" >&2
-          exit 2
-        fi
+        VER="$PYRN_VERSION"
         TAG="v${VER}"
 
         case "${RUNNER_OS:-Linux}:${RUNNER_ARCH:-X64}" in

@@ -42,6 +42,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Default the GitHub Action to the binary version recorded in the action's checkout.
+  [Issue #341](https://github.com/dariuszpanas/pyrn/issues/341)
 - Preserve package initializer setup and teardown across test files. Reuse passing results
   only for the same selection and dependencies. [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
 - Rebind root `conftest.py` fixtures on new directory collectors in pytest 9.1 while preserving
