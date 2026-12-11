@@ -377,11 +377,13 @@ computes fresh results for the new schedule.
 
 When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v2` covering the resolved interpreter binary, stdlib, `site-packages` code/extensions/metadata and non-`.py` package data files up to `4 MiB`, `[pytest11]` entry points, user-site, `.pth`/editable targets and their non-`.py` package data files up to `4 MiB` including `<venv>/src/`, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active or authoritative `--base` pytest config files including `-c` / `-o pythonpath=...` from sanitized `PYTEST_ADDOPTS`, sanitized `PYTEST_ADDOPTS` tokens, and extra pytest arguments) and folds it with `env_fingerprint`, authoritative `--base` configuration digests (`pyrn.auth-root-cfg.v1`), `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v5`):
 
-- **Python startup customizations** can read project inputs before tracing starts. When the
+- **Python startup imports** can read project inputs before tracing starts. When the
   interpreter can load `sitecustomize` or `usercustomize`, pyrn includes all indexed project
   files in the runtime fingerprint. Changing one of those files invalidates cached results
   even if the tests never read it directly. Search-path archives and executable editable
   finders are treated conservatively because they can also expose a startup customization.
+  The same fingerprint includes indexed files when an explicit Python search path
+  can provide pytest before tracing.
   Checkout files opened by external plugins during pytest startup are dependencies of every
   test on the worker, since they can affect the state shared by those tests.
   If startup tried to read an absent optional file, pyrn checks that the file is still absent
