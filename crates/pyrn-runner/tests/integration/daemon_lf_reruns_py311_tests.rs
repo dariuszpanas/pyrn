@@ -193,26 +193,30 @@ async fn warm_daemon_module_sharding_uses_request_environment() {
         )
         .unwrap();
         run.targets = vec![module.to_owned(), "tests/test_independent.py".to_owned()];
-        let opts = UnifiedRunOptions {
+        run.env_overrides.insert(OPT_IN.to_owned(), "1".to_owned());
+        let mut opts = UnifiedRunOptions {
             run,
             daemon: true,
             cache: true,
             ..UnifiedRunOptions::default()
         };
-        let mut env_override = BTreeMap::from([(OPT_IN.to_owned(), "1".to_owned())]);
-        let cold = execute_unified_run_with_env(&opts, Some(&env_override))
+        let cold = execute_unified_run(&opts)
             .await
             .expect("seed the cache under an unchanged sharding setting");
-        let warm = execute_unified_run_with_env(&opts, Some(&env_override))
+        let warm = execute_unified_run(&opts)
             .await
             .expect("warm repeat under the same sharding setting");
-        env_override.insert(OPT_IN.to_owned(), "0".to_owned());
-        let unsharded = execute_unified_run_with_env(&opts, Some(&env_override))
+        opts.run
+            .env_overrides
+            .insert(OPT_IN.to_owned(), "0".to_owned());
+        let unsharded = execute_unified_run(&opts)
             .await
             .expect("run with sharding disabled");
-        env_override.insert(OPT_IN.to_owned(), "true".to_owned());
+        opts.run
+            .env_overrides
+            .insert(OPT_IN.to_owned(), "true".to_owned());
         fs::write(&dependency, "VALUE = 11\n").unwrap();
-        let changed = execute_unified_run_with_env(&opts, Some(&env_override))
+        let changed = execute_unified_run(&opts)
             .await
             .expect("edit a dependency under the same sharding setting");
         Some((cold, warm, unsharded, changed))
