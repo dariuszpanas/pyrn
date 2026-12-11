@@ -19,6 +19,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- **Windows uv self-update** keeps the installed executable in place when `uv` is missing
+  from PATH and reports the saved executable path if a rollback fails.
+  [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)
+
 - **Python startup inputs** invalidate Verify cache results when an indexed file could affect
   `sitecustomize` or `usercustomize` before tracing begins.
   The same check protects pytest imports from explicit Python search paths.
