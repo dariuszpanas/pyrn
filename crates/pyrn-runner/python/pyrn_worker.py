@@ -29,6 +29,7 @@ Key capabilities:
 from __future__ import annotations
 
 import contextlib
+import gc as _gc
 import io
 import json
 import os
@@ -38,6 +39,15 @@ import time
 from collections import namedtuple
 from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType, MemberDescriptorType, MethodType, ModuleType
+
+
+# CPython keeps this list in interpreter state. Reassigning the gc module's
+# attribute after bootstrap does not replace the list used for collection.
+_BOOT_GC_CALLBACKS = vars(_gc).get("callbacks") if type(_gc) is ModuleType else None
+
+
+def _observed_gc_callbacks_empty() -> bool:
+    return type(_BOOT_GC_CALLBACKS) is list and not _BOOT_GC_CALLBACKS
 
 
 # Built-in pytest-django / pytest autouse guards that are strict no-ops for pure tests in modules
@@ -2199,6 +2209,8 @@ def _resolved_type_eval_guard() -> Any:
     ) -> bool:
         nonlocal pending
         previous, pending = pending, None
+        if not _observed_gc_callbacks_empty():
+            return False
         caller = frame.f_code
         offset = frame.f_lasti
         frame_id = id(frame)
@@ -3159,6 +3171,8 @@ def _resolved_signature_guard() -> Any:
         frame: Any, line: int, tool_ids: tuple[int | None, int | None], active_item: Any,
         collecting: bool,
     ) -> tuple[CodeType, Any] | None:
+        if not _observed_gc_callbacks_empty():
+            return None
         target = operand(frame, line)
         target_is_function = type(target) is FunctionType
         if target_is_function:

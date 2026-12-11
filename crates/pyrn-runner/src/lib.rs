@@ -3461,6 +3461,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.pytest-collection-assets.v1");
     // Old traces may omit checkout inputs read while importing pytest dependencies.
     write_lp(&mut h, b"pyrn.pytest-early-assets.v1");
+    // Older rows can predate the custom-default and GC callback reflection safeguards.
+    write_lp(&mut h, b"pyrn.reflection-callback-guards.v1");
     write_lp(&mut h, interp_fp.fingerprint.as_bytes());
     match config_file_hash.as_deref() {
         Some(ch) => {
