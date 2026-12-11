@@ -989,11 +989,27 @@ fn detects_worker_tail_skew_and_names_unsharded_reason() {
         hints[0].summary
     );
     assert!(
-        hints[0].cause.contains("module-scoped fixture"),
+        hints[0]
+            .cause
+            .contains("Shared test state or unverified fixture scope"),
         "{}",
         hints[0].cause
     );
-    assert!(hints[0].suggestion.contains("Split `tests/test_heavy.py`"));
+    assert!(
+        hints[0]
+            .suggestion
+            .contains("Split independent tests out of `tests/test_heavy.py`")
+    );
+    assert!(
+        hints[0]
+            .suggestion
+            .contains("review fixture, parametrization, and event loop scopes")
+    );
+    assert!(
+        hints[0]
+            .suggestion
+            .contains("`PYRN_SHARD_MODULE_FIXTURES=1` for the suite")
+    );
 
     // Stateful class reason.
     rep.schedule_diagnostics
