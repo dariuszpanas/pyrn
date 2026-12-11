@@ -95,7 +95,7 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - **Python type introspection** can keep Verify cache reuse for resolved annotations, type registries,
   and dataclass field reads on CPython 3.12. Use resolved signature reads when stock pytest-timeout
   or reviewed Trio threads stay in their observed native waits. Verify exact positional partials
-  with resolved annotations when the worker has only one Python thread.
+  with resolved annotations in a single-threaded worker or during collection with observed Trio waits.
   Positional default tuples that can invoke custom callbacks retain the reflection taint.
   Checked signatures, type evaluation calls, and boot-time dataclass field reads retain
   the taint when the worker observes a registered garbage collection callback. The
