@@ -105,6 +105,25 @@ jobs:
         uses: dariuszpanas/yaga@213c7dcc9a81cc6e5a702f2a0614ad81be661687 # v0.7.2
         with:
           check: policy
+      - name: Prepare the pinned actionlint image
+        env:
+          # Match the workflow-lint image in the pinned YAGA v0.7.2 runtime below.
+          ACTIONLINT_IMAGE: rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        run: |
+          if docker image inspect "$ACTIONLINT_IMAGE" >/dev/null 2>&1; then
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if timeout --kill-after=10s 90s docker image pull "$ACTIONLINT_IMAGE" &&
+                docker image inspect "$ACTIONLINT_IMAGE" >/dev/null; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 5))"
+            fi
+          done
+          echo "::error::Could not prepare the pinned actionlint image after three attempts."
+          exit 1
       - name: Run aggregate repository checks
         uses: dariuszpanas/yaga@213c7dcc9a81cc6e5a702f2a0614ad81be661687 # v0.7.2
         with:
