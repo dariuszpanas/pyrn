@@ -3365,6 +3365,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.interpreter-location.v1");
     // Old traces may omit checkout reads from external pytest plugins during boot.
     write_lp(&mut h, b"pyrn.pytest-boot-assets.v1");
+    // Old traces may also omit checkout inputs retained by collection hooks.
+    write_lp(&mut h, b"pyrn.pytest-collection-assets.v1");
     write_lp(&mut h, interp_fp.fingerprint.as_bytes());
     match config_file_hash.as_deref() {
         Some(ch) => {

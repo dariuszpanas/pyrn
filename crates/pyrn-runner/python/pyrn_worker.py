@@ -784,6 +784,7 @@ class _ImportCaptures:
 
 
 _ACTIVE_TRACER: _WorkerTracer | None = None
+_COLLECTION_ASSET_OBSERVER: _WorkerTracer | None = None
 _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
 _ORIG_ENVIRON_GETITEM: Any = None
@@ -1074,8 +1075,11 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     if event in ("sys.monitoring.register_callback", "sys.setprofile", "sys.settrace"):
         _SIGNATURE_MONITOR_EPOCH += 1
     tracer = _ACTIVE_TRACER
-    if tracer is None:
-        return
+    observe_collection_only = tracer is None
+    if observe_collection_only:
+        tracer = _COLLECTION_ASSET_OBSERVER
+        if tracer is None or event != "open":
+            return
     if event == "exec" and getattr(tracer, "_guarded_signatures", None):
         tracer.record_guarded_signature_evaluation()
     if event in ("code.__new__", "function.__new__") and tracer._type_registry_snapshots:
@@ -1099,8 +1103,10 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         tracer.invalidate_reexport_code(args[0])
     if event not in _AUDIT_EVENTS:
         return
-    cap = tracer.active
+    cap = None if observe_collection_only else tracer.active
     col_cap = tracer.collect_cap if cap is None else None
+    if observe_collection_only:
+        col_cap = tracer._retained_collection_cap
     if cap is None and col_cap is None:
         return
 
@@ -1171,14 +1177,24 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         tracer._caller_filename_cache,
                     )
                     if caller_rel is not None:
+                        if observe_collection_only:
+                            return
                         col_cap.read_assets.add(rel)
                         tracer.record_import_asset(caller_rel, rel)
                         if is_symlink:
                             col_cap.taint_reasons.add("dynamic:symlink_read")
                             tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
-                    elif col_cap is tracer._boot_collect_cap:
-                        # An external plugin can read checkout data during pytest startup.
-                        # Boot capture propagates the dependency to every test on this worker.
+                    elif col_cap is tracer._boot_collect_cap or (
+                        (observe_collection_only or col_cap is tracer._unit_collect_cap)
+                        and _custom_collection_hook_active(tracer)
+                    ):
+                        # External pytest hooks can read checkout data without a checkout caller.
+                        # A hook can retain state after the current work unit completes.
+                        retained = (
+                            tracer._retained_collection_cap
+                            if col_cap is not tracer._boot_collect_cap
+                            else col_cap
+                        )
                         # Site packages in an in-checkout venv belong to the environment.
                         asset_path = os.path.normpath(os.path.join(tracer.real_root_str, rel))
                         if not is_symlink and any(
@@ -1186,19 +1202,28 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         ):
                             return
                         flags = args[2] if len(args) > 2 else None
+                        if (
+                            retained is tracer._retained_collection_cap
+                            and type(flags) is int
+                            and flags & (os.O_WRONLY | os.O_RDWR) == os.O_WRONLY
+                        ):
+                            return
                         # A relative os.open can use dir_fd, which the audit event omits.
                         known_base = isinstance(mode_arg, str) or os.path.isabs(path_arg)
                         if (
-                            not is_symlink
+                            col_cap is tracer._boot_collect_cap
+                            and not is_symlink
                             and known_base
                             and _is_confirmed_absent_boot_read(path_arg, flags)
                         ):
                             tracer._boot_absent_assets.add(rel)
                             return
-                        col_cap.read_assets.add(rel)
+                        retained.read_assets.add(rel)
                         if is_symlink:
-                            col_cap.taint_reasons.add("dynamic:symlink_read")
-                elif not _is_benign_external_path(
+                            retained.taint_reasons.add("dynamic:symlink_read")
+                        if retained is tracer._retained_collection_cap and not known_base:
+                            retained.taint_reasons.add("dynamic:external_file_read")
+                elif not observe_collection_only and not _is_benign_external_path(
                     path_arg,
                     tracer.root_str,
                     tracer.root_lower,
@@ -3513,10 +3538,16 @@ class _WorkerTracer:
         raw_root: Path | None = None,
         reflect_symbol_lines: dict[str, Any] | None = None,
         boot_site_dirs: tuple[str, ...] = (),
+        trusted_pytest_dir: str = "",
     ) -> None:
         from _pytest.nodes import Node
+        from pluggy import HookImpl, PluginManager
 
         self._item_dict = vars(Node).get("__dict__")
+        dispatch = PluginManager._hookexec
+        self._collection_dispatch_code = dispatch.__code__ if type(dispatch) is FunctionType else None
+        self._collection_hook_impl = HookImpl
+        self._trusted_pytest_dir = trusted_pytest_dir
         self.root = root.resolve()
         root_s = str(self.root)
         if not root_s.endswith(os.sep):
@@ -3565,6 +3596,7 @@ class _WorkerTracer:
         self.active: _ActiveTestCapture | None = None
         self.collect_cap: _CollectionCapture | None = None
         self._unit_collect_cap: _CollectionCapture | None = None
+        self._retained_collection_cap = _CollectionCapture()
         self._boot_collect_cap = _CollectionCapture()
         self._boot_absent_assets: set[str] = set()
         self._import_captures = _ImportCaptures()
@@ -4615,7 +4647,7 @@ class _WorkerTracer:
         if self.untraced_imports_occurred:
             cap.taint_reasons.add("dynamic:daemon_untraced_imports")
         cap.boot_absent_assets.update(self._boot_absent_assets)
-        for col in (self._boot_collect_cap, self._unit_collect_cap):
+        for col in (self._boot_collect_cap, self._retained_collection_cap, self._unit_collect_cap):
             if col is None:
                 continue
             cap.read_assets.update(col.read_assets)
@@ -7220,6 +7252,48 @@ def _is_under_dir(path_str: str, dir_str: str) -> bool:
     if sys.platform == "win32":
         return path_str.lower().startswith(prefix.lower())
     return path_str.startswith(prefix)
+
+
+def _custom_collection_hook_active(tracer: _WorkerTracer) -> bool:
+    """Find a registered non-stock collection hook on a Pluggy dispatch stack."""
+    dispatch_code = tracer._collection_dispatch_code
+    if dispatch_code is None:
+        return False
+    # Compare identities because code equality can ignore the source filename.
+    active_codes: set[int] = set()
+    frame = sys._getframe(2)
+    for _ in range(64):
+        if frame is None:
+            break
+        code = frame.f_code
+        if code is dispatch_code:
+            locals_ = frame.f_locals
+            name = locals_.get("hook_name")
+            methods = locals_.get("methods")
+            if (
+                type(name) is str
+                and name in _PYTEST_COLLECTION_HOOK_NAMES
+                and type(methods) in (list, tuple)
+            ):
+                for impl in methods:
+                    if type(impl) is not tracer._collection_hook_impl:
+                        continue
+                    fn = impl.function
+                    if type(fn) is MethodType:
+                        fn = fn.__func__
+                    if type(fn) is not FunctionType or id(fn.__code__) not in active_codes:
+                        continue
+                    module = fn.__module__
+                    if type(module) is str and module.startswith("_pytest."):
+                        source = os.path.realpath(fn.__code__.co_filename)
+                        if _is_under_dir(source, tracer._trusted_pytest_dir) and any(
+                            _is_under_dir(source, directory) for directory in tracer.boot_site_dirs
+                        ):
+                            continue
+                    return True
+        active_codes.add(id(code))
+        frame = frame.f_back
+    return False
 
 
 def _has_unverified_collection_hooks(
@@ -10686,6 +10760,8 @@ def _register_disabled_xdist_group_marker(
 
 
 def main() -> int:
+    global _COLLECTION_ASSET_OBSERVER
+
     t_boot0 = time.perf_counter()
     if len(sys.argv) < 2:
         sys.stderr.write("usage: pyrn_worker.py <config_json>\n")
@@ -10882,6 +10958,7 @@ def main() -> int:
         raw_root=Path(os.path.abspath(cfg["project_root"])),
         reflect_symbol_lines=boot_reflect_lines,
         boot_site_dirs=_get_trusted_dirs()[1],
+        trusted_pytest_dir=_get_trusted_dirs()[0],
     )
 
     class _FixtureTracePlugin:
@@ -11203,6 +11280,10 @@ def main() -> int:
             if cmd == "shutdown":
                 break
             if cmd == "invalidate":
+                # Plugin objects survive the normal reset between daemon requests.
+                if tracer._retained_collection_cap.read_assets:
+                    recycle_reason = "worker restart required: a collection hook read checkout data"
+                    break
                 inv_paths = msg.get("changed_paths") or []
                 if inv_paths:
                     worker_prior_non_static_files = True
@@ -11438,6 +11519,10 @@ def main() -> int:
             else:
                 tracer.pause()
                 tracer.untraced_imports_occurred = True
+                # Cold workers use the same trace flag for boot and every unit.
+                # A daemon can observe collection opens without enabling test tracing.
+                if capture_boot_trace:
+                    _COLLECTION_ASSET_OBSERVER = tracer
 
             t_col0 = time.perf_counter()
             collect_error: str | None = None
@@ -11567,6 +11652,8 @@ def main() -> int:
                 worker_plugin.clear_collect_targets()
                 if trace_enabled:
                     tracer.end_collect()
+                elif capture_boot_trace:
+                    _COLLECTION_ASSET_OBSERVER = None
             collect_ms = round((time.perf_counter() - t_col0) * 1000.0, 3)
 
             _record_session_finalization_requirement()

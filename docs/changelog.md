@@ -26,6 +26,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   [Python startup dependencies](https://github.com/dariuszpanas/pyrn/issues/347)
   · [External pytest plugin startup reads](https://github.com/dariuszpanas/pyrn/issues/351)
   · [Pytest imports before tracing](https://github.com/dariuszpanas/pyrn/issues/353)
+- **External pytest collection hooks** retain observed checkout data dependencies across
+  collection units on the same worker. [Collection inputs](https://github.com/dariuszpanas/pyrn/issues/358)
 - **Pytest fixture lifetimes** keep package setup and teardown across files, including at
   the checkout root. Computed parametrization scopes keep files on one worker. Reused
   pytest 9.1 workers refresh root fixture bindings and preserve active session fixtures.
