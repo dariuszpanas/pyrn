@@ -959,7 +959,7 @@ fn detect_worker_tail_skew(report: &RunReport) -> Option<BottleneckHint> {
 
     let reason_clause = match unsharded_reason {
         Some("module_fixture") => {
-            "; module-scoped fixture (`scope=\"module\"`) disables intra-file sharding by default"
+            ". Shared test state or unverified fixture scope keeps the file together by default"
                 .to_owned()
         }
         Some("strict_module_hook") => {
@@ -1017,7 +1017,7 @@ fn detect_worker_tail_skew(report: &RunReport) -> Option<BottleneckHint> {
 
     let suggestion = match unsharded_reason {
         Some("module_fixture") => format!(
-            "Split `{target_label}` into smaller test files or lower `scope=\"module\"` fixtures to function scope (set `PYRN_SHARD_MODULE_FIXTURES=1` only if module fixtures are strictly stateless)."
+            "Split independent tests out of `{target_label}`. Before enabling `PYRN_SHARD_MODULE_FIXTURES=1` for the suite, review fixture, parametrization, and event loop scopes and verify that the affected tests can run independently."
         ),
         Some("stateful_class") => format!(
             "Split large `TestCase` / `scope=\"class\"` test classes in `{target_label}` across separate files so multiple workers can execute them concurrently."
