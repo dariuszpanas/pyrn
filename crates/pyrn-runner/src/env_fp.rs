@@ -591,6 +591,7 @@ pub fn compute_interpreter_env_fingerprint_with_cache_dir(
         &all_base_prefixes,
         probed.as_ref(),
         py_ver,
+        &mut repo_index,
         &cache_ctx,
     )?;
 
@@ -726,6 +727,19 @@ pub fn compute_interpreter_env_fingerprint_with_cache_dir(
         )?;
     } else {
         write_lp(&mut hasher, b"pythonpath:unset");
+    }
+
+    if repo_index.possible_startup_customization {
+        // Python runs startup customization before the worker can collect dependency traces.
+        // All indexed inputs can affect that startup state, including files the tests never
+        // import or open themselves.
+        let tree = InMemoryTree::load_from_fs(&project_canon).ok()?;
+        write_lp(&mut hasher, b"startup_project_inputs");
+        write_u64(&mut hasher, tree.paths().len() as u64);
+        for rel in tree.paths() {
+            write_lp(&mut hasher, rel.as_bytes());
+            write_lp(&mut hasher, tree.raw_blob_hash(rel)?.as_bytes());
+        }
     }
 
     Some(InterpreterEnvFingerprint {
@@ -1465,6 +1479,7 @@ fn hash_interpreter_stdlib(
     all_base_prefixes: &[PathBuf],
     probed: Option<&ProbedInterpreterLayout>,
     py_ver: Option<PythonVersion>,
+    repo_index: &mut RepoIndexCache<'_>,
     cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
     let mut base_prefixes = all_base_prefixes.to_vec();
@@ -1526,6 +1541,11 @@ fn hash_interpreter_stdlib(
     let mut total_stdlib_files: usize = 0;
 
     for (tag, dir) in stdlib_dirs {
+        repo_index.observe_startup_path(&dir)?;
+        let lib_dynload = dir.join("lib-dynload");
+        if lib_dynload.is_dir() {
+            repo_index.observe_startup_path(&lib_dynload)?;
+        }
         let (file_count, dir_digest) =
             hash_single_stdlib_dir(&dir, &normalizer, &mut walk_budget, cache_ctx)?;
         total_stdlib_files += file_count;
@@ -1534,6 +1554,7 @@ fn hash_interpreter_stdlib(
 
     let mut hashed_zips: Vec<(String, u64, [u8; 32])> = Vec::with_capacity(stdlib_zips.len());
     if !stdlib_zips.is_empty() {
+        repo_index.possible_startup_customization = true;
         let mut pending_zips: Vec<PendingContentHash> = Vec::with_capacity(stdlib_zips.len());
         for (_, zip_path) in &stdlib_zips {
             let meta = fs::metadata(zip_path).ok()?;
@@ -2231,6 +2252,7 @@ struct RepoIndexCache<'a> {
     provided: Option<&'a BTreeSet<String>>,
     loaded: Option<BTreeSet<String>>,
     known_source_roots: Option<BTreeSet<String>>,
+    possible_startup_customization: bool,
 }
 
 impl<'a> RepoIndexCache<'a> {
@@ -2240,7 +2262,27 @@ impl<'a> RepoIndexCache<'a> {
             provided,
             loaded: None,
             known_source_roots: None,
+            possible_startup_customization: false,
         }
+    }
+
+    /// Inspect an existing Python search path. An archive can contain a startup module
+    /// regardless of its filename. Directory entries can be modules or packages.
+    fn observe_startup_path(&mut self, path: &Path) -> Option<()> {
+        if self.possible_startup_customization {
+            return Some(());
+        }
+        if path.is_file() {
+            self.possible_startup_customization = true;
+            return Some(());
+        }
+        for entry in fs::read_dir(path).ok()? {
+            if is_startup_module_name(&entry.ok()?.file_name().to_string_lossy()) {
+                self.possible_startup_customization = true;
+                break;
+            }
+        }
+        Some(())
     }
 
     fn indexed_py_files(&mut self) -> Option<&BTreeSet<String>> {
@@ -2280,6 +2322,19 @@ impl<'a> RepoIndexCache<'a> {
             .as_ref()
             .is_some_and(|set| set.contains(&norm))
     }
+}
+
+fn is_startup_module_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(suffix) = lower
+        .strip_prefix("sitecustomize")
+        .or_else(|| lower.strip_prefix("usercustomize"))
+    else {
+        return false;
+    };
+    suffix.is_empty()
+        || matches!(suffix, ".py" | ".pyw" | ".pyc" | ".pyo")
+        || (suffix.starts_with('.') && (suffix.ends_with(".so") || suffix.ends_with(".pyd")))
 }
 
 fn normalize_source_root_key(raw: &str) -> String {
@@ -2326,6 +2381,9 @@ fn hash_site_dir(
         ));
     }
     top_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    repo_index.possible_startup_customization |= top_entries
+        .iter()
+        .any(|(name, _)| is_startup_module_name(name));
 
     // Pass 1: Process `*.dist-info` / `*.egg-info` `direct_url.json` first so editable install
     // targets are hashed and we know whether PEP 660 editable finder `.pth` hooks are backed.
@@ -3020,6 +3078,12 @@ fn hash_pth_file(
             if !is_allowed_executable_pth_line(trimmed, site_dir, has_editable_dist, env_map) {
                 return None;
             }
+            // An editable finder can expose the startup module from a location that is
+            // not a top-level entry on any filesystem search path.
+            if let Some(stmt) = trimmed.strip_prefix("import ").map(str::trim_start) {
+                repo_index.possible_startup_customization |=
+                    stmt.starts_with("_editable_impl_") || stmt.starts_with("__editable__");
+            }
             write_lp(hasher, b"pth:exec");
             write_lp(hasher, normalizer.normalize(trimmed).as_bytes());
             continue;
@@ -3148,6 +3212,7 @@ fn hash_referenced_dir_target(
         Ok(_) => {}
     }
     let canon = clean_canonical_path(fs::canonicalize(target).ok()?);
+    repo_index.observe_startup_path(&canon)?;
     // 1. Inside `site_dir`: already fully content-hashed by `hash_site_dir` Pass 3.
     if let Some(sd) = site_dir
         && canon.is_dir()
@@ -3421,10 +3486,7 @@ fn hash_pythonpath(
 ) -> Option<()> {
     let normalizer = PortableNormalizer::new(project_roots, venv_roots, &[]);
     for raw_entry in std::env::split_paths(pypath) {
-        if raw_entry.as_os_str().is_empty() {
-            write_lp(hasher, b"pp:cwd");
-            continue;
-        }
+        // An empty component of a nonempty PYTHONPATH also resolves to the working directory.
         let resolved = if raw_entry.is_absolute() {
             raw_entry
         } else {
@@ -3439,6 +3501,7 @@ fn hash_pythonpath(
             Err(_) => return None,
             Ok(_) => {
                 let canon = clean_canonical_path(fs::canonicalize(&resolved).ok()?);
+                repo_index.observe_startup_path(&canon)?;
                 if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
                     write_lp(hasher, b"pp:project");
                     write_lp(hasher, rel.as_bytes());
