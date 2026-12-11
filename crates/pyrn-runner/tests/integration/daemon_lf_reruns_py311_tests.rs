@@ -192,28 +192,30 @@ async fn warm_daemon_module_sharding_uses_request_environment() {
             "def test_independent():\n    assert True\n",
         )
         .unwrap();
-        run.targets = vec![
-            format!("{module}::test_dependent"),
-            "tests/test_independent.py".to_owned(),
-        ];
-        run.env_overrides.insert(OPT_IN.to_owned(), "1".to_owned());
+        run.targets = vec![module.to_owned(), "tests/test_independent.py".to_owned()];
         let opts = UnifiedRunOptions {
             run,
             daemon: true,
             cache: true,
             ..UnifiedRunOptions::default()
         };
-        let cold = execute_unified_run_with_env(&opts, Some(&opts.run.env_overrides))
+        let mut env_override = BTreeMap::from([(OPT_IN.to_owned(), "1".to_owned())]);
+        let cold = execute_unified_run_with_env(&opts, Some(&env_override))
             .await
             .expect("seed the cache under an unchanged sharding setting");
-        let warm = execute_unified_run_with_env(&opts, Some(&opts.run.env_overrides))
+        let warm = execute_unified_run_with_env(&opts, Some(&env_override))
             .await
             .expect("warm repeat under the same sharding setting");
+        env_override.insert(OPT_IN.to_owned(), "0".to_owned());
+        let unsharded = execute_unified_run_with_env(&opts, Some(&env_override))
+            .await
+            .expect("run with sharding disabled");
+        env_override.insert(OPT_IN.to_owned(), "true".to_owned());
         fs::write(&dependency, "VALUE = 11\n").unwrap();
-        let changed = execute_unified_run_with_env(&opts, Some(&opts.run.env_overrides))
+        let changed = execute_unified_run_with_env(&opts, Some(&env_override))
             .await
             .expect("edit a dependency under the same sharding setting");
-        Some((cold, warm, changed))
+        Some((cold, warm, unsharded, changed))
     } else {
         None
     };
@@ -232,9 +234,11 @@ async fn warm_daemon_module_sharding_uses_request_environment() {
             .sum::<usize>();
         assert_eq!(units, expected_units, "{phase}: {:?}", report.worker_stats);
     }
-    if let Some((cold, warm, changed)) = cache_reports {
-        assert_eq!(cold.report.passed, 2);
-        assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+    if let Some((cold, warm, unsharded, changed)) = cache_reports {
+        assert_eq!(cold.report.passed, 25);
+        assert_eq!(warm.report.tests_cached, 25);
+        assert_eq!(unsharded.report.passed, 25);
+        assert_eq!(unsharded.report.tests_cached, 0);
         assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
         assert_eq!(
             changed.report.tests_cached, 1,
