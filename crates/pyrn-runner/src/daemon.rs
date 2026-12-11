@@ -182,6 +182,16 @@ struct DaemonStatusSnapshot {
     daemon_runtime_env_fp: Option<String>,
 }
 
+fn verified_daemon_runtime_fp(fp: Option<&str>, workers: &[LiveWorker]) -> Option<String> {
+    fp.filter(|_| {
+        !workers.is_empty()
+            && workers
+                .iter()
+                .all(|worker| worker.unverified_audit_callback == Some(false))
+    })
+    .map(str::to_owned)
+}
+
 impl DaemonStatusSnapshot {
     fn from_runtime(rt: &DaemonRuntime) -> Self {
         let workers_hermetic = rt
@@ -208,7 +218,10 @@ impl DaemonStatusSnapshot {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
             extra_pytest_args: rt.cfg.extra_pytest_args.clone(),
-            daemon_runtime_env_fp: rt.daemon_runtime_env_fp.clone(),
+            daemon_runtime_env_fp: verified_daemon_runtime_fp(
+                rt.daemon_runtime_env_fp.as_deref(),
+                &rt.pool,
+            ),
         }
     }
 }
@@ -1322,8 +1335,9 @@ async fn handle_daemon_connection(
         }
     };
 
+    let check_audit_callbacks = matches!(&req, DaemonRequest::AuditStatus { .. });
     match req {
-        DaemonRequest::Status { auth_token } => {
+        DaemonRequest::Status { auth_token } | DaemonRequest::AuditStatus { auth_token } => {
             if auth_token != *rpc_token {
                 let _ = write_daemon_resp(
                     &mut w_half,
@@ -1334,11 +1348,35 @@ async fn handle_daemon_connection(
                 .await;
                 return;
             }
-            // Serve `status` non-blockingly from the atomic snapshot even while a test run is active.
+            // Ordinary status remains nonblocking. An all-hit admission can wait
+            // briefly for the previous request's worker reset before probing.
+            let mut runtime_guard = if check_audit_callbacks {
+                tokio::time::timeout(Duration::from_secs(1), runtime.lock())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
             let s = status_snapshot
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_else(|e| e.into_inner().clone());
+            let daemon_runtime_env_fp = if check_audit_callbacks {
+                if let Some(rt) = runtime_guard.as_mut() {
+                    let fp =
+                        verified_daemon_runtime_fp(rt.daemon_runtime_env_fp.as_deref(), &rt.pool);
+                    if fp.is_some() && confirm_idle_worker_audit_callbacks(&mut rt.pool).await {
+                        fp
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                s.daemon_runtime_env_fp.clone()
+            };
+            drop(runtime_guard);
             let startup_contract = crate::protocol::DaemonStartupContract {
                 markers: s.markers.clone(),
                 config_file: s.config_file.clone(),
@@ -1361,7 +1399,7 @@ async fn handle_daemon_connection(
                     }),
                     config_file: s.config_file,
                     extra_pytest_args: Box::new(s.extra_pytest_args),
-                    daemon_runtime_env_fp: s.daemon_runtime_env_fp,
+                    daemon_runtime_env_fp,
                     startup_contract: Some(Box::new(startup_contract)),
                 },
             )
@@ -1437,6 +1475,7 @@ async fn handle_daemon_connection(
                 speculative_custom_files,
                 explicit_init_paths,
                 reflect_symbol_lines,
+                speculative_cache_hits,
             } = *run_overrides;
 
             let mut rt = runtime.lock().await;
@@ -1493,6 +1532,7 @@ async fn handle_daemon_connection(
                 speculative_custom_files,
                 explicit_init_paths,
                 reflect_symbol_lines,
+                speculative_cache_hits,
             };
 
             match Box::pin(execute_daemon_run_locked(&mut rt, run_params)).await {
@@ -1641,6 +1681,7 @@ struct DaemonRunParams {
     speculative_custom_files: Option<BTreeSet<String>>,
     explicit_init_paths: Option<BTreeSet<String>>,
     reflect_symbol_lines: Option<BTreeMap<String, Vec<(u32, u32)>>>,
+    speculative_cache_hits: bool,
 }
 
 fn record_generated_coverage_outputs(
@@ -2310,6 +2351,20 @@ async fn execute_daemon_run_locked(
 
     rt.pool_has_executed_runs = true;
 
+    let mut acknowledged_runtime_fp =
+        verified_daemon_runtime_fp(rt.daemon_runtime_env_fp.as_deref(), &surviving);
+    let has_exclusions = params
+        .exclude_nodeids_by_file
+        .as_ref()
+        .is_some_and(|exclusions| !exclusions.is_empty());
+    if (params.speculative_cache_hits || has_exclusions)
+        && !report.unverified_audit_callback
+        && acknowledged_runtime_fp.is_some()
+        && !confirm_idle_worker_audit_callbacks(&mut surviving).await
+    {
+        acknowledged_runtime_fp = None;
+    }
+
     // Custom completion validation must run before the client sees success. Such
     // sessions cannot stay warm; once the reply flushes, the daemon pre-warms a
     // fresh replacement pool using the active `spawn_spec` and `base_lanes`.
@@ -2396,7 +2451,11 @@ async fn execute_daemon_run_locked(
     }
 
     report.wall_ms = t_run.elapsed().as_millis() as u64;
-    report.daemon_runtime_env_fp = rt.daemon_runtime_env_fp.clone();
+    report.daemon_runtime_env_fp = if report.unverified_audit_callback {
+        None
+    } else {
+        acknowledged_runtime_fp
+    };
     let mut startup_env: BTreeMap<String, Option<String>> = BTreeMap::new();
     for tr in &report.traces {
         for k in &tr.env_vars_read {
@@ -2527,10 +2586,18 @@ async fn broadcast_invalidate_all(
                 changed_paths: changed,
             };
             let ok = if w.send_cmd(&cmd).await.is_ok() {
-                matches!(
-                    tokio::time::timeout(Duration::from_secs(10), w.read_event()).await,
-                    Ok(Ok(Some(WorkerEvent::Invalidated { .. })))
-                )
+                match tokio::time::timeout(Duration::from_secs(10), w.read_event()).await {
+                    Ok(Ok(Some(WorkerEvent::Invalidated {
+                        unverified_audit_callback,
+                        ..
+                    }))) => {
+                        if unverified_audit_callback {
+                            w.unverified_audit_callback = Some(true);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
             } else {
                 false
             };
@@ -2696,6 +2763,54 @@ pub async fn daemon_status(
     .await
 }
 
+async fn confirm_idle_worker_audit_callbacks(pool: &mut Vec<LiveWorker>) -> bool {
+    // Only the cache-admission request probes workers. Normal daemon status and
+    // uncached runs do not pay for these authenticated loopback round trips.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    for index in 0..pool.len() {
+        let worker = &mut pool[index];
+        if worker.unverified_audit_callback != Some(false) {
+            return false;
+        }
+        let receipt = tokio::time::timeout_at(deadline, async {
+            worker.send_cmd(&WorkerCommand::Ping).await?;
+            worker.read_event().await
+        })
+        .await;
+        match receipt {
+            Ok(Ok(Some(WorkerEvent::Pong {
+                worker_id,
+                unverified_audit_callback: Some(false),
+            }))) if worker_id == worker.worker_id => {}
+            Ok(Ok(Some(WorkerEvent::Pong { worker_id, .. }))) if worker_id == worker.worker_id => {
+                if worker.unverified_audit_callback != Some(true) {
+                    worker.unverified_audit_callback = None;
+                }
+                return false;
+            }
+            _ => {
+                // A late reply or a partial frame cannot acknowledge a later probe.
+                pool.remove(index).hard_kill().await;
+                return false;
+            }
+        }
+    }
+    !pool.is_empty()
+}
+
+pub(crate) async fn daemon_audit_status(
+    project_root: &Path,
+    python_exe: &str,
+    role: SlotRole,
+    cache_dir: Option<&Path>,
+) -> Result<DaemonResponse> {
+    let cache = CacheLayout::prepare(cache_dir, role, project_root, python_exe, "")?;
+    send_daemon_request(&cache.daemon_state_path, |auth_token| {
+        DaemonRequest::AuditStatus { auth_token }
+    })
+    .await
+}
+
 /// Stop a running warm daemon cleanly (waits for parallel worker shutdown).
 pub async fn daemon_stop(
     project_root: &Path,
@@ -2720,12 +2835,26 @@ pub async fn execute_via_daemon_with_exclusions(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
-    Box::pin(execute_via_daemon_inner(cfg, exclude_nodeids_by_file)).await
+    execute_via_daemon_with_cache_hits(cfg, exclude_nodeids_by_file, false).await
+}
+
+pub(crate) async fn execute_via_daemon_with_cache_hits(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    speculative_cache_hits: bool,
+) -> Result<RunReport> {
+    Box::pin(execute_via_daemon_inner(
+        cfg,
+        exclude_nodeids_by_file,
+        speculative_cache_hits,
+    ))
+    .await
 }
 
 async fn execute_via_daemon_inner(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    speculative_cache_hits: bool,
 ) -> Result<RunReport> {
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
     let _parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
@@ -2804,6 +2933,7 @@ async fn execute_via_daemon_inner(
             speculative_custom_files: cfg.speculative_custom_files.clone(),
             explicit_init_paths: cfg.explicit_init_paths.clone(),
             reflect_symbol_lines: cfg.reflect_symbol_lines.clone(),
+            speculative_cache_hits,
         }),
     })
     .await?;

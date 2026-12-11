@@ -860,6 +860,7 @@ impl DynamicTraceIndex {
                     r.as_str(),
                     "dynamic:sys_monitoring_unavailable"
                         | "dynamic:audit_hook_unavailable"
+                        | "dynamic:unverified_audit_callback"
                         | "dynamic:daemon_untraced_imports"
                 )
             });

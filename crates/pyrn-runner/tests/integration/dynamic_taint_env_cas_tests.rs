@@ -2962,6 +2962,239 @@ async fn symbol_trace_granularity_prunes_unused_functions_while_invalidating_con
 }
 
 #[tokio::test]
+async fn external_audit_callback_keeps_verify_source_line_reader_uncached() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check symbol tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let plugin = tmp.path().join("external");
+    let dependency = repo.join("provider.py");
+    let original = "def meaning():\n    return 7\n";
+    write_text(&dependency, original);
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    write_text(
+        &plugin.join("source_line_observer.py"),
+        r#"import sys
+
+def record_origin(event, args):
+    if event == "example.report_function_origin":
+        function, records = args
+        records.append(function.__code__.co_firstlineno)
+
+def pytest_configure(config):
+    if not getattr(sys, "_example_source_line_hook_registered", False):
+        sys.addaudithook(record_origin)
+        sys._example_source_line_hook_registered = True
+"#,
+    );
+    write_text(
+        &repo.join("test_origin.py"),
+        r#"import sys
+from provider import meaning
+
+def test_emitted_source_origin():
+    records = []
+    sys.audit("example.report_function_origin", meaning, records)
+    assert records == [1]
+"#,
+    );
+    write_text(
+        &repo.join("test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    );
+
+    let mut env = clean_env();
+    env.insert(
+        "PYTHONPATH".to_owned(),
+        plugin.to_string_lossy().into_owned(),
+    );
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            extra_pytest_args: vec!["-p".to_owned(), "source_line_observer".to_owned()],
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run()
+        .await
+        .expect("cold run with an external audit callback");
+    assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+    let warm = run()
+        .await
+        .expect("repeat with the external audit callback");
+    write_text(
+        &dependency,
+        &format!("# Preserve the value and shift its source line.\n{original}"),
+    );
+    let edited = run().await.expect("run after shifting the dependency line");
+    assert!(
+        edited.report.results.iter().any(|result| {
+            result.nodeid == "test_origin.py::test_emitted_source_origin"
+                && result.outcome == TestOutcome::Failed
+        }),
+        "{:?}",
+        edited.report.results
+    );
+    assert_eq!(warm.report.passed, 2, "{:?}", warm.report.results);
+    assert_eq!(edited.report.passed, 1, "{:?}", edited.report.results);
+
+    for (phase, output) in [("cold", cold), ("warm", warm), ("edited", edited)] {
+        assert_eq!(output.report.tests_cached, 0, "{phase}");
+        assert_eq!(output.cache_seeded, 0, "{phase}");
+        // The callback is registered once in the worker, so the second unit must retain its taint.
+        assert!(
+            output.report.worker_stats.iter().any(|worker| {
+                worker.units_run == 2 && worker.tests_run == 2 && worker.restarts == 0
+            }),
+            "{phase}: {:?}",
+            output.report.worker_stats
+        );
+        assert_eq!(output.report.traces.len(), 2, "{phase}");
+        assert!(
+            output.report.traces.iter().all(|trace| {
+                trace
+                    .taint_reasons
+                    .iter()
+                    .any(|reason| reason == "dynamic:unverified_audit_callback")
+            }),
+            "{phase}: {:?}",
+            output.report.traces
+        );
+    }
+}
+
+#[tokio::test]
+async fn audit_callback_registered_at_config_cleanup_blocks_verify_cache() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check symbol tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let plugin = tmp.path().join("external");
+    write_text(
+        &plugin.join("terminal_audit_observer.py"),
+        r#"import sys
+
+def observe(event, args):
+    if event == "example.terminal_audit_cleanup":
+        args[0].append(True)
+
+def install_observer():
+    sys.addaudithook(observe)
+
+def pytest_configure(config):
+    config.add_cleanup(install_observer)
+"#,
+    );
+    write_text(
+        &repo.join("test_terminal_audit.py"),
+        r#"import sys
+
+def test_observer_is_inactive_during_test():
+    seen = []
+    sys.audit("example.terminal_audit_cleanup", seen)
+    assert seen == []
+"#,
+    );
+    let mut env = clean_env();
+    env.insert(
+        "PYTHONPATH".to_owned(),
+        plugin.to_string_lossy().into_owned(),
+    );
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            extra_pytest_args: vec!["-p".to_owned(), "terminal_audit_observer".to_owned()],
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run()
+        .await
+        .expect("cold run with terminal callback registration");
+    let warm = run()
+        .await
+        .expect("repeat with terminal callback registration");
+    for (phase, output) in [("cold", cold), ("warm", warm)] {
+        assert_eq!(
+            output.report.passed, 1,
+            "{phase}: {:?}",
+            output.report.results
+        );
+        assert_eq!(output.report.tests_cached, 0, "{phase}");
+        assert_eq!(output.cache_seeded, 0, "{phase}");
+        assert_eq!(
+            output.report.session_finalization_required,
+            Some(false),
+            "{phase}"
+        );
+        assert!(output.report.unverified_audit_callback, "{phase}");
+        assert_eq!(output.report.traces.len(), 1, "{phase}");
+        let trace = &output.report.traces[0];
+        assert_eq!(
+            trace.nodeid,
+            "test_terminal_audit.py::test_observer_is_inactive_during_test"
+        );
+        assert!(
+            trace
+                .taint_reasons
+                .iter()
+                .any(|reason| reason == "dynamic:unverified_audit_callback"),
+            "{phase}: {trace:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn vetoed_audit_hook_keeps_verify_results_uncached() {
     let Some(python) = test_python() else {
         return;

@@ -37,6 +37,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   A refused registration keeps that worker's results out of the cache and starts a
   fresh runtime cache partition on upgrade.
   [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)
+- **Audit callback dependencies** keep results uncached when Python reports another
+  audit hook registration during a worker's lifetime. A callback can observe code
+  while Python tracing is suspended.
+  [Audit callback dependencies](https://github.com/dariuszpanas/pyrn/issues/387)
 
 - **Directory listing dependencies** invalidate Verify cache results when directory entries change,
   including Git-ignored entries. Independent tests can still reuse cached results.
