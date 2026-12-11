@@ -7064,7 +7064,7 @@ async fn positional_partial_signature_invalidates_an_edited_annotation() {
         "import inspect\n\ndef read_signature(target):\n    return inspect.signature(target, eval_str=True)\n",
     );
     let dependency = repo.join("annotation_dependency.py");
-    write_text(&dependency, "annotation_type = int\n");
+    write_text(&dependency, "annotation_type = int\ndefault_value = 7\n");
     write_text(
         &repo.join("partial_route.py"),
         r#"from functools import partial
@@ -7082,8 +7082,8 @@ ANNOTATION = read_signature(TARGET).return_annotation
         &repo.join("resolved_route.py"),
         r#"from signature_reader import read_signature
 
-def endpoint() -> int:
-    return 1
+def endpoint(value=1) -> int:
+    return value
 
 ANNOTATION = read_signature(endpoint).return_annotation
 "#,
@@ -7104,6 +7104,8 @@ import inspect
 
 import pytest
 
+from annotation_dependency import default_value
+
 def endpoint(first, value: int) -> int:
     return value
 
@@ -7120,6 +7122,9 @@ class BoundValue(metaclass=RaisingEquality):
 class Defaults(tuple):
     def __len__(self):
         return super().__len__()
+
+    def __getitem__(self, index):
+        return default_value
 
 def endpoint_with_default(first, value: int = 1) -> int:
     return value
@@ -7157,6 +7162,10 @@ explicit.__signature__ = inspect.Signature(return_annotation=int)
 def test_unsupported(target):
     observed = inspect.signature(target, eval_str=True)
     assert observed.return_annotation is int
+
+def test_function_defaults_subclass():
+    observed = inspect.signature(endpoint_with_default, eval_str=True)
+    assert observed.parameters["value"].default == 7
 
 def test_replaced_binding_helper(monkeypatch):
     original = inspect._signature_get_partial
@@ -7244,7 +7253,7 @@ def test_injected_destructor(monkeypatch):
     let run = || execute_unified_run_with_env(&opts, Some(&env));
     let cold = run().await.expect("collect signature dependencies");
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
-    assert_eq!(cold.report.passed, 16, "{:?}", cold.report.results);
+    assert_eq!(cold.report.passed, 17, "{:?}", cold.report.results);
     let expect_outcome = |out: &pyrn_runner::UnifiedRunOutcome, nodeid: &str, outcome| {
         assert!(
             out.report
@@ -7271,6 +7280,7 @@ def test_injected_destructor(monkeypatch):
         "test_unsupported[string-annotation]",
         "test_unsupported[string-subclass]",
         "test_unsupported[signature-hook]",
+        "test_function_defaults_subclass",
         "test_replaced_binding_helper",
         "test_replaced_arguments_class",
         "test_replaced_kind_comparator[direct]",
@@ -7290,9 +7300,14 @@ def test_injected_destructor(monkeypatch):
             warm.report.traces
         );
     }
-    write_text(&dependency, "annotation_type = str\n");
+    write_text(&dependency, "annotation_type = str\ndefault_value = 9\n");
     let edited = run().await.expect("run after imported annotation edit");
     expect_outcome(&edited, partial, TestOutcome::Failed);
+    expect_outcome(
+        &edited,
+        "tests/unit_2/test_unsupported.py::test_function_defaults_subclass",
+        TestOutcome::Failed,
+    );
     expect_outcome(&edited, independent, TestOutcome::Cached);
 }
 
