@@ -21,8 +21,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [Cache reuse investigation](https://github.com/dariuszpanas/pyrn/issues/219)
 - **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
   [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
-- **Detailed JSON reports** serialize directly from run results and traces.
+- **Detailed JSON reports** serialize directly from run results and traces. Large reports can stage
+  encoded JSON in a temporary file to reduce peak process memory.
   [Report performance](https://github.com/dariuszpanas/pyrn/issues/309)
+  · [Large report memory](https://github.com/dariuszpanas/pyrn/issues/372)
 
 ### Fixed
 
