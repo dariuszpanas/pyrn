@@ -4580,6 +4580,116 @@ async fn pep578_sqlite3_connect_and_glob_glob2_track_assets_and_taint_external_p
 }
 
 #[tokio::test]
+async fn memoized_metadata_lookups_invalidate_each_cached_consumer() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; assert sys.implementation.name == 'cpython' and sys.version_info >= (3, 12)",
+        ])
+        .output()
+        .expect("check the reviewed metadata interpreter")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    write_text(&repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n");
+    write_text(&repo.join("data_candidates/indexed.txt"), "original\n");
+    for file in ["test_consumer_01.py", "test_consumer_02.py"] {
+        write_text(
+            &repo.join("tests").join(file),
+            r#"from importlib.metadata import DistributionFinder, MetadataPathFinder
+
+
+def test_distribution_absent():
+    # Resolve the directory at runtime so a static literal cannot supply the dependency.
+    root = ''.join(('data', '_candidates'))
+    context = DistributionFinder.Context(name='inventory-control', path=[root])
+    assert list(MetadataPathFinder.find_distributions(context)) == []
+"#,
+        );
+    }
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    env.insert("PYTHONHASHSEED".to_owned(), "0".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS", "VIRTUAL_ENV"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            targets: vec!["tests".to_owned()],
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let consumers = [
+        "tests/test_consumer_01.py::test_distribution_absent",
+        "tests/test_consumer_02.py::test_distribution_absent",
+    ];
+    let independent = "tests/test_independent.py::test_independent";
+    let outcome = |report: &pyrn_runner::protocol::RunReport, nodeid: &str| {
+        report
+            .results
+            .iter()
+            .find(|row| row.nodeid == nodeid)
+            .expect(nodeid)
+            .outcome
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run().await.expect("collect both metadata consumers");
+    assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
+    assert_eq!(cold.report.worker_restarts, 0);
+    for consumer in consumers {
+        assert!(
+            cold.report.traces.iter().any(|trace| {
+                trace.nodeid == consumer
+                    && trace.listed_dirs.iter().any(|dir| dir == "data_candidates")
+            }),
+            "missing metadata directory dependency for {consumer}: {:?}",
+            cold.report.traces
+        );
+    }
+
+    let seeded = run().await.expect("establish live directory snapshots");
+    assert_eq!(seeded.report.exit_code, 0, "{:?}", seeded.report.results);
+    let warm = run().await.expect("reuse all three passing results");
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+
+    fs::create_dir(repo.join("data_candidates/inventory_control-1.0.dist-info"))
+        .expect("change directory membership without writing any files");
+    let changed = run().await.expect("run after adding a distribution");
+    for consumer in consumers {
+        assert_eq!(
+            outcome(&changed.report, consumer),
+            TestOutcome::Failed,
+            "{consumer} should observe the new distribution: {:?}",
+            changed.report.results
+        );
+    }
+    assert_eq!(outcome(&changed.report, independent), TestOutcome::Cached);
+}
+
+#[tokio::test]
 async fn live_directory_inventory_invalidates_only_listing_consumers() {
     let Some(python) = test_python() else {
         return;

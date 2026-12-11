@@ -77,6 +77,11 @@ selected tests execute without result reuse.
     traverses a symlink or the runner cannot read the directory. With a warm daemon, tests with
     directory listing dependencies execute on each run.
 
+    On CPython with symbol tracing, stock `importlib.metadata` lookups retain their
+    repository directory dependencies when a worker reuses a lookup across tests.
+    Adding or removing a directory entry invalidates each recorded consumer.
+    [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
+
     Verify confirms audit event delivery before persisting a worker's passing results.
     If a startup hook prevents registration, the worker still runs the tests and
     reports the missing audit evidence. [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)
