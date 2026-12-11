@@ -49,6 +49,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - **Directory listing dependencies** invalidate Verify cache results when directory entries change,
   including Git-ignored entries. Independent tests can still reuse cached results.
   [Directory inventory issue](https://github.com/dariuszpanas/pyrn/issues/357)
+- **Memoized Python metadata lookups** retain their repository directory dependencies when a
+  worker reuses a lookup across tests. Verify starts a fresh result cache partition on upgrade.
+  [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
 
 - **Python startup inputs** invalidate Verify cache results when an indexed file could affect
   `sitecustomize` or `usercustomize` before tracing begins.

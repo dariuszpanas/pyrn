@@ -2800,6 +2800,91 @@ def _native_reentry_guard() -> Any:
     return checkpoint
 
 
+_MetadataLookupMonitor = namedtuple(
+    "_MetadataLookupMonitor", "get_frame get_local set_local call_event stat stat_offset matches"
+)
+
+
+def _metadata_lookup_monitor() -> Any:
+    """Observe the stock stat preceding both cached and fresh metadata lookups."""
+    if sys.implementation.name != "cpython" or sys.version_info < (3, 12):
+        return None
+    from dis import get_instructions
+
+    if os.name == "nt":
+        import nt as native_os
+    elif os.name == "posix":
+        import posix as native_os
+    else:
+        return None
+
+    mon = sys.monitoring
+    get_frame = sys._getframe
+    get_local, set_local = mon.get_local_events, mon.set_local_events
+    stat = native_os.stat
+    if any(
+        type(fn) is not BuiltinFunctionType or fn.__self__ is not owner or fn.__name__ != name
+        for fn, owner, name in (
+            (get_frame, sys, "_getframe"),
+            (get_local, mon, "get_local_events"),
+            (set_local, mon, "set_local_events"),
+            (stat, native_os, "stat"),
+        )
+    ):
+        return None
+
+    source = (
+        "import os\n"
+        "def mtime(self):\n"
+        "    with suppress(OSError):\n"
+        "        return os.stat(self.root).st_mtime\n"
+        "    self.lookup.cache_clear()\n"
+    )
+    # Compile, but never execute, the stock source under this interpreter.
+    template = next(code for code in compile(source, "<metadata mtime>", "exec").co_consts if type(code) is CodeType)
+    after_stat = False
+    stat_offset = None
+    for instruction in get_instructions(template):
+        if instruction.opname == "LOAD_ATTR" and instruction.argval == "stat":
+            after_stat = True
+        elif after_stat and instruction.opname == "CALL":
+            stat_offset = instruction.offset
+            break
+    if stat_offset is None:
+        return None
+
+    def matches(frame: Any, code: CodeType) -> bool:
+        # The same source shape is compiled by the running interpreter so CALL
+        # offsets do not depend on a particular CPython release's inline caches.
+        if (
+            frame.f_code is not code or code.co_code != template.co_code
+            or code.co_exceptiontable != template.co_exceptiontable
+            or len(code.co_consts) != 1 or code.co_consts[0] is not None
+            or not all(type(name) is str for name in (*code.co_names, *code.co_varnames))
+            or code.co_names != template.co_names or code.co_varnames != template.co_varnames
+        ):
+            return False
+        registry = sys.modules
+        if type(registry) is not dict or any(type(key) is not str for key in registry):
+            return False
+        metadata = registry.get("importlib.metadata")
+        if type(metadata) is not ModuleType or frame.f_globals is not vars(metadata):
+            return False
+        namespace = frame.f_globals
+        if any(type(key) is not str for key in namespace):
+            return False
+        fastpath = namespace.get("FastPath")
+        if type(fastpath) is not type:
+            return False
+        members = type.__dict__["__dict__"].__get__(fastpath)
+        if any(type(key) is not str for key in members):
+            return False
+        prop = members.get("mtime")
+        return type(prop) is property and type(prop.fget) is FunctionType and prop.fget.__code__ is code
+
+    return _MetadataLookupMonitor(get_frame, get_local, set_local, mon.events.CALL, stat, stat_offset, matches)
+
+
 def _loaded_module_path_guard() -> Any:
     if type(sys) is not ModuleType or _MATCH_LOADED_MODULE_PATH is None or _CHECK_LOADED_MODULE_PARENT is None:
         return None
@@ -4271,6 +4356,8 @@ class _WorkerTracer:
         self._loaded_module_lines: dict[int, tuple[int, int, int]] = {}
         self._loaded_module_lookup: tuple[Any, Any, str, str] | None = None
         self._pending_loaded_module_path: tuple[int, str, str] | None = None
+        self._metadata_monitor: _MetadataLookupMonitor | None = None
+        self._metadata_lookup_codes: dict[int, tuple[CodeType, int]] = {}
         if self.capture_symbols:
             with contextlib.suppress(Exception):
                 self._loaded_module_guard = _loaded_module_path_guard()
@@ -5015,6 +5102,12 @@ class _WorkerTracer:
                 self.tool_id = claimed[0]
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
                 mon.set_events(self.tool_id, mon.events.PY_START)
+            if self.tool_id is not None:
+                with contextlib.suppress(Exception):
+                    monitor = _metadata_lookup_monitor()
+                    if monitor is not None:
+                        mon.register_callback(self.tool_id, monitor.call_event, self._on_metadata_lookup_call)
+                        self._metadata_monitor = monitor
         _install_audit_hook()
         self.backend = self._format_backend()
         _install_environ_read_proxy()
@@ -5102,6 +5195,12 @@ class _WorkerTracer:
                 with contextlib.suppress(Exception):
                     mon.set_events(self.tool_id, 0)
                     mon.register_callback(self.tool_id, mon.events.PY_START, None)
+                    if self._metadata_monitor is not None:
+                        monitor = self._metadata_monitor
+                        for code, previous in self._metadata_lookup_codes.values():
+                            with contextlib.suppress(Exception):
+                                monitor.set_local(self.tool_id, code, previous)
+                        mon.register_callback(self.tool_id, monitor.call_event, None)
                     if self._loaded_module_guard is not None:
                         mon.register_callback(self.tool_id, mon.events.PY_RETURN, None)
                     mon.free_tool_id(self.tool_id)
@@ -5113,6 +5212,8 @@ class _WorkerTracer:
         self._guarded_signatures.clear()
         self._signature_return_armed = False
         self._pending_signature = None
+        self._metadata_monitor = None
+        self._metadata_lookup_codes.clear()
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
         self._type_registry_snapshots.clear()
@@ -5350,8 +5451,43 @@ class _WorkerTracer:
                         self.file_sym_accum.update(fcap["sym"])
                         self.file_taint_accum.update(fcap["taint"])
 
+    def _arm_metadata_lookup(self, code: CodeType) -> None:
+        monitor = self._metadata_monitor
+        if monitor is None or self.tool_id is None or id(code) in self._metadata_lookup_codes:
+            return
+        # The monitoring callback is one layer above this helper.
+        if not monitor.matches(monitor.get_frame(2), code):
+            return
+        previous = monitor.get_local(self.tool_id, code)
+        monitor.set_local(self.tool_id, code, previous | monitor.call_event)
+        self._metadata_lookup_codes[id(code)] = (code, previous)
+
+    def _on_metadata_lookup_call(self, code: CodeType, offset: int, callee: Any, path: Any) -> None:
+        monitor = self._metadata_monitor
+        if monitor is None or offset != monitor.stat_offset or id(code) not in self._metadata_lookup_codes:
+            return
+        if _ACTIVE_TRACER is self:
+            cap = self.active
+            col_cap = self.collect_cap if cap is None else None
+        elif _COLLECTION_ASSET_OBSERVER is self:
+            cap = None
+            col_cap = self._retained_collection_cap
+        else:
+            return
+        if cap is None and col_cap is None:
+            return
+        # A memo hit bypasses listdir, but the stock lookup still stats its
+        # directory first. Keep that directory dependent even if it is absent.
+        if callee is monitor.stat and type(path) is str:
+            _record_audit_dir_path(self, cap, col_cap, path or ".")
+        else:
+            _record_audit_taint(self, cap, col_cap, "dynamic:unverified_metadata_lookup")
+
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
+        if code.co_qualname == "FastPath.mtime":
+            with contextlib.suppress(Exception):
+                self._arm_metadata_lookup(code)
         if (
             code.co_qualname == "WorkerThread._work"
             and self._signature_trio_guard is not None and self.repo_tool_id is not None
@@ -5409,6 +5545,9 @@ class _WorkerTracer:
 
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
+        if code.co_qualname == "FastPath.mtime":
+            with contextlib.suppress(Exception):
+                self._arm_metadata_lookup(code)
         rel, is_symlink = self._repo_code_path(code)
         if rel is not None:
             cap = self.active
