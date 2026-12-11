@@ -245,6 +245,74 @@ fn run_scoped_fixture_suite_with_args(
 }
 
 #[test]
+fn python_startup_dependency_edits_invalidate_cached_results() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    fs::write(
+        repo.path().join("sitecustomize.py"),
+        "import sys\nfrom startup_input import VALUE\nsys.fixture_startup_setting = VALUE\n",
+    )
+    .unwrap();
+    let input = repo.path().join("startup_input.py");
+    fs::write(&input, "VALUE = 'before'\n").unwrap();
+    fs::write(
+        repo.path().join("test_setting.py"),
+        "import sys\n\ndef test_setting():\n    assert sys.fixture_startup_setting == 'before'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_other.py"),
+        "def test_other():\n    assert True\n",
+    )
+    .unwrap();
+
+    let run = || {
+        let path = state.path().join("run.json");
+        let result = Command::new(pyrn_bin())
+            .current_dir(repo.path())
+            .args(["run", "--python", &python, "-w", "2", "--role", "verify"])
+            .args([
+                "--tier",
+                "strict",
+                "--cache",
+                "--trace-granularity",
+                "symbol",
+            ])
+            .arg("--cache-dir")
+            .arg(state.path())
+            .args(["--json", "--json-out"])
+            .arg(&path)
+            .env("PYTHONPATH", repo.path())
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("PYTEST_PLUGINS")
+            .output()
+            .unwrap();
+        let report = fs::read(&path)
+            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&result.stderr)));
+        (result.status.code(), parse_json_stdout(&report))
+    };
+    let (exit, cold) = run();
+    assert_eq!(exit, Some(0), "{cold}");
+    assert_eq!(cold["passed"], 2, "{cold}");
+    let (exit, warm) = run();
+    assert_eq!(exit, Some(0), "{warm}");
+    assert_eq!(warm["tests_cached"], 2, "{warm}");
+
+    fs::write(&input, "VALUE = 'changed'\n").unwrap();
+    let (exit, edited) = run();
+    assert_eq!(exit, Some(1), "{edited}");
+    assert_eq!(edited["tests_cached"], 0, "{edited}");
+    assert!(edited["results"].as_array().unwrap().iter().any(|row| {
+        row["nodeid"] == "test_setting.py::test_setting" && row["outcome"] == "failed"
+    }));
+}
+
+#[test]
 fn warm_trace_rebuild_retains_cached_dependency_witnesses() {
     let Some(python) = find_test_python() else {
         return;
