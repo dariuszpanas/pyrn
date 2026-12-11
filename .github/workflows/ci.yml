@@ -113,8 +113,11 @@ jobs:
           if docker image inspect "$ACTIONLINT_IMAGE" >/dev/null 2>&1; then
             exit 0
           fi
+          # This image is public. Keep its pull independent of runner registry credentials.
+          pull_config="$(mktemp -d "$RUNNER_TEMP/actionlint-docker.XXXXXX")"
+          printf '%s\n' '{"auths":{"https://index.docker.io/v1/":{}}}' > "$pull_config/config.json"
           for attempt in 1 2 3; do
-            if timeout --kill-after=10s 90s docker image pull "$ACTIONLINT_IMAGE" &&
+            if timeout --kill-after=10s 90s docker --config "$pull_config" image pull "$ACTIONLINT_IMAGE" &&
                 docker image inspect "$ACTIONLINT_IMAGE" >/dev/null; then
               exit 0
             fi
