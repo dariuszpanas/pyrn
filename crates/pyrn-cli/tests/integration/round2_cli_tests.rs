@@ -898,6 +898,105 @@ def test_a(shared_state):
 }
 
 #[test]
+fn module_fixture_cache_misses_rerun_selected_consumers() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let dependency = repo.path().join("shared_input.py");
+    fs::write(&dependency, "VALID = True\n").unwrap();
+    fs::write(
+        repo.path().join(".pyrn.toml"),
+        "tainted_markers = [\"always_run\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\nmarkers = always_run: execute on every run\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("conftest.py"),
+        r#"
+import pytest
+
+@pytest.fixture(scope="module")
+def shared_state():
+    seen = []
+    yield seen
+    assert sorted(seen) == ["a", "b"], f"module fixture saw {seen!r}"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_dependency.py"),
+        r#"
+def test_a(shared_state):
+    from shared_input import VALID
+    shared_state.append("a")
+    assert VALID
+
+def test_b(shared_state):
+    shared_state.append("b")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_tainted.py"),
+        r#"
+import pytest
+
+def test_a(shared_state):
+    shared_state.append("a")
+
+@pytest.mark.always_run
+def test_b(shared_state):
+    shared_state.append("b")
+
+def test_independent_neighbor():
+    assert True
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    )
+    .unwrap();
+
+    let run = || run_scoped_fixture_suite(&python, repo.path(), state.path(), "4", "0");
+    let (exit, cold) = run();
+    assert_eq!(exit, Some(0), "{cold}");
+    assert_eq!(cold["passed"], 6, "{cold}");
+    let (exit, warm) = run();
+    assert_eq!(exit, Some(0), "{warm}");
+    assert_eq!(warm["tests_cached"], 4, "{warm}");
+    assert_eq!(warm["passed"], 2, "{warm}");
+
+    fs::write(&dependency, "VALID = False\n").unwrap();
+    let (exit, edited) = run();
+    assert_eq!(exit, Some(1), "{edited}");
+    assert_eq!(edited["failed"], 1, "{edited}");
+    assert_eq!(edited["errors"], 0, "{edited}");
+    assert_eq!(edited["tests_cached"], 2, "{edited}");
+    let rows = edited["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 6, "{edited}");
+    for (nodeid, outcome) in [
+        ("test_dependency.py::test_a", "failed"),
+        ("test_dependency.py::test_b", "passed"),
+        ("test_independent.py::test_independent", "cached"),
+        ("test_tainted.py::test_independent_neighbor", "cached"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| row["nodeid"] == nodeid && row["outcome"] == outcome),
+            "{edited}"
+        );
+    }
+}
+
+#[test]
 fn root_conftest_fixture_survives_work_units_and_checks_dependency() {
     let Some(python) = find_test_python() else {
         return;

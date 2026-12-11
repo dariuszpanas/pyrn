@@ -17,8 +17,8 @@ pub mod daemon;
 pub mod diagnostics;
 pub mod discovery;
 pub mod env_fp;
+mod fixture_lifecycle;
 pub mod isolation;
-mod package_lifecycle;
 mod plugin_cache;
 pub mod progress;
 pub mod protocol;
@@ -847,16 +847,29 @@ pub async fn execute_unified_run_with_env(
                 .as_ref()
                 .is_none_or(|files| files.get(file).is_some_and(|nodeids| !nodeids.is_empty()))
     };
-    let package_lifecycles = {
+    let fixture_lifecycles = {
         let candidates = || {
             discovered_paths
                 .iter()
                 .map(String::as_str)
                 .filter(|file| file_selected(file))
         };
-        let mut lifecycles =
-            package_lifecycle::PackageLifecycles::scan(&project_root, candidates(), Some(&tree));
-        if package_lifecycle::may_have_package_fixtures(&project_root, candidates()) {
+        let mut lifecycles = fixture_lifecycle::FixtureLifecycles::scan_package_initializers(
+            &project_root,
+            candidates(),
+            Some(&tree),
+        );
+        let include_module_fixtures = opts.cache
+            && !run_cfg.collect_only
+            && candidates().any(|file| {
+                graph
+                    .deferred_fixture_teardown_consumers(file)
+                    .next()
+                    .is_some()
+            });
+        if include_module_fixtures
+            || fixture_lifecycle::may_have_package_fixtures(&project_root, candidates())
+        {
             let python =
                 resolve_python_exe_for_project(&run_cfg.python_exe, &project_root, &env_map)
                     .map(|path| path.to_string_lossy().into_owned())
@@ -869,7 +882,10 @@ pub async fn execute_unified_run_with_env(
                 &python,
             )?;
             files.retain(|file| file_selected(&file.rel_path));
-            lifecycles.add_fixture_groups(&project_root, &files, &tree);
+            lifecycles.add_package_fixtures(&project_root, &files, &tree);
+            if include_module_fixtures {
+                lifecycles.add_module_fixtures(&files, &graph);
+            }
         }
         lifecycles
     };
@@ -965,7 +981,7 @@ pub async fn execute_unified_run_with_env(
             }
         }
         files.retain(|file| file_selected(file));
-        package_lifecycles.include_siblings(&mut files);
+        fixture_lifecycles.include_siblings(&mut files);
         (Some(imp), files)
     } else {
         discovered_paths.retain(|file| file_selected(file));
@@ -1137,7 +1153,7 @@ pub async fn execute_unified_run_with_env(
                 .and_then(|m| m.get(file))
                 .is_some_and(|v| !v.is_empty())
     };
-    let package_file_cacheable =
+    let lifecycle_file_cacheable =
         |file: &str| !run_cfg.last_failed && !run_cfg.failed_first && !has_per_file_selector(file);
 
     let file_collection_keys: BTreeMap<String, FileCollectionKeyRecord> =
@@ -1163,7 +1179,7 @@ pub async fn execute_unified_run_with_env(
     let mut static_total_by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut static_cached_by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut key_by_base_nodeid: BTreeMap<String, TestCacheKeyRecord> = BTreeMap::new();
-    let mut package_hit_records = Vec::new();
+    let mut lifecycle_hit_records = Vec::new();
 
     let mut cas_opt = if cas_env_fp_opt.is_some() {
         match open_cas_cache_recovering(&layout.cas_db_path) {
@@ -1192,16 +1208,16 @@ pub async fn execute_unified_run_with_env(
     if let (Some(cas), Some(cas_env_fp)) = (cas_opt.as_mut(), cas_env_fp_opt.as_deref())
         && !bypass_cas_reads
     {
-        let package_keys = package_lifecycles.cache_keys(
+        let lifecycle_keys = fixture_lifecycles.cache_keys(
             &selected_files,
             &selected_key_records,
-            package_file_cacheable,
+            lifecycle_file_cacheable,
             |_| true,
         );
         let cacheable_keys: Vec<String> = selected_key_records
             .iter()
             .filter(|r| !r.safety.is_tainted())
-            .filter_map(|r| package_lifecycles.cache_key(r, &package_keys))
+            .filter_map(|r| fixture_lifecycles.cache_key(r, &lifecycle_keys))
             .map(str::to_owned)
             .collect();
 
@@ -1218,8 +1234,8 @@ pub async fn execute_unified_run_with_env(
                 .entry(rec.file_path.clone())
                 .or_insert(0) += 1;
             if !rec.safety.is_tainted()
-                && let Some(hit) = package_lifecycles
-                    .cache_key(&rec, &package_keys)
+                && let Some(hit) = fixture_lifecycles
+                    .cache_key(&rec, &lifecycle_keys)
                     .and_then(|key| hits.get(key))
             {
                 *static_cached_by_file
@@ -1243,8 +1259,8 @@ pub async fn execute_unified_run_with_env(
                     attempts: 0,
                     longrepr: Some(format!("CAS hit (saved {:.1}ms)", hit.duration_ms)),
                 });
-                if package_lifecycles.root(&rec.file_path).is_some() {
-                    package_hit_records.push(rec);
+                if fixture_lifecycles.contains_test(&rec) {
+                    lifecycle_hit_records.push(rec);
                 }
                 continue;
             }
@@ -1272,7 +1288,7 @@ pub async fn execute_unified_run_with_env(
         for (file, rec) in &file_collection_keys {
             if !rec.pure_static_collection_surface
                 || has_per_file_selector(file)
-                || package_lifecycles.root(file).is_some()
+                || fixture_lifecycles.root(file).is_some()
                 || static_cached_by_file.get(file).copied().unwrap_or(0) > 0
             {
                 continue;
@@ -1385,16 +1401,19 @@ pub async fn execute_unified_run_with_env(
 
     // One miss (or a file that still needs collection) requires real execution of all
     // selected siblings. Pytest must see the same item set at setup and teardown.
-    if !package_hit_records.is_empty() {
+    if !lifecycle_hit_records.is_empty() {
         let mut required_files: BTreeSet<String> = files_to_run.into_iter().collect();
-        package_lifecycles.include_siblings(&mut required_files);
-        for rec in package_hit_records {
+        fixture_lifecycles.include_siblings(&mut required_files);
+        for rec in lifecycle_hit_records {
             if required_files.contains(&rec.file_path) {
-                exclude_by_file.remove(&rec.file_path);
                 cached_base_nodeids.remove(&rec.nodeid);
                 key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
             }
         }
+        exclude_by_file.retain(|_, members| {
+            members.retain(|nodeid| cached_base_nodeids.contains(nodeid));
+            !members.is_empty()
+        });
         files_to_run = required_files.into_iter().collect();
         cached_records.retain(|rec| cached_base_nodeids.contains(&rec.nodeid));
     }
@@ -1480,7 +1499,7 @@ pub async fn execute_unified_run_with_env(
                     .iter()
                     .filter(|f| {
                         !has_per_file_selector(f)
-                            && package_lifecycles.root(f).is_none()
+                            && fixture_lifecycles.root(f).is_none()
                             && file_collection_keys
                                 .get(*f)
                                 .is_some_and(|r| r.pure_static_collection_surface)
@@ -2041,12 +2060,12 @@ pub async fn execute_unified_run_with_env(
                 .iter()
                 .map(|(nid, _)| nid.as_str())
                 .collect();
-            let package_seed_keys =
+            let lifecycle_seed_keys =
                 if total_run_failures == 0 && report.collection_errors.is_empty() {
-                    package_lifecycles.cache_keys(
+                    fixture_lifecycles.cache_keys(
                         &selected_files,
                         key_by_base_nodeid.values(),
-                        package_file_cacheable,
+                        lifecycle_file_cacheable,
                         |rec| eligible_set.contains(rec.nodeid.as_str()),
                     )
                 } else {
@@ -2060,7 +2079,7 @@ pub async fn execute_unified_run_with_env(
                 if key_rec.safety.is_tainted() {
                     continue;
                 }
-                let Some(cache_key) = package_lifecycles.cache_key(key_rec, &package_seed_keys)
+                let Some(cache_key) = fixture_lifecycles.cache_key(key_rec, &lifecycle_seed_keys)
                 else {
                     continue;
                 };
@@ -2147,11 +2166,11 @@ pub async fn execute_unified_run_with_env(
                         lower_tier,
                         &checkout_id,
                     );
-                    let tier_package_keys = package_lifecycles.cache_keys(
+                    let tier_lifecycle_keys = fixture_lifecycles.cache_keys(
                         &selected_files,
                         &tier_key_vec,
-                        package_file_cacheable,
-                        |rec| package_seed_keys.contains_key(&rec.nodeid),
+                        lifecycle_file_cacheable,
+                        |rec| lifecycle_seed_keys.contains_key(&rec.nodeid),
                     );
                     let tier_keys: BTreeMap<String, TestCacheKeyRecord> = tier_key_vec
                         .into_iter()
@@ -2166,7 +2185,7 @@ pub async fn execute_unified_run_with_env(
                             continue;
                         }
                         let Some(cache_key) =
-                            package_lifecycles.cache_key(key_rec, &tier_package_keys)
+                            fixture_lifecycles.cache_key(key_rec, &tier_lifecycle_keys)
                         else {
                             continue;
                         };
@@ -2226,7 +2245,7 @@ pub async fn execute_unified_run_with_env(
             .filter(|ecf| {
                 ecf.clean_unexecuted_worker
                     && !has_per_file_selector(&ecf.file_path)
-                    && package_lifecycles.root(&ecf.file_path).is_none()
+                    && fixture_lifecycles.root(&ecf.file_path).is_none()
                     && !files_with_results.contains(&ecf.file_path)
                     && file_collection_keys
                         .get(&ecf.file_path)
