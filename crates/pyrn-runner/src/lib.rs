@@ -1557,7 +1557,6 @@ pub async fn execute_unified_run_with_env(
         rep
     } else {
         let mut exec_cfg = run_cfg.clone();
-        exec_cfg.env_overrides = combined_overrides.clone();
         if use_daemon {
             // Send raw client overrides so the daemon merges its startup `-m`, `-c`, and `--`
             // defaults once and attests the effective contract back on `RunReport`.
@@ -1565,11 +1564,13 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.config_file = orig_client_config_file.clone();
             exec_cfg.extra_pytest_args = orig_client_extra_args.clone();
         }
-        // On cold runs, pass the exact resolved interpreter that was fingerprinted.
+        // On cold runs, pass the exact resolved absolute interpreter path and environment
+        // overrides that were fingerprinted so worker execution always matches the CAS key.
         if !use_daemon {
             if let Some((ref interp_fp, _)) = runtime_fp_opt {
                 exec_cfg.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
             }
+            exec_cfg.env_overrides = combined_overrides.clone();
             if collection_env_fp_opt.is_some() {
                 let pure_set: BTreeSet<String> = files_to_run
                     .iter()
