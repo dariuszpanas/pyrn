@@ -146,6 +146,116 @@ def pytest_collection_modifyitems():
 }
 
 #[tokio::test]
+async fn source_line_readers_rerun_after_comment_only_dependency_edit() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check symbol tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let dependency = repo.join("dependency.py");
+    let original = "def line_source():\n    value = 1\n    return value\n";
+    write_text(&dependency, original);
+    write_text(&repo.join("reference.py"), original);
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    for (file, imports, assertion) in [
+        (
+            "test_raw_line_table.py",
+            "",
+            "observed.__code__.co_linetable == reference.__code__.co_linetable",
+        ),
+        (
+            "test_find_line_starts.py",
+            "from dis import findlinestarts as line_starts\n",
+            "list(line_starts(observed.__code__)) == list(line_starts(reference.__code__))",
+        ),
+        (
+            "test_instruction_lines.py",
+            "import dis as bytecode\n",
+            "positions(bytecode.get_instructions(observed)) == positions(bytecode.get_instructions(reference))",
+        ),
+        (
+            "test_bytecode_lines.py",
+            "from dis import Bytecode\n",
+            "positions(Bytecode(observed)) == positions(Bytecode(reference))",
+        ),
+    ] {
+        write_text(
+            &repo.join("tests").join(file),
+            &format!(
+                "{imports}from dependency import line_source as observed\n\
+                 from reference import line_source as reference\n\n\
+                 def positions(instructions):\n    return [item.positions for item in instructions]\n\n\
+                 def test_reader():\n    assert {assertion}\n"
+            ),
+        );
+    }
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "from dependency import line_source\n\ndef test_independent():\n    assert line_source() == 1\n",
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTHONPATH".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("cold run");
+    assert!(cold.report.trace_symbols_verified);
+    assert_eq!(cold.report.passed, 5, "{:?}", cold.report.results);
+    let warm = run().await.expect("warm run");
+    assert_eq!(warm.report.tests_cached, 5, "{:?}", warm.report.results);
+
+    write_text(
+        &dependency,
+        "# Shift the source positions.\ndef line_source():\n    # Shift the relative offsets.\n    value = 1\n    return value\n",
+    );
+    let changed = run().await.expect("run after editing the observed source");
+    assert_eq!(changed.report.failed, 4, "{:?}", changed.report.results);
+    assert_eq!(
+        changed.report.tests_cached, 1,
+        "{:?}",
+        changed.report.results
+    );
+    assert!(
+        changed.report.results.iter().any(|result| {
+            result.nodeid == "tests/test_independent.py::test_independent"
+                && result.outcome == TestOutcome::Cached
+        }),
+        "{:?}",
+        changed.report.results
+    );
+}
+
+#[tokio::test]
 async fn verified_initializer_preserves_cache_for_unentered_lazy_imports() {
     let Some(python) = test_python() else {
         return;
