@@ -182,9 +182,14 @@ struct DaemonStatusSnapshot {
     daemon_runtime_env_fp: Option<String>,
 }
 
-fn verified_daemon_runtime_fp(fp: Option<&str>, workers: &[LiveWorker]) -> Option<String> {
+fn verified_daemon_runtime_fp(
+    fp: Option<&str>,
+    opaque_startup: bool,
+    workers: &[LiveWorker],
+) -> Option<String> {
     fp.filter(|_| {
-        !workers.is_empty()
+        !opaque_startup
+            && !workers.is_empty()
             && workers
                 .iter()
                 .all(|worker| worker.unverified_audit_callback == Some(false))
@@ -220,6 +225,7 @@ impl DaemonStatusSnapshot {
             extra_pytest_args: rt.cfg.extra_pytest_args.clone(),
             daemon_runtime_env_fp: verified_daemon_runtime_fp(
                 rt.daemon_runtime_env_fp.as_deref(),
+                rt.opaque_startup,
                 &rt.pool,
             ),
         }
@@ -247,6 +253,7 @@ struct DaemonRuntime {
     /// Normalized active environment map (matches `collect_normalized_env` for `env_fp::env_get`).
     active_env_normalized: BTreeMap<String, String>,
     daemon_runtime_env_fp: Option<String>,
+    opaque_startup: bool,
     /// Effective `(config_file, extra_pytest_args, passthrough_stdout)` currently booted on `pool`.
     active_config_file: Option<PathBuf>,
     active_extra_pytest_args: Vec<String>,
@@ -981,7 +988,13 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
     );
     let resolved_python = initial_runtime_env
         .as_ref()
-        .map(|(fp, _)| fp.resolved_python_exe.to_string_lossy().into_owned())
+        .map(|(evidence, _)| {
+            evidence
+                .interpreter
+                .resolved_python_exe
+                .to_string_lossy()
+                .into_owned()
+        })
         .or_else(|| {
             resolve_python_exe_for_project(
                 &cfg.python_exe,
@@ -991,6 +1004,9 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
             .map(|p| p.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| cfg.python_exe.clone());
+    let opaque_startup = initial_runtime_env
+        .as_ref()
+        .is_some_and(|(evidence, _)| evidence.opaque_startup);
     let daemon_runtime_env_fp = initial_runtime_env.map(|(_, fp)| fp);
 
     let initial_worker_args = crate::discovery::effective_worker_pytest_args_with_env(
@@ -1161,6 +1177,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         active_env_canon,
         active_env_normalized,
         daemon_runtime_env_fp,
+        opaque_startup,
         active_config_file: config_file,
         active_extra_pytest_args,
         active_passthrough_stdout: false,
@@ -1363,8 +1380,11 @@ async fn handle_daemon_connection(
                 .unwrap_or_else(|e| e.into_inner().clone());
             let daemon_runtime_env_fp = if check_audit_callbacks {
                 if let Some(rt) = runtime_guard.as_mut() {
-                    let fp =
-                        verified_daemon_runtime_fp(rt.daemon_runtime_env_fp.as_deref(), &rt.pool);
+                    let fp = verified_daemon_runtime_fp(
+                        rt.daemon_runtime_env_fp.as_deref(),
+                        rt.opaque_startup,
+                        &rt.pool,
+                    );
                     if fp.is_some() && confirm_idle_worker_audit_callbacks(&mut rt.pool).await {
                         fp
                     } else {
@@ -1825,6 +1845,9 @@ async fn execute_daemon_run_locked(
         &effective_env_normalized,
         None,
     );
+    let opaque_startup = new_runtime_env
+        .as_ref()
+        .is_some_and(|(evidence, _)| evidence.opaque_startup);
     let new_runtime_env_fp = new_runtime_env.as_ref().map(|(_, fp)| fp.clone());
     let runtime_env_changed = new_runtime_env_fp != rt.daemon_runtime_env_fp;
 
@@ -1839,7 +1862,13 @@ async fn execute_daemon_run_locked(
     let effective_pythonpath = env_fp::env_get(&effective_env_normalized, "PYTHONPATH");
     let effective_python_exe = new_runtime_env
         .as_ref()
-        .map(|(fp, _)| fp.resolved_python_exe.to_string_lossy().into_owned())
+        .map(|(evidence, _)| {
+            evidence
+                .interpreter
+                .resolved_python_exe
+                .to_string_lossy()
+                .into_owned()
+        })
         .unwrap_or_else(|| rt.spawn_spec.python_exe.clone());
     let discovery_env = DiscoveryEnv {
         addopts: effective_env_addopts,
@@ -2060,7 +2089,8 @@ async fn execute_daemon_run_locked(
         rt.pool_has_executed_runs = false;
         rt.active_initial_conftests.clear();
 
-        if let Some((ref interp_fp, _)) = new_runtime_env {
+        if let Some((ref evidence, _)) = new_runtime_env {
+            let interp_fp = &evidence.interpreter;
             rt.spawn_spec.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
             if runtime_env_changed
                 && let Ok(pycache_prefix) =
@@ -2123,6 +2153,7 @@ async fn execute_daemon_run_locked(
         rt.active_env_canon = effective_env_canon;
         rt.active_env_normalized = effective_env_normalized;
         rt.daemon_runtime_env_fp = new_runtime_env_fp;
+        rt.opaque_startup = opaque_startup;
         rt.active_config_file = effective_config_file.clone();
         rt.active_extra_pytest_args = effective_raw_extra_args.clone();
         rt.active_passthrough_stdout = params.passthrough_stdout;
@@ -2351,8 +2382,11 @@ async fn execute_daemon_run_locked(
 
     rt.pool_has_executed_runs = true;
 
-    let mut acknowledged_runtime_fp =
-        verified_daemon_runtime_fp(rt.daemon_runtime_env_fp.as_deref(), &surviving);
+    let mut acknowledged_runtime_fp = verified_daemon_runtime_fp(
+        rt.daemon_runtime_env_fp.as_deref(),
+        rt.opaque_startup,
+        &surviving,
+    );
     let has_exclusions = params
         .exclude_nodeids_by_file
         .as_ref()

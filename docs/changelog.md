@@ -41,6 +41,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   audit hook registration during a worker's lifetime. A callback can observe code
   while Python tracing is suspended.
   [Audit callback dependencies](https://github.com/dariuszpanas/pyrn/issues/387)
+- **Python startup callbacks** can retain state across daemon requests. Verify now
+  runs without result reuse in daemon environments with opaque Python startup code.
+  Fresh-process runs use a new cache partition for those environments.
+  [Startup callback state](https://github.com/dariuszpanas/pyrn/issues/389)
 
 - **Directory listing dependencies** invalidate Verify cache results when directory entries change,
   including Git-ignored entries. Independent tests can still reuse cached results.

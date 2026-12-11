@@ -86,6 +86,164 @@ async fn stop_daemon(
 }
 
 #[tokio::test]
+async fn warm_daemon_startup_audit_state_change_reruns_reader() {
+    const FIXTURE_ROOT: &str = "PYRN_TEST_STARTUP_AUDIT_FIXTURE_ROOT";
+    let Some(root) = std::env::var_os(FIXTURE_ROOT).map(PathBuf::from) else {
+        let Some(python) = test_python() else {
+            return;
+        };
+        if !std::process::Command::new(&python)
+            .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+            .output()
+            .expect("check symbol tracing support")
+            .status
+            .success()
+        {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let startup = temp.path().join("startup");
+        fs::create_dir(&startup).unwrap();
+        fs::write(
+            startup.join("sitecustomize.py"),
+            r#"import sys
+
+changed = False
+
+def listen(event, args):
+    global changed
+    if event == "example.startup_audit_update":
+        changed = True
+    elif event == "example.startup_audit_read":
+        args[0].append(changed)
+
+sys.addaudithook(listen)
+"#,
+        )
+        .unwrap();
+
+        // Keep Python's startup environment local to this test's daemon and workers.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon_lf_reruns_py311_tests::warm_daemon_startup_audit_state_change_reruns_reader",
+                "--nocapture",
+            ])
+            .env(FIXTURE_ROOT, temp.path())
+            .env("PYRN_TEST_PYTHON", python)
+            .env("PYTHONPATH", startup)
+            .env("PYTHONHASHSEED", "0")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("PYTEST_PLUGINS")
+            .output()
+            .expect("run the isolated startup audit fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "isolated audit fixture failed: stdout={stdout}\nstderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    let python = std::env::var("PYRN_TEST_PYTHON").expect("fixture Python");
+    let repo = root.join("repo");
+    let cache = root.join("cache");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("test_listener.py"),
+        r#"import sys
+
+def test_read():
+    observed = []
+    sys.audit("example.startup_audit_read", observed)
+    assert observed == [False]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_update.py"),
+        r#"import sys
+
+def test_update():
+    sys.audit("example.startup_audit_update")
+    observed = []
+    sys.audit("example.startup_audit_read", observed)
+    assert observed == [True]
+"#,
+    )
+    .unwrap();
+
+    let (handle, _) = start_daemon_with_cfg(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache.clone()),
+        config_file: None,
+        markers: None,
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    })
+    .await;
+    let opts = |target: &str| UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache.clone()),
+            targets: vec![target.to_owned()],
+            trace_granularity: "symbol".to_owned(),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: true,
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let reader = "test_listener.py::test_read";
+    let read = execute_unified_run(&opts(reader)).await.unwrap();
+    let repeat = execute_unified_run(&opts(reader)).await.unwrap();
+    let update = execute_unified_run(&opts("test_update.py::test_update"))
+        .await
+        .unwrap();
+    let changed = execute_unified_run(&opts(reader)).await;
+    stop_daemon(&repo, &cache, &python, SlotRole::Verify, handle).await;
+    let changed = changed.unwrap();
+    assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+
+    for (phase, output, nodeid, expected) in [
+        ("read", read, reader, TestOutcome::Passed),
+        ("repeat", repeat, reader, TestOutcome::Passed),
+        (
+            "update",
+            update,
+            "test_update.py::test_update",
+            TestOutcome::Passed,
+        ),
+        ("changed state", changed, reader, TestOutcome::Failed),
+    ] {
+        assert_eq!(output.report.mode, "warm-daemon", "{phase}");
+        assert_eq!(output.report.tests_cached, 0, "{phase}");
+        assert_eq!(output.report.worker_restarts, 0, "{phase}");
+        let [result] = output.report.results.as_slice() else {
+            panic!(
+                "{phase}: expected one result, got {:?}",
+                output.report.results
+            );
+        };
+        assert_eq!(result.nodeid, nodeid, "{phase}");
+        assert_eq!(result.outcome, expected, "{phase}");
+    }
+}
+
+#[tokio::test]
 async fn warm_daemon_audit_callback_registration_invalidates_prior_pass() {
     run_daemon_audit_callback_registration(false).await;
 }
