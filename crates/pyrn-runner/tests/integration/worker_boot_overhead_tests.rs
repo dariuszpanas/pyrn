@@ -497,6 +497,121 @@ async fn warm_daemon_keeps_boot_capture_active_for_traced_runs() {
 }
 
 #[tokio::test]
+async fn daemon_recycles_when_an_ignored_optional_plugin_input_appears() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let plugin = tmp.path().join("plugin");
+    let cache = tmp.path().join("cache");
+    // The daemon core fingerprint skips coverage sidecar names.
+    let asset = ".coverage.optional_settings.txt";
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(repo.join(".gitignore"), format!("/{asset}\n")).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&repo)
+        .status()
+        .expect("initialize fixture repository");
+    assert!(status.success());
+    fs::write(
+        plugin.join("optional_settings_plugin.py"),
+        r#"import sys
+from pathlib import Path
+
+try:
+    sys.optional_settings_value = Path(".coverage.optional_settings.txt").read_text()
+except FileNotFoundError:
+    sys.optional_settings_value = "default"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_optional.py"),
+        "import sys\n\ndef test_setting():\n    assert sys.optional_settings_value == 'default'\n",
+    )
+    .unwrap();
+
+    let role = SlotRole::Agent;
+    let serve_cfg = DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role,
+        cache_dir: Some(cache.clone()),
+        config_file: None,
+        markers: None,
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    };
+    let handle = tokio::spawn(async move { serve_daemon(serve_cfg).await });
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if let Ok(DaemonResponse::Status { .. }) =
+                daemon_status(&repo, &python, role, Some(&cache)).await
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("warm daemon failed to start");
+
+    // The first request returns no traces, so only worker startup can convey the absence.
+    let mut run_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        role,
+        cache_dir: Some(cache.clone()),
+        workers: Some(1),
+        trace: false,
+        trace_granularity: "symbol".to_owned(),
+        extra_pytest_args: vec!["-p".to_owned(), "optional_settings_plugin".to_owned()],
+        env_overrides: BTreeMap::from([
+            (
+                "PYTHONPATH".to_owned(),
+                plugin.to_string_lossy().into_owned(),
+            ),
+            ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+            (
+                "PYTEST_ADDOPTS".to_owned(),
+                pyrn_runner::ENV_REMOVE_SENTINEL.to_owned(),
+            ),
+            (
+                "PYTEST_PLUGINS".to_owned(),
+                pyrn_runner::ENV_REMOVE_SENTINEL.to_owned(),
+            ),
+        ]),
+        ..RunConfig::default()
+    };
+    let unchanged = execute_via_daemon(&run_cfg).await;
+    fs::write(repo.join(asset), "created").unwrap();
+    run_cfg.trace = true;
+    let changed = execute_via_daemon(&run_cfg).await;
+    let _ = daemon_stop(&repo, &python, role, Some(&cache)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+
+    let unchanged = unchanged.expect("untraced daemon run while the optional file is absent");
+    assert_eq!(unchanged.exit_code, 0, "{:?}", unchanged.results);
+    assert_eq!(unchanged.passed, 1, "{:?}", unchanged.results);
+    assert!(unchanged.traces.is_empty(), "{:?}", unchanged.traces);
+    let changed = changed.expect("traced daemon run after the optional file appears");
+    assert_eq!(changed.exit_code, 1, "{:?}", changed.results);
+    assert!(
+        changed.results.iter().any(|row| {
+            row.nodeid == "tests/test_optional.py::test_setting"
+                && row.outcome == pyrn_runner::protocol::TestOutcome::Failed
+        }),
+        "{:?}",
+        changed.results
+    );
+}
+
+#[tokio::test]
 async fn in_repo_venv_reload_never_overwrites_classic_pyc() {
     let Some(python) = test_python() else {
         return;

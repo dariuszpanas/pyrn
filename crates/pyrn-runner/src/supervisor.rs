@@ -326,6 +326,8 @@ pub struct LiveWorker {
     pub tainted_dynamic_plugin: bool,
     /// True when this worker confirmed loading its boot `reflect_symbol_lines` table in `Hello`.
     pub reflect_lines_loaded: bool,
+    /// Complete boot absence manifest, or `None` if the worker could not send it in `Hello`.
+    pub boot_absent_assets: Option<Vec<String>>,
 }
 
 struct AuthenticatedWorkerHello {
@@ -333,6 +335,7 @@ struct AuthenticatedWorkerHello {
     boot_ms: f64,
     pid: u32,
     reflect_lines_loaded: bool,
+    boot_absent_assets: Option<Vec<String>>,
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
 }
@@ -457,6 +460,7 @@ async fn authenticate_worker_hello(
         pid,
         boot_ms,
         reflect_lines_loaded,
+        boot_absent_assets,
         ..
     }) = serde_json::from_str::<WorkerEvent>(line.trim_end())
     else {
@@ -470,6 +474,7 @@ async fn authenticate_worker_hello(
         boot_ms,
         pid,
         reflect_lines_loaded,
+        boot_absent_assets,
         reader,
         writer: write_half,
     })
@@ -876,6 +881,7 @@ pub async fn spawn_worker_with_generation(
         loaded_subdir_conftests: BTreeSet::new(),
         tainted_dynamic_plugin: false,
         reflect_lines_loaded: hello.reflect_lines_loaded,
+        boot_absent_assets: hello.boot_absent_assets,
     })
 }
 
@@ -1379,6 +1385,7 @@ pub async fn spawn_worker_pool(
             loaded_subdir_conftests: BTreeSet::new(),
             tainted_dynamic_plugin: false,
             reflect_lines_loaded: hello.reflect_lines_loaded,
+            boot_absent_assets: hello.boot_absent_assets,
         });
     }
 
@@ -3372,6 +3379,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         loaded_subdir_conftests: BTreeSet::new(),
                         tainted_dynamic_plugin: false,
                         reflect_lines_loaded: hello.reflect_lines_loaded,
+                        boot_absent_assets: hello.boot_absent_assets,
                     };
                     handles.push(state.spawn_worker_task(
                         live,
@@ -3426,6 +3434,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
+                    boot_absent_assets: hello.boot_absent_assets,
                 };
                 handles.push(state.spawn_worker_task(
                     live,
@@ -3486,6 +3495,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
+                    boot_absent_assets: hello.boot_absent_assets,
                 };
                 handles.push(state.spawn_worker_task(
                     live,

@@ -376,6 +376,14 @@ impl DependencyGraph {
             key_hasher.update(b"\0");
             key_hasher.update(closure_digest.as_bytes());
             key_hasher.update(b"\0");
+            if let Some(assets) = self.test_boot_absent_assets.get(&t.nodeid) {
+                key_hasher.update(b"absent-boot-assets\0");
+                key_hasher.update(&(assets.len() as u64).to_le_bytes());
+                for asset in assets {
+                    key_hasher.update(&(asset.len() as u64).to_le_bytes());
+                    key_hasher.update(asset.as_bytes());
+                }
+            }
             if reads_interpreter_prefix && let Some(prefix) = interpreter_prefix {
                 key_hasher.update(b"interpreter-prefix\0");
                 key_hasher.update(prefix.as_bytes());

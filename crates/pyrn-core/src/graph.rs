@@ -1512,6 +1512,7 @@ pub struct DependencyGraph {
     /// Safety classification per test node (parallel to `self.tests`).
     pub test_safety: Vec<CacheSafety>,
     test_deferred_fixture_teardown: Vec<bool>,
+    pub(crate) test_boot_absent_assets: BTreeMap<String, Vec<String>>,
     pub(crate) test_reads_interpreter_prefix: Vec<bool>,
     /// Initializers observed only entering module code in each verified test file.
     initializer_preamble_traces: BTreeMap<String, BTreeSet<String>>,
@@ -1761,7 +1762,18 @@ impl DependencyGraph {
     pub fn build(
         tree: &dyn TreeSource,
         dynamic: Option<&DynamicTraceIndex>,
+        config: GraphConfig,
+    ) -> Self {
+        Self::build_with_verified_boot_absence(tree, dynamic, config, &BTreeSet::new())
+    }
+
+    /// Build using boot assets that the caller verified are absent from the live checkout.
+    #[must_use]
+    pub fn build_with_verified_boot_absence(
+        tree: &dyn TreeSource,
+        dynamic: Option<&DynamicTraceIndex>,
         mut config: GraphConfig,
+        verified_boot_absence: &BTreeSet<String>,
     ) -> Self {
         let total_start = Instant::now();
         let all_paths = tree.paths();
@@ -3808,7 +3820,7 @@ impl DependencyGraph {
                         add_dynamic_edge(&norm_py, EdgeKind::DynamicTraceAsset, SymbolFilter::All);
                     }
                 }
-                for asset_dep in &agg.read_assets {
+                for asset_dep in agg.read_assets.iter().chain(&agg.boot_absent_assets) {
                     let norm_asset = normalize_rel_path(asset_dep);
                     if !norm_asset.is_empty() {
                         file_refs.insert(norm_asset.clone());
@@ -4273,6 +4285,11 @@ impl DependencyGraph {
                             taint_reasons.insert(format!("unindexed_read_asset:{norm_asset}"));
                         }
                     }
+                    for asset in &d.boot_absent_assets {
+                        if !has_verified_trace || !verified_boot_absence.contains(asset) {
+                            taint_reasons.insert(format!("unverified_boot_asset_absence:{asset}"));
+                        }
+                    }
                     if !taint_reasons.is_empty() {
                         return (
                             CacheSafety::TaintedAlwaysRun {
@@ -4686,6 +4703,24 @@ impl DependencyGraph {
                 })
             })
         });
+        let test_boot_absent_assets = dynamic.map_or_else(BTreeMap::new, |index| {
+            tests
+                .iter()
+                .filter_map(|test| {
+                    let deps = index
+                        .by_base_nodeid
+                        .get(&base_nodeid(&test.nodeid))
+                        .or_else(|| index.by_test_file.get(&test.file_path))?;
+                    if deps.boot_absent_assets.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        test.nodeid.clone(),
+                        deps.boot_absent_assets.iter().cloned().collect(),
+                    ))
+                })
+                .collect()
+        });
         let mut graph = Self {
             config,
             timings,
@@ -4701,6 +4736,7 @@ impl DependencyGraph {
             tests_by_file,
             test_safety,
             test_deferred_fixture_teardown: per_test_deferred_non_fn_teardown.clone(),
+            test_boot_absent_assets,
             test_reads_interpreter_prefix,
             initializer_preamble_traces,
             env_fingerprint,
