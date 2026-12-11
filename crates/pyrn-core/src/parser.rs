@@ -7219,9 +7219,15 @@ fn is_source_reader_name(name: &str) -> bool {
             | "co_firstlineno"
             | "co_lines"
             | "co_positions"
+            | "co_linetable"
+            | "co_lnotab"
             | "getline"
             | "getlines"
     )
+}
+
+fn is_dis_line_reader(name: &str) -> bool {
+    matches!(name, "findlinestarts" | "get_instructions" | "Bytecode")
 }
 
 impl ExtractCtx<'_> {
@@ -7327,9 +7333,15 @@ impl ExtractCtx<'_> {
         // Imported source readers can escape under any alias or be re-exported without
         // a direct call here. Conservatively retain raw source without treating them as
         // dynamic import loaders.
-        if matches!(mod_name, "inspect" | "linecache")
+        if matches!(mod_name, "inspect" | "linecache" | "dis")
             && imp.names.iter().any(|alias| {
-                alias.name.as_str() == "*" || is_source_reader_name(alias.name.as_str())
+                let name = alias.name.as_str();
+                name == "*"
+                    || if mod_name == "dis" {
+                        is_dis_line_reader(name)
+                    } else {
+                        is_source_reader_name(name)
+                    }
             })
         {
             self.uses_source_introspection = true;
@@ -10704,7 +10716,14 @@ impl ExtractCtx<'_> {
                 {
                     self.push_taint_unique(taints, INTERPRETER_LOCATION_TAINT.to_owned());
                 }
-                if a.attr.as_str() == "__doc__" || is_source_reader_name(a.attr.as_str()) {
+                let attr = a.attr.as_str();
+                if attr == "__doc__"
+                    || is_source_reader_name(attr)
+                    || (is_dis_line_reader(attr)
+                        && dotted_expr_name(&a.value).is_some_and(|base| {
+                            self.expand_literal_getattr_bases(&base).contains("dis")
+                        }))
+                {
                     self.uses_source_introspection = true;
                 }
                 if let Some(dotted) = dotted_expr_name(expr)
@@ -14263,7 +14282,10 @@ impl ExtractCtx<'_> {
         {
             self.push_taint_unique(taints, INTERPRETER_LOCATION_TAINT.to_owned());
         }
-        if attr_name == "__doc__" || is_source_reader_name(attr_name) {
+        if attr_name == "__doc__"
+            || is_source_reader_name(attr_name)
+            || (is_dis_line_reader(attr_name) && cand_bases.contains("dis"))
+        {
             self.uses_source_introspection = true;
         }
 

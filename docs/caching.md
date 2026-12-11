@@ -214,6 +214,11 @@ For undecorated, non-generic functions, calls inside the body stay associated wi
 Callable entries in the initializer, reachable namespace access, source inspection, and incomplete
 traces retain conservative hashing.
 
+Verify hashes raw source dependencies for readers of source line information. A comment-only edit
+can shift the observed lines or columns. Source readers include code objects' `co_linetable` and
+`co_lnotab` attributes and the standard-library APIs `dis.findlinestarts`, `dis.get_instructions`,
+and `dis.Bytecode`, including imported aliases.
+
 Unaudited process-spawning calls
 (`os.system`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `os.fork*`, `os.startfile`, `pty.spawn`,
 `_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`), computed/namespace

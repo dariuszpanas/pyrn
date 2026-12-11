@@ -5052,8 +5052,8 @@ fn sys_modules_chained_submodules_line_offset_readers_and_unresolved_ns_comment_
     );
     assert!(!sel.contains(&"tests/test_other.py".to_owned()));
 
-    // 2. Line-offset readers (co_firstlineno, co_lines, co_positions, linecache.getline) +
-    //    unresolved-namespace dynamic importer comment-only edit rotates CAS key & selects TIA.
+    // 2. Line-offset readers and unresolved namespace consumers observe source line shifts.
+    //    A comment-only edit selects them for TIA and changes their CAS keys.
     let reader_cases: &[(&str, &str)] = &[
         (
             "co_firstlineno",
@@ -5066,6 +5066,34 @@ fn sys_modules_chained_submodules_line_offset_readers_and_unresolved_ns_comment_
         (
             "co_positions",
             "from target import fn\ndef test_r():\n    assert list(fn.__code__.co_positions())\n",
+        ),
+        (
+            "co_linetable",
+            "from target import fn\ndef reference():\n    return 1\ndef test_r():\n    assert fn.__code__.co_linetable == reference.__code__.co_linetable\n",
+        ),
+        (
+            "co_lnotab",
+            "from target import fn\ndef reference():\n    return 1\ndef test_r():\n    assert fn.__code__.co_lnotab == reference.__code__.co_lnotab\n",
+        ),
+        (
+            "dis_findlinestarts",
+            "import dis\nfrom target import fn\ndef test_r():\n    assert max(line for _, line in dis.findlinestarts(fn.__code__)) == 2\n",
+        ),
+        (
+            "dis_findlinestarts_from_alias",
+            "from dis import findlinestarts as starts\nfrom target import fn\ndef test_r():\n    assert max(line for _, line in starts(fn.__code__)) == 2\n",
+        ),
+        (
+            "dis_get_instructions_alias",
+            "import dis as bytecode\nfrom target import fn\nread = bytecode.get_instructions\ndef test_r():\n    assert max(i.positions.lineno for i in read(fn)) == 2\n",
+        ),
+        (
+            "dis_bytecode",
+            "import dis\nfrom target import fn\ndef test_r():\n    assert max(i.positions.lineno for i in dis.Bytecode(fn)) == 2\n",
+        ),
+        (
+            "dis_findlinestarts_getattr",
+            "import dis as bytecode\nfrom target import fn\nread = getattr(bytecode, 'findlinestarts')\ndef test_r():\n    assert max(line for _, line in read(fn.__code__)) == 2\n",
         ),
         (
             "linecache_getline",
@@ -5083,12 +5111,13 @@ fn sys_modules_chained_submodules_line_offset_readers_and_unresolved_ns_comment_
         b.insert("tests/test_r.py", src.as_bytes().to_vec());
         b.insert(
             "tests/test_plain.py",
-            b"def test_p():\n    assert 1\n".to_vec(),
+            b"from target import fn\ndef test_p():\n    assert fn() == 1\n".to_vec(),
         );
         let mut c = b.clone();
         c.insert(
             "target.py",
-            b"# shifted header comment\ndef fn():\n    return 1\n".to_vec(),
+            b"# shifted header comment\ndef fn():\n    # shifted body line\n    return 1\n"
+                .to_vec(),
         );
         let p = plan(&b, &c, ConfidenceTier::StrictImpacted, None);
         assert!(
@@ -5122,21 +5151,27 @@ fn sys_modules_chained_submodules_line_offset_readers_and_unresolved_ns_comment_
         let env = std::collections::BTreeMap::new();
         let gb = pyrn_core::DependencyGraph::build(&b, Some(&trace_for()), cfg.clone());
         let gc = pyrn_core::DependencyGraph::build(&c, Some(&trace_for()), cfg);
-        let kb = gb
-            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
-            .into_iter()
-            .find(|k| k.nodeid == "tests/test_r.py::test_r")
-            .unwrap()
-            .cache_key;
-        let kc = gc
-            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
-            .into_iter()
-            .find(|k| k.nodeid == "tests/test_r.py::test_r")
-            .unwrap()
-            .cache_key;
+        let before = gb.compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted);
+        let after = gc.compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted);
+        if label != "unresolved_ns_dyn_import" {
+            assert!(
+                gb.py_files["tests/test_r.py"].uses_source_introspection,
+                "{label} must be recognized as source introspection"
+            );
+        }
+        let reader = "tests/test_r.py::test_r";
+        let kb = before.iter().find(|k| k.nodeid == reader).unwrap();
+        let kc = after.iter().find(|k| k.nodeid == reader).unwrap();
         assert_ne!(
-            kb, kc,
+            kb.cache_key, kc.cache_key,
             "comment/line-shift edit in target.py must rotate raw CAS key for {label}"
+        );
+        let ordinary = "tests/test_plain.py::test_p";
+        let kb = before.iter().find(|k| k.nodeid == ordinary).unwrap();
+        let kc = after.iter().find(|k| k.nodeid == ordinary).unwrap();
+        assert_eq!(
+            kb.cache_key, kc.cache_key,
+            "comment-only edit in target.py must preserve the semantic consumer's key for {label}"
         );
     }
 }
