@@ -49,6 +49,46 @@ fn test_python() -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(super) fn write_external_pluggy_asset_reader(python: &str, override_dir: &Path, asset: &str) {
+    let output = std::process::Command::new(python)
+        .env_remove("PYTHONPATH")
+        .args([
+            "-B",
+            "-c",
+            r#"from pathlib import Path
+import shutil
+import sys
+
+import pluggy
+
+package = Path(sys.argv[1]) / "pluggy"
+shutil.copytree(
+    Path(pluggy.__file__).parent,
+    package,
+    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+)
+with (package / "__init__.py").open("a", encoding="utf-8") as init:
+    init.write(f'''
+from pathlib import Path as _FixturePath
+import sys as _fixture_sys
+try:
+    _fixture_sys.pyrn_early_pytest_setting = _FixturePath({sys.argv[2]!r}).read_text()
+except FileNotFoundError:
+    _fixture_sys.pyrn_early_pytest_setting = "before"
+''')
+"#,
+        ])
+        .arg(override_dir)
+        .arg(asset)
+        .output()
+        .expect("copy and instrument the external Pluggy package");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn write_timestamp_pyc(path: &Path, embedded_src_mtime: u32) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create pyc parent");
@@ -500,7 +540,8 @@ async fn warm_daemon_keeps_boot_capture_active_for_traced_runs() {
 async fn daemon_recycles_when_an_ignored_optional_plugin_input_appears() {
     assert_daemon_plugin_asset_change(
         None,
-        r#"import sys
+        Some(
+            r#"import sys
 from pathlib import Path
 
 try:
@@ -508,6 +549,7 @@ try:
 except FileNotFoundError:
     sys.optional_settings_value = "default"
 "#,
+        ),
     )
     .await;
 }
@@ -516,7 +558,8 @@ except FileNotFoundError:
 async fn daemon_recycles_after_an_excluded_collection_asset_read() {
     assert_daemon_plugin_asset_change(
         Some("default"),
-        r#"import sys
+        Some(
+            r#"import sys
 from pathlib import Path
 
 setting = None
@@ -527,11 +570,17 @@ def pytest_collection_modifyitems():
         setting = Path(".coverage.optional_settings.txt").read_text()
     sys.optional_settings_value = setting
 "#,
+        ),
     )
     .await;
 }
 
-async fn assert_daemon_plugin_asset_change(initial: Option<&str>, plugin_source: &str) {
+#[tokio::test]
+async fn daemon_recycles_after_an_early_pytest_asset_read() {
+    assert_daemon_plugin_asset_change(Some("default"), None).await;
+}
+
+async fn assert_daemon_plugin_asset_change(initial: Option<&str>, plugin_source: Option<&str>) {
     let Some(python) = test_python() else {
         return;
     };
@@ -553,10 +602,19 @@ async fn assert_daemon_plugin_asset_change(initial: Option<&str>, plugin_source:
         .status()
         .expect("initialize fixture repository");
     assert!(status.success());
-    fs::write(plugin.join("optional_settings_plugin.py"), plugin_source).unwrap();
+    let (setting_attr, extra_pytest_args) = if let Some(source) = plugin_source {
+        fs::write(plugin.join("optional_settings_plugin.py"), source).unwrap();
+        (
+            "optional_settings_value",
+            vec!["-p".to_owned(), "optional_settings_plugin".to_owned()],
+        )
+    } else {
+        write_external_pluggy_asset_reader(&python, &plugin, asset);
+        ("pyrn_early_pytest_setting", Vec::new())
+    };
     fs::write(
         repo.join("tests/test_optional.py"),
-        "import sys\n\ndef test_setting():\n    assert sys.optional_settings_value == 'default'\n",
+        format!("import sys\n\ndef test_setting():\n    assert sys.{setting_attr} == 'default'\n"),
     )
     .unwrap();
 
@@ -595,7 +653,7 @@ async fn assert_daemon_plugin_asset_change(initial: Option<&str>, plugin_source:
         workers: Some(1),
         trace: false,
         trace_granularity: "symbol".to_owned(),
-        extra_pytest_args: vec!["-p".to_owned(), "optional_settings_plugin".to_owned()],
+        extra_pytest_args,
         env_overrides: BTreeMap::from([
             (
                 "PYTHONPATH".to_owned(),
