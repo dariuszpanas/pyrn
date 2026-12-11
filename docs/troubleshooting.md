@@ -69,23 +69,23 @@ For a run that can omit snapshot reporting, compare with `-p no:inline_snapshot`
 arguments after `--`. Check case outcomes and elapsed time before keeping that profile. In the
 unreleased FastAPI comparison, excluding the plugin recovered warm cache hits. The profile with
 the plugin loaded in disable mode finished sooner.
-[FastAPI plugin comparison](benchmarks.md#fastapi-with-inline-snapshot-excluded)
+[FastAPI plugin comparison](https://github.com/dariuszpanas/pyrn/pull/275)
 
 !!! note "Unreleased"
     Verify can reuse results with the verified inline-snapshot 0.37.0 implementation on CPython
     3.12 when you explicitly pass `--inline-snapshot=disable`. CI's implicit disable mode
     can still print a diagnostic at session finish and keeps the full-execution requirement.
     [Cache eligibility rules](caching.md#what-a-cache-hit-verifies)
-    · [Native Windows comparison](benchmarks.md#fastapi-with-verified-inline-snapshot-disable-on-native-windows)
+    · [Native Windows comparison](https://github.com/dariuszpanas/pyrn/pull/296)
 
 On Windows, pytest-timeout's background timer can contribute to `dynamic:reflect_line`
 taints on calls to `inspect.signature`. The Unreleased build verifies stock timers
 that stay parked during a resolved signature read.
-[FastAPI timer comparison](benchmarks.md#fastapi-signature-reuse-with-pytest-timeout-on-native-windows)
+[FastAPI timer comparison](https://github.com/dariuszpanas/pyrn/pull/298)
 
 In the Pydantic benchmarks, the standard plugin set used one worker. The Windows diagnostic
 restored parallelism with `-p no:devtools`. The WSL 2 diagnostic also passed `-p no:memray`.
-Both diagnostics checked test outcomes before comparing times. [Pydantic benchmark profiles](benchmarks.md#other-oss-suites-on-16-physical-cores)
+Both diagnostics checked test outcomes before comparing times. [Pydantic plugin investigation](https://github.com/dariuszpanas/pyrn/pull/249)
 
 For a bug report, include the exact commands, pyrn and Python versions, pytest and plugin versions,
 and the worker count or collection difference you observed.
@@ -261,7 +261,7 @@ fixture lifecycle on one worker.
 The module fixture sharding opt-in applies to the suite. Review the affected
 fixtures and compare case IDs and outcomes before using it.
 [Scheduler environment variables](configuration.md#runtime-cli-and-scheduler-variables) ·
-[FastAPI telemetry comparison](benchmarks.md#fastapi-telemetry-sharding-control)
+[FastAPI telemetry comparison](https://github.com/dariuszpanas/pyrn/issues/322)
 
 ## Unexpected full-suite TIA fallbacks
 

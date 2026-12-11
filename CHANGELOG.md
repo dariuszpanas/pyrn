@@ -10,96 +10,46 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
-- Release the previous dynamic trace index before persisting new traces and rebuilding the index.
-  Free large per-case and per-family maps in parallel. [Issue #337](https://github.com/dariuszpanas/pyrn/issues/337)
-- Retain collection-time signature reuse while reviewed Trio workers stay in observed native
-  lock waits. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
-- Serialize detailed JSON reports directly from the run results and traces.
-  [Issue #309](https://github.com/dariuszpanas/pyrn/issues/309)
-- Preserve independent strict cache hits after package initializer tracing proves namespace access
-  is deferred. [Issue #305](https://github.com/dariuszpanas/pyrn/issues/305)
-- Skip checkout scoping for tainted Verify results and avoid empty-collection key work for
-  files with an impure collection surface. [Issue #265](https://github.com/dariuszpanas/pyrn/issues/265)
-- Attribute escaped reflective lookups and filesystem objects to the functions that ran when
-  verified symbol traces and function scopes are available. [Issue #267](https://github.com/dariuszpanas/pyrn/issues/267)
-- Scope cache results that use verified absolute interpreter-prefix normalization to the
-  active interpreter prefix. [Issue #269](https://github.com/dariuszpanas/pyrn/issues/269)
-- Merge worktree-shared traces directly from case records and the existing verification header.
-  [Issue #272](https://github.com/dariuszpanas/pyrn/issues/272)
-- Keep checkout-local trace records for matching cases and build the dependency index once
-  from the retained local and shared records. [Issue #272](https://github.com/dariuszpanas/pyrn/issues/272)
-- Process independent records and file groups in parallel when compacting or expanding large
-  Verify trace snapshots. [Issue #277](https://github.com/dariuszpanas/pyrn/issues/277)
-- Build the dependency index for independent test files in parallel when loading large Verify
-  trace snapshots. [Issue #285](https://github.com/dariuszpanas/pyrn/issues/285)
-- Merge shared Verify traces in parallel by test case on large runs. Repeated observations
-  of each case retain their order. [Issue #288](https://github.com/dariuszpanas/pyrn/issues/288)
-- Select the retained Verify trace records before copying them and copy large snapshots in parallel.
-  [Issue #290](https://github.com/dariuszpanas/pyrn/issues/290)
-- Apply dynamic trace edges in parallel by test file and merge their directory watchers and
-  dependency references into the graph. [Issue #295](https://github.com/dariuszpanas/pyrn/issues/295)
+- **Verify CAS** does less work when loading and storing dependency traces.
+  It retains matching checkout traces, merges updates, and builds indexes in parallel on large runs.
+  [Cache reuse investigation](https://github.com/dariuszpanas/pyrn/issues/219)
+- **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
+  [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
+- **Detailed JSON reports** serialize directly from run results and traces.
+  [Report performance](https://github.com/dariuszpanas/pyrn/issues/309)
 
 ### Fixed
 
-- Default the GitHub Action to the binary version recorded in the action's checkout.
-  [Issue #341](https://github.com/dariuszpanas/pyrn/issues/341)
-- Preserve package initializer setup and teardown across test files. Reuse passing results
-  only for the same selection and dependencies. [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
-- Preserve fixtures from the root `conftest.py` when workers collect multiple units under
-  pytest 9.1. [Issue #332](https://github.com/dariuszpanas/pyrn/issues/332)
-- Keep files sharing a package fixture together when the checkout root is a Python package.
-  [Issue #331](https://github.com/dariuszpanas/pyrn/issues/331)
-- Keep tests sharing a package fixture together when parametrization can select package scope.
-  [Issue #326](https://github.com/dariuszpanas/pyrn/issues/326)
-- Keep a test file on one worker when pytest parametrization supplies a computed fixture scope.
-  [Issue #324](https://github.com/dariuszpanas/pyrn/issues/324)
-- Recheck indexed project inputs after cached runs. A detected edit prevents result and trace
-  publication, and rejects runs that used cache hits or impact selection. Invalidate stale
-  Python bytecode and daemon imports when a file was edited and restored.
-  [Issue #315](https://github.com/dariuszpanas/pyrn/issues/315)
-- Retry worker script verification when Windows briefly denies shared reads during publication.
-  Report the failing verification step when the script remains inaccessible.
-  [Issue #311](https://github.com/dariuszpanas/pyrn/issues/311)
-- Keep unrelated Verify cache results reusable when a test restores pytest's stock logging
-  plugin and hook order. The test that changes the registration still runs each time.
-  [PR #248](https://github.com/dariuszpanas/pyrn/pull/248)
-- Preserve parallel scheduling when the installed Devtools 0.12.2 and Executing 2.2.0 sources
-  match the audited versions. [PR #249](https://github.com/dariuszpanas/pyrn/pull/249)
-- Scope path-instance aliases to their Python function so unrelated bindings with the same
-  name can qualify for Verify cache reuse. Track shared writes through global and nonlocal
-  declarations. [Issue #253](https://github.com/dariuszpanas/pyrn/issues/253)
-- Verify the checkout's absolute working directory on native Windows CPython 3.12 to
-  recover cache reuse for stock import-time path normalization.
-  [Issue #255](https://github.com/dariuszpanas/pyrn/issues/255)
-- Keep files that declare the same pytest `xdist_group` on one worker, including simple
-  imported marker aliases. [Issue #257](https://github.com/dariuszpanas/pyrn/issues/257)
-- Reduce dependency-analysis time in the x86-64 musl wheel and standalone binary by using
-  mimalloc for Rust allocations. [Issue #260](https://github.com/dariuszpanas/pyrn/issues/260)
-- Rerun selected tests that observe interpreter installation paths such as `sys.prefix` and
-  `sys.executable`. [Issue #263](https://github.com/dariuszpanas/pyrn/issues/263)
-- Allow Verify cache reuse after a passive import-time alias of a reflective helper when
-  CPython 3.12 traces confirm the original function binding and show no call to the helper.
-  [Issue #282](https://github.com/dariuszpanas/pyrn/issues/282)
-- Allow Verify cache reuse after verified boot-time reads of integer dataclass fields on
-  CPython 3.12. Cases that run the reflective validation themselves stay conservative.
-  [Issue #279](https://github.com/dariuszpanas/pyrn/issues/279)
-- Allow Verify cache reuse when a checked CPython 3.12 annotation call returns an already
-  resolved class. Keep forward-reference evaluation and unverified calls conservative.
-  [Issue #292](https://github.com/dariuszpanas/pyrn/issues/292)
-- Recover Verify cache reuse on CPython 3.12 for module-level sets and tuples of types that
-  are verified at membership or instance checks. Imported type changes invalidate the result.
-  [Issue #276](https://github.com/dariuszpanas/pyrn/issues/276)
-- Allow Verify cache reuse with verified, explicitly disabled inline-snapshot 0.37.0 on
-  CPython 3.12. Worker sessions still finish reporting and cleanup before returning.
-  [Issue #271](https://github.com/dariuszpanas/pyrn/issues/271)
-- Allow resolved-signature reuse with pytest-timeout 2.4.0 when its stock timer stays in the
-  same native wait during the CPython 3.12 signature call.
-  [Issue #297](https://github.com/dariuszpanas/pyrn/issues/297)
-- Verify resolved signature annotations that use native metaclass lookup or exact built-in
-  generic aliases and unions on CPython 3.12.
-  [Issue #301](https://github.com/dariuszpanas/pyrn/issues/301)
-- Verify CPython 3.12 type evaluation of resolved classes with native metaclass lookup.
-  [Issue #302](https://github.com/dariuszpanas/pyrn/issues/302)
+- **Pytest fixture lifetimes** keep package setup and teardown across files, including at
+  the checkout root. Computed parametrization scopes keep files on one worker. Reused
+  pytest 9.1 workers refresh root fixture bindings and preserve active session fixtures.
+  [Package initializer lifetimes](https://github.com/dariuszpanas/pyrn/issues/334)
+- **Worker affinity** keeps files with the same pytest `xdist_group` on one worker, including
+  aliases imported from a shared module. It preserves parallel scheduling with the reviewed Devtools and
+  Executing versions. [Worker groups](https://github.com/dariuszpanas/pyrn/issues/257)
+  · [Devtools compatibility](https://github.com/dariuszpanas/pyrn/pull/249)
+- **Edits during a run** invalidate results and traces that could have observed the changes.
+  Refresh stale Python bytecode and daemon imports after a file is edited and restored.
+  [Run input checks](https://github.com/dariuszpanas/pyrn/issues/315)
+- **Dependency tracing** preserves independent Verify cache hits when CPython 3.12 traces verify
+  checkout paths, interpreter-prefix normalization, passive imports, and deferred namespace reads.
+  Dependencies on interpreter paths and executed reflective code still affect reuse.
+  [Interpreter prefix checks](https://github.com/dariuszpanas/pyrn/issues/269)
+  · [Package namespace reads](https://github.com/dariuszpanas/pyrn/issues/305)
+- **Python type introspection** can keep Verify cache reuse for resolved annotations, type registries,
+  and dataclass field reads on CPython 3.12. Use resolved signature reads when stock pytest-timeout
+  or reviewed Trio threads stay in their observed native waits.
+  [Annotation checks](https://github.com/dariuszpanas/pyrn/issues/302)
+  · [Signature reuse](https://github.com/dariuszpanas/pyrn/issues/317)
+- **Plugin compatibility** allows Verify cache reuse with reviewed inline-snapshot 0.37.0 in explicit
+  disable mode and with tests that restore stock pytest logging. Workers still finish plugin cleanup.
+  [Inline Snapshot support](https://github.com/dariuszpanas/pyrn/issues/271)
+  · [Flask logging fix](https://github.com/dariuszpanas/pyrn/pull/248)
+- **Windows worker startup** retries script verification if Windows briefly denies shared
+  reads and identifies the failed step if access remains unavailable.
+  [Windows worker startup](https://github.com/dariuszpanas/pyrn/issues/311)
+- The **GitHub Action** defaults to the binary version recorded in the action checkout.
+  [Action version selection](https://github.com/dariuszpanas/pyrn/issues/341)
 
 ## [0.5.0] - 2026-12-08
 
@@ -116,7 +66,7 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 - Publish hosted cold and warm Verify CAS measurements for five public suites and compare
   the 0.5.0 candidate, 0.4.0, and pytest-xdist in two pinned django-ray configurations.
-  [Benchmarks and trade-offs](docs/benchmarks.md#performance-trade-offs)
+  [Benchmarks and trade-offs](https://github.com/dariuszpanas/pyrn/blob/a150d0ec94ec754c3d394e1652cbf52d5e152ece/docs/benchmarks.md#performance-trade-offs)
 - Document how to diagnose pytest plugin effects on collection, worker count, and warm reuse.
   [Plugin troubleshooting](docs/troubleshooting.md#pytest-plugin-compatibility)
 - Pin all repository YAGA actions to the verified v0.7.2 release commit (`213c7dc`), adding

@@ -22,16 +22,9 @@
 
 ## Benchmarks
 
-On WSL 2, the published pyrn 0.5.0 Linux wheel ran django-ray's 12,673-case default lane in
-75.7 s cold and 74.4 s warm. Pytest-xdist took 78.8 s. Each run used 16 workers on 16 physical
-cores and matched every case outcome. The pyrn runs enabled Verify strict result caching and
-symbol tracing. The suite required session finalization, so both runs collected the full suite
-and reused zero results.
-[Benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html#django-ray-published-wheel-and-source-build)
-
-An earlier 0.5.0 candidate ran all 5,281 FastAPI cases in 16.4 s cold with result caching
-and symbol tracing disabled. Pytest-xdist took 27.6 s, with identical outcomes at 16 workers.
-[FastAPI benchmark](https://dariuszpanas.github.io/pyrn/benchmarks.html#other-oss-suites-on-16-physical-cores)
+Compare cold and warm times, passing cases reused, and pytest-xdist reference times across five
+public test suites on 16 physical cores. The published release and the Unreleased source snapshot
+have separate tables. [Benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html)
 
 ## Documentation
 
@@ -41,7 +34,6 @@ and symbol tracing disabled. Pytest-xdist took 27.6 s, with identical outcomes a
 - [Recipes](https://dariuszpanas.github.io/pyrn/recipes.html) — copy-paste workflows for warm local loops, Django + SQLite, GitHub Actions, container pods, and `--cov-sysmon`.
 - [Command reference](https://dariuszpanas.github.io/pyrn/commands.html) — complete flags, defaults, and exit codes for every subcommand.
 - [Configuration reference](https://dariuszpanas.github.io/pyrn/configuration.html) — `.pyrn.toml`, `pyproject.toml`, and environment variables.
-- [Benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html) — django-ray comparisons, public-suite cache results, and how to reproduce the measurements.
 - [Full documentation](https://dariuszpanas.github.io/pyrn/) — TIA, caching, execution engine, resource budgeting, receipts, and `pyrn-core` embedding.
 
 ## Quickstart
