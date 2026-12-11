@@ -2962,6 +2962,115 @@ async fn symbol_trace_granularity_prunes_unused_functions_while_invalidating_con
 }
 
 #[tokio::test]
+async fn vetoed_audit_hook_keeps_verify_results_uncached() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(0 if hasattr(sys, 'monitoring') else 1)",
+        ])
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let startup = tmp.path().join("startup");
+    let trace_path = tmp.path().join("trace.json");
+    write_text(&repo.join(".gitignore"), "/data/flag.txt\n");
+    write_text(&repo.join("data/tracked.txt"), "keep the directory");
+    write_text(
+        &repo.join("test_directory.py"),
+        "import os\n\ndef test_directory():\n    assert 'flag.txt' not in os.listdir('data')\n",
+    );
+    for args in [&["init", "--quiet"][..], &["add", "--", "."][..]] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("prepare fixture repository")
+                .success()
+        );
+    }
+    write_text(
+        &startup.join("sitecustomize.py"),
+        r#"import sys
+
+def protect_existing_audit_configuration(event, args):
+    if event == "sys.addaudithook":
+        raise RuntimeError("audit configuration is already closed")
+
+sys.addaudithook(protect_existing_audit_configuration)
+"#,
+    );
+
+    let mut env = clean_env();
+    env.insert(
+        "PYTHONPATH".to_owned(),
+        startup.to_string_lossy().into_owned(),
+    );
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        trace_out: Some(trace_path.clone()),
+        ..UnifiedRunOptions::default()
+    };
+
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    for (phase, flag_present, expected) in [
+        ("cold", false, TestOutcome::Passed),
+        ("warm", false, TestOutcome::Passed),
+        ("edited", true, TestOutcome::Failed),
+    ] {
+        if flag_present {
+            write_text(&repo.join("data/flag.txt"), "new member");
+        }
+        let output = run().await.expect("run after vetoed audit installation");
+        assert_eq!(output.report.results.len(), 1, "{phase}");
+        assert_eq!(
+            output.report.results[0].outcome, expected,
+            "{phase}: {:?}",
+            output.report.results
+        );
+        assert_eq!(output.report.tests_cached, 0, "{phase}");
+        assert_eq!(output.cache_seeded, 0, "{phase}");
+        assert_eq!(output.report.traces.len(), 1, "{phase}");
+        assert!(
+            output.report.traces[0]
+                .taint_reasons
+                .iter()
+                .any(|reason| reason == "dynamic:audit_hook_unavailable"),
+            "{phase}: {:?}",
+            output.report.traces
+        );
+        let trace: DynamicTraceFile =
+            serde_json::from_slice(&fs::read(&trace_path).expect("read exported trace"))
+                .expect("decode exported trace");
+        assert!(
+            !trace.monitoring_backend.contains("+audit"),
+            "{phase} advertised audit backend: {:?}",
+            trace.monitoring_backend
+        );
+    }
+}
+
+#[tokio::test]
 async fn verified_pep669_audit_cold_run_seeds_immediately_and_hits_on_run2() {
     let Some(python) = test_python() else {
         return;

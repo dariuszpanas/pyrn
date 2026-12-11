@@ -33,6 +33,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   from PATH and reports the saved executable path if a rollback fails.
   [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)
 
+- **Verify audit capture** confirms that Python delivers audit events to the worker.
+  A refused registration keeps that worker's results out of the cache and starts a
+  fresh runtime cache partition on upgrade.
+  [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)
+
 - **Directory listing dependencies** invalidate Verify cache results when directory entries change,
   including Git-ignored entries. Independent tests can still reuse cached results.
   [Directory inventory issue](https://github.com/dariuszpanas/pyrn/issues/357)

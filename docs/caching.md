@@ -77,6 +77,10 @@ selected tests execute without result reuse.
     traverses a symlink or the runner cannot read the directory. With a warm daemon, tests with
     directory listing dependencies execute on each run.
 
+    Verify confirms audit event delivery before persisting a worker's passing results.
+    If a startup hook prevents registration, the worker still runs the tests and
+    reports the missing audit evidence. [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)
+
 Use [tainted markers or fixtures](configuration.md) for tests that depend on live external services
 or other untracked state. The [benchmark guide](benchmarks.md)
 reports costs and hit counts on five public suites.
