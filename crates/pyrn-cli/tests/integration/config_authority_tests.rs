@@ -423,7 +423,7 @@ fn explicit_config_empty_norecursedirs_override_allows_darcs_tests_in_runner() {
     .unwrap();
     fs::write(
         repo.path().join("allow_all.toml"),
-        "[pytest]\nnorecursedirs = []\n",
+        "[tool.pytest]\nnorecursedirs = []\n",
     )
     .unwrap();
 
