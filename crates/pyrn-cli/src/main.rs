@@ -38,7 +38,7 @@ use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -1019,14 +1019,61 @@ fn collect_env_map() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
 
-fn write_bytes_creating_parents(path: &Path, bytes: &[u8]) -> Result<()> {
+fn create_output_parents(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .with_context(|| format!("create parent dir '{}'", parent.display()))?;
     }
+    Ok(())
+}
+
+fn write_bytes_creating_parents(path: &Path, bytes: &[u8]) -> Result<()> {
+    create_output_parents(path)?;
     fs::write(path, bytes).with_context(|| format!("write '{}'", path.display()))
+}
+
+const JSON_REPORT_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
+
+fn write_json_report(
+    path: &Path,
+    report: &impl serde::Serialize,
+    stage: tempfile::SpooledTempFile,
+) -> Result<()> {
+    // Complete serialization before opening the output, including when it already exists.
+    let mut writer = BufWriter::with_capacity(64 * 1024, stage);
+    let staged = serde_json::to_writer_pretty(&mut writer, report)
+        .and_then(|()| writer.flush().map_err(serde_json::Error::io));
+    let (stage, _) = writer.into_parts();
+
+    if let Err(error) = staged {
+        if !error.is_io() {
+            return Err(error.into());
+        }
+        // A restricted or full temporary directory should not prevent publishing a report.
+        drop(stage);
+        return write_bytes_creating_parents(path, &serde_json::to_vec_pretty(report)?);
+    }
+
+    match stage.into_inner() {
+        tempfile::SpooledData::InMemory(bytes) => {
+            write_bytes_creating_parents(path, bytes.get_ref())
+        }
+        tempfile::SpooledData::OnDisk(mut source) => {
+            if source.rewind().is_err() {
+                drop(source);
+                return write_bytes_creating_parents(path, &serde_json::to_vec_pretty(report)?);
+            }
+            create_output_parents(path)?;
+            let mut destination =
+                fs::File::create(path).with_context(|| format!("write '{}'", path.display()))?;
+            // Open the requested path as before so existing permissions and links are preserved.
+            io::copy(&mut source, &mut destination)
+                .with_context(|| format!("write '{}'", path.display()))?;
+            Ok(())
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1050,9 +1097,11 @@ fn write_detailed_run_report(path: &Path, outcome: &UnifiedRunOutcome, cache: bo
         cas_reads_bypassed: (cache || outcome.cas_reads_bypassed)
             .then_some(outcome.cas_reads_bypassed),
     };
-    // Complete serialization before publishing the report path for Action consumers.
-    let bytes = serde_json::to_vec_pretty(&report)?;
-    write_bytes_creating_parents(path, &bytes)
+    write_json_report(
+        path,
+        &report,
+        tempfile::spooled_tempfile(JSON_REPORT_MEMORY_LIMIT),
+    )
 }
 
 fn load_file_durations_csv(path: &Path) -> Result<BTreeMap<String, f64>> {
@@ -2259,6 +2308,54 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_json_report_preserves_existing_links_and_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("report.json");
+        let link = temp.path().join("report-link.json");
+        let report = json!({"results": ["ready", "changed"]});
+        let expected = serde_json::to_vec_pretty(&report).unwrap();
+        fs::write(&path, "previous report").unwrap();
+        fs::hard_link(&path, &link).unwrap();
+
+        let stages = [
+            tempfile::spooled_tempfile(JSON_REPORT_MEMORY_LIMIT),
+            tempfile::spooled_tempfile(0),
+            tempfile::spooled_tempfile_in(0, temp.path().join("missing-temp-dir")),
+        ];
+        for stage in stages {
+            fs::write(&path, "longer previous report".repeat(20)).unwrap();
+            write_json_report(&path, &report, stage).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            assert_eq!(fs::read(&link).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn report_serialization_failure_keeps_the_destination() {
+        use serde::ser::{Error, SerializeSeq};
+
+        struct FailingReport;
+
+        impl serde::Serialize for FailingReport {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut values = serializer.serialize_seq(None)?;
+                values.serialize_element(&"a".repeat(128 * 1024))?;
+                Err(S::Error::custom("failed after staging output"))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("report.json");
+        let error = write_json_report(&path, &FailingReport, tempfile::spooled_tempfile(0));
+        assert!(error.is_err());
+        assert!(!path.exists());
+        fs::write(&path, "previous report").unwrap();
+        let error = write_json_report(&path, &FailingReport, tempfile::spooled_tempfile(0));
+        assert!(error.is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "previous report");
+    }
 
     #[test]
     fn parses_unified_run_flags_and_metrics_prefix() {

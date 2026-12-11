@@ -150,6 +150,9 @@ fn detailed_json_reports_cache_hits_and_dependency_reruns() {
                 .is_some_and(|files| files.iter().any(|file| file == "dependency.py"))
     }));
 
+    let report_alias = state.path().join("report-alias.json");
+    fs::hard_link(&report_path, &report_alias).unwrap();
+
     let (exit, warm) = run();
     assert_eq!(exit, Some(0), "{warm}");
     assert_eq!(warm["tests_cached"].as_u64(), Some(2));
@@ -186,6 +189,10 @@ fn detailed_json_reports_cache_hits_and_dependency_reruns() {
     assert_eq!(exit, Some(1), "{changed}");
     assert_eq!(changed["tests_cached"].as_u64(), Some(1));
     assert_eq!(changed["failed"].as_u64(), Some(1));
+    assert_eq!(
+        fs::read(report_alias).unwrap(),
+        fs::read(report_path).unwrap()
+    );
     let results = changed["results"].as_array().unwrap();
     assert!(results.iter().any(|row| {
         row["nodeid"] == "test_dependency.py::test_dependency" && row["outcome"] == "failed"
