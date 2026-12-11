@@ -64,16 +64,16 @@ fn find_bash_exe() -> Option<PathBuf> {
     }
 }
 
-fn extract_execute_step_script(action_yml: &str) -> String {
-    let marker = "    - name: Execute pyrn\n";
+fn extract_step_script(action_yml: &str, step_name: &str) -> String {
+    let marker = format!("    - name: {step_name}\n");
     let start = action_yml
-        .find(marker)
-        .expect("Execute pyrn step present in action.yml");
+        .find(&marker)
+        .unwrap_or_else(|| panic!("{step_name} step present in action.yml"));
     let after_step = &action_yml[start..];
     let run_marker = "      run: |\n";
     let run_start = after_step
         .find(run_marker)
-        .expect("run block present in Execute pyrn step")
+        .unwrap_or_else(|| panic!("run block present in {step_name} step"))
         + run_marker.len();
     let rest = &after_step[run_start..];
     let mut lines = Vec::new();
@@ -104,6 +104,71 @@ fn parse_github_output(path: &Path) -> BTreeMap<String, String> {
     map
 }
 
+#[test]
+fn action_defaults_to_its_package_version_and_honors_an_override() {
+    let Some(bash) = find_bash_exe() else {
+        eprintln!("skipping action version test: bash not found");
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let checkout = work.path().join("action checkout");
+    fs::create_dir(&checkout).unwrap();
+    fs::write(
+        checkout.join("pyproject.toml"),
+        include_str!("../../../../pyproject.toml"),
+    )
+    .unwrap();
+    fs::write(
+        work.path().join("pyproject.toml"),
+        "[project]\nversion = \"99.0.0\"\n",
+    )
+    .unwrap();
+    let script_path = work.path().join("resolve_version.sh");
+    fs::write(
+        &script_path,
+        extract_step_script(
+            include_str!("../../../../action.yml"),
+            "Resolve pyrn version and display banner",
+        ),
+    )
+    .unwrap();
+    let gh_out = work.path().join("github_output");
+    let run = |version: &str| {
+        fs::write(&gh_out, "").unwrap();
+        Command::new(&bash)
+            .arg(&script_path)
+            .current_dir(work.path())
+            .env("GITHUB_OUTPUT", to_posix(&gh_out))
+            .env("PYRN_ACTION_PATH", &checkout)
+            .env("PYRN_INPUT_VERSION", version)
+            .env("PYRN_INPUT_COMMAND", "run")
+            .env("PYRN_INPUT_ROLE", "verify")
+            .env("PYRN_INPUT_WORKERS", "1")
+            .env("PYRN_INPUT_PLAIN", "true")
+            .output()
+            .unwrap()
+    };
+    for (input, expected) in [("", env!("CARGO_PKG_VERSION")), ("v0.4.0", "0.4.0")] {
+        let result = run(input);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            parse_github_output(&gh_out)
+                .get("version")
+                .map(String::as_str),
+            Some(expected)
+        );
+    }
+    assert_eq!(run("main").status.code(), Some(2));
+    assert!(parse_github_output(&gh_out).is_empty());
+    fs::remove_file(checkout.join("pyproject.toml")).unwrap();
+    assert_eq!(run("").status.code(), Some(2));
+    assert!(parse_github_output(&gh_out).is_empty());
+}
+
 struct ActionHarness {
     bash: PathBuf,
     script_path: PathBuf,
@@ -122,7 +187,7 @@ impl ActionHarness {
             .unwrap()
             .join("action.yml");
         let action_yml = fs::read_to_string(&action_path).expect("read action.yml");
-        let script = extract_execute_step_script(&action_yml);
+        let script = extract_step_script(&action_yml, "Execute pyrn");
         let script_path = work_dir.join("execute_pyrn.sh");
         fs::write(&script_path, script).unwrap();
         let runner_temp = work_dir.join("runner_temp");

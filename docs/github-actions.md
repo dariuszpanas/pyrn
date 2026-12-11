@@ -9,6 +9,13 @@
 3. **Executes safely without shell injection**: all inputs pass through environment variables and bash arrays (never `eval`), and ambient `GITHUB_TOKEN` / `GH_TOKEN` are unset during test execution.
 4. **Publishes structured outputs and step summaries**: reads the bounded `<= 2,048 B` `CompactReceipt` to populate `$GITHUB_OUTPUT` (`exit-code`, `verdict`, `passed`, `failed`, `cached`, `skipped`, `wall-ms`, `fast-path-pct`, `receipt-path`, `coverage-path`, `junitxml-path`, `trace-path`) and appends a concise Markdown summary table to `$GITHUB_STEP_SUMMARY`.
 
+## Selecting the pyrn version
+
+!!! warning "Version input for v0.5.0"
+    Set `version: "0.5.0"` with `dariuszpanas/pyrn@v0.5.0`. The published action defaults to
+    the 0.4.0 binary. The Unreleased action reads the package version from its own checkout
+    when `version` is omitted. [Release notes](https://github.com/dariuszpanas/pyrn/releases/tag/v0.5.0)
+
 ## Basic CI workflow with `--cov-sysmon`
 
 Pin to a full commit SHA (recommended for supply-chain hygiene) or a release tag:
@@ -18,6 +25,7 @@ Pin to a full commit SHA (recommended for supply-chain hygiene) or a release tag
   id: pyrn
   uses: dariuszpanas/pyrn@v0.5.0
   with:
+    version: "0.5.0"
     command: run
     workers: "4"
     role: verify
@@ -55,6 +63,7 @@ Combine `actions/checkout@v4` (`fetch-depth: 0`) and `actions/cache@v4` with `ti
 - name: Run impacted tests with CAS cache
   uses: dariuszpanas/pyrn@v0.5.0
   with:
+    version: "0.5.0"
     command: run
     tia: "true"
     base: origin/${{ github.base_ref }}
@@ -101,6 +110,7 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
   id: pyrn
   uses: dariuszpanas/pyrn@v0.5.0
   with:
+    version: "0.5.0"
     command: run
     tia: "true"
     base: origin/${{ github.base_ref }}
@@ -194,7 +204,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `no-sqlite-template` | `"false"` | Disable SQLite migration template cloning (`--no-sqlite-template`). |
 | `all-files` | `"false"` | List every selected file in `plan` output (`--all-files`). |
 | `extra-args` | `""` | Extra pytest arguments forwarded after `--` (supports multiline inputs, quoted arguments, and Windows backslash paths). |
-| `version` | `"0.4.0"` | Verified release version of `pyrn` to install. |
+| `version` | See [version note](#selecting-the-pyrn-version) | Verified release version of `pyrn` to install. |
 | `step-summary` | `"true"` | Append a structured Markdown summary table to `$GITHUB_STEP_SUMMARY`. |
 
 ## Action outputs

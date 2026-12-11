@@ -41,6 +41,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Default the GitHub Action to the binary version recorded in the action's checkout.
+  [Issue #341](https://github.com/dariuszpanas/pyrn/issues/341)
 - Preserve package initializer setup and teardown across test files. Reuse passing results
   only for the same selection and dependencies. [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
 - Preserve fixtures from the root `conftest.py` when workers collect multiple units under
