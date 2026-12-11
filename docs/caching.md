@@ -388,6 +388,10 @@ When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and 
   test on the worker, since they can affect the state shared by those tests.
   If startup tried to read an absent optional file, pyrn checks that the file is still absent
   before reusing those results. A daemon reloads its workers when such a file appears.
+- **External pytest collection hooks** can retain data in plugin state across work units.
+  When pyrn observes a hook open a checkout file, it keeps the dependency for later tests
+  on the same worker. A warm daemon retires that worker after the request so the next run
+  cannot reuse an outdated copy of the hook's state.
 - **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection (and Python version metadata is resolved without spawning a subprocess via `pyvenv.cfg` + cached probes). When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.
 - **Stat-cached parallel directory walks**: On Unix, `env_fp` uses an atomic, BLAKE3-verified binary stat cache (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`, with an in-process mirror, 2-second `mtime`/`ctime` recency guards, and `size`, `mtime_ns`, `ctime_ns`, `dev`, `ino` verification). On Windows, `env_fp` uses parallel reusable-buffer BLAKE3 content hashing. The metadata available to Rust exposes file creation time, so the fingerprint reads file contents to detect in-place edits.
 - **Fail-closed diagnostics**: Unresolvable environments fail closed by emitting a diagnostic warning on `stderr` and disabling CAS reads and seeding.

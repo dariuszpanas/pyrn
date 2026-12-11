@@ -61,6 +61,89 @@ fn clean_env() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
+async fn external_pytest_collection_hook_reads_invalidate_cached_results() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let plugin = tmp.path().join("plugin");
+    let setting = repo.join("collection_setting.txt");
+    write_text(&setting, "before");
+    write_text(
+        &plugin.join("collection_config_plugin.py"),
+        r#"from pathlib import Path
+import sys
+
+setting = None
+
+def pytest_collection_modifyitems():
+    global setting
+    if setting is None:
+        setting = Path("collection_setting.txt").read_text()
+    sys.pytest_collection_setting = setting
+"#,
+    );
+    for file in ["test_first.py", "test_second.py"] {
+        write_text(
+            &repo.join(file),
+            "import sys\n\ndef test_setting():\n    assert sys.pytest_collection_setting == 'before'\n",
+        );
+    }
+
+    let mut env = clean_env();
+    env.insert(
+        "PYTHONPATH".to_owned(),
+        plugin.to_string_lossy().into_owned(),
+    );
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            extra_pytest_args: vec!["-p".to_owned(), "collection_config_plugin".to_owned()],
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("cold run");
+    assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+    assert!(
+        cold.report.worker_stats.iter().any(|worker| {
+            worker.units_run == 2 && worker.tests_run == 2 && worker.restarts == 0
+        }),
+        "{:?}",
+        cold.report.worker_stats
+    );
+    assert_eq!(cold.report.traces.len(), 2);
+    assert!(
+        cold.report.traces.iter().all(|trace| {
+            trace
+                .read_assets
+                .iter()
+                .any(|asset| asset == "collection_setting.txt")
+        }),
+        "{:?}",
+        cold.report.traces
+    );
+    let warm = run().await.expect("warm run");
+    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+
+    write_text(&setting, "changed");
+    let changed = run().await.expect("run after editing the collection input");
+    assert_eq!(changed.report.failed, 2, "{:?}", changed.report.results);
+}
+
+#[tokio::test]
 async fn verified_initializer_preserves_cache_for_unentered_lazy_imports() {
     let Some(python) = test_python() else {
         return;

@@ -498,6 +498,40 @@ async fn warm_daemon_keeps_boot_capture_active_for_traced_runs() {
 
 #[tokio::test]
 async fn daemon_recycles_when_an_ignored_optional_plugin_input_appears() {
+    assert_daemon_plugin_asset_change(
+        None,
+        r#"import sys
+from pathlib import Path
+
+try:
+    sys.optional_settings_value = Path(".coverage.optional_settings.txt").read_text()
+except FileNotFoundError:
+    sys.optional_settings_value = "default"
+"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_recycles_after_an_excluded_collection_asset_read() {
+    assert_daemon_plugin_asset_change(
+        Some("default"),
+        r#"import sys
+from pathlib import Path
+
+setting = None
+
+def pytest_collection_modifyitems():
+    global setting
+    if setting is None:
+        setting = Path(".coverage.optional_settings.txt").read_text()
+    sys.optional_settings_value = setting
+"#,
+    )
+    .await;
+}
+
+async fn assert_daemon_plugin_asset_change(initial: Option<&str>, plugin_source: &str) {
     let Some(python) = test_python() else {
         return;
     };
@@ -510,24 +544,16 @@ async fn daemon_recycles_when_an_ignored_optional_plugin_input_appears() {
     fs::create_dir_all(repo.join("tests")).unwrap();
     fs::create_dir_all(&plugin).unwrap();
     fs::write(repo.join(".gitignore"), format!("/{asset}\n")).unwrap();
+    if let Some(contents) = initial {
+        fs::write(repo.join(asset), contents).unwrap();
+    }
     let status = std::process::Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(&repo)
         .status()
         .expect("initialize fixture repository");
     assert!(status.success());
-    fs::write(
-        plugin.join("optional_settings_plugin.py"),
-        r#"import sys
-from pathlib import Path
-
-try:
-    sys.optional_settings_value = Path(".coverage.optional_settings.txt").read_text()
-except FileNotFoundError:
-    sys.optional_settings_value = "default"
-"#,
-    )
-    .unwrap();
+    fs::write(plugin.join("optional_settings_plugin.py"), plugin_source).unwrap();
     fs::write(
         repo.join("tests/test_optional.py"),
         "import sys\n\ndef test_setting():\n    assert sys.optional_settings_value == 'default'\n",
@@ -560,7 +586,7 @@ except FileNotFoundError:
     .await
     .expect("warm daemon failed to start");
 
-    // The first request returns no traces, so only worker startup can convey the absence.
+    // The daemon must observe the dependency even when the first request returns no traces.
     let mut run_cfg = RunConfig {
         project_root: repo.clone(),
         python_exe: python.clone(),
@@ -595,11 +621,11 @@ except FileNotFoundError:
     let _ = daemon_stop(&repo, &python, role, Some(&cache)).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
 
-    let unchanged = unchanged.expect("untraced daemon run while the optional file is absent");
+    let unchanged = unchanged.expect("daemon run before the settings change");
     assert_eq!(unchanged.exit_code, 0, "{:?}", unchanged.results);
     assert_eq!(unchanged.passed, 1, "{:?}", unchanged.results);
     assert!(unchanged.traces.is_empty(), "{:?}", unchanged.traces);
-    let changed = changed.expect("traced daemon run after the optional file appears");
+    let changed = changed.expect("traced daemon run after the settings change");
     assert_eq!(changed.exit_code, 1, "{:?}", changed.results);
     assert!(
         changed.results.iter().any(|row| {
