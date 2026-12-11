@@ -68,6 +68,15 @@ Explicit `--tier full --cache` can reuse results. An automatic TIA fallback with
 bypasses cache reads. With `--cache` omitted, pytest and TIA selection rules still apply and the
 selected tests execute without result reuse.
 
+!!! note "Unreleased"
+    Verify cache keys include the live names and file types of traced repository directory listings.
+    The inventory follows filesystem order and includes Git-ignored entries. A test can seed
+    a passing result after pyrn verifies the same inventory before and after execution.
+    A newly discovered directory may require a subsequent run to establish this proof.
+    The affected tests execute if pyrn cannot verify the directory, for example when the path
+    traverses a symlink or the runner cannot read the directory. With a warm daemon, tests with
+    directory listing dependencies execute on each run.
+
 Use [tainted markers or fixtures](configuration.md) for tests that depend on live external services
 or other untracked state. The [benchmark guide](benchmarks.md)
 reports costs and hit counts on five public suites.

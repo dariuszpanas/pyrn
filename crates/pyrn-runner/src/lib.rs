@@ -15,6 +15,7 @@
 
 pub mod daemon;
 pub mod diagnostics;
+mod directory_inventory;
 pub mod discovery;
 pub mod env_fp;
 mod fixture_lifecycle;
@@ -1002,6 +1003,17 @@ pub async fn execute_unified_run_with_env(
         .map_or(run_cfg.tier, |i| i.effective_tier);
     let checkout_id = canonical_checkout_id(&project_root);
     let selected_file_set: BTreeSet<String> = selected_files.iter().cloned().collect();
+    let mut directory_inventories = if opts.cache && !run_cfg.collect_only && !use_daemon {
+        directory_inventory::DirectoryInventories::observe_before_run(
+            &project_root,
+            &selected_file_set,
+            &graph,
+            &dynamic_idx,
+        )
+    } else {
+        // A persistent worker can already hold state derived from an earlier directory listing.
+        directory_inventory::DirectoryInventories::default()
+    };
     let interpreter_prefix = if opts.cache
         && !run_cfg.collect_only
         && !use_daemon
@@ -1027,8 +1039,7 @@ pub async fn execute_unified_run_with_env(
         effective_tier,
         &checkout_id,
     );
-
-    let selected_key_records: Vec<TestCacheKeyRecord> = all_key_records
+    let mut selected_key_records: Vec<TestCacheKeyRecord> = all_key_records
         .into_iter()
         .filter(|r| selected_files.contains(&r.file_path))
         .filter(|r| resolved_targets.allows_static_nodeid(&r.file_path, &r.nodeid))
@@ -1045,6 +1056,9 @@ pub async fn execute_unified_run_with_env(
                 })
         })
         .collect();
+    if opts.cache && !run_cfg.collect_only {
+        directory_inventories.bind_keys(&mut selected_key_records, &dynamic_idx);
+    }
 
     let tests_selected = selected_key_records.len();
     let tests_tainted = selected_key_records
@@ -1160,13 +1174,21 @@ pub async fn execute_unified_run_with_env(
 
     let file_collection_keys: BTreeMap<String, FileCollectionKeyRecord> =
         if collection_env_fp_opt.is_some() {
-            compute_file_collection_keys_parallel(
+            let mut keys = compute_file_collection_keys_parallel(
                 &graph,
                 &selected_files,
                 &env_map,
                 effective_tier,
                 &checkout_id,
-            )
+            );
+            // Empty collection entries do not carry per-test inventory proof.
+            keys.retain(|file, _| {
+                dynamic_idx
+                    .by_test_file
+                    .get(file)
+                    .is_none_or(|deps| deps.listed_dirs.is_empty())
+            });
+            keys
         } else {
             BTreeMap::new()
         };
@@ -1698,6 +1720,17 @@ pub async fn execute_unified_run_with_env(
     // Keys and exclusions use the tree captured before pytest starts. An edit can make a
     // genuine pass witness a different input, or make an exclusion skip a now-failing test.
     let mut inputs_unchanged = true;
+    if let Some(dir) = directory_inventories.recheck_after_run(
+        &project_root,
+        &dynamic_idx,
+        report
+            .results
+            .iter()
+            .filter(|record| record.outcome == TestOutcome::Cached)
+            .map(|record| record.nodeid.as_str()),
+    ) {
+        bail!("listed directory '{dir}' changed during the run. Retry once inputs are stable");
+    }
     if let Some(path) = verified_boot_absence
         .iter()
         .find(|path| !is_boot_asset_absent(&project_root, path))
@@ -2000,6 +2033,7 @@ pub async fn execute_unified_run_with_env(
                     effective_tier,
                     &checkout_id,
                 );
+                directory_inventories.bind_keys(&mut updated_keys, &dynamic_idx);
                 for rec in updated_keys {
                     if key_by_base_nodeid.contains_key(&rec.nodeid) {
                         key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
@@ -2063,6 +2097,7 @@ pub async fn execute_unified_run_with_env(
                     || missing_trace
                     || dynamic_taint_by_base.contains(&base_nid)
                     || !key_by_base_nodeid.contains_key(&base_nid)
+                    || !directory_inventories.has_proof(&dynamic_idx, &base_nid, &file_part)
                 {
                     None
                 } else {
@@ -2193,6 +2228,7 @@ pub async fn execute_unified_run_with_env(
                         lower_tier,
                         &checkout_id,
                     );
+                    directory_inventories.bind_keys(&mut tier_key_vec, &dynamic_idx);
                     let tier_lifecycle_keys = fixture_lifecycles.cache_keys(
                         &selected_files,
                         &tier_key_vec,
@@ -3363,6 +3399,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.pytest-worker-groups.v1");
     // Old cache entries can predate tracking reads of interpreter installation paths.
     write_lp(&mut h, b"pyrn.interpreter-location.v1");
+    // Old passing and empty-collection entries can predate live directory evidence.
+    write_lp(&mut h, b"pyrn.live-directory-inventory.v1");
     // Old traces may omit checkout reads from external pytest plugins during boot.
     write_lp(&mut h, b"pyrn.pytest-boot-assets.v1");
     write_lp(&mut h, interp_fp.fingerprint.as_bytes());

@@ -3690,6 +3690,202 @@ async fn pep578_sqlite3_connect_and_glob_glob2_track_assets_and_taint_external_p
 }
 
 #[tokio::test]
+async fn live_directory_inventory_invalidates_only_listing_consumers() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    write_text(
+        &repo.join(".gitignore"),
+        "data/flag.txt\nroot.flag\nignored_dir/\n",
+    );
+    write_text(&repo.join("data/indexed.txt"), "indexed asset");
+    fs::create_dir(repo.join("ignored_dir")).expect("initial empty ignored directory");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    write_text(
+        &repo.join("test_listing.py"),
+        r#"
+import os
+
+def test_listing():
+    assert 'flag.txt' not in os.listdir('data')
+
+def test_parent_path_listing():
+    assert 'flag.txt' not in os.listdir('data/../data')
+"#,
+    );
+    write_text(
+        &repo.join("test_root.py"),
+        "import os\n\ndef test_root():\n    assert 'root.flag' not in os.listdir('.')\n",
+    );
+    write_text(
+        &repo.join("test_ignored_directory.py"),
+        "import os\n\ndef test_ignored():\n    assert not os.listdir(''.join(('ignored', '_dir')))\n",
+    );
+    write_text(
+        &repo.join("test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    );
+    write_text(
+        &repo.join(".pyrn.toml"),
+        "tainted_markers = [\"always_run\"]\n",
+    );
+    write_text(
+        &repo.join("pytest.ini"),
+        "[pytest]\nmarkers = always_run: execute on every run\n",
+    );
+    write_text(
+        &repo.join("test_mutator.py"),
+        r#"
+import os
+from pathlib import Path
+import pytest
+
+@pytest.mark.always_run
+def test_mutate():
+    if os.environ.get("DIRECTORY_INVENTORY_WRITE_FIXTURE"):
+        Path("data/flag.txt").write_text("created during the run")
+"#,
+    );
+    assert!(
+        Command::new("git")
+            .args(["-c", "core.autocrlf=false", "add", "."])
+            .current_dir(&repo)
+            .status()
+            .expect("git add")
+            .success()
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS", "VIRTUAL_ENV"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(2),
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run().await.expect("collect first directory observations");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert!(
+        cold.report.traces.iter().any(|tr| {
+            tr.nodeid == "test_ignored_directory.py::test_ignored"
+                && tr.listed_dirs.iter().any(|dir| dir == "ignored_dir")
+        }),
+        "{:?}",
+        cold.report.traces
+    );
+    let seeded = run().await.expect("establish live directory proof");
+    assert_eq!(seeded.report.exit_code, 0, "{:?}", seeded.report.results);
+    assert!(
+        seeded.report.results.iter().any(|row| {
+            row.nodeid == "test_ignored_directory.py::test_ignored"
+                && row.outcome == TestOutcome::Passed
+        }),
+        "a newly discovered directory requires a pre-run observation: {:?}",
+        seeded.report.results
+    );
+    assert!(seeded.report.results.iter().any(|row| {
+        row.nodeid == "test_independent.py::test_independent" && row.outcome == TestOutcome::Cached
+    }));
+    let warm = run().await.expect("warm run");
+    assert_eq!(warm.report.tests_cached, 4, "{:?}", warm.report.results);
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid == "test_listing.py::test_parent_path_listing"
+            && row.outcome == TestOutcome::Passed
+    }));
+
+    let mut changed_during_env = env.clone();
+    changed_during_env.insert(
+        "DIRECTORY_INVENTORY_WRITE_FIXTURE".to_owned(),
+        "1".to_owned(),
+    );
+    let error = match execute_unified_run_with_env(&options, Some(&changed_during_env)).await {
+        Ok(outcome) => panic!(
+            "the inventory changed after cache lookup: {:?}",
+            outcome.report.results
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("listed directory 'data' changed during the run"),
+        "{error}"
+    );
+    write_text(&repo.join("root.flag"), "ignored root entry");
+    let changed = run().await.expect("run after directory membership changed");
+    for (nodeid, outcome) in [
+        ("test_listing.py::test_listing", TestOutcome::Failed),
+        (
+            "test_listing.py::test_parent_path_listing",
+            TestOutcome::Failed,
+        ),
+        ("test_root.py::test_root", TestOutcome::Failed),
+        (
+            "test_ignored_directory.py::test_ignored",
+            TestOutcome::Cached,
+        ),
+        ("test_independent.py::test_independent", TestOutcome::Cached),
+    ] {
+        assert!(
+            changed
+                .report
+                .results
+                .iter()
+                .any(|row| row.nodeid == nodeid && row.outcome == outcome),
+            "{nodeid} expected {outcome:?}, got {:?}",
+            changed.report.results
+        );
+    }
+
+    fs::remove_dir(repo.join("ignored_dir")).expect("remove empty ignored directory");
+    let removed = run()
+        .await
+        .expect("run after a watched directory disappeared");
+    assert!(
+        removed.report.results.iter().any(|row| {
+            row.nodeid == "test_ignored_directory.py::test_ignored" && row.outcome.is_failure()
+        }),
+        "{:?}",
+        removed.report.results
+    );
+    assert!(removed.report.results.iter().any(|row| {
+        row.nodeid == "test_independent.py::test_independent" && row.outcome == TestOutcome::Cached
+    }));
+}
+
+#[tokio::test]
 async fn review_373_374_sqlite_uri_shared_fixtures_backend_sibling_and_cross_module_cas() {
     let Some(python) = test_python() else {
         return;

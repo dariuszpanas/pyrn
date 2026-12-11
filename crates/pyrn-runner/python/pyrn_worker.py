@@ -969,14 +969,29 @@ def _record_audit_asset_path(
     return False
 
 
+_UNVERIFIED_DIRECTORY_PATH_TAINT = "dynamic:unverified_directory_path"
+
+
 def _record_audit_dir_path(
     tracer: _WorkerTracer,
     cap: _TestCapture | None,
     col_cap: _CollectionCapture | None,
-    path_arg: str | os.PathLike[str],
+    path_arg: str,
 ) -> None:
-    if cap is not None:
-        rel, is_symlink = _normalize_trace_repo_rel(
+    # A proof must refer to the path that the OS enumerates. The shared trace
+    # normalizer folds backslashes and parent traversal, and JSON trace strings
+    # must be representable in Rust.
+    slash_path = path_arg.replace(os.sep, "/")
+    unverified = (
+        "\\" in slash_path
+        or ".." in slash_path.split("/")
+        or path_arg.startswith("<")
+        or (not path_arg.isascii() and any(0xD800 <= ord(ch) <= 0xDFFF for ch in path_arg))
+    )
+    rel, is_symlink = (
+        (None, False)
+        if unverified
+        else _normalize_trace_repo_rel(
             path_arg,
             tracer.root_str,
             tracer.root_lower,
@@ -986,59 +1001,50 @@ def _record_audit_dir_path(
             tracer.raw_root_lower,
             allow_root=True,
         )
+    )
+    if rel is None and not unverified:
+        if not _is_benign_external_path(
+            path_arg,
+            tracer.root_str,
+            tracer.root_lower,
+            tracer.benign_external_prefixes,
+            tracer.non_benign_venv_src_prefixes,
+            tracer._root_norm_prefix,
+        ):
+            _record_audit_external_taint(tracer, cap, col_cap)
+        return
+
+    taint = None
+    if unverified:
+        taint = _UNVERIFIED_DIRECTORY_PATH_TAINT
+    elif is_symlink:
+        taint = "dynamic:symlink_read"
+    if cap is not None:
         if rel is not None:
             tracer._add_cap_dir(cap, rel)
-            if is_symlink:
-                tracer._add_cap_taint(cap, "dynamic:symlink_read")
-        elif not _is_benign_external_path(
-            path_arg,
-            tracer.root_str,
-            tracer.root_lower,
-            tracer.benign_external_prefixes,
-            tracer.non_benign_venv_src_prefixes,
-            tracer._root_norm_prefix,
-        ):
-            _record_audit_external_taint(tracer, cap, None)
+        if taint is not None:
+            tracer._add_cap_taint(cap, taint)
     elif col_cap is not None:
-        rel, is_symlink = _normalize_trace_repo_rel(
-            path_arg,
+        caller_rel = _repo_caller_rel(
             tracer.root_str,
             tracer.root_lower,
             tracer.real_root_str,
             tracer.real_root_lower,
             tracer.raw_root_str,
             tracer.raw_root_lower,
-            allow_root=True,
+            tracer._caller_filename_cache,
         )
-        if rel is not None:
-            caller_rel = _repo_caller_rel(
-                tracer.root_str,
-                tracer.root_lower,
-                tracer.real_root_str,
-                tracer.real_root_lower,
-                tracer.raw_root_str,
-                tracer.raw_root_lower,
-                tracer._caller_filename_cache,
-            )
-            if caller_rel is not None:
+        if caller_rel is not None:
+            if rel is not None:
                 col_cap.listed_dirs.add(rel)
                 tracer.record_import_dir(caller_rel, rel)
-                if is_symlink:
-                    col_cap.taint_reasons.add("dynamic:symlink_read")
-                    tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
-        elif not _is_benign_external_path(
-            path_arg,
-            tracer.root_str,
-            tracer.root_lower,
-            tracer.benign_external_prefixes,
-            tracer.non_benign_venv_src_prefixes,
-            tracer._root_norm_prefix,
-        ):
-            _record_audit_external_taint(tracer, None, col_cap)
+            if taint is not None:
+                col_cap.taint_reasons.add(taint)
+                tracer.record_import_taint(caller_rel, taint)
 
 
 def _glob_wildcard_dir_probe(target_path: str) -> str:
-    parts = target_path.replace("\\", "/").split("/")
+    parts = target_path.replace(os.sep, "/").split("/")
     prefix_parts: list[str] = []
     for seg in parts:
         if any(ch in seg for ch in "*?["):
@@ -11704,6 +11710,14 @@ def main() -> int:
                 and not worker_plugin.any_non_module_collect_skipped
                 and all_unit_paths_valid
                 and all_items_in_unit
+                and not any(
+                    capture is not None
+                    and (
+                        capture.listed_dirs
+                        or _UNVERIFIED_DIRECTORY_PATH_TAINT in capture.taint_reasons
+                    )
+                    for capture in (tracer._boot_collect_cap, tracer._unit_collect_cap)
+                )
             ):
                 seen_empty: set[str] = set()
                 for norm_p in norm_unit_paths:
