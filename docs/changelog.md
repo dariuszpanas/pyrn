@@ -17,6 +17,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 - **Verify CAS** does less work when loading and storing dependency traces.
   It retains matching checkout traces, merges updates, and builds indexes in parallel on large runs.
+  Dependency analysis starts the file-level walk as soon as source inspection or namespace access
+  requires the conservative fallback.
   [Cache reuse investigation](https://github.com/dariuszpanas/pyrn/issues/219)
 - **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
   [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)

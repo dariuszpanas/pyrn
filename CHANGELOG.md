@@ -18,6 +18,7 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 - **Verify CAS** does less work when loading and storing dependency traces.
   It retains matching checkout traces, merges updates, and builds indexes in parallel on large runs.
+  Dependency analysis ends its initial symbol walk once an observer requires a file-level walk.
   [Cache reuse investigation](https://github.com/dariuszpanas/pyrn/issues/219)
 - **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
   [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
