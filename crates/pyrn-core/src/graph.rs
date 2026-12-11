@@ -1511,6 +1511,7 @@ pub struct DependencyGraph {
     pub tests_by_file: BTreeMap<String, Vec<usize>>,
     /// Safety classification per test node (parallel to `self.tests`).
     pub test_safety: Vec<CacheSafety>,
+    test_deferred_fixture_teardown: Vec<bool>,
     pub(crate) test_reads_interpreter_prefix: Vec<bool>,
     /// Initializers observed only entering module code in each verified test file.
     initializer_preamble_traces: BTreeMap<String, BTreeSet<String>>,
@@ -1744,6 +1745,17 @@ pub struct ImpactResult {
 }
 
 impl DependencyGraph {
+    /// Indexed tests in this file that may run shared fixture or xunit teardown.
+    pub fn deferred_fixture_teardown_consumers(&self, file: &str) -> impl Iterator<Item = &str> {
+        self.tests_by_file
+            .get(file)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&index| self.test_deferred_fixture_teardown[index])
+            .map(|index| self.tests[index].nodeid.as_str())
+    }
+
     /// Build a complete dependency graph purely from a `TreeSource` (plus optional dynamic traces).
     #[must_use]
     pub fn build(
@@ -4688,6 +4700,7 @@ impl DependencyGraph {
             tests,
             tests_by_file,
             test_safety,
+            test_deferred_fixture_teardown: per_test_deferred_non_fn_teardown.clone(),
             test_reads_interpreter_prefix,
             initializer_preamble_traces,
             env_fingerprint,

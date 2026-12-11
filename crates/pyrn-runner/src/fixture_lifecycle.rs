@@ -1,10 +1,11 @@
-//! Package fixtures and initializer hooks can share setup and teardown across files.
+//! Pytest fixtures and initializer hooks can share setup and teardown across tests.
 //! Keep their selected consumers together during impact selection and CAS reuse.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+use pyrn_core::graph::DependencyGraph;
 use pyrn_core::key::TestCacheKeyRecord;
 use pyrn_core::tree::{InMemoryTree, TreeSource};
 
@@ -15,18 +16,19 @@ use crate::worker_groups::WorkerGroups;
 #[derive(Clone)]
 struct Lifecycle {
     root: String,
+    module_consumers: Option<BTreeSet<String>>,
     // Include lifecycle sources even when the dependency graph only keys the preamble.
     sources: Vec<blake3::Hash>,
     tracked: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct PackageLifecycles {
+pub(crate) struct FixtureLifecycles {
     by_file: BTreeMap<String, Lifecycle>,
 }
 
-impl PackageLifecycles {
-    pub(crate) fn scan<'a>(
+impl FixtureLifecycles {
+    pub(crate) fn scan_package_initializers<'a>(
         project_root: &Path,
         files: impl IntoIterator<Item = &'a str>,
         tree: Option<&InMemoryTree>,
@@ -47,7 +49,7 @@ impl PackageLifecycles {
         self.by_file.get(file).map(|scope| scope.root.as_str())
     }
 
-    pub(crate) fn add_fixture_groups(
+    pub(crate) fn add_package_fixtures(
         &mut self,
         project_root: &Path,
         files: &[DiscoveredFile],
@@ -66,6 +68,7 @@ impl PackageLifecycles {
                     .entry(file.rel_path.clone())
                     .or_insert_with(|| Lifecycle {
                         root: root.clone(),
+                        module_consumers: None,
                         sources: Vec::new(),
                         tracked: true,
                     });
@@ -79,6 +82,40 @@ impl PackageLifecycles {
                 }
             }
         }
+    }
+
+    pub(crate) fn add_module_fixtures(
+        &mut self,
+        files: &[DiscoveredFile],
+        graph: &DependencyGraph,
+    ) {
+        for file in files.iter().filter(|file| file.has_module_fixture) {
+            let consumers: BTreeSet<_> = graph
+                .deferred_fixture_teardown_consumers(&file.rel_path)
+                .map(str::to_owned)
+                .collect();
+            if consumers.is_empty() {
+                continue;
+            }
+            // A package group already covers every item in each of its modules.
+            self.by_file
+                .entry(file.rel_path.clone())
+                .or_insert_with(|| Lifecycle {
+                    root: file.rel_path.clone(),
+                    module_consumers: Some(consumers),
+                    sources: Vec::new(),
+                    tracked: true,
+                });
+        }
+    }
+
+    pub(crate) fn contains_test(&self, record: &TestCacheKeyRecord) -> bool {
+        self.by_file.get(&record.file_path).is_some_and(|scope| {
+            scope
+                .module_consumers
+                .as_ref()
+                .is_none_or(|consumers| consumers.contains(&record.nodeid))
+        })
     }
 
     pub(crate) fn include_siblings(&self, files: &mut BTreeSet<String>) {
@@ -99,7 +136,7 @@ impl PackageLifecycles {
         record: &'a TestCacheKeyRecord,
         group_keys: &'a BTreeMap<String, String>,
     ) -> Option<&'a str> {
-        if self.by_file.contains_key(&record.file_path) {
+        if self.contains_test(record) {
             group_keys.get(&record.nodeid).map(String::as_str)
         } else {
             Some(&record.cache_key)
@@ -130,7 +167,7 @@ impl PackageLifecycles {
         }
         let mut records_by_file: BTreeMap<&str, Vec<&TestCacheKeyRecord>> = BTreeMap::new();
         for rec in records {
-            if self.by_file.contains_key(&rec.file_path) {
+            if self.contains_test(rec) {
                 records_by_file.entry(&rec.file_path).or_default().push(rec);
             }
         }
@@ -138,8 +175,20 @@ impl PackageLifecycles {
             records.sort_unstable_by(|a, b| a.nodeid.cmp(&b.nodeid));
         }
         for (root, files) in files_by_root {
+            let (group_domain, member_domain): (&[u8], &[u8]) =
+                if files[0].1.module_consumers.is_some() {
+                    (
+                        b"pyrn.module-lifecycle-group.v1\0",
+                        b"pyrn.module-lifecycle-member.v1\0",
+                    )
+                } else {
+                    (
+                        b"pyrn.package-lifecycle-group.v1\0",
+                        b"pyrn.package-lifecycle-member.v1\0",
+                    )
+                };
             let mut digest = blake3::Hasher::new();
-            digest.update(b"pyrn.package-lifecycle-group.v1\0");
+            digest.update(group_domain);
             hash_field(&mut digest, root.as_bytes());
             let mut members = Vec::new();
             for (file, scope) in &files {
@@ -170,7 +219,7 @@ impl PackageLifecycles {
                 let digest = digest.finalize();
                 for rec in members.into_iter().flatten() {
                     let mut hasher = blake3::Hasher::new();
-                    hasher.update(b"pyrn.package-lifecycle-member.v1\0");
+                    hasher.update(member_domain);
                     hasher.update(digest.as_bytes());
                     hash_field(&mut hasher, rec.nodeid.as_bytes());
                     keys.insert(rec.nodeid.clone(), hasher.finalize().to_hex().to_string());
@@ -214,6 +263,7 @@ fn enclosing_lifecycle(
     {
         let scope = scope.get_or_insert_with(|| Lifecycle {
             root: dir.to_owned(),
+            module_consumers: None,
             sources: Vec::new(),
             tracked: true,
         });

@@ -25269,11 +25269,12 @@ fn discover_test_files_inner(
     let shared_discovery_cache =
         use_shared_cache.then(|| SharedDiscoveryCache::new(&root_canon, &search_pythonpath));
     let seen_entries: Vec<(String, PathBuf)> = seen.into_iter().collect();
-    let initializer_lifecycles = crate::package_lifecycle::PackageLifecycles::scan(
-        &root_canon,
-        seen_entries.iter().map(|(file, _)| file.as_str()),
-        None,
-    );
+    let initializer_lifecycles =
+        crate::fixture_lifecycle::FixtureLifecycles::scan_package_initializers(
+            &root_canon,
+            seen_entries.iter().map(|(file, _)| file.as_str()),
+            None,
+        );
     let mut conftest_summary_cache = HashMap::<PathBuf, ConftestFixtureSummary>::new();
     let mut conftest_effective_cache = HashMap::<PathBuf, EffectiveConftestModuleScope>::new();
     for (_, abs_path) in &seen_entries {
