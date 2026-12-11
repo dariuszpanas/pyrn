@@ -51,6 +51,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   [Package initializer lifetimes](https://github.com/dariuszpanas/pyrn/issues/334)
   · [Package fixture cache fix](https://github.com/dariuszpanas/pyrn/issues/340)
   · [Module fixture cache fix](https://github.com/dariuszpanas/pyrn/issues/348)
+- **Async test affinity** keeps shared async fixture lifetimes together when Python declarations
+  use tabs, repeated whitespace, or explicit line continuations.
+  [Async fixture issue](https://github.com/dariuszpanas/pyrn/issues/370)
 - **Worker affinity** keeps files with the same pytest `xdist_group` on one worker, including
   aliases imported from a shared module. It preserves parallel scheduling with the reviewed Devtools and
   Executing versions. [Worker groups](https://github.com/dariuszpanas/pyrn/issues/257)

@@ -3718,6 +3718,159 @@ while queue:
 }
 
 #[tokio::test]
+async fn continued_async_tests_share_the_anyio_module_backend() {
+    let Some(base_python) = find_test_python() else {
+        return;
+    };
+    if !std::process::Command::new(&base_python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temp workspace");
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let (python, site) = create_offline_child_venv(&base_python, &tmp.path().join("venv"));
+    let plugin = site.join("anyio");
+    let plugin_metadata = site.join("anyio-4.16.0.dist-info");
+    fs::create_dir(&plugin).unwrap();
+    fs::create_dir(&plugin_metadata).unwrap();
+    fs::write(plugin.join("__init__.py"), "").unwrap();
+    fs::write(
+        plugin_metadata.join("METADATA"),
+        "Metadata-Version: 2.1\nName: anyio\nVersion: 4.16.0\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin_metadata.join("entry_points.txt"),
+        "[pytest11]\nanyio = anyio.pytest_plugin\n",
+    )
+    .unwrap();
+
+    // Exercise AnyIO's auto-mode collection and lazy module backend using only pytest.
+    // These test coroutines complete in one step, so no event loop dependency is needed.
+    let lifecycle = tmp.path().join("lifecycle.txt");
+    let lifecycle_literal = serde_json::to_string(&lifecycle).unwrap();
+    fs::write(
+        plugin.join("pytest_plugin.py"),
+        format!(
+            r#"from inspect import iscoroutinefunction
+from pathlib import Path
+
+import pytest
+
+LIFECYCLE = Path({lifecycle_literal})
+
+@pytest.fixture(scope="module")
+def anyio_backend():
+    with LIFECYCLE.open("ab") as log:
+        log.write(b"setup\n")
+    yield
+    with LIFECYCLE.open("ab") as log:
+        log.write(b"teardown\n")
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pycollect_makeitem(collector, name, obj):
+    if collector.istestfunction(obj, name) and iscoroutinefunction(obj):
+        pytest.mark.usefixtures("anyio_backend")(obj)
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pyfunc_call(pyfuncitem):
+    if iscoroutinefunction(pyfuncitem.obj):
+        assert "anyio_backend" in pyfuncitem.funcargs
+        try:
+            pyfuncitem.obj().send(None)
+        except StopIteration:
+            return True
+        raise AssertionError("test coroutine unexpectedly suspended")
+"#
+        ),
+    )
+    .unwrap();
+
+    const ASYNC_CASES: usize = 36;
+    let mut tests = String::from("from pathlib import Path\n\n");
+    for case in 0..ASYNC_CASES {
+        tests.push_str(&format!(
+            r#"async \
+def test_case_{case}():
+    assert Path('data.txt').read_text(encoding='utf-8') == 'ready'
+
+"#
+        ));
+    }
+    fs::write(repo.join("test_continued.py"), tests).unwrap();
+    fs::write(
+        repo.join("test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    )
+    .unwrap();
+    let input = repo.join("data.txt");
+    fs::write(&input, "ready").unwrap();
+    for args in [["init", "-q"], ["add", "."]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("initialize indexed test project")
+                .success()
+        );
+    }
+
+    let env = BTreeMap::from([
+        ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
+        (
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(),
+            ENV_REMOVE_SENTINEL.to_owned(),
+        ),
+        ("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTEST_ADDOPTS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTHONPATH".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTHONHOME".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+    ]);
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(6),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(tmp.path().join("cas")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let lifecycle_log = || fs::read_to_string(&lifecycle).expect("backend lifecycle receipt");
+
+    let cold = run().await.expect("cold run");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report);
+    assert_eq!(cold.report.passed, ASYNC_CASES + 1);
+    assert_eq!(lifecycle_log(), "setup\nteardown\n");
+
+    let warm = run().await.expect("unchanged run");
+    assert_eq!(warm.report.exit_code, 0);
+    assert_eq!(warm.report.tests_cached, ASYNC_CASES + 1);
+    assert_eq!(lifecycle_log(), "setup\nteardown\n");
+
+    fs::write(input, "changed").unwrap();
+    let edited = run().await.expect("run after editing the input");
+    assert_eq!(edited.report.failed, ASYNC_CASES, "{:?}", edited.report);
+    assert!(edited.report.results.iter().any(|row| {
+        row.nodeid == "test_independent.py::test_independent" && row.outcome == TestOutcome::Cached
+    }));
+    assert_eq!(lifecycle_log(), "setup\nteardown\nsetup\nteardown\n");
+}
+
+#[tokio::test]
 async fn verify_result_cache_scopes_declared_ignored_output_bytes() {
     let Some(base_python) = find_test_python() else {
         return;
