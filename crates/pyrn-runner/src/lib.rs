@@ -817,10 +817,12 @@ pub async fn execute_unified_run_with_env(
     };
     let trace_load_ms = trace_in_load_ms.saturating_add(t_trace_load.elapsed().as_millis() as u64);
 
-    let graph = DependencyGraph::build(
+    let mut verified_boot_absence = verify_boot_absence(&project_root, &dynamic_idx);
+    let graph = DependencyGraph::build_with_verified_boot_absence(
         &tree,
         (!dynamic_idx.is_empty()).then_some(&dynamic_idx),
         eff_cfg,
+        &verified_boot_absence,
     );
     debug_assert_eq!(
         &graph.project_fingerprint[..16],
@@ -1199,9 +1201,14 @@ pub async fn execute_unified_run_with_env(
     // When TIA fails closed to `FullVerified` (unmapped non-Python file, global trigger, or git
     // diff failure), bypass CAS reads so 100% of selected tests execute cold and cannot serve
     // stale hits from before an untracked external file changed; fresh results are still seeded.
-    let bypass_cas_reads = impact_opt.as_ref().is_some_and(|i| {
-        i.effective_tier == ConfidenceTier::FullVerified && !i.full_fallback_reasons.is_empty()
-    });
+    let boot_absence_changed = selected_files
+        .iter()
+        .filter_map(|file| dynamic_idx.by_test_file.get(file))
+        .any(|file| !file.boot_absent_assets.is_subset(&verified_boot_absence));
+    let bypass_cas_reads = boot_absence_changed
+        || impact_opt.as_ref().is_some_and(|i| {
+            i.effective_tier == ConfidenceTier::FullVerified && !i.full_fallback_reasons.is_empty()
+        });
     let cas_reads_bypassed =
         opts.cache && !run_cfg.collect_only && (bypass_cas_reads || cas_opt.is_none());
 
@@ -1691,6 +1698,15 @@ pub async fn execute_unified_run_with_env(
     // Keys and exclusions use the tree captured before pytest starts. An edit can make a
     // genuine pass witness a different input, or make an exclusion skip a now-failing test.
     let mut inputs_unchanged = true;
+    if let Some(path) = verified_boot_absence
+        .iter()
+        .find(|path| !is_boot_asset_absent(&project_root, path))
+    {
+        if report.tests_cached > 0 || report.empty_collection_cached > 0 || opts.tia {
+            bail!("boot asset '{path}' appeared during the run. Retry once inputs are stable");
+        }
+        inputs_unchanged = false;
+    }
     if let Some(versions) = input_versions
         && (cas_opt.is_some() || opts.trace_out.is_some())
     {
@@ -1960,7 +1976,13 @@ pub async fn execute_unified_run_with_env(
 
             if graph_inputs_changed {
                 let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
-                let updated_graph = DependencyGraph::build(&tree, Some(&dynamic_idx), re_cfg);
+                verified_boot_absence = verify_boot_absence(&project_root, &dynamic_idx);
+                let updated_graph = DependencyGraph::build_with_verified_boot_absence(
+                    &tree,
+                    Some(&dynamic_idx),
+                    re_cfg,
+                    &verified_boot_absence,
+                );
                 let tracked_files: BTreeSet<String> = key_by_base_nodeid
                     .values()
                     .map(|rec| rec.file_path.clone())
@@ -2138,7 +2160,12 @@ pub async fn execute_unified_run_with_env(
                         } else {
                             let (lower_cfg, _) =
                                 base_graph_cfg.clone().effective_for_tier(lower_tier);
-                            owned_graph = DependencyGraph::build(&tree, dynamic_ref, lower_cfg);
+                            owned_graph = DependencyGraph::build_with_verified_boot_absence(
+                                &tree,
+                                dynamic_ref,
+                                lower_cfg,
+                                &verified_boot_absence,
+                            );
                             &owned_graph
                         };
 
@@ -3336,6 +3363,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.pytest-worker-groups.v1");
     // Old cache entries can predate tracking reads of interpreter installation paths.
     write_lp(&mut h, b"pyrn.interpreter-location.v1");
+    // Old traces may omit checkout reads from external pytest plugins during boot.
+    write_lp(&mut h, b"pyrn.pytest-boot-assets.v1");
     write_lp(&mut h, interp_fp.fingerprint.as_bytes());
     match config_file_hash.as_deref() {
         Some(ch) => {
@@ -3386,7 +3415,11 @@ fn listed_dir_contains(dir: &str, path: &str) -> bool {
 }
 
 fn trace_observes_path(trace: &DynamicTestTrace, path: &str) -> bool {
-    trace.read_assets.iter().any(|asset| asset == path)
+    trace
+        .read_assets
+        .iter()
+        .chain(&trace.boot_absent_assets)
+        .any(|asset| asset == path)
         || trace.executed_py_files.iter().any(|file| file == path)
         || trace
             .listed_dirs
@@ -3647,6 +3680,7 @@ fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, report: &RunReport) 
             || prev.verified_type_registries != tr.verified_type_registries
             || prev.verified_dataclass_field_reads != tr.verified_dataclass_field_reads
             || prev.read_assets != tr.read_assets
+            || prev.boot_absent_assets != tr.boot_absent_assets
             || prev.listed_dirs != tr.listed_dirs
             || prev.env_vars_read != tr.env_vars_read
             || prev.taint_reasons != tr.taint_reasons
@@ -4847,6 +4881,8 @@ fn merge_traces_union_non_destructive(
             prev.verified_dataclass_field_reads
                 .retain(|scope| tr.verified_dataclass_field_reads.contains(scope));
             prev.read_assets = sorted_vec_union(&prev.read_assets, &tr.read_assets);
+            prev.boot_absent_assets =
+                sorted_vec_union(&prev.boot_absent_assets, &tr.boot_absent_assets);
             prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &tr.listed_dirs);
             for k in &tr.env_vars_read {
                 if !prev.env_vars_read.contains(k.as_str()) {
@@ -4968,6 +5004,29 @@ fn read_trace_text(path: &Path) -> Option<String> {
     path.is_file()
         .then(|| fs::read_to_string(path).ok())
         .flatten()
+}
+
+fn is_boot_asset_absent(root: &Path, asset: &str) -> bool {
+    let path = Path::new(asset);
+    !asset.is_empty()
+        && path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        && fs::symlink_metadata(root.join(path))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn verify_boot_absence(root: &Path, traces: &DynamicTraceIndex) -> BTreeSet<String> {
+    let observed: BTreeSet<&str> = traces
+        .by_test_file
+        .values()
+        .flat_map(|file| file.boot_absent_assets.iter().map(String::as_str))
+        .collect();
+    observed
+        .into_iter()
+        .filter(|asset| is_boot_asset_absent(root, asset))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn load_worktree_trace_index(local_path: &Path, shared_path: &Path) -> DynamicTraceIndex {
@@ -6481,6 +6540,7 @@ mod cas_config_tests {
                 "pkg/shared.py::fn_x".to_owned(),
             ],
             read_assets: vec!["data/a.json".to_owned()],
+            boot_absent_assets: vec!["data/old.conf".to_owned()],
             listed_dirs: vec!["data".to_owned()],
             env_vars_read: BTreeSet::from(["ENV_A".to_owned()]),
             fixtures: vec!["fx_b".to_owned(), "fx_a".to_owned()],
@@ -6531,6 +6591,7 @@ mod cas_config_tests {
                 "bare_symbol_without_sep".to_owned(),
             ],
             read_assets: vec!["data/b.json".to_owned(), "data/a.json".to_owned()],
+            boot_absent_assets: vec!["data/new.conf".to_owned()],
             listed_dirs: vec!["data".to_owned(), "data/sub".to_owned()],
             env_vars_read: BTreeSet::from(["ENV_B".to_owned(), "ENV_A".to_owned()]),
             fixtures: vec!["fx_a".to_owned(), "fx_c".to_owned()],
@@ -6582,6 +6643,10 @@ mod cas_config_tests {
             ]
         );
         assert_eq!(mix.read_assets, vec!["data/a.json", "data/b.json"]);
+        assert_eq!(
+            mix.boot_absent_assets,
+            vec!["data/new.conf", "data/old.conf"]
+        );
         assert_eq!(mix.listed_dirs, vec!["data", "data/sub"]);
         assert_eq!(
             mix.env_vars_read,

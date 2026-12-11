@@ -368,6 +368,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
                 "plugins/tax.py::helper".to_owned(),
             ],
             read_assets: Vec::new(),
+            boot_absent_assets: Vec::new(),
             listed_dirs: Vec::new(),
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),

@@ -1996,9 +1996,17 @@ async fn execute_daemon_run_locked(
     // When `--cov` is requested on a pool that already imported repo modules in an earlier run,
     // recycle fresh workers so module-level `def`/`class`/import lines are accurately measured.
     let cov_needs_fresh_imports = effective_cov_sysmon && rt.pool_has_executed_runs;
+    let boot_absence_changed = rt.pool.iter().any(|worker| {
+        worker.boot_absent_assets.as_ref().is_none_or(|assets| {
+            assets
+                .iter()
+                .any(|asset| !crate::is_boot_asset_absent(&rt.cfg.project_root, asset))
+        })
+    });
 
     let must_recycle = new_fp.core_epoch != rt.repo_fp.core_epoch
         || runtime_env_changed
+        || boot_absence_changed
         || env_changed
         || flags_changed
         || initial_conftests_changed

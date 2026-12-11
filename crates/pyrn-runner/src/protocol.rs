@@ -167,6 +167,8 @@ pub enum WorkerEvent {
         boot_ms: f64,
         #[serde(default)]
         reflect_lines_loaded: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot_absent_assets: Option<Vec<String>>,
     },
     Pong {
         worker_id: String,

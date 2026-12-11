@@ -123,6 +123,8 @@ pub struct SharedFileTrace {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_assets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_absent_assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listed_dirs: Vec<String>,
     #[serde(
         default,
@@ -144,6 +146,7 @@ impl SharedFileTrace {
         self.executed_py_files.is_empty()
             && self.executed_symbols.is_empty()
             && self.read_assets.is_empty()
+            && self.boot_absent_assets.is_empty()
             && self.listed_dirs.is_empty()
             && self.env_vars_read.is_empty()
             && self.fixtures.is_empty()
@@ -181,6 +184,10 @@ pub struct DynamicTestTrace {
     /// Repository-relative non-Python assets opened/read during this test.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_assets: Vec<String>,
+    /// Repository-relative paths confirmed absent when an external plugin tried to read
+    /// them during pytest startup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_absent_assets: Vec<String>,
     /// Repository-relative directories listed/globbed during this test (`os.listdir`/`os.scandir`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listed_dirs: Vec<String>,
@@ -366,6 +373,12 @@ impl DynamicTraceFile {
                     .map(|p| normalize_rel_path(&p))
                     .collect(),
             );
+            norm.boot_absent_assets = sort_dedup_vec(
+                norm.boot_absent_assets
+                    .into_iter()
+                    .map(|p| normalize_rel_path(&p))
+                    .collect(),
+            );
             norm.listed_dirs = sort_dedup_vec(
                 norm.listed_dirs
                     .into_iter()
@@ -410,6 +423,9 @@ impl DynamicTraceFile {
                     group.iter().map(|t| t.executed_symbols.as_slice()),
                 ),
                 read_assets: intersect_sorted_vecs(group.iter().map(|t| t.read_assets.as_slice())),
+                boot_absent_assets: intersect_sorted_vecs(
+                    group.iter().map(|t| t.boot_absent_assets.as_slice()),
+                ),
                 listed_dirs: intersect_sorted_vecs(group.iter().map(|t| t.listed_dirs.as_slice())),
                 env_vars_read: intersect_sets(group.iter().map(|t| &t.env_vars_read)),
                 fixtures: intersect_sorted_vecs(group.iter().map(|t| t.fixtures.as_slice())),
@@ -425,6 +441,7 @@ impl DynamicTraceFile {
                 subtract_sorted_vec(&mut t.executed_py_files, &shared.executed_py_files);
                 subtract_sorted_vec(&mut t.executed_symbols, &shared.executed_symbols);
                 subtract_sorted_vec(&mut t.read_assets, &shared.read_assets);
+                subtract_sorted_vec(&mut t.boot_absent_assets, &shared.boot_absent_assets);
                 subtract_sorted_vec(&mut t.listed_dirs, &shared.listed_dirs);
                 for k in &shared.env_vars_read {
                     t.env_vars_read.remove(k);
@@ -468,6 +485,7 @@ impl DynamicTraceFile {
                 union_into_sorted_vec(&mut t.executed_py_files, &shared.executed_py_files);
                 union_into_sorted_vec(&mut t.executed_symbols, &shared.executed_symbols);
                 union_into_sorted_vec(&mut t.read_assets, &shared.read_assets);
+                union_into_sorted_vec(&mut t.boot_absent_assets, &shared.boot_absent_assets);
                 union_into_sorted_vec(&mut t.listed_dirs, &shared.listed_dirs);
                 t.env_vars_read.extend(shared.env_vars_read.iter().cloned());
                 union_into_sorted_vec(&mut t.fixtures, &shared.fixtures);
@@ -507,6 +525,7 @@ pub struct AggregatedDynamicDeps {
     pub verified_type_registries: BTreeSet<String>,
     pub verified_dataclass_field_reads: BTreeSet<String>,
     pub read_assets: BTreeSet<String>,
+    pub boot_absent_assets: BTreeSet<String>,
     pub listed_dirs: BTreeSet<String>,
     /// Observed environment variable names read dynamically (keys only; raw values are never stored).
     pub env_vars_read: BTreeSet<String>,
@@ -873,6 +892,11 @@ impl DynamicTraceIndex {
                 let norm = normalize_rel_path(asset);
                 insert_str_if_absent(&mut file_agg.read_assets, &norm);
                 insert_str_if_absent(&mut base_agg.read_assets, &norm);
+            }
+            for asset in &t.boot_absent_assets {
+                let norm = normalize_rel_path(asset);
+                insert_str_if_absent(&mut file_agg.boot_absent_assets, &norm);
+                insert_str_if_absent(&mut base_agg.boot_absent_assets, &norm);
             }
             for dir in &t.listed_dirs {
                 let norm = normalize_rel_path(dir);

@@ -674,6 +674,7 @@ class _ActiveTestCapture:
         "executed_py_files",
         "executed_symbols",
         "read_assets",
+        "boot_absent_assets",
         "listed_dirs",
         "env_vars_read",
         "taint_reasons",
@@ -696,6 +697,7 @@ class _ActiveTestCapture:
         self.executed_py_files: set[str] = set()
         self.executed_symbols: set[str] = set()
         self.read_assets: set[str] = set()
+        self.boot_absent_assets: set[str] = set()
         self.listed_dirs: set[str] = set()
         self.env_vars_read: set[str] = set()
         self.taint_reasons = taint_reasons
@@ -1053,6 +1055,20 @@ def _glob_wildcard_dir_probe(target_path: str) -> str:
 _SIGNATURE_MONITOR_EPOCH = 0
 
 
+def _is_confirmed_absent_boot_read(path: str, flags: object) -> bool:
+    # The audit event precedes the open. An open that can create or truncate the
+    # file is not evidence of a read of an absent file.
+    if type(flags) is not int or flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+        return False
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     global _SIGNATURE_MONITOR_EPOCH
     if event in ("sys.monitoring.register_callback", "sys.setprofile", "sys.settrace"):
@@ -1105,7 +1121,8 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             or (sys.platform == "win32" and len(path_arg) >= 4 and path_arg[-4:].lower() == ".pyc")
         ):
             return
-        mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
+        mode_arg = args[1] if len(args) > 1 else None
+        mode = mode_arg if isinstance(mode_arg, str) else "r"
         if "w" not in mode and ("a" not in mode or "+" in mode):
             if cap is not None:
                 rel, is_symlink = _normalize_trace_repo_rel(
@@ -1159,6 +1176,28 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         if is_symlink:
                             col_cap.taint_reasons.add("dynamic:symlink_read")
                             tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
+                    elif col_cap is tracer._boot_collect_cap:
+                        # An external plugin can read checkout data during pytest startup.
+                        # Boot capture propagates the dependency to every test on this worker.
+                        # Site packages in an in-checkout venv belong to the environment.
+                        asset_path = os.path.normpath(os.path.join(tracer.real_root_str, rel))
+                        if not is_symlink and any(
+                            _is_under_dir(asset_path, site_dir) for site_dir in tracer.boot_site_dirs
+                        ):
+                            return
+                        flags = args[2] if len(args) > 2 else None
+                        # A relative os.open can use dir_fd, which the audit event omits.
+                        known_base = isinstance(mode_arg, str) or os.path.isabs(path_arg)
+                        if (
+                            not is_symlink
+                            and known_base
+                            and _is_confirmed_absent_boot_read(path_arg, flags)
+                        ):
+                            tracer._boot_absent_assets.add(rel)
+                            return
+                        col_cap.read_assets.add(rel)
+                        if is_symlink:
+                            col_cap.taint_reasons.add("dynamic:symlink_read")
                 elif not _is_benign_external_path(
                     path_arg,
                     tracer.root_str,
@@ -3473,6 +3512,7 @@ class _WorkerTracer:
         extra_benign_dirs: tuple[str, ...] = (),
         raw_root: Path | None = None,
         reflect_symbol_lines: dict[str, Any] | None = None,
+        boot_site_dirs: tuple[str, ...] = (),
     ) -> None:
         from _pytest.nodes import Node
 
@@ -3494,6 +3534,7 @@ class _WorkerTracer:
         self.raw_root_str = raw_root_s
         self.raw_root_lower = raw_root_s.lower()
         self._extra_benign_dirs = extra_benign_dirs
+        self.boot_site_dirs = boot_site_dirs
         self._benign_external_prefixes: tuple[str, ...] | None = None
         self._non_benign_venv_src_prefixes: tuple[str, ...] | None = None
         self.granularity = granularity
@@ -3525,6 +3566,7 @@ class _WorkerTracer:
         self.collect_cap: _CollectionCapture | None = None
         self._unit_collect_cap: _CollectionCapture | None = None
         self._boot_collect_cap = _CollectionCapture()
+        self._boot_absent_assets: set[str] = set()
         self._import_captures = _ImportCaptures()
         (
             self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs,
@@ -4572,6 +4614,7 @@ class _WorkerTracer:
             cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
         if self.untraced_imports_occurred:
             cap.taint_reasons.add("dynamic:daemon_untraced_imports")
+        cap.boot_absent_assets.update(self._boot_absent_assets)
         for col in (self._boot_collect_cap, self._unit_collect_cap):
             if col is None:
                 continue
@@ -4736,6 +4779,8 @@ class _WorkerTracer:
             rec["verified_dataclass_field_reads"] = sorted(verified_fields)
         if cap.read_assets:
             rec["read_assets"] = sorted(cap.read_assets)
+        if cap.boot_absent_assets:
+            rec["boot_absent_assets"] = sorted(cap.boot_absent_assets)
         if cap.listed_dirs:
             rec["listed_dirs"] = sorted(cap.listed_dirs)
         if cap.env_vars_read:
@@ -10836,6 +10881,7 @@ def main() -> int:
         extra_benign_dirs=tuple(extra_benign),
         raw_root=Path(os.path.abspath(cfg["project_root"])),
         reflect_symbol_lines=boot_reflect_lines,
+        boot_site_dirs=_get_trusted_dirs()[1],
     )
 
     class _FixtureTracePlugin:
@@ -11126,17 +11172,22 @@ def main() -> int:
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
 
     chan = _JsonChannel(host, port)
-    chan.send(
-        {
-            "event": "hello",
-            "auth_token": auth_token,
-            "worker_id": worker_id,
-            "pid": os.getpid(),
-            "lane": lane,
-            "boot_ms": boot_ms,
-            "reflect_lines_loaded": boot_reflect_lines_loaded,
-        }
-    )
+    hello: dict[str, Any] = {
+        "event": "hello",
+        "auth_token": auth_token,
+        "worker_id": worker_id,
+        "pid": os.getpid(),
+        "lane": lane,
+        "boot_ms": boot_ms,
+        "reflect_lines_loaded": boot_reflect_lines_loaded,
+    }
+    # Leave room for the rest of Hello under the supervisor's 64 KiB limit.
+    # Omitting the field tells the daemon to recycle this worker before reuse.
+    if capture_boot_trace:
+        absent_assets = sorted(tracer._boot_absent_assets)
+        if len(json.dumps(absent_assets, separators=(",", ":"), ensure_ascii=True)) <= 48 * 1024:
+            hello["boot_absent_assets"] = absent_assets
+    chan.send(hello)
 
     exit_code = 0
     recycle_reason: str | None = None

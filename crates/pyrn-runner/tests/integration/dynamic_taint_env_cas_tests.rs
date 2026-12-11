@@ -317,6 +317,139 @@ def test_lookup():
 }
 
 #[tokio::test]
+async fn external_pytest_plugin_boot_reads_invalidate_cached_results() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    for (scenario, initial_setting, ignore_setting) in [
+        ("existing", Some("before"), false),
+        ("optional ignored", None, true),
+        ("optional indexed", None, false),
+    ] {
+        let tmp = tempfile::tempdir().expect("temporary project");
+        let repo = tmp.path().join("repo");
+        let plugin = tmp.path().join("plugin");
+        let setting = repo.join("plugin_setting.txt");
+        if let Some(contents) = initial_setting {
+            write_text(&setting, contents);
+        } else if ignore_setting {
+            // Keep creation invisible to the source index so the absence witness must invalidate CAS.
+            write_text(&repo.join(".gitignore"), "plugin_setting.txt\n");
+            let status = Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&repo)
+                .status()
+                .expect("initialize fixture repository");
+            assert!(status.success());
+        }
+        write_text(
+            &plugin.join("project_config_plugin.py"),
+            r#"from pathlib import Path
+import sys
+
+try:
+    sys.pytest_plugin_setting = Path("plugin_setting.txt").read_text()
+except FileNotFoundError:
+    sys.pytest_plugin_setting = "before"
+"#,
+        );
+        write_text(
+            &repo.join("test_setting.py"),
+            "import sys\n\ndef test_setting():\n    assert sys.pytest_plugin_setting == 'before'\n",
+        );
+        write_text(
+            &repo.join("test_other.py"),
+            "def test_other():\n    assert True\n",
+        );
+        let mut env = clean_env();
+        env.insert(
+            "PYTHONPATH".to_owned(),
+            plugin.to_string_lossy().into_owned(),
+        );
+        env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+        env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo,
+                python_exe: python.clone(),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                workers: Some(2),
+                cache_dir: Some(tmp.path().join("cache")),
+                trace_granularity: "symbol".to_owned(),
+                extra_pytest_args: vec!["-p".to_owned(), "project_config_plugin".to_owned()],
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+
+        let run = || execute_unified_run_with_env(&opts, Some(&env));
+        let cold = run().await.expect("cold run");
+        assert_eq!(
+            cold.report.passed, 2,
+            "{scenario}: {:?}",
+            cold.report.results
+        );
+        assert_eq!(cold.cache_seeded, 2, "{scenario}: {:?}", cold.report.traces);
+        assert_eq!(cold.report.traces.len(), 2, "{scenario}");
+        assert!(
+            cold.report.traces.iter().all(|trace| {
+                let assets = if initial_setting.is_some() {
+                    &trace.read_assets
+                } else {
+                    &trace.boot_absent_assets
+                };
+                assets.iter().any(|asset| asset == "plugin_setting.txt")
+            }),
+            "{scenario}: {:?}",
+            cold.report.traces
+        );
+        let warm = run().await.expect("warm run");
+        assert_eq!(
+            warm.report.tests_cached, 2,
+            "{scenario}: {:?}",
+            warm.report.results
+        );
+
+        write_text(&setting, "changed");
+        let indexed_creation = initial_setting.is_none() && !ignore_setting;
+        if indexed_creation {
+            let mut filtered = opts.clone();
+            filtered.run.targets = vec!["test_other.py".to_owned()];
+            let first = execute_unified_run_with_env(&filtered, Some(&env))
+                .await
+                .expect("run only the independent test after creation");
+            assert_eq!(first.report.passed, 1, "{:?}", first.report.results);
+            assert_eq!(first.report.tests_cached, 0, "{:?}", first.report.results);
+            let second = execute_unified_run_with_env(&filtered, Some(&env))
+                .await
+                .expect("repeat the independent test after creation");
+            assert_eq!(second.report.tests_cached, 1, "{:?}", second.report.results);
+        }
+        let updated = run().await.expect("run after changing the plugin's data");
+        if !indexed_creation {
+            assert_eq!(
+                updated.report.tests_cached, 0,
+                "{scenario}: {:?}",
+                updated.report.results
+            );
+        }
+        if ignore_setting {
+            assert_eq!(updated.cache_seeded, 0, "{scenario}");
+        }
+        assert!(
+            updated.report.results.iter().any(|result| {
+                result.nodeid == "test_setting.py::test_setting"
+                    && result.outcome == TestOutcome::Failed
+            }),
+            "{scenario}: {:?}",
+            updated.report.results
+        );
+    }
+}
+
+#[tokio::test]
 async fn boot_time_dataclass_field_reads_invalidate_changed_limits() {
     let Some(python) = test_python() else {
         return;

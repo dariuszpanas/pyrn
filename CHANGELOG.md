@@ -22,7 +22,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 - **Python startup inputs** invalidate Verify cache results when an indexed file could affect
   `sitecustomize` or `usercustomize` before tracing begins.
+  Record checkout data reads from external pytest plugins during startup.
   [Python startup dependencies](https://github.com/dariuszpanas/pyrn/issues/347)
+  · [External pytest plugin startup reads](https://github.com/dariuszpanas/pyrn/issues/351)
 - **Pytest fixture lifetimes** keep package setup and teardown across files, including at
   the checkout root. Computed parametrization scopes keep files on one worker. Reused
   pytest 9.1 workers refresh root fixture bindings and preserve active session fixtures.
