@@ -1764,10 +1764,10 @@ _INTERPRETER_PREFIX_LINES = "\x00prefix:"
 _INTERPRETER_PREFIX_VALUE = "\x00prefix-value:"
 
 
-def _abspath_guards() -> tuple[Any, Any]:
+def _abspath_guards() -> tuple[Any, Any, Any]:
     """Capture the reviewed CPython 3.12 path functions before pytest starts."""
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
-        return None, None
+        return None, None, None
 
     import _imp
     import _thread
@@ -1781,15 +1781,17 @@ def _abspath_guards() -> tuple[Any, Any]:
         import ntpath as path_module
 
         names = ("abspath",)
+        parent_names = ("dirname", "split", "splitroot", "_get_bothseps")
         native_names = ("getcwd", "fspath", "_path_normpath", "_getfullpathname")
     elif os.name == "posix":
         import posix as native_os
         import posixpath as path_module
 
         names = ("abspath", "isabs", "_get_sep")
+        parent_names = ("dirname",)
         native_names = ("getcwd", "fspath", "_path_normpath")
     else:
-        return None, None
+        return None, None, None
 
     os_dict = vars(os)
     path_dict = vars(path_module)
@@ -1798,7 +1800,7 @@ def _abspath_guards() -> tuple[Any, Any]:
         type(fn) is not BuiltinFunctionType or fn.__self__ is not native_os or fn.__name__ != name
         for name, fn in native.items()
     ):
-        return None, None
+        return None, None, None
     native_normpath = native["_path_normpath"]
 
     try:
@@ -1809,6 +1811,7 @@ def _abspath_guards() -> tuple[Any, Any]:
             and (
                 (code.co_name in names and (not is_windows or "_getfullpathname" in code.co_names))
                 or (code.co_name == "normpath" and "_path_normpath" in code.co_names)
+                or code.co_name in parent_names
             )
         )
 
@@ -1821,19 +1824,19 @@ def _abspath_guards() -> tuple[Any, Any]:
         functions = tuple(path_dict[name] for name in names)
         for name, fn in zip(names, functions):
             if not matches_frozen(name, fn):
-                return None, None
+                return None, None, None
         path_normpath = path_dict["normpath"]
         if path_normpath is not native_normpath and not matches_frozen("normpath", path_normpath):
-            return None, None
+            return None, None, None
     except (AttributeError, ImportError, KeyError, TypeError, ValueError):
-        return None, None
+        return None, None, None
 
     if (
         type(isinstance) is not BuiltinFunctionType
         or isinstance.__self__ is not builtins
         or isinstance.__name__ != "isinstance"
     ):
-        return None, None
+        return None, None, None
     cwd = native["getcwd"]
     os_bindings = {"path": path_module, "getcwd": cwd, "fspath": native["fspath"]}
     path_bindings = dict(zip(names, functions), os=os, normpath=path_normpath)
@@ -1846,6 +1849,14 @@ def _abspath_guards() -> tuple[Any, Any]:
     builtins_dict = vars(builtins)
     builtin_bindings = {"isinstance": isinstance, "bytes": type(b"")}
     function_codes = tuple((fn, fn.__code__) for fn in functions)
+    parent_functions = {name: path_dict.get(name) for name in parent_names}
+    parent_builtin_bindings = {name: builtins_dict.get(name) for name in ("hasattr", "len")}
+    parent_codes = None
+    if all(matches_frozen(name, fn) for name, fn in parent_functions.items()) and all(
+        type(fn) is BuiltinFunctionType and fn.__self__ is builtins and fn.__name__ == name
+        for name, fn in parent_builtin_bindings.items()
+    ):
+        parent_codes = tuple((fn, fn.__code__) for fn in parent_functions.values())
     thread_count = _thread._count
     sys_dict = vars(sys)
     startup_prefix = sys.prefix
@@ -1972,10 +1983,103 @@ def _abspath_guards() -> tuple[Any, Any]:
             and stable_absolute_path(startup_prefix)
         )
 
-    return check_cwd, check_prefix
+    def checked_parent(frame: Any, path: str) -> str | None:
+        if not (
+            type(sys) is ModuleType and parent_codes is not None and type(path) is type("")
+            and reviewed_bindings(frame, {"os": os, "sys": sys})
+            and frame.f_builtins is builtins_dict
+            and match_bindings(frame.f_globals, {}, ("hasattr",))
+            and match_bindings(path_dict, parent_functions, ("len", "isinstance", "bytes"))
+            and match_bindings(builtins_dict, parent_builtin_bindings)
+            and all(fn.__code__ is code and fn.__globals__ is path_dict and fn.__builtins__ is builtins_dict
+                    for fn, code in parent_codes)
+            and stable_absolute_path(path)
+        ):
+            return None
+        separator = "\\" if is_windows else "/"
+        parent, _, filename = path.rpartition(separator)
+        if not filename:
+            return None
+        return parent + separator if len(parent) == (2 if is_windows else 0) else parent
+
+    return check_cwd, check_prefix, checked_parent if parent_codes is not None else None
 
 
-_CHECK_CWD_ABSPATH, _CHECK_INTERPRETER_PREFIX = _abspath_guards()
+_CHECK_CWD_ABSPATH, _CHECK_INTERPRETER_PREFIX, _CHECK_LOADED_MODULE_PARENT = _abspath_guards()
+
+
+def _loaded_module_path_shape() -> Any:
+    """Recognize the loaded-module branch before monitoring its path read."""
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+
+    from dis import _parse_exception_table, _unpack_opargs, opmap
+
+    native_type, exact_str = type, type("")
+
+    def example(import_name):
+        mod = sys.modules.get(import_name)
+        if mod is not None and hasattr(mod, "__file__") and mod.__file__ is not None:
+            return os.path.dirname(os.path.abspath(mod.__file__))
+
+    loads_global = opmap["LOAD_GLOBAL"], opmap["LOAD_ATTR"]
+    load_const, return_value = opmap["LOAD_CONST"], opmap["RETURN_VALUE"]
+    leave_branch = opmap["POP_JUMP_IF_NONE"], opmap["POP_JUMP_IF_FALSE"]
+
+    def prefix(code):
+        steps = []
+        for offset, opcode, operand in _unpack_opargs(code.co_code):
+            if opcode in loads_global:
+                name = code.co_names[operand >> 1]
+                if native_type(name) is not exact_str:
+                    return ()
+                operand = name, operand & 1
+            elif opcode == load_const:
+                operand = code.co_consts[operand]
+                if operand is not None and native_type(operand) is not exact_str:
+                    return ()
+            steps.append((offset, opcode, operand))
+            if opcode == return_value:
+                break
+        if not steps or steps[-1][1] != return_value:
+            return ()
+        last = steps[-1][0]
+        # A false guard can target any later fallback, including one with a
+        # different first instruction. It must leave the reviewed branch.
+        if any(offset + 2 + 2 * operand <= last for offset, opcode, operand in steps if opcode in leave_branch):
+            return ()
+        return tuple((offset, opcode, None if opcode in leave_branch else operand)
+                     for offset, opcode, operand in steps)
+
+    reference = prefix(example.__code__)
+    lookup_offset = reference[1][0]
+    return_offset = reference[-1][0]
+    lookup_line = example.__code__.co_firstlineno + 1
+    path_line = lookup_line + 2
+    path_offset = next(start for start, _, line in example.__code__.co_lines() if line == path_line)
+
+    def match(code, tainted_lines):
+        locals_used = code.co_varnames[:2]
+        if (
+            code.co_argcount != 1 or any(native_type(name) is not exact_str for name in locals_used)
+            or locals_used != ("import_name", "mod")
+            or any(native_type(name) is not exact_str for name in code.co_names)
+            or not {"modules", "__file__", "abspath", "dirname"}.issubset(code.co_names)
+            or prefix(code) != reference
+            or any(entry.start <= return_offset for entry in _parse_exception_table(code))
+        ):
+            return None
+        starts = {start: line for start, _, line in code.co_lines()}
+        first_line = starts.get(lookup_offset)
+        branch_line = starts.get(path_offset)
+        if first_line is None or branch_line is None or first_line == branch_line or branch_line not in tainted_lines:
+            return None
+        return first_line, branch_line, return_offset
+
+    return match
+
+
+_MATCH_LOADED_MODULE_PATH = _loaded_module_path_shape()
 
 
 def _native_class_lookup_guard() -> Any:
@@ -2621,8 +2725,8 @@ def _signature_trio_guard(sha256: Any, dump_code: Any) -> Any:
     return arm, checkpoint, disarm
 
 
-def _signature_partial_reentry_guard() -> Any:
-    """Detect reentry that could invalidate a parked partial's binding checks."""
+def _native_reentry_guard() -> Any:
+    """Detect signal handlers, audit callbacks, and GC across a native-read proof."""
     import _signal
     import faulthandler
 
@@ -2651,11 +2755,24 @@ def _signature_partial_reentry_guard() -> Any:
         signum for name in ("SIGILL", "SIGFPE", "SIGSEGV", "SIGBUS", "SIGABRT")
         if native_type(signum := vars(_signal).get(name)) is integer_type
     )
+    uncatchable_signals = ()
+    if native_type(sys) is ModuleType and sys.platform == "darwin":
+        import posix
+
+        uname = posix.uname
+        if (
+            native_type(uname) is BuiltinFunctionType and uname.__self__ is posix
+            and uname.__name__ == "uname" and uname().sysname == "Darwin"
+        ):
+            # Darwin reports None for SIGKILL and SIGSTOP. Neither can run a handler.
+            uncatchable_signals = (9, 17)
 
     def stock_signal_handlers() -> bool:
         for signum in signals:
             handler = get_signal(signum)
-            if handler is None and signum in fatal_signals and faults_enabled():
+            if handler is None and (
+                signum in uncatchable_signals or (signum in fatal_signals and faults_enabled())
+            ):
                 continue
             if handler is not default_interrupt and not (
                 native_type(handler) is integer_type and handler in (0, 1)
@@ -2681,6 +2798,111 @@ def _signature_partial_reentry_guard() -> Any:
         return unchanged
 
     return checkpoint
+
+
+def _loaded_module_path_guard() -> Any:
+    if type(sys) is not ModuleType or _MATCH_LOADED_MODULE_PATH is None or _CHECK_LOADED_MODULE_PARENT is None:
+        return None
+
+    import _thread
+    import builtins
+
+    mon = sys.monitoring
+    get_frame, get_trace, get_profile = sys._getframe, sys.gettrace, sys.getprofile
+    get_tool, get_local, thread_count = mon.get_tool, mon.get_local_events, _thread._count
+    if any(
+        type(fn) is not BuiltinFunctionType or fn.__self__ is not owner or fn.__name__ != name
+        for fn, owner, name in (
+            (get_frame, sys, "_getframe"), (get_trace, sys, "gettrace"), (get_profile, sys, "getprofile"),
+            (get_tool, mon, "get_tool"), (get_local, mon, "get_local_events"),
+            (thread_count, _thread, "_count"),
+        )
+    ):
+        return None
+    checkpoint = _native_reentry_guard()
+    if checkpoint is None:
+        return None
+
+    native_type, dict_type, str_type, native_any, native_id = type, type({}), type(""), any, id
+    module_type = ModuleType
+    registry = sys.modules
+    builtin_dict = builtins.__dict__
+    checked_builtins = {
+        name: builtin_dict[name] for name in ("all", "any", "dict", "len", "str", "tuple", "type")
+    }
+    tool_ids, caller_layers = tuple(range(6)), range(8)
+    line, return_event = mon.events.LINE, mon.events.PY_RETURN
+
+    def plain_mapping(value) -> bool:
+        return native_type(value) is dict_type and not native_any(native_type(key) is not str_type for key in value)
+
+    def start(frame, discovery_tool, repo_tool, known_sources):
+        def quiet() -> bool:
+            return (
+                native_type(sys) is module_type and _AUDIT_HOOK_INSTALLED
+                and not thread_count() and get_trace() is None and get_profile() is None
+                and sys.monitoring is mon and discovery_tool is not None and repo_tool is not None
+                and not native_any(get_tool(tid) is not None for tid in tool_ids if tid not in (discovery_tool, repo_tool))
+                and get_local(discovery_tool, frame.f_code) == return_event and get_local(repo_tool, frame.f_code) & line
+                and plain_mapping(builtin_dict)
+                and not native_any(builtin_dict.get(name) is not fn for name, fn in checked_builtins.items())
+            )
+
+        if not quiet():
+            return None
+        unchanged = checkpoint()
+        if unchanged is None:
+            return None
+        epoch = _SIGNATURE_MONITOR_EPOCH
+        local = frame.f_locals
+        if not plain_mapping(local) or sys.modules is not registry or not plain_mapping(registry):
+            return None
+        name = local.get("import_name")
+        if native_type(name) is not str_type:
+            return None
+        module = registry.get(name)
+        if native_type(module) is not module_type:
+            return None
+        namespace = module.__dict__
+        if not plain_mapping(namespace):
+            return None
+        source_name = namespace.get("__name__")
+        path = namespace.get("__file__")
+        if native_type(path) is not str_type or native_type(source_name) is not str_type or source_name != name:
+            return None
+
+        caller = frame.f_back
+        for _ in caller_layers:
+            if caller is None:
+                return None
+            code = caller.f_code
+            source = known_sources.get(native_id(code))
+            if (
+                caller.f_globals is namespace and native_type(code.co_filename) is str_type
+                and code.co_filename == path and source is not None and source[0] is code and not source[2]
+            ):
+                break
+            caller = caller.f_back
+        else:
+            return None
+        parent = _CHECK_LOADED_MODULE_PARENT(frame, path)
+        if parent is None or not unchanged() or epoch != _SIGNATURE_MONITOR_EPOCH:
+            return None
+
+        def confirmed() -> bool:
+            current = frame.f_locals
+            return (
+                quiet() and epoch == _SIGNATURE_MONITOR_EPOCH and plain_mapping(current)
+                and current.get("import_name") is name and current.get("mod") is module
+                and sys.modules is registry and plain_mapping(registry) and registry.get(name) is module
+                and module.__dict__ is namespace and plain_mapping(namespace)
+                and namespace.get("__name__") is source_name and namespace.get("__file__") is path
+                and _CHECK_LOADED_MODULE_PARENT(frame, path) == parent and unchanged()
+            )
+
+        return confirmed, source[1], parent
+
+    return get_frame, start
 
 
 def _resolved_signature_guard() -> Any:
@@ -3260,7 +3482,7 @@ def _resolved_signature_guard() -> Any:
         and type(partial) is type and partial.__flags__ & (1 << 8)
     ):
         with contextlib.suppress(Exception):
-            partial_checkpoint = _signature_partial_reentry_guard()
+            partial_checkpoint = _native_reentry_guard()
 
     def check(
         frame: Any, line: int, tool_ids: tuple[int | None, int | None], active_item: Any,
@@ -4045,7 +4267,13 @@ class _WorkerTracer:
         self._signature_return_armed = False
         self._pending_signature: tuple[Any, Any, str, str] | None = None
         self._guarded_signatures: dict[tuple[int, int], tuple[str, str]] = {}
+        self._loaded_module_guard: Any = None
+        self._loaded_module_lines: dict[int, tuple[int, int, int]] = {}
+        self._loaded_module_lookup: tuple[Any, Any, str, str] | None = None
+        self._pending_loaded_module_path: tuple[int, str, str] | None = None
         if self.capture_symbols:
+            with contextlib.suppress(Exception):
+                self._loaded_module_guard = _loaded_module_path_guard()
             with contextlib.suppress(Exception):
                 self._check_type_registry = _type_registry_guard()
             with contextlib.suppress(Exception):
@@ -4288,6 +4516,17 @@ class _WorkerTracer:
             fields = self._dataclass_field_specs.get(f"{rel}::{code.co_qualname}")
             if fields is not None:
                 tainted_lines = (tainted_lines or frozenset()) | fields[1]
+        if (
+            tainted_lines and self._loaded_module_guard is not None and self.repo_tool_id is not None
+            and self.tool_id is not None
+        ):
+            with contextlib.suppress(Exception):
+                lines = _MATCH_LOADED_MODULE_PATH(code, tainted_lines)
+                if lines is not None and lines[0] not in tainted_lines:
+                    mon = sys.monitoring
+                    mon.set_local_events(self.tool_id, code, mon.events.PY_RETURN)
+                    self._loaded_module_lines[id(code)] = lines
+                    tainted_lines = tainted_lines | {lines[0]}
         need_line = tainted_lines is not None and _code_overlaps_lines(code, tainted_lines)
         gctx_lines = (
             self._getattr_ctx_specs.get(sym_key) if self._getattr_ctx_specs is not None else None
@@ -4412,6 +4651,30 @@ class _WorkerTracer:
         _, rel, sym_key, tainted_lines = entry
         if lineno is not None and lineno not in tainted_lines:
             return sys.monitoring.DISABLE
+        loaded_lines = self._loaded_module_lines.get(id(code))
+        if loaded_lines is not None:
+            lookup_line, path_line, return_offset = loaded_lines
+            get_frame, start = self._loaded_module_guard
+            if lineno == lookup_line:
+                self._taint_unfinished_loaded_module_path()
+                if rel not in self._stale_reflect_files and _AUDIT_HOOK_INSTALLED and not _UNVERIFIED_AUDIT_CALLBACK:
+                    with contextlib.suppress(Exception):
+                        frame = get_frame(1)
+                        if frame.f_code is code:
+                            proof = start(frame, self.tool_id, self.repo_tool_id, self._repo_code_rels)
+                            if proof is not None and proof[1] not in self._stale_reflect_files:
+                                self._loaded_module_lookup = (frame, *proof)
+                return None
+            if lineno == path_line and self._loaded_module_lookup is not None:
+                frame, confirmed, source, _ = self._loaded_module_lookup
+                with contextlib.suppress(Exception):
+                    if (
+                        rel not in self._stale_reflect_files and source not in self._stale_reflect_files
+                        and get_frame(1) is frame and confirmed()
+                    ):
+                        self._pending_loaded_module_path = return_offset, rel, sym_key
+                        return None
+                self._taint_unfinished_loaded_module_path()
         if (
             self._observe_type_registry_line(code, rel, lineno)
             and lineno not in self._reflect_lines.get(sym_key, ())
@@ -4534,6 +4797,46 @@ class _WorkerTracer:
         self._emit_reflect_line_taint(rel, sym_key)
         return None
 
+    def _on_loaded_module_path_return(self, code: CodeType, offset: int, value: Any) -> None:
+        lookup = self._loaded_module_lookup
+        if lookup is None or lookup[0].f_code is not code:
+            return
+        frame, confirmed, source, parent = lookup
+        pending = self._pending_loaded_module_path
+        if pending is not None:
+            return_offset, rel, _ = pending
+            get_frame, _ = self._loaded_module_guard
+            with contextlib.suppress(Exception):
+                if (
+                    offset == return_offset and get_frame(1) is frame and type(value) is type("") and value == parent
+                    and rel not in self._stale_reflect_files and source not in self._stale_reflect_files and confirmed()
+                ):
+                    if self.active is not None:
+                        self._add_cap_asset(self.active, source)
+                    else:
+                        self.record_import_asset(rel, source)
+                        if self.collect_cap is not None:
+                            self.collect_cap.read_assets.add(source)
+                    self._pending_loaded_module_path = None
+        self._taint_unfinished_loaded_module_path()
+
+    def _taint_unfinished_loaded_module_path(self) -> None:
+        pending = self._pending_loaded_module_path
+        self._loaded_module_lookup = None
+        self._pending_loaded_module_path = None
+        if pending is not None:
+            self._emit_reflect_line_taint(pending[1], pending[2])
+
+    def _reset_loaded_module_paths(self) -> None:
+        self._taint_unfinished_loaded_module_path()
+        if self.tool_id is not None:
+            for cid in self._loaded_module_lines:
+                entry = self._repo_code_rels.get(cid)
+                if entry is not None:
+                    with contextlib.suppress(Exception):
+                        sys.monitoring.set_local_events(self.tool_id, entry[0], 0)
+        self._loaded_module_lines.clear()
+
     def _arm_signature_return(self) -> bool:
         if self.repo_tool_id is None or self._signature_return_proof is None:
             return False
@@ -4595,6 +4898,7 @@ class _WorkerTracer:
     def update_reflect_symbol_lines(self, raw: Any) -> None:
         if raw is None:
             return
+        self._reset_loaded_module_paths()
         new_map, new_gctx, new_cwd, new_prefix, prefix_value = _expand_reflect_symbol_lines(raw)
         reexports = _reexport_plans(raw)
         if reexports != self._reexport_specs:
@@ -4662,6 +4966,7 @@ class _WorkerTracer:
     def end_boot_capture(self) -> None:
         global _ACTIVE_TRACER
         self._taint_unfinished_signature()
+        self._taint_unfinished_loaded_module_path()
         self.collect_cap = None
         if not self._installed and _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
@@ -4703,6 +5008,8 @@ class _WorkerTracer:
                     self.repo_tool_id, mon.events.PY_START, self._on_repo_py_start
                 )
                 mon.register_callback(self.repo_tool_id, mon.events.LINE, self._on_repo_line)
+                if self._loaded_module_guard is not None:
+                    mon.register_callback(self.tool_id, mon.events.PY_RETURN, self._on_loaded_module_path_return)
                 mon.set_events(self.tool_id, mon.events.PY_START)
             elif len(claimed) == 1:
                 self.tool_id = claimed[0]
@@ -4715,6 +5022,7 @@ class _WorkerTracer:
     def pause(self) -> None:
         global _ACTIVE_TRACER
         self._taint_unfinished_signature()
+        self._taint_unfinished_loaded_module_path()
         self.active = None
         self.collect_cap = None
         if _ACTIVE_TRACER is self:
@@ -4760,12 +5068,14 @@ class _WorkerTracer:
 
     def end_collect(self) -> None:
         self._taint_unfinished_signature()
+        self._taint_unfinished_loaded_module_path()
         self.collect_cap = None
 
     def uninstall(self) -> None:
         global _ACTIVE_TRACER
         if not self._installed:
             return
+        self._reset_loaded_module_paths()
         self._installed = False
         self.active = None
         self.collect_cap = None
@@ -4792,6 +5102,8 @@ class _WorkerTracer:
                 with contextlib.suppress(Exception):
                     mon.set_events(self.tool_id, 0)
                     mon.register_callback(self.tool_id, mon.events.PY_START, None)
+                    if self._loaded_module_guard is not None:
+                        mon.register_callback(self.tool_id, mon.events.PY_RETURN, None)
                     mon.free_tool_id(self.tool_id)
                 self.tool_id = None
         self._repo_code_rels.clear()
@@ -4833,6 +5145,7 @@ class _WorkerTracer:
                 changed_rels.add(rel)
         if not changed_rels:
             return
+        self._taint_unfinished_loaded_module_path()
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
         self._type_registry_snapshots.clear()
@@ -4866,6 +5179,9 @@ class _WorkerTracer:
             repo_tid = self.repo_tool_id
             mon = sys.monitoring if hasattr(sys, "monitoring") else None
             for cid, code in stale_items:
+                if self._loaded_module_lines.pop(cid, None) is not None and self.tool_id is not None and mon is not None:
+                    with contextlib.suppress(Exception):
+                        mon.set_local_events(self.tool_id, code, 0)
                 self._repo_code_rels.pop(cid, None)
                 self._fired_repo_codes.pop(cid, None)
                 self._line_armed_codes.pop(cid, None)
@@ -5209,6 +5525,7 @@ class _WorkerTracer:
 
     def end_test(self, outcome: str) -> dict[str, Any] | None:
         self._taint_unfinished_signature()
+        self._taint_unfinished_loaded_module_path()
         cap = self.active
         self.active = None
         if cap is None:

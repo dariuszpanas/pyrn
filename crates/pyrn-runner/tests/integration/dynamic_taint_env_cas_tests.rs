@@ -2242,6 +2242,179 @@ def test_depends_on_app():
 }
 
 #[tokio::test]
+async fn loaded_module_root_reruns_after_a_config_asset_changes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            r#"import os, sys
+
+native = __import__(os.name)
+supported = (
+    sys.implementation.name == 'cpython'
+    and sys.version_info[:2] == (3, 12)
+    and os.path.__spec__.origin == 'frozen'
+    and os.path.normpath is getattr(native, '_path_normpath', None)
+    and (os.name != 'nt' or os.path._getfullpathname is native._getfullpathname)
+)
+raise SystemExit(not supported)
+"#,
+        ])
+        .status()
+        .expect("check the reviewed CPython path implementation")
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    #[cfg(windows)]
+    let repo = tmp.path().join("repo");
+    #[cfg(not(windows))]
+    let repo = tmp
+        .path()
+        .canonicalize()
+        .expect("canonical temporary directory")
+        .join("repo");
+    write_text(
+        &repo.join("pytest.ini"),
+        "[pytest]\npythonpath = .\ntestpaths = tests\n",
+    );
+    write_text(&repo.join("app/__init__.py"), "");
+    write_text(
+        &repo.join("app/root_path.py"),
+        r#"import os
+import sys
+
+
+def get_root_path(import_name):
+    mod = sys.modules.get(import_name)
+    if mod is not None and hasattr(mod, '__file__') and mod.__file__ is not None:
+        return os.path.dirname(os.path.abspath(mod.__file__))
+    raise AssertionError("expected an already loaded module")
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_primary.py"),
+        r#"import gc
+from pathlib import Path
+
+from app.root_path import get_root_path
+
+
+def test_config():
+    # A GC interruption has its own fallback and is unrelated to the asset edit.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        root = get_root_path(__name__)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+    assert (Path(root) / 'config.txt').read_text() == 'original'
+"#,
+    );
+    let asset = "tests/config.txt";
+    write_text(&repo.join(asset), "original");
+
+    let mut env = clean_env();
+    env.insert("PYTHONPATH".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let primary = "tests/test_primary.py::test_config";
+    let outcome = |report: &pyrn_runner::protocol::RunReport, nodeid: &str| {
+        report
+            .results
+            .iter()
+            .find(|row| row.nodeid == nodeid)
+            .expect(nodeid)
+            .outcome
+    };
+    let execute = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = execute().await.expect("cold config reads");
+    assert_eq!(cold.report.passed, 1, "{:?}", cold.report.results);
+    assert!(
+        cold.report.traces.iter().any(|trace| {
+            trace.nodeid == primary && trace.read_assets.iter().any(|path| path == asset)
+        }),
+        "missing config read: {:?}",
+        cold.report.traces
+    );
+    let warm = execute().await.expect("warm config reads");
+    assert_eq!(
+        outcome(&warm.report, primary),
+        TestOutcome::Cached,
+        "cold partition: {}; warm partition: {}; seeded: {}; cold traces: {:?}; warm traces: {:?}",
+        cold.env_fingerprint,
+        warm.env_fingerprint,
+        cold.cache_seeded,
+        cold.report.traces,
+        warm.report.traces
+    );
+
+    write_text(&repo.join(asset), "edited");
+    let changed = execute().await.expect("run after editing a config asset");
+    assert_eq!(outcome(&changed.report, primary), TestOutcome::Failed);
+
+    write_text(
+        &repo.join("tests/test_replaced_file.py"),
+        r#"from pathlib import Path
+import sys
+
+from app.root_path import get_root_path
+
+
+def test_replaced_file(monkeypatch):
+    redirected = Path(__file__).with_name("redirected")
+    monkeypatch.setattr(sys.modules[__name__], "__file__", str(redirected / "module.py"))
+    assert (Path(get_root_path(__name__)) / "config.txt").read_text() == "redirected"
+"#,
+    );
+    write_text(
+        &repo.join("tests/redirected/module.py"),
+        "# alternate module path\n",
+    );
+    write_text(&repo.join("tests/redirected/config.txt"), "redirected");
+    let mut negative_opts = opts;
+    negative_opts.run.targets = vec!["tests/test_replaced_file.py".to_owned()];
+    negative_opts.run.cache_dir = Some(tmp.path().join("replaced-file-cache"));
+    let negative = "tests/test_replaced_file.py::test_replaced_file";
+    for _ in 0..2 {
+        let run = execute_unified_run_with_env(&negative_opts, Some(&env))
+            .await
+            .expect("run the replaced module path control");
+        assert_eq!(outcome(&run.report, negative), TestOutcome::Passed);
+        assert!(
+            run.report.traces.iter().any(|trace| {
+                trace.nodeid == negative
+                    && trace.taint_reasons.iter().any(|reason| {
+                        reason == "dynamic:reflect_line:app/root_path.py::get_root_path"
+                    })
+            }),
+            "missing reflection fallback: {:?}",
+            run.report.traces
+        );
+    }
+}
+
+#[tokio::test]
 async fn guarded_cwd_abspath_caches_and_reruns_after_asset_change() {
     let Some(python) = test_python() else {
         return;
@@ -7515,7 +7688,7 @@ import time
 from trio._core._thread_cache import ThreadCache, WorkerThread
 
 worker = runpy.run_path(sys.argv[1])
-checkpoint_partial = worker["_signature_partial_reentry_guard"]()
+checkpoint_partial = worker["_native_reentry_guard"]()
 assert checkpoint_partial is not None
 
 class CustomHandler:
