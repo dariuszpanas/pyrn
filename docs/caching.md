@@ -60,7 +60,7 @@ bypasses cache reads. With `--cache` omitted, pytest and TIA selection rules sti
 selected tests execute without result reuse.
 
 Use [tainted markers or fixtures](configuration.md) for tests that depend on live external services
-or other untracked state. The [benchmark guide](benchmarks.md#verify-cas-on-five-public-suites)
+or other untracked state. The [benchmark guide](benchmarks.md)
 reports costs and hit counts on five public suites.
 
 ## Canonical AST and cache encoding migration

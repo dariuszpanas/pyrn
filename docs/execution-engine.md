@@ -209,5 +209,5 @@ Passing `--cov-sysmon`, bare `--cov`, or any `--cov-*` flag enables CPython 3.12
 
 - [Resource budgeting](resource-budgeting.md) — how `-w auto` sizes the worker pool.
 - [Receipts and telemetry](receipts-and-telemetry.md) — `RunReport`, `CompactReceipt`, `StreamEvent`, and `--metrics-kv`.
-- [Benchmarks](benchmarks.md) — measured cold, warm-daemon, and `--cov-sysmon` performance.
+- [Benchmarks](benchmarks.md) — cold and warm Verify CAS results compared with pytest-xdist.
 - [Troubleshooting](troubleshooting.md) — handling custom fixtures, hangs, and daemon resets.
