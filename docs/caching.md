@@ -284,9 +284,12 @@ tracing.
     again, an unobserved thread, or a changed monitoring callback retains the reflection
     taint. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
 
-    A worker with a single Python thread can also verify an exact `functools.partial` on the
-    reviewed CPython 3.12 path. It checks one bound immutable positional argument and
-    resolved annotations, and records the underlying function's source dependency.
+    The reviewed CPython 3.12 path also verifies an exact `functools.partial` with one
+    bound immutable positional argument and resolved annotations. The trace records the
+    underlying function's source dependency. During collection, the same check can
+    use observed Trio waits. The partial must keep the same binding through signature
+    return. Garbage collection during the check or custom signal handlers keep the
+    call reflective.
     Signatures with a custom tuple subclass for positional defaults retain the reflection taint.
 
     Checked signatures, type evaluation calls, and boot-time dataclass field reads retain the

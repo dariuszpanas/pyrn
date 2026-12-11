@@ -2621,6 +2621,68 @@ def _signature_trio_guard(sha256: Any, dump_code: Any) -> Any:
     return arm, checkpoint, disarm
 
 
+def _signature_partial_reentry_guard() -> Any:
+    """Detect reentry that could invalidate a parked partial's binding checks."""
+    import _signal
+    import faulthandler
+
+    native_type = type
+    integer_type, tuple_type = native_type(0), native_type(())
+    callbacks = _BOOT_GC_CALLBACKS
+    if native_type(callbacks) is not native_type([]):
+        return None
+    gc_stats, get_signal = _gc.get_stats, _signal.getsignal
+    valid_signals, default_interrupt = _signal.valid_signals, _signal.default_int_handler
+    faults_enabled = faulthandler.is_enabled
+    if any(
+        native_type(fn) is not BuiltinFunctionType or fn.__self__ is not owner or fn.__name__ != name
+        for fn, owner, name in (
+            (gc_stats, _gc, "get_stats"),
+            (get_signal, _signal, "getsignal"),
+            (faults_enabled, faulthandler, "is_enabled"),
+            (valid_signals, _signal, "valid_signals"),
+            (default_interrupt, _signal, "default_int_handler"),
+        )
+    ):
+        return None
+
+    signals = tuple_type(valid_signals())
+    fatal_signals = frozenset(
+        signum for name in ("SIGILL", "SIGFPE", "SIGSEGV", "SIGBUS", "SIGABRT")
+        if native_type(signum := vars(_signal).get(name)) is integer_type
+    )
+
+    def stock_signal_handlers() -> bool:
+        for signum in signals:
+            handler = get_signal(signum)
+            if handler is None and signum in fatal_signals and faults_enabled():
+                continue
+            if handler is not default_interrupt and not (
+                native_type(handler) is integer_type and handler in (0, 1)
+            ):
+                return False
+        return True
+
+    def gc_collections() -> tuple[int, ...]:
+        return tuple_type(stat["collections"] for stat in gc_stats())
+
+    def checkpoint() -> Any:
+        if _UNVERIFIED_AUDIT_CALLBACK or callbacks or not stock_signal_handlers():
+            return None
+        collections = gc_collections()
+
+        def unchanged() -> bool:
+            # An empty callback list still permits cyclic finalizers.
+            return (
+                not _UNVERIFIED_AUDIT_CALLBACK and not callbacks
+                and stock_signal_handlers() and gc_collections() == collections
+            )
+
+        return unchanged
+
+    return checkpoint
+
+
 def _resolved_signature_guard() -> Any:
     """Verify the branch of CPython signature inspection that reads resolved annotations."""
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
@@ -3071,15 +3133,16 @@ def _resolved_signature_guard() -> Any:
                     return False
             return True
 
-        def unwrap_partial(target):
+        def unwrap_partial(target, still_parked):
             if (
-                type(target) is not partial or thread_count()
+                type(target) is not partial or (still_parked is None and thread_count())
                 or any(type(module) is not ModuleType for module in (itertools, enum, types, inspect))
             ):
                 return None
             fn, args, keywords = target.func, target.args, target.keywords
+            namespace = target.__dict__
             if (
-                type(target.__dict__) is not dict or target.__dict__
+                type(namespace) is not dict or namespace
                 or type(fn) is not FunctionType
                 or type(fn.__dict__) is not dict
                 or (fn.__defaults__ is not None and type(fn.__defaults__) is not tuple)
@@ -3125,7 +3188,7 @@ def _resolved_signature_guard() -> Any:
                 )
             ):
                 return None
-            return fn
+            return fn, args, keywords, namespace
 
         return unwrap_partial
 
@@ -3191,6 +3254,13 @@ def _resolved_signature_guard() -> Any:
     if timeout_guard is not None:
         with contextlib.suppress(Exception):
             trio_guard = _signature_trio_guard(sha256, dump_code)
+    partial_checkpoint = None
+    if (
+        trio_guard is not None and check_partial is not None
+        and type(partial) is type and partial.__flags__ & (1 << 8)
+    ):
+        with contextlib.suppress(Exception):
+            partial_checkpoint = _signature_partial_reentry_guard()
 
     def check(
         frame: Any, line: int, tool_ids: tuple[int | None, int | None], active_item: Any,
@@ -3206,29 +3276,33 @@ def _resolved_signature_guard() -> Any:
             # Inspect evaluates the truth, length and indexed values of these defaults.
             if positional_defaults is not None and type(positional_defaults) is not type(()):
                 return None
-        else:
+        elif check_partial is None or type(target) is not partial:
+            return None
+        still_parked = unchanged = None
+        if thread_count():
+            if collecting and trio_guard is not None:
+                if not target_is_function:
+                    unchanged = partial_checkpoint() if partial_checkpoint is not None else None
+                    if unchanged is None:
+                        return None
+                still_parked = trio_guard[1]()
+            elif target_is_function and active_item is not None and timeout_guard is not None:
+                ticket = timeout_guard[0](active_item)
+                if ticket is not None:
+                    still_parked = lambda: timeout_guard[1](ticket)
+            if still_parked is None or operand(frame, line) is not target:
+                return None
+        if not target_is_function:
             if (
-                check_partial is None
-                or sys_bindings["gettrace"]() is not None
+                sys_bindings["gettrace"]() is not None
                 or sys_bindings["getprofile"]() is not None
                 or any(get_tool(index) is not None for index in range(6) if index not in tool_ids)
             ):
                 return None
-            fn = check_partial(target)
-            if fn is None:
+            checked = check_partial(target, still_parked)
+            if checked is None or (still_parked is None and thread_count()):
                 return None
-        still_parked = None
-        if thread_count():
-            if not target_is_function:
-                return None
-            if collecting and trio_guard is not None:
-                still_parked = trio_guard[1]()
-            elif active_item is not None and timeout_guard is not None:
-                ticket = timeout_guard[0](active_item)
-                if ticket is not None:
-                    still_parked = lambda: timeout_guard[1](ticket)
-            if still_parked is None or operand(frame, line) is not fn:
-                return None
+            fn, args, keywords, namespace = checked
         annotations = fn.__annotations__
         kwdefaults = fn.__kwdefaults__
         member_map = vars(kind).get("_member_map_")
@@ -3294,7 +3368,29 @@ def _resolved_signature_guard() -> Any:
             )
         ):
             return None
-        return fn.__code__, still_parked
+        target_code = fn.__code__
+        if unchanged is not None:
+            def same_binding() -> bool:
+                return (
+                    target.func is fn and fn.__code__ is target_code and target.args is args
+                    and target.keywords is keywords and not keywords
+                    and target.__dict__ is namespace and not namespace
+                )
+
+            if not still_parked() or operand(frame, line) is not target or not same_binding() or not unchanged():
+                return None
+
+            def confirmed(signature_frame: Any, result: Any) -> bool:
+                local = signature_frame.f_locals
+                return (
+                    type(result) is signature_type and type(local) is dict and lookup(local, "obj") is target
+                    and same_binding() and still_parked() and unchanged()
+                )
+
+            return target_code, confirmed
+        if still_parked is not None:
+            return target_code, lambda _frame, _result: still_parked()
+        return target_code, None
 
     return_proof = (
         (module_dict["signature"].__code__, *timeout_guard[2:])
@@ -4415,13 +4511,13 @@ class _WorkerTracer:
                     else None
                 )
                 if checked is not None:
-                    target, still_parked = checked
+                    target, confirmed = checked
                     source, is_symlink = _normalize_trace_repo_rel(
                         target.co_filename, self.root_str, self.root_lower,
                         self.real_root_str, self.real_root_lower, self.raw_root_str, self.raw_root_lower,
                     )
                     if source is not None and not is_symlink and (
-                        still_parked is None or self._watch_signature_return(frame, still_parked, rel, sym_key)
+                        confirmed is None or self._watch_signature_return(frame, confirmed, rel, sym_key)
                     ):
                         # Reading annotations depends on source even when the function body never runs.
                         if self.active is not None:
@@ -4447,25 +4543,25 @@ class _WorkerTracer:
             self._signature_return_armed = True
         return True
 
-    def _watch_signature_return(self, frame: Any, still_parked: Any, rel: str, sym_key: str) -> bool:
+    def _watch_signature_return(self, frame: Any, confirmed: Any, rel: str, sym_key: str) -> bool:
         self._taint_unfinished_signature()
         if not self._arm_signature_return():
             return False
-        self._pending_signature = (frame, still_parked, rel, sym_key)
+        self._pending_signature = (frame, confirmed, rel, sym_key)
         return True
 
-    def _on_signature_return(self, code: CodeType, _offset: int, _result: Any) -> None:
+    def _on_signature_return(self, code: CodeType, _offset: int, result: Any) -> None:
         pending = self._pending_signature
         proof = self._signature_return_proof
         if pending is None or proof is None or proof[0] is not code:
             return
-        caller, still_parked, _, _ = pending
+        caller, confirmed, _, _ = pending
         _, get_frame, _ = proof
         try:
             frame = get_frame(1)
             if frame.f_code is not code or frame.f_back is not caller:
                 return
-            if still_parked():
+            if confirmed(frame, result):
                 self._pending_signature = None
                 return
         except Exception:

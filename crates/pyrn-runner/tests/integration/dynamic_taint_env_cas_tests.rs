@@ -7370,14 +7370,21 @@ async fn trio_signature_reuses_collection_and_invalidates_edited_dependency() {
         "from .annotation import ExpectedType\n\ndef handle(value: ExpectedType):\n    return value\n",
     );
     write_text(
+        &repo.join("app/partial_endpoint.py"),
+        "from .annotation import ExpectedType\n\ndef handle(bound, value: ExpectedType):\n    return value\n",
+    );
+    write_text(
         &repo.join("tests/test_signature.py"),
-        r#"import inspect
+        r#"import gc
+import inspect
 import sys
 import threading
 import time
+from functools import partial
 
 from trio._core._thread_cache import ThreadCache, WorkerThread
 from app.endpoint import handle
+from app.partial_endpoint import handle as handle_bound
 
 pool = ThreadCache()
 released = threading.Event()
@@ -7396,10 +7403,23 @@ while sum(frame.f_code is wait_code and frame.f_lasti == 58
 def read_signature(target):
     return inspect.signature(target, eval_str=True)
 
-signature = read_signature(handle)
+# Keep the dependency check independent of the automatic GC threshold.
+gc_was_enabled = gc.isenabled()
+gc.disable()
+try:
+    signature = read_signature(handle)
+    partial_signature = read_signature(partial(handle_bound, "bound"))
+finally:
+    if gc_was_enabled:
+        gc.enable()
 
 def test_resolved_annotation():
     assert signature.parameters["value"].annotation is int
+
+
+def test_partial_annotation():
+    assert "bound" not in partial_signature.parameters
+    assert partial_signature.parameters["value"].annotation is int
 "#,
     );
     write_text(
@@ -7427,18 +7447,30 @@ def test_resolved_annotation():
         .await
         .expect("cold run");
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
-    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
-    assert!(cold.report.traces.iter().any(|trace| {
-        trace.nodeid == "tests/test_signature.py::test_resolved_annotation"
-            && trace
-                .read_assets
-                .iter()
-                .any(|path| path == "app/endpoint.py")
-    }));
+    assert_eq!(cold.cache_seeded, 3, "{:?}", cold.report.traces);
+    let dependents = [
+        (
+            "tests/test_signature.py::test_resolved_annotation",
+            "app/endpoint.py",
+        ),
+        (
+            "tests/test_signature.py::test_partial_annotation",
+            "app/partial_endpoint.py",
+        ),
+    ];
+    for (nodeid, source_path) in dependents {
+        assert!(
+            cold.report.traces.iter().any(|trace| {
+                trace.nodeid == nodeid && trace.read_assets.iter().any(|path| path == source_path)
+            }),
+            "missing signature source for {nodeid}: {:?}",
+            cold.report.traces
+        );
+    }
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
-    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
 
     write_text(&annotation, "ExpectedType = str\n");
     let edited = execute_unified_run_with_env(&opts, Some(&env))
@@ -7450,10 +7482,9 @@ def test_resolved_annotation():
         .iter()
         .map(|test| (test.nodeid.as_str(), test.outcome))
         .collect();
-    assert_eq!(
-        outcomes["tests/test_signature.py::test_resolved_annotation"],
-        TestOutcome::Failed
-    );
+    for (nodeid, _) in dependents {
+        assert_eq!(outcomes[nodeid], TestOutcome::Failed, "{nodeid}");
+    }
     assert_eq!(
         outcomes["tests/test_independent.py::test_independent"],
         TestOutcome::Cached
@@ -7471,9 +7502,12 @@ fn trio_signature_wait_observation_does_not_survive_a_job_or_callback_change() {
     let output = Command::new(python)
         .args([
             "-c",
-            r#"import hashlib
+            r#"import builtins
+import gc
+import hashlib
 import marshal
 import runpy
+import signal
 import sys
 import threading
 import time
@@ -7481,6 +7515,39 @@ import time
 from trio._core._thread_cache import ThreadCache, WorkerThread
 
 worker = runpy.run_path(sys.argv[1])
+checkpoint_partial = worker["_signature_partial_reentry_guard"]()
+assert checkpoint_partial is not None
+
+class CustomHandler:
+    def __call__(self, *_):
+        raise AssertionError("signal handler should not run")
+
+    def __eq__(self, _):
+        raise AssertionError("signal handler should not be compared")
+
+
+integer_type = builtins.int
+gc.disable()
+try:
+    no_reentry = checkpoint_partial()
+    assert no_reentry is not None and no_reentry()
+    gc.collect()
+    assert not no_reentry()
+    builtins.int = CustomHandler
+    assert checkpoint_partial() is not None
+finally:
+    builtins.int = integer_type
+    gc.enable()
+
+previous_handler = signal.signal(signal.SIGINT, CustomHandler())
+try:
+    assert checkpoint_partial() is None
+    builtins.int = CustomHandler
+    assert checkpoint_partial() is None
+finally:
+    builtins.int = integer_type
+    signal.signal(signal.SIGINT, previous_handler)
+
 arm, checkpoint, disarm = worker["_signature_trio_guard"](hashlib.sha256, marshal.dumps)
 sys.addaudithook(worker["_audit_hook"])
 mon = sys.monitoring
