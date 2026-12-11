@@ -466,7 +466,12 @@ def test_value(value):
     assert_eq!(worker_count(&cold, "test_shared.py::"), 1);
     assert!(worker_count(&cold, "test_function_scope.py::") > 1);
 
-    let (exit, warm) = run("0");
+    let (exit, opt_in) = run("1");
+    assert_eq!(exit, Some(0), "{opt_in}");
+    assert_eq!(opt_in["tests_cached"].as_u64(), Some(0));
+    assert_eq!(worker_count(&opt_in, "test_shared.py::"), 1);
+
+    let (exit, warm) = run("1");
     assert_eq!(exit, Some(0), "{warm}");
     assert!(warm["results"].as_array().unwrap().iter().any(|row| {
         row["nodeid"]
