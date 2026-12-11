@@ -384,6 +384,9 @@ When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and 
   finders are treated conservatively because they can also expose a startup customization.
   The same fingerprint includes indexed files when an explicit Python search path
   can provide pytest before tracing.
+  An audit hook records checkout data files opened during the initial pytest imports.
+  When a dependency opens an existing project file, a warm daemon retires that worker
+  before the next request so it can load the current value.
   Checkout files opened by external plugins during pytest startup are dependencies of every
   test on the worker, since they can affect the state shared by those tests.
   If startup tried to read an absent optional file, pyrn checks that the file is still absent

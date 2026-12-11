@@ -785,6 +785,7 @@ class _ImportCaptures:
 
 _ACTIVE_TRACER: _WorkerTracer | None = None
 _COLLECTION_ASSET_OBSERVER: _WorkerTracer | None = None
+_EARLY_PYTEST_ASSET_OBSERVER: _EarlyPytestAssets | None = None
 _AUDIT_HOOK_INSTALLED = False
 _ENVIRON_HOOK_INSTALLED = False
 _ORIG_ENVIRON_GETITEM: Any = None
@@ -1054,6 +1055,7 @@ def _glob_wildcard_dir_probe(target_path: str) -> str:
 
 
 _SIGNATURE_MONITOR_EPOCH = 0
+_MAX_EARLY_PYTEST_ASSETS = 1024
 
 
 def _is_confirmed_absent_boot_read(path: str, flags: object) -> bool:
@@ -1070,10 +1072,116 @@ def _is_confirmed_absent_boot_read(path: str, flags: object) -> bool:
     return False
 
 
+def _audit_open_path(args: tuple[Any, ...]) -> str | None:
+    path_arg = args[0] if args else None
+    if not isinstance(path_arg, (str, bytes, os.PathLike)):
+        return None
+    path = path_arg if isinstance(path_arg, str) else os.fsdecode(path_arg)
+    if (
+        not path
+        or path.startswith("<")
+        or path.endswith(".pyc")
+        or (sys.platform == "win32" and len(path) >= 4 and path[-4:].lower() == ".pyc")
+    ):
+        return None
+    return path
+
+
+def _is_boot_site_asset(path: str, is_symlink: bool, tracer: _WorkerTracer) -> bool:
+    asset_path = os.path.normpath(os.path.join(tracer.real_root_str, path))
+    return not is_symlink and any(
+        _is_under_dir(asset_path, site_dir) for site_dir in tracer.boot_site_dirs
+    )
+
+
+class _EarlyPytestAssets:
+    """Collect read witnesses before the main tracer can import pytest types."""
+
+    def __init__(self, project_root: Path, raw_root: Path) -> None:
+        root = os.path.join(str(project_root), "")
+        raw = os.path.join(str(raw_root), "")
+        self._roots = (root, root.lower(), root, root.lower(), raw, raw.lower())
+        self._read_assets: dict[str, bool] = {}
+        self._absent_assets: set[str] = set()
+        self._uncertain = False
+
+    def record_open(self, args: tuple[Any, ...]) -> None:
+        if self._uncertain:
+            return
+        try:
+            path = _audit_open_path(args)
+        except (TypeError, ValueError):
+            self._uncertain = True
+            return
+        if path is None:
+            return
+        mode = args[1] if len(args) > 1 else None
+        flags = args[2] if len(args) > 2 else None
+        if type(flags) is int and flags & (os.O_WRONLY | os.O_RDWR) == os.O_WRONLY:
+            return
+        if not isinstance(mode, str) and not os.path.isabs(path):
+            # The os.open audit event does not expose dir_fd.
+            self._uncertain = True
+            return
+        rel, is_symlink = _normalize_trace_repo_rel(path, *self._roots)
+        if rel is None:
+            return
+        absent = not is_symlink and _is_confirmed_absent_boot_read(path, flags)
+        already_recorded = rel in (self._absent_assets if absent else self._read_assets)
+        if not already_recorded and len(self._read_assets) + len(self._absent_assets) >= _MAX_EARLY_PYTEST_ASSETS:
+            self._uncertain = True
+            return
+        if absent:
+            self._absent_assets.add(rel)
+        else:
+            self._read_assets[rel] = is_symlink or self._read_assets.get(rel, False)
+
+    def merge_into(self, tracer: _WorkerTracer) -> bool:
+        """Transfer inputs and report state the daemon must avoid retaining."""
+        cap = tracer._boot_collect_cap
+        needs_fresh_worker = self._uncertain
+        if self._uncertain:
+            cap.taint_reasons.add("dynamic:external_file_read")
+        for rel, is_symlink in self._read_assets.items():
+            if _is_boot_site_asset(rel, is_symlink, tracer):
+                continue
+            needs_fresh_worker = True
+            cap.read_assets.add(rel)
+            if is_symlink:
+                cap.taint_reasons.add("dynamic:symlink_read")
+        tracer._boot_absent_assets.update(
+            rel for rel in self._absent_assets if not _is_boot_site_asset(rel, False, tracer)
+        )
+        return needs_fresh_worker
+
+
+def _install_audit_hook() -> None:
+    global _AUDIT_HOOK_INSTALLED
+    if not _AUDIT_HOOK_INSTALLED:
+        sys.addaudithook(_audit_hook)
+        _AUDIT_HOOK_INSTALLED = True
+
+
+@contextlib.contextmanager
+def _capture_early_pytest_assets(observer: _EarlyPytestAssets | None) -> Any:
+    global _EARLY_PYTEST_ASSET_OBSERVER
+    if observer is not None:
+        _install_audit_hook()
+        _EARLY_PYTEST_ASSET_OBSERVER = observer
+    try:
+        yield
+    finally:
+        _EARLY_PYTEST_ASSET_OBSERVER = None
+
+
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     global _SIGNATURE_MONITOR_EPOCH
     if event in ("sys.monitoring.register_callback", "sys.setprofile", "sys.settrace"):
         _SIGNATURE_MONITOR_EPOCH += 1
+    if _EARLY_PYTEST_ASSET_OBSERVER is not None:
+        if event == "open":
+            _EARLY_PYTEST_ASSET_OBSERVER.record_open(args)
+        return
     tracer = _ACTIVE_TRACER
     observe_collection_only = tracer is None
     if observe_collection_only:
@@ -1111,21 +1219,12 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         return
 
     if event == "open":
-        path_arg = args[0] if args else None
-        if not isinstance(path_arg, (str, bytes, os.PathLike)):
+        try:
+            path_arg = _audit_open_path(args)
+        except (TypeError, ValueError):
+            _record_audit_external_taint(tracer, cap, col_cap)
             return
-        if not isinstance(path_arg, str):
-            try:
-                path_arg = os.fsdecode(path_arg)
-            except (TypeError, ValueError):
-                _record_audit_external_taint(tracer, cap, col_cap)
-                return
-        if (
-            not path_arg
-            or path_arg.startswith("<")
-            or path_arg.endswith(".pyc")
-            or (sys.platform == "win32" and len(path_arg) >= 4 and path_arg[-4:].lower() == ".pyc")
-        ):
+        if path_arg is None:
             return
         mode_arg = args[1] if len(args) > 1 else None
         mode = mode_arg if isinstance(mode_arg, str) else "r"
@@ -1196,10 +1295,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                             else col_cap
                         )
                         # Site packages in an in-checkout venv belong to the environment.
-                        asset_path = os.path.normpath(os.path.join(tracer.real_root_str, rel))
-                        if not is_symlink and any(
-                            _is_under_dir(asset_path, site_dir) for site_dir in tracer.boot_site_dirs
-                        ):
+                        if _is_boot_site_asset(rel, is_symlink, tracer):
                             return
                         flags = args[2] if len(args) > 2 else None
                         if (
@@ -4199,7 +4295,7 @@ class _WorkerTracer:
             _ACTIVE_TRACER = None
 
     def install(self) -> None:
-        global _ACTIVE_TRACER, _AUDIT_HOOK_INSTALLED
+        global _ACTIVE_TRACER
         if self._installed:
             _ACTIVE_TRACER = self
             return
@@ -4242,10 +4338,7 @@ class _WorkerTracer:
                 mon.set_events(self.tool_id, mon.events.PY_START)
         self.backend = self._format_backend()
 
-        if not _AUDIT_HOOK_INSTALLED:
-            sys.addaudithook(_audit_hook)
-            _AUDIT_HOOK_INSTALLED = True
-
+        _install_audit_hook()
         _install_environ_read_proxy()
 
     def pause(self) -> None:
@@ -10860,10 +10953,14 @@ def main() -> int:
 
     import types
 
-    import _pytest
-    import pytest
-    from _pytest.config import Config, _prepareconfig
-    from _pytest.main import Session
+    capture_boot_trace = bool(cfg.get("capture_boot_trace", True))
+    raw_root = Path(os.path.abspath(cfg["project_root"]))
+    early_assets = _EarlyPytestAssets(project_root, raw_root) if capture_boot_trace else None
+    with _capture_early_pytest_assets(early_assets):
+        import _pytest
+        import pytest
+        from _pytest.config import Config, _prepareconfig
+        from _pytest.main import Session
 
     # Start coverage AFTER importing pytest internals (avoiding tracing ~150 pytest/pluggy
     # modules during worker boot) and BEFORE `_prepareconfig`/conftest/Django/user code so
@@ -10955,11 +11052,12 @@ def main() -> int:
         tainted_markers=tainted_markers,
         tainted_fixtures=tainted_fixtures,
         extra_benign_dirs=tuple(extra_benign),
-        raw_root=Path(os.path.abspath(cfg["project_root"])),
+        raw_root=raw_root,
         reflect_symbol_lines=boot_reflect_lines,
         boot_site_dirs=_get_trusted_dirs()[1],
         trusted_pytest_dir=_get_trusted_dirs()[0],
     )
+    early_boot_requires_restart = early_assets is not None and early_assets.merge_into(tracer)
 
     class _FixtureTracePlugin:
         @pytest.hookimpl(hookwrapper=True)
@@ -11040,7 +11138,6 @@ def main() -> int:
                     os.environ["PYTEST_ADDOPTS"] = shlex.join(kept_env_tokens)
                     restored_env_addopts = True
 
-    capture_boot_trace: bool = bool(cfg.get("capture_boot_trace", True))
     devnull_out = _DevNullStream()
     if capture_boot_trace:
         tracer.begin_boot_capture()
@@ -11260,7 +11357,8 @@ def main() -> int:
     }
     # Leave room for the rest of Hello under the supervisor's 64 KiB limit.
     # Omitting the field tells the daemon to recycle this worker before reuse.
-    if capture_boot_trace:
+    # Retained early data reads have no per-request version proof in the daemon.
+    if capture_boot_trace and not early_boot_requires_restart:
         absent_assets = sorted(tracer._boot_absent_assets)
         if len(json.dumps(absent_assets, separators=(",", ":"), ensure_ascii=True)) <= 48 * 1024:
             hello["boot_absent_assets"] = absent_assets

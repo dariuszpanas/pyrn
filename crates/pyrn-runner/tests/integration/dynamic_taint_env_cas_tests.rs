@@ -21,6 +21,8 @@ use pyrn_runner::{
     execute_unified_run, execute_unified_run_with_env,
 };
 
+use super::worker_boot_overhead_tests::write_external_pluggy_asset_reader;
+
 fn test_python() -> Option<String> {
     if let Ok(python) = std::env::var("PYRN_TEST_PYTHON")
         && !python.is_empty()
@@ -529,6 +531,94 @@ except FileNotFoundError:
             "{scenario}: {:?}",
             updated.report.results
         );
+    }
+}
+
+#[tokio::test]
+async fn early_pytest_dependency_reads_invalidate_cached_results() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    for initial in [Some("before"), None] {
+        let tmp = tempfile::tempdir().expect("temporary project");
+        let repo = tmp.path().join("repo");
+        let override_dir = tmp.path().join("override");
+        let asset = "settings.txt";
+        let setting = repo.join(asset);
+        if let Some(initial) = initial {
+            write_text(&setting, initial);
+        } else {
+            write_text(&repo.join(".gitignore"), "/settings.txt\n");
+        }
+        let status = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .status()
+            .expect("initialize fixture repository");
+        assert!(status.success());
+        if initial.is_some() {
+            let status = Command::new("git")
+                .args(["add", "--", asset])
+                .current_dir(&repo)
+                .status()
+                .expect("index the startup asset");
+            assert!(status.success());
+        }
+        write_external_pluggy_asset_reader(&python, &override_dir, asset);
+        write_text(
+            &repo.join("test_setting.py"),
+            "import sys\n\ndef test_setting():\n    assert sys.pyrn_early_pytest_setting == 'before'\n",
+        );
+        write_text(
+            &repo.join("test_other.py"),
+            "def test_other():\n    assert True\n",
+        );
+
+        let mut env = clean_env();
+        env.insert(
+            "PYTHONPATH".to_owned(),
+            override_dir.to_string_lossy().into_owned(),
+        );
+        env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+        env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+        env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo,
+                python_exe: python.clone(),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                workers: Some(2),
+                cache_dir: Some(tmp.path().join("cache")),
+                trace_granularity: "symbol".to_owned(),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        let run = || execute_unified_run_with_env(&opts, Some(&env));
+
+        let cold = run().await.expect("cold run");
+        assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+        let warm = run().await.expect("warm run");
+        assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+
+        write_text(&setting, "after!");
+        let edited = run().await.expect("run after editing the early input");
+        assert_eq!(edited.report.tests_cached, 0, "{:?}", edited.report.results);
+        assert!(edited.report.results.iter().any(|result| {
+            result.nodeid == "test_setting.py::test_setting"
+                && result.outcome == TestOutcome::Failed
+        }));
+        assert_eq!(cold.report.traces.len(), 2);
+        assert!(cold.report.traces.iter().all(|trace| {
+            let assets = if initial.is_some() {
+                &trace.read_assets
+            } else {
+                &trace.boot_absent_assets
+            };
+            assets.iter().any(|path| path == asset)
+        }));
     }
 }
 
