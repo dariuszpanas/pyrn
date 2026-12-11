@@ -1079,12 +1079,27 @@ pub async fn execute_unified_run_with_env(
     let auth_cfg_digest =
         compute_authoritative_config_digest(base_config_tree_opt.as_ref().unwrap_or(&tree));
     let auth_base_dir_for_fp = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
+    let mut scoped_verify_outputs = BTreeSet::new();
     let runtime_fp_opt = if opts.cache
         && !run_cfg.collect_only
         && (!use_daemon || daemon_startup_contract.is_some())
     {
         let indexed_repo_files: BTreeSet<String> =
             tree.paths().iter().map(|p| normalize_rel_path(p)).collect();
+        let requested_outputs = &pyrn_cfg.verify_cache_output_paths;
+        let verified_outputs = if !opts.daemon
+            && run_cfg.role == SlotRole::Verify
+            && (!opts.tia || has_auth_base_cfg)
+            && env_fp::env_get(&effective_interp_env, "PYTHONPATH").is_none_or(str::is_empty)
+            && requested_outputs.iter().all(|path| {
+                !indexed_repo_files.contains(path)
+                    && env_fp::is_regular_verify_cache_output(&project_root, path)
+                    && is_gitignored_verify_cache_output(&project_root, path)
+            }) {
+            requested_outputs.iter().cloned().collect()
+        } else {
+            BTreeSet::new()
+        };
         let computed = compute_runtime_env_fingerprint_with_auth_base(
             &project_root,
             auth_base_dir_for_fp,
@@ -1093,8 +1108,9 @@ pub async fn execute_unified_run_with_env(
             &run_cfg.extra_pytest_args,
             &effective_interp_env,
             Some(&indexed_repo_files),
+            &verified_outputs,
         );
-        if let Some((ref interp_fp, _)) = computed {
+        if let Some((interp_fp, runtime_fp, scoped)) = computed {
             let py_lt_312 = match interp_fp.python_version {
                 Some((maj, min)) => (maj, min) < (3, 12),
                 None => !isolation::python_supports_sys_monitoring(
@@ -1110,7 +1126,7 @@ pub async fn execute_unified_run_with_env(
                         env_fp::resolve_python_version_fast(
                             &project_root,
                             &run_cfg.python_exe,
-                            Some(interp_fp),
+                            Some(&interp_fp),
                         )
                     });
                 eprintln!(
@@ -1118,7 +1134,10 @@ pub async fn execute_unified_run_with_env(
                 );
                 None
             } else {
-                computed
+                if scoped {
+                    scoped_verify_outputs = verified_outputs;
+                }
+                Some((interp_fp, runtime_fp))
             }
         } else {
             eprintln!(
@@ -1140,7 +1159,11 @@ pub async fn execute_unified_run_with_env(
         )
     });
     let collection_env_fp_opt = cas_env_fp_opt.as_deref().and_then(|cas_env_fp| {
-        if run_cfg.collect_only || run_cfg.last_failed || effective_discovery.doctest_modules {
+        if run_cfg.collect_only
+            || run_cfg.last_failed
+            || effective_discovery.doctest_modules
+            || !scoped_verify_outputs.is_empty()
+        {
             return None;
         }
         compute_collection_env_fingerprint(
@@ -1730,6 +1753,15 @@ pub async fn execute_unified_run_with_env(
             .map(|record| record.nodeid.as_str()),
     ) {
         bail!("listed directory '{dir}' changed during the run. Retry once inputs are stable");
+    }
+    if let Some(path) = scoped_verify_outputs
+        .iter()
+        .find(|path| !env_fp::is_regular_verify_cache_output(&project_root, path))
+    {
+        if report.tests_cached > 0 || opts.tia {
+            bail!("Verify cache output '{path}' changed kind or disappeared during the run");
+        }
+        inputs_unchanged = false;
     }
     if let Some(path) = verified_boot_absence
         .iter()
@@ -3357,9 +3389,28 @@ pub(crate) fn compute_runtime_env_fingerprint(
         extra_pytest_args,
         env_map,
         indexed_repo_py_files,
+        &BTreeSet::new(),
     )
+    .map(|(interp, fingerprint, _)| (interp, fingerprint))
 }
 
+fn is_gitignored_verify_cache_output(project_root: &Path, relative: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["check-ignore", "--quiet", "--", relative])
+        .current_dir(project_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_runtime_env_fingerprint_with_auth_base(
     project_root: &Path,
     auth_base_cfg_dir: Option<&Path>,
@@ -3368,7 +3419,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     extra_pytest_args: &[String],
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
-) -> Option<(InterpreterEnvFingerprint, String)> {
+    verified_outputs: &BTreeSet<String>,
+) -> Option<(InterpreterEnvFingerprint, String, bool)> {
     let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
     let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs_with_auth_base(
         project_root,
@@ -3381,12 +3433,14 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     if !config_file_fp_valid {
         return None;
     }
-    let interp_fp = env_fp::compute_interpreter_env_fingerprint_with_indexed_files(
-        project_root,
-        python_exe,
-        env_map,
-        indexed_repo_py_files,
-    )?;
+    let (interp_fp, scoped_verify_results) =
+        env_fp::compute_interpreter_fingerprint_for_verify_results(
+            project_root,
+            python_exe,
+            env_map,
+            indexed_repo_py_files,
+            verified_outputs,
+        )?;
     let mut h = blake3::Hasher::new();
     let write_lp = |hasher: &mut blake3::Hasher, data: &[u8]| {
         hasher.update(&(data.len() as u64).to_le_bytes());
@@ -3425,7 +3479,7 @@ fn compute_runtime_env_fingerprint_with_auth_base(
         write_lp(&mut h, arg.as_bytes());
     }
     let rt_fp = h.finalize().to_hex().to_string();
-    Some((interp_fp, rt_fp))
+    Some((interp_fp, rt_fp, scoped_verify_results))
 }
 
 fn compute_authoritative_config_digest(cfg_tree: &InMemoryTree) -> String {

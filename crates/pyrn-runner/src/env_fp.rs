@@ -431,6 +431,44 @@ pub fn compute_interpreter_env_fingerprint_with_cache_dir(
     indexed_repo_py_files: Option<&BTreeSet<String>>,
     stat_cache_dir: Option<&Path>,
 ) -> Option<InterpreterEnvFingerprint> {
+    compute_interpreter_fingerprint(
+        project_root,
+        python_exe,
+        env_map,
+        indexed_repo_py_files,
+        stat_cache_dir,
+        None,
+    )
+    .map(|(fingerprint, _)| fingerprint)
+}
+
+/// The boolean reports that this fingerprint can authorize only Verify results.
+pub(crate) fn compute_interpreter_fingerprint_for_verify_results(
+    project_root: &Path,
+    python_exe: &str,
+    env_map: &BTreeMap<String, String>,
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+    verified_outputs: &BTreeSet<String>,
+) -> Option<(InterpreterEnvFingerprint, bool)> {
+    let cache_dir = default_env_fp_cache_dir();
+    compute_interpreter_fingerprint(
+        project_root,
+        python_exe,
+        env_map,
+        indexed_repo_py_files,
+        Some(&cache_dir),
+        (!verified_outputs.is_empty()).then_some(verified_outputs),
+    )
+}
+
+fn compute_interpreter_fingerprint(
+    project_root: &Path,
+    python_exe: &str,
+    env_map: &BTreeMap<String, String>,
+    indexed_repo_py_files: Option<&BTreeSet<String>>,
+    stat_cache_dir: Option<&Path>,
+    verified_outputs: Option<&BTreeSet<String>>,
+) -> Option<(InterpreterEnvFingerprint, bool)> {
     if env_is_non_empty(env_map, "PYTHONHOME") {
         return None;
     }
@@ -440,6 +478,7 @@ pub fn compute_interpreter_env_fingerprint_with_cache_dir(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
     let mut repo_index = RepoIndexCache::new(&project_canon, indexed_repo_py_files);
+    repo_index.verify_output_paths = verified_outputs;
     let mut project_roots: Vec<&Path> = vec![project_canon.as_path()];
     if project_root != project_canon.as_path() {
         project_roots.push(project_root);
@@ -729,12 +768,12 @@ pub fn compute_interpreter_env_fingerprint_with_cache_dir(
         write_lp(&mut hasher, b"pythonpath:unset");
     }
 
-    if repo_index.possible_startup_customization
+    let opaque_startup = repo_index.possible_startup_customization
         || repo_index
             .pytest_override_paths
             .iter()
-            .any(|path| !recorded_site_dirs.contains(path))
-    {
+            .any(|path| !recorded_site_dirs.contains(path));
+    if opaque_startup {
         // Python startup hooks and a pytest import from an override path can read indexed
         // project inputs before the worker records dependency traces.
         let tree = InMemoryTree::load_from_fs(&project_canon).ok()?;
@@ -746,14 +785,39 @@ pub fn compute_interpreter_env_fingerprint_with_cache_dir(
         }
     }
 
-    Some(InterpreterEnvFingerprint {
-        fingerprint: hasher.finalize().to_hex().to_string(),
-        resolved_python_exe: exe_path,
-        python_version: py_ver.map(|v| (v.major, v.minor)),
-        is_venv,
-        user_site_enabled,
-        site_dirs: recorded_site_dirs,
-    })
+    // Startup guards are known only after all search paths have been processed.
+    // The normal content digests are already available if the opt-in must fall back.
+    let scoped_verify_results = repo_index.verify_output_paths.is_some_and(|paths| {
+        !opaque_startup
+            && !repo_index.has_executable_startup_hook
+            && !env_is_non_empty(env_map, "PYTHONPATH")
+            && repo_index.verify_output_digests.len() == paths.len()
+    });
+    if !repo_index.verify_output_digests.is_empty() {
+        if scoped_verify_results {
+            write_lp(&mut hasher, b"pyrn.verify-result-output-membership.v1");
+        } else {
+            write_lp(&mut hasher, b"pyrn.verify-result-output-content.v1");
+            write_u64(&mut hasher, repo_index.verify_output_digests.len() as u64);
+            for (path, (len, digest)) in repo_index.verify_output_digests {
+                write_lp(&mut hasher, path.as_bytes());
+                write_u64(&mut hasher, len);
+                hasher.update(&digest);
+            }
+        }
+    }
+
+    Some((
+        InterpreterEnvFingerprint {
+            fingerprint: hasher.finalize().to_hex().to_string(),
+            resolved_python_exe: exe_path,
+            python_version: py_ver.map(|v| (v.major, v.minor)),
+            is_venv,
+            user_site_enabled,
+            site_dirs: recorded_site_dirs,
+        },
+        scoped_verify_results,
+    ))
 }
 
 fn check_executable_candidate(cand: &Path) -> Option<PathBuf> {
@@ -2258,6 +2322,9 @@ struct RepoIndexCache<'a> {
     known_source_roots: Option<BTreeSet<String>>,
     possible_startup_customization: bool,
     pytest_override_paths: BTreeSet<PathBuf>,
+    verify_output_paths: Option<&'a BTreeSet<String>>,
+    verify_output_digests: BTreeMap<String, (u64, [u8; 32])>,
+    has_executable_startup_hook: bool,
 }
 
 impl<'a> RepoIndexCache<'a> {
@@ -2269,6 +2336,9 @@ impl<'a> RepoIndexCache<'a> {
             known_source_roots: None,
             possible_startup_customization: false,
             pytest_override_paths: BTreeSet::new(),
+            verify_output_paths: None,
+            verify_output_digests: BTreeMap::new(),
+            has_executable_startup_hook: false,
         }
     }
 
@@ -3111,6 +3181,11 @@ fn hash_pth_file(
             if !is_allowed_executable_pth_line(trimmed, site_dir, has_editable_dist, env_map) {
                 return None;
             }
+            if repo_index.verify_output_paths.is_some()
+                && !is_known_inactive_coverage_pth_line(trimmed, env_map)
+            {
+                repo_index.has_executable_startup_hook = true;
+            }
             // An editable finder can expose the startup module from a location that is
             // not a top-level entry on any filesystem search path.
             if let Some(stmt) = trimmed.strip_prefix("import ").map(str::trim_start) {
@@ -3144,13 +3219,8 @@ fn hash_pth_file(
 /// Strictly allowlist well-known stdlib/packaging executable `.pth` lines whose side effects are
 /// bounded to files already hashed inside `site_dir` (or no-ops when coverage env vars are unset).
 /// Any arbitrary executable `.pth` line (such as `import sys; sys.path.append(...)`) fails closed.
-fn is_allowed_executable_pth_line(
-    trimmed: &str,
-    site_dir: &Path,
-    has_editable_dist: bool,
-    env_map: &BTreeMap<String, String>,
-) -> bool {
-    // 1. Standard `coverage.py` startup hook (`a1_coverage.pth`): no-op unless COVERAGE_PROCESS_* is set.
+fn is_inactive_coverage_pth_line(trimmed: &str, env_map: &BTreeMap<String, String>) -> bool {
+    // Standard coverage startup hook: no-op unless COVERAGE_PROCESS_* is set.
     let is_coverage_pth = (trimmed.starts_with("import sys; exec('import os")
         || trimmed.starts_with("import sys; exec(\"import os"))
         && (trimmed.ends_with("coverage.process_startup()')")
@@ -3162,10 +3232,23 @@ fn is_allowed_executable_pth_line(
         && !trimmed.contains("meta_path")
         && !trimmed.contains("path_hooks")
         && !trimmed.contains("addsitedir");
-    if is_coverage_pth
+    is_coverage_pth
         && !env_is_non_empty(env_map, "COVERAGE_PROCESS_START")
         && !env_is_non_empty(env_map, "COVERAGE_PROCESS_CONFIG")
-    {
+}
+
+fn is_known_inactive_coverage_pth_line(trimmed: &str, env_map: &BTreeMap<String, String>) -> bool {
+    const COVERAGE_PTH: &str = r#"import sys; exec('import os\n\nif os.getenv("COVERAGE_PROCESS_START") or os.getenv("COVERAGE_PROCESS_CONFIG"):\n try:\n  import coverage\n except:\n  pass\n else:\n  coverage.process_startup(slug="pth")')"#;
+    trimmed == COVERAGE_PTH && is_inactive_coverage_pth_line(trimmed, env_map)
+}
+
+fn is_allowed_executable_pth_line(
+    trimmed: &str,
+    site_dir: &Path,
+    has_editable_dist: bool,
+    env_map: &BTreeMap<String, String>,
+) -> bool {
+    if is_inactive_coverage_pth_line(trimmed, env_map) {
         return true;
     }
 
@@ -3285,12 +3368,11 @@ fn hash_referenced_dir_target(
         write_lp(hasher, rel.as_bytes());
         if canon.is_dir() {
             let root_is_known_source_root = repo_index.is_known_source_root(&rel);
-            let indexed = repo_index.indexed_py_files()?;
             hash_uncovered_project_dir(
                 hasher,
                 &canon,
                 project_canon,
-                indexed,
+                repo_index,
                 root_is_known_source_root,
                 normalizer,
                 walk_budget,
@@ -3357,6 +3439,57 @@ pub(crate) fn hash_extra_search_paths(
     Some(())
 }
 
+pub(crate) fn is_regular_verify_cache_output(root: &Path, relative: &str) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    if relative.contains(['\\', ':'])
+        || !lower.ends_with(".txt")
+        || matches!(
+            lower.rsplit('/').next(),
+            Some("entry_points.txt" | "top_level.txt" | "namespace_packages.txt" | "requires.txt")
+        )
+    {
+        return false;
+    }
+    let mut path = root.to_path_buf();
+    let mut components = lower.split('/').zip(relative.split('/')).peekable();
+    while let Some((folded, name)) = components.next() {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || folded.ends_with(".egg-info")
+            || folded.ends_with(".dist-info")
+        {
+            return false;
+        }
+        path.push(name);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
+            }
+        }
+        if components.peek().is_none() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return false;
+                }
+            }
+            return metadata.is_file() && metadata.len() <= MAX_EXTERNAL_DATA_FILE_BYTES;
+        }
+        if !metadata.is_dir() {
+            return false;
+        }
+    }
+    false
+}
+
 /// Walk an in-project referenced directory and hash EVERY relevant file NOT covered by
 /// `DependencyGraph` (catching `.gitignore`d dirs like `vendor_dep/`, excluded subdirs like
 /// `.venv/src/dep` or `build/dep`, tracked subdirectories such as `pythonpath = ["lib"]` that are
@@ -3368,12 +3501,13 @@ fn hash_uncovered_project_dir(
     hasher: &mut blake3::Hasher,
     root: &Path,
     project_canon: &Path,
-    indexed_repo_py_files: &BTreeSet<String>,
+    repo_index: &mut RepoIndexCache<'_>,
     root_is_known_source_root: bool,
     normalizer: &PortableNormalizer,
     walk_budget: &mut usize,
     cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
+    let indexed_repo_py_files = repo_index.indexed_py_files()?;
     let mut files: Vec<PendingContentHash> = Vec::new();
     let mut alias_records: Vec<(String, String)> = Vec::new();
     let mut visited_dirs: BTreeMap<PathBuf, String> = BTreeMap::new();
@@ -3500,6 +3634,24 @@ fn hash_uncovered_project_dir(
     write_u64(hasher, files.len() as u64);
     for (item, (len, digest)) in files.iter().zip(digests) {
         write_lp(hasher, item.rel.as_bytes());
+        if is_repo_root
+            && repo_index
+                .verify_output_paths
+                .is_some_and(|paths| paths.contains(&item.rel))
+            && is_regular_verify_cache_output(project_canon, &item.rel)
+        {
+            // Preserve the path and its place in the file inventory. This sentinel is
+            // outside the range of supported text output sizes.
+            write_u64(hasher, u64::MAX);
+            hasher.update(&[0; 32]);
+            let previous = repo_index
+                .verify_output_digests
+                .insert(item.rel.clone(), (len, digest));
+            if previous.is_some_and(|value| value != (len, digest)) {
+                return None;
+            }
+            continue;
+        }
         write_u64(hasher, len);
         hasher.update(&digest);
     }
@@ -3540,12 +3692,11 @@ fn hash_pythonpath(
                     write_lp(hasher, rel.as_bytes());
                     if canon.is_dir() {
                         let root_is_known_source_root = repo_index.is_known_source_root(&rel);
-                        let indexed = repo_index.indexed_py_files()?;
                         hash_uncovered_project_dir(
                             hasher,
                             &canon,
                             project_canon,
-                            indexed,
+                            repo_index,
                             root_is_known_source_root,
                             &normalizer,
                             walk_budget,
