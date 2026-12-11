@@ -24,6 +24,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   from PATH and reports the saved executable path if a rollback fails.
   [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)
 
+- **Directory listing dependencies** invalidate Verify cache results when directory entries change,
+  including Git-ignored entries. Independent tests can still reuse cached results.
+  [Directory inventory issue](https://github.com/dariuszpanas/pyrn/issues/357)
+
 - **Python startup inputs** invalidate Verify cache results when an indexed file could affect
   `sitecustomize` or `usercustomize` before tracing begins.
   The same check protects pytest imports from explicit Python search paths.
