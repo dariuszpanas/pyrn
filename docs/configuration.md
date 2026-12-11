@@ -21,6 +21,12 @@ Settings merge from lowest to highest precedence:
 6. **`.pyrn.toml`**: overrides `pyrn.toml` if both files exist in the repository root (`.pyrn.toml > pyrn.toml` consistently across `pyrn-core` and `pyrn-runner`).
 7. **Environment variables and CLI flags**: runtime flags (`--workers`, `--tier`, `--role`, `--python`, `--cache-dir`, `--metrics-prefix`, `-c`, `-o`, `-m`, `-k`, `-W`) and environment variables (`PYRN_MAX_WORKERS`, `PYRN_ALLOW_SMT`, `PYRN_WORKER_MEM_MB`, `PYRN_PYTHON`, `PYRN_CACHE_DIR`, `PYRN_ENV_FP_CACHE_DIR`, `PYRN_METRICS_PREFIX`, and sanitized `PYTEST_ADDOPTS` for discovery and workers) apply at invocation time, with explicit CLI flags taking precedence over `PYTEST_ADDOPTS`.
 
+!!! note "Custom pytest TOML files"
+    For a custom file such as `-c tests.toml`, use `[tool.pytest]` with pytest 9.0 or 9.1,
+    or `[tool.pytest.ini_options]` if you also need pytest 8 compatibility. Pytest 9.2
+    added support for `[pytest]` in custom TOML files passed with `-c`.
+    [pytest 9.2 changelog](https://docs.pytest.org/en/stable/changelog.html#pytest-9-2-0)
+
 !!! note "Policy authority under `--base` and embedded zero-checkout planning"
     When `pyrn plan --base <ref>` or `pyrn run --tia --base <ref>` resolves a non-empty Git merge-base (and when `pyrn-core`'s [`plan_python_tests`](embedding.md#authoritative-base-vs-candidate-trees) receives a non-empty `base_tree`), `pyrn` loads authoritative configuration blobs (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`, `pyrn.toml`, and `.pyrn.toml`) from the resolved base rather than the candidate checkout. A candidate pull request cannot weaken `unknown_path_policy`, `conftest_policy`, `ignore`, `testpaths`, `python_files`, `norecursedirs`, `tainted_markers`, or `extra_full_triggers` to suppress its own test selection.
 
