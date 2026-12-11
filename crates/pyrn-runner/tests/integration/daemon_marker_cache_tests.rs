@@ -360,13 +360,18 @@ async fn run_report_exposes_cache_phase_timings_and_compact_v2_roundtrips() {
 }
 
 async fn wait_for_payload_test(signal: &Path, value: &str) {
+    wait_for_payload_test_signal(signal, &[value]).await;
+}
+
+async fn wait_for_payload_test_signal(signal: &Path, expected: &[&str]) {
     tokio::time::timeout(Duration::from_secs(30), async {
-        while fs::read_to_string(signal).as_deref().ok() != Some(value) {
+        while !fs::read_to_string(signal).is_ok_and(|current| expected.contains(&current.as_str()))
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("worker reached the asset read");
+    .unwrap_or_else(|_| panic!("expected worker signal {expected:?}"));
 }
 
 fn python_with_symbol_tracing() -> Option<String> {
@@ -412,18 +417,24 @@ def test_payload():
     payload = Path("payload.txt")
     value = payload.read_text(encoding="ascii")
     if value != "fresh":
+        will_restore = signal.is_file() and signal.read_text(encoding="ascii") == "will-restore"
         signal.write_text("waiting", encoding="ascii")
         deadline = monotonic() + 3
         while value != "fresh" and monotonic() < deadline:
             sleep(0.01)
             value = payload.read_text(encoding="ascii")
-        if value == "fresh":
+        if value == "fresh" and will_restore:
             signal.write_text("observed", encoding="ascii")
-            # Let the caller optionally restore the file before pytest finishes.
-            deadline = monotonic() + 2
-            while payload.read_text(encoding="ascii") == "fresh" and monotonic() < deadline:
-                sleep(0.01)
+            # Wait for the exact restoration before pytest finishes.
+            deadline = monotonic() + 15
             current = payload.read_text(encoding="ascii")
+            saw_empty = False
+            while current != "stale" and monotonic() < deadline:
+                if current == "" and not saw_empty:
+                    signal.write_text("truncated", encoding="ascii")
+                    saw_empty = True
+                sleep(0.01)
+                current = payload.read_text(encoding="ascii")
             signal.write_text("restored" if current == "stale" else "still-edited", encoding="ascii")
     assert value == "fresh"
 "#
@@ -483,11 +494,14 @@ def test_payload():
     // With an independent hit, a mixed run must fail closed even when the changed asset is
     // restored before the worker exits. The restored bytes alone would match the starting tree.
     fs::write(&asset, "stale").unwrap();
-    fs::remove_file(&signal).unwrap();
+    fs::write(&signal, "will-restore").unwrap();
     let (changed, ()) = tokio::join!(execute_unified_run(&opts), async {
         wait_for_payload_test(&signal, "waiting").await;
         fs::write(&asset, "fresh").unwrap();
         wait_for_payload_test(&signal, "observed").await;
+        // Hold the file empty until the worker observes the intermediate state.
+        fs::write(&asset, b"").unwrap();
+        wait_for_payload_test_signal(&signal, &["truncated", "still-edited"]).await;
         fs::write(&asset, "stale").unwrap();
     });
     assert_eq!(fs::read_to_string(&signal).unwrap(), "restored");
