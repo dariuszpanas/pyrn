@@ -7311,6 +7311,172 @@ def test_injected_destructor(monkeypatch):
     expect_outcome(&edited, independent, TestOutcome::Cached);
 }
 
+#[tokio::test]
+async fn reflective_cache_guards_fall_back_with_gc_callbacks() {
+    let Some(python) = reviewed_signature_python(false) else {
+        return;
+    };
+    let typing_support = Command::new(&python)
+        .args([
+            "-c",
+            "import typing; code = typing._eval_type.__code__; raise SystemExit(code.co_argcount != 4 or code.co_kwonlyargcount != 1)",
+        ])
+        .status()
+        .expect("check the reviewed typing evaluator shape");
+    if !typing_support.success() {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    let dependency = repo.join("dependency.py");
+    write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+    write_text(&dependency, "VALUE_TYPE = int\n");
+    write_text(
+        &repo.join("endpoint.py"),
+        "from dependency import VALUE_TYPE\n\ndef endpoint(value: VALUE_TYPE):\n    return value\n",
+    );
+    write_text(
+        &repo.join("test_ordinary.py"),
+        r#"import inspect
+import typing
+
+from dependency import VALUE_TYPE
+from endpoint import endpoint
+
+
+def test_signature():
+    signature = inspect.signature(endpoint, eval_str=True)
+    assert signature.parameters["value"].annotation is int
+
+
+def test_typing():
+    result = typing._eval_type(VALUE_TYPE, {}, {})
+    assert result is int
+"#,
+    );
+    write_text(
+        &repo.join("test_with_callbacks.py"),
+        r#"import gc
+import inspect
+import typing
+
+import pytest
+
+
+VALUE_TYPE = int
+
+
+def endpoint(value: int):
+    return value
+
+
+@pytest.fixture(params=[False, True], ids=["registered", "rebound"])
+def registered_callback(request):
+    callbacks = gc.callbacks
+    calls = 0
+
+    def observe(phase, info):
+        nonlocal calls
+        calls += 1
+
+    callbacks.append(observe)
+    try:
+        if request.param:
+            gc.callbacks = []
+        calls_before = calls
+        gc.collect()
+        assert calls > calls_before
+        yield
+    finally:
+        gc.callbacks = callbacks
+        callbacks.remove(observe)
+
+
+def test_signature_with_callback(registered_callback):
+    signature = inspect.signature(endpoint, eval_str=True)
+    assert signature.parameters["value"].annotation is int
+
+
+def test_typing_with_callback(registered_callback):
+    result = typing._eval_type(VALUE_TYPE, {}, {})
+    assert result is int
+"#,
+    );
+    write_text(
+        &repo.join("test_independent.py"),
+        "def test_independent():\n    assert 3 * 7 == 21\n",
+    );
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("cold reflection run");
+    assert_eq!(cold.report.passed, 7, "{:?}", cold.report.results);
+    assert!(cold.report.trace_symbols_verified);
+    let warm = run().await.expect("warm reflection run");
+    for name in ["test_signature_with_callback", "test_typing_with_callback"] {
+        let reason = format!("dynamic:reflect_line:test_with_callbacks.py::{name}");
+        for mode in ["registered", "rebound"] {
+            let nodeid = format!("test_with_callbacks.py::{name}[{mode}]");
+            for report in [&cold.report, &warm.report] {
+                assert!(
+                    report.traces.iter().any(|trace| {
+                        trace.nodeid == nodeid && trace.taint_reasons.contains(&reason)
+                    }),
+                    "missing {reason} for {nodeid}: {:?}",
+                    report.traces
+                );
+            }
+        }
+    }
+    let outcomes = |report: &pyrn_runner::protocol::RunReport| {
+        report
+            .results
+            .iter()
+            .map(|row| (row.nodeid.clone(), row.outcome))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let warm_outcomes = outcomes(&warm.report);
+    assert_eq!(warm.report.passed, 4, "{:?}", warm.report.results);
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+    for nodeid in [
+        "test_ordinary.py::test_signature",
+        "test_ordinary.py::test_typing",
+        "test_independent.py::test_independent",
+    ] {
+        assert_eq!(warm_outcomes[nodeid], TestOutcome::Cached, "{nodeid}");
+    }
+    write_text(&dependency, "VALUE_TYPE = bytes\n");
+    let edited = run().await.expect("run after the annotation edit");
+    let edited_outcomes = outcomes(&edited.report);
+    assert_eq!(
+        edited_outcomes["test_ordinary.py::test_signature"],
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        edited_outcomes["test_ordinary.py::test_typing"],
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        edited_outcomes["test_independent.py::test_independent"],
+        TestOutcome::Cached
+    );
+}
+
 async fn resolved_signature_round_trip(with_timeout: bool) {
     let require_timer =
         with_timeout && std::env::var_os("PYRN_REQUIRE_PYTEST_TIMEOUT_TESTS").is_some();
