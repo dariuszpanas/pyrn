@@ -123,6 +123,14 @@ pub struct InterpreterEnvFingerprint {
     pub site_dirs: Vec<PathBuf>,
 }
 
+pub(crate) struct InterpreterFingerprintEvidence {
+    pub(crate) interpreter: InterpreterEnvFingerprint,
+    /// The fingerprint authorizes only Verify results for declared output paths.
+    pub(crate) scoped_verify_results: bool,
+    /// Startup can observe project inputs before tracing begins.
+    pub(crate) opaque_startup: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PythonVersion {
     major: u32,
@@ -439,17 +447,16 @@ pub fn compute_interpreter_env_fingerprint_with_cache_dir(
         stat_cache_dir,
         None,
     )
-    .map(|(fingerprint, _)| fingerprint)
+    .map(|evidence| evidence.interpreter)
 }
 
-/// The boolean reports that this fingerprint can authorize only Verify results.
 pub(crate) fn compute_interpreter_fingerprint_for_verify_results(
     project_root: &Path,
     python_exe: &str,
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
     verified_outputs: &BTreeSet<String>,
-) -> Option<(InterpreterEnvFingerprint, bool)> {
+) -> Option<InterpreterFingerprintEvidence> {
     let cache_dir = default_env_fp_cache_dir();
     compute_interpreter_fingerprint(
         project_root,
@@ -468,7 +475,7 @@ fn compute_interpreter_fingerprint(
     indexed_repo_py_files: Option<&BTreeSet<String>>,
     stat_cache_dir: Option<&Path>,
     verified_outputs: Option<&BTreeSet<String>>,
-) -> Option<(InterpreterEnvFingerprint, bool)> {
+) -> Option<InterpreterFingerprintEvidence> {
     if env_is_non_empty(env_map, "PYTHONHOME") {
         return None;
     }
@@ -807,8 +814,8 @@ fn compute_interpreter_fingerprint(
         }
     }
 
-    Some((
-        InterpreterEnvFingerprint {
+    Some(InterpreterFingerprintEvidence {
+        interpreter: InterpreterEnvFingerprint {
             fingerprint: hasher.finalize().to_hex().to_string(),
             resolved_python_exe: exe_path,
             python_version: py_ver.map(|v| (v.major, v.minor)),
@@ -817,7 +824,8 @@ fn compute_interpreter_fingerprint(
             site_dirs: recorded_site_dirs,
         },
         scoped_verify_results,
-    ))
+        opaque_startup,
+    })
 }
 
 fn check_executable_candidate(cand: &Path) -> Option<PathBuf> {

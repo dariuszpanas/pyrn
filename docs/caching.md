@@ -86,6 +86,13 @@ selected tests execute without result reuse.
     uncached. The daemon checks live workers before accepting cached results.
     [Audit callback dependencies](https://github.com/dariuszpanas/pyrn/issues/387)
 
+    Python startup customization, such as a reachable `sitecustomize.py`, can
+    register a callback before tracing starts. The daemon runs without result
+    reuse when it detects opaque startup code because the retained worker can
+    carry callback state across requests. Run without `--daemon` to use
+    result caching in these environments.
+    [Startup callback state](https://github.com/dariuszpanas/pyrn/issues/389)
+
 Use [tainted markers or fixtures](configuration.md) for tests that depend on live external services
 or other untracked state. The [benchmark guide](benchmarks.md)
 reports costs and hit counts on five public suites.

@@ -1112,7 +1112,8 @@ pub async fn execute_unified_run_with_env(
             Some(&indexed_repo_files),
             &verified_outputs,
         );
-        if let Some((interp_fp, runtime_fp, scoped)) = computed {
+        if let Some((evidence, runtime_fp)) = computed {
+            let interp_fp = evidence.interpreter;
             let py_lt_312 = match interp_fp.python_version {
                 Some((maj, min)) => (maj, min) < (3, 12),
                 None => !isolation::python_supports_sys_monitoring(
@@ -1135,8 +1136,13 @@ pub async fn execute_unified_run_with_env(
                     "pyrn warning: --cache disabled (fail-closed) because Python {ver_label} does not provide PEP 669 `sys.monitoring` (Python >= 3.12 required for verified dynamic dependency tracing)."
                 );
                 None
+            } else if use_daemon && evidence.opaque_startup {
+                eprintln!(
+                    "pyrn warning: --cache disabled for this warm daemon because Python startup code can retain unobserved state across runs."
+                );
+                None
             } else {
-                if scoped {
+                if evidence.scoped_verify_results {
                     scoped_verify_outputs = verified_outputs;
                 }
                 Some((interp_fp, runtime_fp))
@@ -3418,7 +3424,7 @@ pub(crate) fn compute_runtime_env_fingerprint(
     extra_pytest_args: &[String],
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
-) -> Option<(InterpreterEnvFingerprint, String)> {
+) -> Option<(env_fp::InterpreterFingerprintEvidence, String)> {
     compute_runtime_env_fingerprint_with_auth_base(
         project_root,
         None,
@@ -3429,7 +3435,6 @@ pub(crate) fn compute_runtime_env_fingerprint(
         indexed_repo_py_files,
         &BTreeSet::new(),
     )
-    .map(|(interp, fingerprint, _)| (interp, fingerprint))
 }
 
 fn is_gitignored_verify_cache_output(project_root: &Path, relative: &str) -> bool {
@@ -3458,7 +3463,7 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
     verified_outputs: &BTreeSet<String>,
-) -> Option<(InterpreterEnvFingerprint, String, bool)> {
+) -> Option<(env_fp::InterpreterFingerprintEvidence, String)> {
     let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
     let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs_with_auth_base(
         project_root,
@@ -3471,14 +3476,13 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     if !config_file_fp_valid {
         return None;
     }
-    let (interp_fp, scoped_verify_results) =
-        env_fp::compute_interpreter_fingerprint_for_verify_results(
-            project_root,
-            python_exe,
-            env_map,
-            indexed_repo_py_files,
-            verified_outputs,
-        )?;
+    let evidence = env_fp::compute_interpreter_fingerprint_for_verify_results(
+        project_root,
+        python_exe,
+        env_map,
+        indexed_repo_py_files,
+        verified_outputs,
+    )?;
     let mut h = blake3::Hasher::new();
     let write_lp = |hasher: &mut blake3::Hasher, data: &[u8]| {
         hasher.update(&(data.len() as u64).to_le_bytes());
@@ -3505,7 +3509,11 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.audit-hook-confirmation.v1");
     // Older rows can miss Python dependencies reached inside additional audit callbacks.
     write_lp(&mut h, b"pyrn.audit-callback-capture.v1");
-    write_lp(&mut h, interp_fp.fingerprint.as_bytes());
+    if evidence.opaque_startup {
+        // Cold and daemon runs shared these rows before daemon reuse was disabled.
+        write_lp(&mut h, b"pyrn.opaque-startup-cold-cas.v1");
+    }
+    write_lp(&mut h, evidence.interpreter.fingerprint.as_bytes());
     match config_file_hash.as_deref() {
         Some(ch) => {
             write_lp(&mut h, b"cfg:set");
@@ -3523,7 +3531,7 @@ fn compute_runtime_env_fingerprint_with_auth_base(
         write_lp(&mut h, arg.as_bytes());
     }
     let rt_fp = h.finalize().to_hex().to_string();
-    Some((interp_fp, rt_fp, scoped_verify_results))
+    Some((evidence, rt_fp))
 }
 
 fn compute_authoritative_config_digest(cfg_tree: &InMemoryTree) -> String {
