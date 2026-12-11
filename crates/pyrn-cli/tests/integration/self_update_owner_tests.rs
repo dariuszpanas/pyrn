@@ -763,9 +763,14 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
     );
 
     // Non-dry-run with missing `uv` fails cleanly without mutating or falling back.
+    let missing_uv_temp = root_dir.join("missing-uv-temp");
+    fs::create_dir(&missing_uv_temp).expect("create private temp dir for missing uv");
+    let bundled_tool_exe = Path::new(tool_status["executable"].as_str().unwrap());
     let tool_missing_out = Command::new(&tool_pyrn)
         .args(["--plain", "self", "update"])
         .env("PATH", &restricted_path)
+        .env("TEMP", &missing_uv_temp)
+        .env("TMP", &missing_uv_temp)
         .env("UV_TOOL_DIR", &decoy_tool_dir)
         .env("UV_TOOL_BIN_DIR", &decoy_tool_bin)
         .output()
@@ -780,6 +785,15 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
     assert!(
         tool_missing_flat.contains("was not found on PATH"),
         "expected missing-uv error: {tool_missing_err}"
+    );
+    assert!(
+        !missing_uv_temp.join("pyrn-self-update-parked").exists(),
+        "missing uv must be detected before parking the launcher or bundled executable"
+    );
+    assert!(tool_pyrn.is_file(), "tool shim must remain usable");
+    assert!(
+        bundled_tool_exe.is_file(),
+        "bundled executable must remain installed"
     );
 
     // Non-dry-run with fake `uv` proves exact UV_TOOL_DIR / UV_TOOL_BIN_DIR forwarding.

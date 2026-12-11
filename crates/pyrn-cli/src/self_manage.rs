@@ -2377,7 +2377,7 @@ fn run_unix_standalone_installer(
     Ok(())
 }
 
-fn resolve_program_on_path(program: &str) -> PathBuf {
+fn find_program_on_path(program: &str) -> Option<PathBuf> {
     if let Some(path_os) = env::var_os("PATH") {
         let candidates: Vec<String> = if cfg!(windows) && !program.ends_with(".exe") {
             vec![format!("{program}.exe"), program.to_owned()]
@@ -2391,12 +2391,16 @@ fn resolve_program_on_path(program: &str) -> PathBuf {
             for name in &candidates {
                 let cand = dir.join(name);
                 if cand.is_file() {
-                    return cand;
+                    return Some(cand);
                 }
             }
         }
     }
-    PathBuf::from(program)
+    None
+}
+
+fn resolve_program_on_path(program: &str) -> PathBuf {
+    find_program_on_path(program).unwrap_or_else(|| PathBuf::from(program))
 }
 
 fn run_windows_standalone_installer(
@@ -2604,7 +2608,6 @@ fn run_windows_standalone_installer(
 
 struct ParkedExecutables {
     entries: Vec<(PathBuf, PathBuf)>,
-    reconciled: bool,
 }
 
 impl ParkedExecutables {
@@ -2627,6 +2630,10 @@ impl ParkedExecutables {
         }
 
         let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let mut entries = Vec::new();
         for orig in targets {
             let Ok(meta) = fs::symlink_metadata(&orig) else {
@@ -2640,7 +2647,7 @@ impl ParkedExecutables {
             }
             let seq = TEMP_INSTALLER_SEQ.fetch_add(1, Ordering::Relaxed);
             let stem = orig.file_stem().and_then(OsStr::to_str).unwrap_or("pyrn");
-            let parked_leaf = format!(".{stem}.pyrn-old.{pid}.{seq}.exe");
+            let parked_leaf = format!(".{stem}.pyrn-rollback.{pid}.{nanos}.{seq}.exe");
             let primary_dest = temp_park_dir.join(&parked_leaf);
             if fs::rename(&orig, &primary_dest).is_ok() {
                 entries.push((orig, primary_dest));
@@ -2655,30 +2662,42 @@ impl ParkedExecutables {
             }
         }
 
-        Self {
-            entries,
-            reconciled: false,
-        }
+        Self { entries }
     }
 
-    fn reconcile(&mut self) {
-        if self.reconciled {
-            return;
-        }
-        self.reconciled = true;
-        for (orig, parked) in self.entries.iter().rev() {
-            if orig.exists() {
-                let _ = fs::remove_file(parked);
-            } else {
-                let _ = fs::rename(parked, orig);
+    fn reconcile(&mut self) -> Result<()> {
+        let mut errors = Vec::new();
+        while let Some((orig, parked)) = self.entries.pop() {
+            let restored = match orig.try_exists() {
+                Ok(true) => {
+                    // A running Windows executable can remain locked until this process exits.
+                    // Only schedule cleanup once the replacement is in place.
+                    if fs::remove_file(&parked).is_err() {
+                        let _ = fs::rename(&parked, parked.with_extension("cleanup.exe"));
+                    }
+                    continue;
+                }
+                Ok(false) => fs::rename(&parked, &orig),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = restored {
+                errors.push(format!(
+                    "could not restore {} from {}: {error}",
+                    orig.display(),
+                    parked.display(),
+                ));
             }
         }
+        if !errors.is_empty() {
+            bail!("{}", errors.join("\n"));
+        }
+        Ok(())
     }
 }
 
 impl Drop for ParkedExecutables {
     fn drop(&mut self) {
-        self.reconcile();
+        let _ = self.reconcile();
     }
 }
 
@@ -2727,7 +2746,12 @@ fn collect_self_update_lock_targets(
 }
 
 fn is_parked_self_update_exe_name(name: &str) -> bool {
-    name.starts_with('.') && name.contains(".pyrn-old.") && name.ends_with(".exe")
+    name.starts_with('.')
+        && if name.contains(".pyrn-rollback.") {
+            name.ends_with(".cleanup.exe")
+        } else {
+            name.contains(".pyrn-old.") && name.ends_with(".exe")
+        }
 }
 
 fn prune_parked_files_in_dir(dir: &Path) -> usize {
@@ -3084,6 +3108,22 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
 
     match &plan.action {
         UpdateAction::Command { program, args } => {
+            let missing_program = || {
+                anyhow::anyhow!(
+                    "cannot run `{}` because `{}` was not found on PATH; install `{}` or update this {} installation manually: {}",
+                    plan.display,
+                    program,
+                    program,
+                    owner,
+                    detected.update_hint
+                )
+            };
+            let command_path = if cfg!(windows) && program == "uv" {
+                // Detect a missing manager before moving any files out of the installation.
+                find_program_on_path("uv.exe").ok_or_else(missing_program)?
+            } else {
+                PathBuf::from(program)
+            };
             let mut parked = if cfg!(windows) {
                 Some(ParkedExecutables::park_for_install(
                     &detected,
@@ -3092,7 +3132,7 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
             } else {
                 None
             };
-            let mut cmd = Command::new(program);
+            let mut cmd = Command::new(command_path);
             cmd.args(args);
             for key in LAUNCHER_ENV_KEYS {
                 cmd.env_remove(key);
@@ -3106,20 +3146,19 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
                 cmd.env(key, val);
             }
             let st_res = cmd.status();
-            if let Some(ref mut guard) = parked {
-                guard.reconcile();
+            if let Some(ref mut guard) = parked
+                && let Err(recovery_error) = guard.reconcile()
+            {
+                let outcome = match &st_res {
+                    Ok(status) => format!("`{}` exited with status {status}", plan.display),
+                    Err(err) => format!("could not invoke `{program}`: {err}"),
+                };
+                bail!("{outcome}\n{recovery_error}");
             }
             let st = match st_res {
                 Ok(status) => status,
                 Err(err) if err.kind() == ErrorKind::NotFound => {
-                    bail!(
-                        "cannot run `{}` because `{}` was not found on PATH; install `{}` or update this {} installation manually: {}",
-                        plan.display,
-                        program,
-                        program,
-                        owner,
-                        detected.update_hint
-                    );
+                    return Err(missing_program());
                 }
                 Err(err) => return Err(err).with_context(|| format!("invoke {program}")),
             };
@@ -3956,7 +3995,13 @@ mod tests {
                 !exe.exists(),
                 "running exe must be moved out of target path"
             );
-            guard.reconcile();
+            let parked = &guard.entries[0].1;
+            prune_parked_files_in_dir(parked.parent().unwrap());
+            assert!(
+                parked.is_file(),
+                "cleanup must retain an in-progress rollback"
+            );
+            guard.reconcile().expect("restore parked executable");
         }
         assert_eq!(fs::read(&exe).unwrap(), b"old-binary");
 
@@ -3965,9 +4010,28 @@ mod tests {
             let mut guard = ParkedExecutables::park_for_install(&detected, None);
             assert!(!exe.exists());
             fs::write(&exe, b"new-binary").unwrap();
-            guard.reconcile();
+            guard.reconcile().expect("retain replacement executable");
         }
         assert_eq!(fs::read(&exe).unwrap(), b"new-binary");
+    }
+
+    #[test]
+    fn failed_rollback_reports_where_the_parked_executable_remains() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("missing-bin").join("pyrn.exe");
+        let parked = dir.path().join("parked.exe");
+        fs::write(&parked, b"old-binary").expect("write parked binary");
+        let mut guard = ParkedExecutables {
+            entries: vec![(exe.clone(), parked.clone())],
+        };
+
+        let error = guard
+            .reconcile()
+            .expect_err("restore needs the original directory");
+        let error = error.to_string();
+        assert!(error.contains(&exe.display().to_string()), "{error}");
+        assert!(error.contains(&parked.display().to_string()), "{error}");
+        assert_eq!(fs::read(parked).unwrap(), b"old-binary");
     }
 
     #[test]
