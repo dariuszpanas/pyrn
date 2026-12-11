@@ -1557,6 +1557,7 @@ pub async fn execute_unified_run_with_env(
         rep
     } else {
         let mut exec_cfg = run_cfg.clone();
+        exec_cfg.env_overrides = combined_overrides.clone();
         if use_daemon {
             // Send raw client overrides so the daemon merges its startup `-m`, `-c`, and `--`
             // defaults once and attests the effective contract back on `RunReport`.
@@ -1564,13 +1565,11 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.config_file = orig_client_config_file.clone();
             exec_cfg.extra_pytest_args = orig_client_extra_args.clone();
         }
-        // On cold runs, pass the exact resolved absolute interpreter path and environment
-        // overrides that were fingerprinted so worker execution always matches the CAS key.
+        // On cold runs, pass the exact resolved interpreter that was fingerprinted.
         if !use_daemon {
             if let Some((ref interp_fp, _)) = runtime_fp_opt {
                 exec_cfg.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
             }
-            exec_cfg.env_overrides = combined_overrides.clone();
             if collection_env_fp_opt.is_some() {
                 let pure_set: BTreeSet<String> = files_to_run
                     .iter()
@@ -3509,6 +3508,12 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.audit-hook-confirmation.v1");
     // Older rows can miss Python dependencies reached inside additional audit callbacks.
     write_lp(&mut h, b"pyrn.audit-callback-capture.v1");
+    // Module fixture sharding can change fixture lifetimes. Old cache rows
+    // shared a partition across both settings.
+    let module_fixture_sharding = env_fp::env_get(env_map, scheduler::MODULE_FIXTURE_SHARDING_ENV)
+        .is_some_and(scheduler::module_fixture_sharding_enabled);
+    write_lp(&mut h, b"pyrn.module-fixture-sharding.v1");
+    h.update(&[u8::from(module_fixture_sharding)]);
     if evidence.opaque_startup {
         // Cold and daemon runs shared these rows before daemon reuse was disabled.
         write_lp(&mut h, b"pyrn.opaque-startup-cold-cas.v1");
