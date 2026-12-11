@@ -450,6 +450,103 @@ except FileNotFoundError:
 }
 
 #[tokio::test]
+async fn checkout_pytest_startup_reads_invalidate_cached_results() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let setting = repo.join("settings.txt");
+    write_text(&setting, "before");
+    let copy = Command::new(&python)
+        .current_dir(tmp.path())
+        .env_remove("PYTHONPATH")
+        .args([
+            "-B",
+            "-c",
+            r#"from pathlib import Path
+import shutil
+import sys
+
+import pytest
+
+checkout_package = Path(sys.argv[1]) / "pytest"
+shutil.copytree(
+    Path(pytest.__file__).parent,
+    checkout_package,
+    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+)
+with (checkout_package / "__init__.py").open("a", encoding="utf-8") as init:
+    init.write('''
+from pathlib import Path as _fixture_path
+import sys as _fixture_sys
+_fixture_sys.checkout_pytest_setting = (
+    _fixture_path(__file__).resolve().parent.parent / "settings.txt"
+).read_text(encoding="utf-8")
+''')
+"#,
+        ])
+        .arg(&repo)
+        .output()
+        .expect("copy the installed pytest package");
+    assert!(
+        copy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+    write_text(
+        &repo.join("test_setting.py"),
+        "import sys\n\ndef test_setting():\n    assert sys.checkout_pytest_setting == 'before'\n",
+    );
+    write_text(
+        &repo.join("test_other.py"),
+        "def test_other():\n    assert True\n",
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTHONPATH".to_owned(), repo.to_string_lossy().into_owned());
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(2),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("cold run");
+    assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+    let warm = run().await.expect("warm run");
+    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+
+    write_text(&setting, "changed");
+    let changed = run().await.expect("run after editing the startup input");
+    assert_eq!(
+        changed.report.tests_cached, 0,
+        "{:?}",
+        changed.report.results
+    );
+    assert!(
+        changed.report.results.iter().any(|result| {
+            result.nodeid == "test_setting.py::test_setting"
+                && result.outcome == TestOutcome::Failed
+        }),
+        "{:?}",
+        changed.report.results
+    );
+}
+
+#[tokio::test]
 async fn boot_time_dataclass_field_reads_invalidate_changed_limits() {
     let Some(python) = test_python() else {
         return;

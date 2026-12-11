@@ -729,10 +729,14 @@ pub fn compute_interpreter_env_fingerprint_with_cache_dir(
         write_lp(&mut hasher, b"pythonpath:unset");
     }
 
-    if repo_index.possible_startup_customization {
-        // Python runs startup customization before the worker can collect dependency traces.
-        // All indexed inputs can affect that startup state, including files the tests never
-        // import or open themselves.
+    if repo_index.possible_startup_customization
+        || repo_index
+            .pytest_override_paths
+            .iter()
+            .any(|path| !recorded_site_dirs.contains(path))
+    {
+        // Python startup hooks and a pytest import from an override path can read indexed
+        // project inputs before the worker records dependency traces.
         let tree = InMemoryTree::load_from_fs(&project_canon).ok()?;
         write_lp(&mut hasher, b"startup_project_inputs");
         write_u64(&mut hasher, tree.paths().len() as u64);
@@ -1541,10 +1545,10 @@ fn hash_interpreter_stdlib(
     let mut total_stdlib_files: usize = 0;
 
     for (tag, dir) in stdlib_dirs {
-        repo_index.observe_startup_path(&dir)?;
+        repo_index.observe_startup_path(&dir, false)?;
         let lib_dynload = dir.join("lib-dynload");
         if lib_dynload.is_dir() {
-            repo_index.observe_startup_path(&lib_dynload)?;
+            repo_index.observe_startup_path(&lib_dynload, false)?;
         }
         let (file_count, dir_digest) =
             hash_single_stdlib_dir(&dir, &normalizer, &mut walk_budget, cache_ctx)?;
@@ -2253,6 +2257,7 @@ struct RepoIndexCache<'a> {
     loaded: Option<BTreeSet<String>>,
     known_source_roots: Option<BTreeSet<String>>,
     possible_startup_customization: bool,
+    pytest_override_paths: BTreeSet<PathBuf>,
 }
 
 impl<'a> RepoIndexCache<'a> {
@@ -2263,12 +2268,13 @@ impl<'a> RepoIndexCache<'a> {
             loaded: None,
             known_source_roots: None,
             possible_startup_customization: false,
+            pytest_override_paths: BTreeSet::new(),
         }
     }
 
     /// Inspect an existing Python search path. An archive can contain a startup module
     /// regardless of its filename. Directory entries can be modules or packages.
-    fn observe_startup_path(&mut self, path: &Path) -> Option<()> {
+    fn observe_startup_path(&mut self, path: &Path, explicit_override: bool) -> Option<()> {
         if self.possible_startup_customization {
             return Some(());
         }
@@ -2277,9 +2283,13 @@ impl<'a> RepoIndexCache<'a> {
             return Some(());
         }
         for entry in fs::read_dir(path).ok()? {
-            if is_startup_module_name(&entry.ok()?.file_name().to_string_lossy()) {
+            let entry = entry.ok()?;
+            if is_startup_module_name(&entry.file_name().to_string_lossy()) {
                 self.possible_startup_customization = true;
                 break;
+            }
+            if explicit_override && is_pytest_search_entry(&entry)? {
+                self.pytest_override_paths.insert(path.to_path_buf());
             }
         }
         Some(())
@@ -2332,9 +2342,32 @@ fn is_startup_module_name(name: &str) -> bool {
     else {
         return false;
     };
-    suffix.is_empty()
-        || matches!(suffix, ".py" | ".pyw" | ".pyc" | ".pyo")
+    suffix.is_empty() || is_import_module_suffix(suffix)
+}
+
+fn is_import_module_suffix(suffix: &str) -> bool {
+    matches!(suffix, ".py" | ".pyw" | ".pyc" | ".pyo")
         || (suffix.starts_with('.') && (suffix.ends_with(".so") || suffix.ends_with(".pyd")))
+}
+
+fn is_pytest_search_entry(entry: &fs::DirEntry) -> Option<bool> {
+    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+    let Some(suffix) = name
+        .strip_prefix("pytest")
+        .or_else(|| name.strip_prefix("_pytest"))
+    else {
+        return Some(false);
+    };
+    if suffix.is_empty() {
+        let kind = entry.file_type().ok()?;
+        // A directory without an initializer can supply a namespace package.
+        return Some(kind.is_dir() || kind.is_symlink());
+    }
+    if is_import_module_suffix(suffix) {
+        let kind = entry.file_type().ok()?;
+        return Some(kind.is_file() || kind.is_symlink());
+    }
+    Some(false)
 }
 
 fn normalize_source_root_key(raw: &str) -> String {
@@ -3212,7 +3245,7 @@ fn hash_referenced_dir_target(
         Ok(_) => {}
     }
     let canon = clean_canonical_path(fs::canonicalize(target).ok()?);
-    repo_index.observe_startup_path(&canon)?;
+    repo_index.observe_startup_path(&canon, true)?;
     // 1. Inside `site_dir`: already fully content-hashed by `hash_site_dir` Pass 3.
     if let Some(sd) = site_dir
         && canon.is_dir()
@@ -3501,7 +3534,7 @@ fn hash_pythonpath(
             Err(_) => return None,
             Ok(_) => {
                 let canon = clean_canonical_path(fs::canonicalize(&resolved).ok()?);
-                repo_index.observe_startup_path(&canon)?;
+                repo_index.observe_startup_path(&canon, true)?;
                 if let Some(rel) = strip_prefix_portable(&canon, project_canon) {
                     write_lp(hasher, b"pp:project");
                     write_lp(hasher, rel.as_bytes());
