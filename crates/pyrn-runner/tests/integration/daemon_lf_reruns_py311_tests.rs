@@ -1,9 +1,9 @@
 use pyrn_runner::{
-    CacheLayout, ConfidenceTier, DaemonResponse, DaemonServeConfig, ExecVerdict,
-    LastFailedNoFailures, LastFailedStore, ResourceLane, RunConfig, SlotRole, TestOutcome,
-    TimingHistory, UnifiedRunOptions, WorkerSandbox, WorkerSpawnSpec, daemon_status, daemon_stop,
-    execute_cold_run, execute_on_pool, execute_unified_run, execute_unified_run_with_env,
-    serve_daemon, spawn_worker_pool,
+    CacheLayout, ConfidenceTier, DaemonResponse, DaemonServeConfig, ENV_REMOVE_SENTINEL,
+    ExecVerdict, LastFailedNoFailures, LastFailedStore, ResourceLane, RunConfig, SlotRole,
+    TestOutcome, TimingHistory, UnifiedRunOptions, WorkerSandbox, WorkerSpawnSpec, daemon_status,
+    daemon_stop, execute_cold_run, execute_on_pool, execute_unified_run,
+    execute_unified_run_with_env, execute_via_daemon, serve_daemon, spawn_worker_pool,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -83,6 +83,173 @@ async fn stop_daemon(
         .await
         .expect("daemon stopped")
         .unwrap();
+}
+
+#[tokio::test]
+async fn warm_daemon_module_sharding_uses_request_environment() {
+    const CHILD: &str = "PYRN_TEST_DAEMON_MODULE_SHARDING_CHILD";
+    const OPT_IN: &str = "PYRN_SHARD_MODULE_FIXTURES";
+    let Some(python) = test_python() else {
+        return;
+    };
+    if std::env::var_os(CHILD).is_none() {
+        // Give the daemon its own startup value without changing the integration test process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon_lf_reruns_py311_tests::warm_daemon_module_sharding_uses_request_environment",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(OPT_IN, "0")
+            .env("PYRN_TEST_PYTHON", python)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("PYTEST_PLUGINS")
+            .env_remove("PYTHONPATH")
+            .output()
+            .expect("run isolated module sharding fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "isolated module sharding fixture failed: stdout={stdout}\nstderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\npythonpath = .\n").unwrap();
+    let module = "tests/test_module.py";
+    let mut source = String::from(
+        "import pytest\nfrom config_value import VALUE\n\n@pytest.fixture(scope='module')\ndef shared_value():\n    return 7\n\ndef test_dependent(shared_value):\n    assert VALUE == shared_value\n",
+    );
+    let dependency = repo.join("config_value.py");
+    fs::write(&dependency, "VALUE = 7\n").unwrap();
+    let mut history = TimingHistory::default();
+    // Make the file a sharding candidate without sleeps or host timing assumptions.
+    history.file_ms.insert(module.to_owned(), 24_000.0);
+    history
+        .test_ms
+        .insert(format!("{module}::test_dependent"), 1_000.0);
+    for index in 1..24 {
+        let name = format!("test_value_{index:02}");
+        source.push_str(&format!(
+            "\ndef {name}(shared_value):\n    assert shared_value == 7\n"
+        ));
+        history.test_ms.insert(format!("{module}::{name}"), 1_000.0);
+    }
+    fs::write(repo.join(module), source).unwrap();
+    let role = SlotRole::Verify;
+    let layout =
+        CacheLayout::prepare(Some(&cache), role, &repo, &python, "no-django-sqlite").unwrap();
+    fs::write(&layout.timings_path, serde_json::to_vec(&history).unwrap()).unwrap();
+
+    let (handle, _) = start_daemon_with_cfg(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(2),
+        role,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    })
+    .await;
+    let mut run = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(2),
+        role,
+        tier: ConfidenceTier::StrictImpacted,
+        cache_dir: Some(cache.clone()),
+        targets: vec![module.to_owned()],
+        trace: true,
+        shard_heavy: true,
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+    let inherited = execute_via_daemon(&run).await.unwrap();
+    run.env_overrides.insert(OPT_IN.to_owned(), "1".to_owned());
+    let enabled = execute_via_daemon(&run).await.unwrap();
+    run.env_overrides
+        .insert(OPT_IN.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let removed = execute_via_daemon(&run).await.unwrap();
+
+    let supports_cache_trace = std::process::Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check symbol tracing support")
+        .status
+        .success();
+    let cache_reports = if supports_cache_trace {
+        fs::write(
+            repo.join("tests/test_independent.py"),
+            "def test_independent():\n    assert True\n",
+        )
+        .unwrap();
+        run.targets = vec![
+            format!("{module}::test_dependent"),
+            "tests/test_independent.py".to_owned(),
+        ];
+        run.env_overrides.insert(OPT_IN.to_owned(), "1".to_owned());
+        let opts = UnifiedRunOptions {
+            run,
+            daemon: true,
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        let cold = execute_unified_run_with_env(&opts, Some(&opts.run.env_overrides))
+            .await
+            .expect("seed the cache under an unchanged sharding setting");
+        let warm = execute_unified_run_with_env(&opts, Some(&opts.run.env_overrides))
+            .await
+            .expect("warm repeat under the same sharding setting");
+        fs::write(&dependency, "VALUE = 11\n").unwrap();
+        let changed = execute_unified_run_with_env(&opts, Some(&opts.run.env_overrides))
+            .await
+            .expect("edit a dependency under the same sharding setting");
+        Some((cold, warm, changed))
+    } else {
+        None
+    };
+    stop_daemon(&repo, &cache, &python, role, handle).await;
+
+    for (phase, report, expected_units) in [
+        ("inherited off", inherited, 1),
+        ("opt-in", enabled, 2),
+        ("removed", removed, 1),
+    ] {
+        assert_eq!(report.passed, 24, "{phase}: {:?}", report.results);
+        let units = report
+            .worker_stats
+            .iter()
+            .map(|worker| worker.units_run)
+            .sum::<usize>();
+        assert_eq!(units, expected_units, "{phase}: {:?}", report.worker_stats);
+    }
+    if let Some((cold, warm, changed)) = cache_reports {
+        assert_eq!(cold.report.passed, 2);
+        assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+        assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+        assert_eq!(
+            changed.report.tests_cached, 1,
+            "{:?}",
+            changed.report.results
+        );
+        assert!(changed.report.results.iter().any(|row| {
+            row.nodeid == "tests/test_module.py::test_dependent"
+                && row.outcome == TestOutcome::Failed
+        }));
+        assert!(changed.report.results.iter().any(|row| {
+            row.nodeid == "tests/test_independent.py::test_independent"
+                && row.outcome == TestOutcome::Cached
+        }));
+    }
 }
 
 #[tokio::test]

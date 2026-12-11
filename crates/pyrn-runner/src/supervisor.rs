@@ -33,8 +33,9 @@ use crate::protocol::{
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{
-    AffinityWorkQueue, LastFailedStore, PopDecision, TimingHistory, WorkUnit,
-    compute_unfiltered_whole_files, plan_worker_split, worker_compatible_with_paths,
+    AffinityWorkQueue, LastFailedStore, MODULE_FIXTURE_SHARDING_ENV, PopDecision, TimingHistory,
+    WorkUnit, compute_unfiltered_whole_files, module_fixture_sharding_enabled, plan_worker_split,
+    worker_compatible_with_paths,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
@@ -1816,6 +1817,8 @@ async fn execute_cold_run_inner(
         cfg.priority_empty_candidates.as_ref(),
         file_conftest_scopes,
         &worker_groups,
+        crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
+            .is_some_and(module_fixture_sharding_enabled),
     );
     let has_serial = queue.has_serial_external();
     let total_units = queue.remaining();

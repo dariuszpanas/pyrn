@@ -37,7 +37,8 @@ use crate::protocol::{
 };
 use crate::resources::{ResourceBudget, detect_worker_budget};
 use crate::scheduler::{
-    AffinityWorkQueue, LastFailedStore, TimingHistory, compute_unfiltered_whole_files,
+    AffinityWorkQueue, LastFailedStore, MODULE_FIXTURE_SHARDING_ENV, TimingHistory,
+    compute_unfiltered_whole_files, module_fixture_sharding_enabled,
 };
 use crate::supervisor::{
     ENV_REMOVE_SENTINEL, LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports,
@@ -1779,6 +1780,9 @@ async fn execute_daemon_run_locked(
     };
     let effective_env_canon = canonicalize_env_for_compare(&effective_raw_env);
     let effective_env_normalized = build_normalized_env_map(&effective_raw_env);
+    let allow_module_fixture_sharding =
+        env_fp::env_get(&effective_env_normalized, MODULE_FIXTURE_SHARDING_ENV)
+            .is_some_and(module_fixture_sharding_enabled);
     let env_changed = effective_env_canon != rt.active_env_canon;
 
     let effective_raw_extra_args = crate::merge_daemon_and_client_extra_args(
@@ -2214,6 +2218,7 @@ async fn execute_daemon_run_locked(
         None,
         file_conftest_scopes,
         &worker_groups,
+        allow_module_fixture_sharding,
     );
 
     if queue.remaining() == 0 {

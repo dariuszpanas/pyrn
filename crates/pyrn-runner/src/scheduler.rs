@@ -611,6 +611,9 @@ impl AffinityWorkQueue {
             empty_candidates,
             file_conftest_scopes,
             &WorkerGroups::new(),
+            std::env::var(MODULE_FIXTURE_SHARDING_ENV)
+                .as_deref()
+                .is_ok_and(module_fixture_sharding_enabled),
         )
     }
 
@@ -626,6 +629,7 @@ impl AffinityWorkQueue {
         empty_candidates: Option<&BTreeSet<String>>,
         file_conftest_scopes: HashMap<String, FileConftestScope>,
         worker_groups: &WorkerGroups,
+        allow_module_fixture_sharding: bool,
     ) -> (Self, usize, usize) {
         let mut hermetic_units = Vec::new();
         let mut sqlite_units = Vec::new();
@@ -806,6 +810,7 @@ impl AffinityWorkQueue {
                         file_count,
                         median_tests,
                         worker_test_share,
+                        allow_module_fixture_sharding,
                     )
                     .min(nids.len() / 4)
                     .max(1)
@@ -893,6 +898,7 @@ impl AffinityWorkQueue {
                         file_count,
                         median_tests,
                         worker_test_share,
+                        allow_module_fixture_sharding,
                     )
                 } else {
                     1
@@ -1028,7 +1034,7 @@ impl AffinityWorkQueue {
             worker_group_files: worker_groups.keys().cloned().collect(),
             module_fixture_files,
             serial_files,
-            allow_module_fixture_sharding: env_shard_module_fixtures(),
+            allow_module_fixture_sharding,
         };
         (queue, total_hermetic, total_sqlite)
     }
@@ -2072,43 +2078,17 @@ fn file_test_durations(history: &TimingHistory, rel_path: &str) -> Vec<f64> {
         .collect()
 }
 
-fn env_shard_module_fixtures() -> bool {
-    std::env::var("PYRN_SHARD_MODULE_FIXTURES")
-        .ok()
-        .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-}
+pub(crate) const MODULE_FIXTURE_SHARDING_ENV: &str = "PYRN_SHARD_MODULE_FIXTURES";
 
-#[allow(clippy::too_many_arguments)]
-fn compute_file_shard_count(
-    f: &DiscoveredFile,
-    est_ms: f64,
-    history: &TimingHistory,
-    workers: usize,
-    total_est_ms: f64,
-    file_count: usize,
-    median_tests: usize,
-    worker_test_share: f64,
-) -> usize {
-    compute_file_shard_count_with_opt(
-        f,
-        est_ms,
-        history,
-        workers,
-        total_est_ms,
-        file_count,
-        median_tests,
-        worker_test_share,
-        env_shard_module_fixtures(),
+pub(crate) fn module_fixture_sharding_enabled(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_file_shard_count_with_opt(
+fn compute_file_shard_count(
     f: &DiscoveredFile,
     est_ms: f64,
     history: &TimingHistory,
@@ -2699,7 +2679,7 @@ mod tests {
         // `test_mod_only.py` shards (>= 2), while BOTH stateful-class files stay pinned at 1!
         let cold_history = TimingHistory::default();
         assert!(
-            compute_file_shard_count_with_opt(
+            compute_file_shard_count(
                 f_mod_only,
                 5000.0,
                 &cold_history,
@@ -2713,7 +2693,7 @@ mod tests {
             "stateless module-fixture outlier should shard when opt-in is enabled"
         );
         assert_eq!(
-            compute_file_shard_count_with_opt(
+            compute_file_shard_count(
                 f_combined,
                 5000.0,
                 &cold_history,
@@ -2728,7 +2708,7 @@ mod tests {
             "stateful class (setup_class) + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
         );
         assert_eq!(
-            compute_file_shard_count_with_opt(
+            compute_file_shard_count(
                 f_cls_fx,
                 5000.0,
                 &cold_history,
@@ -2759,7 +2739,7 @@ mod tests {
             }
         }
         assert!(
-            compute_file_shard_count_with_opt(
+            compute_file_shard_count(
                 f_mod_only,
                 6400.0,
                 &warm_history,
@@ -2773,7 +2753,7 @@ mod tests {
             "warm stateless module-fixture outlier should shard when opt-in is enabled"
         );
         assert_eq!(
-            compute_file_shard_count_with_opt(
+            compute_file_shard_count(
                 f_combined,
                 6400.0,
                 &warm_history,
@@ -2788,7 +2768,7 @@ mod tests {
             "warm stateful class (setup_class) + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
         );
         assert_eq!(
-            compute_file_shard_count_with_opt(
+            compute_file_shard_count(
                 f_cls_fx,
                 6400.0,
                 &warm_history,

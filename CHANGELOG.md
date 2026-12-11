@@ -71,6 +71,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [Package initializer lifetimes](https://github.com/dariuszpanas/pyrn/issues/334)
   · [Package fixture cache fix](https://github.com/dariuszpanas/pyrn/issues/340)
   · [Module fixture cache fix](https://github.com/dariuszpanas/pyrn/issues/348)
+- **Module fixture sharding** uses the effective environment of each run. Set or unset
+  `PYRN_SHARD_MODULE_FIXTURES` on a daemon client request without restarting the daemon.
+  [Daemon fixture sharding](https://github.com/dariuszpanas/pyrn/issues/391)
 - **Async test affinity** keeps shared async fixture lifetimes together when Python declarations
   use tabs, repeated whitespace, or explicit line continuations.
   [Async fixture issue](https://github.com/dariuszpanas/pyrn/issues/370)
