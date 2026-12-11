@@ -7227,7 +7227,16 @@ fn is_source_reader_name(name: &str) -> bool {
 }
 
 fn is_dis_line_reader(name: &str) -> bool {
-    matches!(name, "findlinestarts" | "get_instructions" | "Bytecode")
+    matches!(
+        name,
+        "findlinestarts"
+            | "get_instructions"
+            | "Bytecode"
+            | "dis"
+            | "disassemble"
+            | "disco"
+            | "distb"
+    )
 }
 
 impl ExtractCtx<'_> {

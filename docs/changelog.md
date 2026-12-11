@@ -46,9 +46,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - **External pytest collection hooks** retain observed checkout data dependencies across
   collection units on the same worker. [Collection inputs](https://github.com/dariuszpanas/pyrn/issues/358)
 - **Python source line readers** invalidate Verify results after comment-only dependency edits.
-  This covers code line tables and the line information from
-  `dis.findlinestarts`, `dis.get_instructions`, and `dis.Bytecode`.
-  [Line-table cache issue](https://github.com/dariuszpanas/pyrn/issues/377)
+  This covers code line tables, bytecode instruction metadata, and formatted disassembly.
+  [Line tables](https://github.com/dariuszpanas/pyrn/issues/377)
+  · [Formatted disassembly](https://github.com/dariuszpanas/pyrn/issues/379)
 - **Pytest fixture lifetimes** keep package setup and teardown across files, including at
   the checkout root. Computed parametrization scopes keep files on one worker. Reused
   pytest 9.1 workers refresh root fixture bindings and preserve active session fixtures.

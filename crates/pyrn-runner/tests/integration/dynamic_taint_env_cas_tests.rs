@@ -164,13 +164,21 @@ async fn source_line_readers_rerun_after_comment_only_dependency_edit() {
     let repo = tmp.path().join("repo");
     let dependency = repo.join("dependency.py");
     let original = "def line_source():\n    value = 1\n    return value\n";
-    write_text(&dependency, original);
-    write_text(&repo.join("reference.py"), original);
+    let traceback_source = r#"
+def capture_failure():
+    try:
+        raise ValueError('test')
+    except ValueError as error:
+        return error
+"#;
+    let baseline = format!("{original}{traceback_source}");
+    write_text(&dependency, &baseline);
+    write_text(&repo.join("reference.py"), &baseline);
     write_text(
         &repo.join("pyproject.toml"),
         "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
     );
-    for (file, imports, assertion) in [
+    let readers = [
         (
             "test_raw_line_table.py",
             "",
@@ -191,13 +199,40 @@ async fn source_line_readers_rerun_after_comment_only_dependency_edit() {
             "from dis import Bytecode\n",
             "positions(Bytecode(observed)) == positions(Bytecode(reference))",
         ),
-    ] {
+        (
+            "test_disassembly_output.py",
+            "import dis as bytecode\n",
+            "dump(bytecode.dis, observed) == dump(bytecode.dis, reference)",
+        ),
+        (
+            "test_disassemble_output.py",
+            "from dis import disassemble as output\n",
+            "dump(output, observed.__code__) == dump(output, reference.__code__)",
+        ),
+        (
+            "test_disco_output.py",
+            "import dis\n",
+            "dump(dis.disco, observed.__code__) == dump(dis.disco, reference.__code__)",
+        ),
+        (
+            "test_distb_output.py",
+            "from dis import distb\n\
+             from dependency import capture_failure as observed_failure\n\
+             from reference import capture_failure as reference_failure\n",
+            "dump(distb, observed_failure().__traceback__) == dump(distb, reference_failure().__traceback__)",
+        ),
+    ];
+    let expected_failures = readers.len();
+    for (file, imports, assertion) in readers {
         write_text(
             &repo.join("tests").join(file),
             &format!(
-                "{imports}from dependency import line_source as observed\n\
-                 from reference import line_source as reference\n\n\
+                "from io import StringIO\n\
+                 from dependency import line_source as observed\n\
+                 from reference import line_source as reference\n\
+                 {imports}\n\
                  def positions(instructions):\n    return [item.positions for item in instructions]\n\n\
+                 def dump(renderer, value):\n    output = StringIO()\n    renderer(value, file=output)\n    return output.getvalue()\n\n\
                  def test_reader():\n    assert {assertion}\n"
             ),
         );
@@ -230,16 +265,28 @@ async fn source_line_readers_rerun_after_comment_only_dependency_edit() {
     let run = || execute_unified_run_with_env(&opts, Some(&env));
     let cold = run().await.expect("cold run");
     assert!(cold.report.trace_symbols_verified);
-    assert_eq!(cold.report.passed, 5, "{:?}", cold.report.results);
-    let warm = run().await.expect("warm run");
-    assert_eq!(warm.report.tests_cached, 5, "{:?}", warm.report.results);
-
-    write_text(
-        &dependency,
-        "# Shift the source positions.\ndef line_source():\n    # Shift the relative offsets.\n    value = 1\n    return value\n",
+    assert_eq!(
+        cold.report.passed,
+        expected_failures + 1,
+        "{:?}",
+        cold.report.results
     );
+    let warm = run().await.expect("warm run");
+    assert_eq!(
+        warm.report.tests_cached,
+        expected_failures + 1,
+        "{:?}",
+        warm.report.results
+    );
+
+    let edited = "# Shift the source positions.\ndef line_source():\n    # Shift the relative offsets.\n    value = 1\n    return value\n";
+    write_text(&dependency, &format!("{edited}{traceback_source}"));
     let changed = run().await.expect("run after editing the observed source");
-    assert_eq!(changed.report.failed, 4, "{:?}", changed.report.results);
+    assert_eq!(
+        changed.report.failed, expected_failures,
+        "{:?}",
+        changed.report.results
+    );
     assert_eq!(
         changed.report.tests_cached, 1,
         "{:?}",
