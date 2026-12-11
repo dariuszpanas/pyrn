@@ -1558,6 +1558,45 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
     Ok((report, streamed_live))
 }
 
+pub(crate) fn discover_run_files(
+    cfg: &RunConfig,
+    pyrn_cfg: &PyrnConfig,
+    auth_base_cfg_dir: Option<&Path>,
+    merged_env: &BTreeMap<String, String>,
+    effective_python_exe: &str,
+) -> Result<(Vec<DiscoveredFile>, crate::discovery::ResolvedTargets)> {
+    let discovery_env = DiscoveryEnv {
+        addopts: crate::env_fp::env_get(merged_env, "PYTEST_ADDOPTS"),
+        plugins: crate::env_fp::env_get(merged_env, "PYTEST_PLUGINS"),
+        disable_plugin_autoload: crate::env_fp::env_get(
+            merged_env,
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+        )
+        .is_some_and(|value| !value.is_empty()),
+        pythonpath: crate::env_fp::env_get(merged_env, "PYTHONPATH"),
+        python_exe: Some(effective_python_exe),
+        env_map: Some(merged_env),
+    };
+    discover_test_files_with_config_root_and_cache(
+        &cfg.project_root,
+        auth_base_cfg_dir,
+        &cfg.targets,
+        cfg.markers.as_deref(),
+        pyrn_cfg,
+        &DiscoveryOptions {
+            config_file: cfg.config_file.as_deref(),
+            extra_pytest_args: &cfg.extra_pytest_args,
+            doctest_modules: false,
+        },
+        &DiscoveryEnvWithCache {
+            env: &discovery_env,
+            cache_dir: cfg.cache_dir.as_deref(),
+            disable_plugin_cache: false,
+            disable_shared_discovery_cache: false,
+        },
+    )
+}
+
 async fn execute_cold_run_inner(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
@@ -1589,36 +1628,13 @@ async fn execute_cold_run_inner(
     .map(|p| p.to_string_lossy().into_owned())
     .unwrap_or_else(|| cfg.python_exe.clone());
     let env_addopts = crate::env_fp::env_get(&merged_env, "PYTEST_ADDOPTS").map(str::to_owned);
-    let env_plugins = crate::env_fp::env_get(&merged_env, "PYTEST_PLUGINS").map(str::to_owned);
-    let disable_plugin_autoload =
-        crate::env_fp::env_get(&merged_env, "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
-            .is_some_and(|v| !v.is_empty());
     let env_pythonpath = crate::env_fp::env_get(&merged_env, "PYTHONPATH").map(str::to_owned);
-    let discovery_env = DiscoveryEnv {
-        addopts: env_addopts.as_deref(),
-        plugins: env_plugins.as_deref(),
-        disable_plugin_autoload,
-        pythonpath: env_pythonpath.as_deref(),
-        python_exe: Some(effective_python_exe.as_str()),
-        env_map: Some(&merged_env),
-    };
-    let (discovered_files, resolved_targets) = discover_test_files_with_config_root_and_cache(
-        &cfg.project_root,
-        auth_base_cfg_dir,
-        &cfg.targets,
-        cfg.markers.as_deref(),
+    let (discovered_files, resolved_targets) = discover_run_files(
+        cfg,
         &pyrn_cfg,
-        &DiscoveryOptions {
-            config_file: cfg.config_file.as_deref(),
-            extra_pytest_args: &cfg.extra_pytest_args,
-            doctest_modules: false,
-        },
-        &DiscoveryEnvWithCache {
-            env: &discovery_env,
-            cache_dir: cfg.cache_dir.as_deref(),
-            disable_plugin_cache: false,
-            disable_shared_discovery_cache: false,
-        },
+        auth_base_cfg_dir,
+        &merged_env,
+        &effective_python_exe,
     )?;
     let needs_sqlite_template = cfg.sqlite_template
         && (discovered_files

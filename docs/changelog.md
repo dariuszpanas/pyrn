@@ -22,7 +22,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - **Pytest fixture lifetimes** keep package setup and teardown across files, including at
   the checkout root. Computed parametrization scopes keep files on one worker. Reused
   pytest 9.1 workers refresh root fixture bindings and preserve active session fixtures.
+  A Verify cache miss reruns the selected package fixture group so shared teardown sees
+  all its consumers.
   [Package initializer lifetimes](https://github.com/dariuszpanas/pyrn/issues/334)
+  · [Package fixture cache fix](https://github.com/dariuszpanas/pyrn/issues/340)
 - **Worker affinity** keeps files with the same pytest `xdist_group` on one worker, including
   aliases imported from a shared module. It preserves parallel scheduling with the reviewed Devtools and
   Executing versions. [Worker groups](https://github.com/dariuszpanas/pyrn/issues/257)

@@ -1,20 +1,22 @@
-//! A pytest Package collector runs initializer hooks once for its selected descendants.
-//! Its outermost active initializer determines both worker affinity and CAS reuse.
+//! Package fixtures and initializer hooks can share setup and teardown across files.
+//! Keep their selected consumers together during impact selection and CAS reuse.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use pyrn_core::key::TestCacheKeyRecord;
 use pyrn_core::tree::{InMemoryTree, TreeSource};
 
-use crate::discovery::package_initializer_has_hooks;
+use crate::discovery::{DiscoveredFile, package_initializer_has_hooks};
+use crate::scheduler::fixture_affinity_groups;
+use crate::worker_groups::WorkerGroups;
 
 #[derive(Clone)]
 struct Lifecycle {
     root: String,
-    // Include the initializer source even when the dependency graph only keys its preamble.
-    initializers: Vec<blake3::Hash>,
+    // Include lifecycle sources even when the dependency graph only keys the preamble.
+    sources: Vec<blake3::Hash>,
     tracked: bool,
 }
 
@@ -43,6 +45,40 @@ impl PackageLifecycles {
 
     pub(crate) fn root(&self, file: &str) -> Option<&str> {
         self.by_file.get(file).map(|scope| scope.root.as_str())
+    }
+
+    pub(crate) fn add_fixture_groups(
+        &mut self,
+        project_root: &Path,
+        files: &[DiscoveredFile],
+        tree: &InMemoryTree,
+    ) {
+        let mut owner_inputs = HashMap::new();
+        for group in fixture_affinity_groups(files, &WorkerGroups::new()) {
+            let root = group
+                .iter()
+                .flat_map(|file| &file.package_fixture_roots)
+                .min()
+                .expect("package fixture group has an owner");
+            for file in &group {
+                let scope = self
+                    .by_file
+                    .entry(file.rel_path.clone())
+                    .or_insert_with(|| Lifecycle {
+                        root: root.clone(),
+                        sources: Vec::new(),
+                        tracked: true,
+                    });
+                scope.root.clone_from(root);
+                for owner in &file.package_fixture_roots {
+                    let (digest, tracked) = owner_inputs
+                        .entry(owner.as_str())
+                        .or_insert_with(|| fixture_owner_inputs(project_root, owner, tree));
+                    scope.sources.push(*digest);
+                    scope.tracked &= *tracked;
+                }
+            }
+        }
     }
 
     pub(crate) fn include_siblings(&self, files: &mut BTreeSet<String>) {
@@ -103,7 +139,7 @@ impl PackageLifecycles {
         }
         for (root, files) in files_by_root {
             let mut digest = blake3::Hasher::new();
-            digest.update(b"pyrn.package-initializer-cohort.v1\0");
+            digest.update(b"pyrn.package-lifecycle-group.v1\0");
             hash_field(&mut digest, root.as_bytes());
             let mut members = Vec::new();
             for (file, scope) in &files {
@@ -119,9 +155,9 @@ impl PackageLifecycles {
                     break;
                 }
                 hash_field(&mut digest, file.as_bytes());
-                digest.update(&(scope.initializers.len() as u64).to_le_bytes());
-                for initializer in &scope.initializers {
-                    hash_field(&mut digest, initializer.as_bytes());
+                digest.update(&(scope.sources.len() as u64).to_le_bytes());
+                for source in &scope.sources {
+                    hash_field(&mut digest, source.as_bytes());
                 }
                 digest.update(&(records.len() as u64).to_le_bytes());
                 for rec in records {
@@ -134,7 +170,7 @@ impl PackageLifecycles {
                 let digest = digest.finalize();
                 for rec in members.into_iter().flatten() {
                     let mut hasher = blake3::Hasher::new();
-                    hasher.update(b"pyrn.package-initializer-member.v1\0");
+                    hasher.update(b"pyrn.package-lifecycle-member.v1\0");
                     hasher.update(digest.as_bytes());
                     hash_field(&mut hasher, rec.nodeid.as_bytes());
                     keys.insert(rec.nodeid.clone(), hasher.finalize().to_hex().to_string());
@@ -178,14 +214,54 @@ fn enclosing_lifecycle(
     {
         let scope = scope.get_or_insert_with(|| Lifecycle {
             root: dir.to_owned(),
-            initializers: Vec::new(),
+            sources: Vec::new(),
             tracked: true,
         });
-        scope.initializers.push(blake3::hash(source));
+        scope.sources.push(blake3::hash(source));
         scope.tracked &= indexed.is_some();
     }
     cache.insert(dir.to_owned(), scope.clone());
     scope
+}
+
+pub(crate) fn may_have_package_fixtures<'a>(
+    project_root: &Path,
+    files: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let mut checked = HashSet::new();
+    files.into_iter().any(|file| {
+        Path::new(file).ancestors().skip(1).any(|directory| {
+            checked.insert(directory) && project_root.join(directory).join("__init__.py").is_file()
+        })
+    })
+}
+
+fn fixture_owner_inputs(
+    project_root: &Path,
+    owner: &str,
+    tree: &InMemoryTree,
+) -> (blake3::Hash, bool) {
+    let mut digest = blake3::Hasher::new();
+    let mut tracked = true;
+    hash_field(&mut digest, owner.as_bytes());
+    for name in ["__init__.py", "conftest.py"] {
+        let path = if owner.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{owner}/{name}")
+        };
+        hash_field(&mut digest, name.as_bytes());
+        if let Some(bytes) = tree.get(&path) {
+            hash_field(&mut digest, blake3::hash(bytes).as_bytes());
+        } else {
+            hash_field(&mut digest, b"");
+            // Package ownership requires an indexed initializer. A conftest may be absent.
+            tracked &= name == "conftest.py"
+                && fs::symlink_metadata(project_root.join(path))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        }
+    }
+    (digest.finalize(), tracked)
 }
 
 fn hash_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
