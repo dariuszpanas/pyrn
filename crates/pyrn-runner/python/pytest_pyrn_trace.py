@@ -581,6 +581,7 @@ class _CollectionCapture:
 _ACTIVE_TRACER: _PyrnTracer | None = None
 _AUDIT_HOOK_ATTEMPTED = False
 _AUDIT_HOOK_INSTALLED = False
+_UNVERIFIED_AUDIT_CALLBACK = False
 _AUDIT_HOOK_PROBE: object | None = None
 _AUDIT_HOOK_PROBE_EVENT = "pyrn.standalone_audit_hook_probe"
 _ENVIRON_HOOK_INSTALLED = False
@@ -860,10 +861,15 @@ def _install_audit_hook() -> None:
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    global _AUDIT_HOOK_INSTALLED
+    global _AUDIT_HOOK_INSTALLED, _UNVERIFIED_AUDIT_CALLBACK
     if event == _AUDIT_HOOK_PROBE_EVENT:
         if _AUDIT_HOOK_PROBE is not None and len(args) == 1 and args[0] is _AUDIT_HOOK_PROBE:
             _AUDIT_HOOK_INSTALLED = True
+        return
+    if event == "sys.addaudithook":
+        # A later callback can run Python code with monitoring suppressed.
+        # CPython sends this event before registration and may decline the hook.
+        _UNVERIFIED_AUDIT_CALLBACK = True
         return
     tracer = _ACTIVE_TRACER
     if tracer is None or not tracer.enable_audit or event not in _AUDIT_EVENTS:
@@ -1407,6 +1413,8 @@ class _PyrnTracer:
             cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
         if self.enable_audit and not _AUDIT_HOOK_INSTALLED:
             cap.taint_reasons.add("dynamic:audit_hook_unavailable")
+        if self.enable_audit and _UNVERIFIED_AUDIT_CALLBACK:
+            cap.taint_reasons.add("dynamic:unverified_audit_callback")
         if self.untraced_imports_occurred:
             cap.taint_reasons.add("dynamic:untraced_pre_import")
         exec_py = cap.executed_py_files
@@ -2011,6 +2019,11 @@ class _PyrnTracer:
             "taint_reasons",
         )
         records = [dict(r) for r in self.records]
+        if self.enable_audit and _UNVERIFIED_AUDIT_CALLBACK:
+            for record in records:
+                taints = set(record.get("taint_reasons", []))
+                taints.add("dynamic:unverified_audit_callback")
+                record["taint_reasons"] = sorted(taints)
         by_file: dict[str, list[int]] = {}
         for idx, rec in enumerate(records):
             fp = rec.get("file_path") or ""
@@ -2189,6 +2202,7 @@ def pytest_load_initial_conftests(
     )
     tracer.install(extra_plugins=early_config.pluginmanager.get_plugins())
     early_config.stash[_TRACER_KEY] = tracer
+    early_config.add_cleanup(lambda: _close_tracer(early_config))
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -2245,6 +2259,7 @@ def pytest_configure(config: pytest.Config) -> None:
     tracer.untraced_imports_occurred = True
     tracer.install(extra_plugins=config.pluginmanager.get_plugins())
     config.stash[_TRACER_KEY] = tracer
+    config.add_cleanup(lambda: _close_tracer(config))
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -2268,9 +2283,10 @@ def pytest_collection_modifyitems(
             tracer._collected_test_files.add(rel_file)
 
 
-def pytest_unconfigure(config: pytest.Config) -> None:
+def _close_tracer(config: pytest.Config) -> None:
     tracer = config.stash.get(_TRACER_KEY, None)
     if tracer is not None:
+        del config.stash[_TRACER_KEY]
         tracer.uninstall()
         tracer.flush()
 

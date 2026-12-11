@@ -1680,6 +1680,7 @@ async fn daemon_forwards_request_env_and_removals_to_coverage_reporting() {
                     speculative_custom_files: None,
                     explicit_init_paths: None,
                     reflect_symbol_lines: None,
+                    speculative_cache_hits: false,
                 }),
             })
             .await

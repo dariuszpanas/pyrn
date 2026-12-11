@@ -86,6 +86,203 @@ async fn stop_daemon(
 }
 
 #[tokio::test]
+async fn warm_daemon_audit_callback_registration_invalidates_prior_pass() {
+    run_daemon_audit_callback_registration(false).await;
+}
+
+#[tokio::test]
+async fn warm_daemon_idle_audit_callback_registration_invalidates_prior_pass() {
+    run_daemon_audit_callback_registration(true).await;
+}
+
+async fn run_daemon_audit_callback_registration(register_while_idle: bool) {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !std::process::Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check symbol tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    // The handshake happens outside the checkout so it cannot invalidate a result key.
+    let sync_dir = temp.path().join("audit-sync");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir(&sync_dir).unwrap();
+    fs::write(
+        repo.join("test_listener.py"),
+        r#"import sys
+
+def test_listener():
+    markers = []
+    sys.audit("example.run_audit_listener", markers)
+    assert markers == []
+"#,
+    )
+    .unwrap();
+    let registration = r#"import sys
+
+def listen(event, args):
+    if event == "example.run_audit_listener":
+        args[0].append(True)
+"#;
+    let register_test = if register_while_idle {
+        r#"
+from pathlib import Path
+import threading
+import time
+
+def register_on_signal():
+    sync_dir = Path(__file__).resolve().parent.parent / "audit-sync"
+    signal = sync_dir / "register"
+    deadline = time.monotonic() + 30
+    while not signal.is_file():
+        if time.monotonic() > deadline:
+            return
+        time.sleep(0.01)
+    sys.addaudithook(listen)
+    received = []
+    sys.audit("example.run_audit_listener", received)
+    if received == [True]:
+        (sync_dir / "registered").touch()
+
+def test_register():
+    threading.Thread(target=register_on_signal, daemon=True).start()
+"#
+    } else {
+        r#"
+
+def test_register():
+    sys.addaudithook(listen)
+"#
+    };
+    fs::write(
+        repo.join("test_registration.py"),
+        format!("{registration}{register_test}"),
+    )
+    .unwrap();
+
+    let (handle, _) = start_daemon_with_cfg(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Verify,
+        cache_dir: Some(cache.clone()),
+        config_file: None,
+        markers: None,
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    })
+    .await;
+    let opts = |target: &str| UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache.clone()),
+            targets: vec![target.to_owned()],
+            trace_granularity: "symbol".to_owned(),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        },
+        daemon: true,
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    let wait_for_clean_idle_worker = || async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if matches!(
+                    daemon_status(&repo, &python, SlotRole::Verify, Some(&cache)).await,
+                    Ok(DaemonResponse::Status {
+                        daemon_runtime_env_fp: Some(_),
+                        ..
+                    })
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("daemon finished resetting the clean worker");
+    };
+
+    let listener = "test_listener.py::test_listener";
+    let first = execute_unified_run(&opts(listener)).await.unwrap();
+    wait_for_clean_idle_worker().await;
+    let repeat = execute_unified_run(&opts(listener)).await.unwrap();
+    let registered = execute_unified_run(&opts("test_registration.py::test_register"))
+        .await
+        .unwrap();
+    if register_while_idle {
+        // Release the thread after both the unit and the post-run reset acknowledgment.
+        wait_for_clean_idle_worker().await;
+        fs::write(sync_dir.join("register"), b"").unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !sync_dir.join("registered").is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle worker registered and verified the audit callback");
+    }
+    let after = execute_unified_run(&opts(listener)).await;
+    stop_daemon(&repo, &cache, &python, SlotRole::Verify, handle).await;
+    let after = after.unwrap();
+
+    assert_eq!(first.report.mode, "warm-daemon");
+    assert_eq!(first.report.passed, 1, "{:?}", first.report.results);
+    assert_eq!(first.cache_seeded, 1);
+    assert!(first.report.trace_symbols_verified);
+    assert_eq!(repeat.report.mode, "warm-daemon+cas");
+    assert_eq!(repeat.report.tests_cached, 1, "{:?}", repeat.report.results);
+    assert_eq!(registered.report.mode, "warm-daemon");
+    assert_eq!(
+        registered.report.passed, 1,
+        "{:?}",
+        registered.report.results
+    );
+    assert_eq!(
+        after.report.mode, "warm-daemon",
+        "{:?}",
+        after.report.results
+    );
+    assert_eq!(after.report.tests_cached, 0);
+    let [outcome] = after.report.results.as_slice() else {
+        panic!("expected just the listener: {:?}", after.report.results);
+    };
+    assert_eq!(outcome.nodeid, listener);
+    assert_eq!(outcome.outcome, TestOutcome::Failed);
+    for (output, expect_opaque) in [(&registered, !register_while_idle), (&after, true)] {
+        assert_eq!(output.report.worker_restarts, 0);
+        if expect_opaque {
+            assert_eq!(output.cache_seeded, 0);
+        }
+        assert_eq!(output.report.traces.len(), 1);
+        assert_eq!(
+            output.report.traces[0]
+                .taint_reasons
+                .iter()
+                .any(|reason| reason == "dynamic:unverified_audit_callback"),
+            expect_opaque,
+            "{:?}",
+            output.report.traces
+        );
+    }
+}
+
+#[tokio::test]
 async fn daemon_status_config_and_extra_args_guard_cas_and_merge_client_args() {
     let Some(python) = test_python() else {
         return;
@@ -1051,6 +1248,7 @@ async fn reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_er
         tainted_dynamic_plugin: false,
         reflect_lines_loaded: false,
         boot_absent_assets: Some(Vec::new()),
+        unverified_audit_callback: Some(false),
     };
 
     let disc =

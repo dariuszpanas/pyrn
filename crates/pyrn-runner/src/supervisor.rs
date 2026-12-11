@@ -328,6 +328,8 @@ pub struct LiveWorker {
     pub reflect_lines_loaded: bool,
     /// Complete boot absence manifest, or `None` if the worker could not send it in `Hello`.
     pub boot_absent_assets: Option<Vec<String>>,
+    /// Callback audit visibility is unknown when an older worker omits its boot report.
+    pub unverified_audit_callback: Option<bool>,
 }
 
 struct AuthenticatedWorkerHello {
@@ -336,6 +338,7 @@ struct AuthenticatedWorkerHello {
     pid: u32,
     reflect_lines_loaded: bool,
     boot_absent_assets: Option<Vec<String>>,
+    unverified_audit_callback: Option<bool>,
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
 }
@@ -461,6 +464,7 @@ async fn authenticate_worker_hello(
         boot_ms,
         reflect_lines_loaded,
         boot_absent_assets,
+        unverified_audit_callback,
         ..
     }) = serde_json::from_str::<WorkerEvent>(line.trim_end())
     else {
@@ -475,6 +479,7 @@ async fn authenticate_worker_hello(
         pid,
         reflect_lines_loaded,
         boot_absent_assets,
+        unverified_audit_callback,
         reader,
         writer: write_half,
     })
@@ -524,6 +529,29 @@ impl LiveWorker {
         };
         let ev: WorkerEvent = serde_json::from_str(line.trim_end())
             .with_context(|| format!("decode worker event: {}", line.trim()))?;
+        if matches!(
+            ev,
+            WorkerEvent::UnitCollected {
+                unverified_audit_callback: true,
+                ..
+            } | WorkerEvent::UnitCollectError {
+                unverified_audit_callback: true,
+                ..
+            } | WorkerEvent::UnitDone {
+                unverified_audit_callback: true,
+                ..
+            } | WorkerEvent::Invalidated {
+                unverified_audit_callback: true,
+                ..
+            } | WorkerEvent::SessionClosed {
+                unverified_audit_callback: true
+            } | WorkerEvent::Pong {
+                unverified_audit_callback: Some(true),
+                ..
+            }
+        ) {
+            self.unverified_audit_callback = Some(true);
+        }
         Ok(Some(ev))
     }
 
@@ -534,18 +562,19 @@ impl LiveWorker {
     /// Send `Shutdown`, drain any remaining worker events (such as session-scoped fixture
     /// teardown `WorkerError` reports) until EOF, wait for clean exit, and return any errors.
     pub async fn graceful_shutdown_collect_errors(self) -> Vec<String> {
-        self.graceful_shutdown_inner(false).await
+        self.graceful_shutdown_inner(false).await.0
     }
 
     /// Like [`Self::graceful_shutdown_collect_errors`], handing off ephemeral sandbox directory
     /// deletion to a non-blocking background thread once the child process has exited.
-    pub(crate) async fn graceful_shutdown_collect_errors_async_cleanup(self) -> Vec<String> {
+    async fn graceful_shutdown_with_audit(self) -> (Vec<String>, bool) {
         self.graceful_shutdown_inner(true).await
     }
 
-    async fn graceful_shutdown_inner(mut self, async_sandbox_cleanup: bool) -> Vec<String> {
+    async fn graceful_shutdown_inner(mut self, async_sandbox_cleanup: bool) -> (Vec<String>, bool) {
         let mut errors = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut session_closed = false;
 
         if self.send_cmd(&WorkerCommand::Shutdown).await.is_ok() {
             while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -555,6 +584,9 @@ impl LiveWorker {
                 match tokio::time::timeout(remaining, self.read_event()).await {
                     Ok(Ok(Some(WorkerEvent::WorkerError { message }))) => {
                         errors.push(message);
+                    }
+                    Ok(Ok(Some(WorkerEvent::SessionClosed { .. }))) => {
+                        session_closed = true;
                     }
                     Ok(Ok(Some(_))) => {}
                     Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
@@ -607,7 +639,10 @@ impl LiveWorker {
                 let _ = std::fs::remove_dir_all(&dir);
             });
         }
-        errors
+        (
+            errors,
+            !session_closed || self.unverified_audit_callback != Some(false),
+        )
     }
 
     pub async fn hard_kill(&mut self) {
@@ -882,6 +917,7 @@ pub async fn spawn_worker_with_generation(
         tainted_dynamic_plugin: false,
         reflect_lines_loaded: hello.reflect_lines_loaded,
         boot_absent_assets: hello.boot_absent_assets,
+        unverified_audit_callback: hello.unverified_audit_callback,
     })
 }
 
@@ -1386,6 +1422,7 @@ pub async fn spawn_worker_pool(
             tainted_dynamic_plugin: false,
             reflect_lines_loaded: hello.reflect_lines_loaded,
             boot_absent_assets: hello.boot_absent_assets,
+            unverified_audit_callback: hello.unverified_audit_callback,
         });
     }
 
@@ -2165,14 +2202,15 @@ pub(crate) async fn finalize_worker_sessions(
             wid,
             raw_wid,
             lane,
-            tokio::spawn(async move { w.graceful_shutdown_collect_errors_async_cleanup().await }),
+            tokio::spawn(async move { w.graceful_shutdown_with_audit().await }),
         ));
     }
     let mut teardown_errors = Vec::new();
     for (wid, raw_wid, lane, h) in shut_handles {
-        let errs = h
+        let (errs, audit_opaque) = h
             .await
-            .unwrap_or_else(|err| vec![format!("session shutdown task failed: {err}")]);
+            .unwrap_or_else(|err| (vec![format!("session shutdown task failed: {err}")], true));
+        report.unverified_audit_callback |= cfg.trace && audit_opaque;
         for (idx, msg) in errs.into_iter().enumerate() {
             teardown_errors.push((wid.clone(), raw_wid.clone(), lane, idx, msg));
         }
@@ -2245,6 +2283,7 @@ struct PoolExecState {
     shared_empty_files: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     shared_zero_test_files: Arc<Mutex<BTreeSet<String>>>,
     shared_dynamic_plugin: Arc<AtomicBool>,
+    shared_audit_callback: Arc<AtomicBool>,
     shared_session_finalization: Arc<SessionFinalization>,
     shared_trace_backend: Arc<TraceBackendTracker>,
     shared_deselected: Arc<AtomicUsize>,
@@ -2339,6 +2378,7 @@ impl PoolExecState {
             shared_empty_files: Arc::new(Mutex::new(Vec::new())),
             shared_zero_test_files: Arc::new(Mutex::new(BTreeSet::new())),
             shared_dynamic_plugin: Arc::new(AtomicBool::new(false)),
+            shared_audit_callback: Arc::new(AtomicBool::new(false)),
             shared_session_finalization: Arc::default(),
             shared_trace_backend: Arc::new(TraceBackendTracker::new()),
             shared_deselected: Arc::new(AtomicUsize::new(0)),
@@ -2381,6 +2421,7 @@ impl PoolExecState {
         let empty_files_store = Arc::clone(&self.shared_empty_files);
         let zero_test_files_store = Arc::clone(&self.shared_zero_test_files);
         let dyn_plugin_flag = Arc::clone(&self.shared_dynamic_plugin);
+        let audit_callback_flag = Arc::clone(&self.shared_audit_callback);
         let session_finalization_flag = Arc::clone(&self.shared_session_finalization);
         let trace_backend_tracker = Arc::clone(&self.shared_trace_backend);
         let desel = Arc::clone(&self.shared_deselected);
@@ -2425,6 +2466,7 @@ impl PoolExecState {
                 empty_files_store,
                 zero_test_files_store,
                 dyn_plugin_flag,
+                audit_callback_flag,
                 session_finalization_flag,
                 trace_backend_tracker,
                 desel,
@@ -2735,8 +2777,11 @@ impl PoolExecState {
                                 };
                                 let prev_restarts = old_w.restarts;
                                 let next_gen = old_w.generation.saturating_add(1);
-                                let shut_errs =
-                                    old_w.graceful_shutdown_collect_errors_async_cleanup().await;
+                                let (shut_errs, audit_opaque) =
+                                    old_w.graceful_shutdown_with_audit().await;
+                                if cfg.trace && audit_opaque {
+                                    self.shared_audit_callback.store(true, Ordering::Release);
+                                }
                                 for (idx, msg) in shut_errs.into_iter().enumerate() {
                                     let nodeid = if idx == 0 {
                                         format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid_tag}>")
@@ -2868,6 +2913,11 @@ impl PoolExecState {
                                 )
                                 .await
                             };
+                            if w.unverified_audit_callback == Some(true)
+                                || (cfg.trace && w.unverified_audit_callback.is_none())
+                            {
+                                self.shared_audit_callback.store(true, Ordering::Release);
+                            }
                             if rerun.dynamic_plugin_registered {
                                 self.shared_dynamic_plugin.store(true, Ordering::Release);
                                 w.tainted_dynamic_plugin = true;
@@ -2900,6 +2950,9 @@ impl PoolExecState {
                             all_traces.extend(rerun.traces);
 
                             if rerun.worker_faulted {
+                                if cfg.trace {
+                                    self.shared_audit_callback.store(true, Ordering::Release);
+                                }
                                 if cfg.ndjson {
                                     emit_stream(&StreamEvent::WorkerFault {
                                         worker_id: w.worker_id.clone(),
@@ -3163,6 +3216,7 @@ impl PoolExecState {
             zero_test_files,
             empty_collection_cached: 0,
             dynamic_plugin_registered,
+            unverified_audit_callback: self.shared_audit_callback.load(Ordering::Acquire),
             trace_symbols_verified,
             trace_reflect_lines_verified,
             trace_getattr_ctx_verified,
@@ -3380,6 +3434,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         tainted_dynamic_plugin: false,
                         reflect_lines_loaded: hello.reflect_lines_loaded,
                         boot_absent_assets: hello.boot_absent_assets,
+                        unverified_audit_callback: hello.unverified_audit_callback,
                     };
                     handles.push(state.spawn_worker_task(
                         live,
@@ -3435,6 +3490,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     tainted_dynamic_plugin: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
+                    unverified_audit_callback: hello.unverified_audit_callback,
                 };
                 handles.push(state.spawn_worker_task(
                     live,
@@ -3496,6 +3552,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     tainted_dynamic_plugin: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
+                    unverified_audit_callback: hello.unverified_audit_callback,
                 };
                 handles.push(state.spawn_worker_task(
                     live,
@@ -3733,6 +3790,7 @@ async fn run_worker_loop(
     empty_files_store: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     zero_test_files_store: Arc<Mutex<BTreeSet<String>>>,
     dynamic_plugin_flag: Arc<AtomicBool>,
+    audit_callback_flag: Arc<AtomicBool>,
     session_finalization_flag: Arc<SessionFinalization>,
     trace_backend_tracker: Arc<TraceBackendTracker>,
     deselected_counter: Arc<AtomicUsize>,
@@ -3774,6 +3832,11 @@ async fn run_worker_loop(
     let mut worker_alive = true;
     let active_t0 = Instant::now();
     let mut did_work = false;
+    if worker.unverified_audit_callback == Some(true)
+        || (trace && worker.unverified_audit_callback.is_none())
+    {
+        audit_callback_flag.store(true, Ordering::Release);
+    }
     let mut sent_reflect_lines = is_initial_boot
         && boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
     let mut boot_guard = BootSlotGuard {
@@ -3867,6 +3930,8 @@ async fn run_worker_loop(
                     &maxfail_notify,
                     ndjson,
                     &ndjson_emitted,
+                    &audit_callback_flag,
+                    trace,
                 )
                 .await
                 else {
@@ -4002,6 +4067,9 @@ async fn run_worker_loop(
                 }
             };
 
+            if worker.unverified_audit_callback == Some(true) {
+                audit_callback_flag.store(true, Ordering::Release);
+            }
             match read_res {
                 Ok(Ok(Some(ev))) => match ev {
                     WorkerEvent::UnitCollected {
@@ -4230,6 +4298,10 @@ async fn run_worker_loop(
 
         if trace && unit_emitted_trace && !unit_finished {
             trace_backend_tracker.record(None);
+        }
+
+        if trace && (cancelled_by_sibling || fault_kind.is_some()) {
+            audit_callback_flag.store(true, Ordering::Release);
         }
 
         if cancelled_by_sibling {
@@ -4484,6 +4556,8 @@ async fn run_worker_loop(
                                 &maxfail_notify,
                                 ndjson,
                                 &ndjson_emitted,
+                                &audit_callback_flag,
+                                trace,
                             )
                             .await
                             else {
@@ -4524,6 +4598,11 @@ async fn run_worker_loop(
                             explicit_init_paths.as_deref().map(Vec::as_slice),
                         )
                         .await;
+                        if worker.unverified_audit_callback == Some(true)
+                            || (trace && worker.unverified_audit_callback.is_none())
+                        {
+                            audit_callback_flag.store(true, Ordering::Release);
+                        }
                         if rerun.dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
                             worker.tainted_dynamic_plugin = true;
@@ -4563,6 +4642,9 @@ async fn run_worker_loop(
                         }
 
                         if rerun.worker_faulted {
+                            if trace {
+                                audit_callback_flag.store(true, Ordering::Release);
+                            }
                             if ndjson {
                                 emit_stream(&StreamEvent::WorkerFault {
                                     worker_id: worker.worker_id.clone(),
@@ -4682,6 +4764,8 @@ async fn recycle_slot_worker(
     maxfail_notify: &Arc<Notify>,
     ndjson: bool,
     ndjson_emitted: &Arc<Mutex<HashSet<String>>>,
+    audit_callback_flag: &AtomicBool,
+    trace: bool,
 ) -> Option<LiveWorker> {
     let slot = worker.slot_index;
     let lane = worker.lane;
@@ -4693,9 +4777,10 @@ async fn recycle_slot_worker(
     };
     let prev_restarts = worker.restarts;
     let next_gen = worker.generation.saturating_add(1);
-    let shut_errs = worker
-        .graceful_shutdown_collect_errors_async_cleanup()
-        .await;
+    let (shut_errs, audit_opaque) = worker.graceful_shutdown_with_audit().await;
+    if trace && audit_opaque {
+        audit_callback_flag.store(true, Ordering::Release);
+    }
     if !shut_errs.is_empty() {
         let mut guard = results.lock().await;
         for (idx, msg) in shut_errs.into_iter().enumerate() {
@@ -5198,6 +5283,7 @@ pub fn empty_report(
         zero_test_files: Vec::new(),
         empty_collection_cached: 0,
         dynamic_plugin_registered: false,
+        unverified_audit_callback: false,
         trace_symbols_verified: false,
         trace_reflect_lines_verified: false,
         trace_getattr_ctx_verified: false,

@@ -81,6 +81,11 @@ selected tests execute without result reuse.
     If a startup hook prevents registration, the worker still runs the tests and
     reports the missing audit evidence. [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)
 
+    Python can run audit callbacks with tracing suspended. If a worker observes another
+    registration, Verify runs any tests it initially skipped and keeps the run's results
+    uncached. The daemon checks live workers before accepting cached results.
+    [Audit callback dependencies](https://github.com/dariuszpanas/pyrn/issues/387)
+
 Use [tainted markers or fixtures](configuration.md) for tests that depend on live external services
 or other untracked state. The [benchmark guide](benchmarks.md)
 reports costs and hit counts on five public suites.

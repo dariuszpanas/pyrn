@@ -58,6 +58,8 @@ pub struct DaemonRunOverrides {
     pub explicit_init_paths: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflect_symbol_lines: Option<BTreeMap<String, Vec<(u32, u32)>>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub speculative_cache_hits: bool,
 }
 
 /// Optional per-run coverage filter overrides serialized flat onto wire commands.
@@ -169,12 +171,18 @@ pub enum WorkerEvent {
         reflect_lines_loaded: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         boot_absent_assets: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unverified_audit_callback: Option<bool>,
     },
     Pong {
         worker_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unverified_audit_callback: Option<bool>,
     },
     Invalidated {
         worker_id: String,
+        #[serde(default)]
+        unverified_audit_callback: bool,
     },
     UnitCollected {
         unit_id: String,
@@ -187,6 +195,8 @@ pub enum WorkerEvent {
         zero_test_files: Vec<String>,
         #[serde(default)]
         dynamic_plugin_registered: bool,
+        #[serde(default)]
+        unverified_audit_callback: bool,
     },
     UnitCollectError {
         unit_id: String,
@@ -194,6 +204,8 @@ pub enum WorkerEvent {
         error: String,
         #[serde(default)]
         dynamic_plugin_registered: bool,
+        #[serde(default)]
+        unverified_audit_callback: bool,
     },
     TestStart {
         unit_id: String,
@@ -221,6 +233,11 @@ pub enum WorkerEvent {
         dynamic_plugin_registered: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace_backend: Option<String>,
+        #[serde(default)]
+        unverified_audit_callback: bool,
+    },
+    SessionClosed {
+        unverified_audit_callback: bool,
     },
     WorkerError {
         message: String,
@@ -434,6 +451,9 @@ pub struct RunReport {
     /// True when any worker observed a dynamic non-conftest plugin registration during collection.
     #[serde(default)]
     pub dynamic_plugin_registered: bool,
+    /// True when any attempted worker could execute an unobserved audit callback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified_audit_callback: bool,
     /// True when every traced unit in this run reported a verified `+symbols` backend.
     #[serde(default)]
     pub trace_symbols_verified: bool,
@@ -464,6 +484,9 @@ pub struct RunReport {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Status {
+        auth_token: String,
+    },
+    AuditStatus {
         auth_token: String,
     },
     Stop {

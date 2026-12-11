@@ -353,6 +353,7 @@ pub async fn execute_unified_run_with_env(
     // Resolve inherited daemon defaults (`-m`, `-c`, `-- <extra_pytest_args>`, and active
     // `daemon_runtime_env_fp`) before discovery and every CAS lookup. Older daemons cannot
     // attest to this contract, so they remain executable without CAS.
+    let mut daemon_default_contract = None;
     let (daemon_marker_contract, daemon_startup_contract, daemon_status_rt_fp) = if use_daemon
         && (opts.cache || opts.tia)
     {
@@ -369,6 +370,7 @@ pub async fn execute_unified_run_with_env(
                 daemon_runtime_env_fp,
                 ..
             }) => {
+                daemon_default_contract = Some(defaults.clone());
                 let defaults = *defaults;
                 let client_has_cfg = orig_client_config_file.is_some();
                 run_cfg.markers = run_cfg.markers.or(defaults.markers);
@@ -1474,14 +1476,31 @@ pub async fn execute_unified_run_with_env(
     let mut empty_cached_count = empty_cached_by_file.len();
     let mut empty_cached_deselected: usize = empty_cached_by_file.values().sum();
 
-    // Never short-circuit `DaemonRequest::Run` before contacting the daemon when the daemon's
-    // advertised `daemon_runtime_env_fp` does not match the client's computed runtime fingerprint
-    // (for example, first run after environment/flag change or mismatched daemon runtime).
-    if files_to_run.is_empty()
-        && use_daemon
-        && !selected_files.is_empty()
+    // All-hit requests have no Run reply to attest the daemon's current workers.
+    let all_cached_daemon = use_daemon && files_to_run.is_empty() && !selected_files.is_empty();
+    let daemon_cache_receipt = if all_cached_daemon && (cached_count > 0 || empty_cached_count > 0)
+    {
+        match daemon::daemon_audit_status(
+            &project_root,
+            &run_cfg.python_exe,
+            run_cfg.role,
+            run_cfg.cache_dir.as_deref(),
+        )
+        .await
+        {
+            Ok(DaemonResponse::Status {
+                daemon_runtime_env_fp,
+                startup_contract,
+                ..
+            }) if startup_contract == daemon_default_contract => daemon_runtime_env_fp,
+            _ => None,
+        }
+    } else {
+        daemon_status_rt_fp.clone()
+    };
+    if all_cached_daemon
         && runtime_fp_opt.as_ref().is_none_or(|(_, client_rt_fp)| {
-            daemon_status_rt_fp.as_deref() != Some(client_rt_fp.as_str())
+            daemon_cache_receipt.as_deref() != Some(client_rt_fp.as_str())
         })
     {
         files_to_run = selected_files.iter().cloned().collect();
@@ -1525,7 +1544,7 @@ pub async fn execute_unified_run_with_env(
         if use_daemon {
             rep.daemon_marker_selection = daemon_marker_contract.clone();
             rep.daemon_startup_contract = daemon_startup_contract.clone();
-            rep.daemon_runtime_env_fp = daemon_status_rt_fp.clone();
+            rep.daemon_runtime_env_fp = daemon_cache_receipt;
         }
         rep.results = cached_records;
         rep.results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
@@ -1636,7 +1655,12 @@ pub async fn execute_unified_run_with_env(
         let auth_base_dir_arg = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
         let exclude_arg = (!exclude_by_file.is_empty()).then_some(&exclude_by_file);
         let mut rep = if use_daemon {
-            let r = execute_via_daemon_with_exclusions(&exec_cfg, exclude_arg).await?;
+            let r = daemon::execute_via_daemon_with_cache_hits(
+                &exec_cfg,
+                exclude_arg,
+                cached_count > 0 || empty_cached_count > 0,
+            )
+            .await?;
             verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
             verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
             if !exec_cfg.trace {
@@ -1671,6 +1695,7 @@ pub async fn execute_unified_run_with_env(
                 rep.daemon_runtime_env_fp.as_deref() != Some(client_rt_fp.as_str())
             });
         if (rep.dynamic_plugin_registered
+            || rep.unverified_audit_callback
             || rep.session_finalization_required == Some(true)
             || daemon_rt_fp_mismatch)
             && (cached_count > 0 || empty_cached_count > 0)
@@ -1739,6 +1764,17 @@ pub async fn execute_unified_run_with_env(
             rep
         }
     };
+
+    // Registration can be discovered after some test or empty-collection results arrived.
+    // Preserve the run-wide gap in exported traces as well as the cache decisions.
+    if report.unverified_audit_callback {
+        for trace in &mut report.traces {
+            let reason = "dynamic:unverified_audit_callback";
+            if !trace.taint_reasons.iter().any(|taint| taint == reason) {
+                trace.taint_reasons.push(reason.to_owned());
+            }
+        }
+    }
 
     // Keys and exclusions use the tree captured before pytest starts. An edit can make a
     // genuine pass witness a different input, or make an exclusion skip a now-failing test.
@@ -1954,6 +1990,7 @@ pub async fn execute_unified_run_with_env(
     ) && inputs_unchanged
         && daemon_env_matches
         && !sysmon_unavailable_in_worker
+        && !report.unverified_audit_callback
         && !has_session_teardown_error
         && report.session_finalization_required == Some(false)
         && !report.dynamic_plugin_registered
@@ -2319,6 +2356,7 @@ pub async fn execute_unified_run_with_env(
     ) && inputs_unchanged
         && !use_daemon
         && !sysmon_unavailable_in_worker
+        && !report.unverified_audit_callback
         && !run_cfg.collect_only
         && !run_cfg.last_failed
         && !maxfail_aborted
@@ -3465,6 +3503,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.reflection-callback-guards.v2");
     // Older workers may have claimed audit evidence when CPython declined registration.
     write_lp(&mut h, b"pyrn.audit-hook-confirmation.v1");
+    // Older rows can miss Python dependencies reached inside additional audit callbacks.
+    write_lp(&mut h, b"pyrn.audit-callback-capture.v1");
     write_lp(&mut h, interp_fp.fingerprint.as_bytes());
     match config_file_hash.as_deref() {
         Some(ch) => {
@@ -5960,6 +6000,8 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         zero_test_files: pass2.zero_test_files,
         empty_collection_cached: 0,
         dynamic_plugin_registered: true,
+        unverified_audit_callback: pass1.unverified_audit_callback
+            || pass2.unverified_audit_callback,
         trace_symbols_verified,
         trace_reflect_lines_verified,
         trace_getattr_ctx_verified,

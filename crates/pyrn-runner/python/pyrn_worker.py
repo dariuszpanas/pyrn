@@ -798,6 +798,7 @@ _COLLECTION_ASSET_OBSERVER: _WorkerTracer | None = None
 _EARLY_PYTEST_ASSET_OBSERVER: _EarlyPytestAssets | None = None
 _AUDIT_HOOK_ATTEMPTED = False
 _AUDIT_HOOK_INSTALLED = False
+_UNVERIFIED_AUDIT_CALLBACK = False
 _AUDIT_HOOK_PROBE: object | None = None
 _AUDIT_HOOK_PROBE_EVENT = "pyrn.worker.audit_probe"
 _ENVIRON_HOOK_INSTALLED = False
@@ -1204,12 +1205,17 @@ def _capture_early_pytest_assets(observer: _EarlyPytestAssets | None) -> Any:
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    global _AUDIT_HOOK_INSTALLED, _SIGNATURE_MONITOR_EPOCH
+    global _AUDIT_HOOK_INSTALLED, _UNVERIFIED_AUDIT_CALLBACK, _SIGNATURE_MONITOR_EPOCH
     if (
         event == _AUDIT_HOOK_PROBE_EVENT and _AUDIT_HOOK_PROBE is not None
         and len(args) == 1 and args[0] is _AUDIT_HOOK_PROBE
     ):
         _AUDIT_HOOK_INSTALLED = True
+        return
+    if event == "sys.addaudithook":
+        # A later callback can run Python code with monitoring suppressed.
+        # CPython sends this event before registration and may decline the hook.
+        _UNVERIFIED_AUDIT_CALLBACK = True
         return
     if event in ("sys.monitoring.register_callback", "sys.setprofile", "sys.settrace"):
         _SIGNATURE_MONITOR_EPOCH += 1
@@ -5008,6 +5014,8 @@ class _WorkerTracer:
             cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
         if not _AUDIT_HOOK_INSTALLED:
             cap.taint_reasons.add("dynamic:audit_hook_unavailable")
+        if _UNVERIFIED_AUDIT_CALLBACK:
+            cap.taint_reasons.add("dynamic:unverified_audit_callback")
         if self.untraced_imports_occurred:
             cap.taint_reasons.add("dynamic:daemon_untraced_imports")
         cap.boot_absent_assets.update(self._boot_absent_assets)
@@ -11625,6 +11633,7 @@ def main() -> int:
         "lane": lane,
         "boot_ms": boot_ms,
         "reflect_lines_loaded": boot_reflect_lines_loaded,
+        "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK if _AUDIT_HOOK_INSTALLED else None,
     }
     # Leave room for the rest of Hello under the supervisor's 64 KiB limit.
     # Omitting the field tells the daemon to recycle this worker before reuse.
@@ -11644,7 +11653,11 @@ def main() -> int:
                 break
             cmd = msg.get("cmd")
             if cmd == "ping":
-                chan.send({"event": "pong", "worker_id": worker_id})
+                chan.send({
+                    "event": "pong",
+                    "worker_id": worker_id,
+                    "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK if _AUDIT_HOOK_INSTALLED else None,
+                })
                 continue
             if cmd == "shutdown":
                 break
@@ -11693,7 +11706,11 @@ def main() -> int:
                 worker_had_failures = False
                 worker_had_collect_errors = False
                 finalize_cov_on_shutdown = False
-                chan.send({"event": "invalidated", "worker_id": worker_id})
+                chan.send({
+                    "event": "invalidated",
+                    "worker_id": worker_id,
+                    "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
+                })
                 continue
             if cmd != "run_unit":
                 chan.send({"event": "worker_error", "message": f"unknown cmd: {cmd}"})
@@ -11752,6 +11769,7 @@ def main() -> int:
                 chan.send(
                     {
                         "event": "unit_collected",
+                        "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
                         "unit_id": unit_id,
                         "nodeids": [],
                         "deselected": 0,
@@ -11761,6 +11779,7 @@ def main() -> int:
                 chan.send(
                     {
                         "event": "unit_done",
+                        "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
                         "unit_id": unit_id,
                         "db_setup_ms": 0.0,
                         "db_template_hit": False,
@@ -12045,6 +12064,7 @@ def main() -> int:
                     err_text = collect_error or "\n".join(worker_plugin.collection_errors)
                 err_payload: dict[str, Any] = {
                     "event": "unit_collect_error",
+                    "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
                     "unit_id": unit_id,
                     "collect_ms": collect_ms,
                     "error": err_text,
@@ -12153,6 +12173,7 @@ def main() -> int:
             if (
                 explicit_nodeids is None
                 and _AUDIT_HOOK_INSTALLED
+                and not _UNVERIFIED_AUDIT_CALLBACK
                 and shard_index == 0
                 and hashseed_ok
                 and inipath_ok
@@ -12247,6 +12268,7 @@ def main() -> int:
 
             unit_collected_payload: dict[str, Any] = {
                 "event": "unit_collected",
+                "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
                 "unit_id": unit_id,
                 "nodeids": [it.nodeid for it in items],
                 "deselected": reported_deselected,
@@ -12281,6 +12303,7 @@ def main() -> int:
                 worker_plugin._collectors_by_nodeid.clear()
                 done_co_payload: dict[str, Any] = {
                     "event": "unit_done",
+                    "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
                     "unit_id": unit_id,
                     "db_setup_ms": 0.0,
                     "db_template_hit": False,
@@ -12479,6 +12502,7 @@ def main() -> int:
             hits_delta = max(0, int(db_stats["db_template_hits"]) - hits_before)
             done_payload: dict[str, Any] = {
                 "event": "unit_done",
+                "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
                 "unit_id": unit_id,
                 "db_setup_ms": db_delta_ms,
                 "db_template_hit": hits_delta > 0,
@@ -12575,6 +12599,11 @@ def main() -> int:
         if recycle_reason is not None:
             with contextlib.suppress(Exception):
                 chan.send({"event": "worker_error", "message": recycle_reason})
+        with contextlib.suppress(OSError):
+            chan.send({
+                "event": "session_closed",
+                "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
+            })
         chan.close()
 
     return exit_code
