@@ -682,128 +682,95 @@ impl AffinityWorkQueue {
             }
         }
 
-        // Keep package-fixture lifetimes and explicit pytest worker groups in the
-        // same unsharded unit. Files that connect two components join them.
-        let needs_grouping = |f: &DiscoveredFile| {
-            !f.package_fixture_roots.is_empty() || worker_groups.contains_key(&f.rel_path)
-        };
-        let grouped_indices: Vec<usize> = files
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, f)| needs_grouping(f).then_some(idx))
-            .collect();
-        if !grouped_indices.is_empty() {
-            let mut parent: Vec<usize> = (0..grouped_indices.len()).collect();
-            let mut first_by_root: HashMap<&str, usize> = HashMap::new();
-            let mut first_by_group: HashMap<&str, usize> = HashMap::new();
-            for (pos, &file_idx) in grouped_indices.iter().enumerate() {
-                let file = &files[file_idx];
-                for root in &file.package_fixture_roots {
-                    let first = *first_by_root.entry(root.as_str()).or_insert(pos);
-                    dsu_union(&mut parent, pos, first);
-                }
-                if let Some(groups) = worker_groups.get(&file.rel_path) {
-                    for group in groups {
-                        let first = *first_by_group.entry(group.as_str()).or_insert(pos);
-                        dsu_union(&mut parent, pos, first);
-                    }
-                }
-            }
-            let mut components: BTreeMap<usize, Vec<&DiscoveredFile>> = BTreeMap::new();
-            for (pos, &file_idx) in grouped_indices.iter().enumerate() {
-                let rep = dsu_find(&mut parent, pos);
-                components.entry(rep).or_default().push(&files[file_idx]);
-            }
-            for mut group in components.into_values() {
-                if group.len() >= 2 {
-                    package_grouped_files += group
-                        .iter()
-                        .filter(|f| !f.package_fixture_roots.is_empty())
-                        .count();
-                    for f in &group {
-                        let unique_roots: BTreeSet<&str> =
-                            f.package_fixture_roots.iter().map(String::as_str).collect();
-                        for root in unique_roots {
-                            let label = if root.is_empty() { "." } else { root };
-                            *package_root_counts.entry(label.to_owned()).or_insert(0) += 1;
-                        }
-                    }
-                }
-                let mut priority_prefixes = BTreeSet::new();
-                let mut group_priority = false;
+        for mut group in fixture_affinity_groups(files, worker_groups) {
+            if group.len() >= 2 {
+                package_grouped_files += group
+                    .iter()
+                    .filter(|f| !f.package_fixture_roots.is_empty())
+                    .count();
                 for f in &group {
-                    if priority_files.is_some_and(|pf| pf.contains(&f.rel_path)) {
-                        group_priority = true;
-                        insert_path_prefixes(&f.rel_path, &mut priority_prefixes);
+                    let unique_roots: BTreeSet<&str> =
+                        f.package_fixture_roots.iter().map(String::as_str).collect();
+                    for root in unique_roots {
+                        let label = if root.is_empty() { "." } else { root };
+                        *package_root_counts.entry(label.to_owned()).or_insert(0) += 1;
                     }
                 }
-                group.sort_by(|a, b| {
-                    package_tree_sort_key(&a.rel_path, &priority_prefixes)
-                        .cmp(&package_tree_sort_key(&b.rel_path, &priority_prefixes))
-                });
+            }
+            let mut priority_prefixes = BTreeSet::new();
+            let mut group_priority = false;
+            for f in &group {
+                if priority_files.is_some_and(|pf| pf.contains(&f.rel_path)) {
+                    group_priority = true;
+                    insert_path_prefixes(&f.rel_path, &mut priority_prefixes);
+                }
+            }
+            group.sort_by(|a, b| {
+                package_tree_sort_key(&a.rel_path, &priority_prefixes)
+                    .cmp(&package_tree_sort_key(&b.rel_path, &priority_prefixes))
+            });
 
-                let mut lane = ResourceLane::Hermetic;
-                let mut est_ms = 0.0f64;
-                let mut paths = Vec::with_capacity(group.len());
-                let any_explicit = group.iter().any(|f| {
-                    nodeid_filters_by_file
+            let mut lane = ResourceLane::Hermetic;
+            let mut est_ms = 0.0f64;
+            let mut paths = Vec::with_capacity(group.len());
+            let any_explicit = group.iter().any(|f| {
+                nodeid_filters_by_file
+                    .get(&f.rel_path)
+                    .is_some_and(|v| !v.is_empty())
+            });
+            let mut combined_explicit = Vec::new();
+            let mut combined_exclude = Vec::new();
+            let mut group_speculative = Vec::new();
+            for f in &group {
+                lane = strictest_lane(lane, f.lane);
+                est_ms += estimate_file_ms(f, history);
+                paths.push(f.rel_path.clone());
+                if f.speculative_custom_file {
+                    group_speculative.push(f.rel_path.clone());
+                }
+                if any_explicit {
+                    if let Some(nids) = nodeid_filters_by_file
                         .get(&f.rel_path)
-                        .is_some_and(|v| !v.is_empty())
-                });
-                let mut combined_explicit = Vec::new();
-                let mut combined_exclude = Vec::new();
-                let mut group_speculative = Vec::new();
-                for f in &group {
-                    lane = strictest_lane(lane, f.lane);
-                    est_ms += estimate_file_ms(f, history);
-                    paths.push(f.rel_path.clone());
-                    if f.speculative_custom_file {
-                        group_speculative.push(f.rel_path.clone());
-                    }
-                    if any_explicit {
-                        if let Some(nids) = nodeid_filters_by_file
-                            .get(&f.rel_path)
-                            .filter(|v| !v.is_empty())
-                        {
-                            combined_explicit.extend(nids.iter().cloned());
-                        } else {
-                            // Whole sibling file selected alongside explicit nodeid(s) in
-                            // another file of the same package: file-path selector keeps all
-                            // items from this file via `wanted_prefixes` (`"<file>::"`).
-                            combined_explicit.push(f.rel_path.clone());
-                        }
-                    }
-                    if let Some(ex) = exclude_nodeids_by_file
-                        .and_then(|m| m.get(&f.rel_path))
                         .filter(|v| !v.is_empty())
                     {
-                        combined_exclude.extend(ex.iter().cloned());
+                        combined_explicit.extend(nids.iter().cloned());
+                    } else {
+                        // Whole sibling file selected alongside explicit nodeid(s) in
+                        // another file of the same package: file-path selector keeps all
+                        // items from this file via `wanted_prefixes` (`"<file>::"`).
+                        combined_explicit.push(f.rel_path.clone());
                     }
                 }
-                let unit = WorkUnit {
-                    unit_id: format!("u{next_id:04}"),
-                    lane,
-                    paths,
-                    shard_index: 0,
-                    shard_total: 1,
-                    explicit_nodeids: (!combined_explicit.is_empty()).then_some(combined_explicit),
-                    exclude_nodeids: (!combined_exclude.is_empty()).then_some(combined_exclude),
-                    estimated_ms: est_ms,
-                    retry_attempt: 0,
-                    priority: group_priority,
-                    speculative_custom_paths: group_speculative,
-                };
-                next_id += 1;
-                match lane {
-                    ResourceLane::Hermetic => package_hermetic_units.push(unit),
-                    ResourceLane::SqliteDjango => package_sqlite_units.push(unit),
-                    ResourceLane::SerialExternal => package_serial_units.push(unit),
+                if let Some(ex) = exclude_nodeids_by_file
+                    .and_then(|m| m.get(&f.rel_path))
+                    .filter(|v| !v.is_empty())
+                {
+                    combined_exclude.extend(ex.iter().cloned());
                 }
+            }
+            let unit = WorkUnit {
+                unit_id: format!("u{next_id:04}"),
+                lane,
+                paths,
+                shard_index: 0,
+                shard_total: 1,
+                explicit_nodeids: (!combined_explicit.is_empty()).then_some(combined_explicit),
+                exclude_nodeids: (!combined_exclude.is_empty()).then_some(combined_exclude),
+                estimated_ms: est_ms,
+                retry_attempt: 0,
+                priority: group_priority,
+                speculative_custom_paths: group_speculative,
+            };
+            next_id += 1;
+            match lane {
+                ResourceLane::Hermetic => package_hermetic_units.push(unit),
+                ResourceLane::SqliteDjango => package_sqlite_units.push(unit),
+                ResourceLane::SerialExternal => package_serial_units.push(unit),
             }
         }
 
         for f in files {
-            if needs_grouping(f) {
+            if needs_fixture_affinity(f, worker_groups) {
                 continue;
             }
             let explicit = nodeid_filters_by_file
@@ -1715,6 +1682,42 @@ pub fn recommend_worker_count(
     };
     let _ = max_file_tests;
     ideal.clamp(floor, cap)
+}
+
+/// Join files sharing a package-fixture lifetime or an explicit worker group.
+pub(crate) fn fixture_affinity_groups<'a>(
+    files: &'a [DiscoveredFile],
+    worker_groups: &WorkerGroups,
+) -> Vec<Vec<&'a DiscoveredFile>> {
+    let grouped_files: Vec<_> = files
+        .iter()
+        .filter(|f| needs_fixture_affinity(f, worker_groups))
+        .collect();
+    let mut parent: Vec<usize> = (0..grouped_files.len()).collect();
+    let mut first_by_root = HashMap::new();
+    let mut first_by_group = HashMap::new();
+    for (pos, file) in grouped_files.iter().enumerate() {
+        for root in &file.package_fixture_roots {
+            let first = *first_by_root.entry(root.as_str()).or_insert(pos);
+            dsu_union(&mut parent, pos, first);
+        }
+        if let Some(groups) = worker_groups.get(&file.rel_path) {
+            for group in groups {
+                let first = *first_by_group.entry(group.as_str()).or_insert(pos);
+                dsu_union(&mut parent, pos, first);
+            }
+        }
+    }
+    let mut components: BTreeMap<usize, Vec<&DiscoveredFile>> = BTreeMap::new();
+    for (pos, file) in grouped_files.into_iter().enumerate() {
+        let rep = dsu_find(&mut parent, pos);
+        components.entry(rep).or_default().push(file);
+    }
+    components.into_values().collect()
+}
+
+fn needs_fixture_affinity(file: &DiscoveredFile, worker_groups: &WorkerGroups) -> bool {
+    !file.package_fixture_roots.is_empty() || worker_groups.contains_key(&file.rel_path)
 }
 
 fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {

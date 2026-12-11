@@ -740,6 +740,96 @@ def test_package():
 }
 
 #[test]
+fn package_fixture_teardown_sees_all_consumers_after_a_dependency_edit() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let package = repo.path().join("managed");
+    fs::create_dir_all(package.join("nested")).unwrap();
+    fs::write(package.join("__init__.py"), "").unwrap();
+    fs::write(package.join("nested/__init__.py"), "").unwrap();
+    fs::write(
+        package.join("conftest.py"),
+        r#"
+import pytest
+
+@pytest.fixture(scope="package")
+def shared_state():
+    seen = []
+    yield seen
+    assert not ("edited" in seen and "b" in seen), f"package fixture checked {seen!r}"
+"#,
+    )
+    .unwrap();
+    let dependency = package.join("seed.py");
+    fs::write(&dependency, "VALUE = 'original'\n").unwrap();
+    fs::write(
+        package.join("test_a.py"),
+        r#"
+def test_a(shared_state):
+    from .seed import VALUE
+
+    shared_state.append(VALUE)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        package.join("nested/test_b.py"),
+        "def test_b(shared_state):\n    shared_state.append('b')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        run_scoped_fixture_suite_with_args(&python, repo.path(), state.path(), "4", "0", args)
+    };
+    let (exit, cold) = run(&[]);
+    assert_eq!(exit, Some(0), "{cold}");
+    assert_eq!(cold["passed"], 3, "{cold}");
+    assert_eq!(cold["schedule_diagnostics"]["package_grouped_files"], 2);
+    let (exit, warm) = run(&[]);
+    assert_eq!(exit, Some(0), "{warm}");
+    assert_eq!(warm["tests_cached"], 3, "{warm}");
+
+    fs::write(&dependency, "VALUE = 'edited'\n").unwrap();
+    let (exit, edited) = run(&[]);
+    assert_eq!(exit, Some(1), "{edited}");
+    assert_eq!(edited["errors"], 1, "{edited}");
+    assert_eq!(edited["tests_cached"], 1, "{edited}");
+    let rows = edited["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{edited}");
+    assert!(rows.iter().any(|row| {
+        row["nodeid"] == "test_independent.py::test_independent" && row["outcome"] == "cached"
+    }));
+    assert!(
+        rows.iter().any(|row| {
+            row["nodeid"] == "managed/test_a.py::test_a" && row["outcome"] == "passed"
+        })
+    );
+    assert!(rows.iter().any(|row| {
+        row["longrepr"]
+            .as_str()
+            .is_some_and(|text| text.contains("package fixture checked"))
+    }));
+
+    let (exit, impacted) = run(&["--changed", "managed/seed.py"]);
+    assert_eq!(exit, Some(1), "{impacted}");
+    assert_eq!(
+        impacted["results"].as_array().unwrap().len(),
+        2,
+        "{impacted}"
+    );
+    assert_eq!(impacted["errors"], 1, "{impacted}");
+    assert_eq!(impacted["tests_cached"], 0, "{impacted}");
+}
+
+#[test]
 fn root_conftest_fixture_survives_work_units_and_checks_dependency() {
     let Some(python) = find_test_python() else {
         return;

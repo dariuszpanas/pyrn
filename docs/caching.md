@@ -55,6 +55,12 @@ cache exclusions removed.
     results. [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
     · [Verified prefix normalization](https://github.com/dariuszpanas/pyrn/issues/269)
 
+!!! note "Unreleased"
+    Tests that share a discovered package fixture or initializer lifecycle reuse results together.
+    An edited dependency, missing result, or incomplete collection evidence makes the selected
+    group run so pytest can execute its setup and teardown with the complete selection.
+    [Package fixture cache fix](https://github.com/dariuszpanas/pyrn/issues/340)
+
 Explicit `--tier full --cache` can reuse results. An automatic TIA fallback with a recorded reason
 bypasses cache reads. With `--cache` omitted, pytest and TIA selection rules still apply and the
 selected tests execute without result reuse.
