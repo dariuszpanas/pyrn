@@ -3463,6 +3463,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.pytest-early-assets.v1");
     // Older rows can predate callback safeguards for boot-time dataclass field reads.
     write_lp(&mut h, b"pyrn.reflection-callback-guards.v2");
+    // Older workers may have claimed audit evidence when CPython declined registration.
+    write_lp(&mut h, b"pyrn.audit-hook-confirmation.v1");
     write_lp(&mut h, interp_fp.fingerprint.as_bytes());
     match config_file_hash.as_deref() {
         Some(ch) => {
@@ -5060,8 +5062,14 @@ fn merged_traces_backend(
             }),
         }
     };
+    let incoming_audit_available = !incoming.iter().any(|trace| {
+        trace
+            .taint_reasons
+            .iter()
+            .any(|reason| reason == "dynamic:audit_hook_unavailable")
+    });
     let all_verified = check_tier(
-        true,
+        incoming_audit_available,
         DynamicTraceIndex::is_all_backend_verified,
         DynamicTraceIndex::has_verified_backend_base_trace,
     );

@@ -796,7 +796,10 @@ class _ImportCaptures:
 _ACTIVE_TRACER: _WorkerTracer | None = None
 _COLLECTION_ASSET_OBSERVER: _WorkerTracer | None = None
 _EARLY_PYTEST_ASSET_OBSERVER: _EarlyPytestAssets | None = None
+_AUDIT_HOOK_ATTEMPTED = False
 _AUDIT_HOOK_INSTALLED = False
+_AUDIT_HOOK_PROBE: object | None = None
+_AUDIT_HOOK_PROBE_EVENT = "pyrn.worker.audit_probe"
 _ENVIRON_HOOK_INSTALLED = False
 _ORIG_ENVIRON_GETITEM: Any = None
 _ORIG_ENVIRON_ITER: Any = None
@@ -1172,10 +1175,20 @@ class _EarlyPytestAssets:
 
 
 def _install_audit_hook() -> None:
-    global _AUDIT_HOOK_INSTALLED
-    if not _AUDIT_HOOK_INSTALLED:
+    global _AUDIT_HOOK_ATTEMPTED, _AUDIT_HOOK_INSTALLED, _AUDIT_HOOK_PROBE
+    if _AUDIT_HOOK_ATTEMPTED:
+        return
+    _AUDIT_HOOK_ATTEMPTED = True
+    _AUDIT_HOOK_PROBE = object()
+    try:
+        # An existing hook can veto registration with a RuntimeError that CPython
+        # suppresses. Require a receipt from our own hook before trusting audit reads.
         sys.addaudithook(_audit_hook)
-        _AUDIT_HOOK_INSTALLED = True
+        sys.audit(_AUDIT_HOOK_PROBE_EVENT, _AUDIT_HOOK_PROBE)
+    except Exception:
+        _AUDIT_HOOK_INSTALLED = False
+    finally:
+        _AUDIT_HOOK_PROBE = None
 
 
 @contextlib.contextmanager
@@ -1191,7 +1204,13 @@ def _capture_early_pytest_assets(observer: _EarlyPytestAssets | None) -> Any:
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    global _SIGNATURE_MONITOR_EPOCH
+    global _AUDIT_HOOK_INSTALLED, _SIGNATURE_MONITOR_EPOCH
+    if (
+        event == _AUDIT_HOOK_PROBE_EVENT and _AUDIT_HOOK_PROBE is not None
+        and len(args) == 1 and args[0] is _AUDIT_HOOK_PROBE
+    ):
+        _AUDIT_HOOK_INSTALLED = True
+        return
     if event in ("sys.monitoring.register_callback", "sys.setprofile", "sys.settrace"):
         _SIGNATURE_MONITOR_EPOCH += 1
     if _EARLY_PYTEST_ASSET_OBSERVER is not None:
@@ -4055,8 +4074,10 @@ class _WorkerTracer:
 
     def _format_backend(self) -> str:
         if self.tool_id is None:
-            return "audit+environ(no-sys-monitoring)"
+            audit_prefix = "audit+" if _AUDIT_HOOK_INSTALLED else ""
+            return f"{audit_prefix}environ(no-sys-monitoring)"
         mode = "LOCAL" if self.repo_tool_id is not None else "DISABLE"
+        audit_suffix = "+audit" if _AUDIT_HOOK_INSTALLED else ""
         sym_suffix = "+symbols" if self.capture_symbols else ""
         line_suffix = (
             "+reflect_lines" if (self.capture_symbols and self._reflect_lines is not None) else ""
@@ -4083,7 +4104,7 @@ class _WorkerTracer:
             else ""
         )
         return (
-            f"sys.monitoring.PY_START+{mode}({self.granularity})+audit+environ"
+            f"sys.monitoring.PY_START+{mode}({self.granularity}){audit_suffix}+environ"
             f"{sym_suffix}{line_suffix}{gctx_suffix}{cwd_suffix}"
         )
 
@@ -4585,9 +4606,8 @@ class _WorkerTracer:
                 self.tool_id = claimed[0]
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
                 mon.set_events(self.tool_id, mon.events.PY_START)
-        self.backend = self._format_backend()
-
         _install_audit_hook()
+        self.backend = self._format_backend()
         _install_environ_read_proxy()
 
     def pause(self) -> None:
@@ -4986,6 +5006,8 @@ class _WorkerTracer:
         """Merge boot, per-unit collection, and prior non-test import captures into `cap`."""
         if self.tool_id is None:
             cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
+        if not _AUDIT_HOOK_INSTALLED:
+            cap.taint_reasons.add("dynamic:audit_hook_unavailable")
         if self.untraced_imports_occurred:
             cap.taint_reasons.add("dynamic:daemon_untraced_imports")
         cap.boot_absent_assets.update(self._boot_absent_assets)
@@ -12130,6 +12152,7 @@ def main() -> int:
             empty_files: list[dict[str, Any]] = []
             if (
                 explicit_nodeids is None
+                and _AUDIT_HOOK_INSTALLED
                 and shard_index == 0
                 and hashseed_ok
                 and inipath_ok

@@ -542,7 +542,7 @@ pub struct AggregatedDynamicDeps {
     pub other_outcome_count: usize,
     /// True ONLY when at least one trace record was merged for this key and EVERY merged record
     /// came from a verified PEP 669 `sys.monitoring` + PEP 578 audit + `os.environ` proxy backend
-    /// without `dynamic:sys_monitoring_unavailable` or `dynamic:daemon_untraced_imports`.
+    /// without runtime gaps in monitoring, audit delivery, or import capture.
     pub verified_pep669_audit: bool,
     /// True ONLY when every merged record additionally attested `+symbols` capture with zero gaps.
     pub verified_symbols: bool,
@@ -856,7 +856,12 @@ impl DynamicTraceIndex {
             t.file_path = normalize_rel_path(&t.file_path);
             let base = base_nodeid(&t.nodeid);
             let has_gap_taint = t.taint_reasons.iter().any(|r| {
-                r == "dynamic:sys_monitoring_unavailable" || r == "dynamic:daemon_untraced_imports"
+                matches!(
+                    r.as_str(),
+                    "dynamic:sys_monitoring_unavailable"
+                        | "dynamic:audit_hook_unavailable"
+                        | "dynamic:daemon_untraced_imports"
+                )
             });
 
             let file_agg = self.by_test_file.entry(t.file_path.clone()).or_default();

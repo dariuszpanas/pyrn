@@ -579,7 +579,10 @@ class _CollectionCapture:
 
 
 _ACTIVE_TRACER: _PyrnTracer | None = None
+_AUDIT_HOOK_ATTEMPTED = False
 _AUDIT_HOOK_INSTALLED = False
+_AUDIT_HOOK_PROBE: object | None = None
+_AUDIT_HOOK_PROBE_EVENT = "pyrn.standalone_audit_hook_probe"
 _ENVIRON_HOOK_INSTALLED = False
 
 
@@ -839,9 +842,31 @@ def _glob_wildcard_dir_probe(target_path: str) -> str:
     return dir_probe
 
 
+def _install_audit_hook() -> None:
+    global _AUDIT_HOOK_ATTEMPTED, _AUDIT_HOOK_INSTALLED, _AUDIT_HOOK_PROBE
+    if _AUDIT_HOOK_ATTEMPTED:
+        return
+    _AUDIT_HOOK_ATTEMPTED = True
+    probe = object()
+    _AUDIT_HOOK_PROBE = probe
+    try:
+        # An earlier audit hook can reject registration without raising here.
+        sys.addaudithook(_audit_hook)
+        sys.audit(_AUDIT_HOOK_PROBE_EVENT, probe)
+    except Exception:
+        _AUDIT_HOOK_INSTALLED = False
+    finally:
+        _AUDIT_HOOK_PROBE = None
+
+
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    global _AUDIT_HOOK_INSTALLED
+    if event == _AUDIT_HOOK_PROBE_EVENT:
+        if _AUDIT_HOOK_PROBE is not None and len(args) == 1 and args[0] is _AUDIT_HOOK_PROBE:
+            _AUDIT_HOOK_INSTALLED = True
+        return
     tracer = _ACTIVE_TRACER
-    if tracer is None or event not in _AUDIT_EVENTS:
+    if tracer is None or not tracer.enable_audit or event not in _AUDIT_EVENTS:
         return
     cap = tracer.active
     col_cap = tracer.collect_cap if cap is None else None
@@ -1380,6 +1405,8 @@ class _PyrnTracer:
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
         if self.tool_id is None:
             cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
+        if self.enable_audit and not _AUDIT_HOOK_INSTALLED:
+            cap.taint_reasons.add("dynamic:audit_hook_unavailable")
         if self.untraced_imports_occurred:
             cap.taint_reasons.add("dynamic:untraced_pre_import")
         exec_py = cap.executed_py_files
@@ -1428,7 +1455,7 @@ class _PyrnTracer:
                     cap.executed_symbols.update(syms)
 
     def _format_backend(self) -> str:
-        audit_suffix = "+audit+environ" if self.enable_audit else "+environ"
+        audit_suffix = "+audit+environ" if self.enable_audit and _AUDIT_HOOK_INSTALLED else "+environ"
         if self.tool_id is None:
             return f"no-sys-monitoring{audit_suffix}"
         mode = "LOCAL" if self.repo_tool_id is not None else "DISABLE"
@@ -1566,7 +1593,7 @@ class _PyrnTracer:
         return res
 
     def install(self, extra_plugins: Any = ()) -> None:
-        global _ACTIVE_TRACER, _AUDIT_HOOK_INSTALLED
+        global _ACTIVE_TRACER
         if self._installed:
             return
         self._installed = True
@@ -1599,12 +1626,9 @@ class _PyrnTracer:
                 self.tool_id = claimed[0]
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
                 mon.set_events(self.tool_id, mon.events.PY_START)
+        if self.enable_audit:
+            _install_audit_hook()
         self.backend = self._format_backend()
-
-        if self.enable_audit and not _AUDIT_HOOK_INSTALLED:
-            sys.addaudithook(_audit_hook)
-            _AUDIT_HOOK_INSTALLED = True
-
         _install_environ_read_proxy()
 
     def uninstall(self) -> None:
@@ -2198,8 +2222,9 @@ def pytest_configure(config: pytest.Config) -> None:
             or (str(reflect_lines_opt or "") != existing._reflect_lines_opt)
         ):
             existing.untraced_imports_occurred = True
-        if not enable_audit:
-            existing.enable_audit = False
+        existing.enable_audit = enable_audit
+        if enable_audit:
+            _install_audit_hook()
         if not capture_symbols and existing.granularity != "symbol":
             existing.capture_symbols = False
         existing.backend = existing._format_backend()
