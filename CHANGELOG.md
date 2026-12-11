@@ -88,9 +88,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [Run input checks](https://github.com/dariuszpanas/pyrn/issues/315)
 - **Dependency tracing** preserves independent Verify cache hits when CPython 3.12 traces verify
   checkout paths, interpreter-prefix normalization, passive imports, and deferred namespace reads.
+  Verify can reuse Flask results when the loaded module's root path is proven from its source.
   Dependencies on interpreter paths and executed reflective code still affect reuse.
   [Interpreter prefix checks](https://github.com/dariuszpanas/pyrn/issues/269)
   · [Package namespace reads](https://github.com/dariuszpanas/pyrn/issues/305)
+  · [Flask root paths](https://github.com/dariuszpanas/pyrn/issues/398)
 - **Python type introspection** can keep Verify cache reuse for resolved annotations, type registries,
   and dataclass field reads on CPython 3.12. Use resolved signature reads when stock pytest-timeout
   or reviewed Trio threads stay in their observed native waits. Verify exact positional partials

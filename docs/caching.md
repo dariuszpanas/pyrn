@@ -333,7 +333,16 @@ test functions eligible for caching.
 On POSIX CPython 3.12, a module assignment of `os.path.abspath(os.getcwd())` can become
 cacheable after the worker verifies the frozen standard-library functions, their live
 bindings, and the working directory at the assignment. These results are keyed to the
-checkout location. Other `abspath` calls retain their usual taint rules.
+checkout location.
+
+!!! note "Unreleased"
+    Verify can reuse results from the loaded-module branch in Flask's `get_root_path` in
+    single-threaded workers on the reviewed CPython 3.12 path. The module's absolute
+    `__file__` must match a live caller's indexed source. The worker verifies the stock path
+    functions through return, records the source dependency, and scopes the result to the
+    checkout location. Loader
+    discovery and changed module paths retain the reflection taint.
+    [Issue #398](https://github.com/dariuszpanas/pyrn/issues/398)
 
 !!! note "Unreleased"
     The parser tracks inferred path-object aliases within the assigning function. A local name
