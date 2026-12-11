@@ -733,6 +733,12 @@ pub(crate) struct IndexedClosure {
     pub has_unresolved_ns: bool,
 }
 
+enum ClosureWalk {
+    Unpruned,
+    FallbackOnNamespace,
+    FallbackOnSourceOrNamespace,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NodeMeta {
     pub is_py: bool,
@@ -5396,33 +5402,43 @@ impl DependencyGraph {
         initializer_preambles: Option<&BTreeSet<String>>,
     ) -> Option<IndexedClosure> {
         let &start_id = self.node_index.get(start_file)?;
-        let mut closure =
-            self.walk_dependency_closure_indexed(start_id, symbol_aware, initializer_preambles);
-        if closure.source_introspection || closure.has_unresolved_ns {
-            // A helper may inspect an object supplied by its caller, including a dependency
-            // reached through a sibling edge. Without argument-level dataflow, the entire
-            // executable closure is observable. Repeat without symbol pruning so selection
-            // and hashing use the same conservative dependency set.
-            if symbol_aware {
-                closure = self.walk_dependency_closure_indexed(start_id, false, None);
-            }
-            if closure.source_introspection {
-                for (i, slot) in closure.visited.iter().enumerate() {
-                    if slot.is_some() && !self.node_meta[i].is_hub {
-                        closure.raw_source_flags[i] = true;
-                    }
+        let scoped = if symbol_aware {
+            self.try_walk_dependency_closure_indexed(
+                start_id,
+                ClosureWalk::FallbackOnSourceOrNamespace,
+                initializer_preambles,
+            )
+        } else {
+            None
+        };
+        // An observer can inspect an object supplied by a sibling edge. Start the
+        // unpruned walk from the root as soon as the scoped walk encounters that
+        // fallback, so its result also includes hazards on later branches.
+        let mut closure = scoped.unwrap_or_else(|| self.walk_unpruned_dependency_closure(start_id));
+        if closure.source_introspection {
+            for (i, slot) in closure.visited.iter().enumerate() {
+                if slot.is_some() && !self.node_meta[i].is_hub {
+                    closure.raw_source_flags[i] = true;
                 }
             }
         }
         Some(closure)
     }
 
-    fn walk_dependency_closure_indexed(
+    fn walk_unpruned_dependency_closure(&self, start_id: u32) -> IndexedClosure {
+        self.try_walk_dependency_closure_indexed(start_id, ClosureWalk::Unpruned, None)
+            .expect("unpruned closure does not fall back")
+    }
+
+    /// Returns no partial result once the current walk requires an unpruned closure.
+    fn try_walk_dependency_closure_indexed(
         &self,
         start_id: u32,
-        symbol_aware: bool,
+        mode: ClosureWalk,
         initializer_preambles: Option<&BTreeSet<String>>,
-    ) -> IndexedClosure {
+    ) -> Option<IndexedClosure> {
+        let symbol_aware = !matches!(mode, ClosureWalk::Unpruned);
+        let fallback_on_source = matches!(mode, ClosureWalk::FallbackOnSourceOrNamespace);
         let n = self.node_names.len();
         // Maps node_id -> (only_via_synthetic_settings, expanded_transitive, merged_symbol_filter)
         let mut visited: Vec<Option<(bool, bool, SymbolFilter)>> = vec![None; n];
@@ -5436,14 +5452,20 @@ impl DependencyGraph {
         while let Some((curr_id, restricted, curr_filter)) = queue.pop_front() {
             let cid = curr_id as usize;
             let meta = &self.node_meta[cid];
-            if !meta.is_hub {
+            if !meta.is_hub && meta.uses_source_introspection {
                 // Only expanded (executed) nodes can activate introspection. Reading a Python
                 // file as data must not execute the introspection calls or imports it contains.
-                source_introspection |= meta.uses_source_introspection;
+                if fallback_on_source {
+                    return None;
+                }
+                source_introspection = true;
             }
 
             let can_scope_namespace = matches!(curr_filter, SymbolFilter::PreambleOnly)
                 && initializer_preambles.is_some_and(|paths| paths.contains(&self.node_names[cid]));
+            if symbol_aware && meta.uses_unresolved_namespace && !can_scope_namespace {
+                return None;
+            }
             let edges = &self.fwd_adj[cid];
             if edges.is_empty() && !can_scope_namespace {
                 has_unresolved_ns |= meta.uses_unresolved_namespace;
@@ -5498,7 +5520,12 @@ impl DependencyGraph {
                 && curr_parsed
                     .zip(active_caller_syms.as_ref())
                     .is_some_and(|(p, active)| active.is_disjoint(&p.namespace_scoped_symbols));
-            has_unresolved_ns |= meta.uses_unresolved_namespace && !dormant_namespace;
+            if meta.uses_unresolved_namespace && !dormant_namespace {
+                if symbol_aware {
+                    return None;
+                }
+                has_unresolved_ns = true;
+            }
 
             for edge in edges {
                 if restricted && !meta.is_hub && !edge.allows_restricted {
@@ -5594,12 +5621,12 @@ impl DependencyGraph {
             }
         }
 
-        IndexedClosure {
+        Some(IndexedClosure {
             visited,
             raw_source_flags,
             source_introspection,
             has_unresolved_ns,
-        }
+        })
     }
 
     fn plugin_active_symbol_filter(
@@ -5748,7 +5775,7 @@ impl DependencyGraph {
         }
 
         // Detect Django `restricted` nodes in `seen_ns_fb` that also receive a non-executing `.py`
-        // asset edge (`want_expand = false`). In `walk_dependency_closure_indexed`, when a test
+        // asset edge (`want_expand = false`). In the dependency closure walk, when a test
         // executes BOTH a restricted path to such a node `m` AND an unrestricted path to an asset
         // reader of `m`, merging `(false, false, All)` into `(true, true, All)` drops `restricted`
         // and unlocks `m`'s lazy imports without executing asset-only targets.
@@ -8594,7 +8621,7 @@ impl DependencyGraph {
     }
 
     /// Select any test file in `unresolved_namespace_test_files` whose unpruned file-level
-    /// executable closure contains `changed` (mirroring `walk_dependency_closure_indexed(_, false)`
+    /// executable closure contains `changed` (mirroring `walk_unpruned_dependency_closure`
     /// — ignoring symbol filters and `caller_symbols` while keeping non-transitive `.py` asset
     /// edges and symmetric `DjangoSettings` static-only restrictions intact).
     fn add_closure_scoped_unresolved_namespace_tests(
@@ -9444,10 +9471,13 @@ impl DependencyGraph {
                     let Some(&tf_id) = self.node_index.get(tf) else {
                         return Some((tf.clone(), entries.clone()));
                     };
-                    let mut closure = self.walk_dependency_closure_indexed(tf_id, true, None);
-                    if closure.has_unresolved_ns {
-                        closure = self.walk_dependency_closure_indexed(tf_id, false, None);
-                    }
+                    let closure = self
+                        .try_walk_dependency_closure_indexed(
+                            tf_id,
+                            ClosureWalk::FallbackOnNamespace,
+                            None,
+                        )
+                        .unwrap_or_else(|| self.walk_unpruned_dependency_closure(tf_id));
                     let mut out = Vec::with_capacity(entries.len());
                     for (imp, mask) in entries {
                         let mask = *mask;

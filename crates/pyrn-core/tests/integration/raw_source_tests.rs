@@ -249,6 +249,30 @@ fn introspecting_helper_observes_objects_supplied_by_its_caller() {
 }
 
 #[test]
+fn namespace_fallback_keeps_source_reads_on_other_branches() {
+    let base = tree(&[
+        (
+            TEST,
+            "from helper import enabled\nfrom source_reader import source\nfrom payload import value\n\
+             def test_read():\n    assert enabled() and '#good' in source(value)\n",
+        ),
+        (
+            "helper.py",
+            "class Options:\n    enabled = True\n\
+             def enabled():\n    return Options.__dict__['enabled']\n",
+        ),
+        (
+            "source_reader.py",
+            "import inspect\ndef source(obj):\n    return inspect.getsource(obj)\n",
+        ),
+        ("payload.py", BEFORE),
+    ]);
+    // The namespace helper comes first in the graph. The unpruned result must
+    // still find the source reader on the sibling branch and hash raw bytes.
+    assert_observed_with_namespace_policy(&base, "payload.py", AFTER, None, true);
+}
+
+#[test]
 fn introspection_in_leaf_helper_observes_its_own_source() {
     let base = tree(&[
         (
