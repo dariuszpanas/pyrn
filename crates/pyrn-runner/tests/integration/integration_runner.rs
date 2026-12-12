@@ -4162,7 +4162,7 @@ def test_replace_output():
     with open("log.txt") as log:
         previous = log.read()
     os.remove("log.txt")
-    with open("log.txt", "w") as log:
+    with open("log.txt", "w", newline="") as log:
         log.write(previous + "!")
 "#,
     )
