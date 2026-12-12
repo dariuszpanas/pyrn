@@ -3917,14 +3917,13 @@ async fn run_worker_loop(
             }
         };
         boot_guard.release();
-        let unit = match pop_decision {
+        let (unit, shard_positions) = match pop_decision {
             PopDecision::Run(u) => {
-                let adopted = queue
-                    .lock()
-                    .await
-                    .non_isolated_conftests_for_paths(&u.paths);
+                let q = queue.lock().await;
+                let adopted = q.non_isolated_conftests_for_paths(&u.paths);
                 worker.loaded_subdir_conftests.extend(adopted);
-                u
+                let positions = q.shard_positions(&u);
+                (u, positions)
             }
             PopDecision::RecycleWorker => {
                 let Some(fresh_w) = recycle_slot_worker(
@@ -3983,6 +3982,7 @@ async fn run_worker_loop(
             keyword: keyword.clone(),
             shard_index: unit.shard_index,
             shard_total: unit.shard_total,
+            shard_positions,
             explicit_nodeids: unit.explicit_nodeids.clone().map(Box::new),
             exclude_nodeids: unit.exclude_nodeids.clone().map(Box::new),
             fast_path,
@@ -4945,6 +4945,7 @@ async fn run_single_unit_for_flake(
         keyword: keyword.map(str::to_owned),
         shard_index: 0,
         shard_total: 1,
+        shard_positions: Vec::new(),
         explicit_nodeids: unit.explicit_nodeids.clone().map(Box::new),
         exclude_nodeids: None,
         fast_path,

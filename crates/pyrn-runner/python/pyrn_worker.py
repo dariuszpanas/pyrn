@@ -11155,10 +11155,21 @@ def _class_group_safe_to_split(grp: list[Any]) -> bool:
     return True
 
 
-def _select_shard(items: list[Any], shard_index: int, shard_total: int) -> list[Any]:
+def _select_shard(
+    items: list[Any], shard_index: int, shard_total: int, shard_positions: list[int] | None = None
+) -> list[Any]:
     """Deterministic sharding that preserves stateful classes while splitting oversized stateless classes."""
     if shard_total <= 1 or not items:
         return items
+
+    # The supervisor assigns positions once for all peers. Never switch
+    # strategies based on worker-specific item types or parameter IDs.
+    if (
+        shard_positions
+        and len(shard_positions) == len(items)
+        and all(getattr(it, "cls", None) is None for it in items)
+    ):
+        return [it for idx, it in enumerate(items) if shard_positions[idx] == shard_index]
 
     groups: list[list[Any]] = []
     cur_key: Any = object()
@@ -13710,7 +13721,7 @@ def main() -> int:
                 )
             else:
                 if shard_total > 1:
-                    items = _select_shard(items, shard_index, shard_total)
+                    items = _select_shard(items, shard_index, shard_total, msg.get("shard_positions"))
                 reported_deselected = worker_plugin.deselected_count if shard_index == 0 else 0
 
             unit_collected_payload: dict[str, Any] = {

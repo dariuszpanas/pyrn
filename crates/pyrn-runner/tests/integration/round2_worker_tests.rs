@@ -1546,6 +1546,83 @@ def test_xfail_msg():
 }
 
 #[test]
+fn timed_function_shards_use_positions_even_with_different_parameter_ids() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("test_work.py"),
+        r#"
+import os
+import pytest
+
+@pytest.mark.parametrize("n", range(8), ids=lambda n: f"{n}-{os.getpid()}")
+def test_work(n):
+    pass
+"#,
+    )
+    .unwrap();
+    // Change the local function metadata without changing the collected order.
+    fs::write(
+        tmp.path().join("conftest.py"),
+        r#"
+import pytest
+class CustomFunction(pytest.Function):
+    pass
+
+def pytest_collection_modifyitems(items):
+    items[0].__class__ = CustomFunction
+    items[0].originalname = "altered"
+"#,
+    )
+    .unwrap();
+    for shard in 0..2 {
+        let mut worker =
+            WorkerHarness::spawn(&python, serde_json::json!({"project_root": tmp.path()}));
+        let mut collect = |positions: &[usize], explicit: Option<Vec<String>>| {
+            let events = worker.run_unit(serde_json::json!({
+                "cmd": "run_unit", "unit_id": format!("shard_{shard}"),
+                "paths": ["test_work.py"], "shard_index": shard, "shard_total": 2,
+                "shard_positions": positions, "collect_only": true,
+                "explicit_nodeids": explicit,
+            }));
+            let event = events
+                .iter()
+                .find(|e| e["event"] == "unit_collected")
+                .unwrap();
+            serde_json::from_value::<Vec<String>>(event["nodeids"].clone()).unwrap()
+        };
+        let positions = [1, 0, 0, 1, 1, 0, 0, 1];
+        let selected = collect(&positions, None);
+        let indices = |ids: &[String]| {
+            ids.iter()
+                .map(|id| {
+                    id.split_once('[')
+                        .unwrap()
+                        .1
+                        .split_once('-')
+                        .unwrap()
+                        .0
+                        .parse::<usize>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices(&selected), [[1, 2, 5, 6], [0, 3, 4, 7]][shard]);
+        // Changed row count keeps modulo coverage. Recovery uses explicit IDs directly.
+        assert_eq!(
+            indices(&collect(&positions[..6], None)),
+            [[0, 2, 4, 6], [1, 3, 5, 7]][shard]
+        );
+        let remaining = selected[1..].to_vec();
+        assert_eq!(collect(&positions, Some(remaining.clone())), remaining);
+        let (status, _) = worker.shutdown();
+        assert!(status.success());
+    }
+}
+
+#[test]
 fn opt_2_select_shard_splits_oversized_stateless_class_and_keeps_stateful_class_intact() {
     let Some(python) = find_test_python() else {
         return;

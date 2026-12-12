@@ -107,6 +107,8 @@ pub enum WorkerCommand {
         keyword: Option<String>,
         shard_index: usize,
         shard_total: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shard_positions: Vec<usize>,
         explicit_nodeids: Option<Box<Vec<String>>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exclude_nodeids: Option<Box<Vec<String>>>,

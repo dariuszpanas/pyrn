@@ -39,6 +39,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   encoded JSON in a temporary file to reduce peak process memory.
   [Report performance](https://github.com/dariuszpanas/pyrn/issues/309)
   · [Large report memory](https://github.com/dariuszpanas/pyrn/issues/372)
+- **Warm scheduling** uses historical durations to spread slower functions across workers
+  in eligible sharded files. Shared fixture and lifecycle restrictions still apply.
+  [FastAPI telemetry scheduling](https://github.com/dariuszpanas/pyrn/issues/322)
 
 ### Fixed
 
