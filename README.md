@@ -53,7 +53,9 @@ start a file earlier when several tests use the same subprocess helper.
 See [FastAPI telemetry on a cold run](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-telemetry-on-a-cold-run).
 
 In a project with both API and CLI tests, Verify can start an independent
-CLI file before the worker loads the API. It can also recognize when pytest
+CLI file before the worker loads the API. On a fresh cache it can also
+start a batch of small helper tests early, reducing the chance that they
+inherit dependencies from unrelated imports. Verify recognizes when pytest
 supplies a direct parameter whose name matches an unrelated command in the
 helper module. See [FastAPI and Typer after independent edits](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-and-typer-after-independent-edits).
 

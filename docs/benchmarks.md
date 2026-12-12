@@ -164,6 +164,41 @@ state. No workers restarted. Warm hits varied and these runs establish no
 overall speedup. The [eager encoder registry and 16-core comparison](https://github.com/dariuszpanas/pyrn/issues/314)
 remain open.
 
+### Independent helper tests after an encoder edit
+
+A second comparison used the same FastAPI checkout and plugin options.
+The scheduler can start one [existing batch of helper tests](execution-engine.md)
+before unrelated imports accumulate on a worker. Retained cases were cached
+immediately before the edit and after it. The tutorial column covers
+`tests/test_tutorial/test_python_types/`.
+
+| Build in run order | Tutorial hits on first warm run | Tutorial hits retained | CLI hits retained | All cases retained | Total hits after edit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [`5991a5e`](https://github.com/dariuszpanas/pyrn/commit/5991a5eeb3952ffac3e0930ae3a0c54569908fd1) | 13 | 13 | 16 | 29 | 30 |
+| Unreleased | 0 | — | — | — | — |
+| Unreleased | 13 | 13 | 16 | 30 | 30 |
+| Unreleased | 13 | 13 | 16 | 30 | 30 |
+| `5991a5e` | 0 | 0 | 16 | 16 | 18 |
+
+Each row started with an empty cache. The second row required full
+session finalization on the first warm run and could not establish a
+cached reader. Every completed decimal edit reran the cached decimal
+reader and exposed its failure. The baselines cached that reader
+on the first warm run. The two completed Unreleased comparisons needed
+three and two warm runs respectively. The 13 tutorial cases cover 11
+test families.
+
+From a copy of the fourth row's pre-edit cache, changing
+`get_person_name` to uppercase its result exposed the expected failure
+in `test_tutorial010.py`. The other twelve tutorial cases and all 16 CLI
+cases stayed cached. The same helper edit on the third row's cache
+triggered full session finalization and reran the suite.
+
+These serial Linux debug runs used 12 physical cores. All 5,222 outcomes
+matched fresh grouped pytest-xdist for each source state. No workers
+restarted. These observations do not establish a speedup or resolve the
+[eager encoder registry dependency](https://github.com/dariuszpanas/pyrn/issues/314).
+
 ### Collection order on 12 Linux cores
 
 The [collection change](https://github.com/dariuszpanas/pyrn/pull/436) increased

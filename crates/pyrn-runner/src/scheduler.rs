@@ -1216,33 +1216,51 @@ impl AffinityWorkQueue {
             return;
         }
         let eligible = |unit: &WorkUnit| {
-            let [path] = unit.paths.as_slice() else {
-                return false;
-            };
             unit.shard_total == 1
                 && unit.explicit_nodeids.is_none()
                 && unit.exclude_nodeids.is_none()
                 && unit.speculative_custom_paths.is_empty()
-                && !self.package_fixture_files.contains(path)
-                && !self.worker_group_files.contains(path)
-                && !reflection_hints.contains(path)
+                && unit.paths.iter().all(|path| {
+                    !self.package_fixture_files.contains(path)
+                        && !self.worker_group_files.contains(path)
+                        && !reflection_hints.contains(path)
+                })
         };
 
         // Collection evidence persists across units. Only the first dispatch
         // is sure to precede other work, even if a peer is still starting up.
-        if priority_end == 0
-            && let Some(i) = units.iter().position(|unit| {
-                eligible(unit)
+        if priority_end == 0 {
+            let single = units.iter().position(|unit| {
+                unit.paths.len() == 1
+                    && eligible(unit)
                     && imports_private_leaf(graph, &unit.paths[0])
                     && !uses_repeated_subprocess_helper(graph, &unit.paths[0])
-            })
-        {
-            units[..=i].rotate_right(1);
+            });
+            if let Some(i) = single {
+                units[..=i].rotate_right(1);
+            }
+            // Keep batches intact. Starting one batch of small, self-contained
+            // examples early limits inherited collection evidence without
+            // changing fixture boundaries or consuming the subprocess slot.
+            let start = usize::from(single.is_some());
+            if start + 1 < workers {
+                let empty = pyrn_core::blake3_domain_hex(pyrn_core::DOMAIN_RAW_BLOB, b"");
+                if let Some(i) = units[start..].iter().position(|unit| {
+                    unit.paths.len() > 1
+                        && eligible(unit)
+                        && most_import_leaf_modules(graph, &unit.paths, &empty)
+                }) {
+                    units[start..=start + i].rotate_right(1);
+                }
+            }
         }
 
         for i in priority_end..units.len() {
             let unit = &units[i];
-            if eligible(unit) && uses_repeated_subprocess_helper(graph, &unit.paths[0]) {
+            if unit.paths.len() == 1
+                && eligible(unit)
+                && uses_repeated_subprocess_helper(graph, &unit.paths[0])
+            {
                 // The queue is already in longest-first order within each
                 // priority. Leave an existing first-wave start untouched.
                 if i >= workers {
@@ -2093,31 +2111,56 @@ fn package_tree_sort_key(
 // gathered unrelated import evidence. This is a scheduling hint only.
 // Package initializers and runtime imports still contribute to every trace.
 fn imports_private_leaf(graph: &DependencyGraph, path: &str) -> bool {
-    let Some(deps) = graph.forward_deps.get(path) else {
-        return false;
-    };
+    named_import(graph, path).is_some_and(|target| {
+        graph
+            .reverse_deps
+            .get(target)
+            .is_some_and(|users| users.len() == 1)
+            && graph
+                .forward_deps
+                .get(target)
+                .is_none_or(|deps| deps.is_empty())
+    })
+}
+
+// The module may also have non-import users (e.g. documentation includes).
+// Count only direct named imports with no outgoing work except empty initializers.
+fn most_import_leaf_modules(graph: &DependencyGraph, paths: &[String], empty: &str) -> bool {
+    let mut count = 0;
+    for path in paths {
+        if let Some(target) = named_import(graph, path)
+            && graph.forward_deps.get(target).is_none_or(|deps| {
+                deps.iter().all(|(init, edge)| {
+                    edge.kinds.len() == 1
+                        && edge.kinds.contains(&EdgeKind::PackageInit)
+                        && graph.raw_hashes.get(init).is_some_and(|hash| hash == empty)
+                })
+            })
+        {
+            count += 1;
+            if count > paths.len() / 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn named_import<'a>(graph: &'a DependencyGraph, path: &str) -> Option<&'a str> {
+    let deps = graph.forward_deps.get(path)?;
     let mut imports = deps.iter().filter(|(_, edge)| {
         edge.kinds.contains(&EdgeKind::StaticImport) || edge.kinds.contains(&EdgeKind::LazyImport)
     });
-    let Some((target, edge)) = imports.next() else {
-        return false;
-    };
-    imports.next().is_none()
+    let (target, edge) = imports.next()?;
+    (imports.next().is_none()
         && edge.caller_symbols.is_none()
         && edge.kinds.contains(&EdgeKind::StaticImport)
         && !edge.local_bindings.is_empty()
         && graph
             .py_files
             .get(target)
-            .is_some_and(|module| !module.parse_fallback && !module.collection_reflection_hint)
-        && graph
-            .reverse_deps
-            .get(target)
-            .is_some_and(|users| users.len() == 1)
-        && graph
-            .forward_deps
-            .get(target)
-            .is_none_or(|deps| deps.is_empty())
+            .is_some_and(|module| !module.parse_fallback && !module.collection_reflection_hint))
+    .then_some(target.as_str())
 }
 
 // Count distinct top-level tests referencing the same named import (including

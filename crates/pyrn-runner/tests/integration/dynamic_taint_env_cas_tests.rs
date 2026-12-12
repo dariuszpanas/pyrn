@@ -3777,6 +3777,15 @@ def test_shared(shared):
 
 #[tokio::test]
 async fn private_leaf_import_keeps_cli_cached_across_shared_config_edit() {
+    check_leaf_imports_after_edits(false).await;
+}
+
+#[tokio::test]
+async fn batched_leaf_imports_keep_independent_hits_across_shared_config_edit() {
+    check_leaf_imports_after_edits(true).await;
+}
+
+async fn check_leaf_imports_after_edits(batched: bool) {
     let Some(python) = test_python() else {
         return;
     };
@@ -3791,9 +3800,12 @@ async fn private_leaf_import_keeps_cli_cached_across_shared_config_edit() {
     }
 
     const CLI: &str = "tests/test_z_cli.py::test_version";
-    const FILES: usize = 4;
-    const PER_FILE: usize = 10;
-    const READERS: usize = FILES * PER_FILE;
+    const OTHER: &str = "tests/test_z_other.py::test_label";
+    // Two workers produce six equal cold batches for twelve small files.
+    // The last pair imports only example helpers. The other five pairs
+    // read a shared setting while importing the application.
+    let (files, per_file, independent) = if batched { (10, 1, 2) } else { (4, 10, 1) };
+    let readers = files * per_file;
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
     write_text(
@@ -3806,17 +3818,29 @@ async fn private_leaf_import_keeps_cli_cached_across_shared_config_edit() {
         &repo.join("settings.py"),
         "with open('data/mode.txt', encoding='utf-8') as stream:\n    MODE = stream.read().strip()\n",
     );
-    // Ten tests put each reader above the minimum cold estimate. Ordinary
-    // longest-first placement sends a reader to both workers before the CLI.
-    // Five whole files stay below the batching and sharding thresholds.
-    let mut reader = String::from("from settings import MODE\n");
-    for i in 0..PER_FILE {
+    // The singleton control has five whole files below the batching threshold.
+    // Its ten-test readers would otherwise run before the CLI.
+    let mut reader = if batched {
+        write_text(&repo.join("app.py"), "from settings import MODE\n");
+        String::from("from app import MODE\n")
+    } else {
+        String::from("from settings import MODE\n")
+    };
+    for i in 0..per_file {
         reader.push_str(&format!(
             "\ndef test_mode_{i}():\n    assert MODE == 'ready'\n"
         ));
     }
-    for i in 0..FILES {
+    for i in 0..files {
         write_text(&repo.join(format!("tests/test_reader_{i}.py")), &reader);
+    }
+    if batched {
+        write_text(&repo.join("examples/__init__.py"), "");
+        write_text(&repo.join("examples/text.py"), "def label(): return 'ok'\n");
+        write_text(
+            &repo.join("tests/test_z_other.py"),
+            "from examples.text import label\n\ndef test_label(): assert label() == 'ok'\n",
+        );
     }
     let helper = repo.join("cli_helper.py");
     write_text(&helper, "def version():\n    return '1.0'\n");
@@ -3844,18 +3868,23 @@ async fn private_leaf_import_keeps_cli_cached_across_shared_config_edit() {
     };
     let run = || execute_unified_run_with_env(&opts, Some(&env));
     let cold = run().await.expect("cold run without timings");
-    assert_eq!(cold.report.passed, READERS + 1, "{:?}", cold.report.results);
+    assert_eq!(
+        cold.report.passed,
+        readers + independent,
+        "{:?}",
+        cold.report.results
+    );
     assert!(cold.report.trace_symbols_verified);
     let schedule = cold.report.schedule_diagnostics.as_ref().expect("schedule");
     assert_eq!(schedule.worker_budget, 2);
-    assert_eq!(schedule.scheduled_units, FILES + 1);
-    assert_eq!(schedule.largest_unit_files, 1);
-    assert_eq!(cold.cache_seeded, READERS + 1);
-    assert_eq!(cold.report.traces.len(), READERS + 1);
+    assert_eq!(schedule.scheduled_units, if batched { 6 } else { 5 });
+    assert_eq!(schedule.largest_unit_files, independent);
+    assert_eq!(cold.cache_seeded, readers + independent);
+    assert_eq!(cold.report.traces.len(), readers + independent);
     let warm = run().await.expect("warm run");
     assert_eq!(
         warm.report.tests_cached,
-        READERS + 1,
+        readers + independent,
         "{:?}",
         warm.report.results
     );
@@ -3863,11 +3892,11 @@ async fn private_leaf_import_keeps_cli_cached_across_shared_config_edit() {
     write_text(&config, "changed\n");
     let changed = run().await.expect("edit shared import input");
     assert_eq!(
-        changed.report.failed, READERS,
+        changed.report.failed, readers,
         "{:?}",
         changed.report.results
     );
-    assert_eq!(changed.report.tests_cached, 1);
+    assert_eq!(changed.report.tests_cached, independent);
     assert!(
         changed
             .report
@@ -3878,21 +3907,30 @@ async fn private_leaf_import_keeps_cli_cached_across_shared_config_edit() {
     for trace in &cold.report.traces {
         assert_eq!(
             trace.read_assets.iter().any(|path| path == "data/mode.txt"),
-            trace.nodeid != CLI,
+            trace.nodeid != CLI && trace.nodeid != OTHER,
             "{trace:?}"
         );
     }
 
     write_text(&helper, "def version():\n    return 'changed'\n");
     let edited = run().await.expect("edit the CLI helper");
-    assert_eq!(edited.report.tests_cached, 0);
+    assert_eq!(edited.report.tests_cached, independent - 1);
     assert!(
         edited
             .report
             .results
             .iter()
-            .any(|row| { row.nodeid == CLI && row.outcome == TestOutcome::Failed })
+            .any(|row| row.nodeid == CLI && row.outcome == TestOutcome::Failed)
     );
+    if batched {
+        assert!(
+            edited
+                .report
+                .results
+                .iter()
+                .any(|row| row.nodeid == OTHER && row.outcome == TestOutcome::Cached)
+        );
+    }
 }
 
 #[tokio::test]

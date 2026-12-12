@@ -215,14 +215,23 @@ evidence for cache eligibility.
     other importer. Failed-first work disables the independent start.
     Files using a repeated subprocess helper keep their separate preference.
 
+    With room before the last worker slot, Verify can start one existing
+    batch early too. More than half of its files must each import names
+    directly from a single project module whose only project dependencies,
+    if any, are empty package initializers. A reference from a documentation
+    script does not disqualify that module. The batch keeps its membership,
+    collection order and fixture scopes.
+
     The scheduler then considers the file with the longest estimate among
     those using a repeated subprocess helper. If it would start later, it
     gets the last place in the initial group of workers.
     Failed-first priority and worker affinity still apply.
 
     Only whole, unsharded files in the hermetic queue qualify. The scheduler
-    skips batches, package fixture groups, declared worker groups and files
-    deferred for reflection. SQLite work or existing timings disable both preferences.
+    skips package fixture groups, declared worker groups and files deferred
+    for reflection. SQLite work or existing timings disable these preferences.
+    A start preference never authorizes reuse. For example, changing a helper
+    still invalidates a test that imports it.
     [FastAPI telemetry measurements](benchmarks.md#fastapi-telemetry-on-a-cold-run)
 
 1. **Historical EWMA timing (`timings.json`)**:

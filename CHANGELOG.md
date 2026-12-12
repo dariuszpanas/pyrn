@@ -60,6 +60,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   requires verified direct values for every variant and a live check for
   distribution metadata. Fixture grouping and teardown checks still apply.
   [Direct pytest parameters](https://github.com/dariuszpanas/pyrn/issues/452)
+- **Parallel Verify** can run one batch of small helper tests early on a
+  fresh cache. This can keep unrelated imports on the same worker from
+  invalidating the batch after a change. Each test keeps its dependency checks.
+  [FastAPI encoder edits](https://github.com/dariuszpanas/pyrn/issues/314)
 - **Parallel Verify** can keep partially cached files away from workers
   that collect tests with reflection. This reduces the chance that a
   shared import changes the cache key for tests that already passed.

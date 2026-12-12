@@ -5,6 +5,14 @@ fn cold_start_project() -> DependencyGraph {
     let tree = InMemoryTree::from_map(
         [
             ("pkg/__init__.py", ""),
+            ("examples/__init__.py", ""),
+            ("examples/a.py", "def value(): return 1\n"),
+            ("examples/b.py", "def value(): return 2\n"),
+            ("pkg/test_a.py", "from examples.a import value\ndef test_a(): assert value()\n"),
+            ("pkg/test_b.py", "from examples.b import value\ndef test_b(): assert value()\n"),
+            ("active/__init__.py", "print('loading')\n"),
+            ("active/c.py", "def value(): return 3\n"),
+            ("pkg/test_c.py", "from active.c import value\ndef test_c(): assert value()\n"),
             ("release.py", "def version(): return '1.0'\n"),
             (
                 "pkg/test_release.py",
@@ -101,6 +109,88 @@ fn cold_starts_keep_a_private_import_separate_from_heavy_work() {
     queue.package_fixture_files.insert(cli.to_owned());
     queue.prefer_cold_starts(&graph, &history, 2, &hints, &[]);
     assert_eq!(queue.hermetic[3].paths[0], cli);
+}
+
+#[test]
+fn cold_starts_move_an_intact_leaf_batch_only_when_a_slot_is_available() {
+    let graph = cold_start_project();
+    let history = TimingHistory::default();
+    let files =
+        ["plain", "child", "release", "a", "b", "middle", "once"].map(|name| DiscoveredFile {
+            rel_path: format!("pkg/test_{name}.py"),
+            abs_path: PathBuf::from(format!("/repo/pkg/test_{name}.py")),
+            lane: ResourceLane::Hermetic,
+            estimated_tests: 2,
+            line_count: if name == "plain" { 1000 } else { 10 },
+            has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        });
+    let make = || {
+        let mut q = AffinityWorkQueue::build(&files, &history, 3, false, None, None).0;
+        let mut batch = vec![];
+        q.hermetic.retain(|u| {
+            if ["pkg/test_a.py", "pkg/test_b.py", "pkg/test_middle.py"]
+                .contains(&u.paths[0].as_str())
+            {
+                batch.push(u.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let mut unit = batch.remove(0);
+        q.module_fixture_files.insert(unit.paths[0].clone());
+        unit.paths.extend(batch.into_iter().flat_map(|u| u.paths));
+        q.hermetic.push_back(unit);
+        q
+    };
+    let mut q = make();
+    let paths = q.hermetic.back().unwrap().paths.clone();
+    let none = BTreeSet::new();
+    q.prefer_cold_starts(&graph, &history, 3, &none, &[]);
+    assert_eq!(q.hermetic[0].paths, ["pkg/test_release.py"]);
+    assert_eq!(q.hermetic[1].paths, paths);
+    assert_eq!(q.hermetic[2].paths, ["pkg/test_child.py"]);
+    let mut q = make();
+    q.prefer_cold_starts(&graph, &history, 2, &none, &[]);
+    assert_eq!(q.hermetic[1].paths, ["pkg/test_child.py"]);
+    assert_eq!(q.hermetic.back().unwrap().paths, paths);
+
+    for guard in [
+        "group",
+        "fixture",
+        "reflect",
+        "selector",
+        "tie",
+        "active_init",
+    ] {
+        let mut q = make();
+        let mut hints = BTreeSet::new();
+        let mut args = Vec::new();
+        match guard {
+            "group" => {
+                q.worker_group_files.insert(paths[0].clone());
+            }
+            "fixture" => {
+                q.package_fixture_files.insert(paths[1].clone());
+            }
+            "reflect" => {
+                hints.insert(paths[2].clone());
+            }
+            "selector" => args.push("-k".into()),
+            "tie" => q
+                .hermetic
+                .back_mut()
+                .unwrap()
+                .paths
+                .push("pkg/test_chain.py".into()),
+            _ => q.hermetic.back_mut().unwrap().paths[1] = "pkg/test_c.py".into(),
+        }
+        let before = q.hermetic.back().unwrap().paths.clone();
+        q.prefer_cold_starts(&graph, &history, 3, &hints, &args);
+        assert_eq!(q.hermetic.back().unwrap().paths, before, "{guard}");
+    }
 }
 
 #[test]
