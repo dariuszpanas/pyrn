@@ -6436,7 +6436,7 @@ class _WorkerTracer:
             return
 
         memo_return, namespace_id = watched[2:]
-        reason = "dynamic:unverified_endpoint_context"
+        reasons = ("dynamic:unverified_endpoint_context",)
         try:
             frame = self._endpoint_context_get_frame(1)
             func = None
@@ -6454,25 +6454,35 @@ class _WorkerTracer:
             ):
                 source, line, name = value.get("file"), value.get("line"), value.get("function")
                 endpoint = func.__code__
+                endpoint_name = func.__name__
                 if (
                     type(source) is str and type(endpoint.co_filename) is str
-                    and source == endpoint.co_filename
-                    and type(line) is int and line > 0 and line == endpoint.co_firstlineno
-                    and type(name) is str and type(func.__name__) is str and name == func.__name__
+                    and type(line) is int and line > 0
+                    and type(name) is str and type(endpoint_name) is str
                     and os.path.isabs(source) and not source.endswith((".pyc", ".pyo"))
                 ):
-                    # The returned filename is still a dependency on a memo hit,
-                    # but it cannot prove what the earlier source read observed.
-                    recorded = _record_audit_asset_path(self, cap, col_cap, source)
-                    if offset == memo_return:
-                        reason = "dynamic:unverified_endpoint_context_memo"
-                    elif cap is not None or recorded:
-                        return
+                    if source == endpoint.co_filename and line == endpoint.co_firstlineno and name == endpoint_name:
+                        # The returned filename is still a dependency on a memo hit,
+                        # but it cannot prove what the earlier source read observed.
+                        recorded = _record_audit_asset_path(self, cap, col_cap, source)
+                        if offset == memo_return:
+                            reasons = ("dynamic:unverified_endpoint_context_memo",)
+                        elif cap is not None or recorded:
+                            return
+                    elif (
+                        offset == memo_return and name and endpoint_name
+                        and endpoint.co_firstlineno > 0 and os.path.isabs(endpoint.co_filename)
+                        and not endpoint.co_filename.endswith((".pyc", ".pyo"))
+                    ):
+                        # A reused id or a mutated memo can both cause this discrepancy.
+                        # Report only the mismatch, without exposing either context.
+                        reasons += ("dynamic:endpoint_context_memo_mismatch",)
         except Exception:
             pass
-        if col_cap is not None:
-            col_cap.taint_reasons.add(reason)
-        _record_audit_taint(self, cap, col_cap, reason)
+        for reason in reasons:
+            if col_cap is not None:
+                col_cap.taint_reasons.add(reason)
+            _record_audit_taint(self, cap, col_cap, reason)
 
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset

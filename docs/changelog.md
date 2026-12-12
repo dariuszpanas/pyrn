@@ -100,6 +100,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - **FastAPI endpoint contexts** require an observed source lookup before Verify reuses the
   reader's result. Moving the endpoint to another line invalidates that result.
   [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
+- **FastAPI traces** flag a memoized file, line number or function name that disagrees
+  with the current endpoint. The diagnostic leaves FastAPI's return value unchanged.
+  [Endpoint memo mismatches](https://github.com/dariuszpanas/pyrn/issues/434)
 
 - **Python startup inputs** invalidate Verify cache results when an indexed file could affect
   `sitecustomize` or `usercustomize` before tracing begins.
