@@ -10019,7 +10019,7 @@ def _inline_snapshot_completion_guard() -> Any:
         frames.pop(thread_identity(), None)
         return len(frames) == count and all(thread_parked(frame) for frame in frames.values())
 
-    def anyio_waiter() -> bool:
+    def anyio_handoff_pending() -> bool:
         # A scheduling hint only. Do not inspect the queue or any frame locals,
         # or keep a reference to the thread's frames while it exits.
         if not thread_count() or _UNVERIFIED_AUDIT_CALLBACK or type(sys.modules) is not dict:
@@ -10037,21 +10037,24 @@ def _inline_snapshot_completion_guard() -> Any:
             return False
         get = method("queue", "Queue", "get")
         wait = method("threading", "Condition", "wait")
+        notify = method("asyncio.base_events", "BaseEventLoop", "call_soon_threadsafe")
+        wake = method("asyncio.selector_events", "BaseSelectorEventLoop", "_write_to_self")
         frames = current_frames()
         frames.pop(thread_identity(), None)
         for top in frames.values():
             caller = top.f_back
-            if (
-                top.f_code is wait and caller is not None and caller.f_code is get
-                and caller.f_back is not None and caller.f_back.f_code is run
+            if caller is None or caller.f_back is None or caller.f_back.f_code is not run:
+                continue
+            if (top.f_code is wait and caller.f_code is get) or (
+                top.f_code is wake and caller.f_code is notify
             ):
                 return True
         return False
 
     def yield_for_shutdown() -> None:
-        # Loop teardown may have notified an AnyIO worker that has yet to
-        # consume its stop signal. A live waiter still fails other_threads_idle.
-        if anyio_waiter():
+        # Loop teardown can race with the last result notification or with
+        # consuming the stop signal. A live worker still fails other_threads_idle.
+        if anyio_handoff_pending():
             sleep(0.001)
 
     def stock_input_capture(config: Any) -> bool:

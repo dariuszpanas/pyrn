@@ -33,9 +33,9 @@ cache exclusions removed.
     Verify on CPython 3.12 can reuse results with inline-snapshot 0.37.0 and an explicit
     `--inline-snapshot=disable`. It checks the live reporting hook, inactive state,
     pytest input capture, and pending session cleanup. The check covers stock assertion rewriting
-    and the verified idle waits in Trio and CPython's thread pool. If an AnyIO worker
-    is waiting on its queue, PyRN gives it one chance to finish shutdown before checking
-    the session. A worker still waiting after that check blocks reuse. Started worker sessions
+    and the verified idle waits in Trio and CPython's thread pool. When an AnyIO worker
+    is notifying the event loop or waiting on its queue, PyRN gives it one chance to finish
+    shutdown before checking the session. A live AnyIO worker blocks reuse. Started worker sessions
     run the completion and cleanup hooks before returning, including in daemon mode.
 
     Active reporting, implicit CI diagnostics, changed hooks, and unchecked cleanup can require
