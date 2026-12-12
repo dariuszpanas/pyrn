@@ -142,7 +142,7 @@ impl DependencyGraph {
         env_values: &BTreeMap<String, String>,
         tier: ConfidenceTier,
     ) -> Vec<TestCacheKeyRecord> {
-        self.compute_cache_keys_internal(None, env_values, tier, None, false)
+        self.compute_cache_keys_internal(None, env_values, tier, None, false, None)
     }
 
     /// Compute deterministic 64-hex BLAKE3 content-addressed cache keys (`pyrn.test-key.v3`)
@@ -199,6 +199,33 @@ impl DependencyGraph {
             tier,
             interpreter_prefix,
             verified_metadata_root_absence,
+            None,
+        )
+    }
+
+    /// For strict Verify, bind each file's eligible metadata lookups to live inventory
+    /// digests instead of hashing bytes reached solely through those directory listings.
+    /// The caller must check candidate absence and inventory stability before lookup
+    /// and after execution for every sibling, including ones without their own listing.
+    /// Missing directories retain their normal content dependencies.
+    #[must_use]
+    pub fn compute_cache_keys_with_metadata_inventories(
+        &self,
+        selected_files: &BTreeSet<String>,
+        env_values: &BTreeMap<String, String>,
+        tier: ConfidenceTier,
+        interpreter_prefix: Option<&str>,
+        verified_metadata_root_absence: bool,
+        inventories: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Vec<TestCacheKeyRecord> {
+        self.compute_cache_keys_internal(
+            Some(selected_files),
+            env_values,
+            tier,
+            interpreter_prefix,
+            verified_metadata_root_absence,
+            (tier == ConfidenceTier::StrictImpacted && !inventories.is_empty())
+                .then_some(inventories),
         )
     }
 
@@ -209,6 +236,7 @@ impl DependencyGraph {
         tier: ConfidenceTier,
         interpreter_prefix: Option<&str>,
         verified_metadata_root_absence: bool,
+        inventories: Option<&BTreeMap<String, BTreeMap<String, String>>>,
     ) -> Vec<TestCacheKeyRecord> {
         let force_raw_hashes = tier != ConfidenceTier::StrictImpacted;
         let symbol_aware = !force_raw_hashes && self.config.symbol_level_tia;
@@ -249,8 +277,18 @@ impl DependencyGraph {
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(b"pyrn.closure.v1\0");
 
+                let proofs = inventories
+                    .and_then(|files| files.get(tf))
+                    .filter(|proofs| {
+                        !proofs.is_empty()
+                            && self.metadata_inventory_dirs(tf).is_some_and(|eligible| {
+                                proofs.iter().all(|(dir, digest)| {
+                                    eligible.contains(dir) && !digest.is_empty()
+                                })
+                            })
+                    });
                 let (closure_len, use_sym) = if let Some(indexed) =
-                    self.cache_dependency_closure_indexed(tf, symbol_aware && !uses_raw)
+                    self.cache_dependency_closure_indexed(tf, symbol_aware && !uses_raw, proofs)
                 {
                     uses_raw =
                         uses_raw || indexed.source_introspection || indexed.has_unresolved_ns;
@@ -372,6 +410,16 @@ impl DependencyGraph {
                     (count, use_sym)
                 };
 
+                if let Some(proofs) = proofs {
+                    hasher.update(b"pyrn.closure.metadata-inventories.v1\0");
+                    hasher.update(&(proofs.len() as u64).to_le_bytes());
+                    for (dir, digest) in proofs {
+                        hasher.update(&(dir.len() as u64).to_le_bytes());
+                        hasher.update(dir.as_bytes());
+                        hasher.update(&(digest.len() as u64).to_le_bytes());
+                        hasher.update(digest.as_bytes());
+                    }
+                }
                 let closure_digest = hasher.finalize().to_hex().to_string();
                 (
                     tf.as_str(),

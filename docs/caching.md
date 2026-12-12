@@ -82,6 +82,15 @@ selected tests execute without result reuse.
     By default, adding or removing a directory entry invalidates each recorded consumer.
     [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
 
+    In one-shot strict Verify runs with symbol tracing on CPython 3.12.15, an empty
+    distribution lookup in a subdirectory can depend on just its inventory. Editing an
+    existing file can preserve that hit. Changing membership, including adding an ignored
+    file, invalidates it. This applies to the stock lookup through an absolute path when
+    the runner verifies the directory contents before and after the run. Ordinary listings,
+    possible distribution metadata and incomplete traces retain broader dependencies.
+    Direct file reads and static dependencies still count.
+    [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
+
     A worker can reuse an empty distribution lookup while another test replaces a declared
     root-level output such as `log.txt`. This applies to one-shot Verify runs with symbol
     tracing on CPython 3.12.15. The worker must observe the standard library build and reuse

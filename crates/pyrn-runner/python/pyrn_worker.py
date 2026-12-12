@@ -688,6 +688,7 @@ class _ActiveTestCapture:
         "read_assets",
         "boot_absent_assets",
         "listed_dirs",
+        "metadata_inventory_dirs",
         "metadata_root_absent",
         "env_vars_read",
         "taint_reasons",
@@ -712,6 +713,7 @@ class _ActiveTestCapture:
         self.read_assets: set[str] = set()
         self.boot_absent_assets: set[str] = set()
         self.listed_dirs: set[str] = set()
+        self.metadata_inventory_dirs: set[str] = set()
         self.metadata_root_absent = False
         self.env_vars_read: set[str] = set()
         self.taint_reasons = taint_reasons
@@ -721,11 +723,16 @@ class _ActiveTestCapture:
 
 
 class _CollectionCapture:
-    __slots__ = ("read_assets", "listed_dirs", "metadata_root_absent", "env_vars_read", "taint_reasons")
+    __slots__ = (
+        "read_assets", "listed_dirs", "unowned_dirs", "metadata_inventory_dirs",
+        "metadata_root_absent", "env_vars_read", "taint_reasons",
+    )
 
     def __init__(self) -> None:
         self.read_assets: set[str] = set()
         self.listed_dirs: set[str] = set()
+        self.unowned_dirs: set[str] = set()
+        self.metadata_inventory_dirs: set[str] = set()
         self.metadata_root_absent = False
         self.env_vars_read: set[str] = set()
         self.taint_reasons: set[str] = set()
@@ -743,6 +750,7 @@ class _ImportCapture(_CollectionCapture):
     ) -> None:
         target.read_assets.update(self.read_assets)
         target.listed_dirs.update(self.listed_dirs)
+        target.metadata_inventory_dirs.update(self.metadata_inventory_dirs)
         target.metadata_root_absent |= self.metadata_root_absent
         target.env_vars_read.update(self.env_vars_read)
         target.taint_reasons.update(self.taint_reasons)
@@ -1071,6 +1079,10 @@ def _record_audit_dir_path(
             if taint is not None:
                 col_cap.taint_reasons.add(taint)
                 tracer.record_import_taint(caller_rel, taint)
+        elif rel is not None and rel != "." and tracer._metadata_root_guard is not None:
+            # Don't attribute framework collection to an arbitrary module, but
+            # it cannot corroborate a metadata-only observation of the same path.
+            col_cap.unowned_dirs.add(rel)
 
 
 def _glob_wildcard_dir_probe(target_path: str) -> str:
@@ -1524,6 +1536,20 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         except (TypeError, ValueError):
             _record_audit_external_taint(tracer, cap, col_cap)
             return
+        # Only the exact native call in a pending stock lookup can defer its listing.
+        # A failed or interrupted lookup flushes the original stat as a broad dependency.
+        if event == "os.listdir" and tracer._metadata_root_listing is not None and type(path_arg) is str:
+            with contextlib.suppress(Exception):
+                listing = tracer._metadata_root_listing
+                use = tracer._metadata_root_use
+                if (
+                    use is not None and listing.inventory_use is use
+                    and use.cap is (cap if cap is not None else col_cap)
+                    and listing.saw_listdir and not listing.audited and path_arg == dir_str == use.path
+                    and tracer._metadata_root_guard[0](1) is listing.child and listing.child.f_lasti == _METADATA_LISTDIR
+                ):
+                    listing.audited = True
+                    return
         _record_audit_dir_path(tracer, cap, col_cap, dir_str)
     elif event == "sqlite3.connect":
         db_target, force_external = _resolve_sqlite_connect_target(args[0] if args else None)
@@ -2982,12 +3008,15 @@ _METADATA_CHILDREN_CALLER = 254
 _METADATA_CHILDREN_RETURN = 120
 _METADATA_LOOKUP_RETURN = 874
 _METADATA_LOOKUP_IMPL_CODE = "6e60f983b0edff71d337bab2bcdc8710513f18239dc2e932cc2b8175c3ce55ff"
+_METADATA_METHOD_CACHE_CODE = "dadfcbd0dc433ab288b12aa106c412ac255631af847997ebb9d4cccfa89889c9"
 _METADATA_FASTPATH_SEARCH_CODE = "71ea8de60887f6962d62fdfb240dae48efab64783aee92afc332544c23100b36"
 _METADATA_FINDER_GENERATOR_CODE = "bc4f16ddd5113dd9a6dd525a0a7772c6da209fb604824dce80524c10a5d2a668"
 _METADATA_LOOKUP_SEARCH_CODE = "79d2854fa0140501fd4135c4b5eeaf989200b4598639d9aac8a3e7d31987ae62"
 _METADATA_MISSING_CODE = "796c5b16410575091eee7abb598e634bf6a5991f7bd4655ae897c899b97ceb6e"
 _METADATA_PREPARED_BOOL_CODE = "d603cd2fbffc9da968ff6b60d5d99c076c03ec26d7fe4f76f0476d3ed467e15a"
-_METADATA_FASTPATH_MTIME_CALLER = 44
+# CPython 3.12.15 reports either LOAD_ATTR itself or its last cache
+# entry while the stock FastPath.mtime property is running.
+_METADATA_FASTPATH_MTIME_CALLERS = (26, 44)
 _METADATA_FASTPATH_MEMO_CALL = 46
 _METADATA_FINDER_SEARCH_CALLER = 46
 _METADATA_SEARCH_LOOKUP = 82
@@ -3008,25 +3037,29 @@ class _MetadataRootListing:
         self.child_events = child_events
         self.parent_events = parent_events
         self.saw_listdir = False
+        self.audited = False
         self.candidate_free = False
+        self.inventory_use: _MetadataRootUse | None = None
 
 
 class _MetadataRootUse:
     def __init__(
         self, parent: Any, cap: _ActiveTestCapture | _CollectionCapture, caller: str | None,
-        receipt: tuple, unchanged: Any,
+        receipt: tuple | None, unchanged: Any, path: str, rel: str,
     ) -> None:
         self.parent = parent
         self.cap = cap
         self.caller = caller
         self.receipt = receipt
         self.unchanged = unchanged
+        self.path = path
+        self.rel = rel
         self.called_cache = False
         self.search: Any = None
 
 
 def _metadata_root_guard() -> Any:
-    """Verify stock checkout-root metadata lookup provenance on CPython 3.12.15."""
+    """Verify stock empty metadata lookup provenance on CPython 3.12.15."""
     if sys.implementation.name != "cpython" or sys.version_info[:3] != (3, 12, 15):
         return None
 
@@ -3219,7 +3252,9 @@ def _metadata_root_guard() -> Any:
                 return False
         return True
 
-    def start(child: Any, root_path: str, tool: int, repo_tool: int) -> _MetadataRootListing | None:
+    def start(
+        child: Any, root_path: str, tool: int, repo_tool: int, fresh: _MetadataRootUse | None
+    ) -> _MetadataRootListing | None:
         parent = child.f_back
         if (
             parent is None or parent.f_lasti != _METADATA_CHILDREN_CALLER
@@ -3304,6 +3339,28 @@ def _metadata_root_guard() -> Any:
             or wrapped.__func__.__code__ is not producer.f_code
         ):
             return None
+        if fresh is not None:
+            # On the first lookup the stdlib wrapper installs the instance cache,
+            # then calls it with the stat result. A suppressed stat error yields None.
+            wrapper = producer.f_back
+            method = member(path_class, "lookup")
+            module = module_registry.get("importlib.metadata._functools")
+            if (
+                wrapper is None or wrapper.f_back is not fresh.parent
+                or native_type(method) is not FunctionType or wrapper.f_code is not method.__code__
+                or not matches_code(wrapper.f_code, _METADATA_METHOD_CACHE_CODE)
+                or native_type(module) is not ModuleType or wrapper.f_globals is not vars(module)
+                or wrapper.f_builtins is not builtin_dict or not plain_mapping(wrapper.f_locals)
+            ):
+                return None
+            state = wrapper.f_locals
+            args = state.get("args")
+            if (
+                state.get("self") is not path_obj or state.get("cached_method") is not cache
+                or state.get("bound_method") is not wrapped or state.get("method") is not wrapped.__func__
+                or native_type(args) is not native_tuple or native_len(args) != 1 or native_type(args[0]) is not float
+            ):
+                return None
 
         def ordinary_info(obj: Any) -> bool:
             values = instance_dict(obj, info_class)
@@ -3342,7 +3399,7 @@ def _metadata_root_guard() -> Any:
                 set_local(tool, child.f_code, child_events)
                 set_local(tool, parent.f_code, parent_events)
 
-    def memo_parent(parent: Any, receipt: tuple, tool: int, repo_tool: int) -> bool:
+    def memo_parent(parent: Any, receipt: tuple | None, tool: int, repo_tool: int, path: str) -> bool:
         namespace = stock_metadata()
         if (
             namespace is None or parent is None or parent.f_globals is not namespace
@@ -3365,18 +3422,25 @@ def _metadata_root_guard() -> Any:
             or member(path_class, "root") is not None
         ):
             return False
-        path_obj, _, cache, _, _ = receipt
-        values = instance_dict(path_obj, path_class)
         caller_values, parent_values = caller.f_locals, parent.f_locals
-        return (
-            plain_mapping(caller_values) and caller_values.get("path") is path_obj
-            and plain_mapping(parent_values) and parent_values.get("self") is path_obj
-            and caller_values.get("prepared") is parent_values.get("name")
-            and values is not None and set(values) == {"root", "lookup"} and values.get("lookup") is cache
-        )
+        if not plain_mapping(caller_values) or not plain_mapping(parent_values):
+            return False
+        path_obj = parent_values.get("self")
+        values = instance_dict(path_obj, path_class)
+        if (
+            caller_values.get("path") is not path_obj or caller_values.get("prepared") is not parent_values.get("name")
+            or values is None or native_type(values.get("root")) is not native_str or values["root"] != path
+        ):
+            return False
+        if receipt is None:
+            # No previous proof. Only a first invocation of the stock method cache
+            # can establish one, never an already installed but unobserved cache.
+            return set(values) == {"root"} and stock_method(path_class, "lookup", _METADATA_METHOD_CACHE_CODE)
+        return path_obj is receipt[0] and set(values) == {"root", "lookup"} and values.get("lookup") is receipt[2]
 
-    def memo_search(frame: Any, parent: Any, receipt: tuple, tool: int, repo_tool: int) -> bool:
-        if not memo_parent(parent, receipt, tool, repo_tool):
+    def memo_search(frame: Any, use: _MetadataRootUse, tool: int, repo_tool: int) -> bool:
+        parent, receipt = use.parent, use.receipt
+        if receipt is None or not memo_parent(parent, receipt, tool, repo_tool, use.path):
             return False
         namespace = parent.f_globals
         if (
@@ -4952,6 +5016,7 @@ class _WorkerTracer:
         self._metadata_root_listing: _MetadataRootListing | None = None
         self._metadata_root_use: _MetadataRootUse | None = None
         self._metadata_root_receipt: tuple | None = None
+        self._metadata_inventory_receipts: dict[str, tuple] = {}
         self._metadata_lookup_codes: dict[int, tuple[CodeType, int]] = {}
         self._fork_registration_codes: dict[int, tuple[CodeType, int]] = {}
         self._endpoint_context_codes: dict[int, tuple[CodeType, int, int | None, int]] = {}
@@ -5710,7 +5775,7 @@ class _WorkerTracer:
                     if monitor is not None:
                         mon.register_callback(self.tool_id, monitor.call_event, self._on_metadata_lookup_call)
                         self._metadata_monitor = monitor
-                        if self._metadata_root_boot_watch and self.repo_tool_id is not None:
+                        if self.repo_tool_id is not None and (self._metadata_root_boot_watch or self.capture_symbols):
                             self._metadata_root_guard = _metadata_root_guard()
                 mon.set_events(self.tool_id, mon.events.PY_START)
         _install_audit_hook()
@@ -5719,7 +5784,13 @@ class _WorkerTracer:
 
     def pause(self) -> None:
         global _ACTIVE_TRACER
-        self._reset_metadata_root()
+        # Never carry an in-flight observation across units. A later unit can
+        # reuse a completed non-root receipt only after rechecking the same
+        # FastPath, bound cache, lookup and frozen tables. Invalidation and
+        # uninstall still discard all of them.
+        self._finish_metadata_root_use()
+        self._metadata_root_listing = None
+        self._metadata_root_receipt = None
         self._taint_unfinished_signature()
         self._taint_unfinished_loaded_module_path()
         self.active = None
@@ -6138,10 +6209,12 @@ class _WorkerTracer:
         # A memo hit bypasses listdir, but the stock lookup still stats its
         # directory first. Keep that directory dependent even if it is absent.
         if callee is monitor.stat and type(path) is str:
-            if self._metadata_root_guard is not None and path == str(self.root):
+            if self._metadata_root_guard is not None and (
+                (self._metadata_root_boot_watch and path == str(self.root)) or path.startswith(self.root_str)
+            ):
                 self._finish_metadata_root_use()
                 with contextlib.suppress(Exception):
-                    if self._defer_metadata_root_stat(monitor.get_frame(1), cap, col_cap):
+                    if self._defer_metadata_stat(monitor.get_frame(1), cap, col_cap, path):
                         return
             _record_audit_dir_path(self, cap, col_cap, path or ".")
         else:
@@ -6151,29 +6224,52 @@ class _WorkerTracer:
         use = self._metadata_root_use
         self._metadata_root_use = None
         if use is not None:
-            if absent:
+            if absent and use.rel != ".":
+                use.cap.metadata_inventory_dirs.add(use.rel)
+                if use.caller is not None:
+                    self._import_captures.record(use.caller, "metadata_inventory_dirs", use.rel)
+                if use.receipt is not None and len(self._metadata_inventory_receipts) < 64:
+                    self._metadata_inventory_receipts[use.path] = use.receipt
+            elif absent:
                 use.cap.metadata_root_absent = True
                 if use.caller is not None:
                     self._import_captures.record(use.caller, "metadata_root_absent", ".")
             elif use.caller is not None:
-                use.cap.listed_dirs.add(".")
-                self.record_import_dir(use.caller, ".")
+                use.cap.listed_dirs.add(use.rel)
+                self.record_import_dir(use.caller, use.rel)
             else:
-                self._add_cap_dir(use.cap, ".")
+                self._add_cap_dir(use.cap, use.rel)
 
     def _reset_metadata_root(self) -> None:
         self._finish_metadata_root_use()
         self._metadata_root_listing = None
         self._metadata_root_receipt = None
+        self._metadata_inventory_receipts.clear()
 
-    def _defer_metadata_root_stat(
-        self, frame: Any, cap: _ActiveTestCapture | None, col_cap: _CollectionCapture | None
+    def _defer_metadata_stat(
+        self, frame: Any, cap: _ActiveTestCapture | None, col_cap: _CollectionCapture | None, path: str
     ) -> bool:
         guard = self._metadata_root_guard
-        receipt = self._metadata_root_receipt
         target = cap if cap is not None else col_cap
-        if guard is None or receipt is None or self._fixture_capture_stack or target is None:
+        if guard is None or self._fixture_capture_stack or target is None:
             return False
+        if path == str(self.root):
+            rel = "."
+            receipt = self._metadata_root_receipt
+            if not self._metadata_root_boot_watch or receipt is None:
+                return False
+        else:
+            if not self.capture_symbols or _ACTIVE_TRACER is not self:
+                return False
+            rel, symlink = _normalize_trace_repo_rel(
+                path, self.root_str, self.root_lower, self.real_root_str, self.real_root_lower
+            )
+            if (
+                not rel or symlink or path != self.root_str + rel.replace("/", os.sep)
+                or (not path.isascii() and any(0xD800 <= ord(ch) <= 0xDFFF for ch in path))
+            ):
+                return False
+            receipt = self._metadata_inventory_receipts.get(path)
         caller = None
         if cap is None:
             # Save import ownership now. The caller can be gone when a failed
@@ -6184,20 +6280,20 @@ class _WorkerTracer:
             )
             if caller is None:
                 return False
-        elif "." in cap.listed_dirs:
+        elif rel in cap.listed_dirs:
             return False
         parent = frame.f_back
         _, _, _, _, memo_parent, _, checkpoint, _ = guard
         if (
-            not memo_parent(parent, receipt, self.tool_id, self.repo_tool_id)
-            or frame.f_globals is not parent.f_globals or parent.f_lasti != _METADATA_FASTPATH_MTIME_CALLER
+            not memo_parent(parent, receipt, self.tool_id, self.repo_tool_id, path)
+            or frame.f_globals is not parent.f_globals or parent.f_lasti not in _METADATA_FASTPATH_MTIME_CALLERS
         ):
             return False
         unchanged = checkpoint()
         if unchanged is None:
             return False
         self._arm_metadata_root_code(parent.f_code, sys.monitoring.events.CALL)
-        self._metadata_root_use = _MetadataRootUse(parent, target, caller, receipt, unchanged)
+        self._metadata_root_use = _MetadataRootUse(parent, target, caller, receipt, unchanged, path, rel)
         return True
 
     def _arm_metadata_root_code(self, code: CodeType, events: int) -> None:
@@ -6211,11 +6307,17 @@ class _WorkerTracer:
         if guard is None or (_ACTIVE_TRACER is not self and _COLLECTION_ASSET_OBSERVER is not self):
             return
         get_frame, _, reviewed_child, start, _, memo_search, _, _ = guard
-        if code.co_qualname == "FastPath.children" and reviewed_child(code):
+        if code.co_qualname == "FastPath.children":
             # An overlapping or failed constructor cannot certify another object.
             self._metadata_root_listing = None
-            listing = start(get_frame(2), str(self.root), self.tool_id, self.repo_tool_id)
+            use = self._metadata_root_use
+            fresh = use if use is not None and use.receipt is None else None
+            if (fresh is None and not self._metadata_root_boot_watch) or not reviewed_child(code):
+                return
+            path = fresh.path if fresh is not None else str(self.root)
+            listing = start(get_frame(2), path, self.tool_id, self.repo_tool_id, fresh)
             if listing is not None:
+                listing.inventory_use = fresh
                 self._metadata_root_listing = listing
                 for frame, previous in ((listing.child, listing.child_events), (listing.parent, listing.parent_events)):
                     self._metadata_root_codes.setdefault(id(frame.f_code), (frame.f_code, previous))
@@ -6227,7 +6329,7 @@ class _WorkerTracer:
             if frame.f_back is use.parent:
                 if (
                     use.called_cache and use.unchanged()
-                    and memo_search(frame, use.parent, use.receipt, self.tool_id, self.repo_tool_id)
+                    and memo_search(frame, use, self.tool_id, self.repo_tool_id)
                 ):
                     use.search = frame
                     self._arm_metadata_root_code(code, sys.monitoring.events.PY_RETURN)
@@ -6243,8 +6345,9 @@ class _WorkerTracer:
         get_frame, listdir, _, _, _, _, _, _ = guard
         frame = get_frame(2)
         if listing is not None and frame is listing.child and offset == _METADATA_LISTDIR:
-            listing.saw_listdir = callee is listdir and type(argument) is str and argument == str(self.root)
-        if use is not None and frame is use.parent and offset == _METADATA_FASTPATH_MEMO_CALL:
+            expected = listing.inventory_use.path if listing.inventory_use is not None else str(self.root)
+            listing.saw_listdir = callee is listdir and type(argument) is str and argument == expected
+        if use is not None and use.receipt is not None and frame is use.parent and offset == _METADATA_FASTPATH_MEMO_CALL:
             use.called_cache = callee is use.receipt[2] and type(argument) is float
 
     def _on_metadata_root_return(self, frame: Any, offset: int, value: Any) -> None:
@@ -6271,7 +6374,12 @@ class _WorkerTracer:
         elif listing is not None and frame is listing.parent:
             self._metadata_root_listing = None
             if offset == _METADATA_LOOKUP_RETURN and value is None and listing.candidate_free:
-                self._metadata_root_receipt = listing.finish()
+                fresh = listing.inventory_use
+                if fresh is None:
+                    self._metadata_root_receipt = listing.finish()
+                elif fresh is self._metadata_root_use and listing.audited:
+                    fresh.receipt = listing.finish()
+                    fresh.called_cache = fresh.receipt is not None
 
         use = self._metadata_root_use
         if use is not None and frame is use.search:
@@ -6281,7 +6389,7 @@ class _WorkerTracer:
                 and (self.active is use.cap or self.collect_cap is use.cap
                      or (_COLLECTION_ASSET_OBSERVER is self and self._retained_collection_cap is use.cap))
                 and not self._fixture_capture_stack and use.unchanged()
-                and memo_search(frame, use.parent, use.receipt, self.tool_id, self.repo_tool_id)
+                and memo_search(frame, use, self.tool_id, self.repo_tool_id)
                 and use.unchanged()
             )
 
@@ -6469,16 +6577,22 @@ class _WorkerTracer:
         if self.untraced_imports_occurred:
             cap.taint_reasons.add("dynamic:daemon_untraced_imports")
         cap.boot_absent_assets.update(self._boot_absent_assets)
-        for col in (self._boot_collect_cap, self._retained_collection_cap, self._unit_collect_cap):
+        collections = (self._boot_collect_cap, self._retained_collection_cap, self._unit_collect_cap)
+        for col in collections:
             if col is None:
                 continue
             cap.read_assets.update(col.read_assets)
             cap.listed_dirs.update(col.listed_dirs)
+            cap.metadata_inventory_dirs.update(col.metadata_inventory_dirs)
             cap.metadata_root_absent |= col.metadata_root_absent
             cap.taint_reasons.update(col.taint_reasons)
             cap.env_vars_read.update(col.env_vars_read)
 
         self._import_captures.merge_into(cap, self.capture_symbols)
+        if cap.metadata_inventory_dirs:
+            for col in collections:
+                if col is not None:
+                    cap.listed_dirs.update(cap.metadata_inventory_dirs & col.unowned_dirs)
 
     def _hypothesis_taint(self, item: Any, markers: list[str]) -> str | None:
         if any(type(marker) is str and marker == "hypothesis" for marker in markers):
@@ -6639,8 +6753,12 @@ class _WorkerTracer:
             rec["read_assets"] = sorted(cap.read_assets)
         if cap.boot_absent_assets:
             rec["boot_absent_assets"] = sorted(cap.boot_absent_assets)
-        if cap.listed_dirs:
-            rec["listed_dirs"] = sorted(cap.listed_dirs)
+        # Ordinary observations always dominate, including those inherited from
+        # collection, shared imports and cached fixtures. Never serialize entry names.
+        if cap.listed_dirs or cap.metadata_inventory_dirs:
+            rec["listed_dirs"] = sorted(cap.listed_dirs | cap.metadata_inventory_dirs)
+            if not taint_reasons and (verified := cap.metadata_inventory_dirs - cap.listed_dirs):
+                rec["metadata_inventory_dirs"] = sorted(verified)
         if cap.metadata_root_absent and "." not in cap.listed_dirs:
             rec["metadata_root_absent"] = True
         if cap.env_vars_read:
@@ -13654,6 +13772,7 @@ def main() -> int:
                     capture is not None
                     and (
                         capture.listed_dirs
+                        or capture.metadata_inventory_dirs
                         or capture.metadata_root_absent
                         or _UNVERIFIED_DIRECTORY_PATH_TAINT in capture.taint_reasons
                     )

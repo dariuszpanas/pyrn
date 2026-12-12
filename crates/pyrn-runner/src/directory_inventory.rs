@@ -1,5 +1,6 @@
 //! Live inventory proofs for directory reads reported by worker tracing.
 
+use crate::SlotRole;
 use pyrn_core::{
     CacheSafety, DependencyGraph, DynamicTraceIndex, EdgeKind, TestCacheKeyRecord, base_nodeid,
 };
@@ -264,6 +265,7 @@ impl DirectoryVersion {
 struct DirectoryInventory {
     digest: blake3::Hash,
     version: DirectoryVersion,
+    metadata_candidate_free: bool,
 }
 
 impl DirectoryInventory {
@@ -284,6 +286,7 @@ impl DirectoryInventory {
         }
         let version = DirectoryVersion::read(&path)?;
         let mut digest = blake3::Hasher::new();
+        let mut metadata_candidate_free = relative != ".";
         digest.update(b"pyrn.directory-inventory.v1\0");
         // Native order matters because a caller may consume only the first entry.
         for (index, entry) in fs::read_dir(&path).ok()?.enumerate() {
@@ -300,6 +303,9 @@ impl DirectoryInventory {
                 return None;
             };
             let name = entry.file_name();
+            metadata_candidate_free &= name.to_str().is_some_and(|name| {
+                name.is_ascii() && !pyrn_core::graph::is_root_metadata_candidate_path(name)
+            });
             let bytes = name.as_encoded_bytes();
             digest.update(tag);
             digest.update(&(bytes.len() as u64).to_le_bytes());
@@ -308,6 +314,7 @@ impl DirectoryInventory {
         (DirectoryVersion::read(&path)? == version).then(|| Self {
             digest: digest.finalize(),
             version,
+            metadata_candidate_free,
         })
     }
 }
@@ -381,9 +388,36 @@ impl DirectoryInventories {
         self.metadata_root_absence
     }
 
+    pub(crate) fn verified_metadata_inventories(
+        &self,
+        files: &BTreeSet<String>,
+        graph: &DependencyGraph,
+        role: SlotRole,
+    ) -> BTreeMap<String, BTreeMap<String, String>> {
+        if role != SlotRole::Verify {
+            return BTreeMap::new();
+        }
+        files
+            .iter()
+            .filter_map(|file| {
+                let dirs = graph.metadata_inventory_dirs(file)?;
+                let verified: BTreeMap<_, _> = dirs
+                    .iter()
+                    .filter_map(|dir| {
+                        let proof = self.broad.get(dir)?;
+                        proof
+                            .metadata_candidate_free
+                            .then(|| (dir.clone(), proof.digest.to_hex().to_string()))
+                    })
+                    .collect();
+                (!verified.is_empty()).then(|| (file.clone(), verified))
+            })
+            .collect()
+    }
+
     fn listed_dirs<'a>(
         traces: &'a DynamicTraceIndex,
-        graph: &DependencyGraph,
+        graph: &'a DependencyGraph,
         nodeid: &str,
         file: &str,
     ) -> impl Iterator<Item = &'a str> + Clone {
@@ -394,10 +428,18 @@ impl DirectoryInventories {
             .map(|deps| &deps.listed_dirs);
         let implicit_root = graph.requires_broad_root_inventory(file)
             && dirs.is_none_or(|dirs| !dirs.contains("."));
+        // Skipping a file-level content edge depends on this inventory even
+        // for siblings whose own trace did not enumerate the directory.
+        let shared = graph
+            .metadata_inventory_dirs(file)
+            .into_iter()
+            .flatten()
+            .filter(move |dir| dirs.is_none_or(|dirs| !dirs.contains(*dir)));
         implicit_root
             .then_some(".")
             .into_iter()
             .chain(dirs.into_iter().flatten().map(String::as_str))
+            .chain(shared.map(String::as_str))
     }
 
     pub(crate) fn bind_keys(
@@ -483,6 +525,78 @@ impl DirectoryInventories {
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_inventory_is_rechecked_for_a_sibling_without_its_own_listing() {
+        use pyrn_core::{DynamicTestTrace, DynamicTraceFile, GraphConfig, InMemoryTree};
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("payload"), b"initial").unwrap();
+        let file = "test_inventory.py";
+        let sibling = "test_inventory.py::test_sibling";
+        let mut tree = InMemoryTree::default();
+        tree.insert(
+            file,
+            b"def test_lookup(): pass\ndef test_sibling(): pass\n".to_vec(),
+        );
+        let make = |nodeid: &str| DynamicTestTrace {
+            nodeid: nodeid.to_owned(),
+            file_path: file.to_owned(),
+            outcome: "passed".to_owned(),
+            ..Default::default()
+        };
+        let mut lookup = make("test_inventory.py::test_lookup");
+        lookup.listed_dirs.push("data".to_owned());
+        lookup.metadata_inventory_dirs.push("data".to_owned());
+        let traces = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            &[lookup, make(sibling)],
+            0.0,
+            "3.12".to_owned(),
+            "sys.monitoring+audit+environ+symbols".to_owned(),
+        ));
+        let graph = DependencyGraph::build(&tree, Some(&traces), GraphConfig::default());
+        let files = BTreeSet::from([file.to_owned()]);
+        let observe = || {
+            DirectoryInventories::observe_before_run(root.path(), &files, &graph, &traces, false)
+        };
+        let mut inventories = observe();
+        assert!(
+            inventories.verified_metadata_inventories(&files, &graph, SlotRole::Verify)[file]
+                .contains_key("data")
+        );
+        assert!(
+            inventories
+                .verified_metadata_inventories(&files, &graph, SlotRole::Agent)
+                .is_empty()
+        );
+        fs::write(data.join("payload"), b"changed").unwrap();
+        assert_eq!(
+            inventories.recheck_after_run(
+                root.path(),
+                &traces,
+                &graph,
+                false,
+                [sibling].into_iter()
+            ),
+            None
+        );
+        fs::create_dir(data.join("Example.DIST-INFO")).unwrap();
+        assert_eq!(
+            inventories
+                .recheck_after_run(root.path(), &traces, &graph, false, [sibling].into_iter())
+                .as_deref(),
+            Some("data")
+        );
+        assert!(!inventories.has_proof(&traces, &graph, sibling, file));
+        // A new, stable snapshot containing a distribution still requires broad dependencies.
+        assert!(
+            observe()
+                .verified_metadata_inventories(&files, &graph, SlotRole::Verify)
+                .is_empty()
+        );
+    }
 
     #[test]
     fn failed_metadata_watch_invalidates_matching_root_snapshots() {

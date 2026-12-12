@@ -1502,6 +1502,12 @@ enum MetadataRootDependency {
     Broad,
 }
 
+#[derive(Debug, Clone)]
+struct MetadataInventoryDependency {
+    dirs: BTreeSet<String>,
+    symbol_paths: BTreeSet<String>,
+}
+
 /// Full compiled repository dependency graph and BLAKE3 index.
 #[derive(Debug, Clone)]
 pub struct DependencyGraph {
@@ -1524,6 +1530,7 @@ pub struct DependencyGraph {
     /// Directory-prefix asset subscriptions: `dir_prefix -> BTreeSet<test_file>`.
     pub dir_watchers: BTreeMap<String, BTreeSet<String>>,
     metadata_root_files: BTreeMap<String, MetadataRootDependency>,
+    metadata_inventory_files: BTreeMap<String, MetadataInventoryDependency>,
     /// All discovered test nodes.
     pub tests: Vec<TestNode>,
     /// Test file -> indices into `self.tests`.
@@ -1780,6 +1787,15 @@ impl DependencyGraph {
     #[must_use]
     pub fn requires_broad_root_inventory(&self, file: &str) -> bool {
         self.metadata_root_files.get(file) == Some(&MetadataRootDependency::Broad)
+    }
+
+    /// Nonroot metadata listings eligible for live inventory checks. All siblings
+    /// share one dependency closure, so one missing base trace vetoes the whole file.
+    #[must_use]
+    pub fn metadata_inventory_dirs(&self, file: &str) -> Option<&BTreeSet<String>> {
+        self.metadata_inventory_files
+            .get(file)
+            .map(|deps| &deps.dirs)
     }
 
     pub(crate) fn requires_metadata_root_absence(&self, file: &str) -> bool {
@@ -4749,6 +4765,42 @@ impl DependencyGraph {
                 })
                 .collect()
         });
+        let metadata_inventory_files = dynamic.map_or_else(BTreeMap::new, |index| {
+            index
+                .by_test_file
+                .iter()
+                .filter_map(|(file, deps)| {
+                    if !deps.has_verified_inventory_dirs() || py_files.get(file)?.parse_fallback {
+                        return None;
+                    }
+                    let mut covered = 0;
+                    for &idx in tests_by_file.get(file)? {
+                        let base = index.by_base_nodeid.get(&base_nodeid(&tests[idx].nodeid))?;
+                        if !verified_trace_flags[idx].0
+                            || !verified_trace_flags[idx].1
+                            || !base.taint_reasons.is_empty()
+                            || test_has_untraced_non_fn_fixture[idx]
+                            || per_test_deferred_non_fn_teardown[idx]
+                        {
+                            return None;
+                        }
+                        covered += base.dynamic_test_count;
+                    }
+                    // Extra dynamic siblings and records attributed to a different file
+                    // cannot furnish coverage for this file's shared cache closure.
+                    if covered != deps.dynamic_test_count {
+                        return None;
+                    }
+                    Some((
+                        file.clone(),
+                        MetadataInventoryDependency {
+                            dirs: deps.metadata_inventory_dirs.clone(),
+                            symbol_paths: deps.inventory_symbol_paths()?,
+                        },
+                    ))
+                })
+                .collect()
+        });
         let test_boot_absent_assets = dynamic.map_or_else(BTreeMap::new, |index| {
             tests
                 .iter()
@@ -4779,6 +4831,7 @@ impl DependencyGraph {
             reverse_deps,
             dir_watchers,
             metadata_root_files,
+            metadata_inventory_files,
             tests,
             tests_by_file,
             test_safety,
@@ -5570,19 +5623,69 @@ impl DependencyGraph {
         start_file: &str,
         symbol_aware: bool,
     ) -> Option<IndexedClosure> {
-        self.dependency_closure_with_scope(start_file, symbol_aware, None)
+        self.dependency_closure_with_scope(start_file, symbol_aware, None, None)
     }
 
     pub(crate) fn cache_dependency_closure_indexed(
         &self,
         start_file: &str,
         symbol_aware: bool,
+        inventories: Option<&BTreeMap<String, String>>,
     ) -> Option<IndexedClosure> {
         self.dependency_closure_with_scope(
             start_file,
             symbol_aware,
             self.initializer_preamble_traces.get(start_file),
+            inventories,
         )
+    }
+
+    // Directory expansions and actual reads share DynamicTraceAsset. Keep every
+    // direct read, executed file, boot probe and mixed static edge. Each overlapping
+    // watcher must independently qualify and have a live proof. The root listing
+    // covers only top-level files and can never qualify here.
+    fn inventory_only_edge(
+        &self,
+        file: &str,
+        path: &str,
+        inventories: &BTreeMap<String, String>,
+    ) -> bool {
+        if self
+            .dynamic_file_refs
+            .get(path)
+            .is_some_and(|owners| owners.contains(file))
+            || self
+                .metadata_inventory_files
+                .get(file)
+                .is_none_or(|deps| deps.symbol_paths.contains(path))
+        {
+            return false;
+        }
+        let Some(edge) = self
+            .forward_deps
+            .get(file)
+            .and_then(|edges| edges.get(path))
+        else {
+            return false;
+        };
+        if edge.kinds.len() != 1 || !edge.kinds.contains(&EdgeKind::DynamicTraceAsset) {
+            return false;
+        }
+        let mut covered = false;
+        for (end, _) in path.match_indices('/') {
+            let dir = &path[..end];
+            if self
+                .dir_watchers
+                .get(dir)
+                .is_some_and(|owners| owners.contains(file))
+            {
+                if !inventories.contains_key(dir) {
+                    return false;
+                }
+                covered = true;
+            }
+        }
+        covered
     }
 
     fn dependency_closure_with_scope(
@@ -5590,6 +5693,7 @@ impl DependencyGraph {
         start_file: &str,
         symbol_aware: bool,
         initializer_preambles: Option<&BTreeSet<String>>,
+        inventories: Option<&BTreeMap<String, String>>,
     ) -> Option<IndexedClosure> {
         let &start_id = self.node_index.get(start_file)?;
         let scoped = if symbol_aware {
@@ -5597,6 +5701,7 @@ impl DependencyGraph {
                 start_id,
                 ClosureWalk::FallbackOnSourceOrNamespace,
                 initializer_preambles,
+                inventories,
             )
         } else {
             None
@@ -5604,7 +5709,8 @@ impl DependencyGraph {
         // An observer can inspect an object supplied by a sibling edge. Start the
         // unpruned walk from the root as soon as the scoped walk encounters that
         // fallback, so its result also includes hazards on later branches.
-        let mut closure = scoped.unwrap_or_else(|| self.walk_unpruned_dependency_closure(start_id));
+        let mut closure =
+            scoped.unwrap_or_else(|| self.walk_unpruned_dependency_closure(start_id, inventories));
         if closure.source_introspection {
             for (i, slot) in closure.visited.iter().enumerate() {
                 if slot.is_some() && !self.node_meta[i].is_hub {
@@ -5615,8 +5721,12 @@ impl DependencyGraph {
         Some(closure)
     }
 
-    fn walk_unpruned_dependency_closure(&self, start_id: u32) -> IndexedClosure {
-        self.try_walk_dependency_closure_indexed(start_id, ClosureWalk::Unpruned, None)
+    fn walk_unpruned_dependency_closure(
+        &self,
+        start_id: u32,
+        inventories: Option<&BTreeMap<String, String>>,
+    ) -> IndexedClosure {
+        self.try_walk_dependency_closure_indexed(start_id, ClosureWalk::Unpruned, None, inventories)
             .expect("unpruned closure does not fall back")
     }
 
@@ -5626,6 +5736,7 @@ impl DependencyGraph {
         start_id: u32,
         mode: ClosureWalk,
         initializer_preambles: Option<&BTreeSet<String>>,
+        inventories: Option<&BTreeMap<String, String>>,
     ) -> Option<IndexedClosure> {
         let symbol_aware = !matches!(mode, ClosureWalk::Unpruned);
         let fallback_on_source = matches!(mode, ClosureWalk::FallbackOnSourceOrNamespace);
@@ -5732,6 +5843,17 @@ impl DependencyGraph {
                 }
 
                 let nid = edge.next_id as usize;
+                if let Some(proofs) = inventories
+                    && curr_id == start_id
+                    && edge.only_repo_asset
+                    && self.inventory_only_edge(
+                        &self.node_names[cid],
+                        &self.node_names[nid],
+                        proofs,
+                    )
+                {
+                    continue;
+                }
                 let next_meta = &self.node_meta[nid];
                 let want_expand =
                     !(edge.only_repo_asset && !meta.can_exec_assets && next_meta.is_py);
@@ -9680,8 +9802,9 @@ impl DependencyGraph {
                             tf_id,
                             ClosureWalk::FallbackOnNamespace,
                             None,
+                            None,
                         )
-                        .unwrap_or_else(|| self.walk_unpruned_dependency_closure(tf_id));
+                        .unwrap_or_else(|| self.walk_unpruned_dependency_closure(tf_id, None));
                     let mut out = Vec::with_capacity(entries.len());
                     for (imp, mask) in entries {
                         let mask = *mask;

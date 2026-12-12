@@ -5544,6 +5544,137 @@ def test_distribution_absent():
 }
 
 #[tokio::test]
+async fn metadata_inventory_separates_memoized_lookups_from_content_reads() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:3] == (3, 12, 15)"])
+        .output()
+        .expect("check reviewed metadata interpreter")
+        .status
+        .success()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    write_text(&repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n");
+    write_text(&repo.join(".gitignore"), "*.ignored\n");
+    write_text(&repo.join("metadata_root/indexed.txt"), "original");
+    let lookup = r#"from importlib.metadata import DistributionFinder, MetadataPathFinder
+from pathlib import Path
+import os
+
+
+def test_inventory():
+    directory = str(Path.cwd() / ''.join(('metadata', '_root')))
+    context = DistributionFinder.Context(name='inventory-control', path=[directory])
+    assert list(MetadataPathFinder.find_distributions(context)) == []
+"#;
+    for file in ["test_01_inventory.py", "test_02_inventory.py"] {
+        write_text(&repo.join("tests").join(file), lookup);
+    }
+    write_text(
+        &repo.join("tests/test_mixed.py"),
+        &format!("{lookup}    assert 'indexed.txt' in os.listdir(directory)\n"),
+    );
+    write_text(
+        &repo.join("tests/test_content.py"),
+        "from pathlib import Path\n\ndef test_content():\n    assert Path('metadata_root/indexed.txt').read_text() == 'original'\n",
+    );
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    env.insert("PYTHONHASHSEED".to_owned(), "0".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS", "VIRTUAL_ENV"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            targets: vec!["tests".to_owned()],
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let consumers = [
+        "tests/test_01_inventory.py::test_inventory",
+        "tests/test_02_inventory.py::test_inventory",
+    ];
+    let mixed = "tests/test_mixed.py::test_inventory";
+    let content = "tests/test_content.py::test_content";
+    let outcome = |report: &pyrn_runner::protocol::RunReport, nodeid: &str| {
+        report
+            .results
+            .iter()
+            .find(|row| row.nodeid == nodeid)
+            .expect(nodeid)
+            .outcome
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run().await.expect("collect directory observations");
+    assert_eq!(cold.report.passed, 4, "{:?}", cold.report.results);
+    assert_eq!(cold.report.worker_restarts, 0);
+    for consumer in consumers.into_iter().chain([mixed]) {
+        let trace = cold
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid == consumer)
+            .expect(consumer);
+        assert!(trace.listed_dirs.iter().any(|dir| dir == "metadata_root"));
+        assert_eq!(
+            trace
+                .metadata_inventory_dirs
+                .iter()
+                .any(|dir| dir == "metadata_root"),
+            consumer != mixed,
+            "{trace:?}"
+        );
+    }
+    let seeded = run().await.expect("establish live directory snapshots");
+    assert_eq!(seeded.report.exit_code, 0, "{:?}", seeded.report.results);
+    let warm = run().await.expect("reuse verified results");
+    assert_eq!(warm.report.tests_cached, 4, "{:?}", warm.report.results);
+
+    write_text(&repo.join("metadata_root/indexed.txt"), "edited");
+    let edited = run().await.expect("change only file contents");
+    assert_eq!(outcome(&edited.report, content), TestOutcome::Failed);
+    assert_eq!(outcome(&edited.report, mixed), TestOutcome::Passed);
+    for consumer in consumers {
+        assert_eq!(
+            outcome(&edited.report, consumer),
+            TestOutcome::Cached,
+            "{:?}",
+            edited.report.results
+        );
+    }
+
+    write_text(&repo.join("metadata_root/added.ignored"), "");
+    let added = run().await.expect("add a non-distribution file");
+    for consumer in consumers {
+        assert_eq!(outcome(&added.report, consumer), TestOutcome::Passed);
+    }
+    let warm = run().await.expect("reuse results for the new inventory");
+    for consumer in consumers {
+        assert_eq!(outcome(&warm.report, consumer), TestOutcome::Cached);
+    }
+    fs::create_dir(repo.join("metadata_root/inventory_control-1.0.dist-info")).unwrap();
+    let changed = run().await.expect("add matching distribution");
+    for consumer in consumers.into_iter().chain([mixed]) {
+        assert_eq!(outcome(&changed.report, consumer), TestOutcome::Failed);
+    }
+}
+
+#[tokio::test]
 async fn live_directory_inventory_invalidates_only_listing_consumers() {
     let Some(python) = test_python() else {
         return;
