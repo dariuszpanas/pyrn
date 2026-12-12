@@ -191,6 +191,9 @@ pub struct DynamicTestTrace {
     /// Repository-relative directories listed/globbed during this test (`os.listdir`/`os.scandir`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listed_dirs: Vec<String>,
+    /// Nonroot entries in `listed_dirs` observed only by verified, empty stock metadata lookups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata_inventory_dirs: Vec<String>,
     /// A verified stock metadata lookup observed no candidates at the checkout root.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub metadata_root_absent: bool,
@@ -214,6 +217,31 @@ pub struct DynamicTestTrace {
 }
 
 impl DynamicTestTrace {
+    // Validate before compaction can fold distinct spellings into one listing. Keep
+    // the receipt per test even when the listing itself moves to file_shared.
+    fn validate_metadata_inventory_dirs(&mut self) {
+        if self.metadata_inventory_dirs.is_empty() {
+            return;
+        }
+        if self
+            .nodeid
+            .split_once("::")
+            .is_none_or(|(file, _)| normalize_rel_path(file) != normalize_rel_path(&self.file_path))
+            || self
+                .metadata_inventory_dirs
+                .iter()
+                .any(|dir| !canonical_inventory_path(dir) || !self.listed_dirs.contains(dir))
+            || self
+                .listed_dirs
+                .iter()
+                .any(|dir| dir != "." && !canonical_inventory_path(dir))
+        {
+            self.metadata_inventory_dirs.clear();
+            self.taint_reasons
+                .push("dynamic:unverified_directory_path".to_owned());
+        }
+    }
+
     /// Hide environment dependencies on an export copy. Replay must rerun this test
     /// because its cache key can no longer account for those reads.
     pub fn redact_env_reads(&mut self) {
@@ -365,6 +393,11 @@ fn insert_str_if_absent(set: &mut BTreeSet<String>, value: &str) {
     }
 }
 
+fn canonical_inventory_path(path: &str) -> bool {
+    !path.contains(['\\', '\0', ':'])
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
 fn normalize_listed_directory(path: &str) -> String {
     let normalized = normalize_rel_path(path);
     if normalized.is_empty() && !path.is_empty() {
@@ -389,6 +422,8 @@ impl DynamicTraceFile {
     ) -> Self {
         let normalize = |trace: &DynamicTestTrace| {
             let mut norm = trace.clone();
+            norm.validate_metadata_inventory_dirs();
+            norm.metadata_inventory_dirs = sort_dedup_vec(norm.metadata_inventory_dirs);
             norm.file_path = normalize_rel_path(&norm.file_path);
             norm.executed_py_files = sort_dedup_vec(
                 norm.executed_py_files
@@ -550,6 +585,8 @@ pub struct AggregatedDynamicDeps {
     pub read_assets: BTreeSet<String>,
     pub boot_absent_assets: BTreeSet<String>,
     pub listed_dirs: BTreeSet<String>,
+    /// Every observation of each directory has matching metadata-only evidence.
+    pub metadata_inventory_dirs: BTreeSet<String>,
     /// A verified root metadata observation with no broad root listing in the aggregate.
     pub metadata_root_absent: bool,
     pub(crate) has_metadata_root_observation: bool,
@@ -589,6 +626,46 @@ pub struct AggregatedDynamicDeps {
 }
 
 impl AggregatedDynamicDeps {
+    pub(crate) fn has_verified_inventory_dirs(&self) -> bool {
+        !self.metadata_inventory_dirs.is_empty()
+            && self.verified_pep669_audit
+            && self.verified_symbols
+            && self.taint_reasons.is_empty()
+            // A sibling's malformed ordinary listing could alias a verified directory.
+            && self.listed_dirs.iter().all(|dir| dir == "." || canonical_inventory_path(dir))
+    }
+
+    // Collection can record a symbol without recording its file in executed_py_files.
+    // Keep those paths in the cache closure even when their only edge is a listing.
+    pub(crate) fn inventory_symbol_paths(&self) -> Option<BTreeSet<String>> {
+        let mut paths = BTreeSet::new();
+        for entry in &self.executed_symbols {
+            let (path, symbol) = entry.split_once("::")?;
+            if !canonical_inventory_path(path) || symbol.is_empty() || symbol.contains("::") {
+                return None;
+            }
+            if path
+                .match_indices('/')
+                .any(|(end, _)| self.metadata_inventory_dirs.contains(&path[..end]))
+            {
+                insert_str_if_absent(&mut paths, path);
+            }
+        }
+        Some(paths)
+    }
+
+    fn record_listing(&mut self, directory: &str, metadata_only: bool) {
+        if !self.listed_dirs.contains(directory) {
+            self.listed_dirs.insert(directory.to_owned());
+            if metadata_only {
+                self.metadata_inventory_dirs.insert(directory.to_owned());
+            }
+        } else if !metadata_only {
+            // Never resurrect a proof after an ordinary observation, in either merge order.
+            self.metadata_inventory_dirs.remove(directory);
+        }
+    }
+
     fn merge_metadata_root_absence(&mut self, observed: bool) {
         self.has_metadata_root_observation |= observed;
         if !(observed || self.metadata_root_absent) {
@@ -897,6 +974,7 @@ impl DynamicTraceIndex {
         let getattr_ctx_verified = is_verified_getattr_ctx_backend(backend);
         let cwd_abspath_verified = is_verified_cwd_abspath_backend(backend);
         for mut t in tests {
+            t.validate_metadata_inventory_dirs();
             t.file_path = normalize_rel_path(&t.file_path);
             let base = base_nodeid(&t.nodeid);
             let has_gap_taint = t.taint_reasons.iter().any(|r| {
@@ -950,8 +1028,9 @@ impl DynamicTraceIndex {
             }
             for dir in &t.listed_dirs {
                 let clean = normalize_listed_directory(dir);
-                insert_str_if_absent(&mut file_agg.listed_dirs, &clean);
-                insert_str_if_absent(&mut base_agg.listed_dirs, &clean);
+                let metadata_only = t.metadata_inventory_dirs.contains(dir);
+                file_agg.record_listing(&clean, metadata_only);
+                base_agg.record_listing(&clean, metadata_only);
             }
             for env_k in &t.env_vars_read {
                 insert_str_if_absent(&mut file_agg.env_vars_read, env_k);
@@ -973,8 +1052,15 @@ impl DynamicTraceIndex {
                 insert_str_if_absent(&mut file_agg.taint_reasons, reason);
                 insert_str_if_absent(&mut base_agg.taint_reasons, reason);
             }
-            file_agg.merge_metadata_root_absence(t.metadata_root_absent);
-            base_agg.merge_metadata_root_absence(t.metadata_root_absent);
+            for deps in [&mut *file_agg, &mut *base_agg] {
+                if !deps.verified_pep669_audit
+                    || !deps.verified_symbols
+                    || !deps.taint_reasons.is_empty()
+                {
+                    deps.metadata_inventory_dirs.clear();
+                }
+                deps.merge_metadata_root_absence(t.metadata_root_absent);
+            }
             file_agg.total_duration_ms += t.duration_ms;
             file_agg.dynamic_test_count += 1;
             base_agg.total_duration_ms += t.duration_ms;

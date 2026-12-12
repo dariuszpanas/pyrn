@@ -124,6 +124,300 @@ def apps(monkeypatch):
 }
 
 #[test]
+fn metadata_inventory_proof_preserves_other_routes_and_binds_all_siblings() {
+    const FILE: &str = "tests/test_listing.py";
+    const LISTED: &str = "tests/static/config.json";
+    let strict = ConfidenceTier::StrictImpacted;
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        FILE,
+        b"from reader import load\n\ndef test_listing(): pass\n\ndef test_sibling():\n    assert open('tests/static/literal.txt').read() and load()\n".to_vec(),
+    );
+    tree.insert(
+        "reader.py",
+        b"def load(): return open('tests/static/indirect.txt').read()\n".to_vec(),
+    );
+    let contents = [
+        "tests/static/literal.txt",
+        "tests/static/indirect.txt",
+        "tests/static/read.txt",
+        "tests/static/template.html",
+        "tests/static/bootstrap.py",
+        "tests/child/imported.html",
+        "tests/ordinary/nested.txt",
+        "root.txt",
+    ];
+    for path in contents.into_iter().chain([LISTED, "tests/child/item.txt"]) {
+        tree.insert(path, b"original".to_vec());
+    }
+    tree.insert(
+        "tests/static/bootstrap.py",
+        b"def build():\n    return 1\n".to_vec(),
+    );
+    let traces = [
+        DynamicTestTrace {
+            nodeid: format!("{FILE}::test_listing"),
+            file_path: FILE.to_owned(),
+            outcome: "passed".to_owned(),
+            listed_dirs: ["tests", "tests/child", "tests/ordinary", "."]
+                .map(str::to_owned)
+                .to_vec(),
+            metadata_inventory_dirs: vec!["tests".to_owned(), "tests/child".to_owned()],
+            ..Default::default()
+        },
+        DynamicTestTrace {
+            nodeid: format!("{FILE}::test_sibling"),
+            file_path: FILE.to_owned(),
+            outcome: "passed".to_owned(),
+            read_assets: vec!["tests/static/read.txt".to_owned()],
+            executed_py_files: vec!["tests/static/template.html".to_owned()],
+            // The import collector records only symbols when no test is active.
+            executed_symbols: vec![
+                "tests/static/bootstrap.py::build".to_owned(),
+                "tests/child/imported.html::<module>".to_owned(),
+            ],
+            ..Default::default()
+        },
+    ];
+    let index = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+        &traces,
+        0.0,
+        "3.12".to_owned(),
+        "sys.monitoring+audit+environ+symbols".to_owned(),
+    ));
+    let build = |tree: &InMemoryTree, symbol_level_tia: bool| {
+        DependencyGraph::build(
+            tree,
+            Some(&index),
+            GraphConfig {
+                symbol_level_tia,
+                ..Default::default()
+            },
+        )
+    };
+    let files = BTreeSet::from([FILE.to_owned()]);
+    let keys = |graph: &DependencyGraph, dirs: &[(&str, &str)], tier: ConfidenceTier| {
+        let proofs = BTreeMap::from([(
+            FILE.to_owned(),
+            dirs.iter()
+                .map(|&(dir, digest)| (dir.to_owned(), digest.to_owned()))
+                .collect(),
+        )]);
+        graph
+            .compute_cache_keys_with_metadata_inventories(
+                &files,
+                &BTreeMap::new(),
+                tier,
+                None,
+                false,
+                &proofs,
+            )
+            .into_iter()
+            .map(|key| {
+                assert!(!key.safety.is_tainted(), "{key:?}");
+                key.cache_key
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = [("tests", "inventory-1")];
+    let both = [("tests", "inventory-1"), ("tests/child", "inventory-2")];
+    let mut edited = tree.clone();
+    edited.insert(LISTED, b"changed".to_vec());
+    for symbols in [true, false] {
+        let original = build(&tree, symbols);
+        let changed = build(&edited, symbols);
+        let before = keys(&original, &first, strict);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before, keys(&changed, &first, strict));
+        let different = keys(&original, &[("tests", "different membership")], strict);
+        assert!(before.iter().zip(different).all(|(a, b)| *a != b));
+        assert_ne!(keys(&original, &[], strict), keys(&changed, &[], strict));
+        assert_eq!(
+            keys(&original, &[("tests", "")], strict),
+            keys(&original, &[], strict)
+        );
+        assert_eq!(
+            keys(&original, &[(".", "invalid")], strict),
+            keys(&original, &[], strict)
+        );
+        assert_eq!(
+            keys(&original, &first, ConfidenceTier::FullVerified),
+            keys(&original, &[], ConfidenceTier::FullVerified)
+        );
+        // Planning and ordinary callers never drop the directory's descendant edges.
+        let impact = changed.compute_impact_with_symbols(&[ChangedFileSpec::all(LISTED)], strict);
+        assert!(impact.impacted.iter().any(|entry| entry.test_file == FILE));
+        let all_proven = keys(&original, &both, strict);
+        for path in contents {
+            let mut changed = tree.clone();
+            let bytes = if path.ends_with(".py") {
+                b"def build():\n    return 2\n".to_vec()
+            } else {
+                b"changed".to_vec()
+            };
+            changed.insert(path, bytes);
+            let graph = build(&changed, symbols);
+            assert_ne!(before, keys(&graph, &first, strict), "{path}");
+            let after = keys(&graph, &both, strict);
+            assert!(all_proven.iter().zip(after).all(|(a, b)| *a != b), "{path}");
+        }
+        let mut child = tree.clone();
+        child.insert("tests/child/item.txt", b"changed".to_vec());
+        let child = build(&child, symbols);
+        assert_ne!(before, keys(&child, &first, strict));
+        assert_eq!(keys(&original, &both, strict), keys(&child, &both, strict));
+    }
+}
+
+#[test]
+fn metadata_inventory_requires_consistent_listings_and_complete_audited_traces() {
+    const FILE: &str = "tests/test_metadata.py";
+    const BACKEND: &str = "sys.monitoring+audit+environ+symbols";
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        FILE,
+        b"def test_lookup(): pass\ndef test_other(): pass\n".to_vec(),
+    );
+    let make = |case: &str| DynamicTestTrace {
+        nodeid: format!("{FILE}::{case}"),
+        file_path: FILE.to_owned(),
+        outcome: "passed".to_owned(),
+        listed_dirs: vec!["tests".to_owned()],
+        metadata_inventory_dirs: vec!["tests".to_owned()],
+        ..Default::default()
+    };
+    let lookup = make("test_lookup[a]");
+    let sibling = make("test_other");
+    let build = |records: &[DynamicTestTrace], backend: &str| {
+        let compact =
+            DynamicTraceFile::compact_v2(records, 0.0, "3.12".to_owned(), backend.to_owned());
+        let index =
+            DynamicTraceIndex::from_json_str(&serde_json::to_string(&compact).unwrap()).unwrap();
+        let graph = DependencyGraph::build(&tree, Some(&index), GraphConfig::default());
+        (index, graph)
+    };
+    let verified = [lookup.clone(), sibling.clone()];
+    let (index, graph) = build(&verified, BACKEND);
+    assert!(
+        graph
+            .metadata_inventory_dirs(FILE)
+            .unwrap()
+            .contains("tests")
+    );
+    assert!(index.by_test_file[FILE].listed_dirs.contains("tests"));
+    assert!(
+        build(&verified[..1], BACKEND)
+            .1
+            .metadata_inventory_dirs(FILE)
+            .is_none()
+    );
+    assert!(
+        build(&verified, "sys.monitoring")
+            .1
+            .metadata_inventory_dirs(FILE)
+            .is_none()
+    );
+    let audit_only = "sys.monitoring+audit+environ";
+    assert!(
+        build(&verified, audit_only)
+            .1
+            .metadata_inventory_dirs(FILE)
+            .is_none()
+    );
+    // A sibling without a listing still shares the same closure. Its collection
+    // could have executed code in the listed directory without recording symbols.
+    let mut no_listing = sibling.clone();
+    no_listing.listed_dirs.clear();
+    no_listing.metadata_inventory_dirs.clear();
+    let mut mixed = build(&verified[..1], BACKEND).0;
+    mixed.merge(DynamicTraceFile::compact_v2(
+        &[no_listing],
+        0.0,
+        "3.12".to_owned(),
+        audit_only.to_owned(),
+    ));
+    let mixed = DependencyGraph::build(&tree, Some(&mixed), GraphConfig::default());
+    assert!(mixed.metadata_inventory_dirs(FILE).is_none());
+
+    for entry in [
+        "tests/bootstrap.py",
+        "tests/../bootstrap.py::load",
+        "tests/module::other::load",
+    ] {
+        let mut ambiguous = verified.clone();
+        ambiguous[1].executed_symbols.push(entry.to_owned());
+        assert!(
+            build(&ambiguous, BACKEND)
+                .1
+                .metadata_inventory_dirs(FILE)
+                .is_none(),
+            "{entry}"
+        );
+    }
+
+    let mut ordinary = make("test_lookup[b]");
+    ordinary.metadata_inventory_dirs.clear();
+    for records in [
+        [lookup.clone(), ordinary.clone(), sibling.clone()],
+        [ordinary, sibling.clone(), lookup.clone()],
+    ] {
+        let (index, graph) = build(&records, BACKEND);
+        assert!(index.by_test_file[FILE].metadata_inventory_dirs.is_empty());
+        let base = &index.by_base_nodeid[&format!("{FILE}::test_lookup")];
+        assert!(base.metadata_inventory_dirs.is_empty());
+        assert!(base.listed_dirs.contains("tests"));
+        assert!(graph.metadata_inventory_dirs(FILE).is_none());
+    }
+    let mut aliased = verified.clone();
+    aliased[1].metadata_inventory_dirs.clear();
+    aliased[1].listed_dirs = vec!["other/../tests".to_owned()];
+    assert!(
+        build(&aliased, BACKEND)
+            .1
+            .metadata_inventory_dirs(FILE)
+            .is_none()
+    );
+    for reason in [
+        "dynamic:audit_hook_unavailable",
+        "dynamic:unverified_metadata_lookup",
+        "dynamic:unknown",
+    ] {
+        let mut records = verified.clone();
+        records[1].taint_reasons.push(reason.to_owned());
+        assert!(
+            build(&records, BACKEND)
+                .1
+                .metadata_inventory_dirs(FILE)
+                .is_none(),
+            "{reason}"
+        );
+    }
+    for path in [
+        ".",
+        "",
+        "tests/",
+        "/tests",
+        "./tests",
+        "tests/../tests",
+        "C:/tests",
+        "tests\\sub",
+        "unlisted",
+    ] {
+        let mut records = verified.clone();
+        records[0].metadata_inventory_dirs = vec![path.to_owned()];
+        if path != "unlisted" {
+            records[0].listed_dirs = vec![path.to_owned()];
+        }
+        let (index, graph) = build(&records, BACKEND);
+        assert!(
+            index.by_test_file[FILE].metadata_inventory_dirs.is_empty(),
+            "{path}"
+        );
+        assert!(graph.metadata_inventory_dirs(FILE).is_none(), "{path}");
+    }
+}
+
+#[test]
 fn metadata_root_absence_requires_live_proof_and_keeps_broad_and_direct_dependencies() {
     let file = "tests/test_metadata.py";
     let files = BTreeSet::from([file.to_owned()]);
@@ -575,6 +869,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             read_assets: Vec::new(),
             boot_absent_assets: Vec::new(),
             listed_dirs: Vec::new(),
+            metadata_inventory_dirs: Vec::new(),
             metadata_root_absent: false,
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),

@@ -1133,12 +1133,17 @@ pub async fn execute_unified_run_with_env(
     } else {
         None
     };
-    let mut all_key_records = graph.compute_cache_keys_with_metadata_root_absence(
+    let mut all_key_records = graph.compute_cache_keys_with_metadata_inventories(
         &selected_file_set,
         &env_map,
         effective_tier,
         interpreter_prefix.as_deref(),
         directory_inventories.verified_metadata_root_absence(),
+        &directory_inventories.verified_metadata_inventories(
+            &selected_file_set,
+            &graph,
+            run_cfg.role,
+        ),
     );
     apply_checkout_scoping_to_test_keys(
         &mut all_key_records,
@@ -2134,12 +2139,17 @@ pub async fn execute_unified_run_with_env(
                     .values()
                     .map(|rec| rec.file_path.clone())
                     .collect();
-                let mut updated_keys = updated_graph.compute_cache_keys_with_metadata_root_absence(
+                let mut updated_keys = updated_graph.compute_cache_keys_with_metadata_inventories(
                     &tracked_files,
                     &env_map,
                     effective_tier,
                     interpreter_prefix.as_deref(),
                     directory_inventories.verified_metadata_root_absence(),
+                    &directory_inventories.verified_metadata_inventories(
+                        &tracked_files,
+                        &updated_graph,
+                        run_cfg.role,
+                    ),
                 );
                 apply_checkout_scoping_to_test_keys(
                     &mut updated_keys,
@@ -2333,12 +2343,17 @@ pub async fn execute_unified_run_with_env(
                         run_cfg.keyword.as_deref(),
                     );
                     let mut tier_key_vec: Vec<TestCacheKeyRecord> = tier_graph
-                        .compute_cache_keys_with_metadata_root_absence(
+                        .compute_cache_keys_with_metadata_inventories(
                             &eligible_files,
                             &env_map,
                             lower_tier,
                             interpreter_prefix.as_deref(),
                             directory_inventories.verified_metadata_root_absence(),
+                            &directory_inventories.verified_metadata_inventories(
+                                &eligible_files,
+                                tier_graph,
+                                run_cfg.role,
+                            ),
                         )
                         .into_iter()
                         .filter(|rec| eligible_set.contains(rec.nodeid.as_str()))
@@ -3545,8 +3560,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.interpreter-location.v1");
     // Old passing and empty-collection entries can predate live directory evidence.
     write_lp(&mut h, b"pyrn.live-directory-inventory.v1");
-    // Older workers can miss directory dependencies when metadata lookups are memoized.
-    write_lp(&mut h, b"pyrn.metadata-lookup-inventory.v1");
+    // Older traces do not distinguish stock metadata lookups from ordinary listings.
+    write_lp(&mut h, b"pyrn.metadata-lookup-inventory.v2");
     // Older workers can miss source dependencies when a FastAPI context lookup is memoized.
     write_lp(&mut h, b"pyrn.fastapi-endpoint-context.v1");
     // Old traces may omit checkout reads from external pytest plugins during boot.
@@ -3888,6 +3903,7 @@ fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, report: &RunReport) 
             || prev.read_assets != tr.read_assets
             || prev.boot_absent_assets != tr.boot_absent_assets
             || prev.listed_dirs != tr.listed_dirs
+            || prev.metadata_inventory_dirs != tr.metadata_inventory_dirs
             || prev.metadata_root_absent != tr.metadata_root_absent
             || prev.env_vars_read != tr.env_vars_read
             || prev.taint_reasons != tr.taint_reasons
@@ -5106,7 +5122,8 @@ fn merge_traces_union_non_destructive(
             prev.taint_reasons = sorted_vec_union(&prev.taint_reasons, &tr.taint_reasons);
         }
         // A union of observations from independent checkouts cannot establish
-        // that all root consumers qualify for a metadata-only receipt.
+        // that all directory consumers qualify for a metadata-only receipt.
+        prev.metadata_inventory_dirs.clear();
         if std::mem::take(&mut prev.metadata_root_absent) {
             prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &[".".to_owned()]);
         }
@@ -6839,6 +6856,7 @@ mod cas_config_tests {
             read_assets: vec!["data/a.json".to_owned()],
             boot_absent_assets: vec!["data/old.conf".to_owned()],
             listed_dirs: vec!["data".to_owned()],
+            metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_A".to_owned()]),
             fixtures: vec!["fx_b".to_owned(), "fx_a".to_owned()],
@@ -6891,6 +6909,7 @@ mod cas_config_tests {
             read_assets: vec!["data/b.json".to_owned(), "data/a.json".to_owned()],
             boot_absent_assets: vec!["data/new.conf".to_owned()],
             listed_dirs: vec!["data".to_owned(), "data/sub".to_owned()],
+            metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_B".to_owned(), "ENV_A".to_owned()]),
             fixtures: vec!["fx_a".to_owned(), "fx_c".to_owned()],
@@ -6947,6 +6966,7 @@ mod cas_config_tests {
             vec!["data/new.conf", "data/old.conf"]
         );
         assert_eq!(mix.listed_dirs, vec!["data", "data/sub"]);
+        assert!(mix.metadata_inventory_dirs.is_empty());
         assert_eq!(
             mix.env_vars_read,
             BTreeSet::from(["ENV_A".to_owned(), "ENV_B".to_owned()])
