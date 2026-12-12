@@ -132,6 +132,11 @@ fn literal_class_field_preserves_independent_hit_but_not_method_or_source_reader
     assert_ne!(before[source].cache_key, comment[source].cache_key);
     let field = strict(&edit(&tree, &ALIASES.replace("True", "False")));
     assert_ne!(before[independent].cache_key, field[independent].cache_key);
+    let invalid = ALIASES.replace("return 'world'", "if False:\n            nonlocal missing");
+    assert_ne!(
+        before[independent].cache_key,
+        strict(&edit(&tree, &invalid))[independent].cache_key
+    );
 
     // When an import occurs during test execution the dynamic edge includes
     // every class. The same proof must hold for that edge and the static one.
@@ -196,6 +201,27 @@ fn passive_encoder_registry_requires_plain_construction_and_an_independent_expor
     };
     check(provider, &trace, VERIFIED, true);
     check(provider, &trace, "sys.monitoring+audit+environ", false);
+    let independent = "tests/test_flag.py::test_flag";
+    let strict_key = |source: &str| {
+        keys(
+            &edit(&tree, source),
+            std::slice::from_ref(&trace),
+            VERIFIED,
+            strict,
+        )[independent]
+            .cache_key
+            .clone()
+    };
+    for invalid in [
+        "global value",
+        "nonlocal missing",
+        "\n    def nested(): nonlocal missing",
+    ] {
+        assert_ne!(
+            strict_key(provider),
+            strict_key(&provider.replace("return 'world'", invalid))
+        );
+    }
     for source in [
         provider.replace("'decimal': encode", "'decimal': encode(1)"),
         provider.replace("return 'ready'", "return TABLE['decimal'](1)"),

@@ -263,6 +263,36 @@ fn source_location_comments_and_literal_spelling_remain_invariant() {
 }
 
 #[test]
+fn named_digest_retains_enclosing_nonlocal_binding_but_prunes_lazy_sibling() {
+    let original = r#"def encode(value):
+    def update():
+        nonlocal value
+        value = sibling()
+    return update
+
+def sibling():
+    return 'original'
+
+def status():
+    return 'ready'
+"#;
+    let renamed = original.replace("encode(value)", "encode(other)");
+    let sibling_edit = original.replace("'original'", "'edited'");
+    let names = BTreeSet::from(["status".to_owned()]);
+    let before = parse(original);
+    let sibling = parse(&sibling_edit);
+    let digest = before.symbol_scoped_digest(&names);
+    assert_ne!(digest, parse(&renamed).symbol_scoped_digest(&names));
+    assert_ne!(before.ast_hash, sibling.ast_hash);
+    assert_eq!(digest, sibling.symbol_scoped_digest(&names));
+    assert_selected_and_invalidated(
+        original,
+        &renamed,
+        "from mod import status\n\ndef test_status(): assert status() == 'ready'\n",
+    );
+}
+
+#[test]
 fn generic_declaration_bounds_names_and_kinds_reach_symbol_keys() {
     for (before, after, export) in [
         ("class C[T: int]: pass", "class C[T: str]: pass", "C"),
