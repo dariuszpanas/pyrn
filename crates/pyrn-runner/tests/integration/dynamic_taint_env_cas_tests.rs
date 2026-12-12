@@ -5769,8 +5769,7 @@ async fn metadata_inventory_separates_memoized_lookups_from_content_reads() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn metadata_inventory_narrows_only_stock_pytest_directory_collection() {
+fn stock_directory_python() -> Option<String> {
     let python = test_python().filter(|python| {
         Command::new(python)
             .args([
@@ -5786,7 +5785,15 @@ async fn metadata_inventory_narrows_only_stock_pytest_directory_collection() {
         python.is_some() || std::env::var_os("PYRN_REQUIRE_STOCK_COLLECTION_TESTS").is_none(),
         "stock collection regression requires CPython 3.12.15 and pytest 9.1.1"
     );
-    let Some(python) = python else { return };
+    python
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metadata_inventory_narrows_only_stock_pytest_directory_collection() {
+    let Some(python) = stock_directory_python() else {
+        return;
+    };
     // A native partial leaves both stock Python frames on the stack. The
     // collector's binding must still match the original helper. Also cover
     // a custom hook reached indirectly through pytest_collect_file.
@@ -5951,6 +5958,114 @@ def test_inventory():
     for consumer in consumers.into_iter().chain([mixed]) {
         assert_eq!(outcome(&changed.report, consumer), TestOutcome::Failed);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metadata_inventory_keeps_clean_hit_beside_reflective_sibling() {
+    let Some(python) = stock_directory_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    write_text(
+        &repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = --no-header\n",
+    );
+    let asset = repo.join("metadata_root/settings.json");
+    write_text(&asset, "{}");
+    let source = r#"import gc
+import os
+import typing
+from importlib.metadata import DistributionFinder, MetadataPathFinder
+from pathlib import Path
+
+def check_absent():
+    gc.collect()
+    directory = str(Path.cwd() / ''.join(('metadata', '_root')))
+    context = DistributionFinder.Context(name='inventory-control', path=[directory])
+    assert list(MetadataPathFinder.find_distributions(context)) == []
+    return directory
+
+def resolve(value, globalns):
+    return typing._eval_type(value, globalns, {})
+
+def test_clean():
+    check_absent()
+
+def test_reflect():
+    directory = check_absent()
+    assert resolve(typing.ForwardRef('T'), {'T': int}) is int
+"#;
+    write_text(&repo.join("tests/test_inventory.py"), source);
+    // Same two siblings, but the warned one also enumerates the directory.
+    write_text(
+        &repo.join("tests/test_mixed.py"),
+        &format!("{source}    assert 'settings.json' in os.listdir(directory)\n"),
+    );
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    env.insert("PYTHONHASHSEED".to_owned(), "0".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS", "VIRTUAL_ENV"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run().await.unwrap();
+    assert_eq!(cold.report.passed, 4, "{:?}", cold.report.results);
+    assert_eq!(cold.report.traces.len(), 4);
+    for t in &cold.report.traces {
+        if t.nodeid.ends_with("::test_reflect") {
+            assert_eq!(
+                t.taint_reasons,
+                [format!("dynamic:reflect_line:{}::resolve", t.file_path)]
+            );
+        } else {
+            assert!(t.taint_reasons.is_empty(), "{t:?}");
+        }
+        assert!(t.listed_dirs.iter().any(|d| d == "metadata_root"));
+        assert_eq!(
+            t.metadata_inventory_dirs
+                .iter()
+                .any(|d| d == "metadata_root"),
+            t.nodeid != "tests/test_mixed.py::test_reflect",
+            "{t:?}"
+        );
+    }
+    let seeded = run().await.expect("establish live directory snapshots");
+    assert_eq!(seeded.report.exit_code, 0);
+    for edited in [false, true] {
+        if edited {
+            write_text(&asset, "[]");
+        }
+        let result = run().await.unwrap();
+        assert_eq!(result.report.results.len(), 4);
+        for row in &result.report.results {
+            let expected = match row.nodeid.as_str() {
+                "tests/test_inventory.py::test_clean" => TestOutcome::Cached,
+                "tests/test_mixed.py::test_clean" if !edited => TestOutcome::Cached,
+                _ => TestOutcome::Passed,
+            };
+            assert_eq!(row.outcome, expected, "edited={edited}, {}", row.nodeid);
+        }
+    }
+    fs::create_dir(repo.join("metadata_root/inventory_control-1.0.dist-info")).unwrap();
+    let changed = run().await.expect("change directory membership");
+    assert_eq!(changed.report.failed, 4, "{:?}", changed.report.results);
 }
 
 #[tokio::test]

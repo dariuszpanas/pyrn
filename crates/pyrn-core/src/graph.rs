@@ -1508,6 +1508,28 @@ struct MetadataInventoryDependency {
     symbol_paths: BTreeSet<String>,
 }
 
+// Reflection line events also include operations such as unaudited stat
+// calls. Only a known evaluation site can corroborate an inventory while
+// its own test remains ineligible for reuse.
+fn inventory_evaluation_site(reason: &str, files: &BTreeMap<String, ParsedPyFile>) -> bool {
+    let Some((path, symbol)) = reason
+        .strip_prefix("dynamic:reflect_line:")
+        .and_then(|key| key.split_once("::"))
+    else {
+        return false;
+    };
+    files.get(path).is_some_and(|py| {
+        !py.parse_fallback
+            && py
+                .symbol_reflect_lines
+                .get(symbol)
+                .is_some_and(|lines| !lines.is_empty())
+            && py.symbols.get(symbol).is_some_and(
+                |def| matches!(def.taint_reasons.as_slice(), [tag] if tag == "call:reflect.eval"),
+            )
+    })
+}
+
 /// Full compiled repository dependency graph and BLAKE3 index.
 #[derive(Debug, Clone)]
 pub struct DependencyGraph {
@@ -4773,14 +4795,32 @@ impl DependencyGraph {
                     if !deps.has_verified_inventory_dirs() || py_files.get(file)?.parse_fallback {
                         return None;
                     }
+                    let mut dirs = BTreeSet::new();
                     let mut covered = 0;
                     for &idx in tests_by_file.get(file)? {
                         let base = index.by_base_nodeid.get(&base_nodeid(&tests[idx].nodeid))?;
                         if !verified_trace_flags[idx].0
                             || !verified_trace_flags[idx].1
-                            || !base.taint_reasons.is_empty()
                             || test_has_untraced_non_fn_fixture[idx]
                             || per_test_deferred_non_fn_teardown[idx]
+                        {
+                            return None;
+                        }
+                        // A warned family must still run. It can corroborate a
+                        // clean family's inventory only for known reflection
+                        // sites in the current source, never introduce one.
+                        if base.taint_reasons.is_empty() {
+                            dirs.extend(
+                                base.metadata_inventory_dirs
+                                    .intersection(&deps.metadata_inventory_dirs)
+                                    .cloned(),
+                            );
+                        } else if !test_safety[idx].is_tainted()
+                            || !verified_trace_flags[idx].2
+                            || !base
+                                .taint_reasons
+                                .iter()
+                                .all(|reason| inventory_evaluation_site(reason, &py_files))
                         {
                             return None;
                         }
@@ -4788,13 +4828,13 @@ impl DependencyGraph {
                     }
                     // Extra dynamic siblings and records attributed to a different file
                     // cannot furnish coverage for this file's shared cache closure.
-                    if covered != deps.dynamic_test_count {
+                    if dirs.is_empty() || covered != deps.dynamic_test_count {
                         return None;
                     }
                     Some((
                         file.clone(),
                         MetadataInventoryDependency {
-                            dirs: deps.metadata_inventory_dirs.clone(),
+                            dirs,
                             symbol_paths: deps.inventory_symbol_paths()?,
                         },
                     ))

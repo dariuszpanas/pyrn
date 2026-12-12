@@ -270,6 +270,183 @@ fn metadata_inventory_proof_preserves_other_routes_and_binds_all_siblings() {
 }
 
 #[test]
+fn metadata_inventory_preserves_clean_key_beside_a_verified_reflection_taint() {
+    const FILE: &str = "tests/test_inventory.py";
+    const JSON: &str = "tests/static/config.json";
+    const BACKEND: &str = "sys.monitoring+audit+environ+symbols+reflect_lines";
+    const REASON: &str = "dynamic:reflect_line:reader.py::resolve";
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        FILE,
+        b"from reader import resolve\n\ndef test_clean(): pass\n\ndef test_reflect(): assert resolve()\n".to_vec(),
+    );
+    tree.insert(
+        "reader.py",
+        b"import inspect\n\ndef handler(x: 'int'): pass\n\ndef resolve():\n    return inspect.signature(handler, eval_str=True)\n".to_vec(),
+    );
+    tree.insert(JSON, b"{}".to_vec());
+    let mut edited = tree.clone();
+    edited.insert(JSON, b"[]".to_vec());
+    let [clean, mut sibling] = ["test_clean", "test_reflect"].map(|name| DynamicTestTrace {
+        nodeid: format!("{FILE}::{name}"),
+        file_path: FILE.to_owned(),
+        outcome: "passed".to_owned(),
+        executed_py_files: vec![FILE.to_owned()],
+        executed_symbols: vec![format!("{FILE}::{name}")],
+        listed_dirs: vec!["tests".to_owned()],
+        metadata_inventory_dirs: vec!["tests".to_owned()],
+        ..Default::default()
+    });
+    sibling.executed_py_files.push("reader.py".to_owned());
+    sibling
+        .executed_symbols
+        .push("reader.py::resolve".to_owned());
+    sibling.taint_reasons.push(REASON.to_owned());
+    let build = |tree: &InMemoryTree, records: &[DynamicTestTrace], backend: &str| {
+        // Shared listings are compacted, but the receipt belongs to each observation.
+        let index = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            records,
+            0.0,
+            "3.12".to_owned(),
+            backend.to_owned(),
+        ));
+        DependencyGraph::build(tree, Some(&index), GraphConfig::default())
+    };
+    let clean_key = |tree: &InMemoryTree, other: &DynamicTestTrace, inventory: &str| {
+        let graph = build(tree, &[clean.clone(), other.clone()], BACKEND);
+        assert!(
+            graph.py_files["reader.py"]
+                .symbol_reflect_lines
+                .contains_key("resolve")
+        );
+        let keys = graph.compute_cache_keys_with_metadata_inventories(
+            &BTreeSet::from([FILE.to_owned()]),
+            &BTreeMap::new(),
+            ConfidenceTier::StrictImpacted,
+            None,
+            false,
+            &BTreeMap::from([(
+                FILE.to_owned(),
+                BTreeMap::from([("tests".to_owned(), inventory.to_owned())]),
+            )]),
+        );
+        let reflected = keys.iter().find(|k| k.nodeid == other.nodeid).unwrap();
+        assert!(
+            matches!(&reflected.safety, CacheSafety::TaintedAlwaysRun { reasons }
+            if reasons.iter().any(|r| r == REASON)),
+            "{reflected:?}"
+        );
+        let independent = keys.into_iter().find(|k| k.nodeid == clean.nodeid).unwrap();
+        assert!(!independent.safety.is_tainted(), "{independent:?}");
+        independent.cache_key
+    };
+    let original = clean_key(&tree, &sibling, "membership");
+    assert_eq!(original, clean_key(&edited, &sibling, "membership"));
+    assert_ne!(original, clean_key(&tree, &sibling, "changed membership"));
+    let mut reader = sibling.clone();
+    reader.read_assets.push(JSON.to_owned());
+    assert_ne!(
+        clean_key(&tree, &reader, "membership"),
+        clean_key(&edited, &reader, "membership")
+    );
+
+    let eligible = |other: &DynamicTestTrace, backend: &str| {
+        build(&tree, &[other.clone(), clean.clone()], backend)
+            .metadata_inventory_dirs(FILE)
+            .is_some_and(|dirs| dirs.contains("tests"))
+    };
+    assert!(eligible(&sibling, BACKEND));
+    assert!(!eligible(&sibling, "sys.monitoring+audit+environ+symbols"));
+    assert!(!eligible(&sibling, "sys.monitoring"));
+    let mut ordinary = sibling.clone();
+    ordinary.metadata_inventory_dirs.clear();
+    assert!(!eligible(&ordinary, BACKEND));
+    let mut unobserved = sibling.clone();
+    unobserved.executed_symbols.pop();
+    assert!(!eligible(&unobserved, BACKEND));
+
+    // Neither the warning's missing receipt nor its missing executed symbol
+    // can be supplied by another parameter variant of the same function.
+    let mut warned = sibling.clone();
+    warned.nodeid.push_str("[warned]");
+    let mut other = sibling.clone();
+    other.nodeid.push_str("[other]");
+    other.taint_reasons.clear();
+    for pair in [
+        [warned.clone(), other.clone()],
+        [other.clone(), warned.clone()],
+    ] {
+        let mut records = [clean.clone(), pair[0].clone(), pair[1].clone()];
+        assert!(
+            build(&tree, &records, BACKEND)
+                .metadata_inventory_dirs(FILE)
+                .is_some()
+        );
+        let idx = if pair[0].taint_reasons.is_empty() {
+            2
+        } else {
+            1
+        };
+        let mut missing = records.clone();
+        missing[idx].executed_symbols.pop();
+        assert!(
+            build(&tree, &missing, BACKEND)
+                .metadata_inventory_dirs(FILE)
+                .is_none()
+        );
+        records[idx].metadata_inventory_dirs.clear();
+        records[idx].listed_dirs.clear();
+        assert!(
+            build(&tree, &records, BACKEND)
+                .metadata_inventory_dirs(FILE)
+                .is_none()
+        );
+    }
+    let mut no_clean_lookup = clean.clone();
+    no_clean_lookup.listed_dirs.clear();
+    no_clean_lookup.metadata_inventory_dirs.clear();
+    assert!(
+        build(&tree, &[no_clean_lookup, sibling.clone()], BACKEND)
+            .metadata_inventory_dirs(FILE)
+            .is_none()
+    );
+    let mut metadata_reader = tree.clone();
+    metadata_reader.insert(
+        "reader.py",
+        b"import os\ndef resolve(path):\n    return os.stat(path)\n".to_vec(),
+    );
+    let stat_graph = build(&metadata_reader, &[clean.clone(), sibling.clone()], BACKEND);
+    assert!(
+        stat_graph.py_files["reader.py"]
+            .symbol_reflect_lines
+            .contains_key("resolve")
+    );
+    assert!(stat_graph.metadata_inventory_dirs(FILE).is_none());
+    for symbol in [
+        "reader.py::missing",
+        "reader.py::handler",
+        "reader.py::",
+        "./reader.py::resolve",
+    ] {
+        let mut invalid = sibling.clone();
+        invalid.executed_symbols[1] = symbol.to_owned();
+        invalid.taint_reasons[0] = format!("dynamic:reflect_line:{symbol}");
+        assert!(!eligible(&invalid, BACKEND), "{symbol}");
+    }
+    for reason in [
+        "dynamic:unknown",
+        "dynamic:external_file_read",
+        "dynamic:unverified_audit_callback",
+    ] {
+        let mut tainted = sibling.clone();
+        tainted.taint_reasons = vec![reason.to_owned()];
+        assert!(!eligible(&tainted, BACKEND), "{reason}");
+        tainted.taint_reasons.push(REASON.to_owned());
+        assert!(!eligible(&tainted, BACKEND), "mixed with {reason}");
+    }
+}
+
+#[test]
 fn metadata_inventory_requires_consistent_listings_and_complete_audited_traces() {
     const FILE: &str = "tests/test_metadata.py";
     const BACKEND: &str = "sys.monitoring+audit+environ+symbols";

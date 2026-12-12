@@ -102,6 +102,15 @@ selected tests execute without result reuse.
     and interrupted scans keep the broader dependency. A scan alone never establishes
     an empty distribution lookup.
 
+    Suppose two tests in a module both look for a distribution under the same
+    directory. One test also evaluates a forward reference. If the worker records
+    a reflection warning at that evaluation, the test always runs. The other test
+    can still hit after a content edit. Verify requires a matching inventory on
+    each warned case, the executed symbol and its evaluation site in the current
+    source. A parameter variant cannot supply missing evidence for another variant.
+    Ordinary listings, file reads, static dependencies and unresolved fixture
+    cleanup still affect the shared cache key.
+
     A worker can reuse an empty distribution lookup while another test replaces a declared
     root-level output such as `log.txt`. This applies to one-shot Verify runs with symbol
     tracing on CPython 3.12.15. The worker must observe the standard library build and reuse
