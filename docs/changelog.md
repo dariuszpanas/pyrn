@@ -25,6 +25,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - **Strict cache keys** can retain a verified test result after a sibling test's data file
   changes. Shared fixture inputs, collection reads and directory consumers stay protected.
   [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
+- **Strict cache keys** can preserve independent results for literal class attribute
+  reads and simple exports alongside a dictionary of functions. Source readers and
+  eager calls still depend on the observed code.
+  [Class field reads](https://github.com/dariuszpanas/pyrn/issues/308)
+  · [Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
 - **Verify CAS** does less work when loading and storing dependency traces.
   It retains matching checkout traces, merges updates, and builds indexes in parallel on large runs.
   Dependency analysis starts the file-level walk as soon as source inspection or namespace access

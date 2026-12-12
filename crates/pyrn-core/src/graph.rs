@@ -26,6 +26,8 @@ use crate::tree::{
     normalize_rel_path,
 };
 
+mod passive_provider;
+
 /// Safety classification for content-addressed caching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -1532,6 +1534,7 @@ pub struct DependencyGraph {
     pub(crate) test_boot_absent_assets: BTreeMap<String, Vec<String>>,
     /// Strict cache only. File -> leaf asset -> indices of verified non-readers.
     pub(crate) case_asset_exclusions: BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>,
+    passive_providers: BTreeMap<String, passive_provider::Proof>,
     pub(crate) test_reads_interpreter_prefix: Vec<bool>,
     /// Initializers observed only entering module code in each verified test file.
     initializer_preamble_traces: BTreeMap<String, BTreeSet<String>>,
@@ -4782,6 +4785,7 @@ impl DependencyGraph {
             test_deferred_fixture_teardown: per_test_deferred_non_fn_teardown.clone(),
             test_boot_absent_assets,
             case_asset_exclusions: BTreeMap::new(),
+            passive_providers: BTreeMap::new(),
             test_reads_interpreter_prefix,
             initializer_preamble_traces,
             env_fingerprint,
@@ -5308,6 +5312,11 @@ impl DependencyGraph {
                 *slot = CacheSafety::TaintedAlwaysRun { reasons };
             });
         if let Some(index) = dynamic {
+            graph.index_passive_providers(
+                index,
+                &per_test_active_fixtures,
+                &test_has_untraced_non_fn_fixture,
+            );
             graph.index_case_assets(
                 index,
                 &per_test_active_fixtures,

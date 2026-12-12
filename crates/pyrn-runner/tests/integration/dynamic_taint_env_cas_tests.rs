@@ -303,6 +303,124 @@ def capture_failure():
 }
 
 #[tokio::test]
+async fn literal_class_field_keeps_its_hit_when_lookup_and_source_readers_rerun() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check symbol tracing support")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let aliases = repo.join("probe/aliases.py");
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    let original = r#"class Generator:
+    enabled = True
+
+class AliasPath:
+    def lookup():
+        return 'world'
+"#;
+    write_text(&repo.join("probe/__init__.py"), "");
+    write_text(&aliases, original);
+    write_text(
+        &repo.join("probe/flags.py"),
+        "from .aliases import Generator\n\ndef enabled():\n    return Generator.__dict__['enabled']\n",
+    );
+    write_text(
+        &repo.join("tests/test_field.py"),
+        "from probe.flags import enabled\n\ndef test_field():\n    assert enabled() is True\n",
+    );
+    write_text(
+        &repo.join("tests/test_lookup.py"),
+        "from probe.aliases import AliasPath\n\ndef lookup():\n    return AliasPath.lookup()\n\ndef test_lookup():\n    assert lookup() == 'world'\n",
+    );
+    write_text(
+        &repo.join("tests/test_source.py"),
+        r#"import inspect
+from probe.aliases import AliasPath
+
+def test_source():
+    assert "return 'world'" in inspect.getsource(AliasPath)
+"#,
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTHONPATH".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("cold run");
+    assert!(cold.report.trace_symbols_verified);
+    assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
+    let field = "tests/test_field.py::test_field";
+    let lookup = "tests/test_lookup.py::test_lookup";
+    let source = "tests/test_source.py::test_source";
+    for (nodeid, called) in [(field, false), (lookup, true), (source, false)] {
+        let trace = cold
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid == nodeid)
+            .expect("cold trace");
+        assert_eq!(
+            trace
+                .executed_symbols
+                .iter()
+                .any(|s| s == "probe/aliases.py::AliasPath.lookup"),
+            called,
+            "{nodeid}: {trace:?}"
+        );
+    }
+    let warm = run().await.expect("warm run");
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+
+    write_text(&aliases, &original.replace("world", "WORLD"));
+    let edited = run().await.expect("run after editing the lookup body");
+    for (nodeid, outcome) in [
+        (field, TestOutcome::Cached),
+        (lookup, TestOutcome::Failed),
+        (source, TestOutcome::Failed),
+    ] {
+        assert!(
+            edited
+                .report
+                .results
+                .iter()
+                .any(|row| row.nodeid == nodeid && row.outcome == outcome),
+            "{nodeid} expected {outcome:?}, got {:?} with cold traces {:?}",
+            edited.report.results,
+            cold.report.traces
+        );
+    }
+}
+
+#[tokio::test]
 async fn verified_initializer_preserves_cache_for_unentered_lazy_imports() {
     let Some(python) = test_python() else {
         return;
@@ -1577,6 +1695,113 @@ def test_rebound(monkeypatch):
         outcome(&edited.report, "test_independent.py::test_independent"),
         TestOutcome::Cached
     );
+}
+
+#[tokio::test]
+async fn passive_encoder_registry_keeps_independent_export_and_tracks_source() {
+    let Some(python) = test_python() else { return };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .status()
+        .expect("check symbol tracing")
+        .success()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    write_text(
+        &repo.join("pytest.ini"),
+        "[pytest]\npythonpath = .\ntestpaths = tests\n",
+    );
+    let module = repo.join("encoders.py");
+    let original = r#"def decimal_encoder(value):
+    return float(value)
+
+def status():
+    return "ready"
+
+ENCODERS = {"decimal": decimal_encoder}
+"#;
+    write_text(&module, original);
+    for (name, source) in [
+        (
+            "test_dispatch",
+            r#"from encoders import ENCODERS
+
+def test_dispatch():
+    assert ENCODERS["decimal"](1.5) == 1.5
+"#,
+        ),
+        (
+            "test_status",
+            r#"from encoders import status
+
+def test_status():
+    assert status() == "ready"
+"#,
+        ),
+        (
+            "test_source",
+            r#"import inspect
+from encoders import decimal_encoder
+
+def test_source():
+    lines, first = inspect.getsourcelines(decimal_encoder)
+    assert first == 1
+    assert "return float(value)" in "".join(lines)
+"#,
+        ),
+    ] {
+        write_text(&repo.join(format!("tests/{name}.py")), source);
+    }
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS", "VIRTUAL_ENV"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            targets: vec!["tests".to_owned()],
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let check = |report: &pyrn_runner::protocol::RunReport, name: &str, expected| {
+        let nodeid = format!("tests/{name}.py::{name}");
+        let row = report.results.iter().find(|r| r.nodeid == nodeid).unwrap();
+        assert_eq!(row.outcome, expected, "{row:?}");
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run().await.unwrap();
+    assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
+    let warm = run().await.unwrap();
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+
+    write_text(&module, &format!("\n{original}"));
+    let shifted = run().await.unwrap();
+    check(&shifted.report, "test_source", TestOutcome::Failed);
+    check(&shifted.report, "test_dispatch", TestOutcome::Cached);
+    check(&shifted.report, "test_status", TestOutcome::Cached);
+
+    write_text(&module, &original.replace("float(value)", "int(value)"));
+    let edited = run().await.unwrap();
+    check(&edited.report, "test_source", TestOutcome::Failed);
+    check(&edited.report, "test_dispatch", TestOutcome::Failed);
+    check(&edited.report, "test_status", TestOutcome::Cached);
+
+    write_text(&module, &original.replace("ready", "changed"));
+    let changed = run().await.unwrap();
+    check(&changed.report, "test_status", TestOutcome::Failed);
 }
 
 #[tokio::test]

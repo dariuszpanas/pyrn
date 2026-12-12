@@ -14,6 +14,7 @@ mod embedding_docs_tests;
 mod fixture_trait_priority_tests;
 mod generic_dependency_tests;
 mod namespace_dependency_tests;
+mod passive_provider_tests;
 mod raw_source_tests;
 mod round2_core_tests;
 mod ruff_parser_py314_tests;

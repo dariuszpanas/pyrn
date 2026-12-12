@@ -254,6 +254,12 @@ impl DependencyGraph {
                 {
                     uses_raw =
                         uses_raw || indexed.source_introspection || indexed.has_unresolved_ns;
+                    // Only a closed import chain can bind its named provider slice.
+                    let passive = if symbol_aware {
+                        self.passive_provider_digest(tf, &indexed)
+                    } else {
+                        None
+                    };
                     let use_sym = symbol_aware && !uses_raw && !indexed.has_unresolved_ns;
                     hasher.update(if uses_raw {
                         b"raw\0"
@@ -282,7 +288,12 @@ impl DependencyGraph {
                             hasher.update(b"case-asset\n");
                             continue;
                         }
-                        if uses_raw || indexed.raw_source_flags[i] {
+                        if let Some((provider, digest)) = &passive
+                            && *provider == dep.as_str()
+                        {
+                            hasher.update(b"passive-provider-v1\0");
+                            hasher.update(digest.as_bytes());
+                        } else if uses_raw || indexed.raw_source_flags[i] {
                             match meta.raw_hash.as_deref() {
                                 Some(d) => {
                                     hasher.update(d.as_bytes());
