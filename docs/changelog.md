@@ -35,6 +35,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   [Cache reuse investigation](https://github.com/dariuszpanas/pyrn/issues/219)
 - **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
   [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
+- **Strict Verify scheduling** remembers which test files triggered reflection in shared
+  imports during collection. Later runs can collect independent tests on other workers.
+  [Pydantic collection and reuse](https://github.com/dariuszpanas/pyrn/issues/312)
 - **Test impact analysis** tracks individual files when a nested directory helper is used
   only for direct, literal file reads. Edits to sibling files can now reuse cached results.
   [Local path helpers](https://github.com/dariuszpanas/pyrn/issues/414)

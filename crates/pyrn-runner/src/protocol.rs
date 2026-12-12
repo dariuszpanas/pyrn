@@ -235,6 +235,9 @@ pub enum WorkerEvent {
         dynamic_plugin_registered: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace_backend: Option<String>,
+        /// Scheduling hint only. Never used as evidence about a case's dependencies.
+        #[serde(default)]
+        collected_shared_reflection: bool,
         #[serde(default)]
         unverified_audit_callback: bool,
     },

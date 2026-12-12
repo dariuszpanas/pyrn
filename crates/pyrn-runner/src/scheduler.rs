@@ -16,6 +16,9 @@ pub struct TimingHistory {
     pub file_ms: BTreeMap<String, f64>,
     /// EWMA duration in milliseconds per test nodeid.
     pub test_ms: BTreeMap<String, f64>,
+    /// Files whose collection triggered reflection in shared imports. Placement only.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub collection_reflection: BTreeSet<String>,
 }
 
 impl TimingHistory {
@@ -458,12 +461,43 @@ pub fn worker_compatible_with_paths(
     true
 }
 
+/// Soft preference within the existing queue. A worker that collects one of these
+/// units retains its import evidence until exit. Concentrating them gives other
+/// workers a chance to collect independent cases without that inherited evidence.
+#[derive(Debug)]
+struct ReflectionPlacement {
+    producer_units: HashSet<String>,
+    producer_slots: usize,
+}
+
+impl ReflectionPlacement {
+    fn preferred_position(
+        &self,
+        slot: usize,
+        queue: &VecDeque<WorkUnit>,
+        compatible: impl Fn(&WorkUnit) -> bool,
+    ) -> Option<usize> {
+        let first = queue.front()?;
+        if first.lane != ResourceLane::Hermetic || first.retry_attempt > 0 {
+            return None;
+        }
+        // Keep the LPT order within each class. A bounded lookahead allows
+        // stealing without parking workers or scanning the entire queue.
+        let prefers_producer = slot < self.producer_slots;
+        queue.iter().take(32).position(|unit| {
+            self.producer_units.contains(&unit.unit_id) == prefers_producer && compatible(unit)
+        })
+    }
+}
+
 /// Affinity-partitioned LPT work-stealing queue.
 #[derive(Debug)]
 pub struct AffinityWorkQueue {
     hermetic: VecDeque<WorkUnit>,
     sqlite_django: VecDeque<WorkUnit>,
     serial_external: VecDeque<WorkUnit>,
+    reflection_placement: Option<ReflectionPlacement>,
+    pub(crate) observed_collection_reflection: BTreeSet<String>,
     file_conftest_scopes: HashMap<String, FileConftestScope>,
     has_non_isolated_conftests: bool,
     active_worker_slots: BTreeMap<usize, (ResourceLane, BTreeSet<PathBuf>, bool)>,
@@ -1035,6 +1069,8 @@ impl AffinityWorkQueue {
             hermetic: VecDeque::from(hermetic_units),
             sqlite_django: VecDeque::from(sqlite_units),
             serial_external: VecDeque::from(serial_units),
+            reflection_placement: None,
+            observed_collection_reflection: BTreeSet::new(),
             file_conftest_scopes,
             has_non_isolated_conftests,
             active_worker_slots: BTreeMap::new(),
@@ -1047,6 +1083,44 @@ impl AffinityWorkQueue {
             allow_module_fixture_sharding,
         };
         (queue, total_hermetic, total_sqlite)
+    }
+
+    /// Apply only after all normal fixture grouping, batching and sharding decisions.
+    /// Hints only change dispatch order. Every case still needs its own trace
+    /// and the usual cache checks, even if a hint is stale or absent.
+    pub(crate) fn prefer_collection_reflection(&mut self, history: &TimingHistory, workers: usize) {
+        if history.collection_reflection.is_empty()
+            || !self.sqlite_django.is_empty()
+            || workers == 0
+            || self.hermetic.len() <= workers
+        {
+            return;
+        }
+        let mut producer_units = HashSet::new();
+        let mut total = 0.0;
+        let mut producer_ms = 0.0;
+        for unit in &self.hermetic {
+            total += unit.estimated_ms;
+            if unit
+                .paths
+                .iter()
+                .any(|p| history.collection_reflection.contains(p))
+            {
+                producer_ms += unit.estimated_ms;
+                producer_units.insert(unit.unit_id.clone());
+            }
+        }
+        if producer_units.is_empty() || producer_units.len() == self.hermetic.len() {
+            return;
+        }
+        // Size the preference by work, not file count. One worker favors other
+        // units first. Multiple workers can start long producers immediately.
+        let share = (workers as f64 * producer_ms / total.max(1.0)).ceil() as usize;
+        let producer_slots = share.max(1).min(workers - 1).min(producer_units.len());
+        self.reflection_placement = Some(ReflectionPlacement {
+            producer_units,
+            producer_slots,
+        });
     }
 
     /// Snapshot the bounded scheduling diagnostics captured when this queue was constructed.
@@ -1249,7 +1323,7 @@ impl AffinityWorkQueue {
             && loaded_subdir_conftests.is_empty()
             && !tainted_dynamic_plugin
         {
-            return match self.pop_for_sticky(worker_lane, warm_files) {
+            return match self.pop_for_slot(worker_lane, warm_files, Some(slot_index)) {
                 Some(u) => PopDecision::Run(u),
                 None => PopDecision::Done,
             };
@@ -1410,6 +1484,11 @@ impl AffinityWorkQueue {
                             return Some(pos);
                         }
                     }
+                    if let Some(placement) = &self.reflection_placement
+                        && let Some(pos) = placement.preferred_position(slot_index, dq, is_ok)
+                    {
+                        return Some(pos);
+                    }
                     dq.iter().position(is_ok)
                 };
 
@@ -1509,6 +1588,15 @@ impl AffinityWorkQueue {
         worker_lane: ResourceLane,
         warm_files: &HashSet<String>,
     ) -> Option<WorkUnit> {
+        self.pop_for_slot(worker_lane, warm_files, None)
+    }
+
+    fn pop_for_slot(
+        &mut self,
+        worker_lane: ResourceLane,
+        warm_files: &HashSet<String>,
+        slot_index: Option<usize>,
+    ) -> Option<WorkUnit> {
         let pop_sticky = |dq: &mut VecDeque<WorkUnit>| -> Option<WorkUnit> {
             if dq.front().is_some_and(|u| u.priority) {
                 return dq.pop_front();
@@ -1522,6 +1610,11 @@ impl AffinityWorkQueue {
                 {
                     return dq.remove(pos);
                 }
+            }
+            if let (Some(slot), Some(placement)) = (slot_index, &self.reflection_placement)
+                && let Some(pos) = placement.preferred_position(slot, dq, |_| true)
+            {
+                return dq.remove(pos);
             }
             dq.pop_front()
         };
@@ -3016,6 +3109,76 @@ mod tests {
             h_units, 1,
             "20 tiny warm files on 1 worker should execute in 1 batched collection pass, got {h_units}"
         );
+    }
+
+    #[test]
+    fn collection_reflection_placement_respects_priority_affinity_and_stealing() {
+        let files = ["a", "b", "c", "d"].map(|name| DiscoveredFile {
+            rel_path: format!("tests/test_{name}.py"),
+            abs_path: PathBuf::from(format!("/repo/tests/test_{name}.py")),
+            lane: ResourceLane::Hermetic,
+            estimated_tests: 1,
+            line_count: 10,
+            has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        });
+        let [a, b, c, d] = files.each_ref().map(|f| f.rel_path.clone());
+        let mut history = TimingHistory {
+            file_ms: BTreeMap::from([
+                (a.clone(), 40.0),
+                (b.clone(), 30.0),
+                (c.clone(), 20.0),
+                (d.clone(), 10.0),
+            ]),
+            ..TimingHistory::default()
+        };
+        let pop = |q: &mut AffinityWorkQueue,
+                   slot,
+                   warm: &HashSet<String>,
+                   loaded: &BTreeSet<PathBuf>| {
+            let PopDecision::Run(unit) =
+                q.pop_for_worker(slot, ResourceLane::Hermetic, warm, loaded, false)
+            else {
+                panic!("expected compatible work")
+            };
+            unit.paths[0].clone()
+        };
+        let warm = HashSet::new();
+        let loaded = BTreeSet::new();
+        let (mut ordinary, _, _) = AffinityWorkQueue::build(&files, &history, 2, false, None, None);
+        ordinary.prefer_collection_reflection(&history, 2);
+        assert_eq!(pop(&mut ordinary, 1, &warm, &loaded), a);
+
+        history.collection_reflection = BTreeSet::from([a.clone(), d.clone()]);
+        let build = || {
+            let (mut queue, _, _) =
+                AffinityWorkQueue::build(&files, &history, 2, false, None, None);
+            queue.prefer_collection_reflection(&history, 2);
+            queue
+        };
+        let mut queue = build();
+        assert_eq!(pop(&mut queue, 1, &warm, &loaded), b);
+        assert_eq!(pop(&mut queue, 0, &warm, &loaded), a);
+        assert_eq!(pop(&mut queue, 0, &warm, &loaded), d);
+        assert_eq!(pop(&mut queue, 0, &warm, &loaded), c);
+
+        let mut priority = build();
+        priority.hermetic[0].priority = true;
+        let sticky = HashSet::from([d.clone()]);
+        assert_eq!(pop(&mut priority, 1, &sticky, &loaded), a);
+        assert_eq!(pop(&mut priority, 1, &sticky, &loaded), d);
+        let mut scoped = build();
+        let dir = PathBuf::from("/repo/tests");
+        scoped.file_conftest_scopes.insert(
+            b.clone(),
+            FileConftestScope {
+                parent_dir: dir.clone(),
+                non_isolated_conftests: BTreeSet::new(),
+            },
+        );
+        // Slot zero prefers a producer, but only b has a verified compatible scope.
+        assert_eq!(pop(&mut scoped, 0, &warm, &BTreeSet::from([dir])), b);
     }
 
     #[test]

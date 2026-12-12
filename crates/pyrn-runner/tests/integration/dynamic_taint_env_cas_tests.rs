@@ -1329,6 +1329,116 @@ def test_reflect_only():
 }
 
 #[tokio::test]
+async fn collection_reflection_placement_recovers_independent_hit_and_checks_edits() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)"])
+        .output()
+        .expect("inspect the CPython evaluator")
+        .status
+        .success()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+    write_text(&repo.join("field_type.py"), "VALUE_TYPE = str\n");
+    write_text(
+        &repo.join("schema.py"),
+        r#"import typing
+from field_type import VALUE_TYPE
+
+def evaluate(value, globalns):
+    return typing._eval_type(value, globalns, {})
+
+RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
+"#,
+    );
+    write_text(
+        &repo.join("test_schema.py"),
+        "from schema import RESOLVED\ndef test_schema():\n    assert RESOLVED is str\n",
+    );
+    write_text(&repo.join("color.py"), "def as_hex():\n    return '#abc'\n");
+    write_text(
+        &repo.join("test_color.py"),
+        "from color import as_hex\ndef test_color():\n    assert as_hex() == '#abc'\n",
+    );
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Verify, &repo, &python, "")
+        .expect("cache layout");
+    // Force the adverse LPT order with an old-format timing file. The producer
+    // remains more expensive on the second run, so only placement can help.
+    write_text(
+        &layout.timings_path,
+        r#"{"file_ms":{"test_schema.py":1000,"test_color.py":1},"test_ms":{}}"#,
+    );
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(cache),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("producer first");
+    assert_eq!(cold.report.passed, 2);
+    assert_eq!(cold.report.traces.len(), 2);
+    let reflected = |trace: &pyrn_core::DynamicTestTrace| {
+        trace
+            .taint_reasons
+            .iter()
+            .any(|tag| tag == "dynamic:reflect_line:schema.py::evaluate")
+    };
+    assert!(
+        cold.report.traces.iter().all(reflected),
+        "{:?}",
+        cold.report.traces
+    );
+    assert_eq!(cold.cache_seeded, 0);
+    assert_eq!(
+        pyrn_runner::TimingHistory::load(&layout.timings_path).collection_reflection,
+        std::collections::BTreeSet::from(["test_schema.py".to_owned()])
+    );
+
+    let reordered = run().await.expect("independent case before shared import");
+    assert_eq!(reordered.report.tests_cached, 0);
+    assert_eq!(reordered.cache_seeded, 1, "{:?}", reordered.report.traces);
+    let warm = run().await.expect("reuse independent case");
+    assert!(
+        warm.report.results.iter().any(|r| {
+            r.nodeid == "test_color.py::test_color" && r.outcome == TestOutcome::Cached
+        })
+    );
+    assert!(
+        warm.report
+            .traces
+            .iter()
+            .any(|trace| { trace.nodeid == "test_schema.py::test_schema" && reflected(trace) })
+    );
+    write_text(
+        &repo.join("color.py"),
+        "def as_hex():\n    return '#ff0000'\n",
+    );
+    write_text(&repo.join("field_type.py"), "VALUE_TYPE = float\n");
+    let edited = run().await.expect("edit both dependencies");
+    assert_eq!(edited.report.tests_cached, 0);
+    assert_eq!(edited.report.failed, 2, "{:?}", edited.report.results);
+}
+
+#[tokio::test]
 async fn resolved_typing_eval_reruns_when_the_imported_type_changes() {
     let Some(python) = test_python() else {
         return;

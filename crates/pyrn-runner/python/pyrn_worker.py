@@ -4975,6 +4975,7 @@ class _WorkerTracer:
         self.active: _ActiveTestCapture | None = None
         self.collect_cap: _CollectionCapture | None = None
         self._unit_collect_cap: _CollectionCapture | None = None
+        self.collected_shared_reflection = False
         self._retained_collection_cap = _CollectionCapture()
         self._boot_collect_cap = _CollectionCapture()
         self._boot_absent_assets: set[str] = set()
@@ -5165,6 +5166,10 @@ class _WorkerTracer:
             self.record_import_taint(rel, tag)
             if self.collect_cap is not None:
                 self.collect_cap.taint_reasons.add(tag)
+                # Placement hint for this collection only. Never infer origin
+                # from the case trace, which inherits all prior shared imports.
+                if tag.startswith("dynamic:reflect_line:") and not _looks_like_test_rel(rel):
+                    self.collected_shared_reflection = True
 
     def _local_events_for_code(self, cid: int, is_active: bool) -> int:
         ev = sys.monitoring.events
@@ -5760,6 +5765,7 @@ class _WorkerTracer:
         self.active = None
         self.collect_cap = _CollectionCapture()
         self._unit_collect_cap = self.collect_cap
+        self.collected_shared_reflection = False
         self._needs_restart = True
 
     def end_collect(self) -> None:
@@ -13973,6 +13979,8 @@ def main() -> int:
             }
             if trace_enabled:
                 done_payload["trace_backend"] = tracer.backend
+                if tracer.collected_shared_reflection:
+                    done_payload["collected_shared_reflection"] = True
             if _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
             _record_session_finalization_requirement()
