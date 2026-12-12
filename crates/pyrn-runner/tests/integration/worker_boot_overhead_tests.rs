@@ -284,6 +284,7 @@ async fn untraced_boot_fails_closed_if_later_sent_traced_unit() {
         keyword: None,
         shard_index: 0,
         shard_total: 1,
+        shard_positions: Vec::new(),
         explicit_nodeids: None,
         exclude_nodeids: None,
         fast_path: false,

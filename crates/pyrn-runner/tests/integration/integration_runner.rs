@@ -3733,6 +3733,116 @@ while queue:
 }
 
 #[tokio::test]
+async fn timed_function_shards_rerun_an_edited_import_and_reuse_an_independent_pass() {
+    use pyrn_runner::{CacheLayout, TimingHistory};
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    if !std::process::Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir(&repo).unwrap();
+    let dependency = repo.join("runtime_value.py");
+    fs::write(&dependency, "VALUE = 7\n").unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\npythonpath = .\n").unwrap();
+    fs::write(
+        repo.join("test_independent.py"),
+        "def test_independent():\n    pass\n",
+    )
+    .unwrap();
+    let path = "test_runtime.py";
+    let mut source = String::from("from runtime_value import VALUE\n");
+    let mut history = TimingHistory::default();
+    // Without weighted placement, 18 expensive positions all land on shard zero.
+    for index in 0..44 {
+        let name = format!("test_case_{index:02}");
+        let body = if index == 0 {
+            "assert VALUE == 7"
+        } else {
+            "pass"
+        };
+        source.push_str(&format!("\ndef {name}():\n    {body}\n"));
+        let ms = if index < 36 && index % 2 == 0 {
+            1000.0
+        } else {
+            1.0
+        };
+        history.test_ms.insert(format!("{path}::{name}"), ms);
+    }
+    fs::write(repo.join(path), source).unwrap();
+    history.file_ms.insert(path.into(), 18_026.0);
+    let layout = CacheLayout::prepare(
+        Some(&cache),
+        SlotRole::Verify,
+        &repo,
+        &python,
+        "no-django-sqlite",
+    )
+    .unwrap();
+    fs::write(layout.timings_path, serde_json::to_vec(&history).unwrap()).unwrap();
+    let env = BTreeMap::from([
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+        ("PYRN_SHARD_MODULE_FIXTURES".to_owned(), "0".to_owned()),
+        ("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTEST_ADDOPTS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTHONPATH".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+    ]);
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(2),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache),
+            trace_granularity: "symbol".into(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.unwrap().report;
+    assert_eq!(cold.passed, 45, "{cold:?}");
+    assert_eq!(
+        cold.worker_stats.iter().map(|w| w.units_run).sum::<usize>(),
+        3,
+        "two runtime shards and one independent unit: {:?}",
+        cold.worker_stats
+    );
+    let warm = run().await.unwrap().report;
+    assert_eq!(warm.tests_cached, 45, "{warm:?}");
+    fs::write(dependency, "VALUE = 11\n").unwrap();
+    let edited = run().await.unwrap().report;
+    assert_eq!(edited.failed, 1, "{edited:?}");
+    assert!(
+        edited
+            .results
+            .iter()
+            .any(|row| row.nodeid == "test_runtime.py::test_case_00"
+                && row.outcome == TestOutcome::Failed)
+    );
+    assert!(
+        edited
+            .results
+            .iter()
+            .any(|row| row.nodeid == "test_independent.py::test_independent"
+                && row.outcome == TestOutcome::Cached)
+    );
+}
+
+#[tokio::test]
 async fn continued_async_tests_share_the_anyio_module_backend() {
     let Some(base_python) = find_test_python() else {
         return;

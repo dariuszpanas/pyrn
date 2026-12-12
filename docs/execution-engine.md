@@ -130,6 +130,13 @@ Worker allocation differs by mode:
      or a computed override that could select package scope stay together under their package
      ancestors.
    - `max_shards = clamp(workers, 2, 32)`.
+   - For eligible whole files of plain functions, the Unreleased scheduler estimates the cost of
+     each position from source order, historical parameter counts and mean durations. It sends
+     the same assignment to every worker if the predicted longest shard improves by more than
+     5%. The assignment preserves collection order inside each shard. If the collected count
+     changes, workers use the ordinary split. A plugin that reorders collection can affect the
+     estimate. Fixture and lifecycle checks still decide whether the file can split.
+     [FastAPI telemetry scheduling](https://github.com/dariuszpanas/pyrn/issues/322)
    - **Warm runs (measured history)**: shard any stateless tail straggler exceeding `max(worker_share_ms * 1.15, 450 ms)` into target shards around `max(worker_share_ms * 0.6, 180 ms)` (bounded by `item_count / 2` and `max_shards`), removing the old `3,000 ms` floor.
    - **Cold runs (no history yet)**: proactively shard stateless heavy parametrized or class-method files even in small `< 6`-file suites (no `file_count >= 6` cliff), avoid over-sharding balanced suites (`file_count >= workers * 4`), and fall back to lane-specific duration/line-count thresholds (`sqlite_django`: `>= 1,500 ms` / `1,200` lines -> `2`, `>= 3,000 ms` / `2,500` lines -> `4`, `>= 12,000 ms` -> `max_shards`; `hermetic`: `>= 1,800 ms` / `1,800` lines -> `2`, `>= 4,000 ms` / `3,500` lines -> `4`, `>= 12,000 ms` -> `max_shards`).
    - Inside workers, `_select_shard` groups contiguous `(module, cls)` items and greedily balances group sizes across shard buckets while splitting oversized stateless classes evenly across shards (keeping classes with `scope="class"` fixtures intact), preserving 100% disjoint coverage.
