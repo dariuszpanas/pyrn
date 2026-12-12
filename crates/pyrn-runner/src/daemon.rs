@@ -2220,6 +2220,7 @@ async fn execute_daemon_run_locked(
         file_conftest_scopes,
         &worker_groups,
         allow_module_fixture_sharding,
+        None,
     );
 
     if queue.remaining() == 0 {

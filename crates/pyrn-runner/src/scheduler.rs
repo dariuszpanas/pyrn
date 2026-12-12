@@ -4,6 +4,7 @@
 use crate::discovery::{DiscoveredFile, FileConftestScope};
 use crate::protocol::{ResourceLane, ScheduleDiagnostics, TestRecord};
 use crate::worker_groups::WorkerGroups;
+use pyrn_core::graph::{DependencyGraph, EdgeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -28,6 +29,61 @@ impl TimingHistory {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
+    }
+
+    /// Prefer measured collection history once a file has timings. On a fresh
+    /// checkout, an eager call to a reflective helper or a callback parameter
+    /// can cause annotation evaluation during collection. Keep these
+    /// guesses separate from the actual observations persisted after a run.
+    pub(crate) fn collection_reflection_hints(
+        &self,
+        files: &[DiscoveredFile],
+        graph: Option<&DependencyGraph>,
+    ) -> BTreeSet<String> {
+        let mut hints = BTreeSet::new();
+        let Some(graph) = graph else {
+            return hints;
+        };
+        let mut untimed = files
+            .iter()
+            .filter(|file| {
+                file.lane == ResourceLane::Hermetic && !self.file_ms.contains_key(&file.rel_path)
+            })
+            .peekable();
+        if untimed.peek().is_none()
+            || !graph
+                .py_files
+                .values()
+                .any(|p| !p.symbol_reflect_lines.is_empty())
+        {
+            return hints;
+        }
+        let eager_reflection = |path: &str| {
+            graph.py_files.get(path).is_some_and(|p| {
+                p.symbol_reflect_lines
+                    .keys()
+                    .any(|name| p.eager_taint_referenced_names.contains(name))
+            })
+        };
+        for file in untimed {
+            let path = &file.rel_path;
+            let Some(parsed) = graph.py_files.get(path) else {
+                continue;
+            };
+            // Limit propagation to direct, module-level imports. A transitive
+            // walk through a framework initializer would flag nearly every file.
+            let calls_helper = graph.forward_deps.get(path).is_some_and(|deps| {
+                deps.iter().any(|(target, edge)| {
+                    edge.caller_symbols.is_none()
+                        && edge.kinds.contains(&EdgeKind::StaticImport)
+                        && eager_reflection(target)
+                })
+            });
+            if calls_helper || eager_reflection(path) || parsed.decorated_parameter_call {
+                hints.insert(path.clone());
+            }
+        }
+        hints
     }
 
     pub fn update_and_save(&mut self, path: &Path, results: &[TestRecord]) {
@@ -650,6 +706,7 @@ impl AffinityWorkQueue {
             std::env::var(MODULE_FIXTURE_SHARDING_ENV)
                 .as_deref()
                 .is_ok_and(module_fixture_sharding_enabled),
+            None,
         )
     }
 
@@ -666,6 +723,7 @@ impl AffinityWorkQueue {
         file_conftest_scopes: HashMap<String, FileConftestScope>,
         worker_groups: &WorkerGroups,
         allow_module_fixture_sharding: bool,
+        reflection_hints: Option<&BTreeSet<String>>,
     ) -> (Self, usize, usize) {
         let mut hermetic_units = Vec::new();
         let mut sqlite_units = Vec::new();
@@ -987,6 +1045,7 @@ impl AffinityWorkQueue {
             hermetic_units,
             planning_workers,
             history,
+            reflection_hints,
             &file_conftest_scopes,
             &mut next_id,
         );
@@ -994,6 +1053,7 @@ impl AffinityWorkQueue {
             sqlite_units,
             planning_workers,
             history,
+            None,
             &file_conftest_scopes,
             &mut next_id,
         );
@@ -1051,6 +1111,21 @@ impl AffinityWorkQueue {
                 .then_with(|| a.unit_id.cmp(&b.unit_id))
         };
         hermetic_units.sort_by(lpt_cmp);
+        // The first reflective import can persist for the rest of a worker's
+        // run. Defer small untimed producers. Keep long, measured, sharded
+        // and grouped work in its normal priority and LPT order.
+        if let Some(hints) = reflection_hints.filter(|h| !h.is_empty()) {
+            hermetic_units.sort_by_cached_key(|unit| {
+                !unit.priority
+                    && unit.shard_total == 1
+                    && unit.estimated_ms <= SMALL_UNIT_MAX_MS
+                    && unit.paths.iter().all(|path| {
+                        hints.contains(path)
+                            && !package_fixture_files.contains(path)
+                            && !worker_groups.contains_key(path)
+                    })
+            });
+        }
         sqlite_units.sort_by(lpt_cmp);
         serial_units.sort_by(lpt_cmp);
 
@@ -1113,8 +1188,16 @@ impl AffinityWorkQueue {
         if producer_units.is_empty() || producer_units.len() == self.hermetic.len() {
             return;
         }
-        // Size the preference by work, not file count. One worker favors other
-        // units first. Multiple workers can start long producers immediately.
+        // A lone worker has no way to avoid inheriting a producer's imports
+        // later. Put ordinary work first even if the first 32 units all produce
+        // reflection. Keep failed-first and retry handling in the normal queue.
+        if workers == 1 {
+            self.hermetic
+                .make_contiguous()
+                .sort_by_key(|unit| !unit.priority && producer_units.contains(&unit.unit_id));
+            return;
+        }
+        // Size the preference by work so long producers can start immediately.
         let share = (workers as f64 * producer_ms / total.max(1.0)).ceil() as usize;
         let producer_slots = share.max(1).min(workers - 1).min(producer_units.len());
         self.reflection_placement = Some(ReflectionPlacement {
@@ -1934,10 +2017,13 @@ fn unit_non_isolated_conftests<'a>(
         .map(|s| &s.non_isolated_conftests)
 }
 
+const SMALL_UNIT_MAX_MS: f64 = 400.0;
+
 fn batch_small_units(
     units: Vec<WorkUnit>,
     workers: usize,
     history: &TimingHistory,
+    reflection_hints: Option<&BTreeSet<String>>,
     file_conftest_scopes: &HashMap<String, FileConftestScope>,
     next_id: &mut usize,
 ) -> Vec<WorkUnit> {
@@ -1945,7 +2031,6 @@ fn batch_small_units(
         return units;
     }
 
-    const SMALL_UNIT_MAX_MS: f64 = 400.0;
     const BATCH_MAX_MS: f64 = 1200.0;
 
     let mut kept = Vec::with_capacity(units.len());
@@ -2015,8 +2100,22 @@ fn batch_small_units(
         return kept;
     }
 
-    // Group tiny files deterministically by parent directory/path order so conftest locality is high.
+    // A whole batch is collected before its first test runs. Mixing a likely
+    // producer into an ordinary batch defeats subsequent worker placement.
+    let active_hints = reflection_hints
+        .filter(|paths| !paths.is_empty() || !history.collection_reflection.is_empty());
+    let reflective = |unit: &WorkUnit| {
+        active_hints.is_some_and(|paths| {
+            let path = &unit.paths[0];
+            paths.contains(path) || history.collection_reflection.contains(path)
+        })
+    };
+    // Preserve path locality within each class and only look up each path once
+    // during sorting, including when the timing history is large.
     small.sort_by(|a, b| a.paths.cmp(&b.paths));
+    if active_hints.is_some() {
+        small.sort_by_cached_key(reflective);
+    }
 
     let n = small.len();
     let avg_ms = small.iter().map(|u| u.estimated_ms).sum::<f64>() / (n as f64);
@@ -2081,16 +2180,19 @@ fn batch_small_units(
         let mut current_ms = 0.0f64;
         let mut current_lane = ResourceLane::Hermetic;
         let mut current_conftests: Option<BTreeSet<PathBuf>> = None;
+        let mut current_reflective = false;
 
         for _ in 0..target_len {
             let Some(u) = small_iter.next() else {
                 break;
             };
             let u_conftests = unit_non_isolated_conftests(&u, file_conftest_scopes).cloned();
+            let u_reflective = reflective(&u);
             let would_exceed = !current_paths.is_empty()
                 && (current_ms + u.estimated_ms > BATCH_MAX_MS
                     || current_lane != u.lane
-                    || current_conftests != u_conftests);
+                    || current_conftests != u_conftests
+                    || current_reflective != u_reflective);
             if would_exceed {
                 flush(
                     &mut current_paths,
@@ -2103,6 +2205,7 @@ fn batch_small_units(
             }
             current_lane = u.lane;
             current_conftests = u_conftests;
+            current_reflective = u_reflective;
             current_paths.extend(u.paths);
             current_speculative.extend(u.speculative_custom_paths);
             current_ms += u.estimated_ms;
@@ -2574,6 +2677,7 @@ mod tests {
                 HashMap::new(),
                 groups,
                 false,
+                None,
             )
             .0
         };
@@ -3109,6 +3213,181 @@ mod tests {
             h_units, 1,
             "20 tiny warm files on 1 worker should execute in 1 batched collection pass, got {h_units}"
         );
+    }
+
+    #[test]
+    fn collection_reflection_hints_are_local_and_never_saved_as_observations() {
+        use pyrn_core::{graph::GraphConfig, tree::InMemoryTree};
+        let project = [
+            (
+                "schema.py",
+                "import typing\ndef evaluate(x):\n    return typing._eval_type(x, globals(), {})\nVALUE = evaluate(typing.ForwardRef('int'))\n",
+            ),
+            ("relay.py", "from schema import VALUE\n"),
+            (
+                "test_import.py",
+                "from schema import VALUE\ndef test_read(): assert VALUE\n",
+            ),
+            (
+                "test_deferred.py",
+                "def test_read():\n    from schema import VALUE\n    assert VALUE\n",
+            ),
+            (
+                "test_relay.py",
+                "from relay import VALUE\ndef test_read(): assert VALUE\n",
+            ),
+            ("test_plain.py", "def test_plain(): pass\n"),
+            (
+                "test_class.py",
+                "class Model(Base): pass\ndef test_model(): pass\n",
+            ),
+            (
+                "test_handler.py",
+                "@register\ndef handler(item=inject(provider)): pass\ndef test_handler(): pass\n",
+            ),
+            (
+                "test_mark.py",
+                "import pytest\n@pytest.mark.slow\ndef test_mark(item=inject(provider)): pass\n",
+            ),
+            (
+                "test_plain_handler.py",
+                "@register\ndef handler(item: int = 1): return inject(provider)\ndef test_handler(): pass\n",
+            ),
+            (
+                "test_annotation.py",
+                "@register\ndef handler(item: Annotated[int, inject(source=provider)]): pass\n",
+            ),
+        ];
+        let tree = InMemoryTree::from_map(
+            project
+                .iter()
+                .map(|(p, s)| (p.to_string(), s.as_bytes().to_vec()))
+                .collect(),
+        );
+        let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+        let files: Vec<_> = project
+            .iter()
+            .skip(2)
+            .map(|(path, _)| DiscoveredFile {
+                rel_path: path.to_string(),
+                abs_path: Path::new("/repo").join(path),
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 1,
+                line_count: 1,
+                has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
+            })
+            .collect();
+        let mut history = TimingHistory::default();
+        assert_eq!(
+            history.collection_reflection_hints(&files, Some(&graph)),
+            BTreeSet::from([
+                "test_import.py".to_owned(),
+                "test_handler.py".to_owned(),
+                "test_annotation.py".to_owned()
+            ])
+        );
+        assert!(history.collection_reflection.is_empty());
+        for f in &files {
+            history.file_ms.insert(f.rel_path.clone(), 5.0);
+        }
+        history
+            .collection_reflection
+            .insert("test_plain.py".to_owned());
+        assert!(
+            history
+                .collection_reflection_hints(&files, Some(&graph))
+                .is_empty()
+        );
+        assert!(history.collection_reflection.contains("test_plain.py"));
+    }
+
+    #[test]
+    fn collection_reflection_defers_only_untimed_files_after_failed_first() {
+        let files = ["schema", "plain", "failed", "other", "large"].map(|name| DiscoveredFile {
+            rel_path: format!("test_{name}.py"),
+            abs_path: Path::new("/repo").join(format!("test_{name}.py")),
+            lane: ResourceLane::Hermetic,
+            estimated_tests: 1,
+            line_count: match name {
+                "schema" => 900,
+                "large" => 10_000,
+                _ => 10,
+            },
+            has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        });
+        let [schema, plain, failed, other, large] = files.each_ref().map(|f| f.rel_path.clone());
+        let priority = BTreeSet::from([failed.clone()]);
+        let hints = BTreeSet::from([schema.clone(), failed.clone(), large.clone()]);
+        let order = |history: &TimingHistory| {
+            let fresh = hints
+                .iter()
+                .filter(|p| !history.file_ms.contains_key(*p))
+                .cloned()
+                .collect();
+            AffinityWorkQueue::build_with_worker_groups(
+                &files,
+                history,
+                2,
+                false,
+                &BTreeMap::new(),
+                None,
+                Some(&priority),
+                None,
+                HashMap::new(),
+                &WorkerGroups::new(),
+                false,
+                Some(&fresh),
+            )
+            .0
+            .hermetic
+            .into_iter()
+            .flat_map(|u| u.paths)
+            .collect::<Vec<_>>()
+        };
+        let mut history = TimingHistory::default();
+        assert_eq!(
+            order(&history),
+            [&failed, &large, &plain, &other, &schema].map(String::as_str)
+        );
+        history.file_ms.insert(schema.clone(), 200.0);
+        assert_eq!(
+            order(&history),
+            [&failed, &large, &schema, &plain, &other].map(String::as_str)
+        );
+    }
+
+    #[test]
+    fn collection_reflection_single_worker_reaches_past_lookahead() {
+        let mut history = TimingHistory::default();
+        let files: Vec<_> = (0..40)
+            .map(|i| {
+                let name = format!("test_{i:02}.py");
+                history.file_ms.insert(name.clone(), 1000.0 - f64::from(i));
+                if i < 39 {
+                    history.collection_reflection.insert(name.clone());
+                }
+                DiscoveredFile {
+                    abs_path: Path::new("/repo").join(&name),
+                    rel_path: name,
+                    lane: ResourceLane::Hermetic,
+                    estimated_tests: 1,
+                    line_count: 1,
+                    has_module_fixture: false,
+                    package_fixture_roots: Vec::new(),
+                    speculative_custom_file: false,
+                }
+            })
+            .collect();
+        let (mut queue, _, _) = AffinityWorkQueue::build(&files, &history, 1, false, None, None);
+        queue.hermetic[0].priority = true;
+        queue.prefer_collection_reflection(&history, 1);
+        assert_eq!(queue.hermetic[0].paths, ["test_00.py"]);
+        assert_eq!(queue.hermetic[1].paths, ["test_39.py"]);
+        assert_eq!(queue.hermetic[2].paths, ["test_01.py"]);
     }
 
     #[test]

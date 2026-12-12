@@ -1557,6 +1557,147 @@ RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
 }
 
 #[tokio::test]
+async fn collection_reflection_placement_separates_tiny_files_on_first_warm_run() {
+    verify_collection_batches(
+        r#"import typing
+from field_type import VALUE_TYPE
+
+def evaluate(value, globalns):
+    return typing._eval_type(value, globalns, {})
+
+RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
+"#,
+        "from schema import RESOLVED\ndef test_schema():\n    assert RESOLVED is str\n",
+        "dynamic:reflect_line:schema.py::evaluate",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn collection_reflection_placement_separates_registered_callback_signatures() {
+    verify_collection_batches(
+        r#"import inspect
+from field_type import VALUE_TYPE
+
+class Provider:
+    def __call__(self) -> VALUE_TYPE:
+        return VALUE_TYPE()
+
+provider = Provider()
+
+def inject(call):
+    return call
+
+def register(endpoint):
+    dependency = endpoint.__defaults__[0]
+    signature = inspect.signature(dependency, eval_str=True)
+    return signature.return_annotation
+"#,
+        r#"from schema import inject, provider, register
+
+@register
+def endpoint(value=inject(provider)):
+    return value
+
+def test_schema():
+    assert endpoint is str
+"#,
+        "dynamic:reflect_line:schema.py::register",
+    )
+    .await;
+}
+
+async fn verify_collection_batches(schema: &str, consumer: &str, reason: &str) {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)"])
+        .output()
+        .expect("inspect the CPython evaluator")
+        .status
+        .success()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+    write_text(&repo.join("field_type.py"), "VALUE_TYPE = str\n");
+    write_text(&repo.join("schema.py"), schema);
+    write_text(&repo.join("color.py"), "def as_hex():\n    return '#abc'\n");
+
+    // A fresh one-worker queue normally batches these in path order. Every
+    // batch would collect the shared reflective import alongside clean files.
+    const PAIRS: usize = 6;
+    for i in 0..PAIRS {
+        write_text(&repo.join(format!("test_{i:02}_a_schema.py")), consumer);
+        write_text(
+            &repo.join(format!("test_{i:02}_b_color.py")),
+            "from color import as_hex\ndef test_color():\n    assert as_hex() == '#abc'\n",
+        );
+    }
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("fresh run without timings");
+    assert_eq!(cold.report.passed, PAIRS * 2);
+    assert_eq!(cold.report.traces.len(), PAIRS * 2);
+    for trace in &cold.report.traces {
+        assert_eq!(
+            trace.taint_reasons.iter().any(|tag| tag == reason),
+            trace.nodeid.ends_with("::test_schema"),
+            "{trace:?}"
+        );
+    }
+    assert_eq!(cold.cache_seeded, PAIRS);
+
+    let warm = run().await.expect("first warm run");
+    assert_eq!(warm.report.tests_cached, PAIRS, "{:?}", warm.report.results);
+    assert_eq!(warm.report.results.len(), PAIRS * 2);
+    for row in &warm.report.results {
+        let expected = if row.nodeid.ends_with("::test_color") {
+            TestOutcome::Cached
+        } else {
+            TestOutcome::Passed
+        };
+        assert_eq!(row.outcome, expected, "{}", row.nodeid);
+    }
+
+    write_text(&repo.join("field_type.py"), "VALUE_TYPE = float\n");
+    let changed = run().await.expect("edit the reflected type");
+    assert_eq!(changed.report.failed, PAIRS, "{:?}", changed.report.results);
+    assert_eq!(changed.report.tests_cached, PAIRS);
+    write_text(
+        &repo.join("color.py"),
+        "def as_hex():\n    return '#ff0000'\n",
+    );
+    let edited = run().await.expect("also edit the independent dependency");
+    assert_eq!(edited.report.tests_cached, 0);
+    assert_eq!(
+        edited.report.failed,
+        PAIRS * 2,
+        "{:?}",
+        edited.report.results
+    );
+}
+
+#[tokio::test]
 async fn resolved_typing_eval_reruns_when_the_imported_type_changes() {
     let Some(python) = test_python() else {
         return;

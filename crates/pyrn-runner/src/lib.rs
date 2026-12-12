@@ -492,8 +492,10 @@ pub async fn execute_unified_run_with_env(
             }
             (rep, false)
         } else {
-            supervisor::execute_cold_run_with_exclusions_defer_finish(&exec_cfg, None, None, None)
-                .await?
+            supervisor::execute_cold_run_with_exclusions_defer_finish(
+                &exec_cfg, None, None, None, None,
+            )
+            .await?
         };
 
         report.trace_load_ms = trace_in_load_ms;
@@ -1707,6 +1709,7 @@ pub async fn execute_unified_run_with_env(
                 exclude_arg,
                 raw_auth_base_cfg.as_ref(),
                 auth_base_dir_arg,
+                Some(&graph),
             )
             .await?;
             streamed_live_ndjson = streamed;
@@ -1717,6 +1720,7 @@ pub async fn execute_unified_run_with_env(
                 exclude_arg,
                 raw_auth_base_cfg.as_ref(),
                 auth_base_dir_arg,
+                Some(&graph),
             )
             .await?
         };
@@ -1762,6 +1766,7 @@ pub async fn execute_unified_run_with_env(
                     None,
                     raw_auth_base_cfg.as_ref(),
                     auth_base_dir_arg,
+                    Some(&graph),
                 )
                 .await?
             };

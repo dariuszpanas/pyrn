@@ -31,6 +31,11 @@ the Unreleased build reused 844–981 passing cases on the first warm run. All 5
 outcomes matched pytest-xdist. Warm runs took longer than on the earlier build with
 zero hits. Check both elapsed time and reuse when evaluating your own suite.
 
+In Unreleased builds, [Verify scheduling](https://dariuszpanas.github.io/pyrn/execution-engine.html#lpt-scheduling-heavy-file-sharding-adaptive-batching-and-sticky-work-stealing)
+can separate small test files during collection when importing a schema or registering
+a handler may trigger reflection. A test that inherits a reflection warning needs
+a clean run before its result can be reused.
+
 ## Documentation
 
 - [Get started](https://dariuszpanas.github.io/pyrn/getting-started.html) — install via standalone script, PyPI (`uvx`/`pip`), or Cargo, then run `pyrn doctor`, `pyrn plan`, and a warm daemon.
