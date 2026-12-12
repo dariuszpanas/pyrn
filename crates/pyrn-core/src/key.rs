@@ -17,9 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::dynamic::DynamicTraceIndex;
 use crate::graph::{
-    CacheSafety, DependencyGraph, SymbolFilter, is_sandbox_managed_env_key_for_platform,
-    is_virtual_hub_node, is_windows_platform_tag,
+    CacheSafety, DependencyGraph, EdgeKind, IndexedClosure, SymbolFilter,
+    is_sandbox_managed_env_key_for_platform, is_virtual_hub_node, is_windows_platform_tag,
 };
 use crate::receipt::ConfidenceTier;
 use crate::tree::{DOMAIN_COLLECTION_KEY, DOMAIN_TEST_KEY};
@@ -134,6 +135,37 @@ pub struct FileCollectionKeyRecord {
     pub closure_file_count: usize,
 }
 
+// The projection is conditional on a *new* check of the collected item's live
+// inputs. A historical trace identifies candidates only. Its absence of a
+// method entry cannot prove e.g. that a fixture didn't observe the source.
+struct MethodProjection<'a> {
+    node: usize,
+    digest: &'a str,
+    module: String,
+    class: String,
+}
+
+impl MethodProjection<'_> {
+    fn observed_initialization(&self, index: &DynamicTraceIndex, file: &str, nodeid: &str) -> bool {
+        let Some(trace) = index.by_nodeid.get(nodeid) else {
+            return false;
+        };
+        let Some(base) = index.by_base_nodeid.get(nodeid) else {
+            return false;
+        };
+        trace.file_path == file
+            && trace.nodeid == nodeid
+            && base.dynamic_test_count == 1
+            && base.all_passed()
+            && base.taint_reasons.is_empty()
+            && base.verified_pep669_audit
+            && base.verified_symbols
+            && base.executed_symbols.contains(nodeid)
+            && base.executed_symbols.contains(&self.module)
+            && base.executed_symbols.contains(&self.class)
+    }
+}
+
 impl DependencyGraph {
     /// Compute deterministic 64-hex BLAKE3 content-addressed cache keys for every discovered test node.
     #[must_use]
@@ -142,7 +174,7 @@ impl DependencyGraph {
         env_values: &BTreeMap<String, String>,
         tier: ConfidenceTier,
     ) -> Vec<TestCacheKeyRecord> {
-        self.compute_cache_keys_internal(None, env_values, tier, None, false, None)
+        self.compute_cache_keys_internal(None, env_values, tier, None, false, None, None)
     }
 
     /// Compute deterministic 64-hex BLAKE3 content-addressed cache keys (`pyrn.test-key.v3`)
@@ -200,6 +232,7 @@ impl DependencyGraph {
             interpreter_prefix,
             verified_metadata_root_absence,
             None,
+            None,
         )
     }
 
@@ -226,9 +259,122 @@ impl DependencyGraph {
             verified_metadata_root_absence,
             (tier == ConfidenceTier::StrictImpacted && !inventories.is_empty())
                 .then_some(inventories),
+            None,
         )
     }
 
+    /// Compute candidate keys for a live, per-item input check in strict Verify.
+    ///
+    /// These keys must never be used for ordinary cache hits. Use the trace
+    /// index that built this graph, require the same directory proofs as for
+    /// normal lookup, and verify the collected item again before reuse.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn conditional_method_keys(
+        &self,
+        selected_files: &BTreeSet<String>,
+        env_values: &BTreeMap<String, String>,
+        tier: ConfidenceTier,
+        interpreter_prefix: Option<&str>,
+        verified_metadata_root_absence: bool,
+        inventories: &BTreeMap<String, BTreeMap<String, String>>,
+        index: &DynamicTraceIndex,
+    ) -> Vec<TestCacheKeyRecord> {
+        if tier != ConfidenceTier::StrictImpacted
+            || !self.config.symbol_level_tia
+            || !self.has_dynamic_traces
+            || index.is_empty()
+            || selected_files.is_empty()
+            || !self
+                .py_files
+                .values()
+                .any(|parsed| parsed.method_returns.len() == 1)
+        {
+            return Vec::new();
+        }
+        self.compute_cache_keys_internal(
+            Some(selected_files),
+            env_values,
+            tier,
+            interpreter_prefix,
+            verified_metadata_root_absence,
+            (!inventories.is_empty()).then_some(inventories),
+            Some(index),
+        )
+    }
+
+    fn method_projection<'a>(
+        &'a self,
+        file: &str,
+        closure: &IndexedClosure,
+        index: &DynamicTraceIndex,
+    ) -> Option<MethodProjection<'a>> {
+        let observed = index.by_test_file.get(file)?;
+        if !observed.verified_pep669_audit || !observed.verified_symbols {
+            return None;
+        }
+        let mut candidate = None;
+        for (node, slot) in closure.visited.iter().enumerate() {
+            if slot.is_none() || !self.node_meta[node].is_py {
+                continue;
+            }
+            let path = &self.node_names[node];
+            let parsed = self.py_files.get(path)?;
+            if parsed.parse_fallback {
+                return None;
+            }
+            if parsed.method_returns.is_empty() {
+                continue;
+            }
+            // A key can omit a single expression in a single module. Do not
+            // choose between providers based on which method happened to run.
+            if candidate.is_some() || parsed.method_returns.len() != 1 {
+                return None;
+            }
+            let (method, digest) = parsed.method_returns.first_key_value()?;
+            let (class, _) = method.split_once('.')?;
+            let module = self.path_to_module.get(path)?;
+            if path == file
+                || self.module_to_all_paths.get(module)?.len() != 1
+                || self.node_meta[node].raw_hash.is_none()
+                || self
+                    .case_asset_exclusions
+                    .get(file)
+                    .is_some_and(|assets| assets.contains_key(path))
+                || observed.read_assets.contains(path)
+                || observed.boot_absent_assets.contains(path)
+                || observed
+                    .executed_symbols
+                    .contains(&format!("{path}::{method}"))
+            {
+                return None;
+            }
+            // A source-introspection fallback sets raw_source_flags for every
+            // node. Inspect asset edges separately so a real read (including a
+            // mixed read/import edge) cannot be mistaken for a plain import.
+            for owner in self.reverse_deps.get(path)? {
+                if closure.visited[*self.node_index.get(owner)? as usize].is_none() {
+                    continue;
+                }
+                let edge = self.forward_deps.get(owner)?.get(path)?;
+                if edge.kinds.contains(&EdgeKind::RepoAssetLiteral)
+                    || edge.kinds.contains(&EdgeKind::RepoAssetDirPrefix)
+                    || edge.kinds.contains(&EdgeKind::DynamicTraceAsset)
+                {
+                    return None;
+                }
+            }
+            candidate = Some(MethodProjection {
+                node,
+                digest,
+                module: format!("{path}::<module>"),
+                class: format!("{path}::{class}"),
+            });
+        }
+        candidate
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn compute_cache_keys_internal(
         &self,
         file_filter: Option<&BTreeSet<String>>,
@@ -237,6 +383,7 @@ impl DependencyGraph {
         interpreter_prefix: Option<&str>,
         verified_metadata_root_absence: bool,
         inventories: Option<&BTreeMap<String, BTreeMap<String, String>>>,
+        conditional_index: Option<&DynamicTraceIndex>,
     ) -> Vec<TestCacheKeyRecord> {
         let force_raw_hashes = tier != ConfidenceTier::StrictImpacted;
         let symbol_aware = !force_raw_hashes && self.config.symbol_level_tia;
@@ -260,9 +407,9 @@ impl DependencyGraph {
 
         // Compute transitive closure digests per selected test file once in parallel over
         // dense integer node indices (zero per-walk String clones or BTreeMap allocations).
-        let closures: BTreeMap<&str, (usize, bool, bool, String, Option<String>)> = test_files
+        let closures: BTreeMap<&str, _> = test_files
             .par_iter()
-            .map(|&tf| {
+            .filter_map(|&tf| {
                 let mut uses_raw = force_raw_hashes
                     || self
                         .py_files
@@ -271,6 +418,7 @@ impl DependencyGraph {
                         .unwrap_or(true);
 
                 let mut missing_dep: Option<String> = None;
+                let mut projection = None;
                 let scoped_assets = symbol_aware
                     .then(|| self.case_asset_exclusions.get(tf))
                     .flatten();
@@ -298,6 +446,13 @@ impl DependencyGraph {
                     } else {
                         None
                     };
+                    if let Some(index) = conditional_index {
+                        if !uses_raw || passive.is_some() {
+                            return None;
+                        }
+                        projection = Some(self.method_projection(tf, &indexed, index)?);
+                        hasher.update(b"pyrn.conditional-method.v1\0");
+                    }
                     let use_sym = symbol_aware && !uses_raw && !indexed.has_unresolved_ns;
                     hasher.update(if uses_raw {
                         b"raw\0"
@@ -326,7 +481,12 @@ impl DependencyGraph {
                             hasher.update(b"case-asset\n");
                             continue;
                         }
-                        if let Some((provider, digest)) = &passive
+                        if let Some(method) = &projection
+                            && method.node == i
+                        {
+                            hasher.update(b"method-return\0");
+                            hasher.update(method.digest.as_bytes());
+                        } else if let Some((provider, digest)) = &passive
                             && *provider == dep.as_str()
                         {
                             hasher.update(b"passive-provider-v1\0");
@@ -385,6 +545,9 @@ impl DependencyGraph {
                     }
                     (count, use_sym)
                 } else {
+                    if conditional_index.is_some() {
+                        return None;
+                    }
                     let use_sym = symbol_aware && !uses_raw;
                     hasher.update(if uses_raw {
                         b"raw\0"
@@ -421,10 +584,13 @@ impl DependencyGraph {
                     }
                 }
                 let closure_digest = hasher.finalize().to_hex().to_string();
-                (
+                Some((
                     tf.as_str(),
-                    (closure_len, uses_raw, use_sym, closure_digest, missing_dep),
-                )
+                    (
+                        (closure_len, uses_raw, use_sym, closure_digest, missing_dep),
+                        projection,
+                    ),
+                ))
             })
             .collect();
 
@@ -453,7 +619,7 @@ impl DependencyGraph {
             }
             let (mut closure_len, uses_raw, use_sym, closure_digest, missing_dep) = closures
                 .get(t.file_path.as_str())
-                .map(|(c, r, s, d, m)| (*c, *r, *s, d.as_str(), m.as_deref()))
+                .map(|((c, r, s, d, m), _)| (*c, *r, *s, d.as_str(), m.as_deref()))
                 .unwrap_or((0, true, false, "EMPTY", None));
             if let Some(dep) = missing_dep {
                 let tag = format!("unindexed_closure_dep:{dep}");
@@ -566,6 +732,24 @@ impl DependencyGraph {
                     .flat_map(|v| v.iter().copied())
                     .collect();
                 indices.sort_unstable();
+                if let Some(index) = conditional_index {
+                    return indices
+                        .into_par_iter()
+                        .filter_map(|idx| {
+                            let test = &self.tests[idx];
+                            let (_, projection) = closures.get(test.file_path.as_str())?;
+                            if !projection.as_ref()?.observed_initialization(
+                                index,
+                                &test.file_path,
+                                &test.nodeid,
+                            ) {
+                                return None;
+                            }
+                            let record = build_record(idx);
+                            (!record.safety.is_tainted()).then_some(record)
+                        })
+                        .collect();
+                }
                 indices.into_par_iter().map(build_record).collect()
             }
         }
@@ -671,5 +855,163 @@ impl DependencyGraph {
             pure_static_collection_surface: pure_static && !self.requires_metadata_root_absence(tf),
             closure_file_count: closure.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod conditional_method_tests {
+    use super::*;
+    use crate::{DynamicTestTrace, DynamicTraceFile, GraphConfig, InMemoryTree};
+
+    const PROVIDER: &str = r#"from __future__ import annotations
+import dataclasses
+
+@dataclasses.dataclass(slots=True)
+class Lookup:
+    key: str
+
+    def search(self, value):
+        return value
+"#;
+    const TEST: &str = r#"import inspect
+from provider import Lookup
+
+def helper():
+    return inspect.getsource(Lookup)
+
+def test_ok():
+    assert True
+
+def test_unobserved():
+    assert True
+"#;
+    const FILE: &str = "test_consumer.py";
+    const NODE: &str = "test_consumer.py::test_ok";
+
+    fn trace() -> DynamicTraceFile {
+        DynamicTraceFile {
+            monitoring_backend: "sys.monitoring+audit+environ+symbols+reflect_lines+getattr_ctx"
+                .into(),
+            tests: vec![DynamicTestTrace {
+                nodeid: NODE.into(),
+                file_path: FILE.into(),
+                outcome: "passed".into(),
+                executed_py_files: vec![FILE.into(), "provider.py".into()],
+                executed_symbols: vec![
+                    NODE.into(),
+                    "provider.py::<module>".into(),
+                    "provider.py::Lookup".into(),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn keys(
+        provider: &str,
+        test: &str,
+        traces: DynamicTraceFile,
+        tier: ConfidenceTier,
+    ) -> (Vec<TestCacheKeyRecord>, Vec<TestCacheKeyRecord>) {
+        let mut tree = InMemoryTree::default();
+        tree.insert("provider.py", provider.as_bytes().to_vec());
+        tree.insert(FILE, test.as_bytes().to_vec());
+        tree.insert("other.py", PROVIDER.as_bytes().to_vec());
+        let index = DynamicTraceIndex::from_trace_file(traces);
+        let graph = DependencyGraph::build(
+            &tree,
+            Some(&index),
+            GraphConfig {
+                symbol_level_tia: true,
+                ..Default::default()
+            },
+        );
+        let files = BTreeSet::from([FILE.to_owned()]);
+        let env = BTreeMap::new();
+        let ordinary = graph.compute_all_cache_keys(&env, tier);
+        let conditional = graph.conditional_method_keys(
+            &files,
+            &env,
+            tier,
+            None,
+            false,
+            &BTreeMap::new(),
+            &index,
+        );
+        (ordinary, conditional)
+    }
+
+    #[test]
+    fn conditional_key_only_projects_one_return_for_an_observed_item() {
+        let tier = ConfidenceTier::StrictImpacted;
+        let (ordinary, before) = keys(PROVIDER, TEST, trace(), tier);
+        assert_eq!(ordinary.len(), 2);
+        assert!(ordinary[0].uses_raw_hash);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].nodeid, NODE);
+        assert!(before[0].uses_raw_hash);
+        assert_eq!(ordinary[0].closure_file_count, before[0].closure_file_count);
+        assert_ne!(ordinary[0].cache_key, before[0].cache_key);
+        let changed = PROVIDER.replace(
+            "return value",
+            "return value.upper() if isinstance(value, str) else value",
+        );
+        let (raw_after, after) = keys(&changed, TEST, trace(), tier);
+        assert_ne!(ordinary[0].cache_key, raw_after[0].cache_key);
+        assert_eq!(before[0].cache_key, after[0].cache_key);
+        for (provider, test) in [
+            (format!("{PROVIDER}# edit\n"), TEST.to_owned()),
+            (PROVIDER.to_owned(), format!("{TEST}# edit\n")),
+        ] {
+            let (_, edited) = keys(&provider, &test, trace(), tier);
+            assert_ne!(before[0].cache_key, edited[0].cache_key);
+        }
+    }
+
+    #[test]
+    fn conditional_keys_require_complete_unambiguous_evidence() {
+        let tier = ConfidenceTier::StrictImpacted;
+        let rejected = |traces| assert!(keys(PROVIDER, TEST, traces, tier).1.is_empty());
+        let mut unverified = trace();
+        unverified.monitoring_backend = "sys.monitoring+audit+environ".into();
+        rejected(unverified);
+        for missing in [NODE, "provider.py::<module>", "provider.py::Lookup"] {
+            let mut incomplete = trace();
+            incomplete.tests[0]
+                .executed_symbols
+                .retain(|s| s != missing);
+            rejected(incomplete);
+        }
+        let mut called = trace();
+        called.tests[0]
+            .executed_symbols
+            .push("provider.py::Lookup.search".into());
+        rejected(called);
+        let mut read = trace();
+        read.tests[0].read_assets.push("provider.py".into());
+        rejected(read);
+        let mut failed = trace();
+        failed.tests[0].outcome = "failed".into();
+        rejected(failed);
+        let mut duplicate = trace();
+        duplicate.tests.push(duplicate.tests[0].clone());
+        rejected(duplicate);
+        let mut tainted = trace();
+        tainted.tests[0]
+            .taint_reasons
+            .push("dynamic:subprocess.Popen".into());
+        rejected(tainted);
+        let double = format!("import other\n{TEST}");
+        assert!(keys(PROVIDER, &double, trace(), tier).1.is_empty());
+        let invalid = format!("{PROVIDER}if (\n");
+        assert!(keys(&invalid, TEST, trace(), tier).1.is_empty());
+        let plain = "from provider import Lookup\ndef test_ok(): assert True\n";
+        assert!(keys(PROVIDER, plain, trace(), tier).1.is_empty());
+        assert!(
+            keys(PROVIDER, TEST, trace(), ConfidenceTier::TransitiveImpacted)
+                .1
+                .is_empty()
+        );
     }
 }

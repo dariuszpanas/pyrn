@@ -309,6 +309,29 @@ impl CasTestCache {
         Ok(found)
     }
 
+    /// Find prior Verify passes for a single exact node. These are candidates,
+    /// never hits. The caller must authenticate each witness against the current
+    /// dependency projection and recheck its live inputs before reuse.
+    pub fn item_check_candidates(
+        &self,
+        project_fp: &str,
+        env_fingerprint: &str,
+        nodeid: &str,
+    ) -> Result<Vec<CachedTestEntry>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT role, project_fp, env_fingerprint, cache_key, nodeid,
+                    outcome, duration_ms, commit_sha, witness_128b,
+                    confidence_tier, created_at_epoch_s, hit_count
+             FROM test_cache
+             WHERE role='verify' AND project_fp=?1 AND nodeid=?2 AND env_fingerprint=?3
+               AND outcome='passed' AND confidence_tier='strict_impacted'
+               AND witness_128b GLOB 'input1:*'
+             ORDER BY created_at_epoch_s DESC, rowid DESC LIMIT 8",
+        )?;
+        let rows = stmt.query_map(params![project_fp, nodeid, env_fingerprint], row_to_entry)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Insert or update a batch of verified empty-collection file entries inside one ACID transaction.
     pub fn put_empty_collection_batch(
         &mut self,
@@ -595,4 +618,101 @@ fn now_epoch_s() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NODE: &str = "test_aliases.py::test_fields";
+
+    fn candidate(id: i64) -> CachedTestEntry {
+        CachedTestEntry {
+            cache_key: format!("{id:064x}"),
+            role: SlotRole::Verify,
+            project_fp: "project".to_owned(),
+            env_fingerprint: "env".to_owned(),
+            nodeid: NODE.to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 1.0,
+            commit_sha: "abc".to_owned(),
+            witness_128b: format!("input1:{}:{}", "a".repeat(56), "b".repeat(64)),
+            confidence_tier: "strict_impacted".to_owned(),
+            created_at_epoch_s: id,
+            hit_count: 0,
+        }
+    }
+
+    #[test]
+    fn item_check_candidates_require_the_exact_verify_partition_and_passing_node() {
+        let mut cache = CasTestCache::open_in_memory().unwrap();
+        cache
+            .put_batch(&[
+                candidate(1),
+                CachedTestEntry {
+                    role: SlotRole::Agent,
+                    ..candidate(2)
+                },
+                CachedTestEntry {
+                    project_fp: "other".to_owned(),
+                    ..candidate(3)
+                },
+                CachedTestEntry {
+                    env_fingerprint: "other".to_owned(),
+                    ..candidate(4)
+                },
+                CachedTestEntry {
+                    nodeid: format!("{NODE}[case]"),
+                    ..candidate(5)
+                },
+                CachedTestEntry {
+                    outcome: "failed".to_owned(),
+                    ..candidate(6)
+                },
+                CachedTestEntry {
+                    confidence_tier: "full_verified".to_owned(),
+                    ..candidate(7)
+                },
+                CachedTestEntry {
+                    witness_128b: "pass".to_owned(),
+                    ..candidate(8)
+                },
+                CachedTestEntry {
+                    witness_128b: "input2:legacy".to_owned(),
+                    ..candidate(9)
+                },
+            ])
+            .unwrap();
+        let rows = cache.item_check_candidates("project", "env", NODE).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cache_key, candidate(1).cache_key);
+        assert_eq!(cache.stats().unwrap().total_hits, 0);
+
+        // A fresh ordinary pass replaces the old witness at the same raw key.
+        let mut updated = candidate(1);
+        updated.witness_128b = "pass".to_owned();
+        cache.put_passing_batch(&[updated]).unwrap();
+        assert!(
+            cache
+                .item_check_candidates("project", "env", NODE)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn item_check_candidates_bound_history_and_break_timestamp_ties_by_recency() {
+        let mut cache = CasTestCache::open_in_memory().unwrap();
+        let mut history: Vec<_> = (1..=10).map(candidate).collect();
+        // Three entries in the same second, including two inserted before older rows.
+        history[0].created_at_epoch_s = 10;
+        history[1].created_at_epoch_s = 10;
+        cache.put_passing_batch(&history).unwrap();
+        let rows = cache.item_check_candidates("project", "env", NODE).unwrap();
+        let ids: Vec<_> = rows.into_iter().map(|row| row.cache_key).collect();
+        assert_eq!(
+            ids,
+            [10, 2, 1, 9, 8, 7, 6, 5].map(|id| format!("{id:064x}"))
+        );
+    }
 }

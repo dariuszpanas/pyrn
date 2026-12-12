@@ -10287,6 +10287,7 @@ def _has_custom_runtest_hooks(
     item: Any,
     worker_plugin: Any,
     cache: dict[tuple[str, int], bool],
+    input_plugin: Any = None,
 ) -> bool:
     """Return True if any non-builtin plugin or conftest implements a pytest_runtest_* hook."""
     config = getattr(item, "config", None)
@@ -10316,6 +10317,8 @@ def _has_custom_runtest_hooks(
             return True
         for impl in get_hookimpls():
             if impl.plugin is worker_plugin:
+                continue
+            if input_plugin is not None and hname == "pytest_pyfunc_call" and impl.plugin is input_plugin:
                 continue
             mod = getattr(impl.function, "__module__", "") or ""
             if not mod.startswith("_pytest.") or mod in _NON_FASTPATH_PYTEST_MODS:
@@ -11913,18 +11916,303 @@ def _module_source_safe_for_fast_path(mod_path: Path, cache: dict[Path, bool]) -
     return safe
 
 
+def _make_assertion_guard() -> Any:
+    """Build once before project startup, only for runs requesting item checks.
+
+    The caller guards the entire read against re-entry and other threads. Reading
+    a function's code and defaults itself raises CPython audit events.
+    """
+    try:
+        if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+            return None
+        modules = sys.modules
+        if vars(modules["pytest"])["__version__"] != "9.1.1" or _UNVERIFIED_AUDIT_CALLBACK:
+            return None
+        # Use only already loaded dependencies. Never import a project module,
+        # execute the templates, or disassemble and format arbitrary constants.
+        rewrite = vars(modules["_pytest.assertion.rewrite"])["rewrite_asserts"]
+        native_hash = modules.get("_sha2") or modules["_hashlib"]
+        sha256 = vars(native_hash)["sha256" if "_sha2" in modules else "openssl_sha256"]
+        bindings = vars(modules["builtins"])
+        if (
+            type(sha256) is not BuiltinFunctionType or sha256.__self__ is not native_hash
+            or type(isinstance) is not BuiltinFunctionType or isinstance.__self__ is not modules["builtins"]
+            or isinstance.__name__ != "isinstance" or str is not type("")
+        ):
+            return None
+        source = (
+            b"def check_call():\n    assert guard_target()\n"
+            b"def check_type():\n    assert isinstance(guard_target.guard_attr, str)\n"
+            b"def compare():\n    return left == right\n"
+        )
+        path = "<pyrn item templates>"
+        tree = compile(source, path, "exec", vars(modules["ast"])["PyCF_ONLY_AST"], dont_inherit=True)
+        rewrite(tree, source, path)
+        compiled = compile(tree, path, "exec", dont_inherit=True)
+        call, check_type, compare = (c for c in compiled.co_consts if type(c) is CodeType)
+    except Exception:
+        return None
+
+    native_type, text, mapping, sequence = type, type(""), type({}), type(())
+    binary = native_type(b"")
+    native_all, length, native_repr = all, len, repr
+    function, module, predicate = FunctionType, ModuleType, isinstance
+    module_dict = vars(module)["__dict__"].__get__
+    descriptors = frozenset(vars(module)) | frozenset(vars(object))
+    reject, error = ValueError, Exception
+
+    def plain(d):
+        # A non-string key with a colliding hash could run equality on lookup.
+        if native_type(d) is not mapping or length(d) > 4096 or not native_all(
+            native_type(k) is text for k in d
+        ):
+            raise reject
+        return d
+
+    def string(value):
+        if native_type(value) is not text or length(value) > 4096:
+            raise reject
+        return value
+
+    def body(fn):
+        if (
+            native_type(fn) is not function or fn.__builtins__ is not bindings
+            or fn.__closure__ is not None or fn.__defaults__ is not None
+            or fn.__kwdefaults__ is not None or plain(fn.__dict__)
+        ):
+            raise reject
+        code = fn.__code__
+        if (
+            native_type(code.co_names) is not sequence or native_type(code.co_consts) is not sequence
+            or native_type(code.co_code) is not binary or native_type(code.co_linetable) is not binary
+            or native_type(code.co_exceptiontable) is not binary
+            or code.co_argcount or code.co_kwonlyargcount or code.co_posonlyargcount
+            or code.co_freevars or code.co_cellvars or code.co_exceptiontable
+            or code.co_flags not in (call.co_flags, call.co_flags | 0x1000000)  # future annotations
+            or length(code.co_code) > 1024 or length(code.co_linetable) > 4096
+            or length(code.co_names) > 32 or length(code.co_varnames) > 8
+            or length(code.co_consts) > 32
+        ):
+            raise reject
+        for name in (*code.co_names, *code.co_varnames):
+            string(name)
+        for value in code.co_consts:
+            if native_type(value) is sequence:
+                if length(value) > 8:
+                    raise reject
+                for name in value:
+                    string(name)
+            elif value is not None:
+                string(value)
+        scope = plain(fn.__globals__)
+        if (
+            string(fn.__module__) != string(scope["__name__"])
+            or string(fn.__qualname__) != string(code.co_qualname)
+            or string(fn.__name__) != string(code.co_name)
+        ):
+            raise reject
+        identity = (
+            fn.__module__, fn.__name__, fn.__qualname__, string(code.co_filename),
+            code.co_firstlineno, code.co_linetable, code.co_flags, code.co_code,
+            code.co_names, code.co_consts,
+        )
+        return code, scope, identity
+
+    def matches(code, template):
+        return (
+            code.co_code == template.co_code and code.co_stacksize == template.co_stacksize
+            and code.co_varnames == template.co_varnames and code.co_nlocals == template.co_nlocals
+        )
+
+    def guard(fn):
+        try:
+            if not _AUDIT_HOOK_INSTALLED or _UNVERIFIED_AUDIT_CALLBACK:
+                return None
+            code, scope, identity = body(fn)
+            names = code.co_names
+            target = names[0]
+            if matches(code, call) and names[1:] == call.co_names[1:]:
+                helper, values, other = body(scope[target])
+                if (
+                    not matches(helper, compare) or length(helper.co_names) != 2
+                    or length(helper.co_consts) != 1 or native_type(helper.co_consts[0]) is sequence
+                ):
+                    return None
+                left, right = helper.co_names
+                inputs = (other, string(values[left]), string(values[right]))
+                if inputs[1] != inputs[2]:
+                    return None
+                template, field = call, ""
+            elif matches(code, check_type) and names[2:] == check_type.co_names[2:]:
+                owner, field = scope[target], names[1]
+                if (
+                    native_type(owner) is not module or field in descriptors
+                    or "str" in scope or "isinstance" in scope
+                    or plain(bindings)["isinstance"] is not predicate or bindings["str"] is not text
+                ):
+                    return None
+                values = plain(module_dict(owner))
+                inputs = (string(values["__name__"]), string(values[field]))
+                template = check_type
+            else:
+                return None
+            constants = sequence(
+                c.replace("guard_attr", field).replace("guard_target", target)
+                if native_type(c) is text else c for c in template.co_consts
+            )
+            if code.co_consts != constants or _UNVERIFIED_AUDIT_CALLBACK:
+                return None
+            payload = native_repr((identity, inputs)).encode("utf-8")
+            return sha256(b"pyrn.assertion-input.v1\0" + payload).hexdigest()
+        except error:
+            return None
+
+    return guard
+
+
+def _item_input_plugin(pytest: Any, tracer: Any, root: str) -> Any:
+    """Reuse only the call of a verified, argument-free assertion.
+
+    Run collection, setup, finalizers and the reporting hooks for real. Inspect
+    the effective function *after* setup and only in the stock pyfunc dispatch.
+    A cache miss simply lets pluggy continue to pytest's implementation.
+    """
+    try:
+        guard = _make_assertion_guard()
+        if guard is None:
+            return None
+        import _thread
+        import functools
+        import inspect
+        from inspect import getattr_static
+        from _pytest.fixtures import FuncFixtureInfo
+        from _pytest.python import Function, pytest_pyfunc_call
+
+        if os.path.realpath(pytest_pyfunc_call.__code__.co_filename) != os.path.join(root, "python.py"):
+            return None
+        checkpoint = _native_reentry_guard()
+        if checkpoint is None:
+            return None
+        stock_code = pytest_pyfunc_call.__code__
+        # Setup may change the async checks without changing the test code.
+        dispatch = pytest_pyfunc_call.__globals__
+        is_async = dispatch["is_async_function"]
+        compat = is_async.__globals__
+        checks = (
+            (dispatch, "is_async_function"),
+            (compat, "iscoroutinefunction"),
+            (vars(functools), "_unwrap_partial"),
+            *((vars(inspect), key) for key in (
+                "iscoroutinefunction", "isasyncgenfunction", "_has_code_flag", "_has_coroutine_mark",
+                "ismethod", "isfunction",
+            )),
+        )
+        pinned = tuple((scope, key, scope[key], scope[key].__code__) for scope, key in checks)
+        builtins = vars(sys.modules["builtins"])
+        native_hasattr, native_getattr = hasattr, getattr
+        run = Function.runtest
+        run_code = run.__code__
+        obj = getattr_static(Function, "obj")
+        getter = obj.fget
+        getter_code = getter.__code__
+        monitoring = sys.monitoring
+        get_tool = monitoring.get_tool
+        thread_count, get_trace, get_profile = _thread._count, sys.gettrace, sys.getprofile
+        if any(type(fn) is not BuiltinFunctionType for fn in (get_tool, thread_count, get_trace, get_profile)):
+            return None
+    except Exception:
+        return None
+
+    def quiet(epoch):
+        return (
+            not _UNVERIFIED_AUDIT_CALLBACK and _AUDIT_HOOK_INSTALLED
+            and thread_count() == 0 and get_trace() is None and get_profile() is None
+            and epoch == _SIGNATURE_MONITOR_EPOCH and sys.monitoring is monitoring
+            and get_tool(tracer.tool_id) == "pyrn-worker-tia"
+            and get_tool(tracer.repo_tool_id) == "pyrn-worker-tia-repo"
+            and all(
+                get_tool(i) is None for i in range(6) if i not in (tracer.tool_id, tracer.repo_tool_id)
+            )
+        )
+
+    class ItemInputs:
+        epoch: int | None = None
+        item: Any = None
+        expected: str | None = None
+        observed: str | None = None
+        reused: bool = False
+
+        def start(self, item, expected):
+            self.item, self.expected = item, expected
+            self.observed, self.reused = None, False
+            self.called = False
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_pyfunc_call(self, pyfuncitem):
+            if pyfuncitem is not self.item or self.expected is None:
+                return None
+            if self.called:
+                self.observed, self.reused = None, False
+                return None
+            self.called = True
+            try:
+                if type(pyfuncitem) is not Function or not quiet(self.epoch):
+                    return None
+                # Never displace another plugin's call or short-circuit its wrapper.
+                hook = pyfuncitem.ihook.pytest_pyfunc_call
+                hooks = hook.get_hookimpls()
+                if (
+                    len(hooks) != 2 or hooks[0].function is not pytest_pyfunc_call
+                    or hook.spec.opts.get("firstresult") is not True
+                    or hooks[0].argnames != ("pyfuncitem",) or hooks[0].wrapper or hooks[0].hookwrapper
+                    or hooks[1].plugin is not self or pytest_pyfunc_call.__code__ is not stock_code
+                    or "runtest" in vars(pyfuncitem) or getattr_static(Function, "runtest") is not run
+                    or run.__code__ is not run_code or getattr_static(Function, "obj") is not obj
+                    or getter.__code__ is not getter_code
+                    or type(pyfuncitem._fixtureinfo) is not FuncFixtureInfo
+                    or type(pyfuncitem._fixtureinfo.argnames) is not tuple or pyfuncitem._fixtureinfo.argnames
+                    or type(pyfuncitem.funcargs) is not dict or "callspec" in vars(pyfuncitem)
+                    or pyfuncitem.cls is not None or any(pyfuncitem.iter_markers())
+                    or compat["inspect"] is not inspect or inspect.functools is not functools
+                    or any(scope[key] is not fn or fn.__code__ is not code for scope, key, fn, code in pinned)
+                    or "hasattr" in dispatch or builtins["hasattr"] is not native_hasattr
+                    or "getattr" in compat or "getattr" in vars(inspect) or builtins["getattr"] is not native_getattr
+                ):
+                    return None
+                unchanged = checkpoint()
+                if unchanged is None:
+                    return None
+                target = vars(pyfuncitem).get("_obj")
+                if type(target) is not FunctionType or pyfuncitem.obj is not target:
+                    return None
+                digest = guard(target)
+                if digest is None or not quiet(self.epoch) or not unchanged():
+                    return None
+                self.observed = digest
+                if (digest == self.expected and not is_async(target) and guard(target) == digest
+                        and quiet(self.epoch) and unchanged()):
+                    self.reused = True
+                    return True
+            except Exception:
+                pass
+            return None
+
+    return ItemInputs()
+
+
 def _check_fast_path(
     item: Any,
     module_safe_cache: dict[Path, bool],
     pure_autouse_guards: frozenset[str],
     worker_plugin: Any,
     runtest_hook_cache: dict[tuple[str, int], bool],
+    input_plugin: Any = None,
 ) -> tuple[bool, list[Any]]:
     """Return (eligible, zero_arg_cleanup_funcs) with strict conservative parity checks."""
     if type(item).__name__ != "Function":
         return False, []
 
-    if _has_custom_runtest_hooks(item, worker_plugin, runtest_hook_cache):
+    if _has_custom_runtest_hooks(item, worker_plugin, runtest_hook_cache, input_plugin):
         return False, []
 
     import inspect
@@ -14049,6 +14337,10 @@ def main() -> int:
                     f"pyrn_worker: failed to read reflect_symbol_lines_file: {type(_rl_exc).__name__}",
                     file=sys.stderr,
                 )
+    check_items = (
+        capture_boot_trace and boot_reflect_lines_loaded
+        and boot_reflect_lines.pop("\0item-inputs:v1", None) == []
+    )
     tracer = _WorkerTracer(
         root=project_root,
         tainted_markers=tainted_markers,
@@ -14077,6 +14369,7 @@ def main() -> int:
                     active_tr.end_fixture_setup(fixturedef, token)
 
     fixture_trace_plugin = _FixtureTracePlugin()
+    input_plugin = _item_input_plugin(pytest, tracer, _get_trusted_dirs()[0]) if check_items else None
 
     pytest_args: list[str] = [
         "-p",
@@ -14144,12 +14437,17 @@ def main() -> int:
     devnull_out = _DevNullStream()
     if capture_boot_trace:
         tracer.begin_boot_capture()
+        if input_plugin is not None:
+            input_plugin.epoch = _SIGNATURE_MONITOR_EPOCH
     else:
         # Fail closed if a traced unit is ever sent to a worker booted without boot capture.
         tracer.untraced_imports_occurred = True
     try:
         with contextlib.redirect_stdout(devnull_out):
-            py_config = _prepareconfig(pytest_args, plugins=[worker_plugin, fixture_trace_plugin])
+            boot_plugins: list[Any] = [worker_plugin, fixture_trace_plugin]
+            if input_plugin is not None:
+                boot_plugins.append(input_plugin)
+            py_config = _prepareconfig(pytest_args, plugins=boot_plugins)
             _register_disabled_xdist_group_marker(
                 py_config, extra_pytest_args, orig_env_addopts
             )
@@ -15047,6 +15345,11 @@ def main() -> int:
                 continue
 
             total_items = len(items)
+            item_checks = msg.get("item_checks") if input_plugin is not None else None
+            if (type(item_checks) is not dict or not trace_enabled or not trace_symbols
+                    or trace_granularity != "test" or dynamic_plugin_registered
+                    or active_cov is not None or shard_total != 1 or explicit_nodeids is not None):
+                item_checks = {}
             unit_failures = 0
             unit_teardown_error: str | None = None
             capture_disabled = getattr(py_config.option, "capture", None) == "no"
@@ -15061,6 +15364,11 @@ def main() -> int:
                         }
                     )
 
+                    permit = item_checks.get(item.nodeid) if item_checks else None
+                    if permit is not None and _has_dynamic_plugin_registered():
+                        permit = None
+                    if input_plugin is not None:
+                        input_plugin.start(item if permit is not None else None, permit)
                     eligible, cleanup_funcs = (
                         _check_fast_path(
                             item,
@@ -15068,8 +15376,9 @@ def main() -> int:
                             pure_autouse_guards,
                             worker_plugin,
                             runtest_hook_cache,
+                            input_plugin,
                         )
-                        if (fast_path_enabled and not capture_disabled)
+                        if (fast_path_enabled and not capture_disabled and permit is None)
                         else (False, [])
                     )
 
@@ -15105,6 +15414,16 @@ def main() -> int:
                         aborted_by_exit = True
 
                     trace_rec = tracer.end_test(res["outcome"]) if trace_enabled else None
+                    if (permit is not None and input_plugin.observed is not None
+                            and res["outcome"] == "passed" and not aborted_by_exit):
+                        if trace_rec is not None:
+                            trace_rec["verified_item_inputs"] = input_plugin.observed
+                        if input_plugin.reused:
+                            # The supervisor verifies this partial trace, then discards
+                            # it. Never overwrite a real execution with fixture data.
+                            res["outcome"] = "cached"
+                            if trace_rec is not None:
+                                trace_rec["outcome"] = "cached"
 
                     payload: dict[str, Any] = {
                         "event": "test_result",

@@ -12,6 +12,15 @@ use ruff_text_size::Ranged;
 use serde::{Deserialize, Serialize};
 
 mod canonical;
+mod method_return;
+
+impl ParsedPyFile {
+    /// Fast prefilter only. A projection cannot authorize reuse on its own.
+    #[must_use]
+    pub fn has_method_projection(&self) -> bool {
+        !self.method_returns.is_empty()
+    }
+}
 pub(crate) mod passive_provider;
 mod type_registry;
 use canonical::{hash_length, hash_stmt, hash_stmts, hash_text};
@@ -470,6 +479,13 @@ pub struct ParsedPyFile {
     /// In-memory proof only. A missing proof always keeps normal cache dependencies.
     #[serde(skip)]
     pub(crate) passive_surface: Option<Box<passive_provider::Surface>>,
+    /// Raw source projections for individual terminal returns. Never sufficient for cache admission.
+    #[serde(skip)]
+    pub(crate) method_returns: BTreeMap<String, String>,
+    /// Bare, zero-argument assertions for which a worker can check live inputs.
+    /// This syntactic prefilter is never evidence of a passing result.
+    #[serde(skip)]
+    pub item_input_candidates: BTreeSet<String>,
     /// True when module-level code, module-scoped hooks (`pytest_*`, `setup_module`, etc.), or
     /// source introspection may observe the checkout's filesystem path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1549,6 +1565,44 @@ pub(crate) fn parse_python_file_with_registry_scan(
         guarded_type_exports,
         passive_type_registries: ctx.passive_type_registries,
         passive_surface: passive_provider::analyze(&suite).map(Box::new),
+        item_input_candidates: suite
+            .iter()
+            .filter_map(|s| {
+                let Stmt::FunctionDef(f) = s else {
+                    return None;
+                };
+                if f.is_async
+                    || !f.decorator_list.is_empty()
+                    || !f.parameters.is_empty()
+                    || f.type_params.is_some()
+                    || !f.name.starts_with("test")
+                {
+                    return None;
+                }
+                let [Stmt::Assert(a)] = f.body.as_slice() else {
+                    return None;
+                };
+                let Expr::Call(c) = a.test.as_ref() else {
+                    return None;
+                };
+                let Expr::Name(target) = c.func.as_ref() else {
+                    return None;
+                };
+                (a.msg.is_none()
+                    && c.arguments.keywords.is_empty()
+                    && (c.arguments.args.is_empty()
+                        || (target.id.as_str() == "isinstance" && c.arguments.args.len() == 2)))
+                    .then(|| f.name.to_string())
+            })
+            .collect(),
+        method_returns: method_return::collect(
+            rel_path,
+            bytes,
+            source,
+            &suite,
+            &provenance,
+            &nested_rebindings,
+        ),
         type_registry_exposures: if scan_registry_exposures {
             type_registry::collect_exposures(&suite, source)
         } else {
@@ -6851,6 +6905,8 @@ fn fallback_parsed(
         passive_type_registries: BTreeMap::new(),
         type_registry_exposures: TypeRegistryExposures::default(),
         passive_surface: None,
+        method_returns: BTreeMap::new(),
+        item_input_candidates: BTreeSet::new(),
         module_uses_checkout_location: true,
         bare_value_names: BTreeSet::new(),
         has_pure_static_collection_surface: false,

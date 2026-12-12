@@ -717,11 +717,35 @@ known only to the shared cache. While that cache retains `b`, changing
 local trace, the dependency on `b.txt` is gone. If you supply a separate
 trace file, refresh it before using it again.
 
+### Reuse after pytest setup
+
+In Unreleased, a change to a dataclass method's final return expression can leave
+an independent assertion eligible for reuse. This applies to one-shot
+`pyrn run --role verify --tier strict --cache --trace-granularity symbol` on
+CPython 3.12 with pytest 9.1.1. It requires an earlier passing run with complete
+symbol and reflection traces in the same checkout. The optimization is disabled
+for coverage, daemon runs, `--tia`, reruns and NDJSON streaming.
+
+For example, a test that checks whether a module's version is a string can stay
+cached when an unrelated lookup method starts uppercasing its return value.
+The worker still runs collection and fixture setup. Immediately before pytest
+would call the test, it checks the rewritten assertion, its bindings and the
+current values against the saved pass. Only two forms qualify, both in plain
+zero-argument tests. One checks that a module attribute is a string. The other
+calls a helper that compares two string globals for equality.
+
+A method call, a read of its source, a change elsewhere in the provider, or
+missing evidence prevents this reuse. A fixture that changes the assertion's
+inputs makes the body run. Pytest still runs teardown and reports any failure.
+A reused assertion counts once as `cached` and may have nonzero setup, hook
+and teardown times. Its partial trace cannot replace the earlier full trace.
+
 ## Negative skip-list guarantee and zero-worker cache hits
 
 Rather than passing a positive allowlist of static AST nodeids to pytest (which would silently skip inherited `unittest.TestCase` methods or dynamically parametrized items), `pyrn` passes a **negative skip-list** (`exclude_nodeids_by_file`) containing only verified CAS hits.
 
-Workers match exclusions by exact nodeid or base nodeid prefix before `[`. Any test not in the skip-list runs normally.
+Workers match exclusions by exact nodeid or base nodeid prefix before `[`. Other
+tests proceed to execution, including any [checks after pytest setup](#reuse-after-pytest-setup).
 
 A test file can bypass worker execution completely—allowing a **0-worker, sub-second run** (`mode = "cold+cas"` or `"warm-daemon+cas"`, `worker_limit_reason = "all_cached"`) when all selected files qualify—only if **all four** conditions hold:
 

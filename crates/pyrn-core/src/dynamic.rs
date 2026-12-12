@@ -200,6 +200,10 @@ pub struct DynamicTestTrace {
     /// Direct runpy target verified against the executed code and source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_run_module: Option<String>,
+    /// Live assertion and fixture fingerprint. Only the current passing execution
+    /// may supply it to CAS. Never export this value to a persisted or shared trace.
+    #[serde(default, skip_serializing)]
+    pub verified_item_inputs: Option<String>,
     /// Stock import finder listings. Keep their full content dependency.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finder_dirs: Vec<String>,

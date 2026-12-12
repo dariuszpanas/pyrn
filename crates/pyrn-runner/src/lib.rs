@@ -20,6 +20,7 @@ pub mod discovery;
 pub mod env_fp;
 mod fixture_lifecycle;
 pub mod isolation;
+mod item_checks;
 mod plugin_cache;
 pub mod progress;
 pub mod protocol;
@@ -1557,6 +1558,14 @@ pub async fn execute_unified_run_with_env(
         empty_cached_deselected = 0;
     }
 
+    let item_scope = item_checks::Scope {
+        env: &env_map,
+        prefix: interpreter_prefix.as_deref(),
+        inventory: &directory_inventories,
+        checkout: &checkout_id,
+        lifecycle: &fixture_lifecycles,
+    };
+    let mut item_permits = BTreeMap::new();
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
     //    completely when 100% of selected files are provably cached!).
     let emit_ndjson_after = run_cfg.ndjson;
@@ -1699,6 +1708,23 @@ pub async fn execute_unified_run_with_env(
 
         let auth_base_dir_arg = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
         let exclude_arg = (!exclude_by_file.is_empty()).then_some(&exclude_by_file);
+        if !use_daemon
+            && !bypass_cas_reads
+            && !emit_ndjson_after
+            && !opts.tia
+            && item_checks::supported(&exec_cfg)
+            && let (Some(cas), Some(fp)) = (cas_opt.as_ref(), cas_env_fp_opt.as_deref())
+        {
+            item_permits =
+                item_scope.checks(&graph, &dynamic_idx, &key_by_base_nodeid, cas, fp, |file| {
+                    lifecycle_file_cacheable(file) && !exclude_by_file.contains_key(file)
+                });
+            if !item_permits.is_empty()
+                && let Some(lines) = exec_cfg.reflect_symbol_lines.as_mut()
+            {
+                lines.insert("\0item-inputs:v1".to_owned(), Vec::new());
+            }
+        }
         let mut rep = if use_daemon {
             let r = daemon::execute_via_daemon_with_cache_hits(
                 &exec_cfg,
@@ -1723,6 +1749,16 @@ pub async fn execute_unified_run_with_env(
             .await?;
             streamed_live_ndjson = streamed;
             r
+        } else if !item_permits.is_empty() {
+            supervisor::execute_cold_run_with_item_checks(
+                &exec_cfg,
+                exclude_arg,
+                raw_auth_base_cfg.as_ref(),
+                auth_base_dir_arg,
+                Some(&graph),
+                &item_permits,
+            )
+            .await?
         } else {
             supervisor::execute_cold_run_with_exclusions_and_auth_config(
                 &exec_cfg,
@@ -1741,13 +1777,39 @@ pub async fn execute_unified_run_with_env(
             && runtime_fp_opt.as_ref().is_none_or(|(_, client_rt_fp)| {
                 rep.daemon_runtime_env_fp.as_deref() != Some(client_rt_fp.as_str())
             });
-        if (rep.dynamic_plugin_registered
+        let late_hits = rep.tests_cached > 0;
+        // A live assertion hit still ran through pytest's setup and teardown.
+        // Only full executions can refresh the dependency index or seed a pass.
+        let mut partial_gap = false;
+        if late_hits {
+            rep.traces.retain(|trace| {
+                if trace.outcome != "cached" {
+                    return true;
+                }
+                partial_gap |= !trace.taint_reasons.is_empty()
+                    || trace.executed_symbols.contains(&trace.nodeid);
+                false
+            });
+        }
+        let incomplete_checks = late_hits
+            && (partial_gap
+                || rep.worker_restarts != 0
+                || !rep.trace_symbols_verified
+                || !rep.trace_reflect_lines_verified
+                || rep.session_finalization_required != Some(false)
+                || !rep.collection_errors.is_empty());
+        if (incomplete_checks
+            || rep.dynamic_plugin_registered
             || rep.unverified_audit_callback
             || rep.session_finalization_required == Some(true)
             || daemon_rt_fp_mismatch)
-            && (cached_count > 0 || empty_cached_count > 0)
+            && (cached_count > 0 || empty_cached_count > 0 || late_hits)
         {
+            item_permits.clear();
             let mut fallback_cfg = exec_cfg.clone();
+            if let Some(lines) = fallback_cfg.reflect_symbol_lines.as_mut() {
+                lines.remove("\0item-inputs:v1");
+            }
             fallback_cfg.ndjson = false;
             fallback_cfg.pure_static_collection_files = None;
             fallback_cfg.priority_empty_candidates = None;
@@ -1797,17 +1859,16 @@ pub async fn execute_unified_run_with_env(
             rep.tia_graph_ms = tia_graph_ms;
             rep.trace_load_ms = trace_load_ms;
             rep.cas_lookup_ms = cas_lookup_ms;
-            rep.tests_selected = tests_selected.max(rep.total_collected + cached_count);
-            rep.tests_cached = cached_count;
+            account_cached_results(
+                &mut rep,
+                tests_selected,
+                cached_records,
+                &mut cached_base_nodeids,
+            );
             rep.tests_tainted = tests_tainted;
             rep.deselected += empty_cached_deselected;
             rep.empty_collection_cached = empty_cached_count;
             rep.tier = effective_tier;
-
-            if !cached_records.is_empty() {
-                rep.results.extend(cached_records);
-                rep.results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
-            }
 
             rep
         }
@@ -2286,6 +2347,21 @@ pub async fn execute_unified_run_with_env(
                 .clone()
                 .unwrap_or_else(|| "working-tree".to_owned());
             let mut to_seed = Vec::new();
+            // Publication must use the inventory that survived the post-run check.
+            let item_witnesses = item_checks::Scope {
+                env: &env_map,
+                prefix: interpreter_prefix.as_deref(),
+                inventory: &directory_inventories,
+                checkout: &checkout_id,
+                lifecycle: &fixture_lifecycles,
+            }
+            .witnesses(
+                seed_graph,
+                &dynamic_idx,
+                &key_by_base_nodeid,
+                &report,
+                &item_permits,
+            );
             let mut seeded_nodeids: BTreeSet<String> = BTreeSet::new();
             let eligible_set: BTreeSet<&str> = eligible_families
                 .iter()
@@ -2324,7 +2400,10 @@ pub async fn execute_unified_run_with_env(
                     outcome: "passed".to_owned(),
                     duration_ms: *dur_ms,
                     commit_sha: commit_sha.clone(),
-                    witness_128b: "pass".to_owned(),
+                    witness_128b: item_witnesses
+                        .get(base_nid)
+                        .cloned()
+                        .unwrap_or_else(|| "pass".to_owned()),
                     confidence_tier: effective_tier.as_str().to_owned(),
                     created_at_epoch_s: 0,
                     hit_count: 0,
@@ -5971,6 +6050,32 @@ fn likely_empty_under_selector(
     false
 }
 
+/// The supervisor includes worker-confirmed hits in its collected count. Unified
+/// reports count each selected item exactly once, either as executed or cached.
+fn account_cached_results(
+    report: &mut RunReport,
+    tests_selected: usize,
+    early_hits: Vec<TestRecord>,
+    cached_base_nodeids: &mut BTreeSet<String>,
+) {
+    report.tests_selected = tests_selected.max(report.total_collected + early_hits.len());
+    if report.tests_cached > 0 {
+        report.total_collected = report.total_collected.saturating_sub(report.tests_cached);
+        cached_base_nodeids.extend(
+            report
+                .results
+                .iter()
+                .filter(|r| r.outcome == TestOutcome::Cached)
+                .map(|r| r.nodeid.clone()),
+        );
+    }
+    if !early_hits.is_empty() {
+        report.tests_cached += early_hits.len();
+        report.results.extend(early_hits);
+        report.results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
+    }
+}
+
 /// Merge Pass 1 (with cache exclusions) and Pass 2 (full fallback without exclusions) after a
 /// dynamic plugin registration was detected. Preserves Pass 1 failures when `reruns == 0`,
 /// classifies Pass 1 failure -> Pass 2 pass as `Flaky` when `reruns > 0`, and recomputes all
@@ -6713,6 +6818,65 @@ mod cas_config_tests {
     }
 
     #[test]
+    fn mixed_cache_hits_count_once_and_protect_only_their_own_files() {
+        let mut report = empty_report(
+            "cold",
+            SlotRole::Verify,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "ok",
+            1,
+            0,
+        );
+        let record = |nodeid: &str, outcome: TestOutcome| TestRecord {
+            nodeid: nodeid.to_owned(),
+            outcome,
+            setup_ms: 0.0,
+            call_ms: 0.0,
+            teardown_ms: 0.0,
+            total_ms: 0.0,
+            worker_id: "w0".to_owned(),
+            lane: ResourceLane::Hermetic,
+            fast_path: false,
+            attempts: u32::from(outcome != TestOutcome::Cached),
+            longrepr: None,
+        };
+        let early = record("test_early.py::test_cached", TestOutcome::Cached);
+        let late = record("test_mixed.py::test_cached", TestOutcome::Cached);
+        let mut cached = BTreeSet::from([early.nodeid.clone()]);
+        report.results = vec![
+            record("test_full.py::test_run", TestOutcome::Passed),
+            record("test_mixed.py::test_run", TestOutcome::Passed),
+            late.clone(),
+        ];
+        report.passed = 2;
+        report.total_collected = 3;
+        report.tests_cached = 1;
+        account_cached_results(&mut report, 3, vec![early], &mut cached);
+        assert_eq!(report.tests_selected, 4);
+        assert_eq!(report.total_collected, 2);
+        assert_eq!(report.tests_cached, 2);
+        assert_eq!(
+            report.total_collected + report.tests_cached,
+            report.results.len()
+        );
+        assert!(cached.contains(&late.nodeid));
+        let project = tempfile::tempdir().unwrap();
+        let cfg = RunConfig {
+            project_root: project.path().to_path_buf(),
+            ..RunConfig::default()
+        };
+        let full = collect_executed_full_files(
+            &report,
+            &ResolvedTargets::default(),
+            &cfg,
+            None,
+            Some(&cached),
+        );
+        assert_eq!(full, BTreeSet::from(["test_full.py".to_owned()]));
+    }
+
+    #[test]
     fn collect_executed_full_files_skips_incomplete_pytest_exit_zero_runs() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path();
@@ -6925,6 +7089,7 @@ mod cas_config_tests {
             listed_dirs: vec!["data".to_owned()],
             finder_dirs: Vec::new(),
             verified_run_module: None,
+            verified_item_inputs: None,
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_A".to_owned()]),
@@ -6981,6 +7146,7 @@ mod cas_config_tests {
             listed_dirs: vec!["data".to_owned(), "data/sub".to_owned()],
             finder_dirs: vec!["data/sub".to_owned()],
             verified_run_module: None,
+            verified_item_inputs: None,
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_B".to_owned(), "ENV_A".to_owned()]),

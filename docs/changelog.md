@@ -27,6 +27,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- **Strict Verify** can reuse a passing assertion after a change to an unrelated
+  dataclass method. The worker checks the assertion's inputs after pytest setup
+  and still runs teardown. [Pydantic alias edits](https://github.com/dariuszpanas/pyrn/issues/308)
 - **Verify caching** gives a stopping AnyIO worker a chance to exit before checking
   session hooks with explicitly disabled inline-snapshot.
   [FastAPI warm reuse](https://github.com/dariuszpanas/pyrn/issues/407)

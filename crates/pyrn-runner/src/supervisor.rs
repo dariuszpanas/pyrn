@@ -27,9 +27,9 @@ use crate::isolation::{
 };
 use crate::progress::LiveProgress;
 use crate::protocol::{
-    ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile, ExecVerdict,
-    LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome, TestRecord,
-    WorkerCommand, WorkerEvent, WorkerStats,
+    CheckedRunUnit, ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile,
+    ExecVerdict, LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome,
+    TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{
@@ -520,6 +520,10 @@ fn is_rerun_recovery(outcome: TestOutcome) -> bool {
 
 impl LiveWorker {
     pub async fn send_cmd(&mut self, cmd: &WorkerCommand) -> Result<()> {
+        self.send_wire(cmd).await
+    }
+
+    async fn send_wire(&mut self, cmd: &impl serde::Serialize) -> Result<()> {
         let mut line = serde_json::to_string(cmd)?;
         line.push('\n');
         self.writer.write_all(line.as_bytes()).await?;
@@ -1610,6 +1614,7 @@ pub async fn execute_cold_run_with_exclusions(
         None,
         None,
         None,
+        None,
         true,
         None,
     ))
@@ -1630,6 +1635,29 @@ pub(crate) async fn execute_cold_run_with_exclusions_and_auth_config(
         auth_pyrn_cfg,
         auth_base_cfg_dir,
         graph,
+        None,
+        true,
+        None,
+    ))
+    .await
+}
+
+/// Offer conditional cache checks only to the initial one-shot Verify pass.
+pub(crate) async fn execute_cold_run_with_item_checks(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_pyrn_cfg: Option<&PyrnConfig>,
+    auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
+    item_checks: &BTreeMap<String, String>,
+) -> Result<RunReport> {
+    Box::pin(execute_cold_run_inner(
+        cfg,
+        exclude_nodeids_by_file,
+        auth_pyrn_cfg,
+        auth_base_cfg_dir,
+        graph,
+        Some(item_checks),
         true,
         None,
     ))
@@ -1653,6 +1681,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
         auth_pyrn_cfg,
         auth_base_cfg_dir,
         graph,
+        None,
         false,
         Some(&mut streamed_live),
     ))
@@ -1699,12 +1728,14 @@ pub(crate) fn discover_run_files(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_cold_run_inner(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     auth_pyrn_cfg: Option<&PyrnConfig>,
     auth_base_cfg_dir: Option<&Path>,
     graph: Option<&DependencyGraph>,
+    item_checks: Option<&BTreeMap<String, String>>,
     emit_run_finished: bool,
     streamed_live_out: Option<&mut bool>,
 ) -> Result<RunReport> {
@@ -2150,6 +2181,7 @@ async fn execute_cold_run_inner(
             t_pool,
             t_start,
             cov_shard_dir.as_deref(),
+            item_checks,
         ))
         .await?;
 
@@ -2378,6 +2410,7 @@ impl SessionFinalization {
 
 struct PoolExecState {
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
+    item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
     shared_collected: Arc<Mutex<Vec<String>>>,
     shared_traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
@@ -2473,6 +2506,7 @@ impl PoolExecState {
         };
         Self {
             shared_queue: Arc::new(Mutex::new(queue)),
+            item_checks: None,
             shared_results: Arc::new(Mutex::new(Vec::new())),
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
@@ -2516,6 +2550,7 @@ impl PoolExecState {
         is_initial_boot: bool,
     ) -> tokio::task::JoinHandle<(Option<LiveWorker>, WorkerStats)> {
         let q = Arc::clone(&self.shared_queue);
+        let item_checks = self.item_checks.clone();
         let res_store = Arc::clone(&self.shared_results);
         let collected_store = Arc::clone(&self.shared_collected);
         let trace_store = Arc::clone(&self.shared_traces);
@@ -2599,6 +2634,7 @@ impl PoolExecState {
                 changed,
                 prog,
                 explicit_init_paths,
+                item_checks,
             )
             .await
         })
@@ -3177,7 +3213,10 @@ impl PoolExecState {
                 TestOutcome::TimedOut => timed_out += 1,
                 TestOutcome::Crashed => crashed += 1,
                 TestOutcome::Flaky => flaky += 1,
-                TestOutcome::Cached => cached += 1,
+                TestOutcome::Cached => {
+                    cached += 1;
+                    continue;
+                }
             }
             if r.fast_path {
                 fast_path_tests += 1;
@@ -3351,6 +3390,7 @@ async fn spawn_and_execute_cold_streaming(
     t_pool: Instant,
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
+    item_checks: Option<&BTreeMap<String, String>>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     spawn_and_execute_cold_streaming_with_cancel(
         base_spec,
@@ -3363,6 +3403,7 @@ async fn spawn_and_execute_cold_streaming(
         t_pool,
         t_start,
         run_cov_shard_dir,
+        item_checks,
         None,
     )
     .await
@@ -3380,6 +3421,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     t_pool: Instant,
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
+    item_checks: Option<&BTreeMap<String, String>>,
     cancel_notify: Option<Arc<Notify>>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     let expected_count = lanes.len();
@@ -3409,7 +3451,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     for (slot_idx, &lane) in lanes.iter().enumerate() {
         queue.register_worker_slot(slot_idx, lane, BTreeSet::new(), false);
     }
-    let state = PoolExecState::new(
+    let mut state = PoolExecState::new(
         queue,
         &respawn_spec,
         cfg,
@@ -3417,6 +3459,9 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         t_start,
         run_cov_shard_dir,
     );
+    state.item_checks = item_checks
+        .and_then(|checks| PendingItemChecks::prepare(cfg, checks))
+        .map(|checks| Arc::new(Mutex::new(checks)));
     let initial_general_workers = lanes
         .iter()
         .filter(|lane| **lane != ResourceLane::SerialExternal)
@@ -3884,6 +3929,107 @@ fn filter_nodeids_for_paths(
     (!filtered.is_empty()).then_some(filtered)
 }
 
+const MAX_CHECK_NODEID_BYTES: usize = 1_024;
+
+/// Remove a file's checks on dispatch. A retry, a different slot, or a second
+/// unit containing the same file cannot use the first unit's offers again.
+struct PendingItemChecks(BTreeMap<String, BTreeMap<String, String>>);
+
+impl PendingItemChecks {
+    fn prepare(cfg: &RunConfig, checks: &BTreeMap<String, String>) -> Option<Self> {
+        if checks.is_empty()
+            || checks.len() > crate::item_checks::MAX_ITEMS
+            || !crate::item_checks::supported(cfg)
+            || !cfg.trace
+            || !cfg.trace_symbols
+        {
+            return None;
+        }
+        let mut pending = Self(BTreeMap::new());
+        for (nodeid, check) in checks {
+            if nodeid.len() > MAX_CHECK_NODEID_BYTES
+                || (check != "capture" && !crate::item_checks::digest(check))
+            {
+                continue;
+            }
+            let Some((file, name)) = nodeid.split_once("::") else {
+                continue;
+            };
+            if !file.ends_with(".py") || name.is_empty() || name.contains([':', '[', ']']) {
+                continue;
+            }
+            pending
+                .0
+                .entry(file.to_owned())
+                .or_default()
+                .insert(nodeid.clone(), check.clone());
+        }
+        (!pending.0.is_empty()).then_some(pending)
+    }
+
+    fn take_unit(&mut self, unit: &WorkUnit) -> BTreeMap<String, String> {
+        let mut checks = BTreeMap::new();
+        if unit.lane != ResourceLane::Hermetic
+            || unit.retry_attempt != 0
+            || unit.shard_total != 1
+            || unit.shard_index != 0
+            || unit.explicit_nodeids.is_some()
+        {
+            return checks;
+        }
+        for file in &unit.paths {
+            if let Some(items) = self.0.remove(file) {
+                checks.extend(items);
+            }
+        }
+        if let Some(excluded) = &unit.exclude_nodeids {
+            for nodeid in excluded {
+                checks.remove(nodeid);
+            }
+        }
+        checks
+    }
+}
+
+fn valid_worker_hit(
+    event: &WorkerEvent,
+    unit_id: &str,
+    checks: &BTreeMap<String, String>,
+    collected: &[String],
+    current: Option<&str>,
+    completed: &HashSet<String>,
+) -> bool {
+    let WorkerEvent::TestResult {
+        unit_id: source,
+        nodeid,
+        outcome: TestOutcome::Cached,
+        setup_ms,
+        call_ms,
+        teardown_ms,
+        fast_path: false,
+        trace: Some(trace),
+        longrepr: None,
+    } = event
+    else {
+        return false;
+    };
+    source == unit_id
+        && current == Some(nodeid.as_str())
+        && !completed.contains(nodeid)
+        && trace.nodeid == *nodeid
+        && trace.outcome == "cached"
+        && nodeid
+            .split_once("::")
+            .is_some_and(|(p, _)| p == trace.file_path)
+        && checks.get(nodeid).is_some_and(|check| {
+            crate::item_checks::digest(check) && trace.verified_item_inputs.as_ref() == Some(check)
+        })
+        && collected.iter().filter(|id| *id == nodeid).take(2).count() == 1
+        && [*setup_ms, *call_ms, *teardown_ms]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_loop(
     mut worker: LiveWorker,
@@ -3926,6 +4072,7 @@ async fn run_worker_loop(
     mut pending_changed_paths: Vec<String>,
     progress: Arc<LiveProgress>,
     explicit_init_paths: Option<Arc<Vec<String>>>,
+    item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
 ) -> (Option<LiveWorker>, WorkerStats) {
     let mut stats = WorkerStats {
         worker_id: worker.worker_id.clone(),
@@ -4100,7 +4247,21 @@ async fn run_worker_loop(
             .map(Box::new),
         };
 
-        if let Err(send_err) = worker.send_cmd(&cmd).await {
+        let mut checks = match &item_checks {
+            Some(pending)
+                if stats.restarts == 0
+                    && !worker.tainted_dynamic_plugin
+                    && worker.unverified_audit_callback == Some(false) =>
+            {
+                pending.lock().await.take_unit(&unit)
+            }
+            _ => BTreeMap::new(),
+        };
+        let wire = CheckedRunUnit {
+            command: &cmd,
+            item_checks: &checks,
+        };
+        if let Err(send_err) = worker.send_wire(&wire).await {
             queue.lock().await.push_front(unit);
             if !try_respawn(
                 &mut worker,
@@ -4128,7 +4289,9 @@ async fn run_worker_loop(
 
         let mut collected_nodeids: Vec<String> = Vec::new();
         let mut completed_nodeids: HashSet<String> = HashSet::new();
-        let mut unit_emitted_trace = false;
+        // Check the backend even when every offered item was a hit and no
+        // fresh trace was emitted. A different unit cannot attest for this one.
+        let mut unit_needs_backend = false;
         let mut unit_failures_to_verify: Vec<String> = Vec::new();
         let mut current_test: Option<String> = None;
         let mut unit_finished = false;
@@ -4178,6 +4341,7 @@ async fn run_worker_loop(
             match read_res {
                 Ok(Ok(Some(ev))) => match ev {
                     WorkerEvent::UnitCollected {
+                        unit_id,
                         nodeids,
                         deselected,
                         collect_ms,
@@ -4186,6 +4350,9 @@ async fn run_worker_loop(
                         dynamic_plugin_registered,
                         ..
                     } => {
+                        if unit_id != unit.unit_id || !collected_nodeids.is_empty() {
+                            checks.clear();
+                        }
                         stats.collect_ms += collect_ms;
                         deselected_counter.fetch_add(deselected, Ordering::Relaxed);
                         if dynamic_plugin_registered {
@@ -4237,9 +4404,30 @@ async fn run_worker_loop(
                         progress.on_unit_finished();
                         unit_finished = true;
                     }
-                    WorkerEvent::TestStart { nodeid, .. } => {
+                    WorkerEvent::TestStart { unit_id, nodeid } => {
+                        if unit_id != unit.unit_id || current_test.is_some() {
+                            checks.clear();
+                        }
                         progress.on_test_started(&nodeid);
                         current_test = Some(nodeid);
+                    }
+                    hit @ WorkerEvent::TestResult {
+                        outcome: TestOutcome::Cached,
+                        ..
+                    } if !valid_worker_hit(
+                        &hit,
+                        &unit.unit_id,
+                        &checks,
+                        &collected_nodeids,
+                        current_test.as_deref(),
+                        &completed_nodeids,
+                    ) =>
+                    {
+                        fault_kind = Some((
+                            "crashed",
+                            "worker returned an unverified cache hit".to_owned(),
+                        ));
+                        break;
                     }
                     WorkerEvent::TestResult {
                         nodeid,
@@ -4255,13 +4443,17 @@ async fn run_worker_loop(
                         let total_ms = round3(setup_ms + call_ms + teardown_ms);
                         current_test = None;
                         completed_nodeids.insert(nodeid.clone());
-                        stats.tests_run += 1;
                         stats.exec_ms += total_ms;
-                        if used_fp {
-                            stats.fast_path_tests += 1;
+                        if outcome == TestOutcome::Cached {
+                            unit_needs_backend = true;
+                        } else {
+                            stats.tests_run += 1;
+                            if used_fp {
+                                stats.fast_path_tests += 1;
+                            }
                         }
                         if let Some(tr) = maybe_trace {
-                            unit_emitted_trace = true;
+                            unit_needs_backend = true;
                             traces.lock().await.push(*tr);
                         }
                         progress.on_test_finished(outcome, &nodeid);
@@ -4301,11 +4493,12 @@ async fn run_worker_loop(
                             worker_id: worker.worker_id.clone(),
                             lane: worker.lane,
                             fast_path: used_fp,
-                            attempts: 1,
+                            attempts: u32::from(outcome != TestOutcome::Cached),
                             longrepr,
                         });
                     }
                     WorkerEvent::UnitDone {
+                        unit_id,
                         db_setup_ms,
                         db_template_hit,
                         db_template_hits,
@@ -4315,8 +4508,12 @@ async fn run_worker_loop(
                         collection_reflection_paths,
                         ..
                     } => {
-                        if trace && unit_emitted_trace {
-                            trace_backend_tracker.record(trace_backend.as_deref());
+                        if trace && unit_needs_backend {
+                            trace_backend_tracker.record(if unit_id == unit.unit_id {
+                                trace_backend.as_deref()
+                            } else {
+                                None
+                            });
                             if collected_shared_reflection {
                                 // Use only complete, in-batch recommendations. Legacy
                                 // workers and unowned events retain the entire batch.
@@ -4416,7 +4613,7 @@ async fn run_worker_loop(
             }
         }
 
-        if trace && unit_emitted_trace && !unit_finished {
+        if trace && unit_needs_backend && !unit_finished {
             trace_backend_tracker.record(None);
         }
 
@@ -5101,6 +5298,16 @@ async fn run_single_unit_for_flake(
                     current_test = Some(nodeid);
                 }
                 WorkerEvent::TestResult {
+                    outcome: TestOutcome::Cached,
+                    ..
+                } => {
+                    // Recovery never dispatches conditional checks.
+                    res.worker_faulted = true;
+                    res.fault_kind = Some("crashed");
+                    res.blamed_nodeid = current_test;
+                    break;
+                }
+                WorkerEvent::TestResult {
                     nodeid,
                     outcome,
                     trace: maybe_trace,
@@ -5485,6 +5692,128 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn item_checks_are_bounded_and_consumed_per_eligible_file() {
+        let mut cfg = RunConfig {
+            role: SlotRole::Verify,
+            trace_granularity: "test".to_owned(),
+            trace: true,
+            trace_symbols: true,
+            ..RunConfig::default()
+        };
+        let checks = BTreeMap::from([
+            ("a.py::test_hit".to_owned(), "a".repeat(64)),
+            ("a.py::test_new".to_owned(), "capture".to_owned()),
+            ("a.py::test_excluded".to_owned(), "capture".to_owned()),
+            ("a.py::test_bad".to_owned(), "A".repeat(64)),
+            ("a.py::test_case[x]".to_owned(), "capture".to_owned()),
+            ("b.py::test_other".to_owned(), "capture".to_owned()),
+        ]);
+        let mut pending = PendingItemChecks::prepare(&cfg, &checks).unwrap();
+        let mut unit = WorkUnit {
+            unit_id: "u".to_owned(),
+            lane: ResourceLane::Hermetic,
+            paths: vec!["a.py".to_owned()],
+            shard_index: 0,
+            shard_total: 2,
+            explicit_nodeids: None,
+            exclude_nodeids: Some(vec!["a.py::test_excluded".to_owned()]),
+            estimated_ms: 1.0,
+            retry_attempt: 0,
+            priority: false,
+            speculative_custom_paths: Vec::new(),
+        };
+        assert!(pending.take_unit(&unit).is_empty());
+        unit.shard_total = 1;
+        assert_eq!(
+            pending.take_unit(&unit),
+            BTreeMap::from([
+                ("a.py::test_hit".to_owned(), "a".repeat(64)),
+                ("a.py::test_new".to_owned(), "capture".to_owned()),
+            ])
+        );
+        assert!(pending.take_unit(&unit).is_empty());
+        unit.paths = vec!["b.py".to_owned()];
+        unit.retry_attempt = 1;
+        assert!(pending.take_unit(&unit).is_empty());
+        let too_many = (0..=crate::item_checks::MAX_ITEMS)
+            .map(|i| (format!("a.py::test_{i}"), "capture".to_owned()))
+            .collect();
+        assert!(PendingItemChecks::prepare(&cfg, &too_many).is_none());
+        cfg.reruns = 1;
+        assert!(PendingItemChecks::prepare(&cfg, &checks).is_none());
+        cfg.reruns = 0;
+        cfg.role = SlotRole::Agent;
+        assert!(PendingItemChecks::prepare(&cfg, &checks).is_none());
+    }
+
+    #[test]
+    fn worker_hit_requires_a_unique_started_item_and_a_live_offer() {
+        let id = "a.py::test_hit".to_owned();
+        let mut hit = WorkerEvent::TestResult {
+            unit_id: "u".to_owned(),
+            nodeid: id.clone(),
+            outcome: TestOutcome::Cached,
+            setup_ms: 0.2,
+            call_ms: 0.1,
+            teardown_ms: 0.3,
+            fast_path: false,
+            longrepr: None,
+            trace: Some(Box::new(DynamicTestTrace {
+                nodeid: id.clone(),
+                file_path: "a.py".to_owned(),
+                outcome: "cached".to_owned(),
+                verified_item_inputs: Some("a".repeat(64)),
+                ..Default::default()
+            })),
+        };
+        let offered = BTreeMap::from([(id.clone(), "a".repeat(64))]);
+        let capture = BTreeMap::from([(id.clone(), "capture".to_owned())]);
+        let roster = std::slice::from_ref(&id);
+        let started = Some(id.as_str());
+        let none = HashSet::new();
+        assert!(valid_worker_hit(
+            &hit, "u", &offered, roster, started, &none
+        ));
+        assert!(!valid_worker_hit(
+            &hit,
+            "u",
+            &BTreeMap::new(),
+            roster,
+            started,
+            &none
+        ));
+        assert!(!valid_worker_hit(
+            &hit, "u", &capture, roster, started, &none
+        ));
+        assert!(!valid_worker_hit(
+            &hit, "other", &offered, roster, started, &none
+        ));
+        assert!(!valid_worker_hit(&hit, "u", &offered, roster, None, &none));
+        assert!(!valid_worker_hit(
+            &hit,
+            "u",
+            &offered,
+            &[id.clone(), id.clone()],
+            started,
+            &none
+        ));
+        assert!(!valid_worker_hit(
+            &hit,
+            "u",
+            &offered,
+            roster,
+            started,
+            &HashSet::from([id.clone()])
+        ));
+        if let WorkerEvent::TestResult { trace, .. } = &mut hit {
+            *trace = Some(Box::default());
+        }
+        assert!(!valid_worker_hit(
+            &hit, "u", &offered, roster, started, &none
+        ));
+    }
+
+    #[test]
     fn utf8_stderr_tail_and_ring_trim_never_split_multibyte_chars() {
         // 1000 * '─' (3 bytes each) = 3000 bytes; 3000 - 2048 = 952 (mid-char: 952 % 3 == 1).
         let box_3k = "\u{2500}".repeat(1000);
@@ -5665,6 +5994,7 @@ mod tests {
             0,
             t0,
             t0,
+            None,
             None,
             Some(cancel),
         )

@@ -142,6 +142,16 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
+/// Cold Verify may request live input checks for a subset of the dispatched items.
+/// Keep this extension private to the supervisor, off the daemon and public command APIs.
+#[derive(Serialize)]
+pub(crate) struct CheckedRunUnit<'a> {
+    #[serde(flatten)]
+    pub command: &'a WorkerCommand,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_checks: &'a BTreeMap<String, String>,
+}
+
 fn default_trace_granularity() -> String {
     "file".to_owned()
 }
@@ -584,4 +594,35 @@ pub enum DaemonResponse {
     Error {
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_checks_extend_run_unit_only_when_requested() {
+        let command: WorkerCommand = serde_json::from_value(serde_json::json!({
+            "cmd": "run_unit",
+            "unit_id": "u",
+            "paths": ["a.py"],
+            "shard_index": 0,
+            "shard_total": 1,
+            "fast_path": false,
+            "changed_paths": [],
+        }))
+        .unwrap();
+        let encode = |item_checks: &BTreeMap<String, String>| {
+            serde_json::to_value(CheckedRunUnit {
+                command: &command,
+                item_checks,
+            })
+            .unwrap()
+        };
+        let mut expected = serde_json::to_value(&command).unwrap();
+        assert_eq!(encode(&BTreeMap::new()), expected);
+        let checks = BTreeMap::from([("a.py::test_new".to_owned(), "capture".to_owned())]);
+        expected["item_checks"] = serde_json::to_value(&checks).unwrap();
+        assert_eq!(encode(&checks), expected);
+    }
 }

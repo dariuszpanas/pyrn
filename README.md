@@ -78,6 +78,9 @@ For FastAPI and Typer projects, distinguish a [broad impact plan](https://darius
 from [tests sharing one worker](https://dariuszpanas.github.io/pyrn/execution-engine.html#application-imports-in-package-conftests).
 With the Unreleased build, Verify can [reuse tests that inspect bound Python methods](https://dariuszpanas.github.io/pyrn/caching.html)
 when CPython 3.12 reads resolved annotations. An edit to the method source invalidates those results.
+For a separate class of independent assertions, strict Verify can also
+[check inputs after pytest setup](https://dariuszpanas.github.io/pyrn/caching.html#reuse-after-pytest-setup)
+and reuse a pass across a dataclass method edit. Setup and teardown still run.
 Review the
 [trace export guidance](https://dariuszpanas.github.io/pyrn/tia.html#sharing-traces)
 before sharing a run report.

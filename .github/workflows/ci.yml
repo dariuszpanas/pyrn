@@ -262,7 +262,7 @@ jobs:
           else
             PYRN_TEST_PYTHON="$(pwd)/.inline-snapshot-venv/bin/python"
             PYRN_TEST_PYTHON="$PYRN_TEST_PYTHON" PYRN_REQUIRE_STOCK_COLLECTION_TESTS=1 \
-              cargo test -p pyrn-runner --test integration --locked -- metadata_inventory_
+              cargo test -p pyrn-runner --test integration --locked -- metadata_inventory_ verify_method_edit_checks_live_assertion_inputs_after_setup
           fi
           export PYRN_TEST_PYTHON
           PYRN_REQUIRE_ANYIO_SHUTDOWN_TESTS=1 cargo test -p pyrn-runner --test integration --locked -- \

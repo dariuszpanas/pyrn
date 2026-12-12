@@ -1459,6 +1459,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             metadata_inventory_dirs: Vec::new(),
             finder_dirs: Vec::new(),
             verified_run_module: None,
+            verified_item_inputs: None,
             metadata_root_absent: false,
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),

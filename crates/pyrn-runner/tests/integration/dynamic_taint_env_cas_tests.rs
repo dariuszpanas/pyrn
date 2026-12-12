@@ -6972,6 +6972,188 @@ fn runpy_project(temp: &Path, python: String) -> (UnifiedRunOptions, BTreeMap<St
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn verify_method_edit_checks_live_assertion_inputs_after_setup() {
+    let Some(python) = stock_directory_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let (options, env) = runpy_project(temp.path(), python);
+    let repo = &options.run.project_root;
+    let provider = repo.join("provider.py");
+    let original = r#"from __future__ import annotations
+import dataclasses
+
+VERSION = "stable"
+
+@dataclasses.dataclass(slots=True)
+class Lookup:
+    key: str
+
+    def search(self, value):
+        return value
+"#;
+    write_text(&provider, original);
+    // The unused source reader forces raw keys, without reading the provider
+    // at runtime. Ordinary symbol caching cannot explain a hit after the edit.
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        r#"import inspect
+import provider
+from provider import Lookup
+
+def source():
+    return inspect.getsource(Lookup)
+
+LEFT = RIGHT = "stable"
+
+def matches():
+    return LEFT == RIGHT
+
+def test_equal():
+    assert matches()
+
+def test_string():
+    assert isinstance(provider.VERSION, str)
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_reader.py"),
+        r#"from provider import Lookup
+
+def test_reader():
+    assert Lookup("k").search("word") == "word"
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_source.py"),
+        r#"import inspect
+from provider import Lookup
+
+def test_source():
+    assert "upper" not in inspect.getsource(Lookup.search)
+"#,
+    );
+    // The same comparison would still pass at collection time. Setup
+    // observes the edit without calling search or reading its source.
+    write_text(
+        &repo.join("tests/test_setup.py"),
+        r#"import inspect
+import pytest
+from provider import Lookup
+
+def source():
+    return inspect.getsource(Lookup)
+
+LEFT = RIGHT = "stable"
+
+@pytest.fixture(autouse=True)
+def bind_input():
+    global RIGHT
+    if "upper" in Lookup.search.__code__.co_names:
+        RIGHT = "changed"
+
+def matches():
+    return LEFT == RIGHT
+
+def test_setup():
+    assert matches()
+"#,
+    );
+    // Pytest dispatch and finalizers are observable even for a body whose
+    // code and string inputs are identical on both sides of the edit.
+    write_text(
+        &repo.join("tests/test_dispatch.py"),
+        r#"import inspect
+import pytest
+import _pytest.python
+from provider import Lookup
+
+def source():
+    return inspect.getsource(Lookup)
+
+LEFT = RIGHT = "stable"
+
+@pytest.fixture(autouse=True)
+def dispatch(request, monkeypatch):
+    changed = "upper" in Lookup.search.__code__.co_names
+    if changed and request.node.name == "test_marked":
+        inspect.markcoroutinefunction(request.node.obj)
+    if changed and request.node.name == "test_replaced":
+        monkeypatch.setattr(_pytest.python, "is_async_function", lambda fn: fn is request.node.obj)
+    yield
+    if changed and request.node.name == "test_finalize":
+        pytest.fail("changed finalizer")
+
+def matches():
+    return LEFT == RIGHT
+
+def test_marked():
+    assert matches()
+
+def test_replaced():
+    assert matches()
+
+def test_finalize():
+    assert matches()
+"#,
+    );
+
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let check = |report: &pyrn_runner::protocol::RunReport, node: &str, expected| {
+        let nodeid = format!("tests/{node}");
+        let row = report.results.iter().find(|r| r.nodeid == nodeid).unwrap();
+        assert_eq!(row.outcome, expected, "{row:?}");
+    };
+    let independent = [
+        "test_independent.py::test_equal",
+        "test_independent.py::test_string",
+    ];
+    let cold = run().await.unwrap();
+    assert_eq!(cold.report.passed, 8, "{:?}", cold.report.results);
+    let warm = run().await.unwrap();
+    assert_eq!(warm.report.tests_cached, 8, "{:?}", warm.report.results);
+
+    write_text(
+        &provider,
+        &original.replace(
+            "return value",
+            "return value.upper() if isinstance(value, str) else value",
+        ),
+    );
+    let edited = run().await.unwrap();
+    assert_eq!(edited.report.tests_cached, 2);
+    assert_eq!(edited.report.total_collected, 6);
+    assert_eq!(edited.report.tests_selected, 8);
+    assert_eq!(edited.report.traces.len(), 6);
+    assert!(edited.report.traces.iter().all(|t| t.outcome != "cached"));
+    for node in independent {
+        check(&edited.report, node, TestOutcome::Cached);
+    }
+    for node in [
+        "test_reader.py::test_reader",
+        "test_source.py::test_source",
+        "test_setup.py::test_setup",
+        "test_dispatch.py::test_marked",
+        "test_dispatch.py::test_replaced",
+    ] {
+        check(&edited.report, node, TestOutcome::Failed);
+    }
+    check(
+        &edited.report,
+        "test_dispatch.py::test_finalize",
+        TestOutcome::Error,
+    );
+
+    // A source-only change outside the return expression must break reuse.
+    write_text(&provider, &format!("{original}# edit\n"));
+    let shifted = run().await.unwrap();
+    for node in independent {
+        check(&shifted.report, node, TestOutcome::Passed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn metadata_inventory_runpy_rejects_substitutions_and_keeps_explicit_listings() {
     let Some(python) = stock_collection_python(&["9.1.1", "9.2.0"]) else {
         return;
