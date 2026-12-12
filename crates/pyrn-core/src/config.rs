@@ -134,6 +134,9 @@ pub struct PyrnConfig {
     /// dynamic traces, and asset edges remain active).
     #[serde(default)]
     pub exempt_dynamic_imports: Vec<String>,
+    /// Exact external imports that cannot supply a package fixture in a package conftest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_fixture_imports: Vec<String>,
     /// Optional hard cap on worker count (`[runner].max_workers` or top-level `max_workers`).
     pub max_workers: Option<usize>,
     /// Estimated per-worker memory budget in MiB for container OOM protection (default 300 MiB).
@@ -194,6 +197,7 @@ impl Default for PyrnConfig {
             pytest_resolved_testpaths: Vec::new(),
             tia_exclude: Vec::new(),
             exempt_dynamic_imports: Vec::new(),
+            non_fixture_imports: Vec::new(),
             max_workers: None,
             worker_mem_mb: None,
             env_allowlist_prefixes: vec!["DJANGO_".to_string()],
@@ -265,6 +269,8 @@ struct PyrnTomlFile {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PyrnRunnerSection {
+    #[serde(default)]
+    non_fixture_imports: Option<Vec<String>>,
     #[serde(default)]
     norecursedirs: Option<Vec<String>>,
     #[serde(default)]
@@ -966,6 +972,18 @@ impl PyrnConfig {
             self.symbol_level_tia = v;
         }
         if let Some(runner) = parsed.runner {
+            if let Some(names) = runner.non_fixture_imports {
+                if let Some(invalid) = names.iter().find(|name| {
+                    !name.contains('.') || !name.split('.').all(crate::parser::is_valid_py_ident)
+                }) {
+                    self.non_fixture_imports.clear();
+                    self.config_errors.push(format!(
+                        "[runner].non_fixture_imports requires exact dotted names like package.module.Name, got {invalid:?}"
+                    ));
+                } else {
+                    self.non_fixture_imports = names;
+                }
+            }
             if let Some(v) = runner.norecursedirs {
                 self.norecursedirs = v;
             }

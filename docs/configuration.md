@@ -46,6 +46,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `norecursedirs` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (matching `pytest`'s built-in defaults; explicit overrides including `norecursedirs = []`, INI `norecursedirs =`, or `-o norecursedirs=` replace or clear defaults). |
 | `source_roots` | pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools]`, `[tool.poetry].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` including PEP 420 namespaces when `src/` contains Python files and no `src/__init__.py`, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override auto-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
+| `non_fixture_imports` | `[runner]` | `list[str]` | `[]` | **Unreleased.** Exact external names imported by a package `conftest.py` that you have verified are not fixtures. Allows independent files in that package to run on separate workers. |
 | `pure_collection_hooks` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in repository-relative paths to deterministic `conftest.py` or pytest plugin modules whose collection/startup hooks are pure functions of the repository files and hashed environment. Required before `--cache` caches zero-item collection results (`collection_empty_cache`) when custom repository hooks or impure `conftest.py` modules are active. Paths outside the repository or using `..` traversal are rejected. |
 | `verify_cache_output_paths` | top-level, `[runner]` | `list[str]` | `[]` | **Unreleased.** Exact repository-relative paths to Git-ignored regular text outputs whose contents may change between Verify runs. Applies to cold Verify result caching for plain project-root editable installs. |
 | `serial_markers` | top-level, `[runner]` | `list[str]` | `[]` | Pytest marker names whose test files route to the dedicated single-worker `serial_external` lane (unless excluded via `-m "not <marker>"`). |
@@ -81,6 +82,24 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
     and changes that make a path ineligible affect the Verify cache partition. Opaque startup
     uses full content hashing or disables result caching when startup cannot be fingerprinted.
     While the setting is active for a run, pyrn collects empty files directly.
+
+### External imports in package conftests
+
+When pyrn cannot resolve a named import in a package's `conftest.py`, it keeps the package
+on one worker because the imported object could be a package-scoped autouse fixture. If you
+have verified that `from widget_sdk.client import Client as Widget` imports an ordinary class,
+declare its original dotted name in `.pyrn.toml` or under `[tool.pyrn.runner]` in `pyproject.toml`.
+
+```toml
+[runner]
+non_fixture_imports = ["widget_sdk.client.Client"]
+```
+
+Use exact names, without aliases or globs. Imports resolved in the repository or on
+`PYTHONPATH`, relative imports, wildcards, plugins, and other fixture bindings still receive
+their usual checks. This setting affects package grouping only. Recheck the declaration
+after dependency upgrades. Declaring a real package fixture could cause it to run once per
+worker and change test results.
 
 ### Standalone `.pyrn.toml` example
 

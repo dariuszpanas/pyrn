@@ -5831,6 +5831,105 @@ fn pep701_whitespace_and_pep695_non_autouse_package_fixture_requests_detected() 
 }
 
 #[test]
+fn non_fixture_imports_only_relax_exact_external_package_bindings() {
+    use pyrn_core::PyrnConfig;
+    use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
+
+    const IMPORT: &str = "from widget_sdk.client import Client as Widget\n";
+    const FIXTURE: &str = "import pytest\n@pytest.fixture(scope='package', autouse=True)\ndef Client():\n    yield 1\n";
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write_repo_file(root, "tests/__init__.py", "");
+    write_repo_file(root, "tests/test_a.py", "def test_a(): pass\n");
+    write_repo_file(root, "tests/test_b.py", "def test_b(): pass\n");
+    write_repo_file(
+        root,
+        ".pyrn.toml",
+        "[runner]\nnon_fixture_imports = ['widget_sdk.client.Client']\n",
+    );
+    let cfg = PyrnConfig::try_load_from_dir(root).unwrap();
+    let check = |config: &PyrnConfig, source: &str, pythonpath: Option<&str>, units: usize| {
+        write_repo_file(root, "tests/conftest.py", source);
+        for disable_shared_discovery_cache in [false, true] {
+            let files = discover_test_files_with_cache_report(
+                root,
+                &[],
+                None,
+                config,
+                &DiscoveryOptions::default(),
+                &ExplicitDiscoveryEnv {
+                    pythonpath,
+                    disable_plugin_autoload: true,
+                    disable_plugin_cache: true,
+                    disable_shared_discovery_cache,
+                    ..ExplicitDiscoveryEnv::default()
+                },
+            )
+            .unwrap()
+            .files;
+            assert_eq!(files.len(), 2);
+            for file in &files {
+                assert_eq!(
+                    file.package_fixture_roots.is_empty(),
+                    units == 2,
+                    "{source}"
+                );
+                assert!(
+                    file.has_module_fixture,
+                    "retain module lifetime for {source}"
+                );
+            }
+            let (_, hermetic, sqlite) =
+                AffinityWorkQueue::build(&files, &TimingHistory::default(), 2, false, None, None);
+            assert_eq!(hermetic + sqlite, units, "{source}");
+        }
+    };
+
+    // A candidate checkout cannot opt itself in when discovery received a trusted base config.
+    check(&PyrnConfig::default(), IMPORT, None, 1);
+    check(&cfg, IMPORT, None, 2);
+    check(&cfg, "from widget_sdk.client import Client\n", None, 2);
+    for source in [
+        "from widget_sdk.client import Other as Client\n",
+        "from widget_sdk.client import Client, Other\n",
+        "from widget_sdk.client import Client as pytest_plugins\n",
+        "from widget_sdk.client import *\n",
+        "from .widget_sdk.client import Client\n",
+        "from widget_sdk.client import Client\npytest_plugins = ['unknown_plugin']\n",
+        "from widget_sdk.client import Client\nClient()\n",
+    ] {
+        check(&cfg, source, None, 1);
+    }
+    check(&cfg, &format!("{IMPORT}{FIXTURE}"), None, 1);
+    let external = tempfile::tempdir().unwrap();
+    write_repo_file(external.path(), "widget_sdk/client.py", FIXTURE);
+    check(&cfg, IMPORT, Some(external.path().to_str().unwrap()), 1);
+    write_repo_file(root, "widget_sdk/client.py", FIXTURE);
+    check(&cfg, IMPORT, None, 1);
+}
+
+#[test]
+fn non_fixture_imports_reject_patterns_and_invalid_names() {
+    let repo = tempfile::tempdir().unwrap();
+    for name in [
+        "",
+        "Client",
+        ".module.Client",
+        "sdk.*",
+        "sdk..Client",
+        "sdk.1",
+    ] {
+        write_repo_file(
+            repo.path(),
+            ".pyrn.toml",
+            &format!("[runner]\nnon_fixture_imports = ['sdk.Client', '{name}']\n"),
+        );
+        let error = pyrn_core::PyrnConfig::try_load_from_dir(repo.path()).unwrap_err();
+        assert!(error.to_string().contains("non_fixture_imports"));
+    }
+}
+
+#[test]
 fn issue_216_non_literal_autouse_external_non_fixtures_and_value_class_params() {
     let discover_pkg = |conftest_src: &str, extra_files: &[(&str, &str)]| -> Vec<Vec<String>> {
         let tmp = tempfile::tempdir().expect("tmp issue_216");

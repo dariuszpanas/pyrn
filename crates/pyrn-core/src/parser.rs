@@ -16439,7 +16439,7 @@ fn class_enables_django_databases(body: &[Stmt]) -> bool {
     false
 }
 
-fn is_valid_py_ident(seg: &str) -> bool {
+pub(crate) fn is_valid_py_ident(seg: &str) -> bool {
     let mut chars = seg.chars();
     let Some(first) = chars.next() else {
         return false;
