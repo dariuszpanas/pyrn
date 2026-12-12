@@ -3571,6 +3571,10 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.fastapi-endpoint-context.v1");
     // Older workers missed directory listings retained by startup and collection hooks.
     write_lp(&mut h, b"pyrn.pytest-boot-assets.v2");
+    write_lp(
+        &mut h,
+        env_fp::checkout_entry_points(project_root)?.as_bytes(),
+    );
     // Old traces may also omit checkout inputs retained by collection hooks.
     write_lp(&mut h, b"pyrn.pytest-collection-assets.v1");
     // Old traces may omit checkout inputs read while importing pytest dependencies.

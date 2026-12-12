@@ -3416,6 +3416,40 @@ fn hash_referenced_dir_target(
     None
 }
 
+/// Pluggy can discover entry points in the checkout itself. Preserve the
+/// native search order, including ignored distributions, without adding
+/// unrelated checkout files to every result.
+pub(crate) fn checkout_entry_points(root: &Path) -> Option<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    write_lp(&mut hash, b"pyrn.checkout-entry-points.v1");
+    for entry in fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if !pyrn_core::graph::is_root_metadata_candidate_path(&name.to_string_lossy()) {
+            continue;
+        }
+        write_lp(&mut hash, name.to_str()?.as_bytes());
+        let kind = entry.file_type().ok()?;
+        if kind.is_file() {
+            write_lp(&mut hash, b"file");
+            continue;
+        }
+        if !kind.is_dir() {
+            return None;
+        }
+        let path = entry.path().join("entry_points.txt");
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => write_lp(&mut hash, b"absent"),
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_EXTERNAL_DATA_FILE_BYTES => {
+                write_lp(&mut hash, b"present");
+                hash_file_streaming(&mut hash, &path)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(hash.finalize())
+}
+
 /// Fingerprint additional search-path directories (such as `pythonpath` entries from pytest
 /// config files or `-o pythonpath=...`) using the same coverage-aware hashing as `.pth`/`PYTHONPATH`.
 pub(crate) fn hash_extra_search_paths(
@@ -5227,6 +5261,29 @@ pub(crate) fn resolve_python_version_fast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkout_entry_points_follow_distribution_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let fingerprint = || checkout_entry_points(root).unwrap();
+        let original = fingerprint();
+        write_file(&root.join("log.txt"), b"output");
+        write_file(&root.join("docs/entry_points.txt"), b"example");
+        assert_eq!(fingerprint(), original);
+        let dist = root.join("sample-1.0.dist-info");
+        fs::create_dir(&dist).unwrap();
+        let empty = fingerprint();
+        assert_ne!(empty, original);
+        let path = dist.join("entry_points.txt");
+        write_file(&path, b"[demo]\na = probe:a\n");
+        let first = fingerprint();
+        assert_ne!(first, empty);
+        write_file(&path, b"[demo]\na = probe:b\n");
+        assert_ne!(fingerprint(), first);
+        fs::remove_file(path).unwrap();
+        assert_eq!(fingerprint(), empty);
+    }
 
     fn write_file(path: &Path, content: &[u8]) {
         if let Some(parent) = path.parent() {

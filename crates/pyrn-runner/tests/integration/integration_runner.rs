@@ -4189,6 +4189,30 @@ try:
     tracer.end_collect()
     tracer.active = w["_ActiveTestCapture"]("test_a.py::test_a", "test_a.py", [], [], set(), 0)
     assert tracer.end_test("passed")["metadata_root_absent"]
+
+    # A plugin can keep the lookup result across units. Only the verified
+    # metadata call may reuse the root receipt. A real scan still wins.
+    import pluggy
+    hooks = pluggy.PluginManager("probe")
+    class External:
+        scan = False
+
+        @pluggy.HookimplMarker("probe")
+        def pytest_configure(self):
+            lookup("missing")
+            if self.scan:
+                os.listdir(root)
+
+    plugin = External()
+    hooks.register(plugin)
+    for scan in (False, True):
+        plugin.scan = scan
+        tracer.begin_collect()
+        hooks.hook.pytest_configure()
+        tracer.end_collect()
+        retained = tracer._retained_collection_cap
+        assert retained.metadata_root_absent
+        assert ("." in retained.listed_dirs) == scan, retained.listed_dirs
 finally:
     tracer.uninstall()
 "#,
