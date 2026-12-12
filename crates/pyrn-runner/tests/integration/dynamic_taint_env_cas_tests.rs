@@ -2171,6 +2171,140 @@ def test_mixed():
 }
 
 #[tokio::test]
+async fn typing_eval_distinguishes_a_skipped_alias_from_a_called_wrapper() {
+    let Some((python, TestOutcome::Cached)) = typing_eval_python() else {
+        return;
+    };
+    let source = r#"import sys
+from typing import Any, ForwardRef, _eval_type, get_type_hints
+
+if sys.version_info < (3, 9):
+    get_all_type_hints = get_type_hints
+else:
+    def get_all_type_hints(obj: Any, globalns: Any = None, localns: Any = None) -> Any:
+        return get_type_hints(obj, globalns, localns, include_extras=True)
+
+def resolve_annotations(fields, module_name):
+    base_globals = None
+    if module_name:
+        try:
+            module = sys.modules[module_name]
+        except KeyError:
+            pass
+        else:
+            base_globals = module.__dict__
+    resolved = {}
+    for name, value in fields.items():
+        if isinstance(value, str):
+            value = ForwardRef(value, is_argument=False, is_class=True)
+        try:
+            if sys.version_info >= (3, 13):
+                value = _eval_type(value, base_globals, None, type_params=())
+            else:
+                value = _eval_type(value, base_globals, None)
+        except NameError:
+            pass
+        resolved[name] = value
+    return resolved
+"#;
+    // Keep the import evidence for each collection path on a separate worker.
+    for (case, module) in [
+        ("skipped", source.to_owned()),
+        ("executed", source.replace("(3, 9)", "(3, 13)")),
+        ("mixed", format!("{source}\nOTHER = get_type_hints\n")),
+        (
+            "eager",
+            source.replace("globalns: Any = None", "globalns: Any = eval('None')"),
+        ),
+        ("reloaded", source.to_owned()),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let field = repo.join("field_type.py");
+        write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+        write_text(&field, "FIELD = int\n");
+        write_text(&repo.join("evaluation.py"), &module);
+        if case == "reloaded" {
+            write_text(
+                &repo.join("conftest.py"),
+                "import importlib\nimport evaluation\nimportlib.reload(evaluation)\n",
+            );
+        }
+        write_text(
+            &repo.join("test_reader.py"),
+            r#"from evaluation import get_all_type_hints, resolve_annotations
+from field_type import FIELD
+
+def test_reader():
+    assert resolve_annotations({"key": FIELD}, __name__)["key"] is int
+
+def test_called():
+    def endpoint(value: int):
+        pass
+    assert get_all_type_hints(endpoint)["value"] is int
+"#,
+        );
+        let opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo,
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                trace_granularity: "symbol".to_owned(),
+                cache_dir: Some(tmp.path().join("cache")),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        let mut env = clean_env();
+        env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+        env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+        let run = || execute_unified_run_with_env(&opts, Some(&env));
+        let cold = run().await.expect("collect version-dependent binding");
+        assert_eq!(cold.report.passed, 2, "{case}: {:?}", cold.report.results);
+        let warm = run().await.expect("check each imported binding");
+        let outcome = |report: &pyrn_runner::protocol::RunReport, nodeid: &str| {
+            report
+                .results
+                .iter()
+                .find(|row| row.nodeid == nodeid)
+                .expect(nodeid)
+                .outcome
+        };
+        let reader = "test_reader.py::test_reader";
+        let called = "test_reader.py::test_called";
+        assert_eq!(outcome(&warm.report, called), TestOutcome::Passed, "{case}");
+        if case != "skipped" {
+            assert_eq!(outcome(&warm.report, reader), TestOutcome::Passed, "{case}");
+            continue;
+        }
+        assert_eq!(
+            outcome(&warm.report, reader),
+            TestOutcome::Cached,
+            "{:?}",
+            warm.report.traces
+        );
+        for report in [&cold.report, &warm.report] {
+            assert!(
+                report.traces.iter().any(|t| {
+                    t.nodeid == called
+                        && t.taint_reasons
+                            .iter()
+                            .any(|r| r == "dynamic:reflect_line:evaluation.py::get_all_type_hints")
+                }),
+                "missing wrapper warning: {:?}",
+                report.traces
+            );
+        }
+        write_text(&field, "FIELD = bytes\n");
+        let edited = run().await.expect("edit the resolved annotation");
+        assert_eq!(outcome(&edited.report, reader), TestOutcome::Failed);
+    }
+}
+
+#[tokio::test]
 async fn passive_encoder_registry_keeps_independent_export_and_tracks_source() {
     let Some(python) = test_python() else { return };
     if !Command::new(&python)

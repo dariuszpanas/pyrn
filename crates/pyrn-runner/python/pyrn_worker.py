@@ -1903,6 +1903,7 @@ def _top_sym_from_qualname(qualname: str) -> str:
 _GCTX_PREFIX = "\x00gctx:"
 _CWD_ABSPATH_PREFIX = "\x00cwd:"
 _REEXPORT_PREFIX = "\x00reexport:"
+_TYPE_EXPORT_PREFIX = "\x00type-export:"
 _TYPE_REGISTRY_PREFIX = "\x00type-registry:"
 _DATACLASS_FIELDS_PREFIX = "\x00dataclass-fields:"
 _INTERPRETER_PREFIX_LINES = "\x00prefix:"
@@ -4682,7 +4683,7 @@ def _expand_reflect_symbol_lines(
         if not isinstance(sym_key, str):
             gctx_valid = False
             continue
-        if sym_key.startswith((_REEXPORT_PREFIX, _DATACLASS_FIELDS_PREFIX, _TYPE_REGISTRY_PREFIX)):
+        if sym_key.startswith((_REEXPORT_PREFIX, _TYPE_EXPORT_PREFIX, _DATACLASS_FIELDS_PREFIX, _TYPE_REGISTRY_PREFIX)):
             continue
         if sym_key.startswith(_INTERPRETER_PREFIX_VALUE):
             value = sym_key[len(_INTERPRETER_PREFIX_VALUE):]
@@ -4783,6 +4784,48 @@ def _reexport_plans(raw: Any) -> dict[str, dict[int, tuple[str, ...] | None]]:
             None if lineno in sites else (witness, binding, receiver, member, owner_module, provider_file, provider_module)
         )
     return plans
+
+
+_TypeExportPlan = namedtuple("_TypeExportPlan", "witness rel binding alias definition")
+
+
+def _type_export_plans(raw: Any) -> dict[str, _TypeExportPlan]:
+    plans = {}
+    if type(raw) is not dict:
+        return plans
+    for key, spans in raw.items():
+        if type(key) is not str or not key.startswith(_TYPE_EXPORT_PREFIX):
+            continue
+        parts = key[len(_TYPE_EXPORT_PREFIX):].split("\x00")
+        if len(parts) != 3 or not all(parts):
+            continue
+        rel, binding, digest = parts
+        if (
+            not binding.isidentifier() or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
+            or type(spans) is not list or len(spans) != 2
+            or not all(
+                type(pair) is list and len(pair) == 2 and all(type(n) is int for n in pair)
+                and pair[0] == pair[1] for pair in spans
+            )
+            or not 0 < spans[0][0] < spans[1][0]
+        ):
+            continue
+        # Only a single, unambiguous export per module is reviewed.
+        plans[rel] = None if rel in plans else _TypeExportPlan(key, rel, binding, spans[0][0], spans[1][0])
+    return {rel: plan for rel, plan in plans.items() if plan is not None}
+
+
+def _type_export_owner(scope: dict) -> bool:
+    # Never resolve an attribute on a user module or compare a user dictionary key.
+    if type(scope) is not dict or not all(type(key) is str for key in scope):
+        return False
+    name = scope.get("__name__")
+    if type(name) is not str or type(sys) is not ModuleType or type(sys.modules) is not dict:
+        return False
+    for key, owner in dict.items(sys.modules):
+        if type(key) is str and key == name:
+            return type(owner) is ModuleType and vars(owner) is scope
+    return False
 
 
 _TypeRegistryPlan = namedtuple(
@@ -4977,7 +5020,59 @@ def _type_registry_guard() -> Any:
             return operation == ("CONTAINS_OP", 0) and type(value) is type
         return operation == ("CALL", 2) and any(type(value) is cls for cls in safe_instance_types)
 
-    return declaration, matches, consumer
+    get_frame = sys._getframe
+    get_local, set_local = monitoring.get_local_events, monitoring.set_local_events
+    return_event = monitoring.events.PY_RETURN
+
+    def start_export(code, plan, tools):
+        # A LINE event precedes MAKE_FUNCTION. Check the same module frame's
+        # successful return before attesting which object was actually bound.
+        if (
+            not _AUDIT_HOOK_INSTALLED or _UNVERIFIED_AUDIT_CALLBACK or not quiet_interpreter(tools)
+            or get_local(tools[0], code) or return_event != 4
+        ):
+            return None
+        frame = get_frame(2)
+        scope = frame.f_globals
+        if (
+            frame.f_code is not code or frame.f_locals is not scope or not _type_export_owner(scope)
+            or plan.binding in scope or not any(line == plan.alias for _, _, line in code.co_lines())
+        ):
+            return None
+        (target,) = (
+            child for child in code.co_consts
+            if type(child) is CodeType and child.co_firstlineno == plan.definition
+            and type(child.co_qualname) is str and child.co_qualname == plan.binding
+            and type(child.co_filename) is str and child.co_filename == code.co_filename
+        )
+        frame_id = id(frame)
+
+        def finish(returned):
+            set_local(tools[0], code, 0)
+            if not returned:
+                return None
+            current = get_frame(2)
+            if (
+                id(current) != frame_id or current.f_globals is not scope or current.f_code is not code
+                or not quiet_interpreter(tools) or not _type_export_owner(scope)
+            ):
+                return None
+            fn = scope.get(plan.binding)
+            if type(fn) is FunctionType and fn.__globals__ is scope and fn.__code__ is target:
+                return scope, plan.binding, fn, target
+            return None
+
+        set_local(tools[0], code, return_event)
+        return finish
+
+    native_export_hooks = all(
+        type(fn) is BuiltinFunctionType and fn.__self__ is owner and fn.__name__ == name
+        for fn, owner, name in (
+            (get_frame, sys, "_getframe"), (get_local, monitoring, "get_local_events"),
+            (set_local, monitoring, "set_local_events"),
+        )
+    )
+    return (declaration, matches, consumer), start_export if native_export_hooks else None
 
 
 def _passive_reexport_guard() -> Any:
@@ -5299,6 +5394,7 @@ class _WorkerTracer:
         self.capture_symbols = bool(capture_symbols or granularity == "symbol")
         self._check_resolved_type_eval: Any = None
         self._check_type_registry: Any = None
+        self._check_type_export: Any = None
         self._check_resolved_signature: Any = None
         self._signature_evaluation_code: CodeType | None = None
         self._signature_return_proof: tuple[CodeType, Any, Any] | None = None
@@ -5327,7 +5423,9 @@ class _WorkerTracer:
             with contextlib.suppress(Exception):
                 self._loaded_module_guard = _loaded_module_path_guard()
             with contextlib.suppress(Exception):
-                self._check_type_registry = _type_registry_guard()
+                guards = _type_registry_guard()
+                if guards is not None:
+                    self._check_type_registry, self._check_type_export = guards
             with contextlib.suppress(Exception):
                 self._check_resolved_type_eval = _resolved_type_eval_guard()
             with contextlib.suppress(Exception):
@@ -5352,6 +5450,9 @@ class _WorkerTracer:
             self._interpreter_prefix_specs, self._interpreter_prefix_value,
         ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
         self._reexport_specs = _reexport_plans(reflect_symbol_lines)
+        self._type_export_specs = _type_export_plans(reflect_symbol_lines)
+        self._type_export_seen: dict[str, CodeType | None] = {}
+        self._pending_type_exports: dict[int, tuple[_TypeExportPlan, Any]] = {}
         self._type_registry_specs = _type_registry_plans(reflect_symbol_lines)
         self._type_registry_snapshots: dict[str, _TypeRegistrySnapshot] = {}
         self._verified_reexports: dict[str, tuple[dict[str, Any], str, FunctionType, CodeType]] = {}
@@ -5561,6 +5662,8 @@ class _WorkerTracer:
             reexport_sites = self._reexport_specs.get(sym_key)
             if reexport_sites:
                 tainted_lines = (tainted_lines or frozenset()) | frozenset(reexport_sites)
+        if code.co_name == "<module>" and (export := self._type_export_specs.get(rel)):
+            tainted_lines = (tainted_lines or frozenset()) | frozenset((export.alias, export.definition))
         for plan in self._type_registry_specs.get(rel, ()):
             spans = (plan.declaration,) if code.co_name == "<module>" else plan.consumers
             tainted_lines = (tainted_lines or frozenset()) | frozenset(
@@ -5708,6 +5811,25 @@ class _WorkerTracer:
         _, rel, sym_key, tainted_lines = entry
         if lineno is not None and lineno not in tainted_lines:
             return sys.monitoring.DISABLE
+        export = self._type_export_specs.get(rel) if code.co_name == "<module>" else None
+        export_line = export is not None and lineno in (export.alias, export.definition)
+        if export_line:
+            # An observed alias escapes the repository. A reload or a
+            # second declaration cannot rehabilitate an earlier escape.
+            finish = None
+            if (
+                lineno == export.definition and self._type_export_seen.get(rel) is code
+                and self._check_type_export is not None and _ACTIVE_TRACER is self
+                and rel not in self._stale_reflect_files and id(code) not in self._pending_type_exports
+                and export.witness not in self._invalid_reexports
+            ):
+                with contextlib.suppress(Exception):
+                    finish = self._check_type_export(code, export, (self.tool_id, self.repo_tool_id))
+            if finish is not None:
+                self._pending_type_exports[id(code)] = export, finish
+            else:
+                self._invalid_reexports.add(export.witness)
+                self._verified_reexports.pop(export.witness, None)
         loaded_lines = self._loaded_module_lines.get(id(code))
         if loaded_lines is not None:
             lookup_line, path_line, return_offset = loaded_lines
@@ -5733,7 +5855,8 @@ class _WorkerTracer:
                         return None
                 self._taint_unfinished_loaded_module_path()
         if (
-            self._observe_type_registry_line(code, rel, lineno)
+            (self._observe_type_registry_line(code, rel, lineno) or export_line)
+            and lineno not in self._reexport_specs.get(sym_key, ())
             and lineno not in self._reflect_lines.get(sym_key, ())
             and lineno not in (self._cwd_abspath_specs or {}).get(sym_key, ())
             and lineno not in self._interpreter_prefix_specs.get(f"{rel}::{code.co_qualname}", ())
@@ -5952,11 +6075,24 @@ class _WorkerTracer:
                 return
             frame = frame.f_back
 
+    def _discard_pending_type_exports(self) -> None:
+        for _, finish in self._pending_type_exports.values():
+            with contextlib.suppress(Exception):
+                finish(False)
+        self._pending_type_exports.clear()
+
     def update_reflect_symbol_lines(self, raw: Any) -> None:
         if raw is None:
             return
         self._reset_loaded_module_paths()
         new_map, new_gctx, new_cwd, new_prefix, prefix_value = _expand_reflect_symbol_lines(raw)
+        self._discard_pending_type_exports()
+        exports = _type_export_plans(raw)
+        for rel, plan in self._type_export_specs.items():
+            if exports.get(rel) != plan:
+                self._verified_reexports.pop(plan.witness, None)
+                self._invalid_reexports.add(plan.witness)
+        self._type_export_specs = exports
         reexports = _reexport_plans(raw)
         if reexports != self._reexport_specs:
             self._verified_reexports.clear()
@@ -6095,6 +6231,7 @@ class _WorkerTracer:
         self._metadata_root_receipt = None
         self._taint_unfinished_signature()
         self._taint_unfinished_loaded_module_path()
+        self._discard_pending_type_exports()
         self.active = None
         self.collect_cap = None
         if _ACTIVE_TRACER is self:
@@ -6116,6 +6253,7 @@ class _WorkerTracer:
                     self._interpreter_prefix_specs, self._interpreter_prefix_value,
                 ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
                 self._reexport_specs = _reexport_plans(reflect_symbol_lines)
+                self._type_export_specs = _type_export_plans(reflect_symbol_lines)
                 self._verified_reexports.clear()
                 self._invalid_reexports.clear()
                 self._dataclass_field_specs = _dataclass_field_plans(reflect_symbol_lines)
@@ -6154,6 +6292,7 @@ class _WorkerTracer:
             return
         self._reset_metadata_root()
         self._reset_loaded_module_paths()
+        self._discard_pending_type_exports()
         self._installed = False
         self.active = None
         self.collect_cap = None
@@ -6250,6 +6389,7 @@ class _WorkerTracer:
         if not changed_rels:
             return
         self._taint_unfinished_loaded_module_path()
+        self._discard_pending_type_exports()
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
         self._type_registry_snapshots.clear()
@@ -6734,6 +6874,18 @@ class _WorkerTracer:
         self._endpoint_context_codes[id(code)] = (code, previous, memo_return, id(frame.f_globals))
 
     def _on_py_return(self, code: CodeType, offset: int, value: Any) -> None:
+        if self._pending_type_exports and (pending := self._pending_type_exports.pop(id(code), None)):
+            export, finish = pending
+            returned = (
+                value is None and _ACTIVE_TRACER is self and not _UNVERIFIED_AUDIT_CALLBACK
+                and export.witness not in self._invalid_reexports
+                and self._type_export_seen.get(export.rel) is code
+            )
+            with contextlib.suppress(Exception):
+                observed = finish(returned)
+                if observed is not None:
+                    self._verified_reexports[export.witness] = observed
+            return
         scan = self._stock_directory_monitor
         if scan is not None and (code is scan.fill or code is scan.scandir):
             pending, scan.pending = scan.pending, None
@@ -6834,9 +6986,21 @@ class _WorkerTracer:
             with contextlib.suppress(Exception):
                 self._signature_trio_guard[0](code, self.repo_tool_id, self._arm_signature_return)
         rel, is_symlink = self._repo_code_path(code)
+        watch_export = False
         if rel is not None:
             cid = id(code)
             self._repo_code_rels[cid] = (code, rel, is_symlink)
+            if code.co_name == "<module>" and (export := self._type_export_specs.get(rel)):
+                watch_export = True
+                if (
+                    rel in self._type_export_seen or is_symlink or rel in self._stale_reflect_files
+                    or _ACTIVE_TRACER is not self or not self.capture_symbols or self.untraced_imports_occurred
+                ):
+                    self._type_export_seen[rel] = None
+                    self._verified_reexports.pop(export.witness, None)
+                    self._invalid_reexports.add(export.witness)
+                else:
+                    self._type_export_seen[rel] = code
             cap = self.active
             if cap is not None:
                 self._fired_repo_codes[cid] = code
@@ -6852,7 +7016,7 @@ class _WorkerTracer:
                         sys.monitoring.set_local_events(
                             repo_tid, code, sys.monitoring.events.PY_START
                         )
-        return None if watch_root else sys.monitoring.DISABLE
+        return None if watch_root or watch_export else sys.monitoring.DISABLE
 
     def _on_repo_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
@@ -7066,7 +7230,15 @@ class _WorkerTracer:
             try:
                 verified_reexports = [
                     witness for witness, (scope, name, fn, code) in self._verified_reexports.items()
-                    if all(type(key) is str for key in scope)
+                    if (
+                        not witness.startswith(_TYPE_EXPORT_PREFIX)
+                        or (
+                            not self.untraced_imports_occurred and not _UNVERIFIED_AUDIT_CALLBACK
+                            and witness[len(_TYPE_EXPORT_PREFIX):].partition("\x00")[0] + "::<module>" in exec_sym
+                            and _type_export_owner(scope)
+                        )
+                    )
+                    and all(type(key) is str for key in scope)
                     and scope.get(name) is fn
                     and fn.__code__ is code
                 ]
