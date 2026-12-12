@@ -2986,20 +2986,23 @@ fn standalone_pytest_pyrn_trace_plugin_captures_collection_imports_and_environ_i
     let plugin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
     let pypath = std::env::join_paths([plugin_dir.as_path(), repo.as_path()]).expect("join_paths");
 
-    let status = Command::new(&python)
+    let mut command = Command::new(&python);
+    command
         .current_dir(&repo)
         .env("PYTHONPATH", pypath)
         .env_remove("PYTEST_ADDOPTS")
+        // On the second run the output file exists outside the checkout. Pin
+        // pytest's root so it does not use that argument to rebase node IDs.
         .args([
             "-m",
             "pytest",
+            "--rootdir=.",
             "-p",
             "pytest_pyrn_trace",
             "--pyrn-trace-out",
             &trace_out.to_string_lossy(),
-        ])
-        .status()
-        .expect("run standalone pytest_pyrn_trace");
+        ]);
+    let status = command.status().expect("run standalone pytest_pyrn_trace");
     assert!(status.success(), "standalone pytest_pyrn_trace failed");
 
     let idx = DynamicTraceIndex::load_json(&trace_out).expect("load standalone trace json");
@@ -3029,6 +3032,26 @@ fn standalone_pytest_pyrn_trace_plugin_captures_collection_imports_and_environ_i
         iter_agg.taint_reasons.contains("dynamic:environ_iter"),
         "expected collection-time dynamic:environ_iter taint in standalone trace: {:?}",
         iter_agg.taint_reasons
+    );
+
+    assert!(
+        command
+            .arg("--pyrn-redact-trace-env")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let text = fs::read_to_string(&trace_out).unwrap();
+    assert!(!text.contains("PYRN_STANDALONE_BOOT_FLAG"));
+    assert!(!text.contains("env_vars_read"));
+    let redacted = DynamicTraceIndex::from_json_str(&text).unwrap();
+    let boot = &redacted.by_base_nodeid["tests/test_boot.py::test_boot_values"];
+    assert!(boot.taint_reasons.contains("dynamic:redacted_env_v1"));
+    assert!(boot.read_assets.contains("assets/boot.txt"));
+    assert!(
+        redacted.by_base_nodeid["tests/test_iter_col.py::test_iter_loaded"]
+            .taint_reasons
+            .contains("dynamic:environ_iter")
     );
 }
 
