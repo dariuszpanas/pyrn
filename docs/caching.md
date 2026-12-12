@@ -275,6 +275,13 @@ impact analysis still selects the affected files for verification.
 [Class field reads](https://github.com/dariuszpanas/pyrn/issues/308)
 · [Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
 
+Python checks `global` and `nonlocal` declarations when it compiles the entire module.
+Removing the enclosing binding of a nested `nonlocal` can therefore break an import
+even when the test never calls the function. In Unreleased, the module preamble
+includes the top-level function or class containing the declaration. Editing that
+definition makes Verify check the import again. Other plain definitions can still
+be tracked separately. [Issue #444](https://github.com/dariuszpanas/pyrn/issues/444)
+
 A constant lookup of a known binding, such as `globals()["helper"]()` or
 `globals().get("helper")()`, contributes an ordinary symbol reference. This tracks local and
 imported helpers while preserving precision for unrelated symbols. Constant `locals()` and

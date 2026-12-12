@@ -10,6 +10,7 @@
 
 1. **[Zero-Checkout Symbol-Level Python TIA](https://dariuszpanas.github.io/pyrn/tia.html) (`crates/pyrn-core`)**:
    - Pure-Rust Python AST parsing (`ruff_python_parser 0.0.23` + `rayon`) with symbol-level diffs (`def`/`class` granularity), fixture-scoped `conftest.py` resolution, Django settings/migration/template rules, and fail-closed `FullVerified` fallback (`UnknownPathPolicy::Full`).
+   - Unreleased tracks [scope declarations](https://dariuszpanas.github.io/pyrn/caching.html#reflective-namespaces-and-generic-declarations) in imported modules. Removing the binding for a nested `nonlocal` makes Verify rerun the importer so pytest can report the error.
    - Compiles cleanly with **`--no-default-features`** (zero subprocesses, zero SQLite/C FFI, zero filesystem walking) so host tools and CI services can [embed `pyrn-core`](https://dariuszpanas.github.io/pyrn/embedding.html) directly over in-memory or virtual repository trees via `TreeSource` and `plan_python_tests`.
 2. **[Role-Segregated BLAKE3 Content-Addressed Test Cache](https://dariuszpanas.github.io/pyrn/caching.html) (`CasTestCache`)**:
    - In Unreleased, strict Verify can keep a result after an unrelated file edit when a test only checked for package metadata. This also works alongside verified Python and pytest scans on Linux with CPython 3.12.15 and pytest 9.1.1. A test with an annotation evaluation warning still runs, and [an independent test in the same file can stay cached](https://dariuszpanas.github.io/pyrn/caching.html).

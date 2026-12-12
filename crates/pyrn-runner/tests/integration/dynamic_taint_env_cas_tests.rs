@@ -303,6 +303,85 @@ def capture_failure():
 }
 
 #[tokio::test]
+async fn passive_provider_nonlocal_error_invalidates_independent_hit() {
+    let Some(python) = test_python() else { return };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .status()
+        .expect("check symbol tracing")
+        .success()
+    {
+        return;
+    }
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    for name in ["PYTHONPATH", "PYTEST_PLUGINS", "VIRTUAL_ENV"] {
+        env.insert(name.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+
+    for (case, provider, consumer) in [
+        (
+            "class",
+            "class Generator:\n    enabled = True\n\nclass AliasPath:\n    def lookup():\n        return 'world'\n",
+            "from scope_provider import Generator\n\ndef test_field():\n    assert Generator.__dict__['enabled'] is True\n",
+        ),
+        (
+            "registry",
+            "def encode(value):\n    return 'world'\n\ndef status():\n    return 'ready'\n\nTABLE = {'decimal': encode}\n",
+            "from scope_provider import status\n\ndef test_status():\n    assert status() == 'ready'\n",
+        ),
+    ] {
+        // Only the independent consumer is selected. A second, invalidated
+        // reader would force pytest collection and mask a stale cache hit.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let module = repo.join("scope_provider.py");
+        write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+        write_text(&repo.join("tests/test_independent.py"), consumer);
+        write_text(&module, provider);
+        let options = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo,
+                python_exe: python.clone(),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                workers: Some(1),
+                targets: vec!["tests".to_owned()],
+                cache_dir: Some(tmp.path().join("cache")),
+                trace_granularity: "symbol".to_owned(),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        let run = || execute_unified_run_with_env(&options, Some(&env));
+        let cold = run().await.unwrap();
+        assert_eq!(cold.report.passed, 1, "{case}: {:?}", cold.report.results);
+        write_text(&module, &provider.replace("world", "WORLD"));
+        let warm = run().await.unwrap();
+        assert_eq!(
+            warm.report.tests_cached, 1,
+            "{case}: {:?}",
+            warm.report.results
+        );
+
+        write_text(
+            &module,
+            &provider.replace("return 'world'", "nonlocal missing"),
+        );
+        let invalid = run().await.unwrap();
+        let errors = invalid.report.collection_errors.join("\n");
+        assert_eq!(invalid.report.tests_cached, 0, "{case}: {errors}");
+        assert_eq!(invalid.report.exit_code, 2, "{case}: {errors}");
+        assert!(
+            errors.contains("no binding for nonlocal"),
+            "{case}: {errors}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn literal_class_field_keeps_its_hit_when_lookup_and_source_readers_rerun() {
     let Some(python) = test_python() else {
         return;

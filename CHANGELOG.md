@@ -35,7 +35,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
 - **Strict cache keys** can preserve independent results for literal class attribute
   reads and simple exports alongside a dictionary of functions. Source readers and
-  eager calls still depend on the observed code.
+  eager calls still depend on the observed code. Editing a definition that contains
+  `global` or `nonlocal` invalidates importers so pytest can report a scope error
+  during collection. [Scope declarations](https://github.com/dariuszpanas/pyrn/issues/444)
   [Class field reads](https://github.com/dariuszpanas/pyrn/issues/308)
   · [Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
 - **Verify CAS** does less work when loading and storing dependency traces.

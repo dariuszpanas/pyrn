@@ -1936,6 +1936,27 @@ fn has_named_parameter_call(parameters: &Parameters) -> bool {
     found.0
 }
 
+/// Visit declarations in every nested scope, including unreachable branches.
+fn visit_scope_declarations(stmts: &[Stmt], visit: impl FnMut(&[ast::Identifier])) {
+    use ruff_python_ast::visitor::{self, Visitor};
+
+    struct ScopeDeclarations<F>(F);
+
+    impl<'a, F: FnMut(&[ast::Identifier])> Visitor<'a> for ScopeDeclarations<F> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Global(decl) => (self.0)(&decl.names),
+                Stmt::Nonlocal(decl) => (self.0)(&decl.names),
+                _ => visitor::walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, _expr: &'a Expr) {}
+    }
+
+    ScopeDeclarations(visit).visit_body(stmts);
+}
+
 struct SymbolTable {
     module_preamble_hash: String,
     symbols: BTreeMap<String, SymbolDef>,
@@ -1990,7 +2011,16 @@ fn extract_symbol_table(
         )
     });
 
+    let may_declare_scope = source.contains("global") || source.contains("nonlocal");
     for (idx, stmt) in suite.iter().enumerate() {
+        // CPython checks global/nonlocal bindings when compiling the module.
+        // Hash the whole enclosing definition: renaming an outer parameter can
+        // invalidate an unchanged nested nonlocal. Its references remain lazy.
+        if may_declare_scope && matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            visit_scope_declarations(std::slice::from_ref(stmt), |_| {
+                preamble_indices.insert(idx);
+            });
+        }
         // Module docstring (`"""..."""`) is a pure expression constant at stmt 0 — keep in preamble
         match stmt {
             Stmt::FunctionDef(f) => {
@@ -11753,28 +11783,6 @@ impl ExtractCtx<'_> {
         body: &[Stmt],
         outer: &BTreeMap<String, bool>,
     ) {
-        use ruff_python_ast::visitor::{self, Visitor};
-
-        struct RemoveSharedBindings<'a>(&'a mut BTreeSet<String>);
-
-        impl<'ast> Visitor<'ast> for RemoveSharedBindings<'_> {
-            fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-                let names = match stmt {
-                    Stmt::Global(decl) => &decl.names,
-                    Stmt::Nonlocal(decl) => &decl.names,
-                    _ => {
-                        visitor::walk_stmt(self, stmt);
-                        return;
-                    }
-                };
-                for name in names {
-                    self.0.remove(name.as_str());
-                }
-            }
-
-            fn visit_expr(&mut self, _expr: &'ast Expr) {}
-        }
-
         let mut locals: BTreeSet<_> = self
             .path_instance_aliases()
             .into_iter()
@@ -11786,10 +11794,11 @@ impl ExtractCtx<'_> {
 
         // A bare assignment has function scope. Keep potential shared writes
         // from global/nonlocal declarations, including those in nested code.
-        let mut shared = RemoveSharedBindings(&mut locals);
-        for stmt in body {
-            shared.visit_stmt(stmt);
-        }
+        visit_scope_declarations(body, |names| {
+            for name in names {
+                locals.remove(name.as_str());
+            }
+        });
         self.module_import_aliases.retain(|name, targets| {
             if !locals.contains(name) {
                 return true;
