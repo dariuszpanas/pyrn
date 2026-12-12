@@ -3416,11 +3416,9 @@ async fn full_and_transitive_runs_dual_seed_lower_tiers_one_way() {
     );
     assert_eq!(trans_after_full.report.passed, 1);
 
-    // 4. Subsequent `--tier strict --tia --cache` PR run where `pkg/math_ops.py` was modified
-    //    in `mul` only (keeping `add` unchanged) hits CAS on `test_add` if selected or skips it,
-    //    and with whole-file `--changed tests/test_add.py` still serves `test_add` from CAS when
-    //    bytes are unchanged!
-    let strict_tia = execute_unified_run(&UnifiedRunOptions {
+    // 4. Whole-file --changed still serves test_add when the bytes are unchanged.
+    // The observed child may read any changed file. Only its caller executes.
+    let mut tia_options = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo.path().to_path_buf(),
             python_exe: python.clone(),
@@ -3435,12 +3433,29 @@ async fn full_and_transitive_runs_dual_seed_lower_tiers_one_way() {
         cache: true,
         changed_files: vec!["tests/test_add.py".to_owned()],
         ..UnifiedRunOptions::default()
-    })
-    .await
-    .expect("strict tia after full");
+    };
+    let strict_tia = execute_unified_run(&tia_options)
+        .await
+        .expect("strict tia after full");
     assert_eq!(strict_tia.report.exit_code, 0);
     assert_eq!(strict_tia.report.tests_cached, 1);
-    assert_eq!(strict_tia.report.workers_requested, 0);
+    assert_eq!(strict_tia.report.passed, 1);
+    assert!(
+        strict_tia
+            .report
+            .results
+            .iter()
+            .any(|r| r.nodeid == "tests/test_tainted.py::test_subproc")
+    );
+
+    // Restricting the request to the cached file still needs no workers.
+    tia_options.run.targets = vec!["tests/test_add.py".to_owned()];
+    let cached_only = execute_unified_run(&tia_options)
+        .await
+        .expect("strict tia cached file");
+    assert_eq!(cached_only.report.exit_code, 0);
+    assert_eq!(cached_only.report.tests_cached, 1);
+    assert_eq!(cached_only.report.workers_requested, 0);
 
     // 5. One-way monotonicity: seeding under `--tier strict --cache` must NEVER satisfy
     //    `--tier transitive --cache` or `--tier full --cache`.
