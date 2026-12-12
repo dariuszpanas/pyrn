@@ -374,12 +374,19 @@ tracing.
     again, an unobserved thread, or a changed monitoring callback retains the reflection
     taint. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
 
-    The reviewed CPython 3.12 path also verifies an exact `functools.partial` with one
-    bound immutable positional argument and resolved annotations. The trace records the
-    underlying function's source dependency. During collection, the same check can
-    use observed Trio waits. The partial must keep the same binding through signature
-    return. Garbage collection during the check or custom signal handlers keep the
-    call reflective.
+    On the reviewed CPython 3.12 build, a dependency such as `method = service.read`
+    can also qualify when a framework calls `inspect.signature(method, eval_str=True)`.
+    Verify checks the underlying Python function without looking up the method a second
+    time on the instance. It also handles bound class methods and an exact
+    `functools.partial` that supplies one immutable positional argument to a function
+    or bound method. Annotations must already be resolved, even on the receiver and
+    any argument omitted from the returned signature.
+
+    The trace retains the underlying function's source. Verify checks a method's binding
+    through signature return in a single-threaded worker or during collection with
+    observed Trio waits. A changed helper, garbage collection during the method check,
+    or a custom signal handler keeps the call reflective.
+
     Signatures with a custom tuple subclass for positional defaults or a `dict` subclass
     for the function's `__dict__` retain the reflection taint. The worker avoids calling
     a custom `items()` method while checking for signature overrides.

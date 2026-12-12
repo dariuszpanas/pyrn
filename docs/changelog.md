@@ -174,6 +174,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   and dataclass field reads on CPython 3.12. Use resolved signature reads when stock pytest-timeout
   or reviewed Trio threads stay in their observed native waits. Verify exact positional partials
   with resolved annotations in a single-threaded worker or during collection with observed Trio waits.
+  Verify also checks bound Python methods and class methods, including partials that supply one
+  positional argument. It tracks the method source and checks annotations even on parameters
+  omitted from the resulting signature.
   Positional default tuples that can invoke custom callbacks retain the reflection taint.
   Signature checks also skip cache reuse for custom function dictionaries without
   invoking their `items()` methods.

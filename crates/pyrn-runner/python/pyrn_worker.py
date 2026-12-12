@@ -4184,8 +4184,8 @@ def _resolved_signature_guard() -> Any:
         # native lookup only when __class__ has its ordinary data descriptor.
         return native_class_lookup(cls)
 
-    def positional_partial_guard() -> Any:
-        """Verify CPython's additional branch for one bound positional argument."""
+    def bound_argument_guard() -> Any:
+        """Verify the signature helpers that remove a bound positional parameter."""
         import itertools
 
         if any(type(module) is not ModuleType for module in (itertools, enum, types)):
@@ -4254,6 +4254,13 @@ def _resolved_signature_guard() -> Any:
         bound_members = native_members(bound_type, ("arguments", "_signature"))
         bound_members["__init__"] = native_class_dict.__get__(bound_type)["__init__"]
         helper_bindings = {name: module_dict[name] for name in module_helpers}
+        bound_method = module_dict.get("_signature_bound_method")
+        bound_method_code = None
+        if (
+            type(bound_method) is FunctionType
+            and dump_code(bound_method.__code__, 2) == dump_code(module_codes["_signature_bound_method"], 2)
+        ):
+            bound_method_code = bound_method.__code__
         helper_specs = [
             (fn, module_codes[name], ((),) if name == "_signature_get_partial" else None, None)
             for name, fn in helper_bindings.items()
@@ -4333,29 +4340,64 @@ def _resolved_signature_guard() -> Any:
                     return False
             return True
 
-        def unwrap_partial(target, still_parked):
+        def unwrap_bound(target, still_parked, checkpoint):
             if (
-                type(target) is not partial or (still_parked is None and thread_count())
+                (still_parked is None and thread_count())
                 or any(type(module) is not ModuleType for module in (itertools, enum, types, inspect))
             ):
                 return None
-            fn, args, keywords = target.func, target.args, target.keywords
-            namespace = target.__dict__
+            is_partial = type(target) is partial
+            if is_partial:
+                wrapped, args, keywords = target.func, target.args, target.keywords
+                namespace = target.__dict__
+                if (
+                    type(namespace) is not dict or namespace
+                    or type(args) is not tuple or len(args) != 1
+                    or not any(type(args[0]) is primitive for primitive in primitive_types)
+                    or type(keywords) is not dict or keywords
+                ):
+                    return None
+            else:
+                wrapped = target
+            is_method = type(wrapped) is MethodType
+            if is_method:
+                # CPython recurses on the underlying callable, then drops the
+                # receiver with Signature.replace. Never look up the method
+                # again on the receiver or resolve an application descriptor.
+                if (
+                    checkpoint is None or bound_method_code is None
+                    or lookup(module_dict, "_signature_bound_method") is not bound_method
+                    or bound_method.__code__ is not bound_method_code
+                    or bound_method.__globals__ is not module_dict
+                    or bound_method.__builtins__ is not builtin_dict
+                    or not matches_defaults(bound_method, None, None)
+                ):
+                    return None
+                fn = wrapped.__func__
+            else:
+                fn = wrapped
+
+            def same_binding():
+                return (not is_method or wrapped.__func__ is fn) and (
+                    not is_partial or (
+                        target.func is wrapped and target.args is args
+                        and target.keywords is keywords and not keywords
+                        and target.__dict__ is namespace and not namespace
+                    )
+                )
+
             if (
-                type(namespace) is not dict or namespace
-                or type(fn) is not FunctionType
+                type(fn) is not FunctionType
                 or type(fn.__dict__) is not dict
                 or (fn.__defaults__ is not None and type(fn.__defaults__) is not tuple)
-                or type(args) is not tuple or len(args) != 1
-                or not any(type(args[0]) is primitive for primitive in primitive_types)
-                or type(keywords) is not dict or keywords
             ):
                 return None
             code = fn.__code__
             annotations = fn.__annotations__
             int_enum_bases = native_bases.__get__(int_enum)
+            required_args = 2 if is_method and is_partial else 1
             if (
-                not code.co_argcount or code.co_kwonlyargcount
+                code.co_argcount < required_args or code.co_kwonlyargcount
                 or code.co_flags & (4 | 8)  # CO_VARARGS | CO_VARKEYWORDS
                 or any(
                     type(name) is not str or not name.isidentifier() or iskeyword(name)
@@ -4388,13 +4430,13 @@ def _resolved_signature_guard() -> Any:
                 )
             ):
                 return None
-            return fn, args, keywords, namespace
+            return fn, same_binding
 
-        return unwrap_partial
+        return unwrap_bound
 
-    check_partial = None
+    check_bound = None
     with contextlib.suppress(AttributeError, KeyError, StopIteration, TypeError, ValueError):
-        check_partial = positional_partial_guard()
+        check_bound = bound_argument_guard()
 
     def operand(frame: Any, line: int) -> Any:
         code = frame.f_code
@@ -4454,13 +4496,13 @@ def _resolved_signature_guard() -> Any:
     if timeout_guard is not None:
         with contextlib.suppress(Exception):
             trio_guard = _signature_trio_guard(sha256, dump_code)
-    partial_checkpoint = None
+    binding_checkpoint = None
     if (
-        trio_guard is not None and check_partial is not None
+        timeout_guard is not None and check_bound is not None
         and type(partial) is type and partial.__flags__ & (1 << 8)
     ):
         with contextlib.suppress(Exception):
-            partial_checkpoint = _native_reentry_guard()
+            binding_checkpoint = _native_reentry_guard()
 
     def check(
         frame: Any, line: int, tool_ids: tuple[int | None, int | None], active_item: Any,
@@ -4476,15 +4518,18 @@ def _resolved_signature_guard() -> Any:
             # Inspect evaluates the truth, length and indexed values of these defaults.
             if positional_defaults is not None and type(positional_defaults) is not type(()):
                 return None
-        elif check_partial is None or type(target) is not partial:
+        elif check_bound is None or (type(target) is not partial and type(target) is not MethodType):
             return None
         still_parked = unchanged = None
-        if thread_count():
+        threaded = thread_count()
+        if type(target) is MethodType or (
+            type(target) is partial and (threaded or type(target.func) is MethodType)
+        ):
+            unchanged = binding_checkpoint() if binding_checkpoint is not None else None
+            if unchanged is None:
+                return None
+        if threaded:
             if collecting and trio_guard is not None:
-                if not target_is_function:
-                    unchanged = partial_checkpoint() if partial_checkpoint is not None else None
-                    if unchanged is None:
-                        return None
                 still_parked = trio_guard[1]()
             elif target_is_function and active_item is not None and timeout_guard is not None:
                 ticket = timeout_guard[0](active_item)
@@ -4499,10 +4544,10 @@ def _resolved_signature_guard() -> Any:
                 or any(get_tool(index) is not None for index in range(6) if index not in tool_ids)
             ):
                 return None
-            checked = check_partial(target, still_parked)
+            checked = check_bound(target, still_parked, unchanged)
             if checked is None or (still_parked is None and thread_count()):
                 return None
-            fn, args, keywords, namespace = checked
+            fn, same_binding = checked
         # matching() iterates .items(). A function can replace its attribute
         # dictionary with a subclass whose method signature inspection never calls.
         attributes = fn.__dict__
@@ -4575,21 +4620,18 @@ def _resolved_signature_guard() -> Any:
             return None
         target_code = fn.__code__
         if unchanged is not None:
-            def same_binding() -> bool:
-                return (
-                    target.func is fn and fn.__code__ is target_code and target.args is args
-                    and target.keywords is keywords and not keywords
-                    and target.__dict__ is namespace and not namespace
-                )
+            def binding_intact() -> bool:
+                quiet = not thread_count() if still_parked is None else still_parked()
+                return quiet and fn.__code__ is target_code and same_binding() and unchanged()
 
-            if not still_parked() or operand(frame, line) is not target or not same_binding() or not unchanged():
+            if operand(frame, line) is not target or not binding_intact():
                 return None
 
             def confirmed(signature_frame: Any, result: Any) -> bool:
                 local = signature_frame.f_locals
                 return (
                     type(result) is signature_type and type(local) is dict and lookup(local, "obj") is target
-                    and same_binding() and still_parked() and unchanged()
+                    and binding_intact()
                 )
 
             return target_code, confirmed
@@ -5252,7 +5294,7 @@ class _WorkerTracer:
         self._signature_return_proof: tuple[CodeType, Any, Any] | None = None
         self._signature_trio_guard: Any = None
         self._signature_return_armed = False
-        self._pending_signature: tuple[Any, Any, str, str] | None = None
+        self._pending_signature: tuple[Any, Any, str, str, int] | None = None
         self._guarded_signatures: dict[tuple[int, int], tuple[str, str]] = {}
         self._loaded_module_guard: Any = None
         self._loaded_module_lines: dict[int, tuple[int, int, int]] = {}
@@ -5855,7 +5897,7 @@ class _WorkerTracer:
         self._taint_unfinished_signature()
         if not self._arm_signature_return():
             return False
-        self._pending_signature = (frame, confirmed, rel, sym_key)
+        self._pending_signature = (frame, confirmed, rel, sym_key, _SIGNATURE_MONITOR_EPOCH)
         return True
 
     def _on_signature_return(self, code: CodeType, _offset: int, result: Any) -> None:
@@ -5863,13 +5905,13 @@ class _WorkerTracer:
         proof = self._signature_return_proof
         if pending is None or proof is None or proof[0] is not code:
             return
-        caller, confirmed, _, _ = pending
+        caller, confirmed, _, _, epoch = pending
         _, get_frame, _ = proof
         try:
             frame = get_frame(1)
             if frame.f_code is not code or frame.f_back is not caller:
                 return
-            if confirmed(frame, result):
+            if epoch == _SIGNATURE_MONITOR_EPOCH and confirmed(frame, result) and epoch == _SIGNATURE_MONITOR_EPOCH:
                 self._pending_signature = None
                 return
         except Exception:
