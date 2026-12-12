@@ -418,6 +418,14 @@ tracing.
     evaluator with its original defaults. A forward reference in the same loop still
     requires execution. [Issue #312](https://github.com/dariuszpanas/pyrn/issues/312)
 
+    Some compatibility modules assign `get_type_hints` to another name on older
+    Python versions and define a wrapper under that name on newer versions. A
+    single-threaded CPython 3.12 worker can verify a simple `sys.version_info`
+    branch by observing the definition and checking the bound function when the
+    module finishes importing. All cases must have matching evidence for the
+    current source. Executing the assignment, calling the wrapper, reloading
+    the module or losing coverage keeps the affected test out of the cache.
+
     The resolved class can use a metaclass with native lookup and the standard
     `__class__` descriptor. Custom lookup keeps the reflection taint.
     [Issue #302](https://github.com/dariuszpanas/pyrn/issues/302)

@@ -16,8 +16,8 @@ use crate::dynamic::{AggregatedDynamicDeps, DynamicTraceIndex, base_nodeid};
 use crate::parser::{
     ChangedSymbols, DB_FIXTURES, DYN_MASK_AUDITED_IO, DYN_MASK_CONTENT_IO, DYN_MASK_EXEC,
     DYN_MASK_EXISTENCE_IO, DYN_MASK_IMPORT, DYN_MASK_PARSE_FALLBACK, GuardedReflectiveReexport,
-    ParsedPyFile, SymbolKind, TYPE_REGISTRY_TAINT_PREFIX, TestNode, TypeRegistryKind,
-    can_contain_registry, is_reflect_taint_reason, parse_python_file,
+    ParsedPyFile, SymbolKind, TYPE_EXPORT_TAINT_PREFIX, TYPE_REGISTRY_TAINT_PREFIX, TestNode,
+    TypeRegistryKind, can_contain_registry, is_reflect_taint_reason, parse_python_file,
     parse_python_file_with_registry_scan,
 };
 use crate::receipt::ConfidenceTier;
@@ -1130,11 +1130,35 @@ fn dataclass_field_witness(file: &str, qualname: &str, lines: &BTreeSet<u32>) ->
     witness
 }
 
-fn verified_type_registry_reason(
+fn type_export_witness(file: &ParsedPyFile, binding: &str) -> String {
+    format!(
+        "\0type-export:{}\0{binding}\0{}",
+        file.rel_path, file.raw_hash
+    )
+}
+
+fn verified_module_binding(
     file: &ParsedPyFile,
     reason: &str,
     trace: &AggregatedDynamicDeps,
 ) -> bool {
+    if let Some(binding) = reason.strip_prefix(TYPE_EXPORT_TAINT_PREFIX) {
+        // A version comparison alone says nothing about the live module.
+        // Every case must have observed the function branch on these bytes.
+        // Invoking that wrapper still requires ordinary reflective execution.
+        return trace.verified_symbols
+            && trace.verified_reflect_lines
+            && file.guarded_type_exports.contains_key(binding)
+            && trace
+                .verified_reexport_bindings
+                .contains(&type_export_witness(file, binding))
+            && trace
+                .executed_symbols
+                .contains(&format!("{}::<module>", file.rel_path))
+            && !trace
+                .executed_symbols
+                .contains(&format!("{}::{binding}", file.rel_path));
+    }
     reason
         .strip_prefix(TYPE_REGISTRY_TAINT_PREFIX)
         .and_then(|binding| file.passive_type_registries.get(binding))
@@ -4309,7 +4333,7 @@ impl DependencyGraph {
                             }
                             if has_verified_reflect_lines
                                 && !deferred_teardown
-                                && self_py.is_some_and(|p| verified_type_registry_reason(p, r, d))
+                                && self_py.is_some_and(|p| verified_module_binding(p, r, d))
                             {
                                 return false;
                             }
@@ -5100,7 +5124,10 @@ impl DependencyGraph {
                     exec_reflect_reasons.extend(
                         test.taint_reasons
                             .iter()
-                            .filter(|reason| reason.starts_with(TYPE_REGISTRY_TAINT_PREFIX))
+                            .filter(|reason| {
+                                reason.starts_with(TYPE_REGISTRY_TAINT_PREFIX)
+                                    || reason.starts_with(TYPE_EXPORT_TAINT_PREFIX)
+                            })
                             .cloned(),
                     );
                 }
@@ -5138,7 +5165,7 @@ impl DependencyGraph {
                                 if is_reflect_taint_reason(r)
                                     && !(has_verified_reflect_lines
                                         && !deferred_teardown
-                                        && verified_type_registry_reason(p, r, d))
+                                        && verified_module_binding(p, r, d))
                                 {
                                     out.push(r.clone());
                                 }
@@ -5592,6 +5619,15 @@ impl DependencyGraph {
                 out.insert(
                     format!("\0reexport:{}", reexport.witness(rel, line)),
                     vec![(line, line)],
+                );
+            }
+            for (binding, site) in &py.guarded_type_exports {
+                out.insert(
+                    type_export_witness(py, binding),
+                    vec![
+                        (site.alias_line, site.alias_line),
+                        (site.definition_line, site.definition_line),
+                    ],
                 );
             }
             if let Some(module) = self.path_to_module.get(rel) {

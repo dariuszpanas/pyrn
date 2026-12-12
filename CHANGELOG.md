@@ -184,6 +184,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   A three-argument call to an imported `typing._eval_type` can reuse results for an
   already resolved class. Verify checks the imported name and the module binding on
   every call. [Pydantic annotation evaluation](https://github.com/dariuszpanas/pyrn/issues/312)
+  When a version check defines a wrapper for `typing.get_type_hints`, Verify can
+  preserve unrelated results after confirming the binding at module return.
+  Calling the wrapper or assigning the evaluator directly still requires execution.
   Checked signatures, type evaluation calls, and boot-time dataclass field reads retain
   the taint when the worker observes a registered garbage collection callback. The
   reflection policy starts a fresh runtime cache partition so earlier passes are verified again.

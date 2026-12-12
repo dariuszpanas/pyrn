@@ -691,6 +691,85 @@ fn metadata_root_absence_requires_live_proof_and_keeps_broad_and_direct_dependen
 }
 
 #[test]
+fn type_export_needs_the_current_definition_in_every_case() {
+    let source = r#"import sys
+from typing import get_type_hints
+if sys.version_info < (3, 9):
+    get_all_type_hints = get_type_hints
+else:
+    def get_all_type_hints(obj):
+        return get_type_hints(obj)
+def resolved():
+    return int
+"#;
+    let mut tree = InMemoryTree::default();
+    tree.insert("annotations.py", source.as_bytes().to_vec());
+    tree.insert(
+        "test_values.py",
+        b"from annotations import resolved\n\ndef test_value(): assert resolved() is int\n"
+            .to_vec(),
+    );
+    let spec =
+        DependencyGraph::build(&tree, None, GraphConfig::default()).collect_reflect_symbol_lines();
+    let (witness, lines) = spec
+        .iter()
+        .find(|(k, _)| k.starts_with("\0type-export:annotations.py\0get_all_type_hints\0"))
+        .expect("guarded assignment");
+    assert_eq!(lines, &[(4, 4), (6, 6)]);
+    let clean = DynamicTestTrace {
+        nodeid: "test_values.py::test_value".to_owned(),
+        file_path: "test_values.py".to_owned(),
+        outcome: "passed".to_owned(),
+        executed_py_files: vec!["annotations.py".to_owned(), "test_values.py".to_owned()],
+        executed_symbols: vec![
+            "annotations.py::<module>".to_owned(),
+            "annotations.py::resolved".to_owned(),
+            "test_values.py::test_value".to_owned(),
+        ],
+        verified_reexport_bindings: BTreeSet::from([witness.clone()]),
+        ..DynamicTestTrace::default()
+    };
+    let tainted = |tree: &InMemoryTree, records: Vec<DynamicTestTrace>, backend: &str| {
+        let index = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            &records,
+            0.0,
+            "3.12".to_owned(),
+            backend.to_owned(),
+        ));
+        let graph = DependencyGraph::build(tree, Some(&index), GraphConfig::default());
+        let records =
+            graph.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+        assert_eq!(records.len(), 1);
+        records[0].safety.is_tainted()
+    };
+    let backend = "sys.monitoring+audit+environ+symbols+reflect_lines";
+    assert!(!tainted(&tree, vec![clean.clone()], backend));
+    assert!(tainted(
+        &tree,
+        vec![clean.clone()],
+        "sys.monitoring+audit+environ+symbols"
+    ));
+    let mut absent = clean.clone();
+    absent.verified_reexport_bindings.clear();
+    assert!(tainted(&tree, vec![absent.clone()], backend));
+    absent.nodeid.push_str("[unobserved]");
+    assert!(tainted(&tree, vec![clean.clone(), absent], backend));
+    let mut called = clean.clone();
+    called
+        .executed_symbols
+        .push("annotations.py::get_all_type_hints".to_owned());
+    assert!(tainted(&tree, vec![called], backend));
+    let mut incomplete = clean.clone();
+    incomplete.executed_symbols.remove(0);
+    assert!(tainted(&tree, vec![incomplete], backend));
+    tree.insert(
+        "annotations.py",
+        format!("# New line locations\n{source}").into_bytes(),
+    );
+    assert!(tainted(&tree, vec![clean], backend));
+}
+
+#[test]
 fn type_registry_plans_require_confined_source_uses() {
     let mut tree = InMemoryTree::default();
     tree.insert("package/__init__.py", Vec::new());
