@@ -84,7 +84,9 @@ collection, worker count, and result reuse. [Check pytest plugin compatibility](
 
 For FastAPI and Typer projects, distinguish a [broad impact plan](https://dariuszpanas.github.io/pyrn/tia.html#when-a-shared-import-selects-most-of-the-suite)
 from [tests sharing one worker](https://dariuszpanas.github.io/pyrn/execution-engine.html#application-imports-in-package-conftests).
-The guides mark features that require an Unreleased build. Review the
+With the Unreleased build, Verify can [reuse tests that inspect bound Python methods](https://dariuszpanas.github.io/pyrn/caching.html)
+when CPython 3.12 reads resolved annotations. An edit to the method source invalidates those results.
+Review the
 [trace export guidance](https://dariuszpanas.github.io/pyrn/tia.html#sharing-traces)
 before sharing a run report.
 

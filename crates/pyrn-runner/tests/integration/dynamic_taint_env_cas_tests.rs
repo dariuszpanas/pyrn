@@ -9702,6 +9702,222 @@ def test_injected_destructor(monkeypatch):
 }
 
 #[tokio::test]
+async fn bound_method_signature_invalidates_an_edited_annotation() {
+    let Some(python) = reviewed_signature_python(false) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    write_text(
+        &repo.join("pytest.ini"),
+        "[pytest]\npythonpath = .\ntestpaths = tests\n",
+    );
+    let dependency = repo.join("annotation_dependency.py");
+    write_text(&dependency, "VALUE_TYPE = int\n");
+    write_text(
+        &repo.join("routes.py"),
+        r#"import gc
+import inspect
+from functools import partial
+from annotation_dependency import VALUE_TYPE
+
+class Handler:
+    def read(self, value: VALUE_TYPE) -> VALUE_TYPE:
+        return value
+
+    @classmethod
+    def create(cls, value: VALUE_TYPE):
+        return cls()
+
+def describe(target):
+    return inspect.signature(target, eval_str=True)
+
+gc.collect()
+READ = describe(Handler().read)
+CREATE = describe(Handler.create)
+BOUND = describe(partial(Handler().read, 7))
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_routes.py"),
+        r#"from routes import READ, CREATE, BOUND
+
+def test_method():
+    assert list(READ.parameters) == ["value"]
+    assert READ.parameters["value"].annotation is int
+
+def test_classmethod():
+    assert list(CREATE.parameters) == ["value"]
+    assert CREATE.parameters["value"].annotation is int
+
+def test_partial_method():
+    assert not BOUND.parameters
+    assert BOUND.return_annotation is int
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    );
+    write_text(
+        &repo.join("tests/test_fallback.py"),
+        r#"import inspect
+from functools import partial
+from types import MethodType
+
+calls = []
+
+def evaluate():
+    calls.append("evaluate")
+    return int
+
+class Handler:
+    def read(self, value: int):
+        return value
+
+    def annotated(self: "evaluate()", value: int):
+        return value
+
+    def missing_receiver():
+        pass
+
+def test_invalid_method():
+    target = Handler().missing_receiver
+    try:
+        observed = inspect.signature(target, eval_str=True)
+    except ValueError:
+        return
+    raise AssertionError(observed)
+
+def test_dropped_receiver():
+    calls.clear()
+    target = Handler().annotated
+    observed = inspect.signature(target, eval_str=True)
+    assert list(observed.parameters) == ["value"]
+    assert calls == ["evaluate"]
+
+def test_replaced_helper(monkeypatch):
+    original = inspect._signature_bound_method
+    seen = []
+    def patched(signature):
+        seen.append(signature)
+        return original(signature)
+    monkeypatch.setattr(inspect, "_signature_bound_method", patched)
+    target = partial(Handler().read, 7)
+    observed = inspect.signature(target, eval_str=True)
+    assert not observed.parameters
+    assert len(seen) == 1
+
+def test_wrapped():
+    def wrapper(self, value):
+        pass
+    wrapper.__wrapped__ = Handler.read
+    target = MethodType(wrapper, Handler())
+    observed = inspect.signature(target, eval_str=True)
+    assert observed.parameters["value"].annotation is int
+
+def test_nonfunction():
+    synthetic = inspect.Signature([
+        inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for name in ("receiver", "value")
+    ])
+    class Callback:
+        def __call__(self, receiver, value):
+            pass
+
+        @property
+        def __signature__(self):
+            calls.append("signature")
+            return synthetic
+
+    calls.clear()
+    target = MethodType(Callback(), Handler())
+    observed = inspect.signature(target, eval_str=True)
+    assert list(observed.parameters) == ["value"]
+    assert calls == ["signature"]
+"#,
+    );
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("collect bound signatures");
+    assert_eq!(cold.report.passed, 9, "{:?}", cold.report.results);
+    let warm = run().await.expect("reuse resolved bound signatures");
+    assert_eq!(warm.report.tests_cached, 4, "{:?}", warm.report.results);
+    let outcomes = |report: &pyrn_runner::protocol::RunReport| {
+        report
+            .results
+            .iter()
+            .map(|row| (row.nodeid.clone(), row.outcome))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let cached = outcomes(&warm.report);
+    let independent = "tests/test_independent.py::test_independent";
+    let readers = [
+        "tests/test_routes.py::test_method",
+        "tests/test_routes.py::test_classmethod",
+        "tests/test_routes.py::test_partial_method",
+    ];
+    for reader in readers {
+        assert!(
+            cold.report.traces.iter().any(|trace| {
+                trace.nodeid == reader && trace.read_assets.iter().any(|path| path == "routes.py")
+            }),
+            "missing signature source for {reader}: {:?}",
+            cold.report.traces
+        );
+    }
+    for reader in readers.into_iter().chain([independent]) {
+        assert_eq!(cached[reader], TestOutcome::Cached, "{reader}");
+    }
+    for name in [
+        "test_invalid_method",
+        "test_dropped_receiver",
+        "test_replaced_helper",
+        "test_wrapped",
+        "test_nonfunction",
+    ] {
+        let nodeid = format!("tests/test_fallback.py::{name}");
+        let reason = format!("dynamic:reflect_line:{nodeid}");
+        assert_eq!(cached[&nodeid], TestOutcome::Passed, "{nodeid}");
+        for report in [&cold.report, &warm.report] {
+            assert!(
+                report
+                    .traces
+                    .iter()
+                    .any(|t| t.nodeid == nodeid && t.taint_reasons.contains(&reason)),
+                "missing {reason}: {:?}",
+                report.traces
+            );
+        }
+    }
+    write_text(&dependency, "VALUE_TYPE = bytes\n");
+    let edited = run().await.expect("change only the imported annotation");
+    let after = outcomes(&edited.report);
+    for reader in readers {
+        assert_eq!(after[reader], TestOutcome::Failed, "{reader}");
+    }
+    assert_eq!(after[independent], TestOutcome::Cached);
+}
+
+#[tokio::test]
 async fn reflective_cache_guards_fall_back_with_gc_callbacks() {
     let Some(python) = reviewed_signature_python(false) else {
         return;

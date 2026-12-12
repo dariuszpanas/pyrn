@@ -231,7 +231,7 @@ jobs:
         shell: bash
         run: cargo test --workspace --locked
 
-      - name: Verify Windows signature cache behavior with parked threads
+      - name: Verify Windows signature cache behavior for bound methods and parked threads
         if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -240,6 +240,8 @@ jobs:
           PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
             PYRN_REQUIRE_PYTEST_TIMEOUT_TESTS=1 \
             cargo test -p pyrn-runner --test integration parked_pytest_timeout_preserves_signature_dependency_invalidation --locked
+          PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
+            cargo test -p pyrn-runner --test integration bound_method_signature_invalidates_an_edited_annotation --locked
           PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
             PYRN_REQUIRE_TRIO_SIGNATURE_TESTS=1 \
             cargo test -p pyrn-runner --test integration trio_signature --locked
