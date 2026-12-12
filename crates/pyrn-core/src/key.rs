@@ -243,6 +243,9 @@ impl DependencyGraph {
                         .unwrap_or(true);
 
                 let mut missing_dep: Option<String> = None;
+                let scoped_assets = symbol_aware
+                    .then(|| self.case_asset_exclusions.get(tf))
+                    .flatten();
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(b"pyrn.closure.v1\0");
 
@@ -273,6 +276,12 @@ impl DependencyGraph {
                         let dep = &self.node_names[i];
                         hasher.update(dep.as_bytes());
                         hasher.update(b"=");
+                        if scoped_assets.is_some_and(|assets| assets.contains_key(dep)) {
+                            // Bind these bytes per case below. The path remains part of
+                            // the shared digest, including when it is added or removed.
+                            hasher.update(b"case-asset\n");
+                            continue;
+                        }
                         if uses_raw || indexed.raw_source_flags[i] {
                             match meta.raw_hash.as_deref() {
                                 Some(d) => {
@@ -383,7 +392,7 @@ impl DependencyGraph {
                     reasons: vec!["runtime:unverified_metadata_root_absence".to_owned()],
                 };
             }
-            let (closure_len, uses_raw, use_sym, closure_digest, missing_dep) = closures
+            let (mut closure_len, uses_raw, use_sym, closure_digest, missing_dep) = closures
                 .get(t.file_path.as_str())
                 .map(|(c, r, s, d, m)| (*c, *r, *s, d.as_str(), m.as_deref()))
                 .unwrap_or((0, true, false, "EMPTY", None));
@@ -415,6 +424,20 @@ impl DependencyGraph {
             key_hasher.update(b"\0");
             key_hasher.update(closure_digest.as_bytes());
             key_hasher.update(b"\0");
+            if symbol_aware && let Some(assets) = self.case_asset_exclusions.get(&t.file_path) {
+                key_hasher.update(b"pyrn.case-assets.v1\0");
+                for (asset, excluded) in assets {
+                    key_hasher.update(&(asset.len() as u64).to_le_bytes());
+                    key_hasher.update(asset.as_bytes());
+                    if excluded.contains(&idx) {
+                        key_hasher.update(b"\0");
+                        closure_len -= 1;
+                    } else {
+                        key_hasher.update(b"\x01");
+                        key_hasher.update(self.raw_hashes[asset].as_bytes());
+                    }
+                }
+            }
             if metadata_root_verified {
                 key_hasher.update(b"pyrn.metadata-root-absence.v1\0");
             }
