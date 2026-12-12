@@ -58,13 +58,6 @@ impl TimingHistory {
         {
             return hints;
         }
-        let eager_reflection = |path: &str| {
-            graph.py_files.get(path).is_some_and(|p| {
-                p.symbol_reflect_lines
-                    .keys()
-                    .any(|name| p.eager_taint_referenced_names.contains(name))
-            })
-        };
         for file in untimed {
             let path = &file.rel_path;
             let Some(parsed) = graph.py_files.get(path) else {
@@ -72,14 +65,17 @@ impl TimingHistory {
             };
             // Limit propagation to direct, module-level imports. A transitive
             // walk through a framework initializer would flag nearly every file.
-            let calls_helper = graph.forward_deps.get(path).is_some_and(|deps| {
+            let imports_candidate = graph.forward_deps.get(path).is_some_and(|deps| {
                 deps.iter().any(|(target, edge)| {
                     edge.caller_symbols.is_none()
                         && edge.kinds.contains(&EdgeKind::StaticImport)
-                        && eager_reflection(target)
+                        && graph
+                            .py_files
+                            .get(target)
+                            .is_some_and(|p| p.collection_reflection_hint)
                 })
             });
-            if calls_helper || eager_reflection(path) || parsed.decorated_parameter_call {
+            if imports_candidate || parsed.collection_reflection_hint {
                 hints.insert(path.clone());
             }
         }
@@ -3238,6 +3234,14 @@ mod tests {
             ),
             ("test_plain.py", "def test_plain(): pass\n"),
             (
+                "test_registry.py",
+                "import typing\ndef evaluate(x):\n    return typing._eval_type(x, globals(), {})\nREGISTRY = [evaluate]\ndef test_name(): assert REGISTRY\n",
+            ),
+            (
+                "test_annotated_lookup.py",
+                "import typing\ndef evaluate(x):\n    return typing._eval_type(x, globals(), {})\nVALUE: type = evaluate(typing.ForwardRef('int'))\n",
+            ),
+            (
                 "test_class.py",
                 "class Model(Base): pass\ndef test_model(): pass\n",
             ),
@@ -3284,6 +3288,7 @@ mod tests {
             history.collection_reflection_hints(&files, Some(&graph)),
             BTreeSet::from([
                 "test_import.py".to_owned(),
+                "test_annotated_lookup.py".to_owned(),
                 "test_handler.py".to_owned(),
                 "test_annotation.py".to_owned()
             ])
