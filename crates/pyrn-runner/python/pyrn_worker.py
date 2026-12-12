@@ -3163,6 +3163,14 @@ class _RunModuleCall:
         if scan.get_instructions.__code__ is not scan.instructions_code:
             raise ValueError
         ops = [op for op in scan.get_instructions(frame.f_code) if op.positions.lineno == line]
+        # CPython assigns the implicit return to the final expression's
+        # exact span. A separate return on the same line has its own span.
+        if (
+            len(ops) >= 2 and ops[-1].opname == "RETURN_CONST" and ops[-1].argval is None
+            and ops[-2].opname == "POP_TOP" and ops[-2].positions.col_offset is not None
+            and ops[-1].positions == ops[-2].positions
+        ):
+            ops.pop()
         if (
             ops[0].offset != frame.f_lasti or ops[0].opname != "LOAD_GLOBAL" or ops[0].argval != "runpy"
             or ops[1].opname != "LOAD_ATTR" or ops[1].argval != "run_module"

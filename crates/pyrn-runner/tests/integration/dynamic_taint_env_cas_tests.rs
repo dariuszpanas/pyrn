@@ -7003,6 +7003,12 @@ def test_scanned():
     runpy.run_module("demos.scanned.entry", run_name="__main__")
     assert "entry.py" in os.listdir("demos/scanned")
 
+def test_terminal():
+    runpy.run_module("demos.extra", run_name="__main__")
+
+def test_explicit_return():
+    runpy.run_module("demos.extra", run_name="__main__"); return None
+
 def test_added_path(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(tmp_path / "overrides"))
     runpy.run_module("demos.extra", run_name="__main__")
@@ -7035,10 +7041,16 @@ def test_changed():
         .await
         .unwrap()
         .report;
-    assert_eq!(cold.passed, 6, "{:?}", cold.results);
-    assert_eq!(cold.traces.len(), 6);
+    assert_eq!(cold.passed, 8, "{:?}", cold.results);
+    assert_eq!(cold.traces.len(), 8);
     for trace in &cold.traces {
-        if trace.nodeid.ends_with("::test_scanned") {
+        if trace.nodeid.ends_with("::test_terminal") {
+            assert_eq!(
+                trace.verified_run_module.as_deref(),
+                Some("demos/extra.py"),
+                "{trace:?}"
+            );
+        } else if trace.nodeid.ends_with("::test_scanned") {
             assert_eq!(
                 trace.verified_run_module.as_deref(),
                 Some("demos/scanned/entry.py"),
@@ -7053,7 +7065,9 @@ def test_changed():
                 "demos/guarded.py"
             } else if trace.nodeid.ends_with("::test_package_path") {
                 "demos/scanned/path.py"
-            } else if trace.nodeid.ends_with("::test_added_path") {
+            } else if trace.nodeid.ends_with("::test_added_path")
+                || trace.nodeid.ends_with("::test_explicit_return")
+            {
                 "demos/extra.py"
             } else {
                 "demos/wrapped.py"
