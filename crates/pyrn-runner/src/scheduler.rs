@@ -1156,10 +1156,9 @@ impl AffinityWorkQueue {
         (queue, total_hermetic, total_sqlite)
     }
 
-    /// A fresh interpreter per case can dominate the static test-count estimate.
-    /// Give the longest estimated eligible file one place in the first wave.
-    /// Keep the other starts in order so they can still collect independently.
-    pub(crate) fn prefer_cold_subprocess_helpers(
+    /// Before timings exist, protect a fresh start for an independent helper
+    /// and an early start for a file that repeatedly launches subprocesses.
+    pub(crate) fn prefer_cold_starts(
         &mut self,
         graph: &DependencyGraph,
         history: &TimingHistory,
@@ -1182,20 +1181,34 @@ impl AffinityWorkQueue {
         if priority_end >= workers {
             return;
         }
-        for i in priority_end..units.len() {
-            let unit = &units[i];
+        let eligible = |unit: &WorkUnit| {
             let [path] = unit.paths.as_slice() else {
-                continue;
+                return false;
             };
-            if unit.shard_total == 1
+            unit.shard_total == 1
                 && unit.explicit_nodeids.is_none()
                 && unit.exclude_nodeids.is_none()
                 && unit.speculative_custom_paths.is_empty()
                 && !self.package_fixture_files.contains(path)
                 && !self.worker_group_files.contains(path)
                 && !reflection_hints.contains(path)
-                && uses_repeated_subprocess_helper(graph, path)
-            {
+        };
+
+        // Collection evidence persists across units. Only the first dispatch
+        // is sure to precede other work, even if a peer is still starting up.
+        if priority_end == 0
+            && let Some(i) = units.iter().position(|unit| {
+                eligible(unit)
+                    && imports_private_leaf(graph, &unit.paths[0])
+                    && !uses_repeated_subprocess_helper(graph, &unit.paths[0])
+            })
+        {
+            units[..=i].rotate_right(1);
+        }
+
+        for i in priority_end..units.len() {
+            let unit = &units[i];
+            if eligible(unit) && uses_repeated_subprocess_helper(graph, &unit.paths[0]) {
                 // The queue is already in longest-first order within each
                 // priority. Leave an existing first-wave start untouched.
                 if i >= workers {
@@ -2035,6 +2048,37 @@ fn package_tree_sort_key(
     key
 }
 
+// A named import used by just this file can start before a worker has
+// gathered unrelated import evidence. This is a scheduling hint only.
+// Package initializers and runtime imports still contribute to every trace.
+fn imports_private_leaf(graph: &DependencyGraph, path: &str) -> bool {
+    let Some(deps) = graph.forward_deps.get(path) else {
+        return false;
+    };
+    let mut imports = deps.iter().filter(|(_, edge)| {
+        edge.kinds.contains(&EdgeKind::StaticImport) || edge.kinds.contains(&EdgeKind::LazyImport)
+    });
+    let Some((target, edge)) = imports.next() else {
+        return false;
+    };
+    imports.next().is_none()
+        && edge.caller_symbols.is_none()
+        && edge.kinds.contains(&EdgeKind::StaticImport)
+        && !edge.local_bindings.is_empty()
+        && graph
+            .py_files
+            .get(target)
+            .is_some_and(|module| !module.parse_fallback && !module.collection_reflection_hint)
+        && graph
+            .reverse_deps
+            .get(target)
+            .is_some_and(|users| users.len() == 1)
+        && graph
+            .forward_deps
+            .get(target)
+            .is_none_or(|deps| deps.is_empty())
+}
+
 // Count distinct top-level tests referencing the same named import (including
 // as a decorator). An unrelated subprocess call in the helper module isn't enough.
 fn uses_repeated_subprocess_helper(graph: &DependencyGraph, path: &str) -> bool {
@@ -2709,7 +2753,7 @@ fn compute_shard_count(
 }
 
 #[cfg(test)]
-mod subprocess_tests;
+mod cold_start_tests;
 
 #[cfg(test)]
 mod tests {

@@ -3588,6 +3588,201 @@ finally:
 }
 
 #[tokio::test]
+async fn verified_direct_params_require_pytest_function_scoped_values() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring'); from _pytest.python import DirectParamFixtureDef"])
+        .output()
+        .expect("check pytest direct parameter support")
+        .status
+        .success()
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    write_text(&repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n");
+    write_text(
+        &repo.join("tests/test_params.py"),
+        r#"import pytest
+
+@pytest.fixture(name="provided")
+def get_direct_param_fixture_func(request):
+    return request.param
+
+@pytest.mark.parametrize(("current_version", "bump"), [(1, 2), (2, 3)])
+def test_direct(current_version, bump):
+    assert current_version + 1 == bump
+
+@pytest.mark.parametrize("provided", [3], indirect=True)
+def test_indirect(provided):
+    assert provided == 3
+
+@pytest.mark.parametrize("shared", [4], scope="module")
+def test_shared(shared):
+    assert shared == 4
+"#,
+    );
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            fast_path: false,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("collect direct and indirect fixtures");
+    assert_eq!(cold.report.passed, 4, "{:?}", cold.report.results);
+    assert!(cold.report.trace_symbols_verified);
+    assert_eq!(cold.report.traces.len(), 4);
+    for trace in &cold.report.traces {
+        if trace.nodeid.contains("::test_direct[") {
+            assert_eq!(
+                trace.verified_direct_params,
+                std::collections::BTreeSet::from(["bump".to_owned(), "current_version".to_owned()]),
+                "{trace:?}"
+            );
+        } else {
+            assert!(trace.verified_direct_params.is_empty(), "{trace:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_leaf_import_keeps_cli_cached_across_shared_config_edit() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
+        .output()
+        .expect("check sys.monitoring")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    const CLI: &str = "tests/test_z_cli.py::test_version";
+    const FILES: usize = 4;
+    const PER_FILE: usize = 10;
+    const READERS: usize = FILES * PER_FILE;
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    write_text(
+        &repo.join("pytest.ini"),
+        "[pytest]\npythonpath = .\ntestpaths = tests\n",
+    );
+    let config = repo.join("data/mode.txt");
+    write_text(&config, "ready\n");
+    write_text(
+        &repo.join("settings.py"),
+        "with open('data/mode.txt', encoding='utf-8') as stream:\n    MODE = stream.read().strip()\n",
+    );
+    // Ten tests put each reader above the minimum cold estimate. Ordinary
+    // longest-first placement sends a reader to both workers before the CLI.
+    // Five whole files stay below the batching and sharding thresholds.
+    let mut reader = String::from("from settings import MODE\n");
+    for i in 0..PER_FILE {
+        reader.push_str(&format!(
+            "\ndef test_mode_{i}():\n    assert MODE == 'ready'\n"
+        ));
+    }
+    for i in 0..FILES {
+        write_text(&repo.join(format!("tests/test_reader_{i}.py")), &reader);
+    }
+    let helper = repo.join("cli_helper.py");
+    write_text(&helper, "def version():\n    return '1.0'\n");
+    write_text(
+        &repo.join("tests/test_z_cli.py"),
+        "from cli_helper import version\n\ndef test_version():\n    assert version() == '1.0'\n",
+    );
+
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(2),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("cold run without timings");
+    assert_eq!(cold.report.passed, READERS + 1, "{:?}", cold.report.results);
+    assert!(cold.report.trace_symbols_verified);
+    let schedule = cold.report.schedule_diagnostics.as_ref().expect("schedule");
+    assert_eq!(schedule.worker_budget, 2);
+    assert_eq!(schedule.scheduled_units, FILES + 1);
+    assert_eq!(schedule.largest_unit_files, 1);
+    assert_eq!(cold.cache_seeded, READERS + 1);
+    assert_eq!(cold.report.traces.len(), READERS + 1);
+    let warm = run().await.expect("warm run");
+    assert_eq!(
+        warm.report.tests_cached,
+        READERS + 1,
+        "{:?}",
+        warm.report.results
+    );
+
+    write_text(&config, "changed\n");
+    let changed = run().await.expect("edit shared import input");
+    assert_eq!(
+        changed.report.failed, READERS,
+        "{:?}",
+        changed.report.results
+    );
+    assert_eq!(changed.report.tests_cached, 1);
+    assert!(
+        changed
+            .report
+            .results
+            .iter()
+            .any(|row| { row.nodeid == CLI && row.outcome == TestOutcome::Cached })
+    );
+    for trace in &cold.report.traces {
+        assert_eq!(
+            trace.read_assets.iter().any(|path| path == "data/mode.txt"),
+            trace.nodeid != CLI,
+            "{trace:?}"
+        );
+    }
+
+    write_text(&helper, "def version():\n    return 'changed'\n");
+    let edited = run().await.expect("edit the CLI helper");
+    assert_eq!(edited.report.tests_cached, 0);
+    assert!(
+        edited
+            .report
+            .results
+            .iter()
+            .any(|row| { row.nodeid == CLI && row.outcome == TestOutcome::Failed })
+    );
+}
+
+#[tokio::test]
 async fn shared_import_asset_invalidates_cached_results_across_worker_units() {
     let Some(python) = test_python() else {
         return;

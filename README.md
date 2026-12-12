@@ -48,6 +48,11 @@ Before it has timings, parallel strict Verify with symbol tracing can also
 start a file earlier when several tests use the same subprocess helper.
 See [FastAPI telemetry on a cold run](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-telemetry-on-a-cold-run).
 
+In a project with both API and CLI tests, Verify can start an independent
+CLI file before the worker loads the API. It can also recognize when pytest
+supplies a direct parameter whose name matches an unrelated command in the
+helper module. See [FastAPI and Typer after independent edits](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-and-typer-after-independent-edits).
+
 By default, Pyrn also keeps a file on one worker when it registers a module fixture
 through an alias of `pytest.register_fixture`, so setup and teardown run once.
 

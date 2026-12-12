@@ -1822,6 +1822,44 @@ pub struct ImpactResult {
     pub eval_ms: f64,
 }
 
+// A name collision in a module imported for something else can block
+// verification of a file's metadata even when pytest supplied a direct
+// parameter. Never rely on a file-level union or a single passing variant.
+fn verified_direct_param_collision(
+    test: &TestNode,
+    name: &str,
+    provider: &ParsedPyFile,
+    import: Option<&EdgeDetail>,
+    dynamic: Option<&DynamicTraceIndex>,
+) -> bool {
+    let (Some(edge), Some(index)) = (import, dynamic) else {
+        return false;
+    };
+    if !edge.kinds.contains(&EdgeKind::StaticImport)
+        || edge.local_bindings.is_empty()
+        || edge.local_bindings.contains_key(name)
+        || edge
+            .local_bindings
+            .values()
+            .any(|names| names.contains(name))
+        || !provider
+            .symbols
+            .get(name)
+            .is_some_and(|s| s.kind == SymbolKind::Function)
+        || !test.fixture_params.iter().any(|param| param == name)
+    {
+        return false;
+    }
+    let base = base_nodeid(&test.nodeid);
+    index.has_verified_symbols_base_trace(&base)
+        && index.by_base_nodeid.get(&base).is_some_and(|trace| {
+            trace.passed_count == trace.dynamic_test_count
+                && trace.taint_reasons.is_empty()
+                && trace.fixtures.contains(name)
+                && trace.verified_direct_params.contains(name)
+        })
+}
+
 impl DependencyGraph {
     /// True when an audited receipt covers this file and every discovered base is traced.
     #[must_use]
@@ -2730,6 +2768,7 @@ impl DependencyGraph {
         let mut tests = Vec::new();
         let mut per_test_active_fixtures: Vec<BTreeSet<String>> = Vec::new();
         let mut per_test_deferred_non_fn_teardown: Vec<bool> = Vec::new();
+        let mut only_direct_parameter_bindings = Vec::new();
         let mut per_test_provider_files: Vec<BTreeSet<String>> = Vec::new();
         let mut per_test_fixture_targets: Vec<Vec<(String, SymbolFilter)>> = Vec::new();
         let mut tests_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -3172,6 +3211,7 @@ impl DependencyGraph {
                 let mut t_fx_targets: Vec<(String, SymbolFilter)> = Vec::new();
                 let mut t_fx_queue: VecDeque<String> = VecDeque::new();
                 let mut t_uses_db = t_node.uses_django_db;
+                let mut direct_parameter_binding = false;
                 let mut t_has_deferred_non_fn_teardown = parsed.has_shared_module_hook
                     || t_node.class_name.as_deref().is_some_and(|cls| {
                         class_has_shared_lifecycle_hook(rel, cls, &py_files, &class_ancestors)
@@ -3688,7 +3728,22 @@ impl DependencyGraph {
                             for src_id in iter {
                                 let src_path = s6_rels[src_id];
                                 let src_py = s6_py[src_id];
-                                t_has_deferred_non_fn_teardown = true;
+                                // A provider may define an ordinary function with the same
+                                // name as a direct pytest parameter. Keep the binding, its
+                                // dependencies and its lifecycle group even in that case.
+                                if src_id != rel_id
+                                    && verified_direct_param_collision(
+                                        &t_node,
+                                        &fx_n,
+                                        src_py,
+                                        forward_deps.get(rel).and_then(|deps| deps.get(src_path)),
+                                        dynamic,
+                                    )
+                                {
+                                    direct_parameter_binding = true;
+                                } else {
+                                    t_has_deferred_non_fn_teardown = true;
+                                }
                                 if src_id != rel_id {
                                     t_prov_files.insert(src_path.to_owned());
                                 }
@@ -3725,7 +3780,10 @@ impl DependencyGraph {
                 let idx = tests.len();
                 tests.push(t_node);
                 per_test_active_fixtures.push(t_seen_fx);
-                per_test_deferred_non_fn_teardown.push(t_has_deferred_non_fn_teardown);
+                only_direct_parameter_bindings
+                    .push(direct_parameter_binding && !t_has_deferred_non_fn_teardown);
+                per_test_deferred_non_fn_teardown
+                    .push(t_has_deferred_non_fn_teardown || direct_parameter_binding);
                 per_test_provider_files.push(t_prov_files);
                 per_test_fixture_targets.push(t_fx_targets);
                 tests_by_file.entry(rel.clone()).or_default().push(idx);
@@ -4477,14 +4535,14 @@ impl DependencyGraph {
         // Narrow separate candidate test cones for (a) `unresolved_namespace` / `parse_fallback`
         // and (b) transitive static `module_taint_reasons` & `SymbolDef.taint_reasons` via
         // multi-source reverse BFS over dense integer adjacency.
-        let test_has_untraced_non_fn_fixture: Vec<bool> = tests
+        let untraced_for_metadata: Vec<bool> = tests
             .par_iter()
             .enumerate()
             .map(|(idx, test)| {
                 if !verified_trace_flags[idx].1 {
                     return false;
                 }
-                if per_test_deferred_non_fn_teardown[idx] {
+                if per_test_deferred_non_fn_teardown[idx] && !only_direct_parameter_bindings[idx] {
                     return true;
                 }
                 let base = base_nodeid(&test.nodeid);
@@ -4541,6 +4599,13 @@ impl DependencyGraph {
                 }
                 false
             })
+            .collect();
+        // The direct-parameter proof is specific to root metadata. Retain
+        // every existing fallback for source, namespace and fixture analysis.
+        let test_has_untraced_non_fn_fixture: Vec<bool> = untraced_for_metadata
+            .iter()
+            .zip(only_direct_parameter_bindings)
+            .map(|(other, direct)| *other || direct)
             .collect();
         let skip_reflect_in_static_bfs = !tests.is_empty()
             && verified_trace_flags
@@ -4806,7 +4871,9 @@ impl DependencyGraph {
                         && tests_by_file.get(file).is_some_and(|indices| {
                             indices.iter().all(|&idx| {
                                 verified_trace_flags[idx].0
-                                    && !test_has_untraced_non_fn_fixture[idx]
+                                    && (!per_test_deferred_non_fn_teardown[idx]
+                                        || verified_trace_flags[idx].1)
+                                    && !untraced_for_metadata[idx]
                             })
                         })
                     {

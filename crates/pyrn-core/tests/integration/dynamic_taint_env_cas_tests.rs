@@ -595,6 +595,87 @@ fn metadata_inventory_requires_consistent_listings_and_complete_audited_traces()
 }
 
 #[test]
+fn verified_direct_params_only_discharge_unimported_metadata_collisions() {
+    const FILE: &str = "tests/test_release.py";
+    const TEST: &str = "tests/test_release.py::test_bump";
+    const BACKEND: &str = "sys.monitoring+audit+environ+symbols+reflect_lines";
+    let variant = |id| DynamicTestTrace {
+        nodeid: format!("{TEST}[{id}]"),
+        file_path: FILE.to_owned(),
+        fixtures: vec!["version".to_owned()],
+        outcome: "passed".to_owned(),
+        verified_direct_params: BTreeSet::from(["version".to_owned()]),
+        metadata_root_absent: true,
+        ..DynamicTestTrace::default()
+    };
+    let build = |extra: &str, traces: &[DynamicTestTrace], backend: &str| {
+        let mut tree = InMemoryTree::default();
+        tree.insert(
+            "commands.py",
+            b"def version(): return 1\ndef bump(n): return n + 1\n".to_vec(),
+        );
+        tree.insert(FILE, format!(
+            "import pytest\nfrom commands import bump\n{extra}\n@pytest.mark.parametrize('version', [1, 2])\ndef test_bump(version): assert bump(version) > version\n"
+        ).into_bytes());
+        let index = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            traces,
+            0.0,
+            "3.12".to_owned(),
+            backend.to_owned(),
+        ));
+        DependencyGraph::build(&tree, Some(&index), GraphConfig::default())
+    };
+    let verified = [variant(1), variant(2)];
+    let graph = build("", &verified, BACKEND);
+    assert!(graph.has_verified_metadata_root_absence(FILE));
+    assert_eq!(
+        graph
+            .deferred_fixture_teardown_consumers(FILE)
+            .collect::<Vec<_>>(),
+        [TEST]
+    );
+    assert!(graph.forward_deps[FILE].contains_key("commands.py"));
+    for (live, expected_taint) in [(false, true), (true, false)] {
+        let keys = graph.compute_cache_keys_with_metadata_root_absence(
+            &BTreeSet::from([FILE.to_owned()]),
+            &BTreeMap::new(),
+            ConfidenceTier::StrictImpacted,
+            None,
+            live,
+        );
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].safety.is_tainted(), expected_taint, "{keys:?}");
+    }
+
+    let mut incomplete = verified.clone();
+    incomplete[1].verified_direct_params.clear();
+    assert!(!build("", &incomplete, BACKEND).has_verified_metadata_root_absence(FILE));
+    assert!(
+        !build("", &verified, "sys.monitoring+audit+environ")
+            .has_verified_metadata_root_absence(FILE)
+    );
+    let mut failed = verified.clone();
+    failed[0].outcome = "failed".to_owned();
+    assert!(!build("", &failed, BACKEND).has_verified_metadata_root_absence(FILE));
+    for extra in [
+        "from commands import version",
+        "def teardown_module(): pass",
+        "def version(): return 2",
+        "@pytest.fixture(scope='module', autouse=True)\ndef cleanup(): yield",
+    ] {
+        assert!(
+            !build(extra, &verified, BACKEND).has_verified_metadata_root_absence(FILE),
+            "{extra}"
+        );
+    }
+    let mut tainted = verified.clone();
+    tainted[0]
+        .taint_reasons
+        .push("dynamic:reflect_line:commands.py::version".to_owned());
+    assert!(!build("", &tainted, BACKEND).has_verified_metadata_root_absence(FILE));
+}
+
+#[test]
 fn metadata_root_absence_requires_live_proof_and_keeps_broad_and_direct_dependencies() {
     let file = "tests/test_metadata.py";
     let files = BTreeSet::from([file.to_owned()]);
@@ -824,6 +905,48 @@ def test_exports():
         let mut exposed = tree.clone();
         exposed.insert("other.py", source.as_bytes().to_vec());
         assert!(!has_registry_plan(&exposed), "{label}");
+    }
+}
+
+#[test]
+fn verified_direct_params_require_every_variant_including_legacy_traces() {
+    const BASE: &str = "tests/test_encoder.py::test_value";
+    let variant = |case: &str, names: &[&str]| DynamicTestTrace {
+        nodeid: format!("{BASE}[{case}]"),
+        file_path: "tests/test_encoder.py".to_owned(),
+        outcome: "passed".to_owned(),
+        verified_direct_params: names.iter().map(|name| (*name).to_owned()).collect(),
+        ..DynamicTestTrace::default()
+    };
+    let first = variant("first", &["value", "encoder"]);
+    let second = variant("second", &["value", "client"]);
+    let legacy = variant("legacy", &[]);
+    let replay = |records: &[DynamicTestTrace]| {
+        let file = DynamicTraceFile::compact_v2(
+            records,
+            0.0,
+            "3.12".to_owned(),
+            "sys.monitoring+audit+environ+symbols".to_owned(),
+        );
+        let json = serde_json::to_string(&file).expect("serialize compact trace");
+        DynamicTraceIndex::from_json_str(&json).expect("load compact trace")
+    };
+    let mixed = replay(&[first.clone(), second]);
+    assert_eq!(
+        mixed.by_base_nodeid[BASE].verified_direct_params,
+        BTreeSet::from(["value".to_owned()])
+    );
+    assert_eq!(
+        mixed.by_nodeid[&first.nodeid].verified_direct_params,
+        first.verified_direct_params
+    );
+
+    // A missing field in an older trace supplies no evidence, in either order.
+    let old = serde_json::to_value(&legacy).expect("legacy record");
+    assert!(old.get("verified_direct_params").is_none());
+    for records in [[first.clone(), legacy.clone()], [legacy, first]] {
+        let index = replay(&records);
+        assert!(index.by_base_nodeid[BASE].verified_direct_params.is_empty());
     }
 }
 
@@ -1132,6 +1255,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             verified_reexport_bindings: BTreeSet::new(),
             verified_type_registries: BTreeSet::new(),
             verified_dataclass_field_reads: BTreeSet::new(),
+            verified_direct_params: BTreeSet::new(),
             fixtures: Vec::new(),
             markers: Vec::new(),
             duration_ms: 1.0,

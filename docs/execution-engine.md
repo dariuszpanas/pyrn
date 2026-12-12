@@ -193,14 +193,20 @@ evidence for cache eligibility.
     `subprocess.run` call. For example, both tests might use the function
     as a decorator.
 
-    Only one file moves. If the eligible file with the longest estimate is
-    already among the first files to start, the queue stays unchanged.
-    Otherwise it gets the last place in the initial group of workers.
+    Before other files load shared imports, the scheduler can start one
+    independent file first. It looks for a file that imports names from just one
+    project module. That module must have no project dependencies and no
+    other importer. Failed-first work disables the independent start.
+    Files using a repeated subprocess helper keep their separate preference.
+
+    The scheduler then considers the file with the longest estimate among
+    those using a repeated subprocess helper. If it would start later, it
+    gets the last place in the initial group of workers.
     Failed-first priority and worker affinity still apply.
 
     Only whole, unsharded files in the hermetic queue qualify. The scheduler
     skips batches, package fixture groups, declared worker groups and files
-    deferred for reflection. SQLite work or existing timings disable the preference.
+    deferred for reflection. SQLite work or existing timings disable both preferences.
     [FastAPI telemetry measurements](benchmarks.md#fastapi-telemetry-on-a-cold-run)
 
 1. **Historical EWMA timing (`timings.json`)**:
