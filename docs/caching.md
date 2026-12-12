@@ -412,6 +412,12 @@ tracing.
     missing evidence keep the ordinary reflection taint.
     [Issue #292](https://github.com/dariuszpanas/pyrn/issues/292)
 
+    This includes the three-argument form used by Pydantic v1 after
+    `from typing import _eval_type`. For `value = _eval_type(value, base_globals, None)`,
+    both the imported name and `typing._eval_type` must still refer to the reviewed
+    evaluator with its original defaults. A forward reference in the same loop still
+    requires execution. [Issue #312](https://github.com/dariuszpanas/pyrn/issues/312)
+
     The resolved class can use a metaclass with native lookup and the standard
     `__class__` descriptor. Custom lookup keeps the reflection taint.
     [Issue #302](https://github.com/dariuszpanas/pyrn/issues/302)

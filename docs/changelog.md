@@ -182,6 +182,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   Positional default tuples that can invoke custom callbacks retain the reflection taint.
   Signature checks also skip cache reuse for custom function dictionaries without
   invoking their `items()` methods.
+  A three-argument call to an imported `typing._eval_type` can reuse results for an
+  already resolved class. Verify checks the imported name and the module binding on
+  every call. [Pydantic annotation evaluation](https://github.com/dariuszpanas/pyrn/issues/312)
   Checked signatures, type evaluation calls, and boot-time dataclass field reads retain
   the taint when the worker observes a registered garbage collection callback. The
   reflection policy starts a fresh runtime cache partition so earlier passes are verified again.
