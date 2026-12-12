@@ -180,6 +180,18 @@ the hermetic queue without SQLite work.
 Failed-first scheduling, worker compatibility and warm module affinity still take
 priority. Workers can take other compatible work as the queues empty.
 
+Suppose a worker handling reflection has finished its preferred work. It
+can help with either a partially cached file or one with no cached cases.
+Within the first 32 queued units, it prefers work without cache exclusions.
+This gives another worker a chance to run the remaining cases in the
+partially cached file. A worker can still take that file if no other
+compatible work is available in the window.
+
+This matters because all the tests in a file share part of their cache
+key. A directory listing inherited from an earlier import can change that
+key on the next run even for a test that was cached this time. All
+dependencies observed during execution still apply.
+
 An independent test that inherited a reflection warning still has to run again and
 produce a clean trace before it can be reused. The scheduling history provides no
 evidence for cache eligibility.

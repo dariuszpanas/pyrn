@@ -41,8 +41,10 @@ can separate small files during collection when defining a model or registering
 a handler may trigger reflection. For example, a class that inherits from an
 imported project base may evaluate `items: list["Item"]` as soon as pytest
 loads the module. If one file in a batch triggers reflection, later runs can
-collect it separately once pytest identifies the source. Check both elapsed
-time and reuse on your suite.
+collect it separately once pytest identifies the source. Workers handling
+those files also prefer to take work with no cached cases when helping
+other workers. This can preserve hits in partially cached files. Check
+both elapsed time and reuse on your suite.
 
 Before it has timings, parallel strict Verify with symbol tracing can also
 start a file earlier when several tests use the same subprocess helper.

@@ -60,6 +60,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   requires verified direct values for every variant and a live check for
   distribution metadata. Fixture grouping and teardown checks still apply.
   [Direct pytest parameters](https://github.com/dariuszpanas/pyrn/issues/452)
+- **Parallel Verify** can keep partially cached files away from workers
+  that collect tests with reflection. This reduces the chance that a
+  shared import changes the cache key for tests that already passed.
+  [Pydantic reuse](https://github.com/dariuszpanas/pyrn/issues/312)
 - **Cold Verify runs** can start a whole file earlier when multiple tests
   use a helper that launches a subprocess. This applies to parallel strict
   Verify with symbol tracing before timings are available. Fixture and worker

@@ -536,9 +536,24 @@ impl ReflectionPlacement {
         // Keep the LPT order within each class. A bounded lookahead allows
         // stealing without parking workers or scanning the entire queue.
         let prefers_producer = slot < self.producer_slots;
-        queue.iter().take(32).position(|unit| {
-            self.producer_units.contains(&unit.unit_id) == prefers_producer && compatible(unit)
-        })
+        // A partially cached file still executes its remaining cases. Evidence
+        // inherited there can change the file's shared key on the next run.
+        // When stealing from ordinary workers, first try an unfiltered unit.
+        let mut steal = None;
+        for (pos, unit) in queue.iter().take(32).enumerate() {
+            if self.producer_units.contains(&unit.unit_id) == prefers_producer {
+                if compatible(unit) {
+                    return Some(pos);
+                }
+            } else if prefers_producer
+                && steal.is_none()
+                && unit.exclude_nodeids.is_none()
+                && compatible(unit)
+            {
+                steal = Some(pos);
+            }
+        }
+        steal
     }
 }
 
@@ -2754,6 +2769,9 @@ fn compute_shard_count(
 
 #[cfg(test)]
 mod cold_start_tests;
+
+#[cfg(test)]
+mod partial_cache_tests;
 
 #[cfg(test)]
 mod tests {
