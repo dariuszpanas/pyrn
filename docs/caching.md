@@ -222,6 +222,19 @@ Python code retain semantic comment/format pruning under the strict tier.
 
 ### Reflective namespaces and generic declarations
 
+Strict cache keys can keep a result when an unrelated method changes in a module
+of plain classes. A literal read such as `Generator.__dict__["enabled"]` must resolve
+to a scalar field on the imported class. The same check can isolate a no-argument
+function returning a literal when its module also stores other functions in a plain
+dictionary with literal keys.
+
+Both cases require a chain of unambiguous named imports and complete symbol traces
+for every test in the file. A source reader, an eager call during initialization,
+decorated classes or incomplete observations keep the broader dependencies. Test
+impact analysis still selects the affected files for verification.
+[Class field reads](https://github.com/dariuszpanas/pyrn/issues/308)
+· [Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
+
 A constant lookup of a known binding, such as `globals()["helper"]()` or
 `globals().get("helper")()`, contributes an ordinary symbol reference. This tracks local and
 imported helpers while preserving precision for unrelated symbols. Constant `locals()` and

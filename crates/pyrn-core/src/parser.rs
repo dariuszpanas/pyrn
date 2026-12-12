@@ -12,6 +12,7 @@ use ruff_text_size::Ranged;
 use serde::{Deserialize, Serialize};
 
 mod canonical;
+pub(crate) mod passive_provider;
 mod type_registry;
 use canonical::{hash_length, hash_stmt, hash_stmts, hash_text};
 use type_registry::TypeRegistryExposures;
@@ -448,6 +449,9 @@ pub struct ParsedPyFile {
     pub passive_type_registries: BTreeMap<String, TypeRegistryCandidate>,
     #[serde(skip)]
     pub(crate) type_registry_exposures: TypeRegistryExposures,
+    /// In-memory proof only. A missing proof always keeps normal cache dependencies.
+    #[serde(skip)]
+    pub(crate) passive_surface: Option<Box<passive_provider::Surface>>,
     /// True when module-level code, module-scoped hooks (`pytest_*`, `setup_module`, etc.), or
     /// source introspection may observe the checkout's filesystem path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1497,6 +1501,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         module_attribute_bindings,
         guarded_reflective_reexports: BTreeMap::new(),
         passive_type_registries: ctx.passive_type_registries,
+        passive_surface: passive_provider::analyze(&suite).map(Box::new),
         type_registry_exposures: if scan_registry_exposures {
             type_registry::collect_exposures(&suite, source)
         } else {
@@ -6691,6 +6696,7 @@ fn fallback_parsed(
         guarded_reflective_reexports: BTreeMap::new(),
         passive_type_registries: BTreeMap::new(),
         type_registry_exposures: TypeRegistryExposures::default(),
+        passive_surface: None,
         module_uses_checkout_location: true,
         bare_value_names: BTreeSet::new(),
         has_pure_static_collection_surface: false,
