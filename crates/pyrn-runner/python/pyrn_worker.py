@@ -5370,6 +5370,8 @@ class _WorkerTracer:
         self._collection_dispatch_code = dispatch.__code__ if type(dispatch) is FunctionType else None
         self._collection_hook_impl = HookImpl
         self._trusted_pytest_dir = trusted_pytest_dir
+        self._direct_param_guard = _stock_direct_param_guard(trusted_pytest_dir, boot_site_dirs)
+        self._direct_param_trace: Any = None
         self.root = root.resolve()
         root_s = str(self.root)
         if not root_s.endswith(os.sep):
@@ -6208,6 +6210,9 @@ class _WorkerTracer:
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
             if self.tool_id is not None:
                 mon.register_callback(self.tool_id, mon.events.PY_RETURN, self._on_py_return)
+                if self._direct_param_guard is not None:
+                    with contextlib.suppress(Exception):
+                        mon.set_local_events(self.tool_id, self._direct_param_guard[0], mon.events.PY_RETURN)
                 with contextlib.suppress(Exception):
                     monitor = _metadata_lookup_monitor()
                     if monitor is not None:
@@ -6337,6 +6342,9 @@ class _WorkerTracer:
                     for code, previous, _, _ in self._endpoint_context_codes.values():
                         with contextlib.suppress(Exception):
                             mon.set_local_events(self.tool_id, code, previous)
+                    if self._direct_param_guard is not None:
+                        with contextlib.suppress(Exception):
+                            mon.set_local_events(self.tool_id, self._direct_param_guard[0], 0)
                     mon.register_callback(self.tool_id, mon.events.PY_RETURN, None)
                     mon.free_tool_id(self.tool_id)
                 self.tool_id = None
@@ -6874,6 +6882,13 @@ class _WorkerTracer:
         self._endpoint_context_codes[id(code)] = (code, previous, memo_return, id(frame.f_globals))
 
     def _on_py_return(self, code: CodeType, offset: int, value: Any) -> None:
+        if self._direct_param_guard is not None and code is self._direct_param_guard[0]:
+            if self._direct_param_trace is not None and _ACTIVE_TRACER is self:
+                try:
+                    self._direct_param_trace[0](value)
+                except Exception:
+                    self._direct_param_trace = None
+            return
         if self._pending_type_exports and (pending := self._pending_type_exports.pop(id(code), None)):
             export, finish = pending
             returned = (
@@ -7130,7 +7145,7 @@ class _WorkerTracer:
             return "dynamic:hypothesis_marker_unverified"
         return None
 
-    def begin_test(self, item: Any) -> None:
+    def begin_test(self, item: Any, *, fast_path: bool = False) -> None:
         rel_file = _normalize_repo_rel(getattr(item, "path", ""), self.root_str, self.root_lower)
         if rel_file is None:
             rel_file = str(getattr(item, "path", "")).replace("\\", "/")
@@ -7160,6 +7175,15 @@ class _WorkerTracer:
             self.file_taint_accum.clear()
 
         self._active_item = item
+        self._direct_param_trace = None
+        if (
+            not fast_path and self._direct_param_guard is not None and self.tool_id is not None
+            and self.capture_symbols and self.granularity in ("test", "symbol")
+            and _AUDIT_HOOK_INSTALLED and not _UNVERIFIED_AUDIT_CALLBACK
+            and not self.untraced_imports_occurred
+        ):
+            with contextlib.suppress(Exception):
+                self._direct_param_trace = self._direct_param_guard[1](item)
         self.active = _ActiveTestCapture(
             nodeid=item.nodeid,
             file_path=rel_file,
@@ -7179,6 +7203,7 @@ class _WorkerTracer:
                 self._invalid_reexports.add(witness)
 
     def end_test(self, outcome: str) -> dict[str, Any] | None:
+        direct, self._direct_param_trace = self._direct_param_trace, None
         self._finish_metadata_root_use()
         self._metadata_root_listing = None
         self._taint_unfinished_signature()
@@ -7225,6 +7250,10 @@ class _WorkerTracer:
             rec["executed_py_files"] = exec_py
         if exec_sym:
             rec["executed_symbols"] = exec_sym
+        if direct is not None and outcome == "passed" and not _UNVERIFIED_AUDIT_CALLBACK:
+            with contextlib.suppress(Exception):
+                if names := direct[1]():
+                    rec["verified_direct_params"] = names
         verified_reexports = []
         if self._verified_reexports:
             try:
@@ -10725,6 +10754,121 @@ def _inline_snapshot_completion_guard() -> Any:
         )
 
     return check, yield_for_shutdown
+
+
+def _stock_direct_param_guard(trusted_pytest_dir: str, trusted_site_dirs: tuple[str, ...]) -> Any:
+    """Pin pytest's direct-param implementation before loading project plugins."""
+    if not any(_is_under_dir(trusted_pytest_dir, directory) for directory in trusted_site_dirs):
+        return None
+    try:
+        from inspect import getattr_static as attr
+
+        from _pytest import fixtures, python
+        from _pytest.fixtures import FuncFixtureInfo, SubRequest, TopRequest
+        from _pytest.python import CallSpec2, DirectParamFixtureDef, Function
+        from _pytest.scope import Scope
+
+        def stock(module: Any, name: str, source: str) -> Any:
+            fn = vars(module)[name]
+            expected = os.path.normcase(os.path.join(trusted_pytest_dir, source))
+            if (
+                type(module) is not ModuleType or type(fn) is not FunctionType
+                or fn.__globals__ is not vars(module) or fn.__qualname__ != name
+                or os.path.normcase(os.path.realpath(fn.__code__.co_filename)) != expected
+            ):
+                raise ValueError(name)
+            return fn
+
+        direct = stock(python, "get_direct_param_fixture_func", "python.py")
+        code = direct.__code__
+        call = stock(fixtures, "call_fixture_func", "fixtures.py").__code__
+        setup = stock(fixtures, "pytest_fixture_setup", "fixtures.py").__code__
+        definitions = FuncFixtureInfo.name2fixturedefs
+        arguments = FuncFixtureInfo.argnames
+        scope = Scope.Function
+        get_frame = sys._getframe
+        if (
+            type(get_frame) is not BuiltinFunctionType or get_frame.__self__ is not sys
+            or get_frame.__name__ != "_getframe" or code.co_varnames != ("request",)
+            or code.co_names != ("param",) or type(definitions) is not MemberDescriptorType
+            or type(arguments) is not MemberDescriptorType
+        ):
+            return None
+    except Exception:
+        return None
+
+    def begin(item: Any) -> Any:
+        if type(item) is not Function or type(spec := attr(item, "callspec", None)) is not CallSpec2:
+            return None
+        info = attr(item, "_fixtureinfo")
+        if type(info) is not FuncFixtureInfo:
+            return None
+        defs = definitions.__get__(info)
+        args = arguments.__get__(info)
+        params, scopes = attr(spec, "params"), attr(spec, "_arg2scope")
+        if (
+            type(args) is not tuple or any(type(key) is not str for key in args)
+            or any(type(d) is not dict or any(type(key) is not str for key in d) for d in (defs, params, scopes))
+        ):
+            return None
+
+        def valid(name: str, fixture: Any) -> bool:
+            choices = defs.get(name)
+            return (
+                sys.modules.get("_pytest.python") is python
+                and vars(python).get("get_direct_param_fixture_func") is direct
+                and direct.__code__ is code and attr(item, "callspec") is spec
+                and attr(item, "_fixtureinfo") is info and definitions.__get__(info) is defs
+                and attr(spec, "params") is params and attr(spec, "_arg2scope") is scopes
+                and name in params and scopes.get(name) is scope
+                and type(choices) is list and len(choices) == 1 and choices[0] is fixture
+                and type(fixture) is DirectParamFixtureDef and attr(fixture, "func") is direct
+                and attr(fixture, "_scope") is scope and attr(fixture, "params") is None
+                and type(arg := attr(fixture, "argname")) is str and arg == name
+                and type(deps := attr(fixture, "argnames")) is tuple and len(deps) == 1
+                and type(deps[0]) is str and deps[0] == "request"
+            )
+
+        candidates = {
+            name: choices[0] for name in args
+            if type(choices := defs.get(name)) is list and len(choices) == 1 and valid(name, choices[0])
+        }
+        if not candidates:
+            return None
+        observed: set[str] = set()
+
+        def returned(value: Any) -> None:
+            # A callspec alone also describes indirect fixtures. Require the real
+            # fixture call on this item's setup stack, never a cache or fast-path hit.
+            frame = get_frame(2)
+            caller = frame.f_back
+            owner = caller.f_back
+            request = frame.f_locals["request"]
+            name = attr(request, "fixturename")
+            if type(name) is not str or name not in candidates:
+                return
+            fixture = candidates[name]
+            if (
+                frame.f_code is code and frame.f_globals is vars(python)
+                and caller.f_code is call and caller.f_locals.get("fixturefunc") is direct
+                and caller.f_locals.get("request") is request and owner.f_code is setup
+                and owner.f_locals.get("fixturedef") is fixture and owner.f_locals.get("request") is request
+                and type(request) is SubRequest and attr(request, "_pyfuncitem") is item
+                and attr(request, "_fixturedef") is fixture and attr(request, "_scope_field") is scope
+                and attr(request, "_arg2fixturedefs") is defs and type(parent := attr(item, "_request")) is TopRequest
+                and attr(request, "_parent_request") is parent and valid(name, fixture)
+                and value is attr(request, "param") and value is params[name] and name not in observed
+            ):
+                observed.add(name)
+            else:
+                candidates.pop(name)
+
+        def finish() -> list[str]:
+            return sorted(name for name in observed if name in candidates and valid(name, candidates[name]))
+
+        return returned, finish
+
+    return code, begin
 
 
 def _stock_tmp_path_teardown_guard() -> Any:
@@ -14517,7 +14661,7 @@ def main() -> int:
                     )
 
                     if trace_enabled:
-                        tracer.begin_test(item)
+                        tracer.begin_test(item, fast_path=eligible)
 
                     aborted_by_exit = False
                     prev_testsfailed = getattr(session, "testsfailed", 0)

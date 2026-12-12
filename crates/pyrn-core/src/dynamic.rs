@@ -181,6 +181,9 @@ pub struct DynamicTestTrace {
     /// Dataclass method scopes whose boot-time field reads were verified for this test.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub verified_dataclass_field_reads: BTreeSet<String>,
+    /// Argument names verified as direct pytest parameters for this test item.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub verified_direct_params: BTreeSet<String>,
     /// Repository-relative non-Python assets opened/read during this test.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_assets: Vec<String>,
@@ -582,6 +585,8 @@ pub struct AggregatedDynamicDeps {
     pub verified_reexport_bindings: BTreeSet<String>,
     pub verified_type_registries: BTreeSet<String>,
     pub verified_dataclass_field_reads: BTreeSet<String>,
+    /// Direct parameters verified on every observed variant of this test.
+    pub verified_direct_params: BTreeSet<String>,
     pub read_assets: BTreeSet<String>,
     pub boot_absent_assets: BTreeSet<String>,
     pub listed_dirs: BTreeSet<String>,
@@ -686,7 +691,7 @@ impl AggregatedDynamicDeps {
         self.metadata_root_absent = !self.listed_dirs.contains(".");
     }
 
-    fn merge_verified_reflection(&mut self, trace: &DynamicTestTrace) {
+    fn merge_family_evidence(&mut self, trace: &DynamicTestTrace) {
         // An observation from one parameter variant cannot verify another.
         if self.dynamic_test_count == 0 {
             self.verified_reexport_bindings
@@ -695,6 +700,8 @@ impl AggregatedDynamicDeps {
                 .clone_from(&trace.verified_type_registries);
             self.verified_dataclass_field_reads
                 .clone_from(&trace.verified_dataclass_field_reads);
+            self.verified_direct_params
+                .clone_from(&trace.verified_direct_params);
         } else {
             self.verified_reexport_bindings
                 .retain(|binding| trace.verified_reexport_bindings.contains(binding));
@@ -702,6 +709,8 @@ impl AggregatedDynamicDeps {
                 .retain(|binding| trace.verified_type_registries.contains(binding));
             self.verified_dataclass_field_reads
                 .retain(|scope| trace.verified_dataclass_field_reads.contains(scope));
+            self.verified_direct_params
+                .retain(|name| trace.verified_direct_params.contains(name));
         }
     }
 
@@ -1017,7 +1026,7 @@ impl DynamicTraceIndex {
                 insert_str_if_absent(&mut file_agg.executed_symbols, sym);
                 insert_str_if_absent(&mut base_agg.executed_symbols, sym);
             }
-            base_agg.merge_verified_reflection(&t);
+            base_agg.merge_family_evidence(&t);
             for asset in &t.read_assets {
                 let norm = normalize_rel_path(asset);
                 insert_str_if_absent(&mut file_agg.read_assets, &norm);

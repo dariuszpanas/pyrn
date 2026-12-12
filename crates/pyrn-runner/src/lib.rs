@@ -3909,6 +3909,7 @@ fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, report: &RunReport) 
             || prev.verified_reexport_bindings != tr.verified_reexport_bindings
             || prev.verified_type_registries != tr.verified_type_registries
             || prev.verified_dataclass_field_reads != tr.verified_dataclass_field_reads
+            || prev.verified_direct_params != tr.verified_direct_params
             || prev.read_assets != tr.read_assets
             || prev.boot_absent_assets != tr.boot_absent_assets
             || prev.listed_dirs != tr.listed_dirs
@@ -5116,6 +5117,8 @@ fn merge_traces_union_non_destructive(
                 .retain(|binding| tr.verified_type_registries.contains(binding));
             prev.verified_dataclass_field_reads
                 .retain(|scope| tr.verified_dataclass_field_reads.contains(scope));
+            prev.verified_direct_params
+                .retain(|name| tr.verified_direct_params.contains(name));
             prev.read_assets = sorted_vec_union(&prev.read_assets, &tr.read_assets);
             prev.boot_absent_assets =
                 sorted_vec_union(&prev.boot_absent_assets, &tr.boot_absent_assets);
@@ -6872,6 +6875,7 @@ mod cas_config_tests {
             markers: vec!["slow".to_owned()],
             taint_reasons: vec!["dynamic:t1".to_owned()],
             verified_dataclass_field_reads: BTreeSet::new(),
+            verified_direct_params: BTreeSet::from(["value".to_owned(), "previous".to_owned()]),
             verified_reexport_bindings: BTreeSet::from([
                 "shared".to_owned(),
                 "previous".to_owned(),
@@ -6925,6 +6929,7 @@ mod cas_config_tests {
             markers: vec!["unit".to_owned()],
             taint_reasons: vec!["dynamic:t2".to_owned()],
             verified_dataclass_field_reads: BTreeSet::new(),
+            verified_direct_params: BTreeSet::from(["value".to_owned(), "incoming".to_owned()]),
             verified_reexport_bindings: BTreeSet::from([
                 "shared".to_owned(),
                 "incoming".to_owned(),
@@ -6949,6 +6954,10 @@ mod cas_config_tests {
         assert_eq!(
             mix.verified_type_registries,
             BTreeSet::from(["shared-registry".to_owned()])
+        );
+        assert_eq!(
+            mix.verified_direct_params,
+            BTreeSet::from(["value".to_owned()])
         );
         assert_eq!(
             mix.executed_py_files,

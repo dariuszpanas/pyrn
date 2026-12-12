@@ -122,6 +122,20 @@ selected tests execute without result reuse.
     A missing or interrupted watch prevents reuse based on metadata absence.
     [Root metadata dependencies](https://github.com/dariuszpanas/pyrn/issues/407)
 
+    A direct pytest parameter can share a name with a function in a helper
+    module. For example, a CLI test may import `bump_version` and pass
+    `current_version` as a parameter. The helper can also define a command
+    called `current_version` that the test never imports.
+
+    For the root metadata check, Verify can distinguish those names when
+    every variant passes and its symbol trace confirms that pytest supplied
+    a direct, function-scoped value. The optional `verified_direct_params`
+    field records names only. Indirect parameters, wider scopes and missing
+    evidence keep the conservative checks. The worker must recognize pytest's
+    own direct parameter implementation. The live metadata check, fixture
+    grouping and dependencies on the helper still apply.
+    [Direct parameter example](https://github.com/dariuszpanas/pyrn/issues/452)
+
     With strict symbol tracing, two tests in one module can reuse results independently
     when each reads a different data file. The cache checks the literal's owning function,
     the observed reader and the execution of the other test. It keeps shared collection

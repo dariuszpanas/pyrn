@@ -133,6 +133,37 @@ fresh pytest-xdist. Only 14 cases stayed cached.
 [Telemetry placement on 16 physical cores](https://github.com/dariuszpanas/pyrn/issues/322)
 and [encoder invalidation](https://github.com/dariuszpanas/pyrn/issues/314) remain open.
 
+### FastAPI and Typer after independent edits
+
+In FastAPI [`0124309e`](https://github.com/fastapi/fastapi/tree/0124309edd2a59c8413716739e267c4f4e6e2d14),
+all 16 release CLI cases stayed cached across an edit to the decimal encoder
+in both Unreleased runs. The previously cached decimal reader reran and failed.
+Changing the CLI's own patch increment from one to two reran all 16 cases
+and exposed two failures, one in the patch calculation and one in the CLI file update.
+
+| Build in run order | Edit | First warm hits | CLI hits before edit | CLI hits after edit | Total hits after edit |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Unreleased | Decimal encoder | 1,109 | 16 | 16 | 24 |
+| Unreleased | CLI helper | 1,458 | 16 | 0 | 1,307 |
+| [`76cb104`](https://github.com/dariuszpanas/pyrn/tree/76cb104c4a82ed49baf37539bfc74a51d1ca721c) | Decimal encoder | 1,155 | 0 | 0 | 14 |
+| Unreleased | Decimal encoder | 1,302 | 16 | 16 | 26 |
+
+Each row started with an empty cache. The baseline needed a second unchanged
+run (1,319 hits) to cache the decimal reader before the edit. CLI hits count
+individual cases in the 14 families in `tests/test_prepare_release.py`.
+The test's direct parameter `current_version` shares its name with a Typer
+command that the test never imports. Starting the file early alone left all
+16 cases uncached. [Verifying the direct parameter](https://github.com/dariuszpanas/pyrn/issues/452)
+allowed the live metadata check to proceed without renaming the parameter.
+
+These Linux debug builds ran serially on 12 physical cores with CPython
+3.12.15, pytest 9.1.1 and `--no-logfire --inline-snapshot=disable`. Pyrn
+used strict Verify, symbol tracing and a declared `log.txt` output. All
+5,222 outcomes matched fresh grouped pytest-xdist 3.8.0 for each source
+state. No workers restarted. Warm hits varied and these runs establish no
+overall speedup. The [eager encoder registry and 16-core comparison](https://github.com/dariuszpanas/pyrn/issues/314)
+remain open.
+
 ### Collection order on 12 Linux cores
 
 The [collection change](https://github.com/dariuszpanas/pyrn/pull/436) increased

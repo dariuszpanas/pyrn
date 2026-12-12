@@ -2098,7 +2098,7 @@ async fn execute_cold_run_inner(
         && cfg.keyword.is_none()
         && !cfg.last_failed
     {
-        queue.prefer_cold_subprocess_helpers(
+        queue.prefer_cold_starts(
             graph,
             &history,
             herm_w,
