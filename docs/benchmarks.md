@@ -68,7 +68,10 @@ syntax or its locations.
 
 All 13,573 cold traces included `AliasPath` class initialization. Only three
 recorded entry to the method, while 777 recorded a read of the alias source.
-Counting calls alone would miss those source dependencies.
+Counting calls alone would miss those source dependencies. Of the 1,750
+retained unchanged cases, 1,642 belonged to files with neither a recorded
+method entry nor a direct alias source read across the six Pyrn runs.
+That observation still leaves class initialization to account for.
 
 #### FastAPI decimal encoder
 
@@ -96,8 +99,10 @@ and retained 30 cases in 26 families across the edit.
 Both decimal comparisons retained 16 release CLI cases and 13 Python types
 tutorial cases. The extra case with the plugin excluded was `test_get_db`. In that
 profile, `test_warn_duplicate_operation_id` lost its previous hit and
-passed on rerun. Tests that reach the eager encoder registry still have
-a broader dependency.
+passed on rerun. Its cold trace recorded both the eager registry builder
+and `jsonable_encoder`. The 13 retained tutorial cases also recorded the
+builder, but none entered `jsonable_encoder`. The operation-ID case still
+needs a narrower dependency proof.
 
 A separate edit to the patch increment in `scripts/prepare_release.py`
 reran all 16 previously cached CLI cases and exposed both expected failures.
