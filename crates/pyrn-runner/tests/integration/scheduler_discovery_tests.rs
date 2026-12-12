@@ -150,11 +150,30 @@ fn aliased_register_fixture_pins_only_shared_or_uncertain_scopes() {
 
     let root = tempfile::tempdir().unwrap();
     let source = dynamic_fixture_registration_source();
+    let binding = "from pytest import register_fixture as attach";
+    let body = source.strip_prefix(binding).unwrap();
     fs::write(root.path().join("test_shared.py"), &source).unwrap();
+    for (file, late_binding) in [
+        ("test_late_import.py", binding),
+        (
+            "test_late_assignment.py",
+            "from pytest import register_fixture\nattach = register_fixture",
+        ),
+        (
+            "test_late_spaced.py",
+            "import pytest as pt\nregister = (pt . register_fixture)\nattach = register",
+        ),
+        (
+            "test_type_only.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING: from pytest import register_fixture as attach\ndef attach(**kwargs): pass",
+        ),
+    ] {
+        fs::write(root.path().join(file), format!("{body}\n{late_binding}\n")).unwrap();
+    }
     fs::write(
         root.path().join("test_rebound.py"),
         source.replace(
-            "from pytest import register_fixture as attach",
+            binding,
             "import pytest as pt\nregister = pt.register_fixture\nattach = register",
         ),
     )
@@ -181,9 +200,12 @@ fn aliased_register_fixture_pins_only_shared_or_uncertain_scopes() {
         },
     )
     .unwrap();
-    assert_eq!(discovery.files.len(), 4);
+    assert_eq!(discovery.files.len(), 8);
     for file in &discovery.files {
-        let shared = file.rel_path != "test_independent.py";
+        let shared = !matches!(
+            file.rel_path.as_str(),
+            "test_independent.py" | "test_type_only.py"
+        );
         assert_eq!(file.has_module_fixture, shared, "{}", file.rel_path);
         let (_, units, _) = AffinityWorkQueue::build(
             std::slice::from_ref(file),

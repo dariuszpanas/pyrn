@@ -6141,9 +6141,12 @@ fn update_fixture_bindings_from_stmt(code: &str, bindings: &mut FixtureDecorator
     if let Some((lhs, rhs)) = find_top_level_assign(code) {
         let rhs_clean = strip_balanced_outer_parens(rhs);
         if bindings.registration_aliases.contains(rhs_clean)
-            || rhs_clean
-                .strip_suffix(".register_fixture")
-                .is_some_and(|module| bindings.fixture_modules.contains(module.trim()))
+            || rhs_clean.rsplit_once('.').is_some_and(|(module, attr)| {
+                attr.trim() == "register_fixture"
+                    && bindings
+                        .fixture_modules
+                        .contains(strip_balanced_outer_parens(module))
+            })
         {
             bindings.registration_aliases.insert(lhs.to_owned());
         }
@@ -6571,14 +6574,36 @@ fn inspect_non_decorator_fixture_calls_plain(
     }
 }
 
+fn fixture_scope_bindings(content: &str, lines: &[(usize, String)]) -> FixtureDecoratorBindings {
+    let mut bindings = FixtureDecoratorBindings::default();
+    if content.contains("register_fixture") {
+        // Pytest invokes collection hooks after importing the module. A hook can
+        // use a global registration alias declared below its definition. Only
+        // carry these aliases forward. Decorators still resolve in source order.
+        let mut globals = FixtureDecoratorBindings::default();
+        let mut scope = ModuleScopeTracker::default();
+        for (indent, stmt) in lines {
+            let code = stmt.trim();
+            if scope.step(*indent, code) {
+                for part in module_level_simple_stmts(code) {
+                    update_fixture_bindings_from_stmt(part, &mut globals);
+                }
+            }
+        }
+        bindings.registration_aliases = globals.registration_aliases;
+    }
+    bindings
+}
+
 fn classify_parsed_fixture_scopes(content: &str) -> ParsedFileFixtureScopes {
     if !content.contains("fixture") && !content.contains("scope") {
         return ParsedFileFixtureScopes::default();
     }
     let mut out = ParsedFileFixtureScopes::default();
-    let mut bindings = FixtureDecoratorBindings::default();
+    let logical_lines = split_python_logical_lines(content);
+    let mut bindings = fixture_scope_bindings(content, &logical_lines);
     let mut tc_tracker = TypeCheckingTracker::default();
-    for (indent, stmt) in split_python_logical_lines(content) {
+    for (indent, stmt) in logical_lines {
         let code = stmt.trim();
         if code.is_empty() || tc_tracker.should_skip(indent, code) {
             continue;
@@ -6745,7 +6770,7 @@ fn parse_conftest_module_fixtures_from_lines(
     let mut active_fixture_def: Option<(usize, usize)> = None;
     let mut unmatched_scopes = ParsedFileFixtureScopes::default();
     let mut non_decorator_scopes = ParsedFileFixtureScopes::default();
-    let mut bindings = FixtureDecoratorBindings::default();
+    let mut bindings = fixture_scope_bindings(content, logical_lines);
     let mut tc_tracker = TypeCheckingTracker::default();
 
     for &(indent, ref stmt) in logical_lines {
