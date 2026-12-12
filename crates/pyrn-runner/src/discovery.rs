@@ -7486,6 +7486,22 @@ impl FixtureScanCtx<'_> {
     fn applies_non_fixture_imports(&self, depth: usize) -> bool {
         depth == 0 && !self.non_fixture_imports.is_empty()
     }
+
+    fn read_source(&mut self, path: &Path) -> Option<String> {
+        let Some(rec) = self.recorder.as_deref_mut() else {
+            return read_text_lossy(path);
+        };
+        let Some((bytes, proof)) = read_file_with_proof(path, self.now_ns) else {
+            rec.mark_uncacheable();
+            return None;
+        };
+        if let Some(proof) = proof {
+            rec.record_visited(proof);
+        } else {
+            rec.mark_uncacheable();
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
 }
 
 fn canonicalize_with_cache(path: &Path, cache: Option<&SharedDiscoveryCache>) -> PathBuf {
@@ -13761,6 +13777,209 @@ fn extract_strict_fixture_decorator_inner(
     Some(inner.to_owned())
 }
 
+struct ApplicationRegistration {
+    instance: String,
+    handlers: HashSet<String>,
+}
+
+/// A named import resolves the leaf directly, but Python executes its package initializers
+/// first. Only accept inert parents so they cannot replace a constructor or register plugins.
+fn inert_application_parents(root: &Path, file: &Path, ctx: &mut FixtureScanCtx<'_>) -> bool {
+    let Ok(relative) = file.strip_prefix(root) else {
+        return false;
+    };
+    if canonicalize_with_cache(file, ctx.shared) != file {
+        return false;
+    }
+    for parent in relative.ancestors().skip(1) {
+        let init = root.join(parent).join("__init__.py");
+        if init == file {
+            continue;
+        }
+        match init.try_exists() {
+            Ok(false) => {
+                if let Some(rec) = ctx.recorder.as_deref_mut() {
+                    rec.record_negative(&init);
+                }
+            }
+            Ok(true) => {
+                let Some(source) = ctx.read_source(&init) else {
+                    return false;
+                };
+                if source
+                    .split(['\r', '\n'])
+                    .map(str::trim)
+                    .any(|s| !s.is_empty() && !s.starts_with('#'))
+                {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Prove just the constructor and registration decorators in a simple imported application
+/// module (#424). Require a closed sequence of imports, one fresh assignment and handlers.
+/// Their bodies run later, but framework introspection can evaluate even quoted annotations.
+fn application_registration(
+    content: &str,
+    mut shadowed: impl FnMut(&str) -> bool,
+) -> Option<ApplicationRegistration> {
+    if !content.contains("FastAPI") && !content.contains("Typer") {
+        return None;
+    }
+    let parsed = ruff_python_parser::parse_module(content).ok()?;
+    let body = &parsed.syntax().body;
+    let mut statements = match body.as_slice() {
+        [Stmt::Expr(doc), rest @ ..] if matches!(doc.value.as_ref(), Expr::StringLiteral(_)) => {
+            rest.iter()
+        }
+        _ => body.iter(),
+    };
+    let mut bindings = HashSet::new();
+    let mut constructor = None;
+    let assignment = loop {
+        let (from, aliases) = match statements.next()? {
+            Stmt::Import(i) if !i.is_lazy => (None, &i.names),
+            Stmt::ImportFrom(i) if !i.is_lazy && i.level == 0 => {
+                (Some(i.module.as_deref()?), &i.names)
+            }
+            Stmt::Assign(assignment) => break assignment,
+            _ => return None,
+        };
+        for alias in aliases {
+            let name = alias.name.as_str();
+            match (from, name) {
+                (None, "os" | "pathlib")
+                | (Some("pathlib"), "Path")
+                | (Some("__future__"), "annotations") => {}
+                (None, "fastapi" | "typer")
+                | (Some("fastapi"), "FastAPI")
+                | (Some("typer"), "Typer")
+                    if constructor.is_none() =>
+                {
+                    constructor = Some(name)
+                }
+                _ => return None,
+            }
+            if alias.asname.is_some()
+                || !bindings.insert(name)
+                || shadowed(from.unwrap_or(name))
+                || from.is_some_and(|module| shadowed(&format!("{module}.{name}")))
+            {
+                return None;
+            }
+        }
+    };
+    let ([Expr::Name(target)], Expr::Call(call)) =
+        (assignment.targets.as_slice(), assignment.value.as_ref())
+    else {
+        return None;
+    };
+    let instance = target.id.as_str();
+    let fresh = |name: &str| {
+        !name.starts_with("__") && !is_pytest_plugin_binding(name) && !is_module_hook_name(name)
+    };
+    if !call.arguments.is_empty() || !fresh(instance) || !bindings.insert(instance) {
+        return None;
+    }
+    let constructor = constructor?;
+    let framework = match call.func.as_ref() {
+        Expr::Name(n)
+            if n.id.as_str() == constructor && matches!(constructor, "FastAPI" | "Typer") =>
+        {
+            constructor
+        }
+        Expr::Attribute(attr)
+            if matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == constructor)
+                && matches!(
+                    (constructor, attr.attr.as_str()),
+                    ("fastapi", "FastAPI") | ("typer", "Typer")
+                ) =>
+        {
+            attr.attr.as_str()
+        }
+        _ => return None,
+    };
+
+    let mut handlers = HashSet::new();
+    for statement in statements {
+        let Stmt::FunctionDef(def) = statement else {
+            return None;
+        };
+        let name = def.name.as_str();
+        // Frameworks inspect handler signatures at registration. Permit only
+        // plain builtins, never forward references, user types or factories.
+        let scalar_annotation = |expr: &Expr| match expr {
+            Expr::NoneLiteral(_) => true,
+            Expr::Name(n) => {
+                matches!(n.id.as_str(), "str" | "int" | "float" | "bool" | "bytes")
+                    && !bindings.contains(n.id.as_str())
+            }
+            _ => false,
+        };
+        let params = &def.parameters;
+        if !fresh(name)
+            || def.type_params.is_some()
+            || params.vararg.is_some()
+            || params.kwarg.is_some()
+            || !params
+                .posonlyargs
+                .iter()
+                .chain(&params.args)
+                .chain(&params.kwonlyargs)
+                .all(|arg| {
+                    arg.parameter
+                        .annotation
+                        .as_deref()
+                        .is_none_or(scalar_annotation)
+                        && matches!(
+                            arg.default.as_deref(),
+                            None | Some(
+                                Expr::NoneLiteral(_)
+                                    | Expr::StringLiteral(_)
+                                    | Expr::BooleanLiteral(_)
+                                    | Expr::NumberLiteral(_)
+                            )
+                        )
+                })
+            || !def.returns.as_deref().is_none_or(scalar_annotation)
+            || !bindings.insert(name)
+        {
+            return None;
+        }
+        let [decorator] = def.decorator_list.as_slice() else {
+            return None;
+        };
+        let Expr::Call(call) = &decorator.expression else {
+            return None;
+        };
+        let Expr::Attribute(method) = call.func.as_ref() else {
+            return None;
+        };
+        if !matches!(method.value.as_ref(), Expr::Name(n) if n.id.as_str() == instance)
+            || !call.arguments.keywords.is_empty()
+            || !matches!(
+                (
+                    framework,
+                    method.attr.as_str(),
+                    call.arguments.args.as_slice()
+                ),
+                ("FastAPI", "get", [Expr::StringLiteral(_)]) | ("Typer", "command", [])
+            )
+        {
+            return None;
+        }
+        handlers.insert(name.to_owned());
+    }
+    Some(ApplicationRegistration {
+        instance: instance.to_owned(),
+        handlers,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn is_benign_hypothesis_profile_stmt(
     part: &str,
@@ -15775,6 +15994,23 @@ fn scan_module_level_fixture_bindings(
     let track_local_helpers = strict_conftest_mode && child_track_helpers;
     let may_have_pytest_hook = content.contains("pytest_");
     let track_conftest_reg = ctx.track_conftest_registration;
+    let application = if depth > 0 && track_local_helpers && track_conftest_reg {
+        application_registration(content, |module| {
+            resolve_module_file_with_cache(
+                root_canon,
+                file_path,
+                0,
+                module,
+                pythonpath,
+                ctx.shared,
+                ctx.recorder.as_deref_mut(),
+            )
+            .is_some()
+        })
+        .filter(|_| inert_application_parents(root_canon, file_path, ctx))
+    } else {
+        None
+    };
     let strict_exec_flags_saturated = |s: &ConftestFixtureSummary| {
         s.dynamic_module_scope
             && s.has_unresolved_wildcard_or_plugin
@@ -16392,18 +16628,22 @@ fn scan_module_level_fixture_bindings(
                         {
                             return true;
                         }
-                        if is_benign_module_decorator(
-                            d,
-                            &stdlib_modules,
-                            &stdlib_symbols,
-                            &pytest_modules,
-                            &pytest_benign_symbols,
-                            &pytest_hookimpl_aliases,
-                            &rebound_local_symbols,
-                            &local_symbols,
-                            &summary.known_non_fixture_values,
-                            &fixture_bindings,
-                        ) {
+                        if application
+                            .as_ref()
+                            .is_some_and(|app| app.handlers.contains(fn_name))
+                            || is_benign_module_decorator(
+                                d,
+                                &stdlib_modules,
+                                &stdlib_symbols,
+                                &pytest_modules,
+                                &pytest_benign_symbols,
+                                &pytest_hookimpl_aliases,
+                                &rebound_local_symbols,
+                                &local_symbols,
+                                &summary.known_non_fixture_values,
+                                &fixture_bindings,
+                            )
+                        {
                             return false;
                         }
                         if track_local_helpers
@@ -17924,6 +18164,12 @@ fn scan_module_level_fixture_bindings(
                         continue;
                     }
 
+                    // An application instance is callable. Do not whitelist it for later calls.
+                    if application.as_ref().is_some_and(|app| app.instance == lhs) {
+                        summary.known_non_fixture_symbols.insert(lhs);
+                        continue;
+                    }
+
                     // 5. In `conftest.py` / plugin modules, fail closed on assignments whose RHS
                     //    calls a non-stdlib/local factory function (`guard = make_fixture(...)`,
                     //    `guard = helper.build_fixture(...)`, `guard = factory()`).
@@ -19199,25 +19445,7 @@ fn parse_module_fixtures_recursive_inner(
         );
         s
     } else {
-        let content_opt = if let Some(rec) = ctx.recorder.as_deref_mut() {
-            match read_file_with_proof(file_path, ctx.now_ns) {
-                Some((bytes, Some(proof))) => {
-                    rec.record_visited(proof);
-                    Some(String::from_utf8_lossy(&bytes).into_owned())
-                }
-                Some((bytes, None)) => {
-                    rec.mark_uncacheable();
-                    Some(String::from_utf8_lossy(&bytes).into_owned())
-                }
-                None => {
-                    rec.mark_uncacheable();
-                    None
-                }
-            }
-        } else {
-            read_text_lossy(file_path)
-        };
-        let Some(content) = content_opt else {
+        let Some(content) = ctx.read_source(file_path) else {
             active_stack.remove(&canon);
             return (
                 ConftestFixtureSummary::default(),
