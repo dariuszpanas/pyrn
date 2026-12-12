@@ -55,6 +55,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   still needs a clean trace before its result can be reused.
   [Pydantic collection](https://github.com/dariuszpanas/pyrn/issues/312) ·
   [FastAPI signatures](https://github.com/dariuszpanas/pyrn/issues/317)
+- **Cold Verify runs** can start a whole file earlier when multiple tests
+  use a helper that launches a subprocess. This applies to parallel strict
+  Verify with symbol tracing before timings are available. Fixture and worker
+  groups stay together.
+  [FastAPI telemetry](https://github.com/dariuszpanas/pyrn/issues/322)
 - **Test impact analysis** tracks individual files when a nested directory helper is used
   only for direct, literal file reads. Edits to sibling files can now reuse cached results.
   [Local path helpers](https://github.com/dariuszpanas/pyrn/issues/414)

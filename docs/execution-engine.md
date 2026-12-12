@@ -185,6 +185,24 @@ produce a clean trace before it can be reused. The scheduling history provides n
 evidence for cache eligibility.
 [Pydantic collection and reuse](https://github.com/dariuszpanas/pyrn/issues/312)
 
+!!! note "Unreleased"
+    Starting a child process for each test can make a small file finish last.
+    On a fresh cache, parallel strict Verify with symbol tracing can start that
+    file earlier. The scheduler looks for two or more top-level tests that
+    reference the same directly imported project function containing a
+    `subprocess.run` call. For example, both tests might use the function
+    as a decorator.
+
+    Only one file moves. If the eligible file with the longest estimate is
+    already among the first files to start, the queue stays unchanged.
+    Otherwise it gets the last place in the initial group of workers.
+    Failed-first priority and worker affinity still apply.
+
+    Only whole, unsharded files in the hermetic queue qualify. The scheduler
+    skips batches, package fixture groups, declared worker groups and files
+    deferred for reflection. SQLite work or existing timings disable the preference.
+    [FastAPI telemetry measurements](benchmarks.md#fastapi-telemetry-on-a-cold-run)
+
 1. **Historical EWMA timing (`timings.json`)**:
    - Stored outside the repository at `<cache_dir>/<role>/<project_fp>/timings.json` (updated atomically after every run with `0.6 * old + 0.4 * new`). Per-nodeid durations (`test_ms[nodeid]`) update on every executed test, while whole-file EWMA durations (`file_ms[file]`) update **only** on unfiltered whole-file executions (excluding single-nodeid selectors, `-k`, `-m`, `--deselect`, `--lf`, partial CAS skip-lists, collection errors, and `--maxfail` early aborts) so targeted smoke runs never collapse subsequent `-w auto` pool sizing or heavy-file sharding.
    - When no historical timing exists for a file, `estimate_file_ms` uses static `@pytest.mark.parametrize` cardinality and class-method estimation honoring configured `python_functions` and `python_classes` (`estimated_tests * per_test_ms + line_count * 0.08`, floor `15.0 ms`), with `per_test_ms = 1.5` (`hermetic`), `22.0` (`sqlite_django`), or `500.0` (`serial_external`).

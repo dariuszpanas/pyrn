@@ -2093,6 +2093,20 @@ async fn execute_cold_run_inner(
         auth_token,
     };
 
+    if let (Some(graph), Some(hints)) = (graph, reflection_hints.as_ref())
+        && cfg.markers.is_none()
+        && cfg.keyword.is_none()
+        && !cfg.last_failed
+    {
+        queue.prefer_cold_subprocess_helpers(
+            graph,
+            &history,
+            herm_w,
+            hints,
+            &spawn_spec.extra_pytest_args,
+        );
+    }
+
     spawn_stale_sandbox_sweep(short_sandbox_root());
 
     let pool_cfg: std::borrow::Cow<'_, RunConfig> = if cfg.explicit_init_paths.is_some() {
