@@ -1667,7 +1667,7 @@ impl AffinityWorkQueue {
                     if let Some(placement) = &mut self.reflection_placement
                         && let Some(pos) =
                             placement.preferred_position(slot_index, dq, is_ok, |u| {
-                                is_clean_general && unit_req_conftests(u).is_empty()
+                                unit_req_conftests(u).is_subset(loaded_subdir_conftests)
                             })
                     {
                         return Some(pos);

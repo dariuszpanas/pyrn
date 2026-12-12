@@ -115,12 +115,12 @@ fn collection_reflection_bounds_repeated_steals_across_windows() {
 #[test]
 fn collection_reflection_steal_preserves_conftest_scopes() {
     let dir = PathBuf::from("/repo/tests");
-    for loaded in [false, true] {
+    for (loaded, narrower) in [(false, true), (true, true), (true, false)] {
         let mut q = queue(1, false);
         assert_eq!(pop(&mut q, 0).paths, [PRODUCER]);
         q.has_non_isolated_conftests = true;
         for path in [FIRST, FULL] {
-            let nested = !loaded && path == FULL;
+            let nested = narrower && path == FULL;
             let parent_dir = if nested {
                 dir.join("nested")
             } else {
@@ -138,8 +138,8 @@ fn collection_reflection_steal_preserves_conftest_scopes() {
                 },
             );
         }
-        // Even with another clean worker, the fallback should neither enter
-        // a narrower scope nor reorder work within an already loaded scope.
+        // Even with another clean worker, a steal must leave this worker
+        // eligible to run the partial file on its next turn.
         q.active_worker_slots
             .insert(1, (ResourceLane::Hermetic, BTreeSet::new(), false));
         let scopes = if loaded {
@@ -152,7 +152,7 @@ fn collection_reflection_steal_preserves_conftest_scopes() {
         else {
             panic!("expected compatible work");
         };
-        assert_eq!(unit.paths, [FIRST]);
+        assert_eq!(unit.paths, [if narrower { FIRST } else { FULL }]);
     }
 }
 

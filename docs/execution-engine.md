@@ -182,8 +182,8 @@ priority. Workers can take other compatible work as the queues empty.
 
 Suppose a worker handling reflection has finished its preferred work. It
 can help with either a partially cached file or one with no cached cases.
-Within the first 32 queued units, a worker with no loaded subdirectory
-hooks can take an unfiltered unit that needs no new subdirectory hooks.
+Within the first 32 queued units, the worker can take an unfiltered
+unit that needs no additional subdirectory hooks.
 This gives another worker a chance to run the remaining cases in the
 partially cached file. After one such choice, the scheduler limits further
 delays to a worker's share of the visible jobs. For example, with four
