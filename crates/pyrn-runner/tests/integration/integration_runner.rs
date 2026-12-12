@@ -4030,7 +4030,7 @@ from pathlib import Path
 if sys.implementation.name != "cpython" or sys.version_info[:3] != (3, 12, 15):
     sys.exit(0)
 w = runpy.run_path(sys.argv[1])
-root = Path.cwd()
+root = Path.cwd().resolve()
 tracer = w["_WorkerTracer"](root, granularity="symbol", metadata_root_watch=True)
 def lookup(name):
     context = md.DistributionFinder.Context(name=name, path=[str(root)])
@@ -4045,7 +4045,9 @@ def sample(name, broad=False, mixed=False):
     assert ("." in trace.get("listed_dirs", [])) == broad, trace
 tracer.install()
 try:
+    assert tracer._metadata_root_guard is not None, "missing root metadata guard"
     lookup(None)
+    assert tracer._metadata_root_receipt is not None, (root, tracer.root, tracer.tool_id, tracer.repo_tool_id)
     sample("missing")
     sample(None)
     sample("missing", broad=True, mixed=True)
@@ -4088,6 +4090,9 @@ async fn verify_memoized_root_metadata_reruns_when_distribution_appears() {
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
     fs::create_dir(&repo).unwrap();
+    // The Windows runner's temporary directory may use an 8.3 alias. Use
+    // the worker's exact resolved checkout spelling for the editable import.
+    let repo = pyrn_runner::isolation::clean_canonical_path(fs::canonicalize(repo).unwrap());
     fs::write(repo.join("log.txt"), "original\n").unwrap();
     let supported = Command::new(&base_python)
         .args(["-I", "-S", "-c", "import sys; sys.exit(sys.implementation.name != 'cpython' or sys.version_info[:3] != (3, 12, 15))"])

@@ -1,4 +1,4 @@
-"""Prove the Windows root namespace stayed stable except for approved outputs.
+"""Verify root metadata absence across output writes and transient entries.
 
 The runner still checks that the root contains no metadata candidates before
 and after the interval. This helper does not change ordinary directory proofs.
@@ -276,14 +276,15 @@ def _journal_actions(api, volume, start, end, root_id, ancestor_ids):
             if not action:
                 continue
             _require(
-                action in _NOTIFICATION_ACTIONS.values() and file_id and not attrs & _FILE_ATTRIBUTE_SPECIAL
+                action in _NOTIFICATION_ACTIONS.values() and file_id and not attrs & _FILE_ATTRIBUTE_REPARSE_POINT
             )
-            key = (file_id, action)
+            is_dir = bool(attrs & _FILE_ATTRIBUTE_DIRECTORY)
+            key = (file_id, action, is_dir)
             # CREATE may recur as flags accumulate before the first CLOSE for
             # the same open. Another occurrence after CLOSE is ambiguous.
             _require(key not in closed_actions)
             if action == _USN_FILE_CREATE:
-                _require((file_id, _USN_FILE_DELETE) not in outstanding_actions)
+                _require((file_id, _USN_FILE_DELETE, is_dir) not in outstanding_actions)
             outstanding_actions.add(key)
             _require(len(outstanding_actions) <= _MAX_EVENTS)
             if reason & _USN_CLOSE:
@@ -294,6 +295,7 @@ def _journal_actions(api, volume, start, end, root_id, ancestor_ids):
 
 def _named_actions(watch, root_id, names, first_ids, final_ids, obligations):
     live = first_ids.copy()
+    directories = set()
     pending = obligations.copy()
     deadline = time.monotonic() + _NOTIFICATION_DEADLINE_S
     while True:
@@ -310,17 +312,31 @@ def _named_actions(watch, root_id, names, first_ids, final_ids, obligations):
             name_end = name_start + name_size
             _require(
                 action in _NOTIFICATION_ACTIONS and file_id and parent == root_id
-                and not attrs & _FILE_ATTRIBUTE_SPECIAL and flags in (1, 3) and not reserved
+                and not attrs & _FILE_ATTRIBUTE_REPARSE_POINT and flags in (1, 3) and not reserved
                 and 0 < name_size <= 510 and name_size % 2 == 0 and name_end <= len(data)
             )
             name = data[name_start:name_end].decode("utf-16-le")
-            key = (file_id, _NOTIFICATION_ACTIONS[action])
-            _require(name in names and key in pending)
+            is_dir = bool(attrs & _FILE_ATTRIBUTE_DIRECTORY)
+            key = (file_id, _NOTIFICATION_ACTIONS[action], is_dir)
+            _require(key in pending)
+            if name in names:
+                _require(not is_dir)
+            else:
+                # A new non-candidate is harmless only if it also disappears
+                # under the same file ID. The final live set checks the pair.
+                _require(
+                    name.isascii() and all(ch.isalnum() or ch in "._-" for ch in name)
+                    and not name.endswith(".") and name.lower() != "egg-info"
+                    and not name.lower().endswith((".dist-info", ".egg-info"))
+                )
             if action == 1:
                 _require(file_id not in live and name not in live.values())
                 live[file_id] = name
+                if is_dir:
+                    directories.add(file_id)
             else:
-                _require(live.get(file_id) == name)
+                _require(live.get(file_id) == name and (file_id in directories) == is_dir)
+                directories.discard(file_id)
                 del live[file_id]
             pending.remove(key)
             if not next_offset:
