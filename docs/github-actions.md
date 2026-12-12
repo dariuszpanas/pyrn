@@ -14,7 +14,9 @@
 !!! warning "Version input for v0.5.0"
     Set `version: "0.5.0"` with `dariuszpanas/pyrn@v0.5.0`. The published action defaults to
     the 0.4.0 binary. The Unreleased action reads the package version from its own checkout
-    when `version` is omitted. [Release notes](https://github.com/dariuszpanas/pyrn/releases/tag/v0.5.0)
+    when `version` is omitted. Selecting the action from `main` still downloads the
+    corresponding published binary. Features marked Unreleased require a source build.
+    [Release notes](https://github.com/dariuszpanas/pyrn/releases/tag/v0.5.0)
 
 ## Basic CI workflow with `--cov-sysmon`
 
@@ -123,7 +125,15 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
     tier: strict
 ```
 
-Checking whether `artifacts/pyrn-trace.json` exists handles both an initial cache miss (where `trace-in` is omitted so `trace-out` bootstraps the trace file cleanly) and `restore-keys` prefix hits (where `actions/cache@v4` sets `cache-hit: false` even though the fallback trace file was restored). When `trace-out` is combined with `trace-in` or `cache: "true"`, `pyrn` merges newly executed test traces with the previously loaded trace entries and always writes the updated trace file—even on a 100% cache hit—so incremental PR runs preserve trace coverage for unchanged tests. Reference `${{ steps.pyrn.outputs.trace-path }}` in downstream upload or inspection steps.
+Checking for the restored file covers both a first run and a `restore-keys` prefix match.
+With a prefix match, `actions/cache@v4` sets `cache-hit: false` even when it restores a file.
+Pyrn can merge newly executed traces with previous entries, including on incremental runs.
+For downstream steps, check `${{ steps.pyrn.outputs.trace-path }}` and verify that the
+current step produced a trace. A previously restored file can still exist if export was skipped.
+
+Review [trace contents](tia.md#sharing-traces) before uploading them. The v0.5.0
+binary can include subprocess arguments and environment variable names. The action
+forwards `extra-args` to pytest, so use the Unreleased CLI directly for `--redact-trace-env`.
 
 See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas/pyrn/tree/main/examples):
 

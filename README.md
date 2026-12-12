@@ -22,9 +22,14 @@
 
 ## Benchmarks
 
-Compare cold and warm times, passing cases reused, and pytest-xdist reference times across five
-public test suites on 16 physical cores. The published release and the Unreleased source snapshot
-have separate tables. [Benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html)
+The [benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html) compares the
+published release and an Unreleased build on five public suites using 16 physical cores on Windows.
+It also reports separate Linux measurements.
+
+In [five FastAPI comparisons on 12 physical cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-on-12-linux-cores),
+the Unreleased build reused 844–981 passing cases on the first warm run. All 5,222
+outcomes matched pytest-xdist. Warm runs took longer than on the earlier build with
+zero hits. Check both elapsed time and reuse when evaluating your own suite.
 
 ## Documentation
 
@@ -68,6 +73,12 @@ cargo install --locked pyrn-cli
 
 Start with a plain run in your project's pytest environment. Installed plugins can affect
 collection, worker count, and result reuse. [Check pytest plugin compatibility](https://dariuszpanas.github.io/pyrn/troubleshooting.html#pytest-plugin-compatibility)
+
+For FastAPI and Typer projects, distinguish a [broad impact plan](https://dariuszpanas.github.io/pyrn/tia.html#when-a-shared-import-selects-most-of-the-suite)
+from [tests sharing one worker](https://dariuszpanas.github.io/pyrn/execution-engine.html#application-imports-in-package-conftests).
+The guides mark features that require an Unreleased build. Review the
+[trace export guidance](https://dariuszpanas.github.io/pyrn/tia.html#sharing-traces)
+before sharing a run report.
 
 ### Everyday CLI Usage
 
@@ -114,6 +125,7 @@ pyrn completion bash
 ### GitHub Actions
 
 Set `version: "0.5.0"` when using the `v0.5.0` action. That tag defaults to the 0.4.0 binary.
+The action downloads a published binary even when the action itself comes from `main`.
 
 ```yaml
 - uses: dariuszpanas/pyrn@v0.5.0

@@ -27,7 +27,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 - **Verify caching** gives a stopping AnyIO worker a chance to exit before checking
   session hooks with explicitly disabled inline-snapshot.
-  [FastAPI warm reuse](https://github.com/dariuszpanas/pyrn/issues/407)
+  [Five FastAPI comparisons](benchmarks.md#fastapi-on-12-linux-cores)
+  · [FastAPI warm reuse](https://github.com/dariuszpanas/pyrn/issues/407)
 - **Strict cache keys** can retain a verified test result after a sibling test's data file
   changes. Shared fixture inputs, collection reads and directory consumers stay protected.
   [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)

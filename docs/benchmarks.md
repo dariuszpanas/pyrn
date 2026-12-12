@@ -16,6 +16,8 @@ Measured with the published Windows standalone binary. [v0.5.0 release](https://
 
 ## Unreleased
 
+### Windows snapshot
+
 Measured on December 10, 2026, using the runner source at `e0c84db`.
 [Source revision](https://github.com/dariuszpanas/pyrn/tree/e0c84db2f6302dd264a157b2428e9f231fd764ba) ·
 [Unreleased changes](changelog.md#unreleased)
@@ -31,6 +33,60 @@ Measured on December 10, 2026, using the runner source at `e0c84db`.
 FastAPI changed cache partitions between runs, leaving the warm run with zero reuse even though
 the cold run seeded results. Changing the suite's generated `log.txt` reproduced the partition
 change. [FastAPI log investigation](https://github.com/dariuszpanas/pyrn/issues/344)
+
+### FastAPI on 12 Linux cores
+
+On December 11, 2026, each invocation ran alone on a Linux Colab v5e1 host with one
+worker pinned per physical core. Five fresh caches with the
+[updated worker](https://github.com/dariuszpanas/pyrn/tree/953178c5e615a150618f0aa4cbb24f4cf7d62772)
+reused **844–981 passing cases** on the first warm run. In three earlier pairs at
+[`cc51ef5`](https://github.com/dariuszpanas/pyrn/tree/cc51ef513d18a7afc497a159c54cbf98529bdb0e)
+the cold run required session finalization each time, leaving no results to reuse.
+The earlier warm runs took 15.202–16.855 s. Reuse recovered, but elapsed time increased.
+
+| Pair | pytest-xdist | Cold | First warm | Cases reused | Cached test families |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 26.819 s | 18.104 s | 17.753 s | 938 | 566 |
+| 2 | 27.170 s | 18.207 s | 18.908 s | 981 | 632 |
+| 3 | 27.170 s | 18.856 s | 18.857 s | 974 | 602 |
+| 4 | 27.174 s | 18.706 s | 18.107 s | 860 | 511 |
+| 5 | 27.722 s | 18.260 s | 17.808 s | 844 | 565 |
+
+Each pair used FastAPI `0124309e`, CPython 3.12.15, pytest 9.1.1, AnyIO 4.16.0,
+inline-snapshot 0.37.0 and grouped pytest-xdist 3.8.0. Both runners used
+`--no-logfire --inline-snapshot=disable`. Pyrn used strict Verify with symbol
+tracing and [declared `log.txt` as a generated output](configuration.md).
+All 5,222 cases matched the fresh reference in each pair. No workers restarted.
+One cached family can cover several parametrized cases.
+
+Across the five warm runs, 328 families were cached in every run. All 44 cases in
+`tests/test_telemetry/test_runtime.py` ran on one worker per invocation.
+The first pair reused 1,566 cases on its third unchanged run. After a decimal
+encoder edit the cached reader reran and failed as expected, and only 14 cases
+stayed cached. [Session completion](https://github.com/dariuszpanas/pyrn/pull/432)
+· [Signature variability](https://github.com/dariuszpanas/pyrn/issues/317)
+· [Telemetry placement](https://github.com/dariuszpanas/pyrn/issues/322)
+· [Encoder edit](https://github.com/dariuszpanas/pyrn/issues/314)
+
+### Dependency edits on 12 Linux cores
+
+An earlier run at [`cc51ef5`](https://github.com/dariuszpanas/pyrn/tree/cc51ef513d18a7afc497a159c54cbf98529bdb0e)
+used the same host and strict Verify settings. It excluded inline-snapshot with
+`-p no:inline_snapshot` for FastAPI. Each edit was confined to a disposable checkout.
+All 31,964 Linux cases across these four suites matched fresh pytest-xdist results before
+and after editing, including the seven expected failures. No workers restarted.
+
+| Suite | Cases | First warm cases reused | Edit | Cases reused after edit | Expected failures |
+| --- | ---: | ---: | --- | ---: | ---: |
+| [Flask](https://github.com/dariuszpanas/pyrn/issues/401) | 494 | 192 | Context template separator | 60 | 1 |
+| [FastAPI](https://github.com/dariuszpanas/pyrn/issues/314) | 5,222 | 890 | Decimal conversion | 14 | 1 |
+| [Pydantic](https://github.com/dariuszpanas/pyrn/issues/308) | 13,573 | 771 | Alias path lookup | 0 | 3 |
+| [django-ray](https://github.com/dariuszpanas/pyrn/issues/406) | 12,675 | 1,790 | Migration ID in the wheel check | 1,709 | 2 |
+
+Flask, FastAPI and Pydantic ran once more unchanged before the edit. Counts after
+the edit include results saved by those runs. Pydantic still lost every hit after
+the alias edit. The django-ray run used stock filelock 4.3.1 and the SQLite profile
+described below. The Windows and Linux test inventories differ.
 
 ## Benchmark setup
 

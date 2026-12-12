@@ -37,6 +37,11 @@ whose lifetime reaches the worker session. Pytest 9.2 binds the root conftest to
 additional tests that share a package fixture's setup and teardown. This also applies
 when a package's `conftest.py` imports code that might register fixtures dynamically.
 
+!!! note "Unreleased"
+    The simple application patterns below and the [external import setting](configuration.md#external-imports-in-package-conftests)
+    apply to worker grouping. For a broad `pyrn plan` selection, investigate
+    [shared imports and runtime reads](tia.md#when-a-shared-import-selects-most-of-the-suite).
+
 For example, a package conftest may import `app` from a module like this one.
 
 ```python
