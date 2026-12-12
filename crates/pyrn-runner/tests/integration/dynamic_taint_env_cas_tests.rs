@@ -3134,6 +3134,210 @@ async fn symbol_trace_granularity_prunes_unused_functions_while_invalidating_con
     }));
 }
 
+// Mirror the filelock 4.3.1 / 4.5.0 callback, with a minimal owner and no
+// third-party dependencies. The native tests can emit the event without forking.
+const FORK_AUDIT_FIXTURE: &str = r#"from __future__ import annotations
+import sys
+from _thread import get_ident
+
+class _ForkState:
+    def __init__(self):
+        self.transitions = {}
+        self.fork_owner_depths = {}
+
+_FORK_STATE = _ForkState()
+
+def _audit_fork_safety(
+    event: str,
+    _args: Unused,
+    *,
+    _fork_events: frozenset[str] = frozenset({"os.fork", "os.forkpty"}),
+    _state: _ForkState = _FORK_STATE,
+    _get_ident: Callable[[], int] = get_ident,
+) -> None:
+    if event in _fork_events:
+        if _get_ident() in _state.transitions or _state.fork_owner_depths:
+            msg = f"{event} is unsafe while filelock is changing descriptor ownership"
+            raise RuntimeError(msg)
+    elif event == "_posixsubprocess.fork_exec" and _get_ident() in _state.transitions:
+        msg = "fork_exec is unsafe while filelock is changing descriptor ownership"
+        raise RuntimeError(msg)
+
+def _register_fork_hooks():
+    sys.addaudithook(_audit_fork_safety)
+
+def _add_audit_hook(callback):
+    sys.addaudithook(callback)
+
+if __name__ == "fork_guard":
+    _register_fork_hooks()
+"#;
+
+fn fork_audit_python() -> Option<String> {
+    let python = test_python()?;
+    Command::new(&python)
+        .args([
+            "-c",
+            "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)",
+        ])
+        .status()
+        .expect("check the fork callback interpreter")
+        .success()
+        .then_some(python)
+}
+
+#[tokio::test]
+async fn fork_audit_filter_preserves_independent_hits_and_reruns_fork_and_edited_reader() {
+    let Some(python) = fork_audit_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    let site = repo.join(".venv/site-packages");
+    let provider = repo.join("provider.py");
+    write_text(&site.join("fork_guard.py"), FORK_AUDIT_FIXTURE);
+    write_text(&provider, "VALUE = 7\n");
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    write_text(
+        &repo.join("tests/test_reader.py"),
+        "import fork_guard\nfrom provider import VALUE\n\ndef test_reader():\n    assert VALUE == 7\n",
+    );
+    write_text(
+        &repo.join("tests/test_independent.py"),
+        "import fork_guard\n\ndef test_independent():\n    assert True\n",
+    );
+    write_text(
+        &repo.join("tests/test_fork.py"),
+        "import fork_guard, sys\n\ndef test_fork():\n    sys.audit('os.fork')\n",
+    );
+    let mut env = clean_env();
+    env.insert("PYTHONPATH".to_owned(), site.to_string_lossy().into_owned());
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            targets: vec!["tests".to_owned()],
+            cache_dir: Some(tmp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run().await.expect("cold run with a fork filter");
+    assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
+    assert!(!cold.report.unverified_audit_callback);
+    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    let warm = run().await.expect("warm run with a fork filter");
+    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+    assert!(warm.report.traces.iter().any(|trace| {
+        trace.nodeid == "tests/test_fork.py::test_fork"
+            && trace
+                .taint_reasons
+                .iter()
+                .any(|reason| reason == "dynamic:os.fork")
+    }));
+    write_text(&provider, "VALUE = 8\n");
+    let edited = run().await.expect("run after changing the imported value");
+    let outcomes: BTreeMap<_, _> = edited
+        .report
+        .results
+        .iter()
+        .map(|test| (test.nodeid.as_str(), test.outcome))
+        .collect();
+    assert_eq!(
+        outcomes["tests/test_reader.py::test_reader"],
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcomes["tests/test_independent.py::test_independent"],
+        TestOutcome::Cached
+    );
+    assert_eq!(
+        outcomes["tests/test_fork.py::test_fork"],
+        TestOutcome::Passed
+    );
+}
+
+#[test]
+fn fork_audit_filter_rejects_unknown_or_transiently_modified_callbacks() {
+    let Some(python) = fork_audit_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let worker = tmp.path().join("worker.py");
+    let fixture = tmp.path().join("filter.py");
+    write_text(&worker, pyrn_runner::EMBEDDED_WORKER_PY);
+    write_text(&fixture, FORK_AUDIT_FIXTURE);
+    for mode in ["wrong", "code", "defaults", "attributes", "late", "idle"] {
+        let output = Command::new(&python)
+            .args([
+                "-B",
+                "-c",
+                r#"import runpy, sys
+from pathlib import Path
+worker = runpy.run_path(sys.argv[1])
+fixture = runpy.run_path(sys.argv[2])
+mode = sys.argv[3]
+register = fixture["_add_audit_hook"]
+fn = fixture["_audit_fork_safety"]
+attrs = fn.__kwdefaults__
+flags = worker["_audit_hook"].__globals__
+tracer = worker["_WorkerTracer"](root=Path.cwd(), granularity="symbol", reflect_symbol_lines={})
+tracer.begin_boot_capture()
+def other(event, args):
+    pass
+try:
+    register(other if mode == "wrong" else fn)
+    if mode != "wrong":
+        assert not flags["_UNVERIFIED_AUDIT_CALLBACK"]
+        assert flags["_FORK_AUDIT_GUARD"] is not None
+    if mode == "code":
+        old = fn.__code__
+        fn.__code__ = other.__code__
+        fn.__code__ = old
+    elif mode == "defaults":
+        old = attrs["_fork_events"]
+        attrs["_fork_events"] = frozenset({"other"})
+        sys.audit("other")
+        attrs["_fork_events"] = old
+    elif mode == "attributes":
+        fn.__cantrace__ = True
+        sys.audit("other")
+        del fn.__cantrace__
+    elif mode == "late":
+        register(other)
+    elif mode == "idle":
+        sys.audit("_posixsubprocess.fork_exec")
+    assert flags["_UNVERIFIED_AUDIT_CALLBACK"], mode
+finally:
+    tracer.uninstall()
+"#,
+            ])
+            .arg(&worker)
+            .arg(&fixture)
+            .arg(mode)
+            .current_dir(tmp.path())
+            .output()
+            .expect("probe the fork callback guard");
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[tokio::test]
 async fn external_audit_callback_keeps_verify_source_line_reader_uncached() {
     let Some(python) = test_python() else {
