@@ -4580,6 +4580,190 @@ async fn pep578_sqlite3_connect_and_glob_glob2_track_assets_and_taint_external_p
 }
 
 #[tokio::test]
+async fn memoized_endpoint_context_invalidates_each_source_reader() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args([
+            "-c",
+            "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)",
+        ])
+        .output()
+        .expect("check the endpoint tracing interpreter")
+        .status
+        .success()
+    {
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    let site_packages = repo.join(".venv/site-packages");
+    let endpoint = repo.join("endpoint_fixture.py");
+    let original = "def my_endpoint():\n    return 'same value'\n";
+    write_text(&endpoint, original);
+    write_text(
+        &repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    write_text(&site_packages.join("fastapi/__init__.py"), "");
+    // The stock helper from FastAPI 0124309e, kept outside the indexed project sources.
+    write_text(
+        &site_packages.join("fastapi/routing.py"),
+        r#"import inspect
+from typing import Any, TypedDict
+
+class EndpointContext(TypedDict, total=False):
+    function: str
+    path: str
+    file: str
+    line: int
+
+_endpoint_context_cache: dict[int, EndpointContext] = {}
+
+
+def _extract_endpoint_context(func: Any) -> EndpointContext:
+    """Extract endpoint context with caching to avoid repeated file I/O."""
+    func_id = id(func)
+
+    if func_id in _endpoint_context_cache:
+        return _endpoint_context_cache[func_id]
+
+    try:
+        ctx: EndpointContext = {}
+
+        if (source_file := inspect.getsourcefile(func)) is not None:
+            ctx["file"] = source_file
+        if (line_number := inspect.getsourcelines(func)[1]) is not None:
+            ctx["line"] = line_number
+        if (func_name := getattr(func, "__name__", None)) is not None:
+            ctx["function"] = func_name
+    except Exception:
+        ctx = EndpointContext()
+
+    _endpoint_context_cache[func_id] = ctx
+    return ctx
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_01_prime.py"),
+        r#"from endpoint_fixture import my_endpoint
+from fastapi.routing import _extract_endpoint_context
+
+def test_prime():
+    assert _extract_endpoint_context(my_endpoint)["line"] >= 1
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_02_memo.py"),
+        r#"from endpoint_fixture import my_endpoint
+from fastapi.routing import _extract_endpoint_context
+
+def test_memo():
+    assert _extract_endpoint_context(my_endpoint)["line"] == 1
+"#,
+    );
+    write_text(
+        &repo.join("tests/test_03_ordinary.py"),
+        "from endpoint_fixture import my_endpoint\n\ndef test_ordinary():\n    assert my_endpoint() == 'same value'\n",
+    );
+
+    let mut env = clean_env();
+    env.insert(
+        "PYTHONPATH".to_owned(),
+        site_packages.to_string_lossy().into_owned(),
+    );
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            targets: vec!["tests".to_owned()],
+            cache_dir: Some(temp.path().join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run()
+        .await
+        .expect("prime the shared worker's endpoint cache");
+    assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
+    assert_eq!(cold.report.worker_stats.len(), 1);
+    assert_eq!(cold.report.worker_stats[0].units_run, 3);
+    assert_eq!(cold.report.worker_restarts, 0);
+
+    let memo = "tests/test_02_memo.py::test_memo";
+    assert!(
+        cold.report.traces.iter().any(|trace| {
+            trace.nodeid == memo
+                && trace
+                    .taint_reasons
+                    .iter()
+                    .any(|reason| reason == "dynamic:unverified_endpoint_context_memo")
+        }),
+        "{:?}",
+        cold.report.traces
+    );
+    let warm = run().await.expect("run the memo reader independently");
+    assert_eq!(
+        warm.report.tests_cached, 2,
+        "seeded {} passes; cold traces: {:?}; warm traces: {:?}",
+        cold.cache_seeded, cold.report.traces, warm.report.traces
+    );
+    assert!(warm.report.traces.iter().any(|trace| {
+        trace.nodeid == memo
+            && trace
+                .read_assets
+                .iter()
+                .any(|path| path == "endpoint_fixture.py")
+            && trace.taint_reasons.is_empty()
+    }));
+    let steady = run()
+        .await
+        .expect("reuse three independently observed passes");
+    assert_eq!(steady.report.tests_cached, 3, "{:?}", steady.report.results);
+
+    write_text(
+        &endpoint,
+        &format!("# Shift only the source line.\n{original}"),
+    );
+    let changed = run().await.expect("run after the endpoint line moved");
+    assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+    assert_eq!(changed.report.passed, 1, "{:?}", changed.report.results);
+    assert_eq!(
+        changed.report.tests_cached, 1,
+        "{:?}",
+        changed.report.results
+    );
+    let consumer = changed
+        .report
+        .results
+        .iter()
+        .find(|row| row.nodeid == memo)
+        .expect("memo reader result");
+    assert_eq!(consumer.outcome, TestOutcome::Failed);
+    assert!(
+        consumer
+            .longrepr
+            .as_deref()
+            .is_some_and(|failure| failure.contains("assert 2 == 1"))
+    );
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_03_ordinary.py::test_ordinary"
+            && row.outcome == TestOutcome::Cached
+    }));
+}
+
+#[tokio::test]
 async fn memoized_metadata_lookups_invalidate_each_cached_consumer() {
     let Some(python) = test_python() else {
         return;

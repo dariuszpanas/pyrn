@@ -2885,6 +2885,52 @@ def _metadata_lookup_monitor() -> Any:
     return _MetadataLookupMonitor(get_frame, get_local, set_local, mon.events.CALL, stat, stat_offset, matches)
 
 
+def _endpoint_context_memo_return(code: CodeType) -> int | None:
+    # Match the FastAPI helper without importing FastAPI or executing its code.
+    # Compile on the running interpreter so instruction offsets can vary.
+    source = '''
+import inspect
+
+def _extract_endpoint_context(func):
+    """Extract endpoint context with caching to avoid repeated file I/O."""
+    func_id = id(func)
+    if func_id in _endpoint_context_cache:
+        return _endpoint_context_cache[func_id]
+    try:
+        ctx: EndpointContext = {}
+        if (source_file := inspect.getsourcefile(func)) is not None:
+            ctx["file"] = source_file
+        if (line_number := inspect.getsourcelines(func)[1]) is not None:
+            ctx["line"] = line_number
+        if (func_name := getattr(func, "__name__", None)) is not None:
+            ctx["function"] = func_name
+    except Exception:
+        ctx = EndpointContext()
+    _endpoint_context_cache[func_id] = ctx
+    return ctx
+'''
+    compiled = compile(source, "<FastAPI endpoint context>", "exec", dont_inherit=True)
+    template = next(value for value in compiled.co_consts if type(value) is CodeType)
+    matches = (
+        code.co_code == template.co_code
+        and code.co_exceptiontable == template.co_exceptiontable
+        and code.co_argcount == template.co_argcount
+        and code.co_flags == template.co_flags
+        and all(type(name) is str for name in (*code.co_names, *code.co_varnames))
+        and code.co_names == template.co_names
+        and code.co_varnames == template.co_varnames
+        and all(value is None or type(value) is str or type(value) is int for value in code.co_consts)
+        and code.co_consts == template.co_consts
+    )
+    if not matches:
+        return None
+    from dis import get_instructions
+
+    # The first return is the early exit from the cache-hit branch.
+    returns = [ins.offset for ins in get_instructions(template) if ins.opname == "RETURN_VALUE"]
+    return returns[0] if len(returns) == 2 else None
+
+
 def _loaded_module_path_guard() -> Any:
     if type(sys) is not ModuleType or _MATCH_LOADED_MODULE_PATH is None or _CHECK_LOADED_MODULE_PARENT is None:
         return None
@@ -4358,6 +4404,8 @@ class _WorkerTracer:
         self._pending_loaded_module_path: tuple[int, str, str] | None = None
         self._metadata_monitor: _MetadataLookupMonitor | None = None
         self._metadata_lookup_codes: dict[int, tuple[CodeType, int]] = {}
+        self._endpoint_context_codes: dict[int, tuple[CodeType, int, int | None, int]] = {}
+        self._endpoint_context_get_frame = getattr(sys, "_getframe", None)
         if self.capture_symbols:
             with contextlib.suppress(Exception):
                 self._loaded_module_guard = _loaded_module_path_guard()
@@ -4895,7 +4943,7 @@ class _WorkerTracer:
             get_frame, _ = self._loaded_module_guard
             with contextlib.suppress(Exception):
                 if (
-                    offset == return_offset and get_frame(1) is frame and type(value) is type("") and value == parent
+                    offset == return_offset and get_frame(2) is frame and type(value) is type("") and value == parent
                     and rel not in self._stale_reflect_files and source not in self._stale_reflect_files and confirmed()
                 ):
                     if self.active is not None:
@@ -5095,19 +5143,17 @@ class _WorkerTracer:
                     self.repo_tool_id, mon.events.PY_START, self._on_repo_py_start
                 )
                 mon.register_callback(self.repo_tool_id, mon.events.LINE, self._on_repo_line)
-                if self._loaded_module_guard is not None:
-                    mon.register_callback(self.tool_id, mon.events.PY_RETURN, self._on_loaded_module_path_return)
-                mon.set_events(self.tool_id, mon.events.PY_START)
             elif len(claimed) == 1:
                 self.tool_id = claimed[0]
                 mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
-                mon.set_events(self.tool_id, mon.events.PY_START)
             if self.tool_id is not None:
+                mon.register_callback(self.tool_id, mon.events.PY_RETURN, self._on_py_return)
                 with contextlib.suppress(Exception):
                     monitor = _metadata_lookup_monitor()
                     if monitor is not None:
                         mon.register_callback(self.tool_id, monitor.call_event, self._on_metadata_lookup_call)
                         self._metadata_monitor = monitor
+                mon.set_events(self.tool_id, mon.events.PY_START)
         _install_audit_hook()
         self.backend = self._format_backend()
         _install_environ_read_proxy()
@@ -5201,8 +5247,10 @@ class _WorkerTracer:
                             with contextlib.suppress(Exception):
                                 monitor.set_local(self.tool_id, code, previous)
                         mon.register_callback(self.tool_id, monitor.call_event, None)
-                    if self._loaded_module_guard is not None:
-                        mon.register_callback(self.tool_id, mon.events.PY_RETURN, None)
+                    for code, previous, _, _ in self._endpoint_context_codes.values():
+                        with contextlib.suppress(Exception):
+                            mon.set_local_events(self.tool_id, code, previous)
+                    mon.register_callback(self.tool_id, mon.events.PY_RETURN, None)
                     mon.free_tool_id(self.tool_id)
                 self.tool_id = None
         self._repo_code_rels.clear()
@@ -5214,6 +5262,7 @@ class _WorkerTracer:
         self._pending_signature = None
         self._metadata_monitor = None
         self._metadata_lookup_codes.clear()
+        self._endpoint_context_codes.clear()
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
         self._type_registry_snapshots.clear()
@@ -5483,11 +5532,88 @@ class _WorkerTracer:
         else:
             _record_audit_taint(self, cap, col_cap, "dynamic:unverified_metadata_lookup")
 
+    def _arm_endpoint_context_return(self, code: CodeType) -> None:
+        if self.tool_id is None or id(code) in self._endpoint_context_codes:
+            return
+        get_frame = self._endpoint_context_get_frame
+        if type(get_frame) is not BuiltinFunctionType or get_frame.__self__ is not sys or get_frame.__name__ != "_getframe":
+            return
+        frame = get_frame(2)
+        modules = sys.modules
+        if type(modules) is not dict or any(type(key) is not str for key in modules):
+            return
+        routing = modules.get("fastapi.routing")
+        if frame.f_code is not code or type(routing) is not ModuleType or frame.f_globals is not vars(routing):
+            return
+        mon = sys.monitoring
+        previous = mon.get_local_events(self.tool_id, code)
+        memo_return = _endpoint_context_memo_return(code)
+        mon.set_local_events(self.tool_id, code, previous | mon.events.PY_RETURN)
+        self._endpoint_context_codes[id(code)] = (code, previous, memo_return, id(frame.f_globals))
+
+    def _on_py_return(self, code: CodeType, offset: int, value: Any) -> None:
+        watched = self._endpoint_context_codes.get(id(code))
+        if watched is None:
+            self._on_loaded_module_path_return(code, offset, value)
+            return
+        if _ACTIVE_TRACER is self:
+            cap = self.active
+            col_cap = self.collect_cap if cap is None else None
+        elif _COLLECTION_ASSET_OBSERVER is self:
+            cap = None
+            col_cap = self._retained_collection_cap
+        else:
+            return
+        if cap is None and col_cap is None:
+            return
+
+        memo_return, namespace_id = watched[2:]
+        reason = "dynamic:unverified_endpoint_context"
+        try:
+            frame = self._endpoint_context_get_frame(1)
+            func = None
+            if frame.f_code is code and id(frame.f_globals) == namespace_id and memo_return is not None:
+                for name, argument in frame.f_locals.items():
+                    if type(name) is str and name == "func":
+                        func = argument
+                        break
+            if (
+                type(func) is FunctionType
+                and type(func.__dict__) is dict
+                and all(type(key) is str for key in func.__dict__)
+                and "__wrapped__" not in func.__dict__
+                and type(value) is dict and all(type(key) is str for key in value)
+            ):
+                source, line, name = value.get("file"), value.get("line"), value.get("function")
+                endpoint = func.__code__
+                if (
+                    type(source) is str and type(endpoint.co_filename) is str
+                    and source == endpoint.co_filename
+                    and type(line) is int and line > 0 and line == endpoint.co_firstlineno
+                    and type(name) is str and type(func.__name__) is str and name == func.__name__
+                    and os.path.isabs(source) and not source.endswith((".pyc", ".pyo"))
+                ):
+                    # The returned filename is still a dependency on a memo hit,
+                    # but it cannot prove what the earlier source read observed.
+                    recorded = _record_audit_asset_path(self, cap, col_cap, source)
+                    if offset == memo_return:
+                        reason = "dynamic:unverified_endpoint_context_memo"
+                    elif cap is not None or recorded:
+                        return
+        except Exception:
+            pass
+        if col_cap is not None:
+            col_cap.taint_reasons.add(reason)
+        _record_audit_taint(self, cap, col_cap, reason)
+
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
         if code.co_qualname == "FastPath.mtime":
             with contextlib.suppress(Exception):
                 self._arm_metadata_lookup(code)
+        elif code.co_qualname == "_extract_endpoint_context":
+            with contextlib.suppress(Exception):
+                self._arm_endpoint_context_return(code)
         if (
             code.co_qualname == "WorkerThread._work"
             and self._signature_trio_guard is not None and self.repo_tool_id is not None
@@ -5548,6 +5674,9 @@ class _WorkerTracer:
         if code.co_qualname == "FastPath.mtime":
             with contextlib.suppress(Exception):
                 self._arm_metadata_lookup(code)
+        elif code.co_qualname == "_extract_endpoint_context":
+            with contextlib.suppress(Exception):
+                self._arm_endpoint_context_return(code)
         rel, is_symlink = self._repo_code_path(code)
         if rel is not None:
             cap = self.active
