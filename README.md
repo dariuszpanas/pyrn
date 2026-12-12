@@ -40,7 +40,9 @@ same tests hit the cache, compare [FastAPI signature reuse across runs](https://
 can separate small files during collection when defining a model or registering
 a handler may trigger reflection. For example, a class that inherits from an
 imported project base may evaluate `items: list["Item"]` as soon as pytest
-loads the module. Check both elapsed time and reuse on your suite.
+loads the module. If one file in a batch triggers reflection, later runs can
+collect it separately once pytest identifies the source. Check both elapsed
+time and reuse on your suite.
 By default, Pyrn also keeps a file on one worker when it registers a module fixture
 through an alias of `pytest.register_fixture`, so setup and teardown run once.
 

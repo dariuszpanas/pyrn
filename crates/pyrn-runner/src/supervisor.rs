@@ -4278,18 +4278,28 @@ async fn run_worker_loop(
                         dynamic_plugin_registered,
                         trace_backend,
                         collected_shared_reflection,
+                        collection_reflection_paths,
                         ..
                     } => {
                         if trace && unit_emitted_trace {
                             trace_backend_tracker.record(trace_backend.as_deref());
                             if collected_shared_reflection {
-                                // A batch is indivisible. Don't guess which file
-                                // triggered a shared import within its collection.
+                                // Use only complete, in-batch recommendations. Legacy
+                                // workers and unowned events retain the entire batch.
+                                let owners = if !collection_reflection_paths.is_empty()
+                                    && collection_reflection_paths
+                                        .iter()
+                                        .all(|path| unit.paths.contains(path))
+                                {
+                                    &collection_reflection_paths
+                                } else {
+                                    &unit.paths
+                                };
                                 queue
                                     .lock()
                                     .await
                                     .observed_collection_reflection
-                                    .extend(unit.paths.iter().cloned());
+                                    .extend(owners.iter().cloned());
                             }
                         }
                         if dynamic_plugin_registered {

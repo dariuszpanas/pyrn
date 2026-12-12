@@ -1636,6 +1636,139 @@ RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
 }
 
 #[tokio::test]
+async fn collection_reflection_owners_recover_innocent_batch_neighbors() {
+    verify_collection_owners(false).await;
+}
+
+#[tokio::test]
+async fn collection_reflection_owners_keep_whole_batch_for_unowned_event() {
+    verify_collection_owners(true).await;
+}
+
+async fn verify_collection_owners(unowned_event: bool) {
+    let Some((python, _)) = typing_eval_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().expect("temporary project");
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+    write_text(&repo.join("field_type.py"), "VALUE_TYPE = str\n");
+    let schema = r#"import typing
+from field_type import VALUE_TYPE
+
+def evaluate(value, globalns):
+    return typing._eval_type(value, globalns, {})
+
+RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
+"#;
+    write_text(&repo.join("schema.py"), schema);
+    if unowned_event {
+        // This additional import runs after the stock Module reports. A partial
+        // list of known producers must not replace the batch fallback.
+        write_text(&repo.join("extra_schema.py"), schema);
+        write_text(
+            &repo.join("conftest.py"),
+            "def pytest_collection_modifyitems(items):\n    import extra_schema\n",
+        );
+    }
+    const OWNER: &str = "test_04_schema.py";
+    const CLEAN: usize = 9;
+    write_text(
+        &repo.join(OWNER),
+        "from schema import RESOLVED\ndef test_schema():\n    assert RESOLVED is str\n",
+    );
+    write_text(&repo.join("color.py"), "LABEL = 'blue'\n");
+    // Measured tiny files on one worker form a single whole-file batch,
+    // without the fresh-checkout hint that would isolate the producer.
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Verify, &repo, &python, "")
+        .expect("cache layout");
+    let mut timings = pyrn_runner::TimingHistory::default();
+    timings.file_ms.insert(OWNER.to_owned(), 1.0);
+    for i in 0..CLEAN {
+        let path = format!("test_{i:02}_color.py");
+        write_text(
+            &repo.join(&path),
+            "from color import LABEL\ndef test_color():\n    assert LABEL == 'blue'\n",
+        );
+        timings.file_ms.insert(path, 1.0);
+    }
+    timings.update_and_save(&layout.timings_path, &[]);
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(cache),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("mixed collection");
+    assert_eq!(cold.report.passed, CLEAN + 1);
+    assert_eq!(
+        cold.report
+            .schedule_diagnostics
+            .as_ref()
+            .unwrap()
+            .largest_unit_files,
+        CLEAN + 1
+    );
+    assert_eq!(cold.cache_seeded, 0);
+    assert_eq!(cold.report.traces.len(), CLEAN + 1);
+    for trace in &cold.report.traces {
+        for module in ["schema", "extra_schema"] {
+            let reason = format!("dynamic:reflect_line:{module}.py::evaluate");
+            assert_eq!(
+                trace.taint_reasons.contains(&reason),
+                module == "schema" || unowned_event,
+                "{trace:?}"
+            );
+        }
+    }
+    let observed = pyrn_runner::TimingHistory::load(&layout.timings_path).collection_reflection;
+    if unowned_event {
+        assert_eq!(observed, timings.file_ms.into_keys().collect());
+        return;
+    }
+    assert_eq!(
+        observed,
+        std::collections::BTreeSet::from([OWNER.to_owned()])
+    );
+
+    let reordered = run().await.expect("independent files run first");
+    assert_eq!(reordered.report.tests_cached, 0);
+    assert_eq!(
+        reordered.cache_seeded, CLEAN,
+        "{:?}",
+        reordered.report.traces
+    );
+    let warm = run().await.expect("reuse independent results");
+    assert_eq!(warm.report.tests_cached, CLEAN);
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid == "test_04_schema.py::test_schema" && row.outcome == TestOutcome::Passed
+    }));
+    write_text(&repo.join("color.py"), "LABEL = 'orange'\n");
+    write_text(&repo.join("field_type.py"), "VALUE_TYPE = float\n");
+    let edited = run().await.expect("edit both dependencies");
+    assert_eq!(edited.report.tests_cached, 0);
+    assert_eq!(
+        edited.report.failed,
+        CLEAN + 1,
+        "{:?}",
+        edited.report.results
+    );
+}
+
+#[tokio::test]
 async fn collection_reflection_placement_separates_tiny_files_on_first_warm_run() {
     verify_collection_batches(
         "schema.py",

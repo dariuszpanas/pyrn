@@ -5440,7 +5440,7 @@ class _WorkerTracer:
         self.active: _ActiveTestCapture | None = None
         self.collect_cap: _CollectionCapture | None = None
         self._unit_collect_cap: _CollectionCapture | None = None
-        self.collected_shared_reflection = False
+        self.collection_reflections = 0
         self._retained_collection_cap = _CollectionCapture()
         self._boot_collect_cap = _CollectionCapture()
         self._boot_absent_assets: set[str] = set()
@@ -5637,7 +5637,7 @@ class _WorkerTracer:
                 # Placement hint for this collection only. Never infer origin
                 # from the case trace, which inherits all prior shared imports.
                 if tag.startswith("dynamic:reflect_line:") and not _looks_like_test_rel(rel):
-                    self.collected_shared_reflection = True
+                    self.collection_reflections += 1
 
     def _local_events_for_code(self, cid: int, is_active: bool) -> int:
         ev = sys.monitoring.events
@@ -6276,7 +6276,7 @@ class _WorkerTracer:
         self.active = None
         self.collect_cap = _CollectionCapture()
         self._unit_collect_cap = self.collect_cap
-        self.collected_shared_reflection = False
+        self.collection_reflections = 0
         self._needs_restart = True
 
     def end_collect(self) -> None:
@@ -9980,6 +9980,9 @@ class _WorkerPlugin:
         self.collected_modules: set[str] = set()
         self.any_non_module_collect_skipped: bool = False
         self._collectors_by_nodeid: dict[str, list[Any]] = {}
+        self._reflection_start: tuple[Any, int] | None = None
+        self._owned_reflections: int | None = 0
+        self._reflection_paths: set[str] = set()
         self._capturing_reports: bool = False
         self._item_reports: list[Any] = []
         self._allowed_collect_files: set[str] | None = None
@@ -9994,6 +9997,9 @@ class _WorkerPlugin:
         self.collected_modules = set()
         self.any_non_module_collect_skipped = False
         self._collectors_by_nodeid = {}
+        self._reflection_start = None
+        self._owned_reflections = 0
+        self._reflection_paths = set()
         self._allowed_collect_files = None
         self._allowed_collect_dirs = None
         self._allowed_collect_subtrees = ()
@@ -10117,6 +10123,13 @@ class _WorkerPlugin:
         nid = getattr(collector, "nodeid", None)
         if isinstance(nid, str):
             self._collectors_by_nodeid.setdefault(nid, []).append(collector)
+            tracer = _ACTIVE_TRACER
+            if type(collector) is self._module_cls and tracer is not None:
+                # Only count disjoint stock Module collection intervals. An
+                # event outside one must leave the batch recommendation intact.
+                if self._reflection_start is not None:
+                    self._owned_reflections = None
+                self._reflection_start = (collector, tracer.collection_reflections)
 
     def pytest_collectreport(self, report: Any) -> None:
         if report.failed:
@@ -10126,6 +10139,8 @@ class _WorkerPlugin:
         stack = self._collectors_by_nodeid.get(nid) if isinstance(nid, str) else None
         collector = stack.pop() if stack else None
         is_plain_mod = collector is not None and type(collector) is self._module_cls
+        if is_plain_mod:
+            start, self._reflection_start = self._reflection_start, None
         if getattr(report, "skipped", False):
             if not is_plain_mod:
                 self.any_non_module_collect_skipped = True
@@ -10134,6 +10149,17 @@ class _WorkerPlugin:
             rel = _normalize_repo_rel(getattr(collector, "path", None), self._root_str, self._root_lower)
             if rel is not None:
                 self.collected_modules.add(rel)
+                tracer = _ACTIVE_TRACER
+                if start is not None and start[0] is collector and tracer is not None:
+                    events = tracer.collection_reflections - start[1]
+                    if events > 0 and self._owned_reflections is not None:
+                        self._owned_reflections += events
+                        self._reflection_paths.add(rel)
+
+    def reflection_owners(self, total: int) -> list[str]:
+        if self._reflection_start is not None or self._owned_reflections != total or self.collection_errors:
+            return []
+        return sorted(self._reflection_paths)
 
 
 def _filter_ignored_collect_paths(
@@ -14663,8 +14689,11 @@ def main() -> int:
             }
             if trace_enabled:
                 done_payload["trace_backend"] = tracer.backend
-                if tracer.collected_shared_reflection:
+                if tracer.collection_reflections:
                     done_payload["collected_shared_reflection"] = True
+                    owners = worker_plugin.reflection_owners(tracer.collection_reflections)
+                    if owners:
+                        done_payload["collection_reflection_paths"] = owners
             if dynamic_before_completion or _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
             chan.send(done_payload)
