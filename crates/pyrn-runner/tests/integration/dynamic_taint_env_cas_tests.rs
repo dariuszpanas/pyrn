@@ -6940,6 +6940,263 @@ def test_reflect():
 }
 
 #[cfg(target_os = "linux")]
+fn runpy_project(temp: &Path, python: String) -> (UnifiedRunOptions, BTreeMap<String, String>) {
+    let repo = temp.join("repo");
+    write_text(
+        &repo.join("pytest.ini"),
+        "[pytest]\npythonpath = .\ntestpaths = tests\n",
+    );
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    env.insert("PYTHONHASHSEED".to_owned(), "0".to_owned());
+    for key in ["PYTHONPATH", "PYTEST_PLUGINS", "VIRTUAL_ENV"] {
+        env.insert(key.to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    }
+    let options = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            workers: Some(1),
+            cache_dir: Some(temp.join("cache")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    (options, env)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metadata_inventory_runpy_rejects_substitutions_and_keeps_explicit_listings() {
+    let Some(python) = stock_collection_python(&["9.1.1", "9.2.0"]) else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let (options, env) = runpy_project(temp.path(), python);
+    let repo = &options.run.project_root;
+    write_text(&repo.join("demos/scanned/__init__.py"), "");
+    write_text(&repo.join("demos/scanned/entry.py"), "VALUE = 1\n");
+    write_text(&repo.join("demos/wrapped.py"), "VALUE = 1\n");
+    write_text(&repo.join("demos/scanned/path.py"), "VALUE = 1\n");
+    write_text(&repo.join("demos/extra.py"), "VALUE = 1\n");
+    write_text(
+        &repo.join("demos/guarded.py"),
+        "import os\nif __name__ == '__main__':\n    assert not os.path.exists('feature-' + str(7))\n",
+    );
+    write_text(
+        &repo.join("demos/changed.py"),
+        "raise AssertionError('original code')\n",
+    );
+    write_text(
+        &repo.join("tests/test_guard.py"),
+        r#"import os
+import runpy
+from importlib.machinery import SourceFileLoader
+from unittest.mock import patch
+
+def test_scanned():
+    runpy.run_module("demos.scanned.entry", run_name="__main__")
+    assert "entry.py" in os.listdir("demos/scanned")
+
+def test_added_path(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(tmp_path / "overrides"))
+    runpy.run_module("demos.extra", run_name="__main__")
+
+def test_package_path(monkeypatch, tmp_path):
+    import demos.scanned
+    monkeypatch.setattr(demos.scanned, "__path__", [str(tmp_path / "overrides"), *demos.scanned.__path__])
+    runpy.run_module("demos.scanned.path", run_name="__main__")
+
+def test_guarded():
+    runpy.run_module("demos.guarded", run_name="__main__")
+
+def test_wrapped():
+    with patch.object(runpy, "_get_module_details", wraps=runpy._get_module_details) as details:
+        runpy.run_module("demos.wrapped", run_name="__main__")
+    details.assert_called_once()
+
+def test_changed():
+    stock = SourceFileLoader.get_code
+    def substitute(loader, fullname):
+        if fullname == "demos.changed":
+            return loader.source_to_code(b"VALUE = 2", loader.path)
+        return stock(loader, fullname)
+
+    with patch.object(SourceFileLoader, "get_code", substitute):
+        runpy.run_module("demos.changed", run_name="__main__")
+"#,
+    );
+    let cold = execute_unified_run_with_env(&options, Some(&env))
+        .await
+        .unwrap()
+        .report;
+    assert_eq!(cold.passed, 6, "{:?}", cold.results);
+    assert_eq!(cold.traces.len(), 6);
+    for trace in &cold.traces {
+        if trace.nodeid.ends_with("::test_scanned") {
+            assert_eq!(
+                trace.verified_run_module.as_deref(),
+                Some("demos/scanned/entry.py"),
+                "{trace:?}"
+            );
+            assert!(trace.listed_dirs.iter().any(|d| d == "demos/scanned"));
+            assert!(!trace.finder_dirs.iter().any(|d| d == "demos/scanned"));
+        } else {
+            let target = if trace.nodeid.ends_with("::test_changed") {
+                "demos/changed.py"
+            } else if trace.nodeid.ends_with("::test_guarded") {
+                "demos/guarded.py"
+            } else if trace.nodeid.ends_with("::test_package_path") {
+                "demos/scanned/path.py"
+            } else if trace.nodeid.ends_with("::test_added_path") {
+                "demos/extra.py"
+            } else {
+                "demos/wrapped.py"
+            };
+            assert!(
+                trace.executed_py_files.iter().any(|f| f == target),
+                "{trace:?}"
+            );
+            assert!(trace.verified_run_module.is_none(), "{trace:?}");
+            assert!(
+                trace
+                    .taint_reasons
+                    .contains(&format!("dynamic:reflect_line:{}", trace.nodeid)),
+                "{trace:?}"
+            );
+        }
+    }
+    // The parser treats the body as dormant on import. Running as __main__
+    // can observe an untracked existence check outside the package.
+    write_text(&repo.join("feature-7"), "");
+    let replay = execute_unified_run_with_env(&options, Some(&env))
+        .await
+        .unwrap()
+        .report;
+    assert_eq!(replay.failed, 1, "{:?}", replay.results);
+    assert!(replay.results.iter().any(|row| {
+        row.nodeid.ends_with("::test_guarded") && row.outcome == TestOutcome::Failed
+    }));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metadata_inventory_runpy_tracks_parameter_targets_and_package_shadows() {
+    let Some(python) = stock_collection_python(&["9.1.1", "9.2.0"]) else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let (options, env) = runpy_project(temp.path(), python);
+    let repo = &options.run.project_root;
+    // A namespace parent, an ordinary package and two distinct runpy targets.
+    // Only the unused sibling depends on the backend.
+    let examples = repo.join("demos/examples");
+    let backend = repo.join("app/backend.py");
+    write_text(&repo.join("app/__init__.py"), "");
+    write_text(&backend, "VALUE = 1\n");
+    write_text(&examples.join("__init__.py"), "");
+    write_text(
+        &examples.join("unused.py"),
+        "from app.backend import VALUE\n",
+    );
+    write_text(&examples.join("one.py"), "print('hello')\n");
+    let two = examples.join("two.py");
+    write_text(&two, "print('hello')\n");
+    write_text(
+        &repo.join("tests/test_examples.py"),
+        r#"import runpy
+from unittest.mock import patch
+
+import pytest
+
+@pytest.mark.parametrize("module_name", ["one", "two"])
+def test_run_module(module_name: str):
+    with patch("builtins.print") as mock_print:
+        runpy.run_module(f"demos.examples.{module_name}", run_name="__main__")
+    mock_print.assert_called_once_with("hello")
+"#,
+    );
+    // One valid call cannot account for a second reflective operation on its line.
+    write_text(&examples.join("control.py"), "VALUE = 1\n");
+    write_text(
+        &repo.join("tests/test_mixed.py"),
+        r#"import runpy
+
+def test_mixed():
+    runpy.run_module("demos.examples.control", run_name="__main__"); eval("1")
+"#,
+    );
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    const FAMILY: &str = "tests/test_examples.py::test_run_module";
+    let cold = run().await.unwrap().report;
+    assert_eq!(cold.passed, 3, "{:?}", cold.results);
+    assert!(cold.trace_symbols_verified);
+    assert_eq!(cold.traces.len(), 3);
+    for name in ["one", "two"] {
+        let nodeid = format!("{FAMILY}[{name}]");
+        let trace = cold.traces.iter().find(|t| t.nodeid == nodeid).unwrap();
+        assert!(trace.taint_reasons.is_empty(), "{trace:?}");
+        assert!(trace.verified_direct_params.contains("module_name"));
+        let stem = format!("demos/examples/{name}");
+        assert!(trace.executed_py_files.contains(&format!("{stem}.py")));
+        assert!(trace.boot_absent_assets.contains(&stem), "{trace:?}");
+    }
+
+    let mixed = cold
+        .traces
+        .iter()
+        .find(|t| t.file_path == "tests/test_mixed.py")
+        .unwrap();
+    assert!(
+        mixed
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:reflect_line:tests/test_mixed.py::test_mixed"),
+        "{mixed:?}"
+    );
+    let warm = run().await.unwrap().report;
+    assert_eq!(warm.exit_code, 0, "{:?}", warm.results);
+    for edited in [false, true] {
+        if edited {
+            write_text(&backend, "VALUE = 2\n");
+        }
+        let replay = run().await.unwrap().report;
+        assert_eq!(replay.exit_code, 0, "{:?}", replay.results);
+        assert_eq!(replay.tests_cached, 1, "{:?}", replay.results);
+        assert_eq!(replay.passed, 1, "{:?}", replay.results);
+        assert!(
+            replay
+                .results
+                .iter()
+                .any(|row| row.nodeid == FAMILY && row.outcome == TestOutcome::Cached)
+        );
+    }
+    write_text(&two, "print('changed')\n");
+    let changed = run().await.unwrap().report;
+    assert_eq!(changed.failed, 1, "{:?}", changed.results);
+    assert!(changed.results.iter().any(|row| {
+        row.nodeid == format!("{FAMILY}[two]") && row.outcome == TestOutcome::Failed
+    }));
+
+    write_text(&two, "print('hello')\n");
+    assert_eq!(run().await.unwrap().report.exit_code, 0);
+    assert_eq!(run().await.unwrap().report.tests_cached, 1);
+    // A new package takes precedence over the unchanged one.py.
+    write_text(&examples.join("one/__init__.py"), "");
+    write_text(&examples.join("one/__main__.py"), "print('shadow')\n");
+    let shadow = run().await.unwrap().report;
+    assert_eq!(shadow.failed, 1, "{:?}", shadow.results);
+    assert!(shadow.results.iter().any(|row| {
+        row.nodeid == format!("{FAMILY}[one]") && row.outcome == TestOutcome::Failed
+    }));
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn metadata_inventory_collection_hook_finder_keeps_module_and_membership_dependencies() {
     let Some(python) = stock_collection_python(&["9.1.1", "9.2.0"]) else {

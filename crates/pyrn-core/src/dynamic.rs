@@ -197,7 +197,10 @@ pub struct DynamicTestTrace {
     /// Nonroot entries in `listed_dirs` observed only by verified, empty stock metadata lookups.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata_inventory_dirs: Vec<String>,
-    /// Stock import finder listings in a collection hook. Keep their full content dependency.
+    /// Direct runpy target verified against the executed code and source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_run_module: Option<String>,
+    /// Stock import finder listings. Keep their full content dependency.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finder_dirs: Vec<String>,
     /// A verified stock metadata lookup observed no candidates at the checkout root.
@@ -603,6 +606,7 @@ pub struct AggregatedDynamicDeps {
     /// Every observation of each directory has matching metadata-only evidence.
     pub metadata_inventory_dirs: BTreeSet<String>,
     pub(crate) finder_dirs: BTreeSet<String>,
+    pub(crate) run_module_count: usize,
     /// A verified root metadata observation with no broad root listing in the aggregate.
     pub metadata_root_absent: bool,
     pub(crate) has_metadata_root_observation: bool,
@@ -1047,6 +1051,28 @@ impl DynamicTraceIndex {
                 insert_str_if_absent(&mut base_agg.executed_symbols, sym);
             }
             base_agg.merge_family_evidence(&t);
+            // Validate each target before merging parameters. A sibling can
+            // contribute the same source or listing without running this call.
+            if let Some(path) = &t.verified_run_module {
+                if reflect_lines_verified
+                    && symbols_verified
+                    && canonical_inventory_path(path)
+                    && t.executed_py_files.contains(path)
+                    && t.executed_symbols.contains(&format!("{path}::<module>"))
+                    && t.read_assets.contains(path)
+                    && path.strip_suffix(".py").is_some_and(|stem| {
+                        t.boot_absent_assets
+                            .iter()
+                            .any(|candidate| candidate == stem)
+                    })
+                {
+                    file_agg.run_module_count += 1;
+                    base_agg.run_module_count += 1;
+                } else {
+                    t.taint_reasons
+                        .push("dynamic:unverified_run_module".to_owned());
+                }
+            }
             for asset in &t.read_assets {
                 let norm = normalize_rel_path(asset);
                 insert_str_if_absent(&mut file_agg.read_assets, &norm);

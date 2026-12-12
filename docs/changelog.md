@@ -61,6 +61,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   requires verified direct values for every variant and a live check for
   distribution metadata. Fixture grouping and teardown checks still apply.
   [Direct pytest parameters](https://github.com/dariuszpanas/pyrn/issues/452)
+- **Verify caching on Linux** can reuse a test that runs a script with
+  `runpy.run_module` after an unrelated dependency changes. With symbol
+  tracing, Verify checks the executed source and paths where a new package
+  could take precedence. This requires CPython 3.12.15 and pytest 9.1.1 or 9.2.0.
+  [FastAPI encoder edits](https://github.com/dariuszpanas/pyrn/issues/314)
 - **Parallel Verify** can run one batch of small helper tests early on a
   fresh cache. This can keep unrelated imports on the same worker from
   invalidating the batch after a change. Each test keeps its dependency checks.

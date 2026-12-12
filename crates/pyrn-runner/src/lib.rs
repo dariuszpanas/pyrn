@@ -3966,6 +3966,7 @@ fn trace_graph_inputs_changed(
             || prev.listed_dirs != tr.listed_dirs
             || prev.metadata_inventory_dirs != tr.metadata_inventory_dirs
             || prev.finder_dirs != tr.finder_dirs
+            || prev.verified_run_module != tr.verified_run_module
             || prev.metadata_root_absent != tr.metadata_root_absent
             || prev.env_vars_read != tr.env_vars_read
             || prev.taint_reasons != tr.taint_reasons
@@ -5189,6 +5190,7 @@ fn merge_traces_union_non_destructive(
         // that all directory consumers qualify for the same narrowed receipt.
         prev.metadata_inventory_dirs.clear();
         prev.finder_dirs.clear();
+        prev.verified_run_module = None;
         if std::mem::take(&mut prev.metadata_root_absent) {
             prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &[".".to_owned()]);
         }
@@ -6922,6 +6924,7 @@ mod cas_config_tests {
             boot_absent_assets: vec!["data/old.conf".to_owned()],
             listed_dirs: vec!["data".to_owned()],
             finder_dirs: Vec::new(),
+            verified_run_module: None,
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_A".to_owned()]),
@@ -6977,6 +6980,7 @@ mod cas_config_tests {
             boot_absent_assets: vec!["data/new.conf".to_owned()],
             listed_dirs: vec!["data".to_owned(), "data/sub".to_owned()],
             finder_dirs: vec!["data/sub".to_owned()],
+            verified_run_module: None,
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_B".to_owned(), "ENV_A".to_owned()]),

@@ -110,6 +110,21 @@ selected tests execute without result reuse.
     A separate plugin scan, an interrupted lookup or incomplete evidence keeps the broader
     checks. [Collection during Django setup](https://github.com/dariuszpanas/pyrn/issues/406)
 
+    The same Linux versions support a standalone call such as
+    `runpy.run_module("examples.hello", run_name="__main__")`. The final name
+    can also come from a direct pytest parameter, as in `f"examples.{name}"`.
+    With symbol tracing, Verify checks which source ran for every variant.
+    It also tracks paths where a new package would take precedence over that
+    source. Changing the script or adding such a package makes the test run again.
+    Scripts that check `__name__` at module level still run because they can
+    take a different path when executed as a program.
+
+    Suppose the Python importer also saw `examples/other.py` while looking up
+    `hello`. Verify still tracks the listing and file contents. Editing a library
+    imported only by `other.py` can preserve the hit. An explicit directory scan,
+    a replacement loader or an incomplete trace keeps the broader checks.
+    [FastAPI tutorial tests](https://github.com/dariuszpanas/pyrn/issues/314)
+
     Suppose two tests in a module both look for a distribution under the same
     directory. One test also evaluates a forward reference. If the worker records
     a reflection warning at that evaluation, the test always runs. The other test

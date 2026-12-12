@@ -681,6 +681,8 @@ class _ActiveTestCapture:
         "read_assets",
         "boot_absent_assets",
         "listed_dirs",
+        "module_finders",
+        "run_module_source",
         "metadata_inventory_dirs",
         "metadata_root_absent",
         "env_vars_read",
@@ -706,6 +708,8 @@ class _ActiveTestCapture:
         self.read_assets: set[str] = set()
         self.boot_absent_assets: set[str] = set()
         self.listed_dirs: set[str] = set()
+        self.module_finders: set[str] = set()
+        self.run_module_source: str | None = None
         self.metadata_inventory_dirs: set[str] = set()
         self.metadata_root_absent = False
         self.env_vars_read: set[str] = set()
@@ -1064,6 +1068,19 @@ def _record_audit_dir_path(
     elif is_symlink:
         taint = "dynamic:symlink_read"
     if cap is not None:
+        call = tracer._pending_module
+        if (
+            call is not None and call.cap is cap and call.audited is None
+            and rel and rel != "." and taint is None and event == "os.listdir"
+            and call.source.startswith(rel + "/") and call.scan.pending is not None
+        ):
+            # A normal scan of the same path still wins. An interrupted scan
+            # cannot retire its count and an incomplete call stays reflective.
+            call.unowned_dirs[rel] = call.unowned_dirs.get(rel, 0) + 1
+            call.finder_dirs.add(rel)
+            with contextlib.suppress(Exception):
+                call.scan.audit(call.scan.get_frame(2), cap, rel, event, path_arg, call)
+            return
         if rel is not None:
             tracer._add_cap_dir(cap, rel)
         if taint is not None:
@@ -1418,6 +1435,9 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             and (event not in _DIRECTORY_AUDIT_EVENTS or not _custom_collection_hook_active(tracer))
         ):
             return
+    if event == "exec" and (call := getattr(tracer, "_pending_module", None)) is not None:
+        with contextlib.suppress(Exception):
+            call.audit(call.scan.get_frame(1), args[0])
     if event == "exec" and getattr(tracer, "_guarded_signatures", None):
         tracer.record_guarded_signature_evaluation()
     if event in ("code.__new__", "function.__new__") and tracer._type_registry_snapshots:
@@ -2936,9 +2956,15 @@ def _native_reentry_guard() -> Any:
             # Darwin reports None for SIGKILL and SIGSTOP. Neither can run a handler.
             uncatchable_signals = (9, 17)
 
-    def stock_signal_handlers() -> bool:
+    alarm = vars(_signal).get("SIGALRM")
+
+    def stock_signal_handlers(watched) -> bool:
         for signum in signals:
             handler = get_signal(signum)
+            if watched is not None and signum == alarm:
+                if handler is not watched:
+                    return False
+                continue
             if handler is None and (
                 signum in uncatchable_signals or (signum in fatal_signals and faults_enabled())
             ):
@@ -2952,8 +2978,8 @@ def _native_reentry_guard() -> Any:
     def gc_collections() -> tuple[int, ...]:
         return tuple_type(stat["collections"] for stat in gc_stats())
 
-    def checkpoint() -> Any:
-        if _UNVERIFIED_AUDIT_CALLBACK or callbacks or not stock_signal_handlers():
+    def checkpoint(watched=None) -> Any:
+        if _UNVERIFIED_AUDIT_CALLBACK or callbacks or not stock_signal_handlers(watched):
             return None
         collections = gc_collections()
 
@@ -2961,7 +2987,7 @@ def _native_reentry_guard() -> Any:
             # An empty callback list still permits cyclic finalizers.
             return (
                 not _UNVERIFIED_AUDIT_CALLBACK and not callbacks
-                and stock_signal_handlers() and gc_collections() == collections
+                and stock_signal_handlers(watched) and gc_collections() == collections
             )
 
         return unchanged
@@ -3112,6 +3138,277 @@ class _MetadataRootUse:
         self.search: Any = None
 
 
+class _RunModuleCall:
+    """One standalone runpy call. Keep the reflective warning until its return is proved."""
+
+    def __init__(self, tracer, frame, line, rel, sym_key):
+        self.caller, self.rel, self.sym_key = frame, rel, sym_key
+        self.scan = scan = tracer._stock_directory_monitor
+        self.cap = tracer.active
+        self.alarm = None
+        self.audited = self.started = None
+        self.unowned_dirs: dict[str, int] = {}
+        self.finder_dirs: set[str] = set()
+        self.epoch = _SIGNATURE_MONITOR_EPOCH
+        if (
+            scan is None or not scan.quiet(*scan.tools) or _UNVERIFIED_AUDIT_CALLBACK
+            or self.cap is None or self.cap.file_path != rel or self.cap.run_module_source is not None
+            or tracer.granularity == "file"
+            or tracer._fixture_capture_stack or rel in tracer._stale_reflect_files
+            or frame.f_code.co_qualname != self.cap.nodeid.partition("::")[2].partition("[")[0]
+        ):
+            raise ValueError
+        # Validate the whole line. A second reflective operation on the same
+        # line must never borrow this call's proof.
+        if scan.get_instructions.__code__ is not scan.instructions_code:
+            raise ValueError
+        ops = [op for op in scan.get_instructions(frame.f_code) if op.positions.lineno == line]
+        if (
+            ops[0].offset != frame.f_lasti or ops[0].opname != "LOAD_GLOBAL" or ops[0].argval != "runpy"
+            or ops[1].opname != "LOAD_ATTR" or ops[1].argval != "run_module"
+            or ops[2].opname != "LOAD_CONST" or type(ops[2].argval) is not str
+            or [op.opname for op in ops[-4:]] != ["LOAD_CONST", "KW_NAMES", "CALL", "POP_TOP"]
+            or ops[-4].argval != "__main__" or ops[-3].argval != ("run_name",) or ops[-2].arg != 2
+        ):
+            raise ValueError
+        # The parent of a Python frame points to the last CALL cache entry.
+        self.offset = ops[-1].offset - 2
+        name = ops[2].argval
+        if len(ops) != 7:
+            if (
+                len(ops) != 10 or not name.endswith(".") or ops[3].opname != "LOAD_FAST"
+                or ops[4].opname != "FORMAT_VALUE" or ops[4].arg != 0
+                or ops[5].opname != "BUILD_STRING" or ops[5].arg != 2
+                or tracer._direct_param_trace is None
+            ):
+                raise ValueError
+            param = ops[3].argval
+            value = frame.f_locals[param]
+            if (
+                type(value) is not str or not value.isidentifier()
+                or param not in tracer._direct_param_trace[1]()
+                or tracer._direct_param_trace[2].get(param) is not value
+            ):
+                raise ValueError
+            name += value
+        if not name.isascii() or not all(part.isidentifier() for part in name.split(".")):
+            raise ValueError
+        self.name = name
+        self.source = name.replace(".", "/") + ".py"
+        self.path = scan.root + self.source
+        self.paths = self.search_path()
+        module = frame.f_globals["runpy"]
+        if type(module) is not ModuleType or sys.modules["runpy"] is not module:
+            raise ValueError
+        self.namespace = vars(module)
+        if not self.stock_bindings():
+            raise ValueError
+        frozen = {c.co_name: c for c in scan.frozen("runpy").co_consts if type(c) is CodeType}
+        self.functions = {}
+        for key in ("run_module", "_get_module_details", "_run_code"):
+            fn = self.namespace[key]
+            if (
+                type(fn) is not FunctionType or fn.__globals__ is not self.namespace
+                or fn.__builtins__ is not scan.builtins or fn.__closure__ is not None
+                or scan.dumps(fn.__code__, 2) != scan.dumps(frozen[key], 2)
+            ):
+                raise ValueError
+            self.functions[key] = fn, fn.__code__
+        self.code = self.functions["run_module"][1]
+        tracer._arm_metadata_root_code(self.code, sys.monitoring.events.PY_RETURN)
+        if scan.checkpoint() is None:
+            self.watch_timeout(tracer)
+            if self.alarm is None:
+                raise ValueError
+
+    def search_path(self):
+        scan = self.scan
+        if type(sys.path) is not list or any(type(entry) is not str for entry in sys.path):
+            raise ValueError
+        paths = tuple(sys.path)
+        # A newly added external directory could provide a shadowing package
+        # on replay without any checkout input changing.
+        if tuple(p for p in paths if not (p == scan.root[:-1] or p.startswith(scan.root))) != scan.external_paths:
+            raise ValueError
+        return paths
+
+    def package_paths_match(self):
+        if self.search_path() != self.paths:
+            return False
+        # Check the actual search locations, including already loaded
+        # packages. A namespace can include the same checkout root twice.
+        scan = self.scan
+        parts = self.name.split(".")
+        for i in range(1, len(parts)):
+            package = sys.modules[".".join(parts[:i])]
+            if type(package) is not ModuleType:
+                return False
+            paths = vars(package)["__path__"]
+            if type(paths) is scan.namespace_path:
+                paths = scan.instance_dict(paths, scan.namespace_path)["_path"]
+            expected = scan.root + "/".join(parts[:i])
+            if type(paths) is not list or not paths or any(type(p) is not str or p != expected for p in paths):
+                return False
+        return True
+
+    def stock_bindings(self):
+        scan = self.scan
+        return (
+            self.namespace.get("exec", scan.builtins["exec"]) is scan.execute
+            and scan.builtins["compile"] is scan.compile and io.open is scan.read
+            and scan.external["SourceFileLoader"] is scan.source_loader
+            and scan.member(scan.source_loader, "get_code") is scan.get_code
+            and scan.get_code.__code__ is scan.loader_code
+        )
+
+    def watch_timeout(self, tracer):
+        # pytest-timeout 2.4.0 uses SIGALRM while running an item. Watch the
+        # actual handler without changing the deadline or replacing the signal.
+        handler = self.scan.get_alarm()
+        if type(handler) is not FunctionType or not self.scan.matches(
+            handler.__code__, "a7f3faff37a20a04102b931cb5451d402552149ac88fc1adbb69986a7aec5f56"
+        ):
+            return
+        namespace = handler.__globals__
+        timeout = namespace.get("timeout_sigalrm")
+        if (
+            sys.modules.get("pytest_timeout") is None or namespace is not vars(sys.modules["pytest_timeout"])
+            or type(timeout) is not FunctionType or timeout.__globals__ is not namespace
+            or not self.scan.matches(timeout.__code__, "973f1b034bfc08c20f94e7958bfe5f55e61fdfe4254822fd5c4c6a427ebb6cb5")
+            or handler.__closure__[0].cell_contents is not tracer._active_item
+        ):
+            return
+        delay, interval = self.scan.get_timer()
+        if interval != 0 or delay <= 0 or self.scan.checkpoint(handler) is None:
+            return
+        tracer._arm_metadata_root_code(handler.__code__, sys.monitoring.events.PY_START)
+        self.alarm = handler, handler.__code__, timeout, timeout.__code__, delay
+
+    def deadline_unchanged(self):
+        if self.alarm is None:
+            return True
+        handler, code, timeout, timeout_code, delay = self.alarm
+        left, interval = self.scan.get_timer()
+        return (
+            0 < left <= delay and interval == 0 and self.scan.get_alarm() is handler
+            and handler.__code__ is code and handler.__globals__.get("timeout_sigalrm") is timeout
+            and timeout.__code__ is timeout_code
+        )
+
+    def audit(self, frame, code):
+        # The exec event and the actual module entry must agree on both
+        # the code object and the frame of the frozen helper that runs it.
+        parent = frame.f_back
+        if (
+            self.audited is None and frame.f_code is self.functions["_run_code"][1]
+            and frame.f_globals is self.namespace and frame.f_lasti == 220
+            and parent.f_code is self.code and parent.f_globals is self.namespace and parent.f_lasti == 98
+            and parent.f_back is self.caller and self.caller.f_lasti == self.offset
+            and type(code) is CodeType and code.co_filename == self.path and code.co_name == "<module>"
+            and parent.f_locals.get("code") is code and frame.f_locals.get("code") is code
+            and self.package_paths_match()
+        ):
+            self.audited = frame, code
+
+    def enter(self, frame):
+        if self.audited is not None and self.audited[0] is frame.f_back and self.audited[1] is frame.f_code:
+            self.started = frame.f_globals
+
+    def finish(self, tracer, frame, result):
+        scan = self.scan
+        local = frame.f_locals
+        if (
+            self.started is None or self.started is not result or tracer.active is not self.cap
+            or frame.f_back is not self.caller or self.caller.f_lasti != self.offset
+            or self.audited[0].f_back is not frame or self.audited[1] is not local["code"]
+            # Import analysis skips hazards inside __main__ guards. Executing
+            # a script with such a guard needs a different dependency proof.
+            or "__name__" in local["code"].co_names
+            or local["init_globals"] is not None or local["alter_sys"] is not False
+            or type(local["mod_name"]) is not str or local["mod_name"] != self.name
+            or type(local["run_name"]) is not str or local["run_name"] != "__main__"
+            or any(self.namespace[k] is not fn or fn.__code__ is not c for k, (fn, c) in self.functions.items())
+            or self.epoch != _SIGNATURE_MONITOR_EPOCH or not scan.quiet(*scan.tools) or _UNVERIFIED_AUDIT_CALLBACK
+            or not self.stock_bindings() or not self.deadline_unchanged() or not self.package_paths_match()
+            or self.source not in self.cap.executed_py_files
+            or self.source + "::<module>" not in self.cap.executed_symbols
+            or self.source in tracer._stale_reflect_files or self.rel in tracer._stale_reflect_files
+        ):
+            return False
+        spec = scan.instance_dict(local["mod_spec"], scan.spec_type)
+        loader_cls = scan.source_loader
+        slot = scan.member(loader_cls, "__dict__")
+        if type(spec["loader"]) is not loader_cls or type(slot) is not GetSetDescriptorType:
+            return False
+        loader = slot.__get__(spec["loader"])
+        if (
+            type(spec["origin"]) is not str or spec["origin"] != self.path
+            or type(loader["path"]) is not str or loader["path"] != self.path
+            or type(loader["name"]) is not str or loader["name"] != self.name
+            or set(loader) != {"name", "path"}
+            or type(spec["name"]) is not str or spec["name"] != self.name
+            or spec["submodule_search_locations"] is not None or result.get("__spec__") is not local["mod_spec"]
+        ):
+            return False
+        # Bind the executed code itself. A source filename alone is also
+        # compatible with a stale bytecode cache or a substituted loader.
+        missing = self.resolve_inputs(tracer)
+        if missing is None or scan.lstat(self.path).st_mode & 0o170000 != 0o100000:
+            return False
+        with scan.read(self.path, "rb") as src:
+            original = scan.compile(src.read().decode("utf-8-sig"), self.path, "exec", dont_inherit=True)
+        if scan.dumps(local["code"], 2) != scan.dumps(original, 2):
+            return False
+        tracer._add_cap_asset(self.cap, self.source)
+        self.cap.boot_absent_assets.update(missing)
+        self.cap.run_module_source = self.source
+        self.cap.module_finders.update(self.finder_dirs)
+        self.cap.listed_dirs.update(self.unowned_dirs)
+        return True
+
+    def resolve_inputs(self, tracer):
+        scan = self.scan
+        # Namespace parents and a same-name package can change resolution
+        # without modifying the executed file. Verify their absence on replay.
+        stem = self.source[:-3]
+        extensions = scan.extensions
+        missing = {stem, *(stem + suffix for suffix in extensions)}
+        prefixes = stem.split("/")
+        for i in range(1, len(prefixes)):
+            folder = "/".join(prefixes[:i])
+            init = folder + "/__init__.py"
+            if scan.lstat(scan.root + folder).st_mode & 0o170000 != 0o040000:
+                return None
+            try:
+                stat = scan.lstat(scan.root + init)
+            except FileNotFoundError:
+                missing.update((init, init + "c", folder + ".py", folder + ".pyc"))
+                missing.update(folder + suffix for suffix in extensions)
+            else:
+                if stat.st_mode & 0o170000 != 0o100000 or stat.st_size:
+                    return None
+                tracer._add_cap_asset(self.cap, init)
+            missing.update(folder + "/__init__" + suffix for suffix in extensions)
+        # An extra search root inside the checkout can introduce another
+        # namespace portion or shadow the original package on the next run.
+        for entry in self.paths:
+            if not entry.startswith("/"):
+                return None
+            if entry.startswith(scan.root) and entry != scan.root:
+                directory = entry[len(scan.root):].rstrip("/")
+                if any(part in ("", ".", "..") for part in directory.split("/")):
+                    return None
+                candidate = directory + "/" + prefixes[0]
+                missing.update(candidate + suffix for suffix in ("", ".py", ".pyc", *extensions))
+        for path in missing:
+            try:
+                scan.lstat(scan.root + path)
+            except FileNotFoundError:
+                continue
+            return None
+        return missing
+
+
 class _StockDirectoryMonitor:
     """Discharge only the unowned listing in a completed stock collection call.
 
@@ -3124,7 +3421,18 @@ class _StockDirectoryMonitor:
         import pathlib
         import pluggy
 
+        import _imp
+        import _signal
+        import dis
+        import marshal
+
         self.pending = None
+        self.matches = matches
+        alarm, timer = _signal.getsignal, _signal.getitimer
+        if type(timer) is not BuiltinFunctionType or timer.__self__ is not _signal or timer.__name__ != "getitimer":
+            raise ValueError("unverified signal timer")
+        self.get_alarm = lambda signum=_signal.SIGALRM: alarm(signum)
+        self.get_timer = lambda which=_signal.ITIMER_REAL: timer(which)
         self.get_frame = get_frame
         self.checkpoint = checkpoint
         self.instance_dict = instance_dict
@@ -3151,6 +3459,24 @@ class _StockDirectoryMonitor:
         self.find = self.finder.find_spec.__code__
         self.get_spec = self.path_finder._get_spec.__code__
         self.find_spec = self.path_finder.find_spec.__code__
+        # Pin native operations before loading conftests and project plugins.
+        self.get_instructions = dis.get_instructions
+        self.instructions_code = dis.get_instructions.__code__
+        self.frozen = _imp.get_frozen_object
+        self.dumps = marshal.dumps
+        self.read = io.open
+        self.compile = builtins.compile
+        self.execute = builtins.exec
+        self.lstat = native.lstat
+        self.extensions = tuple(_imp.extension_suffixes())
+        self.external_paths = tuple(
+            p for p in sys.path if type(p) is str and not (p == self.root[:-1] or p.startswith(self.root))
+        )
+        self.namespace_path = self.external["_NamespacePath"]
+        self.source_loader = self.external["SourceFileLoader"]
+        self.spec_type = sys.modules["_frozen_importlib"].ModuleSpec
+        self.get_code = self.source_loader.get_code
+        self.loader_code = self.get_code.__code__
         self.scandir = None
         # These fingerprints cover the bytecode, nested code and the call and
         # return offsets below. Never use filenames or qualnames as evidence.
@@ -3255,7 +3581,7 @@ class _StockDirectoryMonitor:
             and self.stock_hooks(parent.f_locals["config"])
         )
 
-    def begin(self, frame, offset, callee, arg, cap):
+    def begin(self, frame, offset, callee, arg, cap, call=None):
         if frame.f_code is self.fill and offset == 104 and callee is self.listdir and type(arg) is str:
             if not arg.startswith(self.root):
                 return
@@ -3271,7 +3597,8 @@ class _StockDirectoryMonitor:
             return
         if not self.stock_caller(frame, path):
             return
-        unchanged = self.checkpoint()
+        alarm = call.alarm[0] if call is not None and call.alarm is not None else None
+        unchanged = self.checkpoint(alarm)
         if unchanged is not None:
             self.pending = (frame, cap, path, event, unchanged, None, None)
 
@@ -5435,6 +5762,7 @@ class _WorkerTracer:
         self._metadata_monitor: _MetadataLookupMonitor | None = None
         self._metadata_root_guard: Any = None
         self._stock_directory_monitor: _StockDirectoryMonitor | None = None
+        self._pending_module: _RunModuleCall | None = None
         self._metadata_root_boot_watch = metadata_root_watch
         self._metadata_root_codes: dict[int, tuple[CodeType, int]] = {}
         self._metadata_root_listing: _MetadataRootListing | None = None
@@ -5968,6 +6296,13 @@ class _WorkerTracer:
                     frame, lineno, (self.tool_id, self.repo_tool_id), tainted_lines
                 ):
                     return None
+        if lineno is not None and "run_module" in code.co_names and self._stock_directory_monitor is not None:
+            self._taint_unfinished_module()
+            with contextlib.suppress(Exception):
+                frame = self._stock_directory_monitor.get_frame(1)
+                if frame.f_code is code:
+                    self._pending_module = _RunModuleCall(self, frame, lineno, rel, sym_key)
+                    return None
         if self._check_resolved_signature is not None and lineno is not None:
             try:
                 frame = sys._getframe(1)
@@ -6258,6 +6593,7 @@ class _WorkerTracer:
         self._finish_metadata_root_use()
         self._metadata_root_listing = None
         self._metadata_root_receipt = None
+        self._taint_unfinished_module()
         self._taint_unfinished_signature()
         self._taint_unfinished_loaded_module_path()
         self._discard_pending_type_exports()
@@ -6302,6 +6638,7 @@ class _WorkerTracer:
         """Start capturing import/collection-time env vars, file reads, and dir listings."""
         self._finish_metadata_root_use()
         self._metadata_root_listing = None
+        self._taint_unfinished_module()
         self.active = None
         self.collect_cap = _CollectionCapture()
         self._unit_collect_cap = self.collect_cap
@@ -6662,9 +6999,12 @@ class _WorkerTracer:
         if scan is not None and (code is scan.fill or code is scan.scandir):
             if offset in (40, 104, 260):
                 scan.pending = None
-                if _ACTIVE_TRACER is self and self.active is None and self.collect_cap is not None:
+                owner = self.collect_cap if self.active is None else (
+                    self.active if self._pending_module is not None and code is scan.fill else None
+                )
+                if _ACTIVE_TRACER is self and owner is not None:
                     with contextlib.suppress(Exception):
-                        scan.begin(scan.get_frame(1), offset, callee, path, self.collect_cap)
+                        scan.begin(scan.get_frame(1), offset, callee, path, owner, self._pending_module)
             return
         if code.co_qualname in ("_register_fork_hooks", "_add_audit_hook"):
             _PENDING_FORK_AUDIT_CALL = None
@@ -6734,6 +7074,7 @@ class _WorkerTracer:
                 self._add_cap_dir(use.cap, use.rel)
 
     def _reset_metadata_root(self) -> None:
+        self._taint_unfinished_module()
         self._finish_metadata_root_use()
         self._metadata_root_listing = None
         self._metadata_root_receipt = None
@@ -6905,7 +7246,21 @@ class _WorkerTracer:
         mon.set_local_events(self.tool_id, code, previous | mon.events.PY_RETURN)
         self._endpoint_context_codes[id(code)] = (code, previous, memo_return, id(frame.f_globals))
 
+    def _taint_unfinished_module(self) -> None:
+        call, self._pending_module = self._pending_module, None
+        if call is not None:
+            call.cap.listed_dirs.update(call.finder_dirs)
+            self._add_cap_taint(call.cap, f"dynamic:reflect_line:{call.sym_key}")
+
     def _on_py_return(self, code: CodeType, offset: int, value: Any) -> None:
+        call = self._pending_module
+        if call is not None and code is call.code:
+            if _ACTIVE_TRACER is self and offset == 100:
+                with contextlib.suppress(Exception):
+                    if call.finish(self, call.scan.get_frame(1), value):
+                        self._pending_module = None
+            self._taint_unfinished_module()
+            return
         if self._direct_param_guard is not None and code is self._direct_param_guard[0]:
             if self._direct_param_trace is not None and _ACTIVE_TRACER is self:
                 try:
@@ -6928,9 +7283,10 @@ class _WorkerTracer:
         scan = self._stock_directory_monitor
         if scan is not None and (code is scan.fill or code is scan.scandir):
             pending, scan.pending = scan.pending, None
-            if pending is not None and _ACTIVE_TRACER is self and self.active is None:
+            if pending is not None and _ACTIVE_TRACER is self:
                 with contextlib.suppress(Exception):
-                    scan.finish(pending, scan.get_frame(1), offset, value, self.collect_cap)
+                    owner = self.collect_cap if self.active is None else self.active
+                    scan.finish(pending, scan.get_frame(1), offset, value, owner)
             return
         if (
             (self._metadata_root_listing is not None or self._metadata_root_use is not None)
@@ -7005,6 +7361,13 @@ class _WorkerTracer:
 
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
+        call = self._pending_module
+        if call is not None and call.alarm is not None and code is call.alarm[1]:
+            self._taint_unfinished_module()
+            return None
+        if self._pending_module is not None and code.co_name == "<module>":
+            with contextlib.suppress(Exception):
+                self._pending_module.enter(self._pending_module.scan.get_frame(1))
         watch_root = self._metadata_root_guard is not None and code.co_qualname in ("FastPath.children", "Lookup.search")
         if watch_root:
             with contextlib.suppress(Exception):
@@ -7059,6 +7422,9 @@ class _WorkerTracer:
 
     def _on_repo_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
+        if self._pending_module is not None and code.co_name == "<module>":
+            with contextlib.suppress(Exception):
+                self._pending_module.enter(self._pending_module.scan.get_frame(1))
         cid = id(code)
         entry = self._repo_code_rels.get(cid)
         if entry is not None:
@@ -7170,6 +7536,8 @@ class _WorkerTracer:
         return None
 
     def begin_test(self, item: Any, *, fast_path: bool = False) -> None:
+        if self._pending_module is not None:
+            self._taint_unfinished_module()
         rel_file = _normalize_repo_rel(getattr(item, "path", ""), self.root_str, self.root_lower)
         if rel_file is None:
             rel_file = str(getattr(item, "path", "")).replace("\\", "/")
@@ -7227,6 +7595,7 @@ class _WorkerTracer:
                 self._invalid_reexports.add(witness)
 
     def end_test(self, outcome: str) -> dict[str, Any] | None:
+        self._taint_unfinished_module()
         direct, self._direct_param_trace = self._direct_param_trace, None
         self._finish_metadata_root_use()
         self._metadata_root_listing = None
@@ -7319,10 +7688,13 @@ class _WorkerTracer:
         # Ordinary observations always dominate, including those inherited from
         # collection, shared imports and cached fixtures. Never serialize entry names.
         retained = self._retained_collection_cap
-        if cap.listed_dirs or cap.metadata_inventory_dirs or retained.finder_dirs:
-            rec["listed_dirs"] = sorted(cap.listed_dirs | cap.metadata_inventory_dirs | retained.finder_dirs)
-            if retained.finder_dirs:
-                verified_imports = retained.finder_dirs - cap.listed_dirs - cap.metadata_inventory_dirs
+        finders = retained.finder_dirs | cap.module_finders if cap.module_finders else retained.finder_dirs
+        if cap.run_module_source is not None and not taint_reasons:
+            rec["verified_run_module"] = cap.run_module_source
+        if cap.listed_dirs or cap.metadata_inventory_dirs or finders:
+            rec["listed_dirs"] = sorted(cap.listed_dirs | cap.metadata_inventory_dirs | finders)
+            if finders:
+                verified_imports = finders - cap.listed_dirs - cap.metadata_inventory_dirs
                 for collection in (self._boot_collect_cap, retained, self._unit_collect_cap):
                     if collection is not None:
                         verified_imports.difference_update(collection.unowned_dirs)
@@ -7331,7 +7703,7 @@ class _WorkerTracer:
             # A reflection warning still forces this case to execute. Keep its
             # independent directory evidence for clean siblings, but only for
             # observed reflection sites. Any ordinary listing still wins.
-            if (verified := cap.metadata_inventory_dirs - cap.listed_dirs - retained.finder_dirs) and all(
+            if (verified := cap.metadata_inventory_dirs - cap.listed_dirs - finders) and all(
                 reason.startswith("dynamic:reflect_line:")
                 and reason.removeprefix("dynamic:reflect_line:") in cap.executed_symbols
                 for reason in taint_reasons
@@ -10867,7 +11239,7 @@ def _stock_direct_param_guard(trusted_pytest_dir: str, trusted_site_dirs: tuple[
         }
         if not candidates:
             return None
-        observed: set[str] = set()
+        observed: dict[str, Any] = {}
 
         def returned(value: Any) -> None:
             # A callspec alone also describes indirect fixtures. Require the real
@@ -10891,14 +11263,14 @@ def _stock_direct_param_guard(trusted_pytest_dir: str, trusted_site_dirs: tuple[
                 and attr(request, "_parent_request") is parent and valid(name, fixture)
                 and value is attr(request, "param") and value is params[name] and name not in observed
             ):
-                observed.add(name)
+                observed[name] = value
             else:
                 candidates.pop(name)
 
         def finish() -> list[str]:
             return sorted(name for name in observed if name in candidates and valid(name, candidates[name]))
 
-        return returned, finish
+        return returned, finish, observed
 
     return code, begin
 

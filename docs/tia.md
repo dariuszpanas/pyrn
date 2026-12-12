@@ -214,9 +214,11 @@ The embedded worker (`pyrn_worker.py`) and standalone pytest plugin
    - Observes `open` (read modes only, ignoring `.pyc`) -> `read_assets` (emitting `dynamic:symlink_read` for repo-interior and out-of-repo symlinks and `dynamic:external_file_read` for non-benign external paths including `<venv>/src/`).
    - Observes `os.listdir` and `os.scandir` -> `listed_dirs` (also subscribes `dir_watchers`, including `"."`, for newly created files).
      In Unreleased, the embedded worker can mark a subset of `listed_dirs` as
-     `finder_dirs` when a collection hook only listed them through verified import
-     lookups. Directory entries and indexed file contents still affect test selection
-     and cache keys.
+     `finder_dirs` when a collection hook or a standalone `runpy.run_module` call
+     listed them only through verified import lookups. `verified_run_module`
+     records the checkout-relative path of the script that ran. Only result
+     cache lookups use that evidence to narrow dependencies. Directory entries
+     and indexed file contents still affect test selection and cache keys.
    - Records `dynamic:subprocess.Popen` when a test or its collection code launches a child.
      The Unreleased tracer omits command arguments, including inline scripts. Files opened by the
      traced Python process still appear in `read_assets`. Child reads are unknown, so

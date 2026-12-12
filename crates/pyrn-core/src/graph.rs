@@ -735,6 +735,14 @@ pub(crate) struct IndexedClosure {
     pub has_unresolved_ns: bool,
 }
 
+// Present only when building a result cache key. Impact selection and
+// ordinary graph queries keep the complete dynamic execution fallback.
+#[derive(Clone, Copy)]
+struct CacheDirectoryScope<'a> {
+    inventories: Option<&'a BTreeMap<String, String>>,
+    verified_finders: bool,
+}
+
 enum ClosureWalk {
     Unpruned,
     FallbackOnNamespace,
@@ -761,6 +769,7 @@ struct CompiledEdge {
     next_id: u32,
     allows_restricted: bool,
     only_repo_asset: bool,
+    finder_only: bool,
     has_asset_kind: bool,
     only_settings: bool,
     pure_import_kinds: bool,
@@ -3940,9 +3949,17 @@ impl DependencyGraph {
                     && !agg
                         .taint_reasons
                         .contains("dynamic:unverified_directory_path")
-                    && py_files
-                        .get(&test_file)
-                        .is_some_and(|p| !p.parse_fallback && !p.uses_dynamic_file_exec))
+                    && py_files.get(&test_file).is_some_and(|p| {
+                        !p.parse_fallback
+                            && (!p.uses_dynamic_file_exec
+                                || (agg.verified_reflect_lines
+                                    && agg.all_passed()
+                                    && agg.taint_reasons.is_empty()
+                                    && agg.run_module_count == agg.dynamic_test_count
+                                    // Importing runpy sets module_dynamic_file_exec.
+                                    // Reject mixed loaders and any additional dynamic reason.
+                                    && p.dynamic_import_reasons.as_slice() == ["import:runpy", "runpy.run_module"]))
+                    }))
                 .then(|| agg.inventory_symbol_paths(&agg.finder_dirs))
                 .flatten();
                 for py_dep in agg.executed_py_files.iter().chain(
@@ -4173,6 +4190,12 @@ impl DependencyGraph {
                     allows_restricted: detail.kinds.contains(&EdgeKind::StaticImport)
                         || detail.kinds.contains(&EdgeKind::PackageInit),
                     only_repo_asset,
+                    // The finder overlay adds its kind last, without a symbol
+                    // observation. Even one independent read calls record().
+                    finder_only: only_repo_asset
+                        && detail.non_fixture_symbols.is_none()
+                        && detail.kinds.len() == 1
+                        && detail.kinds.contains(&EdgeKind::DynamicTraceAsset),
                     has_asset_kind: detail.kinds.iter().any(|k| {
                         matches!(
                             k,
@@ -4461,6 +4484,19 @@ impl DependencyGraph {
                         .collect();
                     for r in &d.taint_reasons {
                         taint_reasons.insert(r.clone());
+                    }
+                    // A warm importer may not list anything. Require an observed
+                    // target even in that case and for every parameter variant.
+                    if self_py.is_some_and(|p| {
+                        p.symbol_dynamic_file_exec.contains(self_top_sym)
+                            && p.dynamic_import_reasons
+                                .iter()
+                                .any(|r| r == "runpy.run_module")
+                    }) && (!has_verified_reflect_lines
+                        || !has_verified_symbols
+                        || d.run_module_count != d.dynamic_test_count)
+                    {
+                        taint_reasons.insert("dynamic:unverified_run_module".to_owned());
                     }
                     for py_dep in &d.executed_py_files {
                         let norm_py = normalize_rel_path(py_dep);
@@ -5832,7 +5868,10 @@ impl DependencyGraph {
             start_file,
             symbol_aware,
             self.initializer_preamble_traces.get(start_file),
-            inventories,
+            Some(CacheDirectoryScope {
+                inventories,
+                verified_finders: symbol_aware,
+            }),
         )
     }
 
@@ -5889,7 +5928,7 @@ impl DependencyGraph {
         start_file: &str,
         symbol_aware: bool,
         initializer_preambles: Option<&BTreeSet<String>>,
-        inventories: Option<&BTreeMap<String, String>>,
+        cache: Option<CacheDirectoryScope<'_>>,
     ) -> Option<IndexedClosure> {
         let &start_id = self.node_index.get(start_file)?;
         let scoped = if symbol_aware {
@@ -5897,7 +5936,7 @@ impl DependencyGraph {
                 start_id,
                 ClosureWalk::FallbackOnSourceOrNamespace,
                 initializer_preambles,
-                inventories,
+                cache,
             )
         } else {
             None
@@ -5906,7 +5945,7 @@ impl DependencyGraph {
         // unpruned walk from the root as soon as the scoped walk encounters that
         // fallback, so its result also includes hazards on later branches.
         let mut closure =
-            scoped.unwrap_or_else(|| self.walk_unpruned_dependency_closure(start_id, inventories));
+            scoped.unwrap_or_else(|| self.walk_unpruned_dependency_closure(start_id, cache));
         if closure.source_introspection {
             for (i, slot) in closure.visited.iter().enumerate() {
                 if slot.is_some() && !self.node_meta[i].is_hub {
@@ -5920,9 +5959,9 @@ impl DependencyGraph {
     fn walk_unpruned_dependency_closure(
         &self,
         start_id: u32,
-        inventories: Option<&BTreeMap<String, String>>,
+        cache: Option<CacheDirectoryScope<'_>>,
     ) -> IndexedClosure {
-        self.try_walk_dependency_closure_indexed(start_id, ClosureWalk::Unpruned, None, inventories)
+        self.try_walk_dependency_closure_indexed(start_id, ClosureWalk::Unpruned, None, cache)
             .expect("unpruned closure does not fall back")
     }
 
@@ -5932,7 +5971,7 @@ impl DependencyGraph {
         start_id: u32,
         mode: ClosureWalk,
         initializer_preambles: Option<&BTreeSet<String>>,
-        inventories: Option<&BTreeMap<String, String>>,
+        cache: Option<CacheDirectoryScope<'_>>,
     ) -> Option<IndexedClosure> {
         let symbol_aware = !matches!(mode, ClosureWalk::Unpruned);
         let fallback_on_source = matches!(mode, ClosureWalk::FallbackOnSourceOrNamespace);
@@ -6039,7 +6078,7 @@ impl DependencyGraph {
                 }
 
                 let nid = edge.next_id as usize;
-                if let Some(proofs) = inventories
+                if let Some(proofs) = cache.and_then(|scope| scope.inventories)
                     && curr_id == start_id
                     && edge.only_repo_asset
                     && self.inventory_only_edge(
@@ -6051,8 +6090,14 @@ impl DependencyGraph {
                     continue;
                 }
                 let next_meta = &self.node_meta[nid];
-                let want_expand =
-                    !(edge.only_repo_asset && !meta.can_exec_assets && next_meta.is_py);
+                // Inventory bytes stay in the closure. A real import or
+                // execution reached on another path can still expand the node.
+                let listing = curr_id == start_id
+                    && edge.finder_only
+                    && cache.is_some_and(|scope| scope.verified_finders);
+                let want_expand = !(edge.only_repo_asset
+                    && (!meta.can_exec_assets || listing)
+                    && next_meta.is_py);
 
                 if edge.has_asset_kind && !next_meta.is_hub {
                     raw_source_flags[nid] = true;

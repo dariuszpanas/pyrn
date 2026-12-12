@@ -15,6 +15,118 @@ use pyrn_core::{
 };
 
 #[test]
+fn run_module_finder_requires_every_call_and_preserves_observed_dependencies() {
+    const FILE: &str = "tests/test_run.py";
+    const BACKEND: &str = "sys.monitoring+audit+environ+symbols+reflect_lines";
+    const SIBLING: &str = "examples/unused.py";
+    let mut tree = InMemoryTree::default();
+    tree.insert(FILE, b"import runpy\nimport pytest\n@pytest.mark.parametrize('target', ['one', 'two'])\ndef test_run(target):\n    runpy.run_module(f'examples.{target}', run_name='__main__')\n".to_vec());
+    tree.insert("examples/__init__.py", Vec::new());
+    tree.insert(
+        "examples/one.py",
+        b"from helper import value\nprint(value)\n".to_vec(),
+    );
+    tree.insert("examples/two.py", b"print(2)\n".to_vec());
+    tree.insert("helper.py", b"value = 1\n".to_vec());
+    tree.insert(SIBLING, b"from other import value\n".to_vec());
+    tree.insert("other.py", b"value = 2\n".to_vec());
+    let rows = ["one", "two"].map(|name| {
+        let path = format!("examples/{name}.py");
+        DynamicTestTrace {
+            nodeid: format!("{FILE}::test_run[{name}]"),
+            file_path: FILE.to_owned(),
+            outcome: "passed".to_owned(),
+            executed_py_files: vec![FILE.to_owned(), path.clone()],
+            executed_symbols: vec![format!("{FILE}::test_run"), format!("{path}::<module>")],
+            read_assets: vec![path.clone()],
+            boot_absent_assets: vec![format!("examples/{name}")],
+            verified_run_module: Some(path),
+            listed_dirs: vec!["examples".to_owned()],
+            finder_dirs: vec!["examples".to_owned()],
+            ..DynamicTestTrace::default()
+        }
+    });
+    let key = |tree: &InMemoryTree, traces: &[DynamicTestTrace], backend: &str| {
+        let index = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            traces,
+            0.0,
+            "3.12.15".to_owned(),
+            backend.to_owned(),
+        ));
+        let graph = DependencyGraph::build_with_verified_boot_absence(
+            tree,
+            Some(&index),
+            GraphConfig::default(),
+            &BTreeSet::from(["examples/one".to_owned(), "examples/two".to_owned()]),
+        );
+        assert!(graph.py_files[FILE].uses_dynamic_file_exec);
+        graph
+            .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|r| r.file_path == FILE)
+            .unwrap()
+    };
+    let mut warm = rows.clone();
+    for row in &mut warm {
+        row.listed_dirs.clear();
+        row.finder_dirs.clear();
+    }
+    assert!(!key(&tree, &warm, BACKEND).safety.is_tainted());
+    warm[1].read_assets.clear();
+    warm[1].executed_py_files.truncate(1);
+    assert!(key(&tree, &warm, BACKEND).safety.is_tainted());
+    warm[1].verified_run_module = None;
+    assert!(key(&tree, &warm, BACKEND).safety.is_tainted());
+
+    let before = key(&tree, &rows, BACKEND);
+    assert!(!before.safety.is_tainted(), "{before:?}");
+    let mut unrelated = tree.clone();
+    unrelated.insert("other.py", b"value = 3\n".to_vec());
+    assert_eq!(before.cache_key, key(&unrelated, &rows, BACKEND).cache_key);
+    // Even bytes of unexecuted siblings remain covered. Only their imports
+    // are out of scope. A transitive import of the target stays covered too.
+    for path in ["helper.py", "examples/one.py", "examples/two.py", SIBLING] {
+        let mut edited = tree.clone();
+        edited.insert(path, b"value = 4\n".to_vec());
+        assert_ne!(
+            before.cache_key,
+            key(&edited, &rows, BACKEND).cache_key,
+            "{path}"
+        );
+    }
+    for mode in [
+        "incomplete",
+        "unverified",
+        "read",
+        "import",
+        "scan",
+        "unobserved",
+        "partial",
+    ] {
+        let mut altered = rows.clone();
+        let mut backend = BACKEND;
+        match mode {
+            "incomplete" => altered[1].verified_run_module = None,
+            "unverified" => backend = "sys.monitoring+audit+environ+symbols",
+            "read" => altered[1].read_assets.push(SIBLING.to_owned()),
+            "import" => altered[1]
+                .executed_symbols
+                .push(format!("{SIBLING}::<module>")),
+            "scan" => altered[1].finder_dirs.clear(),
+            "unobserved" => altered[1].executed_py_files.truncate(1),
+            "partial" => altered[1].executed_symbols.truncate(1),
+            _ => unreachable!(),
+        }
+        let initial = key(&tree, &altered, backend);
+        assert!(
+            initial.safety.is_tainted()
+                || initial.cache_key != key(&unrelated, &altered, backend).cache_key,
+            "{mode}"
+        );
+    }
+}
+
+#[test]
 fn finder_listing_tracks_contents_without_executing_unrelated_functions() {
     const FILE: &str = "tests/test_lookup.py";
     const PATH: &str = "pkg/other.py";
@@ -1346,6 +1458,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             listed_dirs: Vec::new(),
             metadata_inventory_dirs: Vec::new(),
             finder_dirs: Vec::new(),
+            verified_run_module: None,
             metadata_root_absent: false,
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),
