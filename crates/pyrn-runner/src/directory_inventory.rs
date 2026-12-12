@@ -171,22 +171,43 @@ impl MetadataRootWatch {
 
         let mut buf = [MaybeUninit::uninit(); 4096];
         let mut reader = Reader::new(self.events, &mut buf);
-        // Accept only the named regular output's removal/recreation. Queue
-        // overflow, an ignored watch, a rename or an ambiguous name rejects it.
+        // Tests can create and remove temporary files and directories in the root.
+        // Only an empty distribution lookup can ignore a balanced pair. A
+        // normal directory consumer still checks the full directory version.
+        let mut temporary = BTreeMap::new();
         for _ in 0..MAX_DIRECTORY_ENTRIES {
             let event = match reader.next() {
-                Err(rustix::io::Errno::AGAIN) => return true,
+                Err(rustix::io::Errno::AGAIN) => return temporary.is_empty(),
                 Err(_) => return false,
                 Ok(event) => event,
             };
+            let Some(name) = event.file_name().and_then(|s| s.to_str().ok()) else {
+                return false;
+            };
+            let is_dir = event.events().contains(ReadFlags::ISDIR);
+            let action = event.events() - ReadFlags::ISDIR;
             if event.wd() != self.root_watch
-                || !matches!(event.events(), ReadFlags::CREATE | ReadFlags::DELETE)
-                || !event
-                    .file_name()
-                    .and_then(|s| s.to_str().ok())
-                    .is_some_and(|name| self.outputs.contains(name))
+                || !matches!(action, ReadFlags::CREATE | ReadFlags::DELETE)
+                || pyrn_core::graph::is_root_metadata_candidate_path(name)
             {
                 return false;
+            }
+            if self.outputs.contains(name) {
+                if is_dir {
+                    return false;
+                }
+            } else {
+                if !name.is_ascii() {
+                    return false;
+                }
+                let paired = if action == ReadFlags::CREATE {
+                    temporary.insert(name.to_owned(), is_dir).is_none()
+                } else {
+                    temporary.remove(name) == Some(is_dir)
+                };
+                if !paired {
+                    return false;
+                }
             }
         }
         false
@@ -516,7 +537,41 @@ mod tests {
         };
         fs::remove_file(&output).unwrap();
         fs::write(&output, b"replacement").unwrap();
+        let scratch = root.path().join("scratch.bin");
+        let scratch_dir = root.path().join("static");
+        fs::create_dir(&scratch_dir).unwrap();
+        fs::write(&scratch, b"temporary").unwrap();
+        fs::remove_dir(&scratch_dir).unwrap();
+        fs::remove_file(&scratch).unwrap();
         assert!(watch.finish().await);
+
+        #[cfg(target_os = "linux")]
+        {
+            let utf8_output = root.path().join("résumé.txt");
+            fs::write(&utf8_output, b"initial").unwrap();
+            let outputs = BTreeSet::from(["résumé.txt".to_owned()]);
+            let watch = MetadataRootWatch::start(root.path(), Path::new(&python), &outputs)
+                .await
+                .expect("watch declared UTF-8 output");
+            fs::remove_file(&utf8_output).unwrap();
+            fs::write(&utf8_output, b"replacement").unwrap();
+            assert!(watch.finish().await);
+        }
+
+        let watch = MetadataRootWatch::start(root.path(), Path::new(&python), &names)
+            .await
+            .expect("watch unpaired creation");
+        fs::write(&scratch, b"retained").unwrap();
+        assert!(!watch.finish().await);
+        fs::remove_file(&scratch).unwrap();
+
+        let watch = MetadataRootWatch::start(root.path(), Path::new(&python), &names)
+            .await
+            .expect("watch transient metadata file");
+        let candidate_file = root.path().join("transient.EGG-INFO");
+        fs::write(&candidate_file, b"metadata").unwrap();
+        fs::remove_file(&candidate_file).unwrap();
+        assert!(!watch.finish().await);
 
         let watch = MetadataRootWatch::start(root.path(), Path::new(&python), &names)
             .await
