@@ -299,6 +299,10 @@ pub struct ParsedPyFile {
     /// hooks (builtin and pathlib reads, `glob.glob`/`glob.iglob`, `ctypes` loader escapes).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uses_unresolvable_audited_asset_io: bool,
+    /// All audited sites are direct file reads. Missing evidence (including older
+    /// parse records) keeps the checkout-local treatment of other dynamic I/O.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) only_direct_audited_reads: bool,
     /// Subset of `uses_unresolvable_asset_io`: direct existence/file-kind/symlink-target probes
     /// (`exists`, `isfile`, `isdir`, `islink`, `realpath`, `resolve`, `readlink`, etc.) whose
     /// return value is invariant under in-place content edits to existing regular files with
@@ -485,6 +489,17 @@ pub struct ParsedPyFile {
 }
 
 impl ParsedPyFile {
+    /// A computed read has to participate in static impact selection, but the
+    /// operation itself does not reveal the checkout location. Callers still
+    /// check how the path was obtained, including __file__ and cwd access.
+    pub fn has_checkout_sensitive_asset_io(&self) -> bool {
+        self.uses_unresolvable_asset_io
+            && (!self.only_direct_audited_reads
+                || self.uses_unresolvable_content_asset_io
+                || self.uses_unresolvable_existence_asset_io
+                || self.uses_unresolvable_lexical_asset_io)
+    }
+
     pub(crate) fn has_module_reflective_escape(&self) -> bool {
         self.module_escaped_dyn_reflect || !self.guarded_reflective_reexports.is_empty()
     }
@@ -960,6 +975,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         uses_dynamic_file_exec: false,
         uses_unresolvable_asset_io: false,
         uses_unresolvable_audited_asset_io: false,
+        has_other_audited_io: false,
         uses_unresolvable_existence_asset_io: false,
         uses_unresolvable_lexical_asset_io: false,
         any_dynamic_flags: DynamicSiteFlags::default(),
@@ -1434,6 +1450,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         uses_unresolvable_asset_io,
         uses_unresolvable_content_asset_io,
         uses_unresolvable_audited_asset_io,
+        only_direct_audited_reads: uses_unresolvable_audited_asset_io && !ctx.has_other_audited_io,
         uses_unresolvable_existence_asset_io,
         uses_unresolvable_lexical_asset_io,
         uses_unresolvable_dynamic_import,
@@ -6630,6 +6647,7 @@ fn fallback_parsed(
         uses_unresolvable_asset_io: false,
         uses_unresolvable_content_asset_io: false,
         uses_unresolvable_audited_asset_io: false,
+        only_direct_audited_reads: false,
         uses_unresolvable_existence_asset_io: false,
         uses_unresolvable_lexical_asset_io: false,
         uses_unresolvable_dynamic_import: true,
@@ -7054,6 +7072,7 @@ struct ExtractCtx<'a> {
     uses_dynamic_file_exec: bool,
     uses_unresolvable_asset_io: bool,
     uses_unresolvable_audited_asset_io: bool,
+    has_other_audited_io: bool,
     uses_unresolvable_existence_asset_io: bool,
     uses_unresolvable_lexical_asset_io: bool,
     any_dynamic_flags: DynamicSiteFlags,
@@ -11335,6 +11354,7 @@ impl ExtractCtx<'_> {
                             {
                                 if !is_io_esc_mod && is_audited_ctypes_loader_callee(&cand) {
                                     self.uses_unresolvable_audited_asset_io = true;
+                                    self.has_other_audited_io = true;
                                 } else {
                                     self.uses_unresolvable_asset_io = true;
                                 }
@@ -11954,6 +11974,7 @@ impl ExtractCtx<'_> {
                         self.uses_unresolvable_lexical_asset_io = true;
                     } else if matches!(attr, "glob" | "iglob") {
                         self.uses_unresolvable_audited_asset_io = true;
+                        self.has_other_audited_io = true;
                     } else if is_existence_or_kind_only_fs_attr(attr) {
                         self.uses_unresolvable_existence_asset_io = true;
                     } else {
