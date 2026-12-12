@@ -2405,12 +2405,20 @@ def _resolved_type_eval_guard() -> Any:
         for index, start in enumerate(ops):
             if start.positions.lineno != line or start.opname != "LOAD_GLOBAL":
                 continue
-            site = ops[index : index + 7]
+            # A directly imported _eval_type has neither a LOAD_ATTR nor the
+            # fourth argument of the version-dispatch wrapper. A branch can
+            # jump to this load, but never into the arguments or the call.
+            imported = (
+                start.argval == "_eval_type" and start.arg & 1
+                and index + 4 < len(ops) and ops[index + 4].opname == "CALL"
+            )
+            size = 6 if imported else 7
+            site = ops[index : index + size]
             if (
-                len(site) != 7
+                len(site) != size
                 or any(op.is_jump_target for op in site[1:])
                 or (index and ops[index - 1].positions.lineno == line)
-                or (index + 7 < len(ops) and ops[index + 7].positions.lineno == line)
+                or (index + size < len(ops) and ops[index + size].positions.lineno == line)
             ):
                 return None
             # CPython emits a LINE event on argument lines and again when
@@ -2422,18 +2430,19 @@ def _resolved_type_eval_guard() -> Any:
             )
             if direct_call(site):
                 arg = site[2]
-                return start.offset, start.argval, arg.opname, arg.argval, False, continuations
-            argument, globalns, localns, type_params, call, finish = site[1:]
+                return start.offset, start.argval, arg.opname, arg.argval, "module", continuations
+            argument, *namespaces, call, finish = site[1:]
             if (
                 start.argval == "_eval_type"
                 and start.arg & 1
                 and load_value(argument)
-                and all(passive_namespace(load) for load in (globalns, localns, type_params))
+                and all(passive_namespace(load) for load in namespaces)
                 and call.opname == "CALL"
-                and call.arg == 4
+                and call.arg == (3 if imported else 4)
                 and finish.opname in ("STORE_FAST", "RETURN_VALUE")
             ):
-                return start.offset, start.argval, argument.opname, argument.argval, True, continuations
+                kind = "import" if imported else "wrapper"
+                return start.offset, start.argval, argument.opname, argument.argval, kind, continuations
             return None
         return None
 
@@ -2509,7 +2518,7 @@ def _resolved_type_eval_guard() -> Any:
             if result is None or offset != result[0]:
                 return False
             remaining = tuple(event for event in result[5] if event[1] in tainted_lines)
-        _, target_name, arg_op, arg_name, forwarded, _ = result
+        _, target_name, arg_op, arg_name, kind, _ = result
         if thread_count() or gettrace() is not None or getprofile() is not None:
             return False
         if any(get_tool(i) is not None for i in range(6) if i not in tool_ids):
@@ -2526,8 +2535,8 @@ def _resolved_type_eval_guard() -> Any:
             or type(types) is not ModuleType
         ):
             return False
-        module_name = target_name
-        if forwarded:
+        binding = target_name
+        if kind == "wrapper":
             wrapper = globals_.get(target_name)
             if (
                 not native_version
@@ -2546,11 +2555,12 @@ def _resolved_type_eval_guard() -> Any:
                 if len(forwarding_plans) >= 128:
                     forwarding_plans.clear()
                 forwarding_plans[id(wrapper_code)] = forward_entry
-            module_name = forward_entry[1]
-            if module_name is None:
+            binding = forward_entry[1]
+            if binding is None:
                 return False
         verified = (
-            globals_.get(module_name) is typing
+            # Import bindings and typing._eval_type can change independently.
+            globals_.get(binding) is (evaluator if kind == "import" else typing)
             and all(plain_namespace(namespace) for namespace in (stock_typing, stock_types, stock_builtins))
             and all(type(klass) is type for klass in checked_types)
             and not native_isinstance(value, checked_types)

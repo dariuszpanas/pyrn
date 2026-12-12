@@ -1697,11 +1697,8 @@ async fn verify_collection_batches(schema: &str, consumer: &str, reason: &str) {
     );
 }
 
-#[tokio::test]
-async fn resolved_typing_eval_reruns_when_the_imported_type_changes() {
-    let Some(python) = test_python() else {
-        return;
-    };
+fn typing_eval_python() -> Option<(String, TestOutcome)> {
+    let python = test_python()?;
     let capability = Command::new(&python)
         .args([
             "-c",
@@ -1721,8 +1718,16 @@ if sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12):
     let resolved_warm = match String::from_utf8_lossy(&capability.stdout).trim() {
         "resolved" => TestOutcome::Cached,
         "legacy" => TestOutcome::Passed,
-        "" => return,
+        "" => return None,
         output => panic!("unexpected evaluator capability: {output}"),
+    };
+    Some((python, resolved_warm))
+}
+
+#[tokio::test]
+async fn resolved_typing_eval_reruns_when_the_imported_type_changes() {
+    let Some((python, resolved_warm)) = typing_eval_python() else {
+        return;
     };
 
     let temp = tempfile::tempdir().expect("temporary project");
@@ -1946,6 +1951,144 @@ def test_rebound(monkeypatch):
         outcome(&edited.report, "test_independent.py::test_independent"),
         TestOutcome::Cached
     );
+}
+
+#[tokio::test]
+async fn imported_typing_eval_checks_live_bindings_and_annotation_edits() {
+    let Some((python, resolved_warm)) = typing_eval_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let dependency = repo.join("field_type.py");
+    write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+    write_text(&dependency, "FIELD = int\n");
+    // Preserve the loop, exception handler and jump into the three-argument
+    // call used by Pydantic v1 on the reviewed CPython interpreter.
+    write_text(
+        &repo.join("evaluation.py"),
+        r#"import sys
+from typing import ForwardRef, _eval_type
+
+def resolve_annotations(fields, base_globals=None):
+    resolved = {}
+    for name, value in fields.items():
+        if isinstance(value, str):
+            value = ForwardRef(value, is_argument=False, is_class=True)
+        try:
+            if sys.version_info >= (3, 13):
+                value = _eval_type(value, base_globals, None, type_params=())
+            else:
+                value = _eval_type(value, base_globals, None)
+        except NameError:
+            pass
+        resolved[name] = value
+    return resolved
+"#,
+    );
+    write_text(
+        &repo.join("test_reader.py"),
+        r#"from evaluation import resolve_annotations
+from field_type import FIELD
+
+def test_reader():
+    assert resolve_annotations({"key": FIELD})["key"] is int
+"#,
+    );
+    write_text(
+        &repo.join("test_controls.py"),
+        r#"import typing
+import pytest
+import evaluation
+
+@pytest.mark.parametrize("change", ["import", "module", "positional", "keyword"])
+def test_changed_binding(change, monkeypatch):
+    def replacement(value, globalns, localns):
+        return bytes
+
+    with monkeypatch.context() as patch:
+        if change == "import":
+            patch.setattr(evaluation, "_eval_type", replacement)
+        elif change == "module":
+            patch.setattr(typing, "_eval_type", replacement)
+        elif change == "positional":
+            patch.setattr(typing._eval_type, "__defaults__", ((),))
+        elif typing._eval_type.__kwdefaults__ is not None:
+            patch.setitem(typing._eval_type.__kwdefaults__, "recursive_guard", frozenset({"x"}))
+        else:
+            patch.setattr(typing._eval_type, "__kwdefaults__", {})
+        result = evaluation.resolve_annotations({"key": int})
+    assert result["key"] is (bytes if change == "import" else int)
+
+def test_mixed():
+    result = evaluation.resolve_annotations({"key": int, "other": "Other"}, {"Other": bytes})
+    assert result == {"key": int, "other": bytes}
+"#,
+    );
+    write_text(
+        &repo.join("test_independent.py"),
+        "def test_independent():\n    assert True\n",
+    );
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            trace_granularity: "symbol".to_owned(),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("collect imported evaluator cases");
+    assert_eq!(cold.report.passed, 7, "{:?}", cold.report.results);
+    let warm = run().await.expect("reuse only resolved annotations");
+    let outcomes = |report: &pyrn_runner::protocol::RunReport| {
+        report
+            .results
+            .iter()
+            .map(|r| (r.nodeid.clone(), r.outcome))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let reader = "test_reader.py::test_reader";
+    let independent = "test_independent.py::test_independent";
+    let cached = outcomes(&warm.report);
+    assert_eq!(cached[reader], resolved_warm, "{:?}", warm.report.traces);
+    assert_eq!(cached[independent], TestOutcome::Cached);
+    for name in [
+        "test_changed_binding[import]",
+        "test_changed_binding[module]",
+        "test_changed_binding[positional]",
+        "test_changed_binding[keyword]",
+        "test_mixed",
+    ] {
+        let nodeid = format!("test_controls.py::{name}");
+        assert_eq!(cached[&nodeid], TestOutcome::Passed, "{nodeid}");
+        for report in [&cold.report, &warm.report] {
+            assert!(
+                report.traces.iter().any(|t| {
+                    t.nodeid == nodeid
+                        && t.taint_reasons.iter().any(|reason| {
+                            reason == "dynamic:reflect_line:evaluation.py::resolve_annotations"
+                        })
+                }),
+                "missing imported evaluator fallback for {nodeid}: {:?}",
+                report.traces
+            );
+        }
+    }
+    write_text(&dependency, "FIELD = bytes\n");
+    let edited = run().await.expect("change the imported type");
+    let after = outcomes(&edited.report);
+    assert_eq!(after[reader], TestOutcome::Failed);
+    assert_eq!(after[independent], TestOutcome::Cached);
 }
 
 #[tokio::test]
