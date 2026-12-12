@@ -150,6 +150,18 @@ timing history.
   as in `def endpoint(user=Depends(current_user))`. The decorator may inspect the
   signature of `current_user`.
 
+!!! note "Unreleased"
+    [Strict Verify](changelog.md#unreleased) also looks for a top-level class
+    that inherits from a base imported from a module in the project. Constructing
+    the class can resolve annotations such as `items: list["Item"]` or
+    `label: str | None`. The scheduler checks for a subscript or union on a
+    field declared directly in the class. A scalar field, a class inside a test
+    or an external base alone leaves placement unchanged.
+
+    This check also applies when a test imports a different name from the module
+    that defines the class. Python still constructs the class when it loads that
+    module. The scheduler follows one direct import for this purpose.
+
 These hints let pytest collect a test that imports a schema with a module-level
 type lookup separately from a small test of a color formatter. Small untimed
 units with these hints run later. Long, sharded and grouped units keep their
