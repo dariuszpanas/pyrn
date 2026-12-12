@@ -143,19 +143,12 @@ _DIRECT_TAINT_AUDIT_EVENTS = frozenset(
         "winreg.SaveKey",
     }
 )
+_DIRECTORY_AUDIT_EVENTS = frozenset(
+    {"os.listdir", "os.scandir", "glob.glob", "glob.glob/2", "pathlib.Path.glob", "pathlib.Path.rglob"}
+)
 _AUDIT_EVENTS = (
-    frozenset(
-        {
-            "open",
-            "os.listdir",
-            "os.scandir",
-            "sqlite3.connect",
-            "glob.glob",
-            "glob.glob/2",
-            "pathlib.Path.glob",
-            "pathlib.Path.rglob",
-        }
-    )
+    frozenset({"open", "sqlite3.connect"})
+    | _DIRECTORY_AUDIT_EVENTS
     | _SOCKETPAIR_EXEMPT_EVENTS
     | _CTYPES_INIT_EXEMPT_EVENTS
     | _DIRECT_TAINT_AUDIT_EVENTS
@@ -1010,6 +1003,17 @@ def _record_audit_asset_path(
 _UNVERIFIED_DIRECTORY_PATH_TAINT = "dynamic:unverified_directory_path"
 
 
+def _record_directory_error(
+    tracer: _WorkerTracer,
+    cap: _TestCapture | None,
+    col_cap: _CollectionCapture | None,
+) -> None:
+    # An fd or an unresolvable path in a plugin may refer to any checkout directory.
+    if cap is None and col_cap is not None and _custom_collection_hook_active(tracer):
+        tracer._retained_collection_cap.taint_reasons.add(_UNVERIFIED_DIRECTORY_PATH_TAINT)
+    _record_audit_external_taint(tracer, cap, col_cap)
+
+
 def _record_audit_dir_path(
     tracer: _WorkerTracer,
     cap: _TestCapture | None,
@@ -1050,7 +1054,7 @@ def _record_audit_dir_path(
             tracer.non_benign_venv_src_prefixes,
             tracer._root_norm_prefix,
         ):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
         return
 
     taint = None
@@ -1080,6 +1084,14 @@ def _record_audit_dir_path(
             if taint is not None:
                 col_cap.taint_reasons.add(taint)
                 tracer.record_import_taint(caller_rel, taint)
+        elif _custom_collection_hook_active(tracer):
+            # A plugin can keep DirEntry data in pytestconfig or module state.
+            # Its scan matters even if no test also looks up metadata here.
+            retained = tracer._retained_collection_cap
+            if rel is not None:
+                retained.listed_dirs.add(rel)
+            if taint is not None:
+                retained.taint_reasons.add(taint)
         elif rel is not None and rel != "." and tracer._metadata_root_guard is not None:
             # Count every veto immediately. Only a verified return may retire
             # its own observation, even if another reader used the same path.
@@ -1378,7 +1390,10 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     observe_collection_only = tracer is None
     if observe_collection_only:
         tracer = _COLLECTION_ASSET_OBSERVER
-        if tracer is None or event != "open":
+        if tracer is None or (
+            event != "open"
+            and (event not in _DIRECTORY_AUDIT_EVENTS or not _custom_collection_hook_active(tracer))
+        ):
             return
     if event == "exec" and getattr(tracer, "_guarded_signatures", None):
         tracer.record_guarded_signature_evaluation()
@@ -1534,12 +1549,12 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     elif event in ("os.listdir", "os.scandir"):
         path_arg = args[0] if (args and args[0] is not None) else "."
         if isinstance(path_arg, int) or not isinstance(path_arg, (str, bytes, os.PathLike)):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         try:
             dir_str = os.fsdecode(path_arg)
         except (TypeError, ValueError):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         # Only the exact native call in a pending stock lookup can defer its listing.
         # A failed or interrupted lookup flushes the original stat as a broad dependency.
@@ -1576,7 +1591,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         root_dir = args[2] if (event == "glob.glob/2" and len(args) > 2) else None
         dir_fd = args[3] if (event == "glob.glob/2" and len(args) > 3) else None
         if dir_fd is not None:
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         if not isinstance(path_arg, (str, bytes, os.PathLike)):
             return
@@ -1584,13 +1599,13 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
             pat_raw = os.fsdecode(path_arg)
             if root_dir is not None:
                 if not isinstance(root_dir, (str, bytes, os.PathLike)):
-                    _record_audit_external_taint(tracer, cap, col_cap)
+                    _record_directory_error(tracer, cap, col_cap)
                     return
                 target_path = os.path.join(os.fsdecode(root_dir), pat_raw)
             else:
                 target_path = pat_raw
         except (TypeError, ValueError):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         if not pat_raw:
             return
@@ -1604,13 +1619,13 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         if not isinstance(base_arg, (str, bytes, os.PathLike)) or not isinstance(
             pat_arg, (str, bytes, os.PathLike)
         ):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         try:
             base_str = os.fsdecode(base_arg)
             pat_str = os.fsdecode(pat_arg)
         except (TypeError, ValueError):
-            _record_audit_external_taint(tracer, cap, col_cap)
+            _record_directory_error(tracer, cap, col_cap)
             return
         if event == "pathlib.Path.rglob":
             _record_audit_dir_path(tracer, cap, col_cap, base_str or ".")
@@ -13501,7 +13516,8 @@ def main() -> int:
     # Leave room for the rest of Hello under the supervisor's 64 KiB limit.
     # Omitting the field tells the daemon to recycle this worker before reuse.
     # Retained early data reads have no per-request version proof in the daemon.
-    if capture_boot_trace and not early_boot_requires_restart:
+    retained = tracer._retained_collection_cap
+    if capture_boot_trace and not early_boot_requires_restart and not (retained.listed_dirs or retained.taint_reasons):
         absent_assets = sorted(tracer._boot_absent_assets)
         if len(json.dumps(absent_assets, separators=(",", ":"), ensure_ascii=True)) <= 48 * 1024:
             hello["boot_absent_assets"] = absent_assets
@@ -13526,7 +13542,7 @@ def main() -> int:
                 break
             if cmd == "invalidate":
                 # Plugin objects survive the normal reset between daemon requests.
-                if tracer._retained_collection_cap.read_assets:
+                if retained.read_assets or retained.listed_dirs or retained.taint_reasons:
                     recycle_reason = "worker restart required: a collection hook read checkout data"
                     break
                 inv_paths = msg.get("changed_paths") or []
@@ -13771,7 +13787,7 @@ def main() -> int:
                 tracer.pause()
                 tracer.untraced_imports_occurred = True
                 # Cold workers use the same trace flag for boot and every unit.
-                # A daemon can observe collection opens without enabling test tracing.
+                # A daemon can observe collection reads without enabling test tracing.
                 if capture_boot_trace:
                     _COLLECTION_ASSET_OBSERVER = tracer
 
@@ -14053,7 +14069,7 @@ def main() -> int:
                         or capture.metadata_root_absent
                         or _UNVERIFIED_DIRECTORY_PATH_TAINT in capture.taint_reasons
                     )
-                    for capture in (tracer._boot_collect_cap, tracer._unit_collect_cap)
+                    for capture in (tracer._boot_collect_cap, retained, tracer._unit_collect_cap)
                 )
             ):
                 seen_empty: set[str] = set()

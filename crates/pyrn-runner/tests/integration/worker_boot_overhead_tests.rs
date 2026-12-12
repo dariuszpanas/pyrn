@@ -582,6 +582,36 @@ async fn daemon_recycles_after_an_early_pytest_asset_read() {
     assert_daemon_plugin_asset_change(Some("default"), None).await;
 }
 
+#[tokio::test]
+async fn daemon_recycles_after_directory_listing_in_pytest_configure() {
+    assert_daemon_plugin_directory_listing("pytest_configure").await;
+}
+
+#[tokio::test]
+async fn daemon_recycles_after_directory_listing_in_pytest_collection_modifyitems() {
+    assert_daemon_plugin_directory_listing("pytest_collection_modifyitems").await;
+}
+
+async fn assert_daemon_plugin_directory_listing(hook: &str) {
+    // Retain the first result so a second collection on the same worker cannot
+    // accidentally refresh the value. The plugin never opens the ignored file.
+    let source = format!(
+        r#"import os
+import sys
+
+setting = None
+
+def {hook}():
+    global setting
+    if setting is None:
+        present = ".coverage.optional_settings.txt" in os.listdir(".")
+        setting = "created" if present else "default"
+    sys.optional_settings_value = setting
+"#
+    );
+    assert_daemon_plugin_asset_change(None, Some(&source)).await;
+}
+
 async fn assert_daemon_plugin_asset_change(initial: Option<&str>, plugin_source: Option<&str>) {
     let Some(python) = test_python() else {
         return;
