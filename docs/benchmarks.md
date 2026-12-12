@@ -16,6 +16,149 @@ Measured with the published Windows standalone binary. [v0.5.0 release](https://
 
 ## Unreleased
 
+### Cache reuse after edits on 16 Linux cores
+
+These comparisons use the [same Unreleased build](https://github.com/dariuszpanas/pyrn/tree/94062fef4cdb91b6af16b1f263424aaf198824e4)
+and the public revisions in the release table above. On a Linux x86-64 host with
+22 physical cores and no CPU quota, each command ran alone with a budget of
+16 workers on one hardware thread from each of 16 separate cores. The runner
+used `--role verify --tier strict --cache --trace-granularity symbol`. Each
+cold run started with an empty cache.
+
+**Retained cases** were cache hits both immediately before and after the edit.
+A new hit on the edited run does not count as retained. Each cached family
+expands to the passing cases of the original reference, including parameters.
+We compared the resulting case IDs and outcomes with fresh pytest-xdist runs
+on the corresponding source, including skips, expected failures and errors.
+
+The host ran CPython 3.12.15 with pytest 9.1.1 (9.2.0 for django-ray) and
+pytest-xdist 3.8.0. Pydantic used the Linux export fixture and file-level
+xdist scheduling. We normalized unstable addresses and two Pydantic parameter
+representations, preserving multiplicity. These timings describe individual
+runs. They do not establish a speedup or qualify native Windows.
+
+#### Pydantic alias lookup
+
+On [Pydantic](https://github.com/dariuszpanas/pyrn/issues/308), uppercasing
+successful strings in `AliasPath.search_dict_for_path` reran the cached reader
+and exposed three failures. All 13,573 outcomes matched the reference.
+The preceding unchanged run reused 2,058 cases. **None survived the edit.**
+
+| Independent cache | pytest-xdist | Cold | First warm | First warm cases reused | Families |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 29.426 s | 18.177 s | 16.071 s | 1,307 | 504 |
+| Second | 28.972 s | 16.315 s | 16.247 s | 1,137 | 371 |
+
+Of [632 distinct first-warm families](https://github.com/dariuszpanas/pyrn/issues/312),
+243 hit in both runs. Both first warm runs reused 15 families in
+`test_datetime.py` and 101 in `test_validators.py`. The latter dropped
+to zero on the next unchanged run of the first comparison.
+
+A third fresh cache reused 1,039 cases on the first warm run and 2,156 on
+the next, including the lookup reader and two version tests. Each branch
+below restored the same cache to the same path and checked the file hashes
+before running. The comment changed an example without changing the parsed
+syntax or its locations.
+
+| Branch | Cases reused | Cases retained | Families retained | Failures |
+| --- | ---: | ---: | ---: | ---: |
+| Unchanged | 2,332 | 1,750 | 645 | 0 |
+| Same-width comment | 0 | 0 | 0 | 0 |
+| Uppercase successful strings | 0 | 0 | 0 | 3 |
+
+All 13,573 cold traces included `AliasPath` class initialization. Only three
+recorded entry to the method, while 777 recorded a read of the alias source.
+Counting calls alone would miss those source dependencies.
+
+#### FastAPI decimal encoder
+
+The [original plugin settings](https://github.com/dariuszpanas/pyrn/issues/407)
+were `--no-logfire --inline-snapshot=disable`, with `log.txt` declared as a
+generated output. Both original runs used a fresh grouped reference and cache.
+Disabling the plugin with `-p no:inline_snapshot` changes the profile.
+
+| Profile | pytest-xdist | Cold | First warm | Cases reused | Families reused |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original A | 23.166 s | 16.078 s | 16.898 s | 1,076 | 650 |
+| Original B | 23.806 s | 16.080 s | 16.858 s | 1,113 | 696 |
+| Plugin excluded | 23.470 s | 17.683 s | 16.485 s | 1,119 | 747 |
+
+Each first warm run reused as many families as its cold run saved.
+Of 879 families reused in either original run, 467 hit in both.
+
+Adding `1.0` to the fractional result of
+[`decimal_encoder`](https://github.com/dariuszpanas/pyrn/issues/314) reran
+the cached reader and exposed the single expected failure. All 5,222 outcomes
+matched on both versions. Original A retained 29 cases in 25 families. The
+plugin-excluded comparison included a second unchanged pass with 1,289 hits
+and retained 30 cases in 26 families across the edit.
+
+Both decimal comparisons retained 16 release CLI cases and 13 Python types
+tutorial cases. The extra case with the plugin excluded was `test_get_db`. In that
+profile, `test_warn_duplicate_operation_id` lost its previous hit and
+passed on rerun. Tests that reach the eager encoder registry still have
+a broader dependency.
+
+A separate edit to the patch increment in `scripts/prepare_release.py`
+reran all 16 previously cached CLI cases and exposed both expected failures.
+Of 1,407 hits, 472 had also hit immediately before the edit, including the
+13 tutorial cases. All outcomes matched fresh grouped pytest-xdist.
+
+The [44 runtime telemetry cases](https://github.com/dariuszpanas/pyrn/issues/322)
+ran together in each sample. The times below measure the worker's entire
+active interval. The last column excludes that worker.
+
+| Profile | Phase | Worker | Scheduled units | Active | Longest other worker |
+| --- | --- | --- | ---: | ---: | ---: |
+| Original A | Cold | w15 | 1 | 11.019 s | 12.487 s |
+| Original A | Warm | w10 | 1 | 10.640 s | 12.179 s |
+| Original B | Cold | w15 | 1 | 11.018 s | 12.493 s |
+| Original B | Warm | w1 | 1 | 10.548 s | 12.183 s |
+
+In these four observations, another worker ran longer. All 44 cases
+executed and passed each time. No workers restarted.
+
+#### Flask directory inventory
+
+Changing [Flask's JSON configuration](https://github.com/dariuszpanas/pyrn/issues/401)
+reran the cached JSON reader and exposed its failure. The TOML reader
+remained cached. This held for all 19 config cases and the full 494-case suite
+in both comparisons with the [earlier build](https://github.com/dariuszpanas/pyrn/tree/f1c6c5ac508da16542814ccc6ed723c20e4b146b).
+Every outcome matched fresh grouped pytest-xdist. The edited suite reused
+38 and 36 cases on the earlier build, and 45 on both candidate runs.
+
+| Candidate comparison | Cold | First warm | Second warm | Edited | Edited cases also cached on second warm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 0.925 s | 1.069 s | 0.817 s | 1.070 s | 39 |
+| B | 0.971 s | 1.071 s | 0.868 s | 1.067 s | 43 |
+
+All commands had the same 16-core allocation. The full-suite cold and warm
+runs above used all 16 workers. After the edit the scheduler had 15 units
+and started 15 workers. The focused file needed one. A separate check
+requiring 16 active workers in every full-suite phase therefore failed.
+
+In four additional comparisons we restored the same pre-edit cache for
+each pair of branches. Each unchanged branch reused 309 cases and each
+edited branch reused 45. Across all four pairs, 218 families consistently
+lost reuse after the edit. Running the config file alone lost only the JSON
+reader, going from eight hits to seven.
+
+#### django-ray cache seeding
+
+The [SQLite profile with stock filelock 4.3.1](https://github.com/dariuszpanas/pyrn/issues/406)
+excluded real Ray, live cluster and PostgreSQL tests. The cold and warm
+runs matched all 12,675 outcomes, with zero restarts. The fresh
+reference took 73.268 s, cold took 44.368 s and warm took 42.508 s.
+**Both runs saved zero results.** The migration edit was skipped because
+there was no cached reader to invalidate.
+
+The audit callback check passed and the runner saved traces. All 12,675
+cold cases recorded listings under `src/django_ray`. A separate startup
+probe traced them to the standard Python importer during Django setup in
+`pytest_configure`. In a focused comparison, the earlier build hit the
+migration reader on its first warm run and missed on the second. The
+candidate missed on both. This remains an open regression.
+
 ### Windows snapshot
 
 Measured on December 10, 2026, using the runner source at `e0c84db`.

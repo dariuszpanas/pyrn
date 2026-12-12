@@ -30,7 +30,11 @@
 
 The [benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html) compares the
 published release and an Unreleased build on five public suites using 16 physical cores on Windows.
-It also reports separate Linux measurements.
+In a separate [16-core Linux comparison](https://dariuszpanas.github.io/pyrn/benchmarks.html#cache-reuse-after-edits-on-16-linux-cores),
+the FastAPI decimal edit left 29 cases cached with the original plugin settings.
+Editing the CLI helper instead reran all 16 CLI cases and exposed both expected
+failures. The Pydantic alias edit still cleared all hits, and django-ray saved
+no results on this build.
 
 In [three fresh-cache comparisons on 12 Linux cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#collection-order-on-12-linux-cores),
 the Unreleased build reused 1,408–1,477 of 5,222 FastAPI cases on the first warm run,

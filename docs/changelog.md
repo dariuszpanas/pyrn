@@ -9,6 +9,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **[Cache reuse after edits on 16 Linux cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#cache-reuse-after-edits-on-16-linux-cores)**
+  reports which cases remained cached after real dependency edits, the placement of
+  FastAPI telemetry tests, and remaining losses in Pydantic and django-ray.
 - **Windows crash reports** include the worker PID and any exit code observed after a
   connection failure, before the supervisor starts cleanup.
   [Windows worker exits](https://github.com/dariuszpanas/pyrn/issues/259)
