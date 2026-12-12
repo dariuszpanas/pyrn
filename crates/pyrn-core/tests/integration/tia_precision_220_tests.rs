@@ -35,6 +35,45 @@ fn make_trace(backend: &str, tests: Vec<DynamicTestTrace>) -> DynamicTraceIndex 
 }
 
 #[test]
+fn subprocess_trace_selects_only_its_file_without_argument_paths() {
+    // An external fixture can spawn a child without a visible process call in the tree.
+    let mut tree = InMemoryTree::default();
+    let file = "tests/test_process.py";
+    tree.insert(file, b"def test_run(child): pass\n".to_vec());
+    tree.insert("tests/test_other.py", b"def test_other(): pass\n".to_vec());
+    tree.insert("input.txt", b"changed".to_vec());
+    tree.insert("helper.py", b"# comment\n".to_vec());
+    let mut config = cfg_of(&tree);
+    config.unknown_path_policy = pyrn_core::UnknownPathPolicy::MappedOnly;
+    config.project.tia_exclude.push("excluded.txt".to_owned());
+    let trace = make_trace(
+        "pyrn-worker.sys.monitoring+audit+environ",
+        vec![DynamicTestTrace {
+            nodeid: format!("{file}::test_run"),
+            file_path: file.to_owned(),
+            outcome: "passed".to_owned(),
+            taint_reasons: vec!["dynamic:subprocess.Popen".to_owned()],
+            ..DynamicTestTrace::default()
+        }],
+    );
+    let graph = DependencyGraph::build(&tree, Some(&trace), config);
+    for tier in [
+        ConfidenceTier::StrictImpacted,
+        ConfidenceTier::TransitiveImpacted,
+    ] {
+        for edit in [
+            ChangedFileSpec::all("input.txt"),
+            ChangedFileSpec::deleted("removed.txt"),
+            ChangedFileSpec::with_symbols("helper.py", pyrn_core::ChangedSymbols::None),
+        ] {
+            assert_eq!(impacted_files(&graph, &[edit], tier), vec![file]);
+        }
+        assert!(impacted_files(&graph, &[], tier).is_empty());
+        assert!(impacted_files(&graph, &[ChangedFileSpec::all("excluded.txt")], tier).is_empty());
+    }
+}
+
+#[test]
 fn issue_220_lexical_and_existence_asset_io_precision_and_fail_closed_guards() {
     let mut tree = InMemoryTree::default();
     tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());

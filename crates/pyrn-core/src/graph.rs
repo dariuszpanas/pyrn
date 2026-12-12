@@ -1543,6 +1543,8 @@ pub struct DependencyGraph {
     /// All dynamically traced `executed_py_files` & `read_assets` mapped to the test files that
     /// accessed them (retained even if the target file is absent from `candidate_tree`).
     pub(crate) dynamic_file_refs: BTreeMap<String, BTreeSet<String>>,
+    /// Test files observed launching children whose repository reads cannot be traced.
+    subprocess_test_files: BTreeSet<String>,
     /// Effective Python source roots detected/configured for this graph.
     pub(crate) source_roots: Vec<String>,
     /// Python modules imported strictly inside `if TYPE_CHECKING:` blocks with zero runtime edges.
@@ -3750,6 +3752,7 @@ impl DependencyGraph {
         let mut has_dynamic_traces = false;
         let mut file_durations_ms = BTreeMap::new();
         let mut dynamic_file_refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut subprocess_test_files = BTreeSet::new();
         let mut initializer_preamble_traces = BTreeMap::new();
         if let Some(dyn_idx) = dynamic
             && !dyn_idx.is_empty()
@@ -3763,6 +3766,11 @@ impl DependencyGraph {
                 .iter()
                 .filter(|(test_file, _)| py_files.contains_key(*test_file))
                 .map(|(test_file, agg)| {
+                    if agg.taint_reasons.contains("dynamic:subprocess.Popen")
+                        && tests_by_file.contains_key(test_file)
+                    {
+                        subprocess_test_files.insert(test_file.clone());
+                    }
                     let (file, edges) = match forward_deps.remove_entry(test_file) {
                         Some((file, edges)) => (file, Some(edges)),
                         None => (test_file.clone(), None),
@@ -4804,6 +4812,7 @@ impl DependencyGraph {
             has_dynamic_traces,
             file_durations_ms,
             dynamic_file_refs,
+            subprocess_test_files,
             source_roots,
             type_checking_only_files,
             is_django_project,
@@ -7543,6 +7552,17 @@ impl DependencyGraph {
         }
 
         let mut impacted_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // A plugin or indirect call can start a process with no statically visible
+        // executor. Its arguments do not establish which files the child read.
+        // Even a comment-only change can affect a child reading source as data.
+        if !semantic_specs.is_empty() || !comment_or_format_only.is_empty() {
+            for file in &self.subprocess_test_files {
+                impacted_map
+                    .entry(file.clone())
+                    .or_default()
+                    .insert("dynamic:subprocess.Popen".to_owned());
+            }
+        }
         let dyn_mask_info = if use_symbol_tia {
             self.strict_dynamic_mask_analysis()
         } else {
