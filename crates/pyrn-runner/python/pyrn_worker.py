@@ -4193,6 +4193,11 @@ def _resolved_signature_guard() -> Any:
             if checked is None or (still_parked is None and thread_count()):
                 return None
             fn, args, keywords, namespace = checked
+        # matching() iterates .items(). A function can replace its attribute
+        # dictionary with a subclass whose method signature inspection never calls.
+        attributes = fn.__dict__
+        if type(attributes) is not builtin_types["dict"]:
+            return None
         annotations = fn.__annotations__
         kwdefaults = fn.__kwdefaults__
         member_map = vars(kind).get("_member_map_")
@@ -4206,7 +4211,7 @@ def _resolved_signature_guard() -> Any:
             or len(parameter_type.__bases__) != 1
             or parameter_type.__bases__[0] is not object
             or not matching(
-                fn.__dict__,
+                attributes,
                 {},
                 ("__wrapped__", "__signature__", "_partialmethod", "__text_signature__"),
             )

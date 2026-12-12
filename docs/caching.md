@@ -327,7 +327,9 @@ tracing.
     use observed Trio waits. The partial must keep the same binding through signature
     return. Garbage collection during the check or custom signal handlers keep the
     call reflective.
-    Signatures with a custom tuple subclass for positional defaults retain the reflection taint.
+    Signatures with a custom tuple subclass for positional defaults or a `dict` subclass
+    for the function's `__dict__` retain the reflection taint. The worker avoids calling
+    a custom `items()` method while checking for signature overrides.
 
     Checked signatures, type evaluation calls, and boot-time dataclass field reads retain the
     reflection taint when the garbage collection callback list captured at worker startup

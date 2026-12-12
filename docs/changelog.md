@@ -137,6 +137,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   or reviewed Trio threads stay in their observed native waits. Verify exact positional partials
   with resolved annotations in a single-threaded worker or during collection with observed Trio waits.
   Positional default tuples that can invoke custom callbacks retain the reflection taint.
+  Signature checks also skip cache reuse for custom function dictionaries without
+  invoking their `items()` methods.
   Checked signatures, type evaluation calls, and boot-time dataclass field reads retain
   the taint when the worker observes a registered garbage collection callback. The
   reflection policy starts a fresh runtime cache partition so earlier passes are verified again.
