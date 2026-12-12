@@ -62,6 +62,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- **Verify cache** now tracks checkout directories that external pytest hooks scan
+  during startup or collection. A change to a file's size could previously leave a
+  cached pass in place when the plugin read the size from a directory entry.
+  [Plugin directory reads](https://github.com/dariuszpanas/pyrn/issues/442)
 - **Heavy-file sharding** keeps a module together by default when it registers a
   module fixture through an alias of `pytest.register_fixture`. Previously, setup
   and teardown could run once per shard.

@@ -6068,6 +6068,123 @@ def test_reflect():
     assert_eq!(changed.report.failed, 4, "{:?}", changed.report.results);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metadata_inventory_preserves_external_pytest_configure_scandir() {
+    let Some(python) = stock_directory_python() else {
+        return;
+    };
+    // A verified metadata lookup must not narrow a plugin's earlier scan,
+    // even when it used a different spelling for the same directory.
+    let lookup = r#"    import gc
+    from importlib.metadata import DistributionFinder, MetadataPathFinder
+    from pathlib import Path
+
+    gc.collect()
+    directory = str(Path.cwd() / ''.join(('da', 'ta')))
+    context = DistributionFinder.Context(name='inventory-control', path=[directory])
+    assert list(MetadataPathFinder.find_distributions(context)) == []
+"#;
+    for (directory, body) in [("data", ""), ("tests/../data", lookup)] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let lib = temp.path().join("lib");
+        let asset = repo.join("data/config.json");
+        write_text(&asset, "{}");
+        write_text(
+            &repo.join("pytest.ini"),
+            "[pytest]\ntestpaths = tests\naddopts = --no-header\n",
+        );
+        write_text(
+            &lib.join("probe_scan.py"),
+            &format!(
+                r#"import os
+
+def pytest_configure(config):
+    with os.scandir('{directory}') as entries:
+        config.probe_value = next(e.stat().st_size for e in entries if e.name == 'config.json')
+"#
+            ),
+        );
+        write_text(
+            &repo.join("tests/test_a.py"),
+            &format!(
+                "def test_read(pytestconfig):\n{body}    assert pytestconfig.probe_value == 2\n"
+            ),
+        );
+        write_text(
+            &repo.join("tests/test_control.py"),
+            "def test_control():\n    assert True\n",
+        );
+        let mut env = clean_env();
+        env.insert("PYTHONPATH".to_owned(), lib.to_string_lossy().into_owned());
+        env.insert("PYTEST_PLUGINS".to_owned(), "probe_scan".to_owned());
+        env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+        env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+        env.insert("PYTHONHASHSEED".to_owned(), "0".to_owned());
+        env.insert("VIRTUAL_ENV".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+        let options = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo,
+                python_exe: python.clone(),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                workers: Some(1),
+                cache_dir: Some(temp.path().join("cache")),
+                trace_granularity: "symbol".to_owned(),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        let run = || execute_unified_run_with_env(&options, Some(&env));
+        let cold = run().await.unwrap();
+        assert_eq!(
+            cold.report.passed, 2,
+            "{directory}: {:?}",
+            cold.report.results
+        );
+        let seeded = run().await.expect("establish live directory snapshots");
+        assert_eq!(
+            seeded.report.exit_code, 0,
+            "{directory}: {:?}",
+            seeded.report.results
+        );
+        let warm = run().await.unwrap();
+        assert_eq!(
+            warm.report.exit_code, 0,
+            "{directory}: {:?}",
+            warm.report.results
+        );
+        if directory == "data" {
+            assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+        }
+
+        write_text(&asset, r#"{"changed":1}"#);
+        let changed = run()
+            .await
+            .expect("edit file size without changing directory membership");
+        let outcomes: BTreeMap<_, _> = changed
+            .report
+            .results
+            .iter()
+            .map(|row| (row.nodeid.as_str(), row.outcome))
+            .collect();
+        assert_eq!(
+            outcomes["tests/test_a.py::test_read"],
+            TestOutcome::Failed,
+            "{directory}: {outcomes:?}"
+        );
+        assert!(
+            matches!(
+                outcomes["tests/test_control.py::test_control"],
+                TestOutcome::Passed | TestOutcome::Cached
+            ),
+            "{directory}: {outcomes:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn live_directory_inventory_invalidates_only_listing_consumers() {
     let Some(python) = test_python() else {
