@@ -162,7 +162,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--metrics-kv` | — | — | `false` | Emit `<PREFIX> key=<i64> ...` telemetry line to `stdout` (suppressed under `--json` and `--ndjson`). |
 | `--metrics-prefix <PREFIX>` | — | `PYRN_METRICS_PREFIX` | `PYRN_METRIC` | Prefix for `--metrics-kv` output. |
 | `--receipt-out <PATH>` | — | — | unset | Write bounded `<= 2,048 B` `CompactReceipt` JSON (`pyrn.receipt.v1`) to `PATH`. |
-| `--json-out <PATH>` | — | — | unset | Write full pretty-printed `RunReport` JSON to `PATH`, enriched with `impact`, `full_fallback_reasons` (when TIA is active), and `cas_reads_bypassed` (when caching or CAS bypass is active). |
+| `--json-out <PATH>` | — | — | unset | Write a detailed JSON report to `PATH`, with `impact`, `full_fallback_reasons` (when TIA is active), and `cas_reads_bypassed` (when caching or CAS bypass is active). The report omits the daemon's internal startup environment. |
 | `--junitxml <PATH>` | — | — | unset | Write standard XML 1.0 JUnit report (`<testsuites>` / `<testsuite>` / `<testcase>`) to `PATH`, including cached and flaky test metadata. |
 | `--junit-suite-name <NAME>` | — | — | `pyrn` | Suite name recorded in `--junitxml` output. |
 | `--json` | — | — | `false` | Print structured `pyrn.v1` JSON envelope (receipt, budget, metrics, impact) to `stdout`. |
@@ -189,6 +189,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--trace` | — | — | `false` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers. |
 | `--trace-in <PATH>` | — | — | unset | Load pre-existing `DynamicTraceFile` JSON to enrich TIA edges and cache keys (fails fast if missing). |
 | `--trace-out <PATH>` | — | — | unset | Write merged `DynamicTraceFile` JSON to `PATH` (implies `--trace`; prunes deleted/renamed tests and always writes merged traces including on 100% cache hits and incremental TIA runs). |
+| `--redact-trace-env` | — | — | `false` | **Unreleased.** Remove environment variable names from trace records in `--trace-out` and `--json-out`. [Replaying a redacted trace](tia.md#sharing-traces) prevents cache reuse for affected tests. |
 | `--trace-granularity <MODE>` | — | — | `file` | Dynamic `sys.monitoring` restart granularity: `file` restarts once per test file (low overhead); `test` restarts per test item; `symbol` restarts per test item and automatically enables `--trace-symbols`. |
 | `--trace-symbols` | — | — | `false` | Also capture per-code-object `rel_path::qualname` symbols during `--trace` (implied by `--trace-granularity symbol`). |
 | `--commit-sha <SHA>` | — | — | `"working-tree"` | Commit SHA metadata recorded when seeding CAS cache rows. |

@@ -978,6 +978,15 @@ fn cli_cache_run_respects_gitignore_for_directory_discovery_and_runs_explicit_ta
 
 #[test]
 fn cli_trace_out_never_persists_raw_env_values_and_deduplicates_file_shared() {
+    check_trace_env_export(false);
+}
+
+#[test]
+fn cli_redact_trace_env_hides_names_in_both_exports_and_keeps_cache_dependencies() {
+    check_trace_env_export(true);
+}
+
+fn check_trace_env_export(redact: bool) {
     let Some(python) = find_test_python() else {
         return;
     };
@@ -1006,12 +1015,16 @@ fn cli_trace_out_never_persists_raw_env_values_and_deduplicates_file_shared() {
 
     let secret_val = "TOP_SECRET_CREDENTIAL_VALUE_987654321";
     let trace_out = out_dir.path().join("secret_trace.json");
+    let json_out = out_dir.path().join("report.json");
     let bin = env!("CARGO_BIN_EXE_pyrn");
-    let out = Command::new(bin)
+    let mut command = Command::new(bin);
+    command.args(["--plain", "run"]);
+    if redact {
+        command.arg("--redact-trace-env");
+    }
+    let out = command
         .env("PYRN_TEST_SECRET_KEY", secret_val)
         .args([
-            "--plain",
-            "run",
             "--repo",
             repo.path().to_str().unwrap(),
             "--python",
@@ -1023,6 +1036,8 @@ fn cli_trace_out_never_persists_raw_env_values_and_deduplicates_file_shared() {
             "1",
             "--trace-out",
             trace_out.to_str().unwrap(),
+            "--json-out",
+            json_out.to_str().unwrap(),
         ])
         .output()
         .expect("run pyrn with secret env var and --trace-out");
@@ -1035,25 +1050,29 @@ fn cli_trace_out_never_persists_raw_env_values_and_deduplicates_file_shared() {
     );
 
     let trace_text = fs::read_to_string(&trace_out).expect("read trace_out");
-    assert!(
-        !trace_text.contains(secret_val),
-        "serialized --trace-out must NEVER contain raw environment variable values!"
-    );
+    let detailed = fs::read_to_string(&json_out).unwrap();
+    for export in [&trace_text, &detailed] {
+        assert!(!export.contains(secret_val));
+        assert_eq!(export.contains("PYRN_TEST_SECRET_KEY"), !redact);
+        assert_eq!(export.contains("PYRN_TEST_UNSET_KEY"), !redact);
+        assert_eq!(export.contains("env_vars_read"), !redact);
+        assert_eq!(export.contains("dynamic:redacted_env_v1"), redact);
+    }
     let parsed: serde_json::Value = serde_json::from_str(&trace_text).unwrap();
     assert_eq!(parsed["schema_version"].as_u64(), Some(2));
-    assert!(
-        parsed["file_shared"]["tests/test_secret_env.py"]["env_vars_read"].is_array(),
-        "schema v2 must store env_vars_read as an array of names in file_shared: {parsed}"
-    );
+    let shared = &parsed["file_shared"]["tests/test_secret_env.py"];
+    assert_eq!(shared["env_vars_read"].is_array(), !redact);
 
     let idx = pyrn_core::DynamicTraceIndex::from_json_str(&trace_text).unwrap();
     assert_eq!(idx.trace_count, 4);
     for tr in idx.by_nodeid.values() {
-        assert!(
-            tr.env_vars_read.contains("PYRN_TEST_SECRET_KEY")
-                && tr.env_vars_read.contains("PYRN_TEST_UNSET_KEY"),
-            "expanded trace must preserve observed env var names: {:?}",
-            tr.env_vars_read
+        assert_eq!(tr.env_vars_read.contains("PYRN_TEST_SECRET_KEY"), !redact);
+        assert_eq!(tr.env_vars_read.contains("PYRN_TEST_UNSET_KEY"), !redact);
+        assert_eq!(
+            tr.taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:redacted_env_v1"),
+            redact
         );
     }
 
@@ -1086,6 +1105,8 @@ fn cli_trace_out_never_persists_raw_env_values_and_deduplicates_file_shared() {
     );
     for p in persisted_paths {
         let persisted_text = fs::read_to_string(&p).unwrap();
+        assert!(persisted_text.contains("PYRN_TEST_SECRET_KEY"));
+        assert!(!persisted_text.contains("dynamic:redacted_env_v1"));
         assert!(
             !persisted_text.contains(secret_val),
             "persisted dynamic_traces.json must NEVER contain raw environment values!"

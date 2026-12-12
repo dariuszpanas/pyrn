@@ -162,11 +162,27 @@ Static AST analysis can be enriched with runtime execution traces (`--trace`, `-
    - Wraps `type(os.environ).__getitem__`, `__iter__`, and `copy` in place without replacing `os.environ` or `os.environb`, preserving `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`.
    - Captures `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`, `k in os.environ`, and POSIX `os.environb` / `os.getenvb` as a sorted set of variable **names** only (`env_vars_read: ["FOO", "BAR"]`, including missing `KeyError` lookups, canonicalizing Windows keys and `env_allowlist_prefixes` case-insensitively, factoring per-file shared reads into `DynamicTraceFile::file_shared`, and **never** writing raw environment secret values to `--trace-out` or `dynamic_traces.json`; current `SET:<val>` vs `UNSET` state is hashed in memory during cache-key construction). Emits fail-closed `dynamic:environ_iter` / `dynamic:environ_bytes` taints on bulk iteration/copy or non-UTF-8 byte keys while ignoring ephemeral worker sandbox variables (`TMP`, `TEMP`, `TMPDIR`, `PYTEST_CURRENT_TEST`, `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, `COVERAGE_*`, `COV_CORE_*`).
 
-Standalone pytest plugin flags (`crates/pyrn-runner/python/pytest_pyrn_trace.py`):
+### Sharing traces
+
+By default, trace records include the names of environment variables a test reads, even
+when the variable is unset. To omit those names from both exported files, use the
+unreleased `--redact-trace-env` option.
+
+```sh
+pyrn run --trace-out trace.json --json-out report.json --redact-trace-env
+```
+
+The option also covers records merged from previous traces. Each affected record carries
+`dynamic:redacted_env_v1` so a later `--trace-in` run executes that test when selected.
+The local and shared cache snapshots still retain the names needed for invalidation.
+Review filenames, test IDs, failure messages, and captured output separately before sharing.
+
+### Standalone pytest plugin
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `--pyrn-trace-out <PATH>` | unset | Enable tracing and write `DynamicTraceFile` JSON to `PATH`. |
+| `--pyrn-redact-trace-env` | `false` | **Unreleased.** Omit environment variable names from the standalone trace and mark affected tests for execution on replay. |
 | `--pyrn-granularity <file\|test>` | `file` | Restart `sys.monitoring` once per test file or once per test item. |
 | `--pyrn-trace-symbols` | `false` | Record `rel_path::qualname` entries in `executed_symbols`. |
 | `--pyrn-no-audit` | `false` | Disable PEP 578 `sys.addaudithook`. |

@@ -328,6 +328,11 @@ struct RunArgs {
     #[arg(long)]
     trace_out: Option<PathBuf>,
 
+    /// Remove environment variable names from traces in `--trace-out` and `--json-out`.
+    /// Replaying the exported trace reruns tests that read the environment.
+    #[arg(long)]
+    redact_trace_env: bool,
+
     /// Dynamic tracing granularity (`file`, `test`, or `symbol`).
     #[arg(long, default_value = "file")]
     trace_granularity: String,
@@ -1088,7 +1093,20 @@ struct DetailedRunReport<'a> {
     cas_reads_bypassed: Option<bool>,
 }
 
-fn write_detailed_run_report(path: &Path, outcome: &UnifiedRunOutcome, cache: bool) -> Result<()> {
+fn write_detailed_run_report(
+    path: &Path,
+    outcome: &mut UnifiedRunOutcome,
+    cache: bool,
+    redact_trace_env: bool,
+) -> Result<()> {
+    // Daemon parity checks have finished. Drop their raw values before any serialization,
+    // including staging the report in a temporary file.
+    outcome.report.daemon_startup_env = None;
+    if redact_trace_env {
+        for trace in &mut outcome.report.traces {
+            trace.redact_env_reads();
+        }
+    }
     let impact = outcome.impact.as_ref();
     let report = DetailedRunReport {
         report: &outcome.report,
@@ -1385,6 +1403,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         changed_files,
         trace_in: args.trace_in,
         trace_out: args.trace_out,
+        redact_trace_env: args.redact_trace_env,
         commit_sha: args.commit_sha,
         tia_exclude: args.tia_exclude,
         exempt_dynamic_imports: args.exempt_dynamic_import,
@@ -1440,7 +1459,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         write_bytes_creating_parents(receipt_path, &receipt_bytes)?;
     }
     if let Some(ref json_path) = args.json_out {
-        write_detailed_run_report(json_path, &outcome, args.cache)?;
+        write_detailed_run_report(json_path, &mut outcome, args.cache, args.redact_trace_env)?;
     }
     if let Some(ref junit_path) = args.junitxml {
         write_junit_xml(junit_path, &outcome.report, &args.junit_suite_name)
@@ -2309,6 +2328,45 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_trace_env_always_omits_daemon_startup_values_from_json_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("report.json");
+        let mut report = pyrn_runner::empty_report(
+            "warm-daemon",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "test",
+            1,
+            0,
+        );
+        report.traces.push(pyrn_runner::DynamicTestTrace {
+            env_vars_read: ["DYNAMIC_NAME".to_owned()].into(),
+            ..Default::default()
+        });
+        let mut outcome = UnifiedRunOutcome {
+            report,
+            impact: None,
+            env_fingerprint: String::new(),
+            cache_seeded: 0,
+            resource_budget: pyrn_runner::detect_worker_budget(None, Some(1), None),
+            cas_reads_bypassed: false,
+        };
+        for redact in [false, true] {
+            outcome.report.daemon_startup_env = Some(BTreeMap::from([(
+                "DYNAMIC_NAME".to_owned(),
+                Some("private-value".to_owned()),
+            )]));
+            write_detailed_run_report(&path, &mut outcome, true, redact).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("daemon_startup_env"));
+            assert!(!text.contains("private-value"));
+            assert_eq!(text.contains("DYNAMIC_NAME"), !redact);
+            assert_eq!(text.contains("dynamic:redacted_env_v1"), redact);
+        }
+    }
 
     #[test]
     fn staged_json_report_preserves_existing_links_and_bytes() {

@@ -2006,7 +2006,7 @@ class _PyrnTracer:
             rec["taint_reasons"] = taint_reasons
         self.records.append(rec)
 
-    def flush(self) -> None:
+    def flush(self, *, redact_env: bool = False) -> None:
         total_wall_ms = (time.perf_counter_ns() - self.session_start_ns) / 1_000_000.0
         shared_fields = (
             "executed_py_files",
@@ -2019,6 +2019,12 @@ class _PyrnTracer:
             "taint_reasons",
         )
         records = [dict(r) for r in self.records]
+        if redact_env:
+            for record in records:
+                if record.pop("env_vars_read", None):
+                    taints = set(record.get("taint_reasons", []))
+                    taints.add("dynamic:redacted_env_v1")
+                    record["taint_reasons"] = sorted(taints)
         if self.enable_audit and _UNVERIFIED_AUDIT_CALLBACK:
             for record in records:
                 taints = set(record.get("taint_reasons", []))
@@ -2088,6 +2094,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--pyrn-trace-out",
         default=None,
         help="Write PEP 669 sys.monitoring dynamic TIA trace JSON to this path",
+    )
+    group.addoption(
+        "--pyrn-redact-trace-env",
+        action="store_true",
+        default=False,
+        help="Omit environment names from exported traces and rerun affected tests on replay",
     )
     group.addoption(
         "--pyrn-granularity",
@@ -2288,7 +2300,7 @@ def _close_tracer(config: pytest.Config) -> None:
     if tracer is not None:
         del config.stash[_TRACER_KEY]
         tracer.uninstall()
-        tracer.flush()
+        tracer.flush(redact_env=config.getoption("pyrn_redact_trace_env"))
 
 
 @pytest.hookimpl(hookwrapper=True)

@@ -126,6 +126,9 @@ pub struct UnifiedRunOptions {
     pub trace_in: Option<PathBuf>,
     /// Optional output path to write collected `DynamicTraceFile` JSON.
     pub trace_out: Option<PathBuf>,
+    /// Omit environment names from explicit trace exports. Internal cache snapshots
+    /// retain the names needed to invalidate results when environment values change.
+    pub redact_trace_env: bool,
     /// Optional commit SHA metadata recorded when seeding CAS cache entries.
     pub commit_sha: Option<String>,
     /// Extra repository-relative paths or globs excluded from TIA impact triggering
@@ -529,6 +532,7 @@ pub async fn execute_unified_run_with_env(
                 &report.traces,
                 &project_root,
                 &executed_full,
+                opts.redact_trace_env,
             );
             let py_ver = resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
             let backend = merged_traces_backend(loaded_trace_in.as_ref(), &merged, Some(&report));
@@ -588,6 +592,7 @@ pub async fn execute_unified_run_with_env(
                         &[],
                         &project_root,
                         &empty_full,
+                        opts.redact_trace_env,
                     );
                     let py_ver =
                         resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
@@ -2071,6 +2076,7 @@ pub async fn execute_unified_run_with_env(
                 &report.traces,
                 &project_root,
                 &executed_full_files,
+                false,
             );
             let local_backend =
                 merged_traces_backend(Some(&dynamic_idx), &merged_list, Some(&report));
@@ -2575,6 +2581,7 @@ pub async fn execute_unified_run_with_env(
             &report.traces,
             &project_root,
             &executed_full_files,
+            opts.redact_trace_env,
         );
         let py_ver = probed_py_ver.unwrap_or_else(|| {
             resolve_python_version_for_trace(
@@ -4843,6 +4850,7 @@ fn merge_traces_for_export(
     new_traces: &[DynamicTestTrace],
     project_root: &Path,
     executed_full_files: &BTreeSet<String>,
+    redact_env: bool,
 ) -> Vec<DynamicTestTrace> {
     let mut file_exists_cache: std::collections::HashMap<String, bool> =
         std::collections::HashMap::new();
@@ -4872,6 +4880,9 @@ fn merge_traces_for_export(
         let mut record = trace.clone();
         if incoming {
             record.file_path = normalize_rel_path(&trace.file_path);
+        }
+        if redact_env {
+            record.redact_env_reads();
         }
         record
     };
@@ -6732,6 +6743,78 @@ mod cas_config_tests {
         assert_ne!(
             h1, h2,
             "editing external pythonpath directory after `#` in INI must invalidate CAS fingerprint"
+        );
+    }
+
+    #[test]
+    fn redact_trace_env_covers_merged_shared_reads_and_blocks_reuse_only_for_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = "test_env.py";
+        let source = b"def test_a(): pass\ndef test_b(): pass\ndef test_clean(): pass\n";
+        fs::write(dir.path().join(file), source).unwrap();
+        let trace = |name: &str| DynamicTestTrace {
+            nodeid: format!("{file}::{name}"),
+            file_path: file.to_owned(),
+            outcome: "passed".to_owned(),
+            ..DynamicTestTrace::default()
+        };
+        let mut previous = [trace("test_a"), trace("test_b")];
+        for record in &mut previous {
+            record.env_vars_read.insert("BOOT_NAME".to_owned());
+        }
+        let compact = |records: &[DynamicTestTrace]| {
+            DynamicTraceFile::compact_v2(
+                records,
+                0.0,
+                "3.12".to_owned(),
+                "sys.monitoring+audit+environ".to_owned(),
+            )
+        };
+        let base = compact(&previous);
+        assert!(base.file_shared[file].env_vars_read.contains("BOOT_NAME"));
+        let index = DynamicTraceIndex::from_trace_file(base);
+        let mut incoming = [trace("test_b"), trace("test_clean")];
+        incoming[0].env_vars_read.insert("NEW_NAME".to_owned());
+        incoming[0]
+            .taint_reasons
+            .push("dynamic:environ_iter".to_owned());
+        let merge = |redact| {
+            merge_traces_for_export(
+                Some(&index),
+                &incoming,
+                dir.path(),
+                &BTreeSet::new(),
+                redact,
+            )
+        };
+        let exported = serde_json::to_string(&compact(&merge(true))).unwrap();
+        assert!(!exported.contains("env_vars_read"));
+        let replay = DynamicTraceIndex::from_json_str(&exported).unwrap();
+        assert_eq!(
+            replay.by_nodeid["test_env.py::test_a"].taint_reasons,
+            ["dynamic:redacted_env_v1"]
+        );
+        assert_eq!(
+            replay.by_nodeid["test_env.py::test_b"].taint_reasons,
+            ["dynamic:environ_iter", "dynamic:redacted_env_v1"]
+        );
+        let mut tree = InMemoryTree::default();
+        tree.insert(file, source.to_vec());
+        let graph = DependencyGraph::build(&tree, Some(&replay), GraphConfig::default());
+        assert_eq!(graph.tests.len(), 3);
+        for (test, safety) in graph.tests.iter().zip(&graph.test_safety) {
+            assert_eq!(safety.is_tainted(), test.symbol_name != "test_clean");
+        }
+        let internal = DynamicTraceIndex::from_trace_file(compact(&merge(false)));
+        assert!(
+            internal.by_nodeid["test_env.py::test_a"]
+                .env_vars_read
+                .contains("BOOT_NAME")
+        );
+        assert!(
+            internal.by_nodeid["test_env.py::test_b"]
+                .env_vars_read
+                .contains("NEW_NAME")
         );
     }
 

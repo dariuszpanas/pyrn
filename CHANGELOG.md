@@ -10,6 +10,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Added
 
+- **Trace exports** can omit environment dependency names with `--redact-trace-env`.
+  Replaying an affected record requires a fresh test run. The private cache continues
+  to track environment dependencies.
+  [Environment name redaction](https://github.com/dariuszpanas/pyrn/issues/420)
 - **Verify cache outputs** can preserve independent results when the bytes of a declared
   Git-ignored text output change. The setting is opt-in and applies to cold Verify result caching.
   [Generated asset investigation](https://github.com/dariuszpanas/pyrn/issues/344)

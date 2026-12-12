@@ -213,6 +213,21 @@ pub struct DynamicTestTrace {
     pub taint_reasons: Vec<String>,
 }
 
+impl DynamicTestTrace {
+    /// Hide environment dependencies on an export copy. Replay must rerun this test
+    /// because its cache key can no longer account for those reads.
+    pub fn redact_env_reads(&mut self) {
+        const REASON: &str = "dynamic:redacted_env_v1";
+        if !self.env_vars_read.is_empty() {
+            self.env_vars_read.clear();
+            if !self.taint_reasons.iter().any(|reason| reason == REASON) {
+                self.taint_reasons.push(REASON.to_owned());
+                self.taint_reasons.sort_unstable();
+            }
+        }
+    }
+}
+
 /// Top-level JSON trace bundle emitted by `pyrn_worker.py` or `pytest_pyrn_trace.py`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DynamicTraceFile {
