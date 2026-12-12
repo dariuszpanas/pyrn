@@ -100,6 +100,39 @@ stayed cached. [Session completion](https://github.com/dariuszpanas/pyrn/pull/43
 · [Telemetry placement](https://github.com/dariuszpanas/pyrn/issues/322)
 · [Encoder edit](https://github.com/dariuszpanas/pyrn/issues/314)
 
+### FastAPI telemetry on a cold run
+
+The Unreleased scheduler can start one file earlier when several tests use a
+helper that launches a subprocess. In FastAPI
+[`0124309e`](https://github.com/fastapi/fastapi/tree/0124309edd2a59c8413716739e267c4f4e6e2d14),
+all 44 cases in `tests/test_telemetry/test_runtime.py` still ran on one worker.
+That worker handled six other units on cold runs with
+[`963c4d1`](https://github.com/dariuszpanas/pyrn/tree/963c4d159466f879b97007801b943e2a52243c11).
+Starting the file earlier gave it a worker to itself in both cold runs below.
+
+| Scheduler in run order | pytest-xdist | Cold | Telemetry worker active, cold | First warm | Cases reused |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unreleased | 29.977 s | 17.105 s | 12.729 s | 17.957 s | 1,173 |
+| `963c4d1` | 29.527 s | 18.459 s | 14.384 s | 17.903 s | 1,246 |
+| `963c4d1` | 30.379 s | 18.410 s | 14.353 s | 18.105 s | 1,043 |
+| Unreleased | 29.476 s | 17.105 s | 12.897 s | 17.758 s | 1,308 |
+
+The optimized builds ran serially on one Linux Colab v5e1 host, with one worker
+per physical core (12). Each row started with a fresh grouped pytest-xdist 3.8.0
+reference and an empty Pyrn cache. Both runners used CPython 3.12.15, pytest 9.1.1
+and `--no-logfire --inline-snapshot=disable`. Pyrn used strict Verify with symbol
+tracing and declared `log.txt` as a generated output. All 5,222 outcomes matched
+in every comparison. No workers restarted.
+
+On warm runs, timing history already gave that worker only the telemetry file.
+Warm reuse varied. The two Unreleased runs shared 628 cached test families and
+the two baseline runs shared 602. These four runs establish no warm speedup.
+In the last row a second unchanged run reused 1,217 cases. Editing the decimal
+encoder then reran its cached reader and produced the same single failure as
+fresh pytest-xdist. Only 14 cases stayed cached.
+[Telemetry placement on 16 physical cores](https://github.com/dariuszpanas/pyrn/issues/322)
+and [encoder invalidation](https://github.com/dariuszpanas/pyrn/issues/314) remain open.
+
 ### Collection order on 12 Linux cores
 
 The [collection change](https://github.com/dariuszpanas/pyrn/pull/436) increased

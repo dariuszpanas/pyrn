@@ -1156,6 +1156,56 @@ impl AffinityWorkQueue {
         (queue, total_hermetic, total_sqlite)
     }
 
+    /// A fresh interpreter per case can dominate the static test-count estimate.
+    /// Give the longest estimated eligible file one place in the first wave.
+    /// Keep the other starts in order so they can still collect independently.
+    pub(crate) fn prefer_cold_subprocess_helpers(
+        &mut self,
+        graph: &DependencyGraph,
+        history: &TimingHistory,
+        workers: usize,
+        reflection_hints: &BTreeSet<String>,
+        worker_args: &[String],
+    ) {
+        if workers < 2
+            || self.hermetic.len() <= workers
+            || !history.file_ms.is_empty()
+            || !history.test_ms.is_empty()
+            || !history.collection_reflection.is_empty()
+            || worker_pytest_args_have_item_filter(worker_args)
+        {
+            return;
+        }
+
+        let units = self.hermetic.make_contiguous();
+        let priority_end = units.partition_point(|u| u.priority);
+        if priority_end >= workers {
+            return;
+        }
+        for i in priority_end..units.len() {
+            let unit = &units[i];
+            let [path] = unit.paths.as_slice() else {
+                continue;
+            };
+            if unit.shard_total == 1
+                && unit.explicit_nodeids.is_none()
+                && unit.exclude_nodeids.is_none()
+                && unit.speculative_custom_paths.is_empty()
+                && !self.package_fixture_files.contains(path)
+                && !self.worker_group_files.contains(path)
+                && !reflection_hints.contains(path)
+                && uses_repeated_subprocess_helper(graph, path)
+            {
+                // The queue is already in longest-first order within each
+                // priority. Leave an existing first-wave start untouched.
+                if i >= workers {
+                    units[workers - 1..=i].rotate_right(1);
+                }
+                break;
+            }
+        }
+    }
+
     /// Apply only after all normal fixture grouping, batching and sharding decisions.
     /// Hints only change dispatch order. Every case still needs its own trace
     /// and the usual cache checks, even if a hint is stale or absent.
@@ -1985,6 +2035,51 @@ fn package_tree_sort_key(
     key
 }
 
+// Count distinct top-level tests referencing the same named import (including
+// as a decorator). An unrelated subprocess call in the helper module isn't enough.
+fn uses_repeated_subprocess_helper(graph: &DependencyGraph, path: &str) -> bool {
+    let (Some(file), Some(deps)) = (graph.py_files.get(path), graph.forward_deps.get(path)) else {
+        return false;
+    };
+    if file.tests.len() < 2 {
+        return false;
+    }
+    for (target, edge) in deps {
+        if edge.local_bindings.is_empty()
+            || edge.caller_symbols.is_some()
+            || !edge.kinds.contains(&EdgeKind::StaticImport)
+        {
+            continue;
+        }
+        let Some(module) = graph.py_files.get(target) else {
+            continue;
+        };
+        for (name, bindings) in &edge.local_bindings {
+            if !module.symbols.get(name).is_some_and(|symbol| {
+                symbol
+                    .taint_reasons
+                    .iter()
+                    .any(|r| r == "call:subprocess.run")
+            }) {
+                continue;
+            }
+            let mut users = file.tests.iter().filter(|test| {
+                test.class_name.is_none()
+                    && file
+                        .symbols
+                        .get(&test.symbol_name)
+                        .is_some_and(|symbol| !symbol.referenced_names.is_disjoint(bindings))
+            });
+            if let Some(first) = users.next()
+                && users.any(|test| test.symbol_name != first.symbol_name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
     if let Some(&hist_ms) = history.file_ms.get(&f.rel_path) {
         return hist_ms.max(1.0);
@@ -2617,6 +2712,148 @@ fn compute_shard_count(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn subprocess_project() -> DependencyGraph {
+        use pyrn_core::{graph::GraphConfig, tree::InMemoryTree};
+        let tree = InMemoryTree::from_map(
+            [
+                ("pkg/__init__.py", ""),
+                (
+                    "pkg/helper.py",
+                    "import subprocess\nfrom functools import wraps\ndef launch(fn):\n    @wraps(fn)\n    def wrapper():\n        return subprocess.run(['python', fn.__name__])\n    return wrapper\ndef other(fn): return fn\n",
+                ),
+                (
+                    "pkg/test_child.py",
+                    "from .helper import launch as child\n@child\ndef test_a(): pass\n@child\ndef test_b(): pass\n",
+                ),
+                (
+                    "pkg/test_second.py",
+                    "from .helper import launch\n@launch\ndef test_first(): pass\n@launch\ndef test_last(): pass\n",
+                ),
+                ("pkg/test_middle.py", "def test_middle(): pass\n"),
+                (
+                    "pkg/test_once.py",
+                    "from .helper import launch\n@launch\ndef test_a(): pass\ndef test_b(): pass\n",
+                ),
+                (
+                    "pkg/test_plain.py",
+                    "from .helper import other\n@other\ndef test_a(): pass\n@other\ndef test_b(): pass\n",
+                ),
+            ]
+            .into_iter()
+            .map(|(path, source)| (path.to_owned(), source.as_bytes().to_vec()))
+            .collect(),
+        );
+        DependencyGraph::build(&tree, None, GraphConfig::default())
+    }
+
+    #[test]
+    fn cold_subprocess_helpers_require_repeated_use_of_the_imported_function() {
+        let graph = subprocess_project();
+        assert!(uses_repeated_subprocess_helper(&graph, "pkg/test_child.py"));
+        assert!(!uses_repeated_subprocess_helper(&graph, "pkg/test_once.py"));
+        assert!(!uses_repeated_subprocess_helper(
+            &graph,
+            "pkg/test_plain.py"
+        ));
+    }
+
+    #[test]
+    fn cold_subprocess_helpers_fill_only_one_missing_first_wave_slot() {
+        let graph = subprocess_project();
+        assert!(uses_repeated_subprocess_helper(
+            &graph,
+            "pkg/test_second.py"
+        ));
+        let history = TimingHistory::default();
+        let files = [
+            ("plain", 1000),
+            ("once", 800),
+            ("child", 600),
+            ("middle", 500),
+            ("second", 400),
+        ]
+        .map(|(name, line_count)| DiscoveredFile {
+            rel_path: format!("pkg/test_{name}.py"),
+            abs_path: PathBuf::from(format!("/repo/pkg/test_{name}.py")),
+            lane: ResourceLane::Hermetic,
+            estimated_tests: 2,
+            line_count,
+            has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        });
+        let [plain, once, child, middle, second] = files.each_ref().map(|f| f.rel_path.as_str());
+        for (workers, expected) in [
+            (2, [plain, child, once, middle, second]),
+            (4, [plain, once, child, middle, second]),
+        ] {
+            let (mut queue, _, _) =
+                AffinityWorkQueue::build(&files, &history, workers, false, None, None);
+            queue.prefer_cold_subprocess_helpers(&graph, &history, workers, &BTreeSet::new(), &[]);
+            let order: Vec<_> = queue.hermetic.iter().map(|u| u.paths[0].as_str()).collect();
+            assert_eq!(order, expected, "{workers} workers");
+        }
+    }
+
+    #[test]
+    fn cold_subprocess_helpers_preserve_priority_affinity_and_measured_order() {
+        let graph = subprocess_project();
+        let files = ["plain", "once", "child"].map(|name| DiscoveredFile {
+            rel_path: format!("pkg/test_{name}.py"),
+            abs_path: PathBuf::from(format!("/repo/pkg/test_{name}.py")),
+            lane: ResourceLane::Hermetic,
+            estimated_tests: 2,
+            line_count: if name == "once" { 1000 } else { 10 },
+            has_module_fixture: name == "child",
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        });
+        let [failed, large, child] = files.each_ref().map(|f| f.rel_path.clone());
+        let mut history = TimingHistory::default();
+        let build = || {
+            AffinityWorkQueue::build_with_nodeid_filters_and_priority(
+                &files,
+                &TimingHistory::default(),
+                2,
+                false,
+                &BTreeMap::new(),
+                None,
+                Some(&BTreeSet::from([failed.clone()])),
+            )
+            .0
+        };
+        let mut queue = build();
+        let hints = BTreeSet::new();
+        assert_eq!(queue.hermetic[1].paths[0], large);
+        queue.prefer_cold_subprocess_helpers(&graph, &history, 2, &hints, &[]);
+        assert_eq!(queue.hermetic[0].paths[0], failed);
+        assert_eq!(queue.hermetic[1].paths[0], child);
+        assert!(!queue.hermetic[1].priority);
+        let warm = HashSet::from([large.clone()]);
+        for path in [&failed, &large, &child] {
+            let unit = queue.pop_for_sticky(ResourceLane::Hermetic, &warm).unwrap();
+            assert_eq!(&unit.paths[0], path);
+        }
+
+        let mut queue = build();
+        queue.hermetic[0].priority = false;
+        queue.prefer_cold_subprocess_helpers(&graph, &history, 1, &hints, &[]);
+        assert_eq!(queue.hermetic[0].paths[0], failed);
+        let mut queue = build();
+        queue.prefer_cold_subprocess_helpers(&graph, &history, 2, &hints, &["-k".into()]);
+        assert_eq!(queue.hermetic[1].paths[0], large);
+        let deferred = BTreeSet::from([child.clone()]);
+        queue.prefer_cold_subprocess_helpers(&graph, &history, 2, &deferred, &[]);
+        assert_eq!(queue.hermetic[1].paths[0], large);
+        queue.worker_group_files.insert(child.clone());
+        queue.prefer_cold_subprocess_helpers(&graph, &history, 2, &hints, &[]);
+        assert_eq!(queue.hermetic[1].paths[0], large);
+        let mut queue = build();
+        history.file_ms.insert(large.clone(), 5000.0);
+        queue.prefer_cold_subprocess_helpers(&graph, &history, 2, &hints, &[]);
+        assert_eq!(queue.hermetic[1].paths[0], large);
+    }
 
     #[test]
     fn timed_function_shards_reduce_telemetry_peak_and_respect_affinity() {
