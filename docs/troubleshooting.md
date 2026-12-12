@@ -75,7 +75,6 @@ Excluding a plugin can also change fixture availability or test behavior.
     can still print a diagnostic at session finish and keeps the full-execution requirement.
     Check `session_finalization_required` on the **cold** run. A value of `true` can prevent
     seeding even if the next run reports `false`. A live AnyIO worker can cause this.
-    [Linux FastAPI measurements](benchmarks.md#fastapi-on-12-linux-cores) ·
     [Cache eligibility rules](caching.md#what-a-cache-hit-verifies)
     · [Native Windows comparison](https://github.com/dariuszpanas/pyrn/pull/296)
 

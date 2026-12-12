@@ -232,7 +232,6 @@ evidence for cache eligibility.
     for reflection. SQLite work or existing timings disable these preferences.
     A start preference never authorizes reuse. For example, changing a helper
     still invalidates a test that imports it.
-    [FastAPI telemetry measurements](benchmarks.md#fastapi-telemetry-on-a-cold-run)
 
 1. **Historical EWMA timing (`timings.json`)**:
    - Stored outside the repository at `<cache_dir>/<role>/<project_fp>/timings.json` (updated atomically after every run with `0.6 * old + 0.4 * new`). Per-nodeid durations (`test_ms[nodeid]`) update on every executed test, while whole-file EWMA durations (`file_ms[file]`) update **only** on unfiltered whole-file executions (excluding single-nodeid selectors, `-k`, `-m`, `--deselect`, `--lf`, partial CAS skip-lists, collection errors, and `--maxfail` early aborts) so targeted smoke runs never collapse subsequent `-w auto` pool sizing or heavy-file sharding.

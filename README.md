@@ -28,43 +28,8 @@
 
 ## Benchmarks
 
-The [benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html) compares the
-published release and an Unreleased build on five public suites using 16 physical cores on Windows.
-In a separate [16-core Linux comparison](https://dariuszpanas.github.io/pyrn/benchmarks.html#cache-reuse-after-edits-on-16-linux-cores),
-the FastAPI decimal edit left 29 cases cached with the original plugin settings.
-Editing the CLI helper instead reran all 16 CLI cases and exposed both expected
-failures. The Pydantic alias edit still cleared all hits, and django-ray saved
-no results on this build.
-
-In [three fresh-cache comparisons on 12 Linux cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#collection-order-on-12-linux-cores),
-the Unreleased build reused 1,408–1,477 of 5,222 FastAPI cases on the first warm run,
-up from 763–854. Pydantic reused fewer cases on average. All outcomes matched
-pytest-xdist. Neither suite showed a consistent speedup. To see how often the
-same tests hit the cache, compare [FastAPI signature reuse across runs](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-signature-reuse-across-runs).
-
-[Verify scheduling](https://dariuszpanas.github.io/pyrn/execution-engine.html#lpt-scheduling-heavy-file-sharding-adaptive-batching-and-sticky-work-stealing)
-can separate small files during collection when defining a model or registering
-a handler may trigger reflection. For example, a class that inherits from an
-imported project base may evaluate `items: list["Item"]` as soon as pytest
-loads the module. If one file in a batch triggers reflection, later runs can
-collect it separately once pytest identifies the source. Workers handling
-those files also prefer to take work with no cached cases when helping
-other workers. This can preserve hits in partially cached files. Check
-both elapsed time and reuse on your suite.
-
-Before it has timings, parallel strict Verify with symbol tracing can also
-start a file earlier when several tests use the same subprocess helper.
-See [FastAPI telemetry on a cold run](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-telemetry-on-a-cold-run).
-
-In a project with both API and CLI tests, Verify can start an independent
-CLI file before the worker loads the API. On a fresh cache it can also
-start a batch of small helper tests early, reducing the chance that they
-inherit dependencies from unrelated imports. Verify recognizes when pytest
-supplies a direct parameter whose name matches an unrelated command in the
-helper module. See [FastAPI and Typer after independent edits](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-and-typer-after-independent-edits).
-
-By default, Pyrn also keeps a file on one worker when it registers a module fixture
-through an alias of `pytest.register_fixture`, so setup and teardown run once.
+[See the current release and latest unreleased benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html)
+for cold and warm run times, passing cases reused and pytest-xdist results on public suites.
 
 ## Documentation
 

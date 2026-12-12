@@ -10,9 +10,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Added
 
-- **[Cache reuse after edits on 16 Linux cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#cache-reuse-after-edits-on-16-linux-cores)**
-  reports which cases remained cached after real dependency edits, the placement of
-  FastAPI telemetry tests, and remaining losses in Pydantic and django-ray.
+- The [benchmark page](docs/benchmarks.md) now shows the current release and
+  the latest measured unreleased build.
 - **Windows crash reports** include the worker PID and any exit code observed after a
   connection failure, before the supervisor starts cleanup.
   [Windows worker exits](https://github.com/dariuszpanas/pyrn/issues/259)
@@ -31,8 +30,7 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 - **Verify caching** gives a stopping AnyIO worker a chance to exit before checking
   session hooks with explicitly disabled inline-snapshot.
-  [Five FastAPI comparisons](docs/benchmarks.md#fastapi-on-12-linux-cores)
-  · [FastAPI warm reuse](https://github.com/dariuszpanas/pyrn/issues/407)
+  [FastAPI warm reuse](https://github.com/dariuszpanas/pyrn/issues/407)
 - **Strict cache keys** can retain a verified test result after a sibling test's data file
   changes. Shared fixture inputs, collection reads and directory consumers stay protected.
   [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
@@ -212,7 +210,6 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   Verify also checks bound Python methods and class methods, including partials that supply one
   positional argument. It tracks the method source and checks annotations even on parameters
   omitted from the resulting signature.
-  See [how often FastAPI reused the same tests](docs/benchmarks.md#fastapi-signature-reuse-across-runs).
   Positional default tuples that can invoke custom callbacks retain the reflection taint.
   Signature checks also skip cache reuse for custom function dictionaries without
   invoking their `items()` methods.

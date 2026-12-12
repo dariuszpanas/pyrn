@@ -186,7 +186,7 @@ selected tests execute without result reuse.
 
 Use [tainted markers or fixtures](configuration.md) for tests that depend on live external services
 or other untracked state. The [benchmark guide](benchmarks.md)
-reports costs and hit counts on five public suites.
+reports cold and warm timings and cache hits on public suites.
 
 ## Canonical AST and cache encoding migration
 

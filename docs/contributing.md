@@ -90,6 +90,9 @@ Every push to `main` builds and publishes the clean site to GitHub Pages via
 - **Keep docs synchronized with code:** update the owning reference page under `docs/` whenever
   CLI flags, config keys, receipt schemas, or public Rust APIs change, and summarize user-visible
   changes under `## [Unreleased]` in both `CHANGELOG.md` and [Changelog](changelog.md).
+- Keep [Benchmarks](benchmarks.md) to the current release and the most recently benchmarked
+  unreleased build. Replace the previous snapshot in place. Keep interim measurements in
+  the relevant issue or pull request. A documentation update can use existing results.
 - Use an `!!! note "Unreleased"` admonition beside behavior or benchmark results that depend on
   changes after the latest release. Link the note to the changelog and identify the release or
   commit used for each benchmark build. Update the label to the release version when the change
