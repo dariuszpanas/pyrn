@@ -110,6 +110,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   Verify keeps enabled and disabled results in separate cache partitions. The first run
   after upgrading repopulates the result cache.
   [Daemon fixture sharding](https://github.com/dariuszpanas/pyrn/issues/391)
+- **Package fixture discovery** keeps independent tests separate when a package conftest
+  imports a simple FastAPI or Typer application. Real package fixtures still share setup
+  and teardown.
+  [Application imports](https://github.com/dariuszpanas/pyrn/issues/424)
 - **Async test affinity** keeps shared async fixture lifetimes together when Python declarations
   use tabs, repeated whitespace, or explicit line continuations.
   [Async fixture issue](https://github.com/dariuszpanas/pyrn/issues/370)

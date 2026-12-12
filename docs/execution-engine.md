@@ -31,6 +31,37 @@ whose lifetime reaches the worker session. Pytest 9.2 binds the root conftest to
     Packages with independent lifecycles can run in parallel.
     [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
 
+### Application imports in package conftests
+
+`pyrn plan` reports dependency impact. During `pyrn run`, discovery can bring in
+additional tests that share a package fixture's setup and teardown. This also applies
+when a package's `conftest.py` imports code that might register fixtures dynamically.
+
+For example, a package conftest may import `app` from a module like this one.
+
+```python
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get("/health")
+async def health():
+    return "ready"
+```
+
+Pyrn recognizes a single `FastAPI()` or `Typer()` instance constructed without
+arguments, followed by handlers registered with `@app.get("/literal")` or
+`@app.command()`. Handler signatures may use built-in scalar types and literal defaults.
+These registrations alone do not require a shared pytest package lifetime.
+The check assumes the standard framework implementations and a small set of
+ordinary imports. Project-local replacements, executable package initializers,
+unknown decorators and additional import-time behavior can still require grouping.
+
+If importing a more complex application at collection time is unnecessary, a fixture
+can import it when the fixture first runs. Check that delaying startup preserves the
+application's behavior. This keeps tests that never request the fixture independent
+of its import-time setup.
+
 ## Completion hooks and warm runs
 
 Project and third-party `pytest_sessionfinish` and `pytest_terminal_summary` hooks must complete

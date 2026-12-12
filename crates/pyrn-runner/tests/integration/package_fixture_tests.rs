@@ -5831,6 +5831,159 @@ fn pep701_whitespace_and_pep695_non_autouse_package_fixture_requests_detected() 
 }
 
 #[test]
+fn application_registration_preserves_independent_package_tests_only_for_plain_apps() {
+    use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
+
+    const WEB: &str = r#"import os
+from pathlib import Path
+from fastapi import FastAPI
+api = FastAPI()
+@api.get('/guide')
+async def guide():
+    return Path(os.environ['GUIDE']).read_text()
+@api.get('/health')
+async def health(): return 'ok'
+"#;
+    const CLI: &str = r#"import os, typer
+from pathlib import Path
+cli = typer.Typer()
+@cli.command()
+def guide():
+    typer.echo(Path(os.environ['MANUAL']).read_text())
+"#;
+    const NAMED: &str = "from service.web import api\nfrom service.commands import cli\n";
+    const QUALIFIED: &str = "import service.web as web\nimport service.commands as commands\n";
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    for package in ["service", "tests", "tests/pkg"] {
+        write_repo_file(root, &format!("{package}/__init__.py"), "");
+    }
+    write_repo_file(
+        root,
+        "tests/pkg/test_reader.py",
+        "def test_reader(apps): pass\n",
+    );
+    write_repo_file(root, "tests/pkg/test_other.py", "def test_other(): pass\n");
+    let check =
+        |web: &str, cli: &str, imports: &str, pythonpath: Option<&str>, expected: &[&str]| {
+            write_repo_file(root, "service/web.py", web);
+            write_repo_file(root, "service/commands.py", cli);
+            let apps = if imports == QUALIFIED {
+                "web.api, commands.cli"
+            } else {
+                "api, cli"
+            };
+            let source =
+                format!("import pytest\n{imports}@pytest.fixture\ndef apps(): return {apps}\n");
+            write_repo_file(root, "tests/pkg/conftest.py", &source);
+            for disable_shared_discovery_cache in [false, true] {
+                let files = discover_test_files_with_cache_report(
+                    root,
+                    &[],
+                    None,
+                    &pyrn_core::PyrnConfig::default(),
+                    &DiscoveryOptions::default(),
+                    &ExplicitDiscoveryEnv {
+                        pythonpath,
+                        disable_shared_discovery_cache,
+                        disable_plugin_autoload: true,
+                        disable_plugin_cache: true,
+                        ..ExplicitDiscoveryEnv::default()
+                    },
+                )
+                .unwrap()
+                .files;
+                assert_eq!(files.len(), 2);
+                for file in files {
+                    assert_eq!(
+                        file.package_fixture_roots, expected,
+                        "{web}\n{cli}\n{source}"
+                    );
+                }
+            }
+        };
+    check(WEB, CLI, NAMED, None, &[]);
+    check(WEB, CLI, QUALIFIED, None, &[]);
+    check(
+        &format!(
+            "'A small service.'\nfrom __future__ import annotations\n{}",
+            WEB.replace("guide()", "guide(name: str = 'index') -> str")
+        ),
+        &CLI.replace("guide()", "guide(verbose: bool = False) -> None"),
+        NAMED,
+        None,
+        &[],
+    );
+    check(
+        &WEB.replace("from fastapi import FastAPI", "import fastapi")
+            .replace("= FastAPI()", "= fastapi.FastAPI()"),
+        &CLI.replace("import os, typer", "import os\nfrom typer import Typer")
+            .replace("= typer.Typer()", "= Typer()")
+            .replace("typer.echo", "print"),
+        NAMED,
+        None,
+        &[],
+    );
+    let both = &["tests", "tests/pkg"];
+    for web in [
+        WEB.replace("FastAPI()", "FastAPI(lifespan=install())"),
+        WEB.replace("'/guide'", "register()"),
+        WEB.replace("guide()", "guide() -> 'register()'"),
+        WEB.replace("guide()", "guide(name: Custom)"),
+        WEB.replace("guide()", "guide(name: 'str')"),
+        WEB.replace("api = FastAPI()", "str = FastAPI()")
+            .replace("@api.get", "@str.get")
+            .replace("guide()", "guide(name: str)"),
+        WEB.replace("guide()", "guide(value=register())"),
+        WEB.replace("@api.get", "@other.get"),
+        WEB.replace("@api.get", "@custom\n@api.get"),
+        WEB.replace("api =", "FastAPI = replacement\napi ="),
+        WEB.replace("api =", "from project import FastAPI\napi ="),
+        WEB.replace("api =", "from helpers import *\napi ="),
+        WEB.replace(
+            "@api.get('/health')",
+            "api.get = custom\n@api.get('/health')",
+        ),
+        format!("{WEB}pluginmanager.register(extra)\n"),
+    ] {
+        check(&web, CLI, NAMED, None, both);
+    }
+    check(
+        WEB,
+        &CLI.replace("command()", "command(name=install())"),
+        QUALIFIED,
+        None,
+        both,
+    );
+    let fixture = "@pytest.fixture(scope='package', autouse=True)\ndef shared(): yield\n";
+    check(WEB, CLI, &format!("{NAMED}{fixture}"), None, &["tests/pkg"]);
+    check(
+        WEB,
+        CLI,
+        &format!("{NAMED}pytest_plugins = ['unknown']\n"),
+        None,
+        both,
+    );
+    write_repo_file(
+        root,
+        "service/__init__.py",
+        "import fastapi\nfrom project import replacement\nfastapi.FastAPI = replacement\n",
+    );
+    check(WEB, CLI, NAMED, None, both);
+    write_repo_file(
+        root,
+        "service/__init__.py",
+        "# No import-time registration\n",
+    );
+    check(WEB, CLI, NAMED, None, &[]);
+    let external = tempfile::tempdir().unwrap();
+    write_repo_file(external.path(), "typer.py", "class Typer: pass\n");
+    check(WEB, CLI, QUALIFIED, external.path().to_str(), both);
+    write_repo_file(root, "fastapi/__init__.py", "class FastAPI: pass\n");
+    check(WEB, CLI, NAMED, None, both);
+}
+
+#[test]
 fn non_fixture_imports_only_relax_exact_external_package_bindings() {
     use pyrn_core::PyrnConfig;
     use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
