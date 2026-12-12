@@ -87,6 +87,9 @@ _CTYPES_INIT_EXEMPT_EVENTS = frozenset({"ctypes.dlopen", "ctypes.dlsym"})
 _SOCKETPAIR_EXEMPT_EVENTS = frozenset({"socket.connect", "socket.bind"})
 _DIRECT_TAINT_AUDIT_EVENTS = frozenset(
     {
+        # Even an existing path can be inline code or an opaque command argument.
+        # Record the process event only. Actual file reads have separate audit events.
+        "subprocess.Popen",
         "os.system",
         "os.exec",
         "os.spawn",
@@ -151,7 +154,6 @@ _AUDIT_EVENTS = (
             "glob.glob/2",
             "pathlib.Path.glob",
             "pathlib.Path.rglob",
-            "subprocess.Popen",
         }
     )
     | _SOCKETPAIR_EXEMPT_EVENTS
@@ -1594,51 +1596,6 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 _record_audit_dir_path(tracer, cap, col_cap, _glob_wildcard_dir_probe(target_path))
             else:
                 _record_audit_asset_path(tracer, cap, col_cap, target_path)
-    elif event == "subprocess.Popen":
-        if cap is not None:
-            tracer._add_cap_taint(cap, "dynamic:subprocess.Popen")
-            argv = args[1] if len(args) > 1 else ()
-            if isinstance(argv, (list, tuple)):
-                for part in argv:
-                    rel, _ = _normalize_trace_repo_rel(
-                        part,
-                        tracer.root_str,
-                        tracer.root_lower,
-                        tracer.real_root_str,
-                        tracer.real_root_lower,
-                        tracer.raw_root_str,
-                        tracer.raw_root_lower,
-                    )
-                    if rel is not None:
-                        tracer._add_cap_asset(cap, rel)
-        elif col_cap is not None:
-            caller_rel = _repo_caller_rel(
-                tracer.root_str,
-                tracer.root_lower,
-                tracer.real_root_str,
-                tracer.real_root_lower,
-                tracer.raw_root_str,
-                tracer.raw_root_lower,
-                tracer._caller_filename_cache,
-            )
-            if caller_rel is not None:
-                col_cap.taint_reasons.add("dynamic:subprocess.Popen")
-                tracer.record_import_taint(caller_rel, "dynamic:subprocess.Popen")
-                argv = args[1] if len(args) > 1 else ()
-                if isinstance(argv, (list, tuple)):
-                    for part in argv:
-                        rel, _ = _normalize_trace_repo_rel(
-                            part,
-                            tracer.root_str,
-                            tracer.root_lower,
-                            tracer.real_root_str,
-                            tracer.real_root_lower,
-                            tracer.raw_root_str,
-                            tracer.raw_root_lower,
-                        )
-                        if rel is not None:
-                            col_cap.read_assets.add(rel)
-                            tracer.record_import_asset(caller_rel, rel)
     elif event in _SOCKETPAIR_EXEMPT_EVENTS:
         if _is_stdlib_socketpair_connect(args):
             return

@@ -156,7 +156,12 @@ Static AST analysis can be enriched with runtime execution traces (`--trace`, `-
 2. **PEP 578 `sys.addaudithook`** (captured across test execution, boot/collection, and imported non-test modules cached in `sys.modules` in both `pyrn_worker.py` and `pytest_pyrn_trace.py`):
    - Observes `open` (read modes only, ignoring `.pyc`) -> `read_assets` (emitting `dynamic:symlink_read` for repo-interior and out-of-repo symlinks and `dynamic:external_file_read` for non-benign external paths including `<venv>/src/`).
    - Observes `os.listdir` and `os.scandir` -> `listed_dirs` (also subscribes `dir_watchers`, including `"."`, for newly created files).
-   - Observes `subprocess.Popen` -> records `dynamic:subprocess.Popen` taint plus any repo-relative file arguments as `read_assets`.
+   - Records `dynamic:subprocess.Popen` when a test or its collection code launches a child.
+     The tracer omits command arguments, including inline scripts. Files opened by the
+     traced Python process still appear in `read_assets`. Child reads are unknown, so
+     the test stays out of the result cache and TIA selects its file for any change
+     that survives `tia_exclude`. Earlier trace snapshots can contain command arguments.
+     Use a fresh cache and omit `--trace-in` when regenerating those snapshots.
    - Observes `socket.connect` -> records `dynamic:socket.connect` taint (exempting CPython stdlib `socketpair` / `_fallback_socketpair` / `_make_self_pipe` loopback setup used by Windows `asyncio`).
 - **In-place `os.environ` / `os.environb` read proxy (`DynamicTraceFile` schema v2)**:
    - Wraps `type(os.environ).__getitem__`, `__iter__`, and `copy` in place without replacing `os.environ` or `os.environb`, preserving `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`.

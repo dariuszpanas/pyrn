@@ -84,6 +84,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   · [Early pytest dependency reads](https://github.com/dariuszpanas/pyrn/issues/360)
 - **External pytest collection hooks** retain observed checkout data dependencies across
   collection units on the same worker. [Collection inputs](https://github.com/dariuszpanas/pyrn/issues/358)
+- **Subprocess tracing** omits command arguments and inline scripts from newly captured
+  dependencies. TIA conservatively selects the calling test file after repository changes
+  because the child can read files outside the tracer's view.
+  [Subprocess arguments](https://github.com/dariuszpanas/pyrn/issues/412)
 - **Python source line readers** invalidate Verify results after comment-only dependency edits.
   This covers code line tables, bytecode instruction metadata, and formatted disassembly.
   [Line tables](https://github.com/dariuszpanas/pyrn/issues/377)
