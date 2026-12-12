@@ -68,6 +68,39 @@ stayed cached. [Session completion](https://github.com/dariuszpanas/pyrn/pull/43
 · [Telemetry placement](https://github.com/dariuszpanas/pyrn/issues/322)
 · [Encoder edit](https://github.com/dariuszpanas/pyrn/issues/314)
 
+### Collection order on 12 Linux cores
+
+The [collection change](https://github.com/dariuszpanas/pyrn/pull/436) increased
+the number of FastAPI test families reused in all three first warm runs from
+293 to 690. Pydantic stayed at 165 families and reused fewer individual cases
+on average. The extra FastAPI hits did not produce a consistent speedup.
+
+Each row covers three independent caches. The time columns show the shortest
+and longest runs. A family is a test function including all its parameter values.
+
+| Suite | Build | Cases reused on each first warm run | Families reused in all three runs | Cold time | First warm time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| FastAPI | Before | 763 / 841 / 854 | 293 | 17.858–20.214 s | 17.708–18.459 s |
+| FastAPI | After | 1,408 / 1,460 / 1,477 | 690 | 18.409–18.758 s | 17.857–18.309 s |
+| Pydantic | Before | 918 / 981 / 626 | 165 | 18.858–19.358 s | 19.057–19.456 s |
+| Pydantic | After | 548 / 722 / 664 | 165 | 19.911–20.160 s | 19.460–20.111 s |
+
+The comparison used [the previous build](https://github.com/dariuszpanas/pyrn/tree/0b658dbadd4368b8c55b0c1018be39c7d0e574c2)
+and [the combined changes](https://github.com/dariuszpanas/pyrn/tree/e4e10c229184da7ecc41fb5d924ce617c6e1dd56)
+on one Colab v5e1 host. Each invocation ran alone with 12 workers on 12 physical
+cores. We used strict Verify with symbol tracing, the FastAPI settings above and
+Pydantic `37dc34b4` with the Linux profile below. Every cold and warm run matched
+its fresh pytest-xdist reference across all 5,222 FastAPI or 13,573 Pydantic cases.
+No workers restarted. The 44 FastAPI telemetry cases stayed on one worker in
+each run.
+
+After one more unchanged run in the second pair for each suite, we edited a
+dependency of a cached test. The FastAPI decimal conversion edit exposed one
+failure and left 14 cases cached. The Pydantic alias lookup edit exposed three
+failures and left zero cases cached. Both edits matched fresh pytest-xdist runs.
+[Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
+· [Alias dependencies](https://github.com/dariuszpanas/pyrn/issues/308)
+
 ### Dependency edits on 12 Linux cores
 
 An earlier run at [`cc51ef5`](https://github.com/dariuszpanas/pyrn/tree/cc51ef513d18a7afc497a159c54cbf98529bdb0e)

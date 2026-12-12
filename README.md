@@ -26,15 +26,14 @@ The [benchmark guide](https://dariuszpanas.github.io/pyrn/benchmarks.html) compa
 published release and an Unreleased build on five public suites using 16 physical cores on Windows.
 It also reports separate Linux measurements.
 
-In [five FastAPI comparisons on 12 physical cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-on-12-linux-cores),
-the Unreleased build reused 844–981 passing cases on the first warm run. All 5,222
-outcomes matched pytest-xdist. Warm runs took longer than on the earlier build with
-zero hits. Check both elapsed time and reuse when evaluating your own suite.
+In [three fresh-cache comparisons on 12 Linux cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#collection-order-on-12-linux-cores),
+the Unreleased build reused 1,408–1,477 of 5,222 FastAPI cases on the first warm run,
+up from 763–854. Pydantic reused fewer cases on average. All outcomes matched
+pytest-xdist. Neither suite showed a consistent speedup.
 
-In Unreleased builds, [Verify scheduling](https://dariuszpanas.github.io/pyrn/execution-engine.html#lpt-scheduling-heavy-file-sharding-adaptive-batching-and-sticky-work-stealing)
-can separate small test files during collection when importing a schema or registering
-a handler may trigger reflection. A test that inherits a reflection warning needs
-a clean run before its result can be reused.
+[Verify scheduling](https://dariuszpanas.github.io/pyrn/execution-engine.html#lpt-scheduling-heavy-file-sharding-adaptive-batching-and-sticky-work-stealing)
+can separate small files during collection when importing a schema or registering
+a handler may trigger reflection. Check both elapsed time and reuse on your suite.
 
 ## Documentation
 
