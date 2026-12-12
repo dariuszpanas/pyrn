@@ -37,8 +37,10 @@ pytest-xdist. Neither suite showed a consistent speedup. To see how often the
 same tests hit the cache, compare [FastAPI signature reuse across runs](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-signature-reuse-across-runs).
 
 [Verify scheduling](https://dariuszpanas.github.io/pyrn/execution-engine.html#lpt-scheduling-heavy-file-sharding-adaptive-batching-and-sticky-work-stealing)
-can separate small files during collection when importing a schema or registering
-a handler may trigger reflection. Check both elapsed time and reuse on your suite.
+can separate small files during collection when defining a model or registering
+a handler may trigger reflection. For example, a class that inherits from an
+imported project base may evaluate `items: list["Item"]` as soon as pytest
+loads the module. Check both elapsed time and reuse on your suite.
 By default, Pyrn also keeps a file on one worker when it registers a module fixture
 through an alias of `pytest.register_fixture`, so setup and teardown run once.
 

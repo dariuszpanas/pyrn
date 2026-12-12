@@ -47,8 +47,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
   [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
 - **Strict Verify scheduling** separates small test files that may trigger reflection
-  during collection from other small files before the first run. Later runs use
-  observations saved with the local timings. The usual cache checks still apply.
+  during collection from other small files before the first run. This includes
+  modules that define a class with union or generic fields on a base imported
+  from the project. Later runs use observations saved with the local timings.
+  The usual cache checks still apply.
   [Pydantic collection](https://github.com/dariuszpanas/pyrn/issues/312) ·
   [FastAPI signatures](https://github.com/dariuszpanas/pyrn/issues/317)
 - **Test impact analysis** tracks individual files when a nested directory helper is used

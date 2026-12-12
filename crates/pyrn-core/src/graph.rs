@@ -2089,8 +2089,15 @@ impl DependencyGraph {
             &path_to_module,
             &module_to_all_paths,
         );
-        if scan_registry_exposures {
-            for parsed in py_files.values_mut() {
+        for parsed in py_files.values_mut() {
+            // A third-party framework may define similar classes without a
+            // repository reflection site. Only predict collection work for
+            // bases imported from a module in this project.
+            parsed.collection_reflection_hint |= parsed
+                .collection_field_modules
+                .iter()
+                .any(|module| module_to_path.contains_key(module));
+            if scan_registry_exposures {
                 parsed.type_registry_exposures = Default::default();
             }
         }

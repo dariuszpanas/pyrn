@@ -1638,6 +1638,7 @@ RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
 #[tokio::test]
 async fn collection_reflection_placement_separates_tiny_files_on_first_warm_run() {
     verify_collection_batches(
+        "schema.py",
         r#"import typing
 from field_type import VALUE_TYPE
 
@@ -1655,6 +1656,7 @@ RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
 #[tokio::test]
 async fn collection_reflection_placement_separates_registered_callback_signatures() {
     verify_collection_batches(
+        "schema.py",
         r#"import inspect
 from field_type import VALUE_TYPE
 
@@ -1686,7 +1688,35 @@ def test_schema():
     .await;
 }
 
-async fn verify_collection_batches(schema: &str, consumer: &str, reason: &str) {
+#[tokio::test]
+async fn collection_reflection_placement_separates_model_field_evaluation() {
+    // Model construction can evaluate fields without a call in the test module.
+    verify_collection_batches(
+        "models.py",
+        r#"import typing
+from field_type import VALUE_TYPE
+
+def evaluate(field):
+    return typing._eval_type(field, globals(), {})
+
+class BaseModel:
+    def __init_subclass__(cls):
+        cls.resolved = evaluate(cls.__annotations__["items"])
+"#,
+        r#"from models import BaseModel
+
+class Schema(BaseModel):
+    items: list["VALUE_TYPE"]
+
+def test_schema():
+    assert Schema.resolved == list[str]
+"#,
+        "dynamic:reflect_line:models.py::evaluate",
+    )
+    .await;
+}
+
+async fn verify_collection_batches(module: &str, schema: &str, consumer: &str, reason: &str) {
     let Some(python) = test_python() else {
         return;
     };
@@ -1703,7 +1733,7 @@ async fn verify_collection_batches(schema: &str, consumer: &str, reason: &str) {
     let repo = temp.path().join("repo");
     write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
     write_text(&repo.join("field_type.py"), "VALUE_TYPE = str\n");
-    write_text(&repo.join("schema.py"), schema);
+    write_text(&repo.join(module), schema);
     write_text(&repo.join("color.py"), "def as_hex():\n    return '#abc'\n");
 
     // A fresh one-worker queue normally batches these in path order. Every

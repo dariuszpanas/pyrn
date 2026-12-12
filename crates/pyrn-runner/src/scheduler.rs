@@ -3220,6 +3220,14 @@ mod tests {
                 "import typing\ndef evaluate(x):\n    return typing._eval_type(x, globals(), {})\nVALUE = evaluate(typing.ForwardRef('int'))\n",
             ),
             ("relay.py", "from schema import VALUE\n"),
+            ("pydantic/__init__.py", "from .main import BaseModel\n"),
+            ("pydantic/main.py", "class BaseModel: pass\n"),
+            ("fields.py", "class Form: pass\n"),
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/shared.py",
+                "from pydantic import BaseModel\nclass Row(BaseModel):\n    values: list[int]\nLABEL = 'row'\n",
+            ),
             (
                 "test_import.py",
                 "from schema import VALUE\ndef test_read(): assert VALUE\n",
@@ -3244,6 +3252,51 @@ mod tests {
             (
                 "test_class.py",
                 "class Model(Base): pass\ndef test_model(): pass\n",
+            ),
+            // Importing any name from shared.py constructs the model at collection.
+            (
+                "pkg/test_shared.py",
+                "from .shared import LABEL\ndef test_label(): assert LABEL\n",
+            ),
+            (
+                "test_union.py",
+                "from pydantic import BaseModel as Parent\nclass Row(Parent):\n    name: str | None = None\n",
+            ),
+            (
+                "test_generic.py",
+                "from typing import Generic, TypeVar\nfrom pydantic.main import BaseModel\nT = TypeVar('T')\nclass Box(BaseModel, Generic[T]):\n    items: list[T]\n",
+            ),
+            (
+                "test_qualified.py",
+                "import pydantic as pd\nclass Row(pd.BaseModel):\n    values: dict[str, int]\n",
+            ),
+            (
+                "test_scalar.py",
+                "from pydantic import BaseModel\nclass Row(BaseModel):\n    name: str\n",
+            ),
+            (
+                "test_nested.py",
+                "from pydantic import BaseModel\ndef test_model():\n    class Row(BaseModel):\n        values: list[int]\n",
+            ),
+            (
+                "test_shadowed.py",
+                "from pydantic import BaseModel\nclass BaseModel: pass\nclass Row(BaseModel):\n    name: str | None\n",
+            ),
+            (
+                "test_typed_dict.py",
+                "from typing_extensions import TypedDict\nclass Row(TypedDict):\n    values: list[int]\n",
+            ),
+            (
+                "test_stdlib.py",
+                "from typing import NamedTuple\nclass Row(NamedTuple):\n    values: list[int]\n",
+            ),
+            (
+                "test_form.py",
+                "from fields import Form\nclass Signup(Form):\n    values: list[int]\n",
+            ),
+            (
+                "test_external.py",
+                "from external import Form\nclass Signup(Form):\n    values: list[int]\n",
             ),
             (
                 "test_handler.py",
@@ -3271,7 +3324,11 @@ mod tests {
         let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
         let files: Vec<_> = project
             .iter()
-            .skip(2)
+            .filter(|(path, _)| {
+                path.rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.starts_with("test_"))
+            })
             .map(|(path, _)| DiscoveredFile {
                 rel_path: path.to_string(),
                 abs_path: Path::new("/repo").join(path),
@@ -3290,7 +3347,12 @@ mod tests {
                 "test_import.py".to_owned(),
                 "test_annotated_lookup.py".to_owned(),
                 "test_handler.py".to_owned(),
-                "test_annotation.py".to_owned()
+                "test_annotation.py".to_owned(),
+                "pkg/test_shared.py".to_owned(),
+                "test_union.py".to_owned(),
+                "test_generic.py".to_owned(),
+                "test_qualified.py".to_owned(),
+                "test_form.py".to_owned(),
             ])
         );
         assert!(history.collection_reflection.is_empty());

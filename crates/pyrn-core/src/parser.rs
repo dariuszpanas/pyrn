@@ -242,10 +242,13 @@ pub struct ParsedPyFile {
     /// their decorator/default/annotation header references).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub eager_taint_referenced_names: BTreeSet<String>,
-    /// An import may inspect a callback or invoke a local reflective function.
+    /// An import may inspect a callback, evaluate model fields or call a reflective function.
     /// Optional placement hint. Older parse records can omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collection_reflection_hint: bool,
+    /// Candidate base modules to resolve against the checkout during graph construction.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) collection_field_modules: BTreeSet<String>,
     pub parse_fallback: bool,
     pub imports: Vec<ImportRef>,
     pub pytest_plugins: Vec<String>,
@@ -1316,8 +1319,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
     }
 
     // Merely referring to a reflective function (for example, putting it in
-    // a dispatch table) doesn't run it. Limit this scheduling hint to direct
-    // calls in top-level expressions and initializers. Do not alter taints.
+    // a dispatch table) doesn't run it. Keep placement separate from taints.
     let collection_reflection_hint = decorated_parameter_call
         || (!symbol_reflect_lines.is_empty() && suite.iter().any(|stmt| {
             let value = match stmt {
@@ -1468,6 +1470,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         initializer_preamble_referenced_names,
         eager_taint_referenced_names,
         collection_reflection_hint,
+        collection_field_modules: collection_field_modules(&suite, &provenance),
         parse_fallback: false,
         imports: ctx.imports,
         pytest_plugins: ctx.pytest_plugins,
@@ -1919,6 +1922,39 @@ fn collect_class_taint_and_eager_refs(
     } else {
         same_file_plain_classes.remove(c.name.as_str());
     }
+}
+
+/// An imported base can evaluate a subclass's fields during construction.
+/// A union or subscript may require resolving inner types. An annotation in
+/// a method or a class nested in a test cannot predict collection this way.
+fn collection_field_modules(suite: &[Stmt], provenance: &TopLevelProvenance) -> BTreeSet<String> {
+    let mut modules = BTreeSet::new();
+    for stmt in suite {
+        let Stmt::ClassDef(class) = stmt else {
+            continue;
+        };
+        let has_field = class.body.iter().any(|stmt| {
+            let Stmt::AnnAssign(field) = stmt else {
+                return false;
+            };
+            matches!(field.target.as_ref(), Expr::Name(_))
+                && match field.annotation.as_ref() {
+                    Expr::Subscript(_) => true,
+                    Expr::BinOp(op) => op.op == Operator::BitOr,
+                    _ => false,
+                }
+        });
+        if has_field {
+            for base in class.bases() {
+                if provenance.is_import_available_at(base)
+                    && let Some((module, _)) = provenance.resolve_verified_qualname(base, None)
+                {
+                    modules.insert(module);
+                }
+            }
+        }
+    }
+    modules
 }
 
 /// A decorator can inspect another callable supplied to a dependency factory
@@ -6733,6 +6769,7 @@ fn fallback_parsed(
         initializer_preamble_referenced_names: None,
         eager_taint_referenced_names: BTreeSet::new(),
         collection_reflection_hint: false,
+        collection_field_modules: BTreeSet::new(),
         parse_fallback: true,
         imports,
         pytest_plugins: Vec::new(),
