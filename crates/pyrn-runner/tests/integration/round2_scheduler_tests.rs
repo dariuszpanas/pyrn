@@ -6804,6 +6804,40 @@ async fn pr95_stateful_class_with_module_fixture_stays_unsharded_under_opt_in_e2
 }
 
 #[test]
+fn admin_user_fixture_requires_django_context_for_sqlite_lane() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(
+        root.join("tests/conftest.py"),
+        "import pytest\n@pytest.fixture\ndef admin_user():\n    return {'role': 'admin'}\n",
+    )
+    .unwrap();
+    let lane = |source: &str| {
+        fs::write(root.join("tests/test_access.py"), source).unwrap();
+        let cfg = PyrnConfig::load_from_dir(root);
+        let files = discover_test_files(root, &["tests".to_owned()], None, &cfg).unwrap();
+        assert_eq!(files.len(), 1);
+        files[0].lane
+    };
+    let consumer = "def test_access(admin_user):\n    assert admin_user\n";
+    assert_eq!(lane(consumer), ResourceLane::Hermetic);
+    assert_eq!(
+        lane(
+            "from django.conf import settings\n\ndef test_access(admin_user):\n    assert settings and admin_user\n"
+        ),
+        ResourceLane::SqliteDjango
+    );
+
+    fs::write(
+        root.join(".pyrn.toml"),
+        "django_settings_module = \"app.settings\"\n",
+    )
+    .unwrap();
+    assert_eq!(lane(consumer), ResourceLane::SqliteDjango);
+}
+
+#[test]
 fn non_django_db_fixture_classifies_as_hermetic_while_django_db_stays_sqlite_django() {
     // 1. Non-Django repository using custom `db` and `live_server` fixtures -> MUST stay Hermetic!
     let non_dj = tempfile::tempdir().unwrap();

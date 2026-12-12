@@ -12465,6 +12465,8 @@ pub(crate) fn tree_has_django_marker_files(tree: &dyn TreeSource) -> bool {
 }
 
 pub(crate) fn parsed_file_indicates_django(parsed: &ParsedPyFile) -> bool {
+    // Generic fixture names such as `db`, `live_server`, and `admin_user` still wire
+    // Django dependencies via DB_FIXTURES once we have independent project evidence.
     let is_unambiguous_django_fixture = |fx: &str| {
         matches!(
             fx,
@@ -12472,7 +12474,6 @@ pub(crate) fn parsed_file_indicates_django(parsed: &ParsedPyFile) -> bool {
                 | "django_db_reset_sequences"
                 | "django_db_serialized_rollback"
                 | "admin_client"
-                | "admin_user"
                 | "django_user_model"
                 | "django_assert_num_queries"
                 | "django_assert_max_num_queries"
@@ -12526,7 +12527,6 @@ fn bytes_may_indicate_django(bytes: &[u8]) -> bool {
         || find_subslice(bytes, b"MigrationExecutor")
         || find_subslice(bytes, b"transactional_db")
         || find_subslice(bytes, b"admin_client")
-        || find_subslice(bytes, b"admin_user")
         || find_subslice(bytes, b"task_backends")
 }
 

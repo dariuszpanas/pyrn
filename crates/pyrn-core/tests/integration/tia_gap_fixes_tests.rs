@@ -3780,6 +3780,52 @@ class TestPureUnit(TestCase):
 }
 
 #[test]
+fn admin_user_fixture_needs_django_evidence_for_model_and_admin_dependencies() {
+    let mut base = InMemoryTree::default();
+    base.insert(
+        ".pyrn.toml",
+        b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+    );
+    base.insert("app/models.py", b"VERSION = 1\n".to_vec());
+    base.insert("app/admin.py", b"VERSION = 1\n".to_vec());
+    base.insert(
+        "tests/conftest.py",
+        b"import pytest\n@pytest.fixture\ndef admin_user():\n    return {'role': 'admin'}\n"
+            .to_vec(),
+    );
+    base.insert(
+        "tests/test_access.py",
+        b"def test_access(admin_user):\n    assert admin_user\n".to_vec(),
+    );
+    base.insert(
+        "tests/test_session.py",
+        b"import pytest\n@pytest.fixture\ndef session(admin_user):\n    return admin_user\n\ndef test_session(session):\n    assert session\n".to_vec(),
+    );
+    let mut django = base.clone();
+    django.remove("tests/conftest.py");
+    django.insert(
+        "pytest.ini",
+        b"[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\n".to_vec(),
+    );
+
+    for (tree, is_django) in [(&base, false), (&django, true)] {
+        let graph = DependencyGraph::build(tree, None, GraphConfig::default());
+        assert_eq!(graph.is_django_project, is_django);
+        for path in ["app/models.py", "app/admin.py"] {
+            let mut candidate = tree.clone();
+            candidate.insert(path, b"VERSION = 2\n".to_vec());
+            let plan = plan_python_tests(Some(tree), &candidate, None, &PlanOptions::default());
+            let expected = if is_django {
+                vec!["tests/test_access.py", "tests/test_session.py"]
+            } else {
+                vec![]
+            };
+            assert_eq!(plan.selected_files, expected, "{path}, Django={is_django}");
+        }
+    }
+}
+
+#[test]
 fn django_monorepo_excludes_helm_templates_while_preserving_django_templates() {
     let mut base = InMemoryTree::default();
     base.insert(

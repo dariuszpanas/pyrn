@@ -457,30 +457,30 @@ fn tree_is_django_project_prefilter_and_parallel_diff_trees_parity() {
         ),
         (
             "tests/test_usr.py",
-            b"def test_usr(admin_user):\n    assert True\n",
+            b"def test_usr(django_user_model):\n    assert True\n",
         ),
         (
             "src/mig_check.py",
-            b"from custom_lib import MigrationExecutor\n",
+            b"from custom_lib import MigrationExecutor\nexecutor = MigrationExecutor()\n",
         ),
         ("src/api_ser.py", b"import rest_framework\n"),
     ];
     for &(marker_path, marker_src) in marker_cases {
         let mut base_dj = InMemoryTree::default();
+        base_dj.insert(
+            ".pyrn.toml",
+            b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+        );
         base_dj.insert("app/models.py", b"X = 1\n".to_vec());
         base_dj.insert(marker_path, marker_src.to_vec());
         base_dj.insert(
             "tests/test_keep.py",
-            b"def test_keep():\n    assert True\n".to_vec(),
+            b"def test_keep(admin_user):\n    assert admin_user\n".to_vec(),
         );
-        // Candidate deletes `marker_path` and edits `app/models.py`; authoritative `base_tree`
-        // must still recognize Django via `tree_is_django_project`!
-        let mut cand_dj = InMemoryTree::default();
+        // The unchanged admin_user consumer needs independent evidence from the base tree.
+        let mut cand_dj = base_dj.clone();
+        cand_dj.remove(marker_path);
         cand_dj.insert("app/models.py", b"X = 2\n".to_vec());
-        cand_dj.insert(
-            "tests/test_keep.py",
-            b"import pytest\n@pytest.mark.django_db\ndef test_keep():\n    assert True\n".to_vec(),
-        );
         let plan = plan_python_tests(
             Some(&base_dj),
             &cand_dj,
