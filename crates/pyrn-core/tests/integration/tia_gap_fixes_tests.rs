@@ -2377,6 +2377,113 @@ fn cp1252_decodes_distinctly_from_latin1_and_fails_closed_on_undefined_bytes() {
 }
 
 #[test]
+fn literal_path_helper_reads_match_inline_selection_and_cache_keys() {
+    for body in [
+        r#"    assert (Path("docs") / "guide.md").read_text() == "start"
+    assert (Path("docs") / "logo.svg").read_bytes()"#,
+        r#"    def root():
+        return Path("docs")
+    assert (root() / "guide.md").read_text() == "start"
+    assert (root() / "logo.svg").read_bytes()"#,
+    ] {
+        let mut base = InMemoryTree::default();
+        base.insert(
+            ".pyrn.toml",
+            b"[tia]\nunknown_path_policy = \"mapped_only\"\n".to_vec(),
+        );
+        let test = "tests/test_assets.py";
+        base.insert(
+            test,
+            format!("from pathlib import Path\n\ndef test_docs():\n{body}\n").into_bytes(),
+        );
+        for path in [
+            "docs/guide.md",
+            "docs/logo.svg",
+            "docs/other.md",
+            "archive/guide.md",
+        ] {
+            base.insert(path, b"start".to_vec());
+        }
+        let graph = DependencyGraph::build(&base, None, GraphConfig::default());
+        assert_eq!(
+            graph.py_files[test].asset_path_refs,
+            ["docs/guide.md", "docs/logo.svg"],
+            "{body}"
+        );
+        let key = |g: &DependencyGraph| {
+            let keys = g.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+            assert_eq!(keys.len(), 1);
+            keys[0].cache_key.clone()
+        };
+        let before = key(&graph);
+        for (path, affected) in [
+            ("docs/guide.md", true),
+            ("docs/logo.svg", true),
+            ("docs/other.md", false),
+            ("archive/guide.md", false),
+        ] {
+            let mut edited = base.clone();
+            edited.insert(path, b"changed".to_vec());
+            let plan = plan_python_tests(Some(&base), &edited, None, &PlanOptions::default());
+            assert_eq!(!plan.selected_files.is_empty(), affected, "{body}, {path}");
+            let after = DependencyGraph::build(&edited, None, GraphConfig::default());
+            assert_eq!(before != key(&after), affected, "{body}, {path}");
+        }
+        let mut removed = base.clone();
+        removed.remove("docs/guide.md");
+        let deleted = plan_python_tests(Some(&base), &removed, None, &PlanOptions::default());
+        assert_eq!(deleted.selected_files, [test]);
+    }
+}
+
+#[test]
+fn literal_path_helper_preserves_unproven_and_independent_directory_reads() {
+    let source = r#"from pathlib import Path
+
+def test_docs():
+    def root():
+        return Path("docs")
+    assert (root() / "guide.md").read_text()
+"#;
+    let cases = [
+        format!("{source}    assert list(root().iterdir())\n"),
+        format!("{source}    inspect(root())\n"),
+        format!("{source}    return root\n"),
+        format!("{source}    root = other\n"),
+        source.replace("\"guide.md\"", "filename"),
+        source.replace("\"guide.md\"", "\"../guide.md\""),
+        source.replace("def root():", "@wrap\n    def root():"),
+        source.replace("def test_docs():", "Path = custom\n\ndef test_docs():"),
+        format!("{source}\ndef listing():\n    return list(Path('docs').iterdir())\n"),
+        source.replace("def test_docs():", "files = list(Path('docs').iterdir())\n\ndef test_docs():"),
+        "from pathlib import Path\ndef root():\n    return Path('docs')\ndef test_docs():\n    assert (root() / 'guide.md').read_text()\n".to_owned(),
+    ];
+    for module in cases {
+        let mut tree = InMemoryTree::default();
+        tree.insert("tests/test_assets.py", module.as_bytes().to_vec());
+        tree.insert("docs/other.md", b"other".to_vec());
+        let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+        let parsed = &graph.py_files["tests/test_assets.py"];
+        assert!(!parsed.parse_fallback, "{module}");
+        assert!(
+            parsed.asset_path_refs.iter().any(|s| s == "docs"),
+            "{module}"
+        );
+        let impact = graph.compute_impact_with_symbols(
+            &[ChangedFileSpec::all("docs/other.md")],
+            ConfidenceTier::StrictImpacted,
+        );
+        assert!(
+            impact
+                .impacted
+                .iter()
+                .any(|f| f.test_file == "tests/test_assets.py"),
+            "{module}"
+        );
+    }
+}
+
+#[test]
 fn parent_dotdot_path_div_chains_resolve_and_invalidate_tia_and_cas() {
     let mut base = InMemoryTree::default();
     base.insert(
