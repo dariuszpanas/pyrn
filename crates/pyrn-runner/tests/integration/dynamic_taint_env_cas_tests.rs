@@ -5372,6 +5372,7 @@ def test_memo():
     assert_eq!(cold.report.worker_restarts, 0);
 
     let memo = "tests/test_02_memo.py::test_memo";
+    let mismatch = "dynamic:endpoint_context_memo_mismatch".to_owned();
     assert!(
         cold.report.traces.iter().any(|trace| {
             trace.nodeid == memo
@@ -5379,6 +5380,7 @@ def test_memo():
                     .taint_reasons
                     .iter()
                     .any(|reason| reason == "dynamic:unverified_endpoint_context_memo")
+                && !trace.taint_reasons.contains(&mismatch)
         }),
         "{:?}",
         cold.report.traces
@@ -5431,6 +5433,71 @@ def test_memo():
         row.nodeid == "tests/test_03_ordinary.py::test_ordinary"
             && row.outcome == TestOutcome::Cached
     }));
+
+    // Simulate stale entries for a reused id without relying on CPython's allocator.
+    // The endpoint is now on line 2. Each complete entry conflicts in just one field.
+    let target = "tests/test_04_mismatch.py";
+    let unverified = "dynamic:unverified_endpoint_context".to_owned();
+    let mut options = options;
+    options.run.targets = vec![target.to_owned()];
+    write_text(
+        &options.run.project_root.join(target),
+        r#"import endpoint_fixture
+from fastapi.routing import _endpoint_context_cache, _extract_endpoint_context
+
+def read_memo(**changes):
+    endpoint = endpoint_fixture.my_endpoint
+    _endpoint_context_cache[id(endpoint)] = {
+        "file": endpoint_fixture.__file__, "line": 2, "function": "my_endpoint", **changes
+    }
+    return _extract_endpoint_context(endpoint)
+
+def test_file():
+    assert read_memo(file=__file__)["file"] == __file__
+
+def test_name():
+    assert read_memo(function="prior_endpoint")["function"] == "prior_endpoint"
+
+def test_line():
+    assert read_memo(line=1)["line"] == 2
+
+def test_malformed():
+    assert read_memo(line=True, function="prior_endpoint")["line"] is True
+"#,
+    );
+    for _ in 0..2 {
+        let result = execute_unified_run_with_env(&options, Some(&env))
+            .await
+            .expect("observe conflicting endpoint contexts");
+        let report = &result.report;
+        assert_eq!(result.cache_seeded, 0);
+        assert_eq!(report.tests_cached, 0);
+        assert_eq!(report.passed, 3, "{:?}", report.results);
+        assert_eq!(report.failed, 1, "{:?}", report.results);
+        assert!(report.results.iter().any(|row| {
+            row.nodeid == format!("{target}::test_line")
+                && row.outcome == TestOutcome::Failed
+                && row
+                    .longrepr
+                    .as_deref()
+                    .is_some_and(|failure| failure.contains("assert 1 == 2"))
+        }));
+        for case in ["file", "name", "line", "malformed"] {
+            let nodeid = format!("{target}::test_{case}");
+            let trace = report
+                .traces
+                .iter()
+                .find(|trace| trace.nodeid == nodeid)
+                .expect("memo reader trace");
+            let reasons = &trace.taint_reasons;
+            assert!(reasons.contains(&unverified), "{trace:?}");
+            assert_eq!(
+                reasons.contains(&mismatch),
+                case != "malformed",
+                "{trace:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -118,6 +118,17 @@ selected tests execute without result reuse.
     endpoint to another line invalidates the existing source-dependent result.
     [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
 
+    If a trace includes `dynamic:endpoint_context_memo_mismatch`, FastAPI returned a
+    cached file, line number or function name that disagrees with the current endpoint.
+    This can happen when Python reuses a function's object ID. PyRN leaves the returned
+    context unchanged and keeps the test result out of the cache.
+
+    To check whether a previous test left stale state, run the affected test alone in
+    a fresh process, for example `pyrn run --role verify tests/test_api.py::test_route`.
+    Compare it with `python -m pytest tests/test_api.py::test_route`. Use a separate
+    command per test because even a cold run with `-w 1` shares a worker across tests.
+    [FastAPI memo diagnostics](https://github.com/dariuszpanas/pyrn/issues/434)
+
     Verify confirms audit event delivery before persisting a worker's passing results.
     If a startup hook prevents registration, the worker still runs the tests and
     reports the missing audit evidence. [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)
