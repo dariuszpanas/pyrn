@@ -93,6 +93,14 @@ selected tests execute without result reuse.
     A missing or interrupted watch prevents reuse based on metadata absence.
     [Root metadata dependencies](https://github.com/dariuszpanas/pyrn/issues/407)
 
+    With strict symbol tracing, two tests in one module can reuse results independently
+    when each reads a different data file. The cache checks the literal's owning function,
+    the observed reader and the execution of the other test. It keeps shared collection
+    and fixture reads, directory listings, other reachable paths and all Python sources
+    in the dependency check. Incomplete evidence keeps the file-wide dependency.
+    This affects result reuse only. Test impact analysis still selects the test file.
+    [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
+
     FastAPI's stock endpoint context helper can reuse a file and line number within a worker.
     Verify can cache a result after observing the source lookup for that test. A test that
     receives a memoized context runs again until Verify observes its own lookup. Moving the

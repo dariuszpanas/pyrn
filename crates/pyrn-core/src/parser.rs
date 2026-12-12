@@ -258,6 +258,10 @@ pub struct ParsedPyFile {
     pub pkgutil_package_refs: Vec<String>,
     pub django_call_commands: Vec<String>,
     pub asset_path_refs: Vec<String>,
+    /// Literal paths occurring exclusively inside a single lazy test or fixture body.
+    /// Older parse records have no proof and keep the file-wide dependency.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) asset_body_owners: BTreeMap<String, String>,
     pub env_vars_read: Vec<String>,
     /// True when the file imports `django`, `pytest_django`, or `rest_framework`.
     #[serde(default)]
@@ -926,6 +930,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         in_class_body: false,
         django_call_commands: BTreeSet::new(),
         asset_path_refs: BTreeSet::new(),
+        body_asset_refs: BTreeMap::new(),
         env_vars_read: BTreeSet::new(),
         module_markers: BTreeSet::new(),
         module_usefixtures: Vec::new(),
@@ -1374,6 +1379,22 @@ pub(crate) fn parse_python_file_with_registry_scan(
         }
     }
 
+    // Keep eager references separate until the entire module has been visited.
+    // A header, helper or second owner of the very same literal vetoes narrowing.
+    let mut asset_body_owners = BTreeMap::new();
+    for (path, owners) in ctx.body_asset_refs {
+        if ctx.asset_path_refs.insert(path.clone())
+            && owners.len() == 1
+            && let Some(owner) = owners.into_iter().next()
+            && !eager_reachable_syms.contains(&owner)
+            && symbols
+                .get(&owner)
+                .is_some_and(|s| s.kind == SymbolKind::Function)
+        {
+            asset_body_owners.insert(path, owner);
+        }
+    }
+
     ParsedPyFile {
         rel_path: rel_path.to_string(),
         raw_hash: raw_hash.to_string(),
@@ -1396,6 +1417,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         pkgutil_package_refs: ctx.pkgutil_package_refs.into_iter().collect(),
         django_call_commands: ctx.django_call_commands.into_iter().collect(),
         asset_path_refs: ctx.asset_path_refs.into_iter().collect(),
+        asset_body_owners,
         env_vars_read: ctx.env_vars_read.into_iter().collect(),
         imports_django: ctx.imports_django,
         uses_django_db_module: ctx.uses_django_db_module || mod_uses_db,
@@ -6584,6 +6606,7 @@ fn fallback_parsed(
         pkgutil_package_refs: Vec::new(),
         django_call_commands: Vec::new(),
         asset_path_refs: Vec::new(),
+        asset_body_owners: BTreeMap::new(),
         env_vars_read: Vec::new(),
         imports_django: source.contains("from django")
             || source.contains("import django")
@@ -6999,6 +7022,7 @@ struct ExtractCtx<'a> {
     in_class_body: bool,
     django_call_commands: BTreeSet<String>,
     asset_path_refs: BTreeSet<String>,
+    body_asset_refs: BTreeMap<String, BTreeSet<String>>,
     env_vars_read: BTreeSet<String>,
     module_markers: BTreeSet<String>,
     module_usefixtures: Vec<String>,
@@ -8100,6 +8124,11 @@ impl ExtractCtx<'_> {
         {
             self.active_getattr_ctx_range = self.try_record_getattr_ctx_method(f, enclosing_sym);
         }
+        let outer_assets = (lazy_fn_body
+            && class_name.is_none()
+            && is_test_or_fixture
+            && self.provenance.binding_counts.get(name.as_str()) == Some(&1))
+        .then(|| std::mem::take(&mut self.asset_path_refs));
         for s in body {
             self.visit_stmt_deep(
                 s,
@@ -8110,6 +8139,14 @@ impl ExtractCtx<'_> {
                 Some(body_taint_sym.as_str()),
                 &mut body_taints,
             );
+        }
+        if let Some(outer) = outer_assets {
+            for path in std::mem::replace(&mut self.asset_path_refs, outer) {
+                self.body_asset_refs
+                    .entry(path)
+                    .or_default()
+                    .insert(name.to_string());
+            }
         }
         if let (Some(saved), Some((prev_q, qual))) = (saved_dyn_flags, saved_fn_qual) {
             self.current_fn_qualname = prev_q;

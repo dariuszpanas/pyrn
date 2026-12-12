@@ -795,6 +795,8 @@ pub struct EdgeDetail {
     pub(crate) non_fixture_symbols: Option<SymbolFilter>,
     pub(crate) non_fixture_no_file_dyn_symbols: Option<SymbolFilter>,
     pub(crate) non_fixture_caller_symbols: Option<BTreeSet<String>>,
+    /// Static asset provenance is separate from merged import and dynamic edges.
+    asset_body_owner: Option<String>,
 }
 
 impl Default for EdgeDetail {
@@ -807,6 +809,7 @@ impl Default for EdgeDetail {
             non_fixture_symbols: None,
             non_fixture_no_file_dyn_symbols: None,
             non_fixture_caller_symbols: Some(BTreeSet::new()),
+            asset_body_owner: None,
         }
     }
 }
@@ -1527,6 +1530,8 @@ pub struct DependencyGraph {
     pub test_safety: Vec<CacheSafety>,
     test_deferred_fixture_teardown: Vec<bool>,
     pub(crate) test_boot_absent_assets: BTreeMap<String, Vec<String>>,
+    /// Strict cache only. File -> leaf asset -> indices of verified non-readers.
+    pub(crate) case_asset_exclusions: BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>,
     pub(crate) test_reads_interpreter_prefix: Vec<bool>,
     /// Initializers observed only entering module code in each verified test file.
     initializer_preamble_traces: BTreeMap<String, BTreeSet<String>>,
@@ -2486,15 +2491,29 @@ impl DependencyGraph {
                 if norm.is_empty() {
                     continue;
                 }
+                // An asset may resolve through several literals. It is only
+                // case-owned when every static route names the same lazy body.
+                let owner = parsed.asset_body_owners.get(asset);
+                let mut add_asset = |target: &str, kind| {
+                    if target == rel {
+                        return;
+                    }
+                    let edge = forward_deps
+                        .entry(rel.clone())
+                        .or_default()
+                        .entry(target.to_owned())
+                        .or_default();
+                    if !edge.kinds.contains(&EdgeKind::RepoAssetLiteral)
+                        && !edge.kinds.contains(&EdgeKind::RepoAssetDirPrefix)
+                    {
+                        edge.asset_body_owner = owner.cloned();
+                    } else if edge.asset_body_owner.as_ref() != owner {
+                        edge.asset_body_owner = None;
+                    }
+                    edge.record(kind, SymbolFilter::All, None);
+                };
                 if raw_hashes.contains_key(&norm) {
-                    add_edge(
-                        &mut forward_deps,
-                        rel,
-                        &norm,
-                        EdgeKind::RepoAssetLiteral,
-                        SymbolFilter::All,
-                        None,
-                    );
+                    add_asset(&norm, EdgeKind::RepoAssetLiteral);
                 }
                 // Check under configured source roots (`src/respkg/sub/VERSION_TAG`) and
                 // setuptools `[tool.setuptools.package-dir]` aliases (`myalias/data` -> `custom_code/data`).
@@ -2504,14 +2523,7 @@ impl DependencyGraph {
                     }
                     let cand = format!("{sr}/{norm}");
                     if raw_hashes.contains_key(&cand) {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            &cand,
-                            EdgeKind::RepoAssetLiteral,
-                            SymbolFilter::All,
-                            None,
-                        );
+                        add_asset(&cand, EdgeKind::RepoAssetLiteral);
                     }
                 }
                 for (pkg_alias, dir_prefix) in &config.project.package_dir_aliases {
@@ -2519,14 +2531,7 @@ impl DependencyGraph {
                     if let Some(rest) = norm.strip_prefix(&format!("{alias_slash}/")) {
                         let cand = format!("{dir_prefix}/{rest}");
                         if raw_hashes.contains_key(&cand) {
-                            add_edge(
-                                &mut forward_deps,
-                                rel,
-                                &cand,
-                                EdgeKind::RepoAssetLiteral,
-                                SymbolFilter::All,
-                                None,
-                            );
+                            add_asset(&cand, EdgeKind::RepoAssetLiteral);
                         }
                     }
                 }
@@ -2536,14 +2541,7 @@ impl DependencyGraph {
                 while !cur_dir.is_empty() {
                     if let Some(candidate) = join_and_collapse_posix(&cur_dir, &norm) {
                         if raw_hashes.contains_key(&candidate) {
-                            add_edge(
-                                &mut forward_deps,
-                                rel,
-                                &candidate,
-                                EdgeKind::RepoAssetLiteral,
-                                SymbolFilter::All,
-                                None,
-                            );
+                            add_asset(&candidate, EdgeKind::RepoAssetLiteral);
                         }
                         if all_dirs.contains(&candidate) && !is_broad_code_root(&candidate) {
                             dir_watchers
@@ -2555,14 +2553,7 @@ impl DependencyGraph {
                                 .range(prefix.as_str()..)
                                 .take_while(|p| p.starts_with(prefix.as_str()))
                             {
-                                add_edge(
-                                    &mut forward_deps,
-                                    rel,
-                                    path,
-                                    EdgeKind::RepoAssetDirPrefix,
-                                    SymbolFilter::All,
-                                    None,
-                                );
+                                add_asset(path, EdgeKind::RepoAssetDirPrefix);
                             }
                         }
                     }
@@ -2578,14 +2569,7 @@ impl DependencyGraph {
                         .range(prefix.as_str()..)
                         .take_while(|p| p.starts_with(prefix.as_str()))
                     {
-                        add_edge(
-                            &mut forward_deps,
-                            rel,
-                            path,
-                            EdgeKind::RepoAssetDirPrefix,
-                            SymbolFilter::All,
-                            None,
-                        );
+                        add_asset(path, EdgeKind::RepoAssetDirPrefix);
                     }
                 }
                 if is_suffix_matchable_asset(&norm) {
@@ -2594,14 +2578,7 @@ impl DependencyGraph {
                         let suffix = format!("/{norm}");
                         for &path in bucket {
                             if path == norm.as_str() || path.ends_with(&suffix) {
-                                add_edge(
-                                    &mut forward_deps,
-                                    rel,
-                                    path,
-                                    EdgeKind::RepoAssetLiteral,
-                                    SymbolFilter::All,
-                                    None,
-                                );
+                                add_asset(path, EdgeKind::RepoAssetLiteral);
                             }
                         }
                     }
@@ -4796,6 +4773,7 @@ impl DependencyGraph {
             test_safety,
             test_deferred_fixture_teardown: per_test_deferred_non_fn_teardown.clone(),
             test_boot_absent_assets,
+            case_asset_exclusions: BTreeMap::new(),
             test_reads_interpreter_prefix,
             initializer_preamble_traces,
             env_fingerprint,
@@ -5320,9 +5298,150 @@ impl DependencyGraph {
                 reasons.dedup();
                 *slot = CacheSafety::TaintedAlwaysRun { reasons };
             });
+        if let Some(index) = dynamic {
+            graph.index_case_assets(
+                index,
+                &per_test_active_fixtures,
+                &test_has_untraced_non_fn_fixture,
+            );
+        }
         graph.timings.graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
         graph.timings.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         graph
+    }
+
+    /// A direct read by one test is also present in the file-wide dynamic
+    /// overlay. Split only leaf bytes, without pruning any Python dependency,
+    /// weakening source hashing or changing impact analysis.
+    fn index_case_assets(
+        &mut self,
+        index: &DynamicTraceIndex,
+        active: &[BTreeSet<String>],
+        missing_fixture: &[bool],
+    ) {
+        for (file, indices) in &self.tests_by_file {
+            let Some(aggregate) = index.by_test_file.get(file) else {
+                continue;
+            };
+            if indices.len() < 2 || aggregate.read_assets.is_empty() {
+                continue;
+            }
+            let Some(edges) = self.forward_deps.get(file) else {
+                continue;
+            };
+            let evidence = |idx: usize| {
+                let test = &self.tests[idx];
+                let deps = index.by_base_nodeid.get(&test.nodeid)?;
+                (test.class_name.is_none()
+                    && !missing_fixture[idx]
+                    && !self.test_deferred_fixture_teardown[idx]
+                    && index.has_verified_base_trace(&test.nodeid)
+                    && index.has_verified_symbols_base_trace(&test.nodeid)
+                    && deps.dynamic_test_count == 1
+                    && index.by_nodeid.contains_key(&test.nodeid)
+                    && deps.executed_symbols.contains(&test.nodeid))
+                .then_some(deps)
+            };
+            let mut candidates = BTreeMap::new();
+            for path in &aggregate.read_assets {
+                let Some(edge) = edges.get(path) else {
+                    continue;
+                };
+                let Some(owner) = &edge.asset_body_owner else {
+                    continue;
+                };
+                if edge.kinds.len() != 2
+                    || !edge.kinds.contains(&EdgeKind::RepoAssetLiteral)
+                    || !edge.kinds.contains(&EdgeKind::DynamicTraceAsset)
+                    || self.py_files.contains_key(path)
+                    || self.forward_deps.get(path).is_some_and(|d| !d.is_empty())
+                    || aggregate.boot_absent_assets.contains(path)
+                    || aggregate.executed_py_files.contains(path)
+                {
+                    continue;
+                }
+                // Positive evidence must tie the literal to an actual reader.
+                let owner_id = format!("{file}::{owner}");
+                if !indices.iter().any(|&idx| {
+                    self.tests[idx].nodeid == owner_id
+                        && evidence(idx).is_some_and(|d| d.read_assets.contains(path))
+                }) {
+                    continue;
+                }
+                let excluded: BTreeSet<_> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        evidence(idx).is_some_and(|d| {
+                            !d.read_assets.contains(path)
+                                && !d
+                                    .executed_symbols
+                                    .iter()
+                                    .any(|sym| qual_contains_execution(&owner_id, sym))
+                                && !d.listed_dirs.iter().any(|dir| {
+                                    dir == "."
+                                        || path
+                                            .strip_prefix(dir)
+                                            .is_some_and(|s| s.starts_with('/'))
+                                })
+                        })
+                    })
+                    .collect();
+                if !excluded.is_empty() {
+                    candidates.insert(path.clone(), excluded);
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            // Look for any other route, even one normally pruned by symbol
+            // filtering. A directory literal in an unused conftest fixture can
+            // introduce otherwise unreachable Python modules. Ignore only
+            // that expansion during this proof, never a read of the asset.
+            let mut seen = HashSet::new();
+            let mut stack = vec![file];
+            while let Some(from) = stack.pop() {
+                if candidates.is_empty() || !seen.insert(from) {
+                    continue;
+                }
+                let Some(out) = self.forward_deps.get(from) else {
+                    continue;
+                };
+                for (to, edge) in out {
+                    if from == file && candidates.contains_key(to) {
+                        continue;
+                    }
+                    if is_conftest_path(from)
+                        && edge.kinds.len() == 1
+                        && edge.kinds.contains(&EdgeKind::RepoAssetDirPrefix)
+                        && let Some(owner) = &edge.asset_body_owner
+                        && self.py_files.contains_key(to)
+                        && !aggregate.executed_py_files.contains(to)
+                        && !aggregate.read_assets.contains(to)
+                        && let Some(fx) = self.py_files[from]
+                            .fixtures
+                            .iter()
+                            .find(|fx| fx.class_name.is_none() && fx.def_symbol_name() == owner)
+                        && fx.scope == "function"
+                        && !fx.autouse
+                        && !aggregate.fixtures.contains(&fx.name)
+                        && !indices.iter().any(|&idx| active[idx].contains(&fx.name))
+                        && !aggregate
+                            .executed_symbols
+                            .contains(&format!("{from}::{owner}"))
+                    {
+                        continue;
+                    }
+                    candidates.remove(to);
+                    if self.forward_deps.contains_key(to) {
+                        stack.push(to);
+                    }
+                }
+            }
+            if !candidates.is_empty() {
+                self.case_asset_exclusions.insert(file.clone(), candidates);
+            }
+        }
     }
 
     /// Collect merged 1-based inclusive `(start_line, end_line)` spans for every repository

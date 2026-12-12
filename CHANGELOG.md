@@ -16,6 +16,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- **Strict cache keys** can retain a verified test result after a sibling test's data file
+  changes. Shared fixture inputs, collection reads and directory consumers stay protected.
+  [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
 - **Verify CAS** does less work when loading and storing dependency traces.
   It retains matching checkout traces, merges updates, and builds indexes in parallel on large runs.
   Dependency analysis ends its initial symbol walk once an observer requires a file-level walk.
