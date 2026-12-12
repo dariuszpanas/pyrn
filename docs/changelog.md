@@ -86,6 +86,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   module fixture through an alias of `pytest.register_fixture`. Previously, setup
   and teardown could run once per shard.
   [Fixture registration aliases](https://github.com/dariuszpanas/pyrn/issues/438)
+- **Unix worker cleanup** now signals the worker's process group directly.
+  On some Linux hosts, interrupting a run or failing to start a worker
+  pool could leave subprocesses running.
+  [Worker group cleanup](https://github.com/dariuszpanas/pyrn/issues/456)
 - **Windows uv self-update** keeps the installed executable in place when `uv` is missing
   from PATH and reports the saved executable path if a rollback fails.
   [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)
