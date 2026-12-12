@@ -460,6 +460,20 @@ async fn multibyte_utf8_stderr_never_panics_recent_stderr_or_pipe_drainer() {
         "expected crash attributed: {:?}",
         rep_b.results
     );
+    #[cfg(windows)]
+    {
+        let reason = rep_b
+            .results
+            .iter()
+            .find(|result| result.nodeid.ends_with("::test_multibyte_crash"))
+            .and_then(|result| result.longrepr.as_deref())
+            .expect("crash diagnostic");
+        assert!(
+            reason.contains("worker pid ")
+                && reason.contains("worker exited before cleanup (exit code 1)"),
+            "{reason}"
+        );
+    }
 }
 
 #[tokio::test]

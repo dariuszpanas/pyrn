@@ -9,6 +9,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
+- **Windows crash reports** include the worker PID and any exit code observed after a
+  connection failure, before the supervisor starts cleanup.
+  [Windows worker exits](https://github.com/dariuszpanas/pyrn/issues/259)
 - **Trace exports** can omit environment dependency names with `--redact-trace-env`.
   Replaying an affected record requires a fresh test run. The private cache continues
   to track environment dependencies.

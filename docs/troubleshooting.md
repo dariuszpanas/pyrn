@@ -83,6 +83,22 @@ taints on calls to `inspect.signature`. The Unreleased build verifies stock time
 that stay parked during a resolved signature read.
 [FastAPI timer comparison](https://github.com/dariuszpanas/pyrn/pull/298)
 
+### Investigating Windows worker exits
+
+If the supervisor reports EOF or a connection reset, check the crashed case's
+`longrepr` in the detailed report. On Windows the Unreleased build records the worker
+PID and waits up to 250 ms for its exit status before cleanup. A reported exit code
+belongs to the worker. If the process is still running, the diagnostic says that no
+exit was observed. A reset alone cannot identify a timeout.
+
+In repeated FastAPI runs both pyrn and pytest-xdist encountered stalled asyncio
+loopback setup. Stack captures showed pytest-timeout ending the affected workers.
+For a repeat comparison, run each command separately, allow loopback connections in
+`TIME_WAIT` to drain between commands, and keep that wait outside the measured run.
+Compare the collected outcomes and worker restarts before using elapsed times.
+Record telemetry subprocess timeouts separately unless the stack captures link them.
+[Windows FastAPI investigation](https://github.com/dariuszpanas/pyrn/issues/259)
+
 In the Pydantic benchmarks, the standard plugin set used one worker. The Windows diagnostic
 restored parallelism with `-p no:devtools`. The WSL 2 diagnostic also passed `-p no:memray`.
 Both diagnostics checked test outcomes before comparing times. [Pydantic plugin investigation](https://github.com/dariuszpanas/pyrn/pull/249)
