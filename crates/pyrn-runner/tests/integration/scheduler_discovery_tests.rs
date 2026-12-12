@@ -114,6 +114,150 @@ fn session_fixture_indicator_does_not_mark_module_fixture_or_block_sharding() {
     );
 }
 
+fn dynamic_fixture_registration_source() -> String {
+    let mut source = String::from(
+        r#"from pytest import register_fixture as attach
+
+LIFETIME = "module"
+
+def stamp():
+    with open("events.txt", "a") as events:
+        events.write("setup\n")
+    yield
+    with open("events.txt", "a") as events:
+        events.write("teardown\n")
+
+def pytest_generate_tests(metafunc):
+    if metafunc.function.__name__ == "test_first":
+        attach(name="stamp", func=stamp, node=metafunc.definition.parent,
+               scope=LIFETIME, autouse=True)
+
+def test_first():
+    pass
+"#,
+    );
+    // Pytest has built the first function's fixture closure by the time its
+    // hook runs. The remaining functions all acquire the new autouse fixture.
+    for i in 0..32 {
+        source.push_str(&format!("\ndef test_consumer_{i:02}():\n    pass\n"));
+    }
+    source
+}
+
+#[test]
+fn aliased_register_fixture_pins_only_shared_or_uncertain_scopes() {
+    use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
+
+    let root = tempfile::tempdir().unwrap();
+    let source = dynamic_fixture_registration_source();
+    fs::write(root.path().join("test_shared.py"), &source).unwrap();
+    fs::write(
+        root.path().join("test_rebound.py"),
+        source.replace(
+            "from pytest import register_fixture as attach",
+            "import pytest as pt\nregister = pt.register_fixture\nattach = register",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("test_packed.py"),
+        source.replace("scope=LIFETIME", "**{'scope': LIFETIME}"),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("test_independent.py"),
+        source.replace("scope=LIFETIME", "scope='function'"),
+    )
+    .unwrap();
+    let discovery = discover_test_files_with_cache_report(
+        root.path(),
+        &[".".to_owned()],
+        None,
+        &PyrnConfig::default(),
+        &DiscoveryOptions::default(),
+        &ExplicitDiscoveryEnv {
+            disable_plugin_autoload: true,
+            ..ExplicitDiscoveryEnv::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(discovery.files.len(), 4);
+    for file in &discovery.files {
+        let shared = file.rel_path != "test_independent.py";
+        assert_eq!(file.has_module_fixture, shared, "{}", file.rel_path);
+        let (_, units, _) = AffinityWorkQueue::build(
+            std::slice::from_ref(file),
+            &TimingHistory::default(),
+            2,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(units, if shared { 1 } else { 2 }, "{}", file.rel_path);
+    }
+}
+
+#[tokio::test]
+async fn aliased_register_fixture_matches_pytest_single_module_lifecycle() {
+    let python = test_python();
+    // The public imperative registration API was added in pytest 9.1.
+    let probe = Command::new(&python)
+        .args([
+            "-c",
+            "import pytest; print(hasattr(pytest, 'register_fixture'))",
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    if String::from_utf8_lossy(&probe.stdout).trim() == "False" {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    let file = "test_shared.py";
+    fs::write(root.join(file), dynamic_fixture_registration_source()).unwrap();
+    let events = root.join("events.txt");
+    let reference = Command::new(&python)
+        .current_dir(&root)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .env_remove("PYTEST_PLUGINS")
+        .env_remove("PYTEST_ADDOPTS")
+        .args(["-m", "pytest", "-q", file])
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    let expected = fs::read_to_string(&events).unwrap();
+    assert_eq!(expected.lines().collect::<Vec<_>>(), ["setup", "teardown"]);
+    fs::remove_file(&events).unwrap();
+
+    let report = execute_cold_run(&RunConfig {
+        project_root: root,
+        python_exe: python,
+        targets: vec![file.to_owned()],
+        workers: Some(2),
+        shard_heavy: true,
+        cache_dir: Some(temp.path().join("cache")),
+        env_overrides: [
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
+            ("PYTEST_PLUGINS", pyrn_runner::ENV_REMOVE_SENTINEL),
+            ("PYTEST_ADDOPTS", pyrn_runner::ENV_REMOVE_SENTINEL),
+            (
+                "PYRN_SHARD_MODULE_FIXTURES",
+                pyrn_runner::ENV_REMOVE_SENTINEL,
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect(),
+        ..RunConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.passed, 33, "{report:?}");
+    assert_eq!(fs::read_to_string(events).unwrap(), expected);
+}
+
 #[test]
 fn camel_case_setup_module_and_teardown_module_never_shard() {
     let dir = tempfile::tempdir().expect("tempdir");

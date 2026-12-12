@@ -5959,6 +5959,8 @@ struct ParsedFixtureDecoratorArgs {
 struct FixtureDecoratorBindings {
     fixture_modules: HashSet<String>,
     direct_aliases: HashMap<String, ParsedFixtureDecoratorArgs>,
+    // pytest.register_fixture is an imperative call, never a benign decorator.
+    registration_aliases: HashSet<String>,
     functools_modules: HashSet<String>,
     partial_aliases: HashSet<String>,
 }
@@ -5971,6 +5973,7 @@ impl Default for FixtureDecoratorBindings {
                 .map(str::to_owned)
                 .collect(),
             direct_aliases: HashMap::new(),
+            registration_aliases: HashSet::new(),
             functools_modules: ["functools"].into_iter().map(str::to_owned).collect(),
             partial_aliases: HashSet::new(),
         }
@@ -6108,6 +6111,10 @@ fn update_fixture_bindings_from_stmt(code: &str, bindings: &mut FixtureDecorator
                             bindings
                                 .direct_aliases
                                 .insert(alias, ParsedFixtureDecoratorArgs::default());
+                        } else if orig == "register_fixture"
+                            && matches!(mod_name.as_str(), "pytest" | "_pytest.fixtures")
+                        {
+                            bindings.registration_aliases.insert(alias);
                         }
                     }
                 }
@@ -6133,6 +6140,13 @@ fn update_fixture_bindings_from_stmt(code: &str, bindings: &mut FixtureDecorator
 
     if let Some((lhs, rhs)) = find_top_level_assign(code) {
         let rhs_clean = strip_balanced_outer_parens(rhs);
+        if bindings.registration_aliases.contains(rhs_clean)
+            || rhs_clean
+                .strip_suffix(".register_fixture")
+                .is_some_and(|module| bindings.fixture_modules.contains(module.trim()))
+        {
+            bindings.registration_aliases.insert(lhs.to_owned());
+        }
         // 1. Direct alias: `fx = pytest.fixture` / `fx = pt.fixture` / `fx2 = fx`.
         if let Some(bound_meta) = resolve_strict_fixture_decorator_expr(rhs_clean, bindings) {
             bindings.direct_aliases.insert(lhs.to_owned(), bound_meta);
@@ -6518,7 +6532,12 @@ fn inspect_non_decorator_fixture_calls_plain(
             continue;
         }
         let callee = extract_preceding_callee(&code[..i]);
-        let Some(base_meta) = resolve_fixture_decorator_expr(callee, bindings) else {
+        let Some(base_meta) = resolve_fixture_decorator_expr(callee, bindings).or_else(|| {
+            bindings
+                .registration_aliases
+                .contains(callee)
+                .then(ParsedFixtureDecoratorArgs::default)
+        }) else {
             continue;
         };
         let Some(inner) = extract_balanced_paren_inner(code, i) else {
@@ -22360,6 +22379,7 @@ impl Default for PureConftestEnv {
             fixture_bindings: FixtureDecoratorBindings {
                 fixture_modules: HashSet::new(),
                 direct_aliases: HashMap::new(),
+                registration_aliases: HashSet::new(),
                 functools_modules: HashSet::new(),
                 partial_aliases: HashSet::new(),
             },
