@@ -5765,31 +5765,91 @@ async fn metadata_inventory_separates_memoized_lookups_from_content_reads() {
     {
         return;
     }
+    verify_metadata_inventory(python, "metadata_root", None).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metadata_inventory_narrows_only_stock_pytest_directory_collection() {
+    let python = test_python().filter(|python| {
+        Command::new(python)
+            .args([
+                "-c",
+                "import sys, pytest; assert sys.implementation.name == 'cpython' and sys.version_info[:3] == (3, 12, 15) and pytest.__version__ == '9.1.1'",
+            ])
+            .output()
+            .expect("check stock directory collection versions")
+            .status
+            .success()
+    });
+    assert!(
+        python.is_some() || std::env::var_os("PYRN_REQUIRE_STOCK_COLLECTION_TESTS").is_none(),
+        "stock collection regression requires CPython 3.12.15 and pytest 9.1.1"
+    );
+    let Some(python) = python else { return };
+    // A native partial leaves both stock Python frames on the stack. The
+    // collector's binding must still match the original helper. Also cover
+    // a custom hook reached indirectly through pytest_collect_file.
+    let replaced = "from functools import partial\nfrom _pytest import main\nmain.scandir = partial(main.scandir)\n";
+    let hook = "def pytest_pycollect_makemodule(module_path, parent):\n    return None\n";
+    for custom in [None, Some(replaced), Some(hook)] {
+        verify_metadata_inventory(python.clone(), "tests", custom).await;
+    }
+}
+
+async fn verify_metadata_inventory(python: String, directory: &str, custom: Option<&str>) {
     let temp = tempfile::tempdir().expect("temporary project");
     let repo = temp.path().join("repo");
     write_text(&repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n");
     write_text(&repo.join(".gitignore"), "*.ignored\n");
-    write_text(&repo.join("metadata_root/indexed.txt"), "original");
-    let lookup = r#"from importlib.metadata import DistributionFinder, MetadataPathFinder
+    let (parts, member, asset) = if directory == "tests" {
+        // Pluggy 1.7 obtains its version through another metadata lookup in
+        // pytest's header. Keep this test specific to import and collection.
+        write_text(
+            &repo.join("pytest.ini"),
+            "[pytest]\ntestpaths = tests\naddopts = --no-header\n",
+        );
+        // Loading a non-package conftest puts tests/ on the import path at boot.
+        // Pytest's Dir collector then scans the same directory for each work unit.
+        let conftest = custom.unwrap_or("# Stock directory collection.\n");
+        write_text(&repo.join("tests/conftest.py"), conftest);
+        ("('te', 'sts')", "static", "tests/static/config.json")
+    } else {
+        (
+            "('metadata', '_root')",
+            "indexed.txt",
+            "metadata_root/indexed.txt",
+        )
+    };
+    write_text(&repo.join(asset), "original");
+    let lookup = format!(
+        r#"from importlib.metadata import DistributionFinder, MetadataPathFinder
 from pathlib import Path
+import gc
 import os
 
 
 def test_inventory():
-    directory = str(Path.cwd() / ''.join(('metadata', '_root')))
+    # A cyclic collection inside a lookup deliberately invalidates its proof.
+    # Start this positive control with a fresh allocation budget.
+    gc.collect()
+    directory = str(Path.cwd() / ''.join({parts}))
     context = DistributionFinder.Context(name='inventory-control', path=[directory])
     assert list(MetadataPathFinder.find_distributions(context)) == []
-"#;
+"#
+    );
     for file in ["test_01_inventory.py", "test_02_inventory.py"] {
-        write_text(&repo.join("tests").join(file), lookup);
+        write_text(&repo.join("tests").join(file), &lookup);
     }
     write_text(
         &repo.join("tests/test_mixed.py"),
-        &format!("{lookup}    assert 'indexed.txt' in os.listdir(directory)\n"),
+        &format!("{lookup}    assert '{member}' in os.listdir(directory)\n"),
     );
     write_text(
         &repo.join("tests/test_content.py"),
-        "from pathlib import Path\n\ndef test_content():\n    assert Path('metadata_root/indexed.txt').read_text() == 'original'\n",
+        &format!(
+            "from pathlib import Path\n\ndef test_content():\n    assert Path('{asset}').read_text() == 'original'\n"
+        ),
     );
     let mut env = clean_env();
     env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
@@ -5838,13 +5898,17 @@ def test_inventory():
             .iter()
             .find(|t| t.nodeid == consumer)
             .expect(consumer);
-        assert!(trace.listed_dirs.iter().any(|dir| dir == "metadata_root"));
+        assert!(
+            trace.listed_dirs.iter().any(|dir| dir == directory),
+            "{trace:?}"
+        );
+        assert!(trace.taint_reasons.is_empty(), "{trace:?}");
         assert_eq!(
             trace
                 .metadata_inventory_dirs
                 .iter()
-                .any(|dir| dir == "metadata_root"),
-            consumer != mixed,
+                .any(|dir| dir == directory),
+            custom.is_none() && consumer != mixed,
             "{trace:?}"
         );
     }
@@ -5853,20 +5917,27 @@ def test_inventory():
     let warm = run().await.expect("reuse verified results");
     assert_eq!(warm.report.tests_cached, 4, "{:?}", warm.report.results);
 
-    write_text(&repo.join("metadata_root/indexed.txt"), "edited");
+    write_text(&repo.join(asset), "edited");
     let edited = run().await.expect("change only file contents");
     assert_eq!(outcome(&edited.report, content), TestOutcome::Failed);
     assert_eq!(outcome(&edited.report, mixed), TestOutcome::Passed);
     for consumer in consumers {
         assert_eq!(
             outcome(&edited.report, consumer),
-            TestOutcome::Cached,
+            if custom.is_some() {
+                TestOutcome::Passed
+            } else {
+                TestOutcome::Cached
+            },
             "{:?}",
             edited.report.results
         );
     }
+    if custom.is_some() {
+        return;
+    }
 
-    write_text(&repo.join("metadata_root/added.ignored"), "");
+    write_text(&repo.join(directory).join("added.ignored"), "");
     let added = run().await.expect("add a non-distribution file");
     for consumer in consumers {
         assert_eq!(outcome(&added.report, consumer), TestOutcome::Passed);
@@ -5875,7 +5946,7 @@ def test_inventory():
     for consumer in consumers {
         assert_eq!(outcome(&warm.report, consumer), TestOutcome::Cached);
     }
-    fs::create_dir(repo.join("metadata_root/inventory_control-1.0.dist-info")).unwrap();
+    fs::create_dir(repo.join(directory).join("inventory_control-1.0.dist-info")).unwrap();
     let changed = run().await.expect("add matching distribution");
     for consumer in consumers.into_iter().chain([mixed]) {
         assert_eq!(outcome(&changed.report, consumer), TestOutcome::Failed);
