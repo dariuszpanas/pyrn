@@ -33,7 +33,8 @@ It also reports separate Linux measurements.
 In [three fresh-cache comparisons on 12 Linux cores](https://dariuszpanas.github.io/pyrn/benchmarks.html#collection-order-on-12-linux-cores),
 the Unreleased build reused 1,408–1,477 of 5,222 FastAPI cases on the first warm run,
 up from 763–854. Pydantic reused fewer cases on average. All outcomes matched
-pytest-xdist. Neither suite showed a consistent speedup.
+pytest-xdist. Neither suite showed a consistent speedup. To see how often the
+same tests hit the cache, compare [FastAPI signature reuse across runs](https://dariuszpanas.github.io/pyrn/benchmarks.html#fastapi-signature-reuse-across-runs).
 
 [Verify scheduling](https://dariuszpanas.github.io/pyrn/execution-engine.html#lpt-scheduling-heavy-file-sharding-adaptive-batching-and-sticky-work-stealing)
 can separate small files during collection when importing a schema or registering

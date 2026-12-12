@@ -34,6 +34,38 @@ FastAPI changed cache partitions between runs, leaving the warm run with zero re
 the cold run seeded results. Changing the suite's generated `log.txt` reproduced the partition
 change. [FastAPI log investigation](https://github.com/dariuszpanas/pyrn/issues/344)
 
+### FastAPI signature reuse across runs
+
+To check how reliably a change preserves results, start each cold/warm pair
+with an empty cache and count the test families reused in **every** warm run.
+Each family includes all parameters of one test function. The same total hit
+count can mask a change in which tests actually ran.
+
+In the [Trio wait comparison](https://github.com/dariuszpanas/pyrn/pull/319#benchmark),
+Verify checked that background threads stayed in the same lock wait while it
+read a signature during collection. The number of families cached in both
+warm runs rose from **556 to 899**. Of those 899, 151 missed both times on
+the baseline. Their cold traces had flagged signature reflection on both
+baseline runs and cleared that warning on both runs with the change.
+
+| Build | Warm cases by run | Warm families by run | Families in both | Warm time |
+| --- | ---: | ---: | ---: | ---: |
+| `4ab2ed2` | 1,436 / 2,282 | 665 / 1,200 | 556 | 26.69–27.05 s |
+| Observed Trio waits | 2,287 / 2,127 | 1,213 / 1,116 | 899 | 26.55–26.98 s |
+
+These historical Windows runs used FastAPI `0124309e`, CPython 3.12.15,
+Trio 0.32.0 and strict Verify with symbol tracing. Each pair ran serially with
+16 workers on 16 physical cores. All 5,222 outcomes matched fresh pytest-xdist
+3.8.0 and no worker restarted. Elapsed times overlapped. Worker assignment
+still affects which tests hit the cache.
+
+A later [bound method check](https://github.com/dariuszpanas/pyrn/pull/443)
+verified eight more calls during collection, bringing the total to 1,800 of
+1,915. The regression changed an imported annotation and confirmed that the
+readers reran while an independent result stayed cached. These checks cover
+signature reads. An [encoder edit](https://github.com/dariuszpanas/pyrn/issues/314)
+can still invalidate most of the suite.
+
 ### FastAPI on 12 Linux cores
 
 On December 11, 2026, each invocation ran alone on a Linux Colab v5e1 host with one

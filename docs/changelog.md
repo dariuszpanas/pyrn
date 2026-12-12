@@ -179,6 +179,7 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   Verify also checks bound Python methods and class methods, including partials that supply one
   positional argument. It tracks the method source and checks annotations even on parameters
   omitted from the resulting signature.
+  See [how often FastAPI reused the same tests](benchmarks.md#fastapi-signature-reuse-across-runs).
   Positional default tuples that can invoke custom callbacks retain the reflection taint.
   Signature checks also skip cache reuse for custom function dictionaries without
   invoking their `items()` methods.
