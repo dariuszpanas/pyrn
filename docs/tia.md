@@ -115,6 +115,10 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 
 ## Django semantic rules
 
+The fixture names `admin_user`, `db` and `live_server` alone do not identify a Django project.
+Once Pyrn detects Django, those fixtures still connect tests to models and migrations, and
+`admin_user` also connects them to admin registrations.
+
 Django wires models, migrations, admin registrations, URLconfs, templates, settings, and management commands through app registries rather than direct Python imports. When Django usage is detected in the repository (via `django`/`pytest_django`/`rest_framework` imports, `@pytest.mark.django_db` or `pytest-django` fixtures, `manage.py`, or `DJANGO_SETTINGS_MODULE`, accelerated by a parallel ASCII byte pre-filter on `base_tree`), `pyrn-core` wires category consumers through `O(T + M)` internal virtual hub nodes (`__pyrn_django_hub__:*`) rather than materializing `O(T * M)` pairwise edges—preserving exact zero-hop `direct_dep:` / `transitive_dep:` reasons and hub-free `transitive_deps` / `pyrn.test-key.v3` closures without repository-specific configuration (while skipping Helm chart templates such as `Chart.yaml` siblings or `charts/.../templates/*.yaml`/`*.tpl`):
 
 - **Models & apps (`django_db_models`)**: DB tests (`@pytest.mark.django_db` or aliased `@mark.django_db`, direct or indirect Django `TestCase`/`TransactionTestCase` subclasses across repository base classes, `MigrationExecutor`, or direct/transitive/dynamically traced `db`/`transactional_db`/`django_db_reset_sequences`/`django_db_serialized_rollback`/`admin_client`/`admin_user`/`live_server` fixtures) depend on all `*/models.py`, `*/models/*.py`, and `*/apps.py`.

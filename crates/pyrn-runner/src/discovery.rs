@@ -52,7 +52,6 @@ const UNAMBIGUOUS_DJANGO_DB_INDICATORS: &[&str] = &[
     "django_db_reset_sequences",
     "django_db_serialized_rollback",
     "admin_client",
-    "admin_user",
     "MigrationExecutor",
     "TransactionTestCase",
     "LiveServerTestCase",
@@ -62,8 +61,15 @@ const UNAMBIGUOUS_DJANGO_DB_INDICATORS: &[&str] = &[
     "django.test.TestCase",
 ];
 
-const CONTEXTUAL_DJANGO_DB_INDICATORS: &[&str] =
-    &["(db)", "(db,", ", db)", ", db,", "db:", "live_server"];
+const CONTEXTUAL_DJANGO_DB_INDICATORS: &[&str] = &[
+    "(db)",
+    "(db,",
+    ", db)",
+    ", db,",
+    "db:",
+    "live_server",
+    "admin_user",
+];
 
 fn file_mentions_django(content: &str) -> bool {
     content.contains("from django")
@@ -98,8 +104,16 @@ pub(crate) fn detect_django_project_on_disk(
     root_canon: &Path,
     env_map: Option<&BTreeMap<String, String>>,
     explicit_active_plugins: &[String],
-    testpaths: &[String],
+    cfg: &PyrnConfig,
 ) -> bool {
+    if cfg
+        .django_settings_module
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "default")
+    {
+        return true;
+    }
+
     let has_dsm_env = env_map
         .and_then(|m| crate::env_fp::env_get(m, "DJANGO_SETTINGS_MODULE"))
         .is_some_and(|v| !v.trim().is_empty())
@@ -153,7 +167,7 @@ pub(crate) fn detect_django_project_on_disk(
         root_canon.join("conftest.py"),
         root_canon.join("tests").join("conftest.py"),
     ];
-    for tp in testpaths {
+    for tp in &cfg.testpaths {
         let trimmed = tp.trim();
         if !trimmed.is_empty() {
             let p = Path::new(trimmed);
@@ -25295,12 +25309,8 @@ fn discover_test_files_inner(
         &mut cache_counters,
     );
 
-    let project_uses_django = detect_django_project_on_disk(
-        &root_canon,
-        env.env_map,
-        &effective.active_plugins,
-        &cfg.testpaths,
-    );
+    let project_uses_django =
+        detect_django_project_on_disk(&root_canon, env.env_map, &effective.active_plugins, cfg);
 
     let shared_discovery_cache =
         use_shared_cache.then(|| SharedDiscoveryCache::new(&root_canon, &search_pythonpath));

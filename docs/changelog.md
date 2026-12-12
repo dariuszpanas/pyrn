@@ -128,6 +128,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   [Windows worker startup](https://github.com/dariuszpanas/pyrn/issues/311)
 - The **GitHub Action** defaults to the binary version recorded in the action checkout.
   [Action version selection](https://github.com/dariuszpanas/pyrn/issues/341)
+- **Django detection** lets projects define their own `admin_user` fixture without sending tests
+  to the Django worker lane or adding Django model and admin dependencies.
+  [Fixture detection](https://github.com/dariuszpanas/pyrn/issues/411)
 
 ## [0.5.0] - 2026-12-08
 
