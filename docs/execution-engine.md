@@ -121,6 +121,19 @@ Worker allocation differs by mode:
 
 ## LPT scheduling, heavy-file sharding, adaptive batching, and sticky work-stealing
 
+One-shot strict Verify runs with symbol tracing can learn which test files caused
+reflection in shared imports during collection. Pyrn records the file paths with its
+local timings. On a later run it prefers to group those collections on a share of the
+available workers based on their estimated duration. A single worker prefers other
+files first. This preference applies to the hermetic queue without SQLite work.
+Failed-first scheduling, worker compatibility and warm module affinity still take
+priority. Workers can take other compatible work as the queues empty.
+
+An independent test that inherited a reflection warning still has to run again and
+produce a clean trace before it can be reused. The scheduling history provides no
+evidence for cache eligibility.
+[Pydantic collection and reuse](https://github.com/dariuszpanas/pyrn/issues/312)
+
 1. **Historical EWMA timing (`timings.json`)**:
    - Stored outside the repository at `<cache_dir>/<role>/<project_fp>/timings.json` (updated atomically after every run with `0.6 * old + 0.4 * new`). Per-nodeid durations (`test_ms[nodeid]`) update on every executed test, while whole-file EWMA durations (`file_ms[file]`) update **only** on unfiltered whole-file executions (excluding single-nodeid selectors, `-k`, `-m`, `--deselect`, `--lf`, partial CAS skip-lists, collection errors, and `--maxfail` early aborts) so targeted smoke runs never collapse subsequent `-w auto` pool sizing or heavy-file sharding.
    - When no historical timing exists for a file, `estimate_file_ms` uses static `@pytest.mark.parametrize` cardinality and class-method estimation honoring configured `python_functions` and `python_classes` (`estimated_tests * per_test_ms + line_count * 0.08`, floor `15.0 ms`), with `per_test_ms = 1.5` (`hermetic`), `22.0` (`sqlite_django`), or `500.0` (`serial_external`).

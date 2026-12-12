@@ -1811,7 +1811,7 @@ async fn execute_cold_run_inner(
         &files,
         &conftest_pythonpath,
     );
-    let (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
+    let (mut queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
         &files,
         &history,
         initial_budget.selected_workers,
@@ -1888,6 +1888,17 @@ async fn execute_cold_run_inner(
         herm_units,
         sqlite_units,
     );
+    let learn_collection_reflection = cfg.role == SlotRole::Verify
+        && cfg.tier == ConfidenceTier::StrictImpacted
+        && !cfg.collect_only
+        && cfg.trace
+        // Unified runs normalize "symbol" to test granularity plus symbol capture.
+        && (cfg.trace_granularity == "symbol"
+            || (cfg.trace_granularity == "test" && cfg.trace_symbols))
+        && cfg.reflect_symbol_lines.is_some();
+    if learn_collection_reflection {
+        queue.prefer_collection_reflection(&history, herm_w);
+    }
 
     let mut lanes = Vec::with_capacity(herm_w + sqlite_w + usize::from(has_serial));
     for _ in 0..sqlite_w {
@@ -2054,19 +2065,20 @@ async fn execute_cold_run_inner(
     };
 
     let t_pool = Instant::now();
-    let (mut report, surviving_workers) = Box::pin(spawn_and_execute_cold_streaming(
-        &spawn_spec,
-        &lanes,
-        queue,
-        &pool_cfg,
-        files.len(),
-        &budget.limiting_factor,
-        discovery_ms,
-        t_pool,
-        t_start,
-        cov_shard_dir.as_deref(),
-    ))
-    .await?;
+    let (mut report, surviving_workers, observed_reflection) =
+        Box::pin(spawn_and_execute_cold_streaming(
+            &spawn_spec,
+            &lanes,
+            queue,
+            &pool_cfg,
+            files.len(),
+            &budget.limiting_factor,
+            discovery_ms,
+            t_pool,
+            t_start,
+            cov_shard_dir.as_deref(),
+        ))
+        .await?;
 
     finalize_worker_sessions(surviving_workers, &mut report, cfg).await;
 
@@ -2163,6 +2175,14 @@ async fn execute_cold_run_inner(
             &report.collection_errors,
             total_failures_and_errors,
         );
+        if learn_collection_reflection && report.trace_reflect_lines_verified {
+            // Leave unexecuted and partially observed files alone. These hints
+            // live with the timings and are never part of a replayable trace.
+            history
+                .collection_reflection
+                .retain(|path| !whole_files.contains(path));
+            history.collection_reflection.extend(observed_reflection);
+        }
         history.update_and_save_for_whole_files(&cache.timings_path, &real_results, &whole_files);
         let ran_partial_subset = !cfg.targets.is_empty()
             || cfg.markers.is_some()
@@ -3258,7 +3278,7 @@ async fn spawn_and_execute_cold_streaming(
     t_pool: Instant,
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
-) -> Result<(RunReport, Vec<LiveWorker>)> {
+) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     spawn_and_execute_cold_streaming_with_cancel(
         base_spec,
         lanes,
@@ -3288,7 +3308,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
     cancel_notify: Option<Arc<Notify>>,
-) -> Result<(RunReport, Vec<LiveWorker>)> {
+) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     let expected_count = lanes.len();
     let total_units = queue.remaining();
     let mut interrupt = ColdInterruptWatcher::register(cancel_notify);
@@ -3598,7 +3618,8 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     handshakes.abort_all();
 
     let pool_ready_ms = t_pool.elapsed().as_millis() as u64;
-    Box::pin(state.finalize_with_cancel(
+    let queue = Arc::clone(&state.shared_queue);
+    let (report, surviving_workers) = Box::pin(state.finalize_with_cancel(
         handles,
         &respawn_spec,
         &respawn_listener,
@@ -3611,7 +3632,9 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         t_start,
         Some(&mut interrupt),
     ))
-    .await
+    .await?;
+    let observed = std::mem::take(&mut queue.lock().await.observed_collection_reflection);
+    Ok((report, surviving_workers, observed))
 }
 
 /// Core shared pool execution engine used by BOTH cold one-shot runs AND warm persistent daemon.
@@ -4215,10 +4238,20 @@ async fn run_worker_loop(
                         db_template_hits,
                         dynamic_plugin_registered,
                         trace_backend,
+                        collected_shared_reflection,
                         ..
                     } => {
                         if trace && unit_emitted_trace {
                             trace_backend_tracker.record(trace_backend.as_deref());
+                            if collected_shared_reflection {
+                                // A batch is indivisible. Don't guess which file
+                                // triggered a shared import within its collection.
+                                queue
+                                    .lock()
+                                    .await
+                                    .observed_collection_reflection
+                                    .extend(unit.paths.iter().cloned());
+                            }
                         }
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
