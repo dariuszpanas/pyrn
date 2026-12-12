@@ -930,6 +930,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         in_class_body: false,
         django_call_commands: BTreeSet::new(),
         asset_path_refs: BTreeSet::new(),
+        local_path_reads: None,
         body_asset_refs: BTreeMap::new(),
         env_vars_read: BTreeSet::new(),
         module_markers: BTreeSet::new(),
@@ -7022,6 +7023,7 @@ struct ExtractCtx<'a> {
     in_class_body: bool,
     django_call_commands: BTreeSet<String>,
     asset_path_refs: BTreeSet<String>,
+    local_path_reads: Option<LocalPathReads>,
     body_asset_refs: BTreeMap<String, BTreeSet<String>>,
     env_vars_read: BTreeSet<String>,
     module_markers: BTreeSet<String>,
@@ -8124,6 +8126,13 @@ impl ExtractCtx<'_> {
         {
             self.active_getattr_ctx_range = self.try_record_getattr_ctx_method(f, enclosing_sym);
         }
+        let local_reads = match full_stmt {
+            Stmt::FunctionDef(f) if class_name.is_none() => {
+                local_path_reads(f, self.provenance, self.nested_rebindings)
+            }
+            _ => None,
+        };
+        let prev_reads = std::mem::replace(&mut self.local_path_reads, local_reads);
         let outer_assets = (lazy_fn_body
             && class_name.is_none()
             && is_test_or_fixture
@@ -8140,6 +8149,7 @@ impl ExtractCtx<'_> {
                 &mut body_taints,
             );
         }
+        self.local_path_reads = prev_reads;
         if let Some(outer) = outer_assets {
             for path in std::mem::replace(&mut self.asset_path_refs, outer) {
                 self.body_asset_refs
@@ -10081,11 +10091,23 @@ impl ExtractCtx<'_> {
                 } else {
                     raw_callee.clone()
                 };
-                extract_io_call_asset_paths(callee, call, &mut self.asset_path_refs);
-                if !io_callee.is_empty() {
-                    for expanded in self.expand_literal_getattr_bases(&io_callee) {
-                        if expanded != callee {
-                            extract_io_call_asset_paths(&expanded, call, &mut self.asset_path_refs);
+                // Suppress only this constructor's directory edge. Keep all other
+                // observations, including any independent reads of the same directory.
+                if self
+                    .local_path_reads
+                    .as_ref()
+                    .is_none_or(|r| r.constructor != call.range())
+                {
+                    extract_io_call_asset_paths(callee, call, &mut self.asset_path_refs);
+                    if !io_callee.is_empty() {
+                        for expanded in self.expand_literal_getattr_bases(&io_callee) {
+                            if expanded != callee {
+                                extract_io_call_asset_paths(
+                                    &expanded,
+                                    call,
+                                    &mut self.asset_path_refs,
+                                );
+                            }
                         }
                     }
                 }
@@ -10606,7 +10628,12 @@ impl ExtractCtx<'_> {
                 if matches!(binop.op, Operator::Div)
                     && let Some((joined, base_expr)) = extract_path_div_chain(expr)
                 {
-                    record_io_asset_path(&joined, &mut self.asset_path_refs);
+                    let path = self
+                        .local_path_reads
+                        .as_ref()
+                        .and_then(|r| r.leaves.get(&expr.range().start()))
+                        .unwrap_or(&joined);
+                    record_io_asset_path(path, &mut self.asset_path_refs);
                     // Visit only the base expression before the literal `/` chain so intermediate
                     // directory prefixes (e.g. `ROOT / "templates"` inside `ROOT / "templates" / "index.html"`)
                     // do not spuriously register whole-directory watches, while any calls or names in
@@ -16302,6 +16329,107 @@ fn extract_resources_files_pkg_dir(expr: &Expr) -> Option<String> {
         return None;
     }
     Some(trimmed.replace('.', "/"))
+}
+
+struct LocalPathReads {
+    constructor: ruff_text_size::TextRange,
+    leaves: BTreeMap<ruff_text_size::TextSize, String>,
+}
+
+/// Prove the complete lifetime of a nested directory helper. A module-level helper can
+/// have callers in other files. Within the enclosing function, require a straight-line
+/// sequence of literal reads so aliases, rebinding, introspection and escapes fail closed.
+fn local_path_reads(
+    outer: &ast::StmtFunctionDef,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> Option<LocalPathReads> {
+    let [Stmt::FunctionDef(helper), uses @ ..] = outer.body.as_slice() else {
+        return None;
+    };
+    if uses.is_empty()
+        || [outer, helper].iter().any(|f| {
+            f.is_async
+                || !f.decorator_list.is_empty()
+                || f.type_params.is_some()
+                || !f.parameters.is_empty()
+                || f.returns.is_some()
+        })
+        || helper.name.as_str() == "Path"
+        || rebindings.contains("*")
+        || rebindings.contains("Path")
+        || !provenance.is_from_origin("Path", &["pathlib"], "Path", None)
+    {
+        return None;
+    }
+    let [Stmt::Return(ret)] = helper.body.as_slice() else {
+        return None;
+    };
+    let Expr::Call(ctor) = ret.value.as_deref()? else {
+        return None;
+    };
+    let [arg] = ctor.arguments.args.as_slice() else {
+        return None;
+    };
+    if !matches!(ctor.func.as_ref(), Expr::Name(n) if n.id.as_str() == "Path")
+        || !ctor.arguments.keywords.is_empty()
+        || !provenance.is_import_available_at(&ctor.func)
+    {
+        return None;
+    }
+
+    fn component(expr: &Expr) -> Option<&str> {
+        let s = expr_as_str(expr)?;
+        (s == s.trim() && !s.contains(['/', '\\', ':']) && is_valid_io_asset_path(s)).then_some(s)
+    }
+    let directory = component(arg)?;
+    let mut leaves = BTreeMap::new();
+    for stmt in uses {
+        let value = match stmt {
+            Stmt::Assert(a) if a.msg.is_none() => a.test.as_ref(),
+            Stmt::Expr(e) => e.value.as_ref(),
+            Stmt::Return(r) => r.value.as_deref()?,
+            _ => return None,
+        };
+        let read = match value {
+            Expr::Compare(c) => match c.operands.as_ref() {
+                [read, lit] if expr_is_any_literal(lit) => read,
+                [lit, read] if expr_is_any_literal(lit) => read,
+                _ => return None,
+            },
+            other => other,
+        };
+        let Expr::Call(call) = read else { return None };
+        let Expr::Attribute(method) = call.func.as_ref() else {
+            return None;
+        };
+        let Expr::BinOp(path) = method.value.as_ref() else {
+            return None;
+        };
+        let Expr::Call(base) = path.left.as_ref() else {
+            return None;
+        };
+        if !matches!(method.attr.as_str(), "read_text" | "read_bytes")
+            || !call.arguments.args.is_empty()
+            || !call.arguments.keywords.is_empty()
+            || !matches!(path.op, Operator::Div)
+            || !matches!(base.func.as_ref(), Expr::Name(n) if n.id.as_str() == helper.name.as_str())
+            || !base.arguments.args.is_empty()
+            || !base.arguments.keywords.is_empty()
+        {
+            return None;
+        }
+        let file = component(&path.right)?;
+        let joined = format!("{directory}/{file}");
+        if !is_valid_io_asset_path(&joined) {
+            return None;
+        }
+        leaves.insert(path.range().start(), joined);
+    }
+    Some(LocalPathReads {
+        constructor: ctor.range(),
+        leaves,
+    })
 }
 
 fn extract_path_div_chain(expr: &Expr) -> Option<(String, &Expr)> {

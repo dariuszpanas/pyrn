@@ -145,6 +145,29 @@ Many Python repositories read non-Python files at the repository root or in pack
 1. **Static asset and path references (`repo_asset_literal` / `repo_asset_dir_prefix`)**: `InMemoryTree` hashes all non-ignored and Git-tracked (`git add -f`) repository files (`pyrn.blob.raw.v1`), including root-level data files, flat package assets, non-ignored `.tmp` fixtures, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., via 64 KiB streaming BLAKE3 without holding raw bytes in RAM), while excluding `.git` directories as well as Git worktree and submodule `.git` gitlink files (`should_index_file`). `pyrn-core` links files referenced in `open(...)`, `Path(...)`, `Path / "file"`, extensionless `importlib.resources.files(...) / "TAG"` and `pkgutil.get_data(...)`, `ctypes`/`cffi` loaders (`CDLL`, `LoadLibrary`, `dlopen`), Flask/Jinja2 `template_folder` + top-level `templates/`/`static/` + `{% extends %}`/`{% include %}`/`{% import %}`/`{% from %}` template chains, config/template loaders (normalizing `..` segments, preserving filename punctuation in explicit IO calls, and retaining all plausible root/ancestor/suffix matches), and watched directory literals directly to the modules and tests that read them.
 2. **Dynamic PEP 578 runtime reads (`dynamic_trace_asset`)**: When `--trace` / `--trace-out` / `--cache` is active, `sys.addaudithook` records every repo-relative file opened for reading (`read_assets`, including import/collection-time reads and compiled templates like Jinja2 `.html` recorded via `executed_py_files`) and every directory listed via `os.listdir` / `os.scandir` (`listed_dirs`, retaining `"."` repo-root directory watchers). Passing that trace via `--trace-in` (or auto-persisted cache traces) attaches `dynamic_trace_asset` edges so editing or deleting a read data file selects the exact reading test(s) rather than escalating to `full_verified` or skipping referenced `.md`/`.txt` files.
 
+### Reading one file with a local path helper
+
+In this example, editing `docs/guide.md` selects the test and changes its cache key.
+Editing `docs/other.md` alone leaves both unchanged.
+
+```python
+from pathlib import Path
+
+def test_guide():
+    def docs():
+        return Path("docs")
+    assert (docs() / "guide.md").read_text()
+```
+
+Pyrn recognizes this pattern when a plain, zero-argument function begins with a nested
+helper that returns a literal directory. Each remaining statement must directly read a
+literal child with `read_text()` or `read_bytes()`. Listing the directory, passing the
+helper to another function or building a filename dynamically keeps the directory
+dependency. Other reads of the same directory also keep their own dependencies.
+
+Module-level helpers may have callers in other files. To keep a shared helper precise,
+put the complete read inside it, for example `return (Path("docs") / "guide.md").read_text()`.
+
 ## Dynamic tracing (PEP 669 + PEP 578 + `os.environ` proxy)
 
 Static AST analysis can be enriched with runtime execution traces (`--trace`, `--trace-in`, `--trace-out`, or auto-collected during `--cache`). Passing `--trace-out <PATH>` automatically enables `--trace`, records the active Python `major.minor.micro` version (resolved zero-subprocess via `pyvenv.cfg` / cached probe), prunes deleted or renamed tests, and merges previously loaded `--trace-in` (or cached) entries with newly executed traces so incremental and 100%-cached runs always write a clean, complete trace snapshot. Both the embedded worker (`pyrn_worker.py`) and the standalone pytest plugin (`pytest_pyrn_trace.py`) use zero-monkeypatch CPython hooks:
