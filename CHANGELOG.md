@@ -50,7 +50,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   during collection from other small files before the first run. This includes
   modules that define a class with union or generic fields on a base imported
   from the project. Later runs use observations saved with the local timings.
-  The usual cache checks still apply.
+  When pytest identifies the modules that triggered reflection in a batch,
+  Verify can schedule the other files separately on the next run. Each test
+  still needs a clean trace before its result can be reused.
   [Pydantic collection](https://github.com/dariuszpanas/pyrn/issues/312) ·
   [FastAPI signatures](https://github.com/dariuszpanas/pyrn/issues/317)
 - **Test impact analysis** tracks individual files when a nested directory helper is used

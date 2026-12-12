@@ -167,9 +167,14 @@ type lookup separately from a small test of a color formatter. Small untimed
 units with these hints run later. Long, sharded and grouped units keep their
 usual priority. A base class alone does not trigger this preference.
 
-Pyrn records actual collection warnings with its local timings. A warning in a batch
-can apply to all files in that batch. For files with timings, scheduling uses those
-observations. Workers prefer different groups based on their share of the estimated
+Pyrn saves collection observations alongside local timings. In Unreleased,
+the worker counts new reflection events while pytest collects each test module.
+When all events fall within known, nonoverlapping pytest module collections,
+the scheduler can separate the files that triggered reflection from their
+batch neighbors on the next run. If a hook triggers reflection outside those
+collections, the scheduler keeps the preference for the whole batch.
+
+Workers prefer different groups based on their share of the estimated
 duration. A single worker prefers other files first. This preference applies to
 the hermetic queue without SQLite work.
 Failed-first scheduling, worker compatibility and warm module affinity still take

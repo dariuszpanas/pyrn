@@ -238,6 +238,9 @@ pub enum WorkerEvent {
         /// Scheduling hint only. Never used as evidence about a case's dependencies.
         #[serde(default)]
         collected_shared_reflection: bool,
+        /// Empty for older workers or when an event could not be attributed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        collection_reflection_paths: Vec<String>,
         #[serde(default)]
         unverified_audit_callback: bool,
     },
