@@ -296,7 +296,7 @@ pub struct ParsedPyFile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uses_unresolvable_content_asset_io: bool,
     /// Subset of `uses_unresolvable_asset_io`: sites unconditionally observed by PEP 578 audit
-    /// hooks (`glob.glob`/`glob.iglob`, `ctypes.{CDLL,WinDLL,OleDLL,PyDLL,LibraryLoader}` escapes).
+    /// hooks (builtin and pathlib reads, `glob.glob`/`glob.iglob`, `ctypes` loader escapes).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uses_unresolvable_audited_asset_io: bool,
     /// Subset of `uses_unresolvable_asset_io`: direct existence/file-kind/symlink-target probes
@@ -4862,6 +4862,7 @@ pub(crate) const GETATTR_REQUEST_CTX_TAINT: &str = "network:getattr.request.ctx"
 pub(crate) const CWD_ABSPATH_TAINT: &str = "call:cwd_abspath";
 
 const PATH_INSTANCE_ALIAS: &str = "__pyrn_path__.instance";
+const DYNAMIC_PATH_INSTANCE_ALIAS: &str = "__pyrn_path__.dynamic_instance";
 
 fn is_benign_getattr_ctx_default(expr: &Expr, for_request: bool) -> bool {
     match expr {
@@ -11648,15 +11649,19 @@ impl ExtractCtx<'_> {
         }
     }
 
-    fn path_instance_aliases(&self) -> BTreeSet<String> {
+    fn path_instance_aliases(&self) -> BTreeMap<String, bool> {
         self.module_import_aliases
             .iter()
             .filter(|(_, targets)| targets.contains(PATH_INSTANCE_ALIAS))
-            .map(|(name, _)| name.clone())
+            .map(|(name, targets)| (name.clone(), targets.contains(DYNAMIC_PATH_INSTANCE_ALIAS)))
             .collect()
     }
 
-    fn restore_local_path_instance_aliases(&mut self, body: &[Stmt], outer: &BTreeSet<String>) {
+    fn restore_local_path_instance_aliases(
+        &mut self,
+        body: &[Stmt],
+        outer: &BTreeMap<String, bool>,
+    ) {
         use ruff_python_ast::visitor::{self, Visitor};
 
         struct RemoveSharedBindings<'a>(&'a mut BTreeSet<String>);
@@ -11681,8 +11686,8 @@ impl ExtractCtx<'_> {
 
         let mut locals: BTreeSet<_> = self
             .path_instance_aliases()
-            .difference(outer)
-            .cloned()
+            .into_iter()
+            .filter_map(|(name, dynamic)| (outer.get(&name) != Some(&dynamic)).then_some(name))
             .collect();
         if locals.is_empty() {
             return;
@@ -11698,9 +11703,43 @@ impl ExtractCtx<'_> {
             if !locals.contains(name) {
                 return true;
             }
-            targets.remove(PATH_INSTANCE_ALIAS);
+            // A local computed path may have shadowed an outer literal path.
+            if !outer.contains_key(name) {
+                targets.remove(PATH_INSTANCE_ALIAS);
+            }
+            targets.remove(DYNAMIC_PATH_INSTANCE_ALIAS);
             !targets.is_empty()
         });
+    }
+
+    // The normal expression visitor already retains literal constructor
+    // arguments, joins and slash chains as edges. A bare name passed to open
+    // is unresolved unless it names a path constructed from known literals.
+    fn path_target_is_dynamic(&self, expr: &Expr) -> bool {
+        let receiver = unwrap_named_expr(expr);
+        match receiver {
+            Expr::StringLiteral(_) | Expr::BytesLiteral(_) | Expr::NumberLiteral(_) => false,
+            Expr::Name(name) => {
+                self.module_import_aliases
+                    .get(name.id.as_str())
+                    .is_none_or(|targets| {
+                        !targets.contains(PATH_INSTANCE_ALIAS)
+                            || targets.contains(DYNAMIC_PATH_INSTANCE_ALIAS)
+                    })
+            }
+            Expr::Call(call) if call.arguments.args.last().and_then(expr_as_str).is_none() => true,
+            Expr::Call(call)
+                if call.arguments.keywords.is_empty()
+                    && call.arguments.args.iter().all(expr_is_str_literal)
+                    && matches!(
+                        dotted_expr_name(&call.func).as_deref(),
+                        Some("os.path.join" | "path.join" | "posixpath.join" | "ntpath.join")
+                    ) =>
+            {
+                false
+            }
+            _ => !self.extract_literal_path_receiver(receiver, &mut BTreeSet::new()),
+        }
     }
 
     fn is_path_like_expr(&self, expr: &Expr) -> bool {
@@ -11955,10 +11994,44 @@ impl ExtractCtx<'_> {
         if handled_mod_meta {
             return;
         }
+        if io_callee == "open"
+            && !self.namespace_bindings.contains("open")
+            && !self.namespace_bindings.contains("*")
+            && !self.local_bound_names.contains("open")
+            && open_may_read(call, 1)
+            && let Some(file) = call.arguments.args.first().or_else(|| {
+                call.arguments
+                    .keywords
+                    .iter()
+                    .find(|kw| kw.arg.as_deref() == Some("file"))
+                    .map(|kw| &kw.value)
+            })
+            && self.path_target_is_dynamic(file)
+        {
+            self.uses_unresolvable_audited_asset_io = true;
+            self.dynamic_import_reasons
+                .insert("reflected_io:direct.builtins.open(<dynamic>)".to_owned());
+        }
         let Expr::Attribute(attr_expr) = unwrap_named_expr(call.func.as_ref()) else {
             return;
         };
         let attr = attr_expr.attr.as_str();
+        if matches!(attr, "read_text" | "read_bytes" | "open") {
+            // Path construction alone does no I/O. The receiver carries the
+            // path, while method arguments describe the encoding or mode.
+            if (attr != "open" || open_may_read(call, 0))
+                && self.is_path_like_expr(&attr_expr.value)
+                && self.path_target_is_dynamic(&attr_expr.value)
+            {
+                // PEP 578 observes the underlying open. Only a complete, clean
+                // audit can replace this site's broad mask with exact reads.
+                self.uses_unresolvable_audited_asset_io = true;
+                self.dynamic_import_reasons.insert(format!(
+                    "reflected_io:direct.pathlib.Path.{attr}(<dynamic>)"
+                ));
+            }
+            return;
+        }
         let is_unambiguous_method = matches!(
             attr,
             "stat"
@@ -12535,11 +12608,16 @@ impl ExtractCtx<'_> {
             }
         }
         if self.is_path_like_expr(inner_val) {
+            let dynamic = self.path_target_is_dynamic(inner_val);
             for name in names {
-                self.module_import_aliases
+                let targets = self
+                    .module_import_aliases
                     .entry((*name).to_owned())
-                    .or_default()
-                    .insert(PATH_INSTANCE_ALIAS.to_owned());
+                    .or_default();
+                targets.insert(PATH_INSTANCE_ALIAS.to_owned());
+                if dynamic {
+                    targets.insert(DYNAMIC_PATH_INSTANCE_ALIAS.to_owned());
+                }
             }
         }
         if self.is_os_path_like_expr(inner_val) {
@@ -15584,6 +15662,19 @@ fn is_path_ctor_name(name: &str) -> bool {
         name,
         "Path" | "PurePath" | "PurePosixPath" | "PureWindowsPath" | "PosixPath" | "WindowsPath"
     )
+}
+
+fn open_may_read(call: &ast::ExprCall, mode_index: usize) -> bool {
+    let mode = call.arguments.args.get(mode_index).or_else(|| {
+        call.arguments
+            .keywords
+            .iter()
+            .find(|kw| kw.arg.as_deref() == Some("mode"))
+            .map(|kw| &kw.value)
+    });
+    // Missing, computed and update (+) modes may all read the file.
+    mode.and_then(expr_as_str)
+        .is_none_or(|s| s.contains('+') || !s.contains(['w', 'a', 'x']))
 }
 
 fn is_non_content_fs_metadata_attr(attr: &str) -> bool {

@@ -893,6 +893,53 @@ fn cli_interspersed_flags_quiet_durations_warnings_override_ini_and_live_stdout(
 }
 
 #[test]
+fn cli_plan_suggests_symbol_tracing_for_shared_dynamic_asset_reads() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("README.md"), "notes").unwrap();
+    fs::write(
+        root.join("service.py"),
+        "from pathlib import Path\ndef show(name):\n    return Path(name).read_text()\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/conftest.py"),
+        "import pytest\nfrom service import show\n@pytest.fixture\ndef reader():\n    return show\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_read.py"),
+        "def test_read(reader):\n    assert reader('README.md')\n",
+    )
+    .unwrap();
+    let plan = Command::new(env!("CARGO_BIN_EXE_pyrn"))
+        .args(["--plain", "plan", "--repo"])
+        .arg(root)
+        .args(["--changed", "README.md"])
+        .output()
+        .unwrap();
+    assert!(plan.status.success(), "{plan:?}");
+    let out = String::from_utf8_lossy(&plan.stdout);
+    let words = out
+        .replace('|', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for text in [
+        "service.py",
+        "--trace-granularity symbol",
+        "--trace-out",
+        "--trace-in",
+    ] {
+        assert!(
+            words.contains(text),
+            "missing {text} in plan output:\n{out}"
+        );
+    }
+}
+
+#[test]
 fn cli_plan_surfaces_dynamic_import_modules_and_honors_tia_exclude_and_exempt_flags() {
     let repo = tempfile::tempdir().expect("tempdir");
     let root = repo.path();

@@ -1041,10 +1041,22 @@ impl RichOutput {
                     Style::new().dim(),
                 );
             }
+            let has_asset_fanout = imp.impacted.iter().any(|file| {
+                file.reasons.iter().any(|reason| {
+                    reason.starts_with("dynamic_asset_exec_suspect:")
+                        || reason.starts_with("deleted_dynamic_asset_exec_suspect:")
+                })
+            });
+            if has_asset_fanout {
+                dyn_text.push_styled(
+                    "\nTo narrow asset selection, run the full suite with --trace-granularity symbol --trace-out FILE, then plan with --trace-in FILE.",
+                    Style::new().dim(),
+                );
+            }
             let sample = imp.dynamic_import_sources[0].module.as_str();
             dyn_text.push_styled(
                 format!(
-                    "\nhint: pass --exempt-dynamic-import {sample} or add it to [tia].exempt_dynamic_imports in .pyrn.toml"
+                    "\nOnly for a verified safe module, use --exempt-dynamic-import {sample} or [tia].exempt_dynamic_imports in .pyrn.toml"
                 ),
                 Style::new().dim(),
             );
