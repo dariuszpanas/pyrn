@@ -1356,6 +1356,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             trace: trace_enabled,
             trace_granularity: worker_trace_granularity,
             trace_symbols,
+            metadata_root_watch: false,
             reflect_symbol_lines: None,
             cov_sysmon,
             cov_branch,

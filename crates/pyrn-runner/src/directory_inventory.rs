@@ -10,6 +10,194 @@ use std::time::SystemTime;
 
 const MAX_DIRECTORY_ENTRIES: usize = 65_536;
 
+/// An isolated OS observer covers the interval from before CAS lookup to after worker exit.
+pub(crate) struct MetadataRootWatch {
+    #[cfg(windows)]
+    child: tokio::process::Child,
+    #[cfg(target_os = "linux")]
+    events: std::os::fd::OwnedFd,
+    #[cfg(target_os = "linux")]
+    root_watch: i32,
+    #[cfg(target_os = "linux")]
+    outputs: BTreeSet<String>,
+}
+
+impl MetadataRootWatch {
+    #[cfg(windows)]
+    pub(crate) async fn start(
+        root: &Path,
+        python: &Path,
+        verify_outputs: &BTreeSet<String>,
+    ) -> Option<Self> {
+        use std::process::Stdio;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let direct_outputs: Vec<&str> = verify_outputs
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !path.contains('/'))
+            .collect();
+        if direct_outputs.is_empty() {
+            return None;
+        }
+        let request = serde_json::json!({"root": root.to_str()?, "outputs": direct_outputs});
+        let mut request = serde_json::to_vec(&request).ok()?;
+        request.push(b'\n');
+        if request.len() > 8_192 {
+            return None;
+        }
+        let mut child = tokio::process::Command::new(python)
+            .args([
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                include_str!("../python/pyrn_windows_metadata_watch.py"),
+            ])
+            .current_dir(python.parent()?)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let ready = tokio::time::timeout(Duration::from_secs(5), async {
+            child.stdin.as_mut()?.write_all(&request).await.ok()?;
+            let mut response = [0; 6];
+            child
+                .stdout
+                .as_mut()?
+                .read_exact(&mut response)
+                .await
+                .ok()?;
+            (response == *b"ready\n").then_some(())
+        })
+        .await
+        .ok()?
+        .is_some();
+        ready.then_some(Self { child })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn start(
+        root: &Path,
+        _: &Path,
+        verify_outputs: &BTreeSet<String>,
+    ) -> Option<Self> {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+
+        let outputs: BTreeSet<_> = verify_outputs
+            .iter()
+            .filter(|path| {
+                !path.contains('/') && !pyrn_core::graph::is_root_metadata_candidate_path(path)
+            })
+            .cloned()
+            .collect();
+        if outputs.is_empty() || !root.is_absolute() {
+            return None;
+        }
+        // Remote changes on a network filesystem may never reach inotify.
+        // Restrict the proof to local ext, tmpfs, overlayfs, XFS and Btrfs.
+        let kind = rustix::fs::statfs(root).ok()?.f_type as u32;
+        if !matches!(
+            kind,
+            0xef53 | 0x0102_1994 | 0x794c_7630 | 0x5846_5342 | 0x9123_683e
+        ) {
+            return None;
+        }
+        let events = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok()?;
+        let identity = WatchFlags::ONLYDIR
+            | WatchFlags::DONT_FOLLOW
+            | WatchFlags::MOVE_SELF
+            | WatchFlags::DELETE_SELF;
+        // Install parent watches first, so a rename of any path component
+        // cannot detach the observer while the checkout is being monitored.
+        for ancestor in root
+            .ancestors()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            inotify::add_watch(&events, ancestor, identity).ok()?;
+        }
+        let root_watch = inotify::add_watch(
+            &events,
+            root,
+            identity | WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVE,
+        )
+        .ok()?;
+        Some(Self {
+            events,
+            root_watch,
+            outputs,
+        })
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    pub(crate) async fn start(_: &Path, _: &Path, _: &BTreeSet<String>) -> Option<Self> {
+        None
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn finish(mut self) -> bool {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut input = self.child.stdin.take()?;
+            input.write_all(b"finish\n").await.ok()?;
+            drop(input);
+            let mut response = Vec::new();
+            self.child
+                .stdout
+                .as_mut()?
+                .take(10)
+                .read_to_end(&mut response)
+                .await
+                .ok()?;
+            let status = self.child.wait().await.ok()?;
+            (status.success() && response == b"verified\n").then_some(())
+        })
+        .await
+        .is_ok_and(|response| response.is_some())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn finish(self) -> bool {
+        use rustix::fs::inotify::{ReadFlags, Reader};
+        use std::mem::MaybeUninit;
+
+        let mut buf = [MaybeUninit::uninit(); 4096];
+        let mut reader = Reader::new(self.events, &mut buf);
+        // Accept only the named regular output's removal/recreation. Queue
+        // overflow, an ignored watch, a rename or an ambiguous name rejects it.
+        for _ in 0..MAX_DIRECTORY_ENTRIES {
+            let event = match reader.next() {
+                Err(rustix::io::Errno::AGAIN) => return true,
+                Err(_) => return false,
+                Ok(event) => event,
+            };
+            if event.wd() != self.root_watch
+                || !matches!(event.events(), ReadFlags::CREATE | ReadFlags::DELETE)
+                || !event
+                    .file_name()
+                    .and_then(|s| s.to_str().ok())
+                    .is_some_and(|name| self.outputs.contains(name))
+            {
+                return false;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    pub(crate) async fn finish(self) -> bool {
+        false
+    }
+}
+
 /// Directory metadata used to detect changes during a run. The cache key itself uses
 /// the inventory digest so unaffected entries can also be reused across checkouts.
 #[derive(PartialEq, Eq)]
@@ -104,7 +292,10 @@ impl DirectoryInventory {
 }
 
 #[derive(Default)]
-pub(crate) struct DirectoryInventories(BTreeMap<String, DirectoryInventory>);
+pub(crate) struct DirectoryInventories {
+    broad: BTreeMap<String, DirectoryInventory>,
+    metadata_root_absence: bool,
+}
 
 impl DirectoryInventories {
     pub(crate) fn observe_before_run(
@@ -112,6 +303,7 @@ impl DirectoryInventories {
         selected_files: &BTreeSet<String>,
         graph: &DependencyGraph,
         traces: &DynamicTraceIndex,
+        metadata_root_watch: bool,
     ) -> Self {
         let mut paths: BTreeSet<&str> = BTreeSet::new();
         for file in selected_files {
@@ -141,36 +333,64 @@ impl DirectoryInventories {
                 break;
             }
         }
-        Self(
-            paths
+        Self {
+            broad: paths
                 .into_iter()
                 .filter_map(|path| {
                     DirectoryInventory::read(root, path).map(|proof| (path.to_owned(), proof))
                 })
                 .collect(),
-        )
+            metadata_root_absence: metadata_root_watch && Self::metadata_root_candidate_free(root),
+        }
+    }
+
+    pub(crate) fn metadata_root_candidate_free(root: &Path) -> bool {
+        fs::read_dir(root).is_ok_and(|mut entries| {
+            entries.by_ref().take(MAX_DIRECTORY_ENTRIES).all(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry.file_name().to_str().is_some_and(|name| {
+                        !pyrn_core::graph::is_root_metadata_candidate_path(name)
+                    })
+                })
+            }) && entries.next().is_none()
+        })
+    }
+
+    pub(crate) fn verified_metadata_root_absence(&self) -> bool {
+        self.metadata_root_absence
     }
 
     fn listed_dirs<'a>(
         traces: &'a DynamicTraceIndex,
+        graph: &DependencyGraph,
         nodeid: &str,
         file: &str,
-    ) -> Option<&'a BTreeSet<String>> {
-        traces
+    ) -> impl Iterator<Item = &'a str> + Clone {
+        let dirs = traces
             .by_base_nodeid
             .get(nodeid)
             .or_else(|| traces.by_test_file.get(file))
-            .map(|deps| &deps.listed_dirs)
+            .map(|deps| &deps.listed_dirs);
+        let implicit_root = graph.requires_broad_root_inventory(file)
+            && dirs.is_none_or(|dirs| !dirs.contains("."));
+        implicit_root
+            .then_some(".")
+            .into_iter()
+            .chain(dirs.into_iter().flatten().map(String::as_str))
     }
 
-    pub(crate) fn bind_keys(&self, records: &mut [TestCacheKeyRecord], traces: &DynamicTraceIndex) {
+    pub(crate) fn bind_keys(
+        &self,
+        records: &mut [TestCacheKeyRecord],
+        traces: &DynamicTraceIndex,
+        graph: &DependencyGraph,
+    ) {
         for rec in records.iter_mut().filter(|rec| !rec.safety.is_tainted()) {
-            let Some(dirs) = Self::listed_dirs(traces, &rec.nodeid, &rec.file_path)
-                .filter(|dirs| !dirs.is_empty())
-            else {
+            let dirs = Self::listed_dirs(traces, graph, &rec.nodeid, &rec.file_path);
+            if dirs.clone().next().is_none() {
                 continue;
-            };
-            if let Some(missing) = dirs.iter().find(|dir| !self.0.contains_key(*dir)) {
+            }
+            if let Some(missing) = dirs.clone().find(|dir| !self.broad.contains_key(*dir)) {
                 rec.safety = CacheSafety::TaintedAlwaysRun {
                     reasons: vec![format!("unverified_directory_inventory:{missing}")],
                 };
@@ -183,41 +403,133 @@ impl DirectoryInventories {
             for dir in dirs {
                 hash.update(&(dir.len() as u64).to_le_bytes());
                 hash.update(dir.as_bytes());
-                hash.update(self.0[dir].digest.as_bytes());
+                hash.update(self.broad[dir].digest.as_bytes());
             }
             rec.cache_key = hash.finalize().to_hex().to_string();
         }
     }
 
-    pub(crate) fn has_proof(&self, traces: &DynamicTraceIndex, nodeid: &str, file: &str) -> bool {
-        Self::listed_dirs(traces, nodeid, file)
-            .is_none_or(|dirs| dirs.iter().all(|dir| self.0.contains_key(dir)))
+    pub(crate) fn has_proof(
+        &self,
+        traces: &DynamicTraceIndex,
+        graph: &DependencyGraph,
+        nodeid: &str,
+        file: &str,
+    ) -> bool {
+        (!graph.has_verified_metadata_root_absence(file) || self.verified_metadata_root_absence())
+            && Self::listed_dirs(traces, graph, nodeid, file)
+                .all(|dir| self.broad.contains_key(dir))
     }
 
     pub(crate) fn recheck_after_run<'a>(
         &mut self,
         root: &Path,
         traces: &DynamicTraceIndex,
-        cached_nodeids: impl Iterator<Item = &'a str>,
+        graph: &DependencyGraph,
+        metadata_root_stable: bool,
+        mut cached_nodeids: impl Iterator<Item = &'a str>,
     ) -> Option<String> {
+        let metadata_root_changed = self.metadata_root_absence && !metadata_root_stable;
+        self.metadata_root_absence &= metadata_root_stable;
         let mut changed = BTreeSet::new();
-        self.0.retain(|dir, before| {
-            let stable = DirectoryInventory::read(root, dir).as_ref() == Some(before);
+        self.broad.retain(|dir, before| {
+            // A failed watch can mean an entry appeared and disappeared
+            // between equal snapshots. Do not downgrade that evidence to a
+            // broad root inventory and then serve or seed a hit from it.
+            let stable = !(metadata_root_changed && dir == ".")
+                && DirectoryInventory::read(root, dir).as_ref() == Some(before);
             if !stable {
                 changed.insert(dir.clone());
             }
             stable
         });
-        if changed.is_empty() {
+        if changed.is_empty() && !metadata_root_changed {
             return None;
         }
         cached_nodeids
-            .filter_map(|nodeid| {
+            .find_map(|nodeid| {
                 let (file, _) = nodeid.split_once("::")?;
-                Self::listed_dirs(traces, &base_nodeid(nodeid), file)
+                if metadata_root_changed && graph.has_verified_metadata_root_absence(file) {
+                    return Some(".");
+                }
+                Self::listed_dirs(traces, graph, &base_nodeid(nodeid), file)
+                    .find(|dir| changed.contains(*dir))
             })
-            .flatten()
-            .find(|dir| changed.contains(*dir))
-            .cloned()
+            .map(str::to_owned)
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_metadata_watch_invalidates_matching_root_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let mut inventories = DirectoryInventories {
+            broad: BTreeMap::from([(
+                ".".to_owned(),
+                DirectoryInventory::read(root.path(), ".").unwrap(),
+            )]),
+            metadata_root_absence: true,
+        };
+        let mut traces = DynamicTraceIndex::default();
+        traces
+            .by_test_file
+            .entry("test_a.py".to_owned())
+            .or_default()
+            .listed_dirs
+            .insert(".".to_owned());
+        let graph = DependencyGraph::build(
+            &pyrn_core::InMemoryTree::default(),
+            Some(&traces),
+            pyrn_core::GraphConfig::default(),
+        );
+        assert_eq!(
+            inventories
+                .recheck_after_run(
+                    root.path(),
+                    &traces,
+                    &graph,
+                    false,
+                    ["test_a.py::test_a"].into_iter()
+                )
+                .as_deref(),
+            Some(".")
+        );
+        assert!(!inventories.has_proof(&traces, &graph, "test_a.py::test_a", "test_a.py"));
+    }
+
+    #[tokio::test]
+    async fn metadata_watch_distinguishes_output_replacement_from_transient_metadata() {
+        let Some(python) = std::env::var_os("PYRN_TEST_PYTHON") else {
+            return;
+        };
+        let root = tempfile::tempdir().expect("temporary checkout");
+        let output = root.path().join("log.txt");
+        fs::write(&output, b"initial").unwrap();
+        let names = BTreeSet::from(["log.txt".to_owned()]);
+        let Some(watch) = MetadataRootWatch::start(root.path(), Path::new(&python), &names).await
+        else {
+            // Older Windows and non-NTFS filesystems retain broad inventory checks.
+            return;
+        };
+        fs::remove_file(&output).unwrap();
+        fs::write(&output, b"replacement").unwrap();
+        assert!(watch.finish().await);
+
+        let watch = MetadataRootWatch::start(root.path(), Path::new(&python), &names)
+            .await
+            .expect("second watch on the same checkout");
+        let candidate = root.path().join("temporary-1.0.dist-info");
+        fs::create_dir(&candidate).unwrap();
+        assert!(!DirectoryInventories::metadata_root_candidate_free(
+            root.path()
+        ));
+        fs::remove_dir(&candidate).unwrap();
+        assert!(DirectoryInventories::metadata_root_candidate_free(
+            root.path()
+        ));
+        assert!(!watch.finish().await);
     }
 }

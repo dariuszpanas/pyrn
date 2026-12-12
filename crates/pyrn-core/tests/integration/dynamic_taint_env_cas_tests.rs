@@ -11,8 +11,104 @@ use std::collections::{BTreeMap, BTreeSet};
 use pyrn_core::{
     CacheSafety, ChangedFileSpec, ChangedSymbols, ConfidenceTier, DependencyGraph,
     DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, GraphConfig, InMemoryTree, PlanOptions,
-    TRACE_SCHEMA_VERSION_V2, plan_python_tests,
+    TRACE_SCHEMA_VERSION_V2, UnknownPathPolicy, plan_python_tests,
 };
+
+#[test]
+fn metadata_root_absence_requires_live_proof_and_keeps_broad_and_direct_dependencies() {
+    let file = "tests/test_metadata.py";
+    let files = BTreeSet::from([file.to_owned()]);
+    let mut tree = InMemoryTree::default();
+    tree.insert(
+        file,
+        b"def test_metadata(): pass\ndef test_other(): pass\n".to_vec(),
+    );
+    tree.insert("log.txt", b"initial".to_vec());
+    tree.insert("direct.json", b"{}\n".to_vec());
+    let mut traces = [
+        DynamicTestTrace {
+            nodeid: format!("{file}::test_metadata"),
+            file_path: file.to_owned(),
+            outcome: "passed".to_owned(),
+            metadata_root_absent: true,
+            read_assets: vec!["direct.json".to_owned()],
+            ..DynamicTestTrace::default()
+        },
+        DynamicTestTrace {
+            nodeid: format!("{file}::test_other"),
+            file_path: file.to_owned(),
+            outcome: "passed".to_owned(),
+            ..DynamicTestTrace::default()
+        },
+    ];
+    let build = |tree: &InMemoryTree, traces: &[DynamicTestTrace]| {
+        let index = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            traces,
+            0.0,
+            "3.12".to_owned(),
+            "sys.monitoring+audit+environ+symbols+reflect_lines".to_owned(),
+        ));
+        DependencyGraph::build(
+            tree,
+            Some(&index),
+            GraphConfig {
+                unknown_path_policy: UnknownPathPolicy::MappedOnly,
+                ..GraphConfig::default()
+            },
+        )
+    };
+    let keys = |graph: &DependencyGraph| {
+        graph
+            .compute_cache_keys_with_metadata_root_absence(
+                &files,
+                &BTreeMap::new(),
+                ConfidenceTier::StrictImpacted,
+                None,
+                true,
+            )
+            .into_iter()
+            .map(|record| {
+                assert!(!record.safety.is_tainted(), "{record:?}");
+                record.cache_key
+            })
+            .collect::<Vec<_>>()
+    };
+    let graph = build(&tree, &traces);
+    assert!(graph.has_verified_metadata_root_absence(file));
+    let unverified = graph.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+    assert_eq!(unverified.len(), 2);
+    assert!(unverified.iter().all(|key| key.safety.is_tainted()));
+    assert!(
+        !graph
+            .compute_file_collection_key_for_path(
+                file,
+                &BTreeMap::new(),
+                ConfidenceTier::StrictImpacted
+            )
+            .pure_static_collection_surface
+    );
+    let original = keys(&graph);
+    tree.insert("log.txt", b"regenerated".to_vec());
+    assert_eq!(keys(&build(&tree, &traces)), original);
+    tree.insert("direct.json", b"{\"new\": true}\n".to_vec());
+    assert_ne!(keys(&build(&tree, &traces)), original);
+
+    for changed in [
+        ChangedFileSpec::all("Example-1.0.DIST-INFO/METADATA"),
+        ChangedFileSpec::deleted("example-1.0.egg-info/PKG-INFO"),
+    ] {
+        let impact = graph.compute_impact_with_symbols(&[changed], ConfidenceTier::StrictImpacted);
+        assert!(impact.impacted.iter().any(|test| test.test_file == file));
+    }
+    let incomplete = build(&tree, &traces[..1]);
+    assert!(!incomplete.has_verified_metadata_root_absence(file));
+
+    traces[1].listed_dirs.push("./".to_owned());
+    let broad = build(&tree, &traces);
+    assert!(broad.requires_broad_root_inventory(file));
+    assert!(!broad.has_verified_metadata_root_absence(file));
+    assert!(broad.forward_deps[file].contains_key("log.txt"));
+}
 
 #[test]
 fn type_registry_plans_require_confined_source_uses() {
@@ -370,6 +466,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             read_assets: Vec::new(),
             boot_absent_assets: Vec::new(),
             listed_dirs: Vec::new(),
+            metadata_root_absent: false,
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),
             verified_reexport_bindings: BTreeSet::new(),
