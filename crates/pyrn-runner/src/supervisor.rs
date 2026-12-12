@@ -39,6 +39,7 @@ use crate::scheduler::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
+use pyrn_core::graph::DependencyGraph;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -1588,6 +1589,7 @@ pub async fn execute_cold_run_with_exclusions(
         exclude_nodeids_by_file,
         None,
         None,
+        None,
         true,
         None,
     ))
@@ -1600,12 +1602,14 @@ pub(crate) async fn execute_cold_run_with_exclusions_and_auth_config(
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     auth_pyrn_cfg: Option<&PyrnConfig>,
     auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
 ) -> Result<RunReport> {
     Box::pin(execute_cold_run_inner(
         cfg,
         exclude_nodeids_by_file,
         auth_pyrn_cfg,
         auth_base_cfg_dir,
+        graph,
         true,
         None,
     ))
@@ -1620,6 +1624,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     auth_pyrn_cfg: Option<&PyrnConfig>,
     auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
 ) -> Result<(RunReport, bool)> {
     let mut streamed_live = false;
     let report = Box::pin(execute_cold_run_inner(
@@ -1627,6 +1632,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
         exclude_nodeids_by_file,
         auth_pyrn_cfg,
         auth_base_cfg_dir,
+        graph,
         false,
         Some(&mut streamed_live),
     ))
@@ -1678,6 +1684,7 @@ async fn execute_cold_run_inner(
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     auth_pyrn_cfg: Option<&PyrnConfig>,
     auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
     emit_run_finished: bool,
     streamed_live_out: Option<&mut bool>,
 ) -> Result<RunReport> {
@@ -1837,6 +1844,19 @@ async fn execute_cold_run_inner(
         &files,
         &conftest_pythonpath,
     );
+    let learn_collection_reflection = cfg.role == SlotRole::Verify
+        && cfg.tier == ConfidenceTier::StrictImpacted
+        && !cfg.collect_only
+        && cfg.trace
+        // Unified runs normalize "symbol" to test granularity plus symbol capture.
+        && (cfg.trace_granularity == "symbol"
+            || (cfg.trace_granularity == "test" && cfg.trace_symbols))
+        && cfg.reflect_symbol_lines.is_some();
+    let reflection_hints = (learn_collection_reflection
+        && !files
+            .iter()
+            .any(|file| file.lane == ResourceLane::SqliteDjango))
+    .then(|| history.collection_reflection_hints(&files, graph));
     let (mut queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
         &files,
         &history,
@@ -1850,6 +1870,7 @@ async fn execute_cold_run_inner(
         &worker_groups,
         crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
             .is_some_and(module_fixture_sharding_enabled),
+        reflection_hints.as_ref(),
     );
     let has_serial = queue.has_serial_external();
     let total_units = queue.remaining();
@@ -1914,15 +1935,7 @@ async fn execute_cold_run_inner(
         herm_units,
         sqlite_units,
     );
-    let learn_collection_reflection = cfg.role == SlotRole::Verify
-        && cfg.tier == ConfidenceTier::StrictImpacted
-        && !cfg.collect_only
-        && cfg.trace
-        // Unified runs normalize "symbol" to test granularity plus symbol capture.
-        && (cfg.trace_granularity == "symbol"
-            || (cfg.trace_granularity == "test" && cfg.trace_symbols))
-        && cfg.reflect_symbol_lines.is_some();
-    if learn_collection_reflection {
+    if reflection_hints.is_some() {
         queue.prefer_collection_reflection(&history, herm_w);
     }
 

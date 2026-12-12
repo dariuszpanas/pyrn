@@ -234,6 +234,10 @@ pub struct ParsedPyFile {
     /// their decorator/default/annotation header references).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub eager_taint_referenced_names: BTreeSet<String>,
+    /// A decorated module function passes a named argument to a call in its parameters.
+    /// Optional placement hint. Older parse records can omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decorated_parameter_call: bool,
     pub parse_fallback: bool,
     pub imports: Vec<ImportRef>,
     pub pytest_plugins: Vec<String>,
@@ -899,6 +903,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         mut symbols,
         preamble_referenced_names,
         eager_taint_referenced_names,
+        decorated_parameter_call,
         initializer_preamble_referenced_names,
     } = extract_symbol_table(
         &suite,
@@ -1425,6 +1430,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         preamble_referenced_names,
         initializer_preamble_referenced_names,
         eager_taint_referenced_names,
+        decorated_parameter_call,
         parse_fallback: false,
         imports: ctx.imports,
         pytest_plugins: ctx.pytest_plugins,
@@ -1877,11 +1883,48 @@ fn collect_class_taint_and_eager_refs(
     }
 }
 
+/// A decorator can inspect another callable supplied to a dependency factory
+/// in a parameter default or annotation. This is a collection scheduling hint,
+/// never a statement about whether the decorator or its argument actually runs.
+fn has_named_parameter_call(parameters: &Parameters) -> bool {
+    use ruff_python_ast::visitor::{self, Visitor};
+
+    #[derive(Default)]
+    struct NamedArgument(bool);
+    impl<'a> Visitor<'a> for NamedArgument {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.0 {
+                return;
+            }
+            if let Expr::Call(call) = expr
+                && (call
+                    .arguments
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg, Expr::Name(_)))
+                    || call
+                        .arguments
+                        .keywords
+                        .iter()
+                        .any(|kw| matches!(kw.value, Expr::Name(_))))
+            {
+                self.0 = true;
+                return;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut found = NamedArgument::default();
+    found.visit_parameters(parameters);
+    found.0
+}
+
 struct SymbolTable {
     module_preamble_hash: String,
     symbols: BTreeMap<String, SymbolDef>,
     preamble_referenced_names: BTreeSet<String>,
     eager_taint_referenced_names: BTreeSet<String>,
+    decorated_parameter_call: bool,
     initializer_preamble_referenced_names: Option<BTreeSet<String>>,
 }
 
@@ -1897,6 +1940,7 @@ fn extract_symbol_table(
     let mut preamble_refs = BTreeSet::new();
     let mut initializer_body_refs = BTreeSet::new();
     let mut eager_taint_refs = BTreeSet::new();
+    let mut decorated_parameter_call = false;
     let mut same_file_plain_classes = BTreeSet::new();
     let mut preceding_bindings: BTreeMap<String, BoundSymbolValue> = BTreeMap::new();
     let record_preceding = |preceding: &mut BTreeMap<String, BoundSymbolValue>,
@@ -1953,6 +1997,8 @@ fn extract_symbol_table(
                 } else {
                     eager_taint_refs.extend(refs.iter().cloned());
                     eager_taint_refs.insert(f.name.to_string());
+                    decorated_parameter_call =
+                        decorated_parameter_call || has_named_parameter_call(&f.parameters);
                 }
                 if has_func_import_side_effects(
                     f,
@@ -2301,6 +2347,7 @@ fn extract_symbol_table(
         symbols,
         preamble_referenced_names: preamble_refs,
         eager_taint_referenced_names: eager_taint_refs,
+        decorated_parameter_call,
         initializer_preamble_referenced_names: initializer_preamble_refs,
     }
 }
@@ -6617,6 +6664,7 @@ fn fallback_parsed(
         preamble_referenced_names: BTreeSet::new(),
         initializer_preamble_referenced_names: None,
         eager_taint_referenced_names: BTreeSet::new(),
+        decorated_parameter_call: false,
         parse_fallback: true,
         imports,
         pytest_plugins: Vec::new(),
