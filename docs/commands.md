@@ -188,7 +188,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base directory for CAS DB, daemon state, timing history, and SQLite templates. |
 | `--trace` | — | — | `false` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers. |
 | `--trace-in <PATH>` | — | — | unset | Load pre-existing `DynamicTraceFile` JSON to enrich TIA edges and cache keys (fails fast if missing). |
-| `--trace-out <PATH>` | — | — | unset | Write merged `DynamicTraceFile` JSON to `PATH` (implies `--trace`; prunes deleted/renamed tests and always writes merged traces including on 100% cache hits and incremental TIA runs). |
+| `--trace-out <PATH>` | — | — | unset | Enable tracing and write merged `DynamicTraceFile` JSON to `PATH`. Pyrn prunes deleted or renamed tests. Input changes during a run can prevent export. [Trace contents](tia.md#sharing-traces) |
 | `--redact-trace-env` | — | — | `false` | **Unreleased.** Remove environment variable names from trace records in `--trace-out` and `--json-out`. [Replaying a redacted trace](tia.md#sharing-traces) prevents cache reuse for affected tests. |
 | `--trace-granularity <MODE>` | — | — | `file` | Dynamic `sys.monitoring` restart granularity: `file` restarts once per test file (low overhead); `test` restarts per test item; `symbol` restarts per test item and automatically enables `--trace-symbols`. |
 | `--trace-symbols` | — | — | `false` | Also capture per-code-object `rel_path::qualname` symbols during `--trace` (implied by `--trace-granularity symbol`). |

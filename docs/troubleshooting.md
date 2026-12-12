@@ -66,15 +66,16 @@ finalization can prevent reuse. [Cache eligibility rules](caching.md#what-a-cach
 
 In inline-snapshot 0.37.0, `--inline-snapshot=disable` leaves the plugin's session hook registered.
 For a run that can omit snapshot reporting, compare with `-p no:inline_snapshot` in the pytest
-arguments after `--`. Check case outcomes and elapsed time before keeping that profile. In the
-unreleased FastAPI comparison, excluding the plugin recovered warm cache hits. The profile with
-the plugin loaded in disable mode finished sooner.
-[FastAPI plugin comparison](https://github.com/dariuszpanas/pyrn/pull/275)
+arguments after `--`. Check case outcomes and elapsed time before keeping that profile.
+Excluding a plugin can also change fixture availability or test behavior.
 
 !!! note "Unreleased"
     Verify can reuse results with the verified inline-snapshot 0.37.0 implementation on CPython
     3.12 when you explicitly pass `--inline-snapshot=disable`. CI's implicit disable mode
     can still print a diagnostic at session finish and keeps the full-execution requirement.
+    Check `session_finalization_required` on the **cold** run. A value of `true` can prevent
+    seeding even if the next run reports `false`. A live AnyIO worker can cause this.
+    [Linux FastAPI measurements](benchmarks.md#fastapi-on-12-linux-cores) ·
     [Cache eligibility rules](caching.md#what-a-cache-hit-verifies)
     · [Native Windows comparison](https://github.com/dariuszpanas/pyrn/pull/296)
 
@@ -240,7 +241,8 @@ at collection time via `pytest_generate_tests`.
    observed uncached base nodeids.
 
 If a dynamically generated test file still misses TIA selection, verify it matches `testpaths` and
-`python_files` in `pyrn doctor --repo .`, or run with `--trace` once to record dynamic edges.
+`python_files` in `pyrn doctor --repo .`. For a standalone plan, save a trace before editing
+and pass it back with `--trace-in`. [Baseline and plan commands](tia.md#when-a-shared-import-selects-most-of-the-suite)
 
 ## Debugging with `--no-fast-path`, `--no-sqlite-template`, and `--no-shard-heavy`
 
