@@ -543,6 +543,9 @@ When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and 
   `pytestconfig`. Editing that file can invalidate the result even if the directory
   still contains the same names. An ambiguous scan such as `tests/../data` prevents
   reuse. A warm daemon retires workers that retain these scans before the next request.
+  On CPython 3.12.15, pyrn distinguishes Pluggy's standard entry point discovery from
+  a hook's own scan of the checkout root. The environment fingerprint includes root
+  distribution names and their `entry_points.txt` files, including Git-ignored metadata.
   The first run after upgrading rebuilds cache entries that could lack this evidence.
   [Plugin directory reads](https://github.com/dariuszpanas/pyrn/issues/442)
 - **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection (and Python version metadata is resolved without spawning a subprocess via `pyvenv.cfg` + cached probes). When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.

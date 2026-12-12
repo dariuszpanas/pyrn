@@ -1085,6 +1085,16 @@ def _record_audit_dir_path(
                 col_cap.taint_reasons.add(taint)
                 tracer.record_import_taint(caller_rel, taint)
         elif _custom_collection_hook_active(tracer):
+            # Pluggy also enumerates entry points while registering plugins.
+            # Keep its own distribution search on the framework path. An
+            # actual scan by the hook (even on the same stack) stays broad.
+            if (
+                rel == "." and taint is None and path_arg == str(tracer.root)
+                and not tracer._metadata_root_boot_watch and tracer._entrypoint_lookup is not None
+            ):
+                with contextlib.suppress(Exception):
+                    if tracer._entrypoint_lookup(event):
+                        return
             # A plugin can keep DirEntry data in pytestconfig or module state.
             # Its scan matters even if no test also looks up metadata here.
             retained = tracer._retained_collection_cap
@@ -3411,6 +3421,29 @@ def _metadata_root_guard(tracer: _WorkerTracer) -> Any:
             return None
         return metadata.__dict__
 
+    def entrypoint_lookup(event: str | None) -> bool:
+        namespace = stock_metadata()
+        # Skip this check, the directory recorder and the audit or stat callback.
+        frame = get_frame(3)
+        if namespace is None or frame.f_globals is not namespace:
+            return False
+        if event == "os.listdir":
+            if not reviewed_child(frame.f_code) or frame.f_lasti != _METADATA_LISTDIR:
+                return False
+            for digest in (_METADATA_LOOKUP_CODE, _METADATA_LOOKUP_IMPL_CODE, _METADATA_METHOD_CACHE_CODE):
+                frame = frame.f_back
+                if not matches_code(frame.f_code, digest):
+                    return False
+        elif event is not None or native_id(frame.f_code) not in tracer._metadata_lookup_codes:
+            return False
+        for digest in (_METADATA_FASTPATH_SEARCH_CODE, _METADATA_FINDER_GENERATOR_CODE):
+            frame = frame.f_back
+            if frame.f_globals is not namespace or not matches_code(frame.f_code, digest):
+                return False
+        return frame.f_back.f_code is tracer._entrypoint_loader
+
+    tracer._entrypoint_lookup = entrypoint_lookup
+
     def quiet(tool: int, repo_tool: int) -> bool:
         return (
             native_type(sys) is ModuleType and _AUDIT_HOOK_INSTALLED
@@ -5184,6 +5217,9 @@ class _WorkerTracer:
 
         self._item_dict = vars(Node).get("__dict__")
         dispatch = PluginManager._hookexec
+        loader = PluginManager.load_setuptools_entrypoints
+        self._entrypoint_loader = loader.__code__ if type(loader) is FunctionType else None
+        self._entrypoint_lookup = None
         self._collection_dispatch_code = dispatch.__code__ if type(dispatch) is FunctionType else None
         self._collection_hook_impl = HookImpl
         self._trusted_pytest_dir = trusted_pytest_dir
@@ -6123,6 +6159,7 @@ class _WorkerTracer:
         self._metadata_monitor = None
         self._stock_directory_monitor = None
         self._metadata_root_guard = None
+        self._entrypoint_lookup = None
         self._metadata_root_codes.clear()
         self._metadata_lookup_codes.clear()
         self._fork_registration_codes.clear()
@@ -6449,7 +6486,14 @@ class _WorkerTracer:
         use = self._metadata_root_use
         self._metadata_root_use = None
         if use is not None:
-            if absent and use.rel != ".":
+            if use.caller is None and isinstance(use.cap, _CollectionCapture):
+                # A registered hook can consult a memoized root lookup. Its
+                # result survives the unit just like an ordinary plugin scan.
+                if absent:
+                    self._retained_collection_cap.metadata_root_absent = True
+                else:
+                    self._retained_collection_cap.listed_dirs.add(use.rel)
+            elif absent and use.rel != ".":
                 use.cap.metadata_inventory_dirs.add(use.rel)
                 if use.caller is not None:
                     self._import_captures.record(use.caller, "metadata_inventory_dirs", use.rel)
@@ -6503,7 +6547,7 @@ class _WorkerTracer:
                 self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
                 self.raw_root_str, self.raw_root_lower, self._caller_filename_cache,
             )
-            if caller is None:
+            if caller is None and (rel != "." or not _custom_collection_hook_active(self)):
                 return False
         elif rel in cap.listed_dirs:
             return False
