@@ -630,7 +630,7 @@ impl AggregatedDynamicDeps {
         !self.metadata_inventory_dirs.is_empty()
             && self.verified_pep669_audit
             && self.verified_symbols
-            && self.taint_reasons.is_empty()
+            && (self.taint_reasons.is_empty() || self.verified_reflect_lines)
             // A sibling's malformed ordinary listing could alias a verified directory.
             && self.listed_dirs.iter().all(|dir| dir == "." || canonical_inventory_path(dir))
     }
@@ -657,7 +657,9 @@ impl AggregatedDynamicDeps {
     fn record_listing(&mut self, directory: &str, metadata_only: bool) {
         if !self.listed_dirs.contains(directory) {
             self.listed_dirs.insert(directory.to_owned());
-            if metadata_only {
+            // A previously warned record did not witness this new directory.
+            // Never let a later clean record supply the missing evidence.
+            if metadata_only && self.taint_reasons.is_empty() {
                 self.metadata_inventory_dirs.insert(directory.to_owned());
             }
         } else if !metadata_only {
@@ -1052,12 +1054,21 @@ impl DynamicTraceIndex {
                 insert_str_if_absent(&mut file_agg.taint_reasons, reason);
                 insert_str_if_absent(&mut base_agg.taint_reasons, reason);
             }
+            // Require the warning, its executed symbol and the inventory to
+            // occur on the *same* trace, before merging parameter variants.
+            let reflection_only = !t.metadata_inventory_dirs.is_empty()
+                && reflect_lines_verified
+                && t.taint_reasons.iter().all(|reason| {
+                    reason
+                        .strip_prefix("dynamic:reflect_line:")
+                        .is_some_and(|key| t.executed_symbols.iter().any(|symbol| symbol == key))
+                });
             for deps in [&mut *file_agg, &mut *base_agg] {
-                if !deps.verified_pep669_audit
-                    || !deps.verified_symbols
-                    || !deps.taint_reasons.is_empty()
-                {
+                if !deps.verified_pep669_audit || !deps.verified_symbols {
                     deps.metadata_inventory_dirs.clear();
+                } else if !t.taint_reasons.is_empty() {
+                    deps.metadata_inventory_dirs
+                        .retain(|dir| reflection_only && t.metadata_inventory_dirs.contains(dir));
                 }
                 deps.merge_metadata_root_absence(t.metadata_root_absent);
             }

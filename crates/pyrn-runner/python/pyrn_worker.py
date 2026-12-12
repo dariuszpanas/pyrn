@@ -6984,7 +6984,14 @@ class _WorkerTracer:
         # collection, shared imports and cached fixtures. Never serialize entry names.
         if cap.listed_dirs or cap.metadata_inventory_dirs:
             rec["listed_dirs"] = sorted(cap.listed_dirs | cap.metadata_inventory_dirs)
-            if not taint_reasons and (verified := cap.metadata_inventory_dirs - cap.listed_dirs):
+            # A reflection warning still forces this case to execute. Keep its
+            # independent directory evidence for clean siblings, but only for
+            # observed reflection sites. Any ordinary listing still wins.
+            if (verified := cap.metadata_inventory_dirs - cap.listed_dirs) and all(
+                reason.startswith("dynamic:reflect_line:")
+                and reason.removeprefix("dynamic:reflect_line:") in cap.executed_symbols
+                for reason in taint_reasons
+            ):
                 rec["metadata_inventory_dirs"] = sorted(verified)
         if cap.metadata_root_absent and "." not in cap.listed_dirs:
             rec["metadata_root_absent"] = True
