@@ -678,7 +678,21 @@ A test is marked `tainted_always_run` if **any** of the following apply:
    - the run did **not** abort early via `-x`/`--maxfail` or worker crash on that family and recorded zero session-teardown errors, and
    - neither static `CacheSafety` nor dynamic runtime traces recorded any taint for that `base_nodeid`.
    `CasTestCache::put_passing_batch` enforces `outcome == "passed"` as a second guard at the database layer. Because entries are keyed by static AST `base_nodeid`, both `test_cache` row counts and per-run `tests_cached` metrics count a `@pytest.mark.parametrize` test function as `1` entry / `1` cached hit rather than `N` expanded pytest items (keep this unit difference in mind when comparing `tests_cached` against expanded executed pytest item counts).
-3. **Automatic dynamic trace verification**: Whenever `--cache` executes uncached tests, `pyrn-runner` automatically enables PEP 669 + PEP 578 + `os.environ` tracing, merges the traces into `<project_dir>/dynamic_traces.json`, and **recomputes cache keys** with any newly discovered `env_vars_read` or `read_assets` using the exact same `GraphConfig` before writing to SQLite.
+3. **Automatic dynamic trace verification** uses PEP 669, PEP 578 and `os.environ` tracing when `--cache` executes tests. Pyrn merges the observations into `<project_dir>/dynamic_traces.json` and updates cache keys before writing passing results to SQLite. A change to the recorded fixtures, markers, outcomes or monitoring guarantees can require a new dependency graph. Timing changes alone do not.
+
+### When a parameter disappears
+
+Suppose `test_value[a]` reads `a.txt` and `test_value[b]` reads `b.txt`.
+You remove `b` and rerun the whole file. The local trace now contains only
+`a`. In Unreleased, Verify uses the merged observations to store the result,
+so the next unchanged run can reuse it. Changing `a.txt` still runs the test.
+When only part of a file runs, Pyrn keeps observations for cached siblings.
+
+The source of the traces matters. By default, Verify also considers cases
+known only to the shared cache. While that cache retains `b`, changing
+`b.txt` can still cause a rerun. With `--trace-in` pointing at the updated
+local trace, the dependency on `b.txt` is gone. If you supply a separate
+trace file, refresh it before using it again.
 
 ## Negative skip-list guarantee and zero-worker cache hits
 

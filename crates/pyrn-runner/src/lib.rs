@@ -26,6 +26,8 @@ pub mod protocol;
 pub mod resources;
 pub mod scheduler;
 pub mod supervisor;
+#[cfg(test)]
+mod trace_refresh_tests;
 mod worker_groups;
 
 pub use daemon::{
@@ -1974,6 +1976,7 @@ pub async fn execute_unified_run_with_env(
     // workers never poison CAS.
     let t_cas_store = Instant::now();
     let mut cache_seeded = 0usize;
+    let mut local_trace_export = None;
     let mut post_trace_tainted: Option<usize> = None;
     let mut post_trace_top_reasons: Vec<(String, usize)> = Vec::new();
     let mut probed_py_ver: Option<String> = None;
@@ -2060,17 +2063,12 @@ pub async fn execute_unified_run_with_env(
             }
         }
 
-        // If new traces discovered new `env_vars_read`, `read_assets`, or executed files (or the
-        // effective tier changed graph config away from `run_cfg.tier`), recompute keys using the
-        // EXACT same `base_graph_cfg` (preserving `django_settings_module`!) so lookup and seed
-        // `env_fingerprint`s always match 100%. Skip `DependencyGraph::build` when trace-derived
-        // graph inputs are unchanged and `tiers_share_graph_config(run_cfg.tier, effective_tier)`.
+        // Seed with the same graph inputs that the next lookup will load.
+        // Only the merged snapshot tells us which old variants were retained
+        // and which backend guarantees still hold across the whole file.
         let mut updated_graph_opt: Option<DependencyGraph> = None;
         let mut traces_changed_graph_inputs = false;
         if !report.traces.is_empty() {
-            traces_changed_graph_inputs = trace_graph_inputs_changed(&dynamic_idx, &report);
-            let graph_inputs_changed = !tiers_share_graph_config(run_cfg.tier, effective_tier)
-                || traces_changed_graph_inputs;
             let persisted_py_ver = probed_py_ver
                 .get_or_insert_with(|| {
                     resolve_python_version_for_trace(
@@ -2090,6 +2088,8 @@ pub async fn execute_unified_run_with_env(
             );
             let local_backend =
                 merged_traces_backend(Some(&dynamic_idx), &merged_list, Some(&report));
+            traces_changed_graph_inputs =
+                trace_graph_inputs_changed(&dynamic_idx, &report, merged_list.len(), local_backend);
             // Release the superseded index before serializing the snapshots and
             // constructing replacement aggregates. Large indexes can own millions of strings.
             release_dynamic_trace_index(std::mem::take(&mut dynamic_idx));
@@ -2101,6 +2101,14 @@ pub async fn execute_unified_run_with_env(
                 local_backend,
                 true,
             );
+            let mut seed_trace = DynamicTraceFile {
+                schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
+                python_version: persisted_py_ver,
+                monitoring_backend: local_backend.to_owned(),
+                total_wall_ms: report.wall_ms as f64,
+                file_shared: BTreeMap::new(),
+                tests: merged_list,
+            };
             if shared_trace_path != persisted_trace_path {
                 let existing_shared = read_trace_text(&shared_trace_path)
                     .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok());
@@ -2113,25 +2121,48 @@ pub async fn execute_unified_run_with_env(
                     &shared_trace_path,
                     &shared_merged,
                     report.wall_ms as f64,
-                    &persisted_py_ver,
+                    &seed_trace.python_version,
                     shared_backend,
                     true,
                 );
+                // Default lookup also sees cases known only to the shared cache.
+                // Use the same overlay for seeding without changing either file.
+                // Both merges return sorted, unique node IDs. Matching rosters
+                // need no overlay because local observations win every tie.
+                if loaded_trace_in.is_none()
+                    && !seed_trace
+                        .tests
+                        .iter()
+                        .map(|t| &t.nodeid)
+                        .eq(shared_merged.iter().map(|t| &t.nodeid))
+                {
+                    // The shared fallback belongs to lookup only. In particular,
+                    // its weaker backend must not dilute a local --trace-out.
+                    if opts.trace_out.is_some() {
+                        let mut exported = seed_trace.tests.clone();
+                        if opts.redact_trace_env {
+                            for record in &mut exported {
+                                record.redact_env_reads();
+                            }
+                        }
+                        local_trace_export = Some((exported, local_backend));
+                    }
+                    let local_count = seed_trace.tests.len();
+                    let shared_trace = DynamicTraceFile {
+                        monitoring_backend: shared_backend.to_owned(),
+                        tests: shared_merged,
+                        ..DynamicTraceFile::default()
+                    };
+                    seed_trace = retain_worktree_trace_records(seed_trace, shared_trace)
+                        .expect("local merge contains the executed cases");
+                    traces_changed_graph_inputs |= seed_trace.tests.len() != local_count;
+                }
             }
 
-            // Rebuild `dynamic_idx` from the exact persisted `by_nodeid` snapshot so the
-            // in-memory aggregates used to compute seeded cache keys match what the next run
-            // loads from `dynamic_traces.json` (dropping stale aggregates from overwritten runs).
-            dynamic_idx = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
-                schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
-                python_version: persisted_py_ver,
-                monitoring_backend: local_backend.to_owned(),
-                total_wall_ms: report.wall_ms as f64,
-                file_shared: BTreeMap::new(),
-                tests: merged_list,
-            });
-
-            if graph_inputs_changed {
+            dynamic_idx = DynamicTraceIndex::from_trace_file(seed_trace);
+            if traces_changed_graph_inputs
+                || !tiers_share_graph_config(run_cfg.tier, effective_tier)
+            {
                 let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
                 verified_boot_absence = verify_boot_absence(&project_root, &dynamic_idx);
                 let updated_graph = DependencyGraph::build_with_verified_boot_absence(
@@ -2589,20 +2620,20 @@ pub async fn execute_unified_run_with_env(
     if let Some(ref trace_out) = opts.trace_out
         && inputs_unchanged
     {
-        let export_base = if loaded_trace_in.is_some() {
-            loaded_trace_in.as_ref()
-        } else if opts.cache {
-            Some(&dynamic_idx)
-        } else {
-            None
-        };
-        let merged = merge_traces_for_export(
-            export_base,
-            &report.traces,
-            &project_root,
-            &executed_full_files,
-            opts.redact_trace_env,
-        );
+        let (merged, backend) = local_trace_export.unwrap_or_else(|| {
+            let export_base = loaded_trace_in
+                .as_ref()
+                .or(opts.cache.then_some(&dynamic_idx));
+            let merged = merge_traces_for_export(
+                export_base,
+                &report.traces,
+                &project_root,
+                &executed_full_files,
+                opts.redact_trace_env,
+            );
+            let backend = merged_traces_backend(export_base, &merged, Some(&report));
+            (merged, backend)
+        });
         let py_ver = probed_py_ver.unwrap_or_else(|| {
             resolve_python_version_for_trace(
                 &project_root,
@@ -2610,7 +2641,6 @@ pub async fn execute_unified_run_with_env(
                 runtime_fp_opt.as_ref(),
             )
         });
-        let backend = merged_traces_backend(export_base, &merged, Some(&report));
         write_trace_file(
             trace_out,
             &merged,
@@ -3885,25 +3915,39 @@ fn discover_test_paths_without_reread(
     (paths, spec_custom, unindexed_alias_targets)
 }
 
-fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, report: &RunReport) -> bool {
+fn trace_graph_inputs_changed(
+    existing: &DynamicTraceIndex,
+    report: &RunReport,
+    merged_count: usize,
+    backend: &str,
+) -> bool {
+    // The local merge retains untouched rows verbatim. A removal changes
+    // the count or is paired with a new node ID, checked below. Duplicate
+    // input rows can also collapse during the merge.
+    if existing.by_nodeid.len() != merged_count || existing.trace_count != merged_count {
+        return true;
+    }
+    if !pyrn_core::is_verified_pep669_audit_backend(backend)
+        || !existing.is_all_backend_verified()
+        || existing.is_all_symbols_backend_verified()
+            != pyrn_core::is_verified_symbol_backend(backend)
+        || existing.is_all_reflect_lines_backend_verified()
+            != pyrn_core::is_verified_reflect_lines_backend(backend)
+        || existing.is_all_getattr_ctx_backend_verified()
+            != pyrn_core::is_verified_getattr_ctx_backend(backend)
+        || existing.is_all_cwd_abspath_backend_verified()
+            != pyrn_core::is_verified_cwd_abspath_backend(backend)
+    {
+        return true;
+    }
     for tr in &report.traces {
         let Some(prev) = existing.by_nodeid.get(&tr.nodeid) else {
             return true;
         };
-        let base = base_nodeid(&tr.nodeid);
-        if !existing.has_verified_backend_base_trace(&base)
-            || (report.trace_symbols_verified
-                && !existing.has_verified_symbols_backend_base_trace(&base))
-            || (report.trace_reflect_lines_verified
-                && !existing.has_verified_reflect_lines_backend_base_trace(&base))
-            || (report.trace_getattr_ctx_verified
-                && !existing.has_verified_getattr_ctx_backend_base_trace(&base))
-            || (report.trace_cwd_abspath_verified
-                != existing.has_verified_cwd_abspath_backend_base_trace(&base))
-        {
-            return true;
-        }
         if normalize_rel_path(&prev.file_path) != normalize_rel_path(&tr.file_path)
+            || prev.outcome != tr.outcome
+            || prev.fixtures != tr.fixtures
+            || prev.markers != tr.markers
             || prev.executed_py_files != tr.executed_py_files
             || prev.executed_symbols != tr.executed_symbols
             || prev.verified_reexport_bindings != tr.verified_reexport_bindings

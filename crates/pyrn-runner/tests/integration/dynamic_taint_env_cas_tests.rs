@@ -1265,6 +1265,119 @@ import registry
 }
 
 #[tokio::test]
+async fn removed_trace_variant_seeds_the_next_default_or_explicit_lookup() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "from sys import monitoring"])
+        .output()
+        .expect("check sys.monitoring support")
+        .status
+        .success()
+    {
+        return;
+    }
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+    env.insert("TRACE_CASE_EXPECTED".to_owned(), "ok".to_owned());
+    let source = r#"import os
+import pytest
+
+@pytest.mark.parametrize('name', ['a', 'b'])
+def test_value(name):
+    path = '/'.join(['da' + 'ta', name + '.txt'])
+    with open(path, encoding='utf-8') as stream:
+        assert stream.read() == os.environ['TRACE_CASE_EXPECTED']
+"#;
+    for explicit in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let cache = tmp.path().join("cache");
+        let file = repo.join("test_value.py");
+        write_text(&file, source);
+        write_text(&repo.join("data/a.txt"), "ok");
+        write_text(&repo.join("data/b.txt"), "ok");
+        let layout = CacheLayout::prepare(Some(&cache), SlotRole::Verify, &repo, &python, "")
+            .expect("cache layout");
+        let local = layout.project_dir.join("dynamic_traces.json");
+        let mut opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.clone(),
+                python_exe: python.clone(),
+                workers: Some(1),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                cache_dir: Some(cache),
+                trace_granularity: "symbol".to_owned(),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        let cold = execute_unified_run_with_env(&opts, Some(&env))
+            .await
+            .unwrap();
+        assert_eq!(cold.report.passed, 2);
+        assert_eq!(cold.cache_seeded, 1);
+
+        opts.trace_in = explicit.then(|| local.clone());
+        let exported = tmp.path().join("export.json");
+        opts.trace_out = Some(exported.clone());
+        opts.redact_trace_env = true;
+        let run = || execute_unified_run_with_env(&opts, Some(&env));
+        write_text(&file, &source.replace("['a', 'b']", "['a']"));
+        let edited = run().await.unwrap();
+        assert_eq!(edited.report.passed, 1);
+        assert_eq!(edited.cache_seeded, 1);
+        let snapshot = DynamicTraceIndex::load_json(&local).unwrap();
+        assert_eq!(snapshot.by_nodeid.len(), 1);
+        let export = DynamicTraceIndex::load_json(&exported).unwrap();
+        assert_eq!(export.by_nodeid.len(), 1);
+        assert!(
+            export
+                .by_nodeid
+                .contains_key("test_value.py::test_value[a]")
+        );
+        let remaining = &snapshot.by_nodeid["test_value.py::test_value[a]"];
+        assert!(remaining.env_vars_read.contains("TRACE_CASE_EXPECTED"));
+        let redacted = &export.by_nodeid["test_value.py::test_value[a]"];
+        assert!(redacted.env_vars_read.is_empty());
+        assert!(
+            redacted
+                .taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:redacted_env_v1")
+        );
+        assert!(
+            remaining
+                .read_assets
+                .iter()
+                .any(|path| path == "data/a.txt")
+        );
+        assert!(
+            !remaining
+                .read_assets
+                .iter()
+                .any(|path| path == "data/b.txt")
+        );
+        let warm = run().await.unwrap();
+        assert_eq!(warm.report.tests_cached, 1, "explicit={explicit}");
+
+        // Only the default lookup still includes b through the shared snapshot.
+        write_text(&repo.join("data/b.txt"), "changed");
+        let old_asset = run().await.unwrap();
+        assert_eq!(old_asset.report.tests_cached, usize::from(explicit));
+        assert_eq!(old_asset.report.passed, usize::from(!explicit));
+
+        write_text(&repo.join("data/a.txt"), "changed");
+        let live_asset = run().await.unwrap();
+        assert_eq!(live_asset.report.failed, 1, "explicit={explicit}");
+    }
+}
+
+#[tokio::test]
 async fn compacted_large_trace_reruns_when_a_runtime_dependency_changes() {
     let Some(python) = test_python() else {
         return;

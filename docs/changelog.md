@@ -78,6 +78,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- **Verify cache keys** now account for removed parameter variants when
+  you rerun a whole file. A partial run keeps the observations for cached
+  siblings. The default lookup still includes dependencies from cases
+  known only to the shared cache.
+  [Trace merging](https://github.com/dariuszpanas/pyrn/issues/455)
 - **Verify cache** now tracks checkout directories that external pytest hooks scan
   during startup or collection. A change to a file's size could previously leave a
   cached pass in place when the plugin read the size from a directory entry.
