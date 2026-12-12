@@ -3555,8 +3555,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.pytest-collection-assets.v1");
     // Old traces may omit checkout inputs read while importing pytest dependencies.
     write_lp(&mut h, b"pyrn.pytest-early-assets.v1");
-    // Older rows can predate callback safeguards for boot-time dataclass field reads.
-    write_lp(&mut h, b"pyrn.reflection-callback-guards.v2");
+    // Older signature checks could invoke a custom function dictionary's items method.
+    write_lp(&mut h, b"pyrn.reflection-callback-guards.v3");
     // Older workers may have claimed audit evidence when CPython declined registration.
     write_lp(&mut h, b"pyrn.audit-hook-confirmation.v1");
     // Older rows can miss Python dependencies reached inside additional audit callbacks.

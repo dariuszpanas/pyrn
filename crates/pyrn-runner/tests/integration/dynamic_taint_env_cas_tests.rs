@@ -8970,6 +8970,42 @@ def test_requires_evaluation():
 "#,
     );
     write_text(
+        &repo.join("tests/test_function_dict.py"),
+        r#"import inspect
+import pytest
+from app.annotation_type import Annotation
+
+
+def make_target(kind):
+    calls = []
+
+    class Attributes(dict):
+        def items(self):
+            calls.append("items")
+            return super().items()
+
+    def endpoint() -> int:
+        return 42
+
+    if kind != "hook":
+        endpoint.__dict__ = Attributes()
+    if kind != "custom":
+        endpoint.__signature__ = inspect.Signature(return_annotation=Annotation)
+    return endpoint, calls
+
+
+@pytest.mark.parametrize("kind", ["custom", "hook", "both"])
+def test_namespace(kind):
+    target, calls = make_target(kind)
+    info = inspect.signature(target, eval_str=True)
+    assert calls == []
+    if kind == "custom":
+        assert info.return_annotation is int
+    else:
+        assert info.return_annotation.expected is True
+"#,
+    );
+    write_text(
         &repo.join("tests/test_custom_lookup.py"),
         r#"import inspect
 
@@ -9087,10 +9123,26 @@ def test_custom_timer():
         outcomes["tests/test_annotation.py::test_resolved"],
         TestOutcome::Cached
     );
-    assert_eq!(
-        outcomes["tests/test_string.py::test_requires_evaluation"],
-        TestOutcome::Passed
-    );
+    for nodeid in [
+        "tests/test_string.py::test_requires_evaluation",
+        "tests/test_function_dict.py::test_namespace[custom]",
+        "tests/test_function_dict.py::test_namespace[hook]",
+        "tests/test_function_dict.py::test_namespace[both]",
+    ] {
+        assert_eq!(outcomes[nodeid], TestOutcome::Passed);
+        let symbol = nodeid.split('[').next().unwrap();
+        let reason = format!("dynamic:reflect_line:{symbol}");
+        for report in [&cold.report, &warm.report] {
+            assert!(
+                report
+                    .traces
+                    .iter()
+                    .any(|t| t.nodeid == nodeid && t.taint_reasons.contains(&reason)),
+                "missing signature fallback for {nodeid}: {:?}",
+                report.traces
+            );
+        }
+    }
     let custom_lookups: Vec<_> = warm
         .report
         .traces
@@ -9139,6 +9191,14 @@ def test_custom_timer():
     assert_eq!(
         outcomes["tests/test_annotation.py::test_resolved"],
         TestOutcome::Failed
+    );
+    for kind in ["hook", "both"] {
+        let nodeid = format!("tests/test_function_dict.py::test_namespace[{kind}]");
+        assert_eq!(outcomes[nodeid.as_str()], TestOutcome::Failed);
+    }
+    assert_eq!(
+        outcomes["tests/test_function_dict.py::test_namespace[custom]"],
+        TestOutcome::Passed
     );
     assert_eq!(
         outcomes["tests/test_independent.py::test_independent"],
