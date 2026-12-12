@@ -3932,7 +3932,25 @@ impl DependencyGraph {
                     }
                 }
 
-                for py_dep in &agg.executed_py_files {
+                // A collection hook can enter a module before executed_py_files starts.
+                // Preserve these calls and their imports in the executable closure.
+                let finder_symbols = (!agg.finder_dirs.is_empty()
+                    && agg.verified_pep669_audit
+                    && agg.verified_symbols
+                    && !agg
+                        .taint_reasons
+                        .contains("dynamic:unverified_directory_path")
+                    && py_files
+                        .get(&test_file)
+                        .is_some_and(|p| !p.parse_fallback && !p.uses_dynamic_file_exec))
+                .then(|| agg.inventory_symbol_paths(&agg.finder_dirs))
+                .flatten();
+                for py_dep in agg.executed_py_files.iter().chain(
+                    finder_symbols
+                        .iter()
+                        .flatten()
+                        .filter(|path| !agg.executed_py_files.contains(*path)),
+                ) {
                     let norm_py = normalize_rel_path(py_dep);
                     if !norm_py.is_empty() {
                         file_refs.insert(norm_py.clone());
@@ -3960,7 +3978,13 @@ impl DependencyGraph {
                             _ => SymbolFilter::All,
                         };
                         add_dynamic_edge(&norm_py, EdgeKind::DynamicTracePy, filter);
-                    } else if raw_hashes.contains_key(&norm_py) {
+                    } else if raw_hashes.contains_key(&norm_py)
+                        || finder_symbols
+                            .as_ref()
+                            .is_some_and(|paths| paths.contains(&norm_py))
+                    {
+                        // Keep an unindexed collection symbol in the closure too. Its missing
+                        // digest must prevent reuse even if the directory membership is stable.
                         // Compiled templates (e.g. Jinja2/Mako `.html` code objects whose
                         // `co_filename` resolves to an indexed non-Python asset) appear in
                         // PEP 669 `executed_py_files`; wire them into TIA and CAS closures.
@@ -3981,6 +4005,9 @@ impl DependencyGraph {
                     }
                 }
                 for dir in &agg.listed_dirs {
+                    if finder_symbols.is_some() && agg.finder_dirs.contains(dir) {
+                        continue;
+                    }
                     let norm_dir = normalize_rel_path(dir).trim_matches('/').to_string();
                     if norm_dir.is_empty() {
                         continue;
@@ -4004,6 +4031,24 @@ impl DependencyGraph {
                         .take_while(|p| p.starts_with(prefix.as_str()))
                     {
                         add_dynamic_edge(path, EdgeKind::DynamicTraceAsset, SymbolFilter::All);
+                    }
+                }
+                // FileFinder reads names. Keep the full content and selection edges,
+                // leaving execution evidence from imports, reads and other scans intact.
+                for dir in agg.finder_dirs.iter().filter(|_| finder_symbols.is_some()) {
+                    watched_dirs.insert(dir.clone());
+                    let prefix = format!("{dir}/");
+                    for &path in sorted_paths
+                        .range(prefix.as_str()..)
+                        .take_while(|p| p.starts_with(prefix.as_str()))
+                    {
+                        if path == test_file {
+                            continue;
+                        }
+                        let edge = edges.entry(path.to_owned()).or_default();
+                        edge.kinds.insert(EdgeKind::DynamicTraceAsset);
+                        edge.symbols = SymbolFilter::All;
+                        edge.caller_symbols = None;
                     }
                 }
                 (
@@ -4933,7 +4978,8 @@ impl DependencyGraph {
                         file.clone(),
                         MetadataInventoryDependency {
                             dirs,
-                            symbol_paths: deps.inventory_symbol_paths()?,
+                            symbol_paths: deps
+                                .inventory_symbol_paths(&deps.metadata_inventory_dirs)?,
                         },
                     ))
                 })

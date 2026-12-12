@@ -96,6 +96,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   during startup or collection. A change to a file's size could previously leave a
   cached pass in place when the plugin read the size from a directory entry.
   [Plugin directory reads](https://github.com/dariuszpanas/pyrn/issues/442)
+- **Verify caching on Linux** can reuse a test when a pytest hook imports a package
+  that contains an unused network function. Verify still checks directory entries,
+  indexed files and code executed during collection.
+  [Imports during Django setup](https://github.com/dariuszpanas/pyrn/issues/406)
 - **Heavy-file sharding** keeps a module together by default when it registers a
   module fixture through an alias of `pytest.register_fixture`. Previously, setup
   and teardown could run once per shard.

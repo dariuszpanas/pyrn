@@ -6635,12 +6635,18 @@ async fn metadata_inventory_separates_memoized_lookups_from_content_reads() {
 
 #[cfg(target_os = "linux")]
 fn stock_directory_python() -> Option<String> {
+    stock_collection_python(&["9.1.1"])
+}
+
+#[cfg(target_os = "linux")]
+fn stock_collection_python(versions: &[&str]) -> Option<String> {
     let python = test_python().filter(|python| {
         Command::new(python)
             .args([
                 "-c",
-                "import sys, pytest; assert sys.implementation.name == 'cpython' and sys.version_info[:3] == (3, 12, 15) and pytest.__version__ == '9.1.1'",
+                "import sys, pytest; assert sys.implementation.name == 'cpython' and sys.version_info[:3] == (3, 12, 15) and pytest.__version__ in sys.argv[1:]",
             ])
+            .args(versions)
             .output()
             .expect("check stock directory collection versions")
             .status
@@ -6648,7 +6654,7 @@ fn stock_directory_python() -> Option<String> {
     });
     assert!(
         python.is_some() || std::env::var_os("PYRN_REQUIRE_STOCK_COLLECTION_TESTS").is_none(),
-        "stock collection regression requires CPython 3.12.15 and pytest 9.1.1"
+        "stock collection regression requires CPython 3.12.15 and pytest {versions:?}"
     );
     python
 }
@@ -6931,6 +6937,113 @@ def test_reflect():
     fs::create_dir(repo.join("metadata_root/inventory_control-1.0.dist-info")).unwrap();
     let changed = run().await.expect("change directory membership");
     assert_eq!(changed.report.failed, 4, "{:?}", changed.report.results);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metadata_inventory_collection_hook_finder_keeps_module_and_membership_dependencies() {
+    let Some(python) = stock_collection_python(&["9.1.1", "9.2.0"]) else {
+        return;
+    };
+    for scan in ["", "before", "after", "scandir"] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let lib = temp.path().join("lib");
+        write_text(
+            &repo.join("pytest.ini"),
+            "[pytest]\ntestpaths = tests\naddopts = --no-header\n",
+        );
+        write_text(&repo.join(".gitignore"), "sample_pkg/optional.py\n");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        write_text(&repo.join("sample_pkg/__init__.py"), "");
+        let module = repo.join("sample_pkg/reader.py");
+        write_text(&module, "value = 7\n");
+        write_text(
+            &repo.join("sample_pkg/unused.py"),
+            "import requests\ndef send(): requests.put('unused')\n",
+        );
+        write_text(
+            &lib.join("finder_probe.py"),
+            &format!(
+                r#"import importlib.util
+import os
+
+def pytest_configure(config):
+    path = str(config.rootpath / "sample_pkg")
+    if "{scan}" == "before":
+        os.listdir(path)
+    from sample_pkg import reader
+    if "{scan}" == "after":
+        os.listdir(path)
+    if "{scan}" == "scandir":
+        with os.scandir(path) as entries:
+            list(entries)
+    config.reader = reader.value
+    config.extra = importlib.util.find_spec("sample_pkg.optional") is not None
+"#
+            ),
+        );
+        write_text(
+            &repo.join("tests/test_lookup.py"),
+            "def test_read(pytestconfig):\n    assert pytestconfig.reader == 7 and not pytestconfig.extra\n",
+        );
+        let mut env = clean_env();
+        env.insert(
+            "PYTHONPATH".to_owned(),
+            std::env::join_paths([lib, repo.clone()])
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        env.insert("PYTEST_PLUGINS".to_owned(), "finder_probe".to_owned());
+        env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+        env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+        env.insert("PYTHONHASHSEED".to_owned(), "0".to_owned());
+        env.insert("VIRTUAL_ENV".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
+        let options = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.clone(),
+                python_exe: python.clone(),
+                role: SlotRole::Verify,
+                tier: ConfidenceTier::StrictImpacted,
+                workers: Some(1),
+                cache_dir: Some(temp.path().join("cache")),
+                trace_granularity: "symbol".to_owned(),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        let run = || execute_unified_run_with_env(&options, Some(&env));
+        let cold = run().await.unwrap().report;
+        assert_eq!(cold.passed, 1, "{scan}: {:?}", cold.results);
+        let trace = &cold.traces[0];
+        assert!(trace.listed_dirs.iter().any(|d| d == "sample_pkg"));
+        assert_eq!(
+            trace.finder_dirs.iter().any(|d| d == "sample_pkg"),
+            scan.is_empty(),
+            "{scan}: {trace:?}"
+        );
+        let warm = run().await.unwrap().report;
+        assert_eq!(warm.tests_cached, 1, "{scan}: {:?}", warm.results);
+        write_text(&module, "value = 12\n");
+        let edited = run().await.unwrap().report;
+        assert_eq!(edited.results[0].outcome, TestOutcome::Failed);
+        write_text(&module, "value = 7\n");
+        let restored = run().await.unwrap().report;
+        assert_eq!(restored.exit_code, 0);
+        assert_eq!(run().await.unwrap().report.tests_cached, 1);
+        write_text(&repo.join("sample_pkg/optional.py"), "value = 5\n");
+        let added = run().await.unwrap().report;
+        assert_eq!(added.results[0].outcome, TestOutcome::Failed);
+    }
 }
 
 #[cfg(target_os = "linux")]

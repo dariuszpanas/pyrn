@@ -102,6 +102,14 @@ selected tests execute without result reuse.
     and interrupted scans keep the broader dependency. A scan alone never establishes
     an empty distribution lookup.
 
+    On Linux with CPython 3.12.15 and pytest 9.1.1 or 9.2.0, a plugin can import a
+    package during `pytest_configure`. When symbol tracing verifies that only the standard
+    Python file finder listed a directory, Verify still tracks its entries and the indexed
+    files under it. A network call in an unused function no longer blocks reuse solely
+    because the finder listed its module. Code executed during collection still counts.
+    A separate plugin scan, an interrupted lookup or incomplete evidence keeps the broader
+    checks. [Collection during Django setup](https://github.com/dariuszpanas/pyrn/issues/406)
+
     Suppose two tests in a module both look for a distribution under the same
     directory. One test also evaluates a forward reference. If the worker records
     a reflection warning at that evaluation, the test always runs. The other test

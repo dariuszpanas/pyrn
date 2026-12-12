@@ -332,12 +332,30 @@ impl DirectoryInventories {
         graph: &DependencyGraph,
         traces: &DynamicTraceIndex,
         metadata_root_watch: bool,
+        predict_package_imports: bool,
     ) -> Self {
         let mut paths: BTreeSet<&str> = BTreeSet::new();
         for file in selected_files {
             if let Some(trace) = traces.by_test_file.get(file) {
                 paths.extend(trace.listed_dirs.iter().map(String::as_str));
             }
+        }
+        // Collection can populate an import finder's directory cache before the
+        // first trace. Only predict regular packages in an initial run. A
+        // missing snapshot still prevents seeding for the actual listing.
+        if cfg!(target_os = "linux")
+            && predict_package_imports
+            && selected_files
+                .iter()
+                .any(|f| !traces.by_test_file.contains_key(f))
+        {
+            paths.extend(
+                graph
+                    .py_files
+                    .keys()
+                    .filter_map(|p| p.strip_suffix("/__init__.py"))
+                    .take(512),
+            );
         }
         // Direct static asset references can seed a result on the first run.
         // Once the file has trace evidence, enumerate only what it actually listed.
@@ -559,7 +577,14 @@ mod tests {
         let graph = DependencyGraph::build(&tree, Some(&traces), GraphConfig::default());
         let files = BTreeSet::from([file.to_owned()]);
         let observe = || {
-            DirectoryInventories::observe_before_run(root.path(), &files, &graph, &traces, false)
+            DirectoryInventories::observe_before_run(
+                root.path(),
+                &files,
+                &graph,
+                &traces,
+                false,
+                false,
+            )
         };
         let mut inventories = observe();
         assert!(

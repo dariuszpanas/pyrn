@@ -717,7 +717,7 @@ class _ActiveTestCapture:
 
 class _CollectionCapture:
     __slots__ = (
-        "read_assets", "listed_dirs", "unowned_dirs", "metadata_inventory_dirs",
+        "read_assets", "listed_dirs", "unowned_dirs", "metadata_inventory_dirs", "finder_dirs",
         "metadata_root_absent", "env_vars_read", "taint_reasons",
     )
 
@@ -725,6 +725,7 @@ class _CollectionCapture:
         self.read_assets: set[str] = set()
         self.listed_dirs: set[str] = set()
         self.unowned_dirs: dict[str, int] = {}
+        self.finder_dirs: set[str] = set()
         self.metadata_inventory_dirs: set[str] = set()
         self.metadata_root_absent = False
         self.env_vars_read: set[str] = set()
@@ -1098,6 +1099,18 @@ def _record_audit_dir_path(
             # A plugin can keep DirEntry data in pytestconfig or module state.
             # Its scan matters even if no test also looks up metadata here.
             retained = tracer._retained_collection_cap
+            scan = tracer._stock_directory_monitor
+            if (
+                rel is not None and rel != "." and taint is None and event == "os.listdir"
+                and scan is not None and scan.pending is not None
+            ):
+                # Charge the listing to the whole session before checking it.
+                # A failed or interrupted call leaves the ordinary veto intact.
+                retained.unowned_dirs[rel] = retained.unowned_dirs.get(rel, 0) + 1
+                retained.finder_dirs.add(rel)
+                with contextlib.suppress(Exception):
+                    scan.audit(scan.get_frame(2), col_cap, rel, event, path_arg, retained)
+                return
             if rel is not None:
                 retained.listed_dirs.add(rel)
             if taint is not None:
@@ -1107,7 +1120,7 @@ def _record_audit_dir_path(
             # its own observation, even if another reader used the same path.
             col_cap.unowned_dirs[rel] = col_cap.unowned_dirs.get(rel, 0) + 1
             scan = tracer._stock_directory_monitor
-            if scan is not None and taint is None and event is not None:
+            if scan is not None and scan.scandir is not None and taint is None and event is not None:
                 with contextlib.suppress(Exception):
                     scan.audit(scan.get_frame(2), col_cap, rel, event, path_arg)
 
@@ -3102,8 +3115,8 @@ class _MetadataRootUse:
 class _StockDirectoryMonitor:
     """Discharge only the unowned listing in a completed stock collection call.
 
-    This never creates a metadata dependency. A separate verified metadata
-    lookup and the runner's two inventory snapshots are still required.
+    The import finder inside a custom hook still binds the directory and
+    its contents. Only a distinct verified metadata lookup can omit contents.
     """
 
     def __init__(self, tracer, get_frame, native, matches, quiet, checkpoint, instance_dict, member):
@@ -3138,18 +3151,27 @@ class _StockDirectoryMonitor:
         self.find = self.finder.find_spec.__code__
         self.get_spec = self.path_finder._get_spec.__code__
         self.find_spec = self.path_finder.find_spec.__code__
-        self.scandir = self.scan_fn.__code__
-        self.collect = self.directory.collect.__code__
+        self.scandir = None
         # These fingerprints cover the bytecode, nested code and the call and
         # return offsets below. Never use filenames or qualnames as evidence.
+        if (
+            not matches(self.fill, "71c0e2704c5a0ecda2df101beb5e89cb5ecc19c00503affbb6701d922cc3adca")
+            or not matches(self.find, "c3231fbe996452a1da4e64ba5ea017d62b51efd6383384f69ea4ad89b31446fb")
+            or not matches(self.get_spec, "2d49fd1e671ce3c2f8638c834039ae8d4d09cd26ee7190d3327db904000a604e")
+            or not matches(self.find_spec, "176c84c81f821ff6c15924840a8ecc9dfd94b961fbb885d47355327f47dcf37c")
+        ):
+            raise ValueError("unverified import machinery")
+        if sys.modules["pytest"].__version__ == "9.2.0":
+            # Only the frozen importer is reviewed here. Do not retire
+            # unowned metadata vetoes or assume anything about pytest scans.
+            tracer._arm_metadata_root_code(self.fill, sys.monitoring.events.CALL | sys.monitoring.events.PY_RETURN)
+            return
+        self.scandir = self.scan_fn.__code__
+        self.collect = self.directory.collect.__code__
         if (
             sys.modules["pytest"].__version__ != "9.1.1"
             or type(self.scan) is not BuiltinFunctionType or self.scan.__self__ is not native
             or self.scan.__name__ != "scandir"
-            or not matches(self.fill, "71c0e2704c5a0ecda2df101beb5e89cb5ecc19c00503affbb6701d922cc3adca")
-            or not matches(self.find, "c3231fbe996452a1da4e64ba5ea017d62b51efd6383384f69ea4ad89b31446fb")
-            or not matches(self.get_spec, "2d49fd1e671ce3c2f8638c834039ae8d4d09cd26ee7190d3327db904000a604e")
-            or not matches(self.find_spec, "176c84c81f821ff6c15924840a8ecc9dfd94b961fbb885d47355327f47dcf37c")
             or not matches(self.scandir, "2deadf0916545dfe93db399708f0814c2645b9330f2f4d1f6030c743d54b5227")
             or not matches(self.collect, "05e4e480eceff55f6c8b287f1dbf494f57da3c6c557cf08efb534a7682466345")
             or not matches(self.sort_key.__code__, "57ca5572954444bb70309a35a50c2c8102dfbc5d2758f96d4f07d495ad117238")
@@ -3251,23 +3273,23 @@ class _StockDirectoryMonitor:
             return
         unchanged = self.checkpoint()
         if unchanged is not None:
-            self.pending = (frame, cap, path, event, unchanged, None)
+            self.pending = (frame, cap, path, event, unchanged, None, None)
 
-    def audit(self, frame, cap, rel, event, path):
+    def audit(self, frame, cap, rel, event, path, retained=None):
         if self.pending is None:
             return
-        child, owner, expected, kind, unchanged, seen = self.pending
+        child, owner, expected, kind, unchanged, seen, _ = self.pending
         if (
             frame is child and cap is owner and seen is None and event == kind
             and frame.f_lasti == (104 if event == "os.listdir" else 40)
             and path == self.root + rel and (expected is None or path == expected)
         ):
-            self.pending = (frame, cap, path, event, unchanged, rel)
+            self.pending = (frame, cap, path, event, unchanged, rel, retained)
         else:
             self.pending = None
 
     def finish(self, pending, frame, offset, result, cap):
-        child, owner, path, event, unchanged, rel = pending
+        child, owner, path, event, unchanged, rel, retained = pending
         if frame is not child or cap is not owner or rel is None or not self.stock_caller(frame, path):
             return
         if event == "os.listdir":
@@ -3281,6 +3303,8 @@ class _StockDirectoryMonitor:
                 return
             entries, kind = result, self.entry
         if type(entries) is list and entries and all(type(e) is kind for e in entries) and unchanged():
+            if retained is not None:
+                cap = retained
             if cap.unowned_dirs[rel] == 1:
                 del cap.unowned_dirs[rel]
             else:
@@ -7294,12 +7318,20 @@ class _WorkerTracer:
             rec["boot_absent_assets"] = sorted(cap.boot_absent_assets)
         # Ordinary observations always dominate, including those inherited from
         # collection, shared imports and cached fixtures. Never serialize entry names.
-        if cap.listed_dirs or cap.metadata_inventory_dirs:
-            rec["listed_dirs"] = sorted(cap.listed_dirs | cap.metadata_inventory_dirs)
+        retained = self._retained_collection_cap
+        if cap.listed_dirs or cap.metadata_inventory_dirs or retained.finder_dirs:
+            rec["listed_dirs"] = sorted(cap.listed_dirs | cap.metadata_inventory_dirs | retained.finder_dirs)
+            if retained.finder_dirs:
+                verified_imports = retained.finder_dirs - cap.listed_dirs - cap.metadata_inventory_dirs
+                for collection in (self._boot_collect_cap, retained, self._unit_collect_cap):
+                    if collection is not None:
+                        verified_imports.difference_update(collection.unowned_dirs)
+                if verified_imports:
+                    rec["finder_dirs"] = sorted(verified_imports)
             # A reflection warning still forces this case to execute. Keep its
             # independent directory evidence for clean siblings, but only for
             # observed reflection sites. Any ordinary listing still wins.
-            if (verified := cap.metadata_inventory_dirs - cap.listed_dirs) and all(
+            if (verified := cap.metadata_inventory_dirs - cap.listed_dirs - retained.finder_dirs) and all(
                 reason.startswith("dynamic:reflect_line:")
                 and reason.removeprefix("dynamic:reflect_line:") in cap.executed_symbols
                 for reason in taint_reasons
@@ -14504,6 +14536,7 @@ def main() -> int:
                     and (
                         capture.listed_dirs
                         or capture.metadata_inventory_dirs
+                        or capture.finder_dirs
                         or capture.metadata_root_absent
                         or _UNVERIFIED_DIRECTORY_PATH_TAINT in capture.taint_reasons
                     )

@@ -15,6 +15,102 @@ use pyrn_core::{
 };
 
 #[test]
+fn finder_listing_tracks_contents_without_executing_unrelated_functions() {
+    const FILE: &str = "tests/test_lookup.py";
+    const PATH: &str = "pkg/other.py";
+    let mut tree = InMemoryTree::default();
+    // An ordinary scan widens the named import to all exports. The finder
+    // listing alone must not make send() part of the executable dependency.
+    tree.insert(
+        FILE,
+        b"from pkg.other import safe\ndef test_lookup(): assert safe() == 7\n".to_vec(),
+    );
+    tree.insert("pkg/__init__.py", Vec::new());
+    tree.insert(
+        PATH,
+        b"import requests\ndef safe(): return 7\ndef send(): requests.put('url')\n".to_vec(),
+    );
+    let mut changed = tree.clone();
+    changed.insert(
+        PATH,
+        b"import requests\ndef safe(): return 7\ndef send(): requests.put('new')\n".to_vec(),
+    );
+    let trace = DynamicTestTrace {
+        nodeid: format!("{FILE}::test_lookup"),
+        file_path: FILE.to_owned(),
+        outcome: "passed".to_owned(),
+        listed_dirs: vec!["pkg".to_owned()],
+        finder_dirs: vec!["pkg".to_owned()],
+        executed_py_files: vec![FILE.to_owned()],
+        executed_symbols: vec![format!("{FILE}::test_lookup"), format!("{PATH}::safe")],
+        ..DynamicTestTrace::default()
+    };
+    let keys = |tree: &InMemoryTree, observations: &[DynamicTestTrace], backend: &str| {
+        let index = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            observations,
+            0.0,
+            "3.12.15".to_owned(),
+            backend.to_owned(),
+        ));
+        let graph = DependencyGraph::build(tree, Some(&index), GraphConfig::default());
+        assert!(
+            graph.forward_deps[FILE][PATH]
+                .kinds
+                .contains(&EdgeKind::DynamicTraceAsset)
+        );
+        assert!(!graph.py_files[FILE].uses_dynamic_file_exec);
+        assert!(graph.dir_watchers["pkg"].contains(FILE));
+        graph
+            .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .find(|r| r.file_path == FILE)
+            .unwrap()
+    };
+    let backend = "sys.monitoring+audit+environ+symbols+reflect_lines";
+    let before = keys(&tree, std::slice::from_ref(&trace), backend);
+    assert!(!before.safety.is_tainted(), "{before:?}");
+    let after = keys(&changed, std::slice::from_ref(&trace), backend);
+    assert_ne!(before.cache_key, after.cache_key);
+    let mut malformed = trace.clone();
+    malformed.finder_dirs = vec!["pkg/.".to_owned()];
+    assert!(keys(&tree, &[malformed], backend).safety.is_tainted());
+    let mut overlap = trace.clone();
+    overlap.metadata_inventory_dirs = overlap.finder_dirs.clone();
+    assert!(keys(&tree, &[overlap], backend).safety.is_tainted());
+    let mut ignored = trace.clone();
+    ignored
+        .executed_symbols
+        .push("pkg/ignored.py::<module>".to_owned());
+    assert!(keys(&tree, &[ignored], backend).safety.is_tainted());
+    let mut ordinary = trace.clone();
+    ordinary.finder_dirs.clear();
+    ordinary.nodeid.push_str("[ordinary]");
+    for pair in [[ordinary.clone(), trace.clone()], [trace.clone(), ordinary]] {
+        assert!(keys(&tree, &pair, backend).safety.is_tainted());
+    }
+    for symbols in [
+        vec![],
+        vec!["pkg/other.py".to_owned()],
+        vec!["pkg/./other.py::send".to_owned()],
+    ] {
+        let mut incomplete = trace.clone();
+        incomplete.executed_symbols = symbols;
+        assert!(keys(&tree, &[incomplete], backend).safety.is_tainted());
+    }
+    let mut read = trace.clone();
+    read.read_assets.push(PATH.to_owned());
+    assert!(keys(&tree, &[read], backend).safety.is_tainted());
+    let mut executed = trace.clone();
+    executed.executed_symbols.push(format!("{PATH}::send"));
+    assert!(keys(&tree, &[executed], backend).safety.is_tainted());
+    assert!(
+        keys(&tree, &[trace], "sys.monitoring+audit+environ")
+            .safety
+            .is_tainted()
+    );
+}
+
+#[test]
 fn case_asset_ownership_preserves_only_verified_independent_siblings() {
     const FILE: &str = "tests/test_config.py";
     const CONF: &str = "tests/conftest.py";
@@ -1249,6 +1345,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             boot_absent_assets: Vec::new(),
             listed_dirs: Vec::new(),
             metadata_inventory_dirs: Vec::new(),
+            finder_dirs: Vec::new(),
             metadata_root_absent: false,
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),

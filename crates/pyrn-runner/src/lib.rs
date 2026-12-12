@@ -1117,6 +1117,13 @@ pub async fn execute_unified_run_with_env(
             &graph,
             &dynamic_idx,
             metadata_root_watch.is_some(),
+            run_cfg.role == SlotRole::Verify
+                && (graph.is_django_project
+                    || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some()
+                    || graph.py_files.iter().any(|(path, p)| {
+                        path.ends_with("conftest.py")
+                            && p.hook_symbols.iter().any(|h| h == "pytest_configure")
+                    })),
         )
     } else {
         // A persistent worker can already hold state derived from an earlier directory listing.
@@ -3958,6 +3965,7 @@ fn trace_graph_inputs_changed(
             || prev.boot_absent_assets != tr.boot_absent_assets
             || prev.listed_dirs != tr.listed_dirs
             || prev.metadata_inventory_dirs != tr.metadata_inventory_dirs
+            || prev.finder_dirs != tr.finder_dirs
             || prev.metadata_root_absent != tr.metadata_root_absent
             || prev.env_vars_read != tr.env_vars_read
             || prev.taint_reasons != tr.taint_reasons
@@ -5178,8 +5186,9 @@ fn merge_traces_union_non_destructive(
             prev.taint_reasons = sorted_vec_union(&prev.taint_reasons, &tr.taint_reasons);
         }
         // A union of observations from independent checkouts cannot establish
-        // that all directory consumers qualify for a metadata-only receipt.
+        // that all directory consumers qualify for the same narrowed receipt.
         prev.metadata_inventory_dirs.clear();
+        prev.finder_dirs.clear();
         if std::mem::take(&mut prev.metadata_root_absent) {
             prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &[".".to_owned()]);
         }
@@ -6912,6 +6921,7 @@ mod cas_config_tests {
             read_assets: vec!["data/a.json".to_owned()],
             boot_absent_assets: vec!["data/old.conf".to_owned()],
             listed_dirs: vec!["data".to_owned()],
+            finder_dirs: Vec::new(),
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_A".to_owned()]),
@@ -6966,6 +6976,7 @@ mod cas_config_tests {
             read_assets: vec!["data/b.json".to_owned(), "data/a.json".to_owned()],
             boot_absent_assets: vec!["data/new.conf".to_owned()],
             listed_dirs: vec!["data".to_owned(), "data/sub".to_owned()],
+            finder_dirs: vec!["data/sub".to_owned()],
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_B".to_owned(), "ENV_A".to_owned()]),
@@ -7029,6 +7040,7 @@ mod cas_config_tests {
         );
         assert_eq!(mix.listed_dirs, vec!["data", "data/sub"]);
         assert!(mix.metadata_inventory_dirs.is_empty());
+        assert!(mix.finder_dirs.is_empty());
         assert_eq!(
             mix.env_vars_read,
             BTreeSet::from(["ENV_A".to_owned(), "ENV_B".to_owned()])
