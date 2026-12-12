@@ -32,6 +32,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - **Windows uv self-update** keeps the installed executable in place when `uv` is missing
   from PATH and reports the saved executable path if a rollback fails.
   [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)
+- **Test impact analysis** includes readers of runtime-selected paths when planning a
+  data file edit. The plan explains how to narrow broad selections with a symbol trace.
+  [Dynamic path readers](https://github.com/dariuszpanas/pyrn/issues/419)
 
 - **Verify audit capture** confirms that Python delivers audit events to the worker.
   A refused registration keeps that worker's results out of the cache and starts a

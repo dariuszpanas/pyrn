@@ -113,6 +113,31 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 | `smart_fixture_scoped` (default under `strict`) | Top-level imports (`conftest_top_import`) and `pytest_plugins` (`conftest_plugin`, including annotated assignments and sibling helpers) apply to all subtree tests. Fixture providers (proven `@pytest.fixture`, `@pytest_asyncio.fixture`, and `@pytest_trio.fixture` decorators, including module/member import aliases) are indexed across all parsed Python files and scoped per test file by walking ancestor `conftest.py` files plus transitive `pytest_plugins` and static/`conftest.py` re-export imports (honoring `@pytest.mark.usefixtures` and aliased `from pytest import mark; @mark.*`, renamed fixtures, submodule re-exports, dynamically traced `fixtures`/`markers`, and fixed-point transitive fixture expansion alongside DB-conditional `autouse=True` seeding). Non-literal `autouse=...` expressions, `*args`, and `**kwargs` in `@pytest.fixture(...)` fail closed (`autouse = true`). Local imports inside non-autouse fixtures apply only to tests requesting that fixture (`fixture_dep`). Local imports inside DB-conditional autouse fixtures (detected by a proven negative/absence `django_db`/`transactional_db` guard on `request` with a pure early `return` and zero preceding imports or side effects, or listed in `pure_autouse_guards`) and pure attribute-reset cache clearers (`try: import mod; mod._x = None except ...: pass`) do not fan out globally. |
 | `strict_all_imports` (forced under `transitive` and `full`) | Every import anywhere in `conftest.py`—including local imports inside fixtures—fans out to every test in its subtree. |
 
+### When a shared import selects most of the suite
+
+A package `conftest.py` may import an application that registers routes or CLI commands.
+If a handler reads a path supplied at runtime, the static plan may include every test that
+can reach the handler. Check `impact.dynamic_import_sources` in `pyrn plan --json` and the
+`dynamic_asset_exec_suspect` reasons to see which modules account for the selection.
+
+Run all tests on the baseline using Python 3.12 or later. Keep the trace outside the
+checkout. After editing a file, supply that trace to the plan.
+
+```sh
+pyrn run --trace-granularity symbol --trace-out ../baseline.json
+pyrn plan --base HEAD --tier strict --trace-in ../baseline.json
+```
+
+A passing, fully traced test file can use observed reads to narrow the selection. An edit
+to a file the application reads during startup can still affect the whole suite. Incomplete
+coverage, unobserved child processes and other runtime side effects can also keep the
+plan broad. Refresh the baseline when inputs such as environment variables or the set of
+installed plugins change.
+
+`pyrn plan` needs an explicit trace. For repeated runs, `pyrn run --cache` loads saved
+traces automatically. Exempting a whole package skips speculative checks for future
+modules under that package too. Prefer tracing when the package contains real readers.
+
 ## Django semantic rules
 
 Django wires models, migrations, admin registrations, URLconfs, templates, settings, and management commands through app registries rather than direct Python imports. When Django usage is detected in the repository (via `django`/`pytest_django`/`rest_framework` imports, `@pytest.mark.django_db` or `pytest-django` fixtures, `manage.py`, or `DJANGO_SETTINGS_MODULE`, accelerated by a parallel ASCII byte pre-filter on `base_tree`), `pyrn-core` wires category consumers through `O(T + M)` internal virtual hub nodes (`__pyrn_django_hub__:*`) rather than materializing `O(T * M)` pairwise edges—preserving exact zero-hop `direct_dep:` / `transitive_dep:` reasons and hub-free `transitive_deps` / `pyrn.test-key.v3` closures without repository-specific configuration (while skipping Helm chart templates such as `Chart.yaml` siblings or `charts/.../templates/*.yaml`/`*.tpl`):
