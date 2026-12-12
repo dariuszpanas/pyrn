@@ -7158,6 +7158,9 @@ struct FixtureCacheKey {
     track_local_helpers: bool,
     compute_mutating_helpers: bool,
     track_conftest_registration: bool,
+    // A discovery invocation has one configuration. A package conftest may also be
+    // inspected as an imported helper, where the declaration does not apply.
+    apply_non_fixture_imports: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -7454,6 +7457,8 @@ impl SharedDiscoveryCache {
 
 struct FixtureScanCtx<'a> {
     shared: Option<&'a SharedDiscoveryCache>,
+    /// Supplied only for direct package conftest scans. Never applies to recursive imports.
+    non_fixture_imports: &'a [String],
     recorder: Option<&'a mut PluginProbeRecorder>,
     now_ns: i128,
     /// `true` when scanning `conftest.py` files or active plugins where cross-module
@@ -7461,6 +7466,12 @@ struct FixtureScanCtx<'a> {
     /// `false` during per-test-file `resolve_test_file_direct_fixture_imports`, which only reads
     /// fixture `defs`, dynamic scope flags, and `unresolved_imported_names` (#215).
     track_conftest_registration: bool,
+}
+
+impl FixtureScanCtx<'_> {
+    fn applies_non_fixture_imports(&self, depth: usize) -> bool {
+        depth == 0 && !self.non_fixture_imports.is_empty()
+    }
 }
 
 fn canonicalize_with_cache(path: &Path, cache: Option<&SharedDiscoveryCache>) -> PathBuf {
@@ -8052,6 +8063,10 @@ fn is_benign_pytest_attr(attr_path: &str) -> bool {
                 | "UsageError"
                 | "Config"
         )
+}
+
+fn is_pytest_plugin_binding(name: &str) -> bool {
+    name.starts_with("pytest_") || matches!(name, "__getattr__" | "__dir__")
 }
 
 fn is_known_external_non_fixture_module(mod_name: &str) -> bool {
@@ -17566,7 +17581,17 @@ fn scan_module_level_fixture_bindings(
                                     summary.known_non_fixture_symbols.insert(alias);
                                 } else {
                                     saw_unresolved_symbol = true;
-                                    summary.unresolved_package_names.insert(alias.clone());
+                                    // Only waive the possible package-autouse binding. Keep the
+                                    // unresolved alias for module lifetimes and hook analysis.
+                                    let declared = ctx.applies_non_fixture_imports(depth)
+                                        && !site_plugin_mode
+                                        && dots == 0
+                                        && !is_pytest_plugin_binding(&orig)
+                                        && !is_pytest_plugin_binding(&alias)
+                                        && ctx.non_fixture_imports.contains(&child_mod);
+                                    if !declared {
+                                        summary.unresolved_package_names.insert(alias.clone());
+                                    }
                                     summary.unresolved_imported_names.insert(alias);
                                 }
                             }
@@ -19059,6 +19084,7 @@ fn parse_module_fixtures_recursive_inner(
         track_local_helpers,
         compute_mutating_helpers,
         track_conftest_registration: ctx.track_conftest_registration,
+        apply_non_fixture_imports: ctx.applies_non_fixture_imports(depth),
     };
     // `FixtureCacheKey` already separates `compute_mutating_helpers = false` (`depth == 0`) from
     // `true` (`depth > 0`), and `reusable_for_local` / `SharedDiscoveryCache::lookup_fixture`
@@ -19743,6 +19769,7 @@ fn resolve_test_file_direct_fixture_imports(
     let mut memo = LocalFixtureMemo::new();
     let mut ctx = FixtureScanCtx {
         shared: shared_cache,
+        non_fixture_imports: &[],
         recorder: None,
         now_ns: 0,
         track_conftest_registration: false,
@@ -21531,6 +21558,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
                     let mut plug_memo = LocalFixtureMemo::new();
                     let mut ctx = FixtureScanCtx {
                         shared: None,
+                        non_fixture_imports: &[],
                         recorder: Some(&mut rec),
                         now_ns,
                         track_conftest_registration: true,
@@ -21576,6 +21604,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
             } else {
                 let mut ctx = FixtureScanCtx {
                     shared: shared_plugin_cache.as_ref(),
+                    non_fixture_imports: &[],
                     recorder: None,
                     now_ns: 0,
                     track_conftest_registration: true,
@@ -23874,14 +23903,7 @@ fn is_pure_conftest_or_helper_recursive(
                     );
                     let is_external_stdlib_or_safe = resolved_targets.is_none() && dots == 0;
                     for (orig, alias) in &pairs {
-                        if orig.starts_with("pytest_")
-                            || alias.starts_with("pytest_")
-                            || matches!(orig.as_str(), "pytest_plugins" | "__getattr__" | "__dir__")
-                            || matches!(
-                                alias.as_str(),
-                                "pytest_plugins" | "__getattr__" | "__dir__"
-                            )
-                        {
+                        if is_pytest_plugin_binding(orig) || is_pytest_plugin_binding(alias) {
                             return false;
                         }
                         env.clear_symbol_provenance(alias);
@@ -24220,6 +24242,7 @@ fn resolve_effective_conftest_module_scope<'a>(
     root_canon: &Path,
     file_dir: &Path,
     pythonpath: &[String],
+    non_fixture_imports: &[String],
     root_plugin_summary: &ConftestFixtureSummary,
     asyncio_stateful_loop_scope: bool,
     shared_cache: Option<&SharedDiscoveryCache>,
@@ -24270,6 +24293,11 @@ fn resolve_effective_conftest_module_scope<'a>(
                     let mut active_stack = HashSet::new();
                     let mut ctx = FixtureScanCtx {
                         shared: shared_cache,
+                        non_fixture_imports: if pkg_dir_rel.is_some() {
+                            non_fixture_imports
+                        } else {
+                            &[]
+                        },
                         recorder: None,
                         now_ns: 0,
                         track_conftest_registration: true,
@@ -25319,6 +25347,7 @@ fn discover_test_files_inner(
             &root_canon,
             parent_dir,
             &search_pythonpath,
+            &cfg.non_fixture_imports,
             &cli_plugin_summary,
             effective.asyncio_stateful_loop_scope,
             shared_discovery_cache.as_ref(),

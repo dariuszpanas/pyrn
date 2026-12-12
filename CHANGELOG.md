@@ -13,6 +13,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - **Verify cache outputs** can preserve independent results when the bytes of a declared
   Git-ignored text output change. The setting is opt-in and applies to cold Verify result caching.
   [Generated asset investigation](https://github.com/dariuszpanas/pyrn/issues/344)
+- [`[runner].non_fixture_imports`](https://github.com/dariuszpanas/pyrn/issues/413) lets
+  independent files run on separate workers when a package `conftest.py` imports an external
+  name you have verified is not a fixture.
 
 ### Changed
 
