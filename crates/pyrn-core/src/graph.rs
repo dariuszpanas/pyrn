@@ -4682,7 +4682,7 @@ impl DependencyGraph {
                         && file_reaches_bare_os_escape[idx]
                         && file_reaches_escaped_dyn_reflect[idx]
                         && let Some(p) = py_files.get_mut(&node_names[idx])
-                        && !p.uses_unresolvable_asset_io
+                        && !p.has_checkout_sensitive_asset_io()
                     {
                         p.uses_unresolvable_asset_io = true;
                         p.uses_unresolvable_content_asset_io = true;

@@ -342,6 +342,7 @@ fn issue_419_computed_pathlib_read_selects_its_caller_until_audited() {
     let parsed = &graph.py_files["demo.py"];
     assert!(parsed.symbol_audited_asset_io.contains("show"));
     assert!(!parsed.module_audited_asset_io);
+    assert!(!parsed.has_checkout_sensitive_asset_io());
     for path in ["docs/guide.md", "docs/unrelated.md"] {
         assert_eq!(
             impacted_files(&graph, &[changed(path)], strict),
@@ -433,6 +434,10 @@ fn issue_419_pathlib_read_receivers_modes_and_alias_scope() {
     let scoped = parse(
         "pass\np = P('docs/guide.md')\ndef dynamic(name):\n    p = P(name)\n    return p.read_text()\ndef literal(): return p.read_text()",
     );
+    for other in ["P(name).exists()", "import glob\n    glob.glob(name)"] {
+        let mixed = parse(&format!("P(name).read_bytes()\n    {other}"));
+        assert!(mixed.has_checkout_sensitive_asset_io(), "{other}");
+    }
     assert!(scoped.symbol_audited_asset_io.contains("dynamic"));
     assert!(!scoped.symbol_audited_asset_io.contains("literal"));
     assert!(
