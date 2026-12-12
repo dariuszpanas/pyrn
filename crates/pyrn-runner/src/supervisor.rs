@@ -657,6 +657,31 @@ impl LiveWorker {
         let guard = self.stderr_buf.lock().await;
         tail_utf8_slice(&guard, 2048).to_owned()
     }
+
+    async fn crash_diagnostic(&mut self, transport: String) -> String {
+        // Windows can deliver a reset just before the process handle signals.
+        // Only report a status observed before supervisor-initiated termination.
+        #[cfg(windows)]
+        let transport = {
+            let observation =
+                match tokio::time::timeout(Duration::from_millis(250), self.child.wait()).await {
+                    Ok(Ok(status)) => match status.code() {
+                        Some(code) => format!("worker exited before cleanup (exit code {code})"),
+                        None => format!("worker exited before cleanup ({status})"),
+                    },
+                    Ok(Err(_)) => "worker exit status unavailable".to_owned(),
+                    Err(_) => "no worker exit observed before cleanup".to_owned(),
+                };
+            format!("{transport}\nworker pid {}: {observation}", self.pid)
+        };
+        let tail = self.recent_stderr().await;
+        let tail = tail.trim();
+        if tail.is_empty() {
+            transport
+        } else {
+            format!("{transport}\n{tail}")
+        }
+    }
 }
 
 impl Drop for LiveWorker {
@@ -1509,7 +1534,8 @@ async fn accept_matching_worker(
 pub async fn kill_process_tree(pid: u32, child: &mut Child) {
     #[cfg(windows)]
     {
-        if pid != 0 {
+        // A Windows process ID may be reused once the child has been reaped.
+        if pid != 0 && child.id().is_some() {
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .stdin(Stdio::null())
@@ -4261,25 +4287,20 @@ async fn run_worker_loop(
                     _ => {}
                 },
                 Ok(Ok(None)) => {
-                    let stderr_tail = worker.recent_stderr().await;
-                    let msg = if stderr_tail.trim().is_empty() {
-                        format!("worker {} terminated unexpectedly (EOF)", worker.worker_id)
-                    } else {
-                        format!(
-                            "worker {} crashed unexpectedly:\n{}",
-                            worker.worker_id,
-                            stderr_tail.trim()
-                        )
-                    };
+                    let msg = worker
+                        .crash_diagnostic(format!(
+                            "worker {} terminated unexpectedly (EOF)",
+                            worker.worker_id
+                        ))
+                        .await;
                     fault_kind = Some(("crashed", msg));
                     break;
                 }
                 Ok(Err(err)) => {
-                    let stderr_tail = worker.recent_stderr().await;
-                    fault_kind = Some((
-                        "crashed",
-                        format!("worker protocol error: {err}\n{stderr_tail}"),
-                    ));
+                    let msg = worker
+                        .crash_diagnostic(format!("worker protocol error: {err}"))
+                        .await;
+                    fault_kind = Some(("crashed", msg));
                     break;
                 }
                 Err(_) => {
