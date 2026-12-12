@@ -309,6 +309,177 @@ def pytest_unconfigure():
 }
 
 #[tokio::test]
+async fn anyio_shutdown_before_inline_snapshot_completion() {
+    let required = std::env::var_os("PYRN_REQUIRE_ANYIO_SHUTDOWN_TESTS").is_some();
+    let python = test_python().filter(|python| {
+        Command::new(python)
+            .args([
+                "-c",
+                r#"import sys
+from importlib.metadata import version
+assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12)
+assert version("pytest") == "9.1.1" and version("pluggy") == "1.6.0"
+assert version("inline-snapshot") == "0.37.0" and version("rich") == "14.3.2"
+assert version("anyio") == "4.16.0"
+"#,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    assert!(
+        !required || python.is_some(),
+        "AnyIO shutdown requires CPython 3.12, pytest 9.1.1, pluggy 1.6.0, inline-snapshot 0.37.0, Rich 14.3.2 and AnyIO 4.16.0"
+    );
+    let Some(python) = python else { return };
+    let temp = tempfile::tempdir().expect("test directory");
+    let setup = r#"import asyncio
+import sys
+import time
+from collections import deque
+from anyio._backends._asyncio import WorkerThread
+
+async def parked_worker():
+    worker = WorkerThread(asyncio.current_task(), set(), deque())
+    worker.daemon = True
+    worker.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with worker.queue.mutex:
+            if worker.queue.not_empty._waiters:
+                return worker
+        await asyncio.sleep(0.001)
+    raise AssertionError("AnyIO worker never entered Queue.get")
+"#;
+
+    // The first session scan runs after collection, before the test body. Notify
+    // the real worker at the next scan. Only the test waits for a slow scheduler,
+    // and only once the production handoff has actually yielded.
+    let stop_at_check = r#"
+def test_shutdown():
+    from inline_snapshot._core._snapshot_session import SnapshotSession
+    original = SnapshotSession.show_report
+    def replacement(self, *args, **kwargs):
+        return original(self, *args, **kwargs)
+
+    worker = asyncio.run(parked_worker())
+    interval = sys.getswitchinterval()
+    def observe(frame, event, arg):
+        if frame.f_code.co_name == "_record_session_finalization_requirement":
+            if event == "call":
+                sys.setswitchinterval(1.0)
+                worker.stop()
+            elif event == "return":
+                sys.setprofile(None)
+                sys.setswitchinterval(interval)
+        elif event == "c_return" and arg is time.sleep and worker.stopping:
+            sys.setprofile(None)
+            sys.setswitchinterval(interval)
+            worker.join(5)
+            assert not worker.is_alive()
+            if CHANGE_REPORT:
+                SnapshotSession.show_report = replacement
+    sys.setprofile(observe)
+"#;
+
+    let repo = temp.path().join("repo");
+    fixture(
+        &repo,
+        "",
+        "from dependency import VALUE\n\ndef test_dependency():\n    assert VALUE == 1\n",
+    );
+    let dependency = repo.join("dependency.py");
+    fs::write(&dependency, "VALUE = 1\n").unwrap();
+    fs::write(
+        repo.join("tests/test_independent.py"),
+        "def test_independent():\n    assert 6 * 7 == 42\n",
+    )
+    .unwrap();
+    let worker_test = repo.join("tests/test_worker.py");
+    let mut opts = options(&repo, &temp.path().join("cache"), &python, false);
+    opts.run.trace_granularity = "symbol".to_owned();
+    opts.run.env_overrides.extend([
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+        (
+            "PYTEST_PLUGINS".to_owned(),
+            "inline_snapshot.pytest_plugin".to_owned(),
+        ),
+        (
+            "PYTEST_ADDOPTS".to_owned(),
+            pyrn_runner::ENV_REMOVE_SENTINEL.to_owned(),
+        ),
+        ("GITHUB_ACTIONS".to_owned(), "true".to_owned()),
+    ]);
+    opts.run.extra_pytest_args = vec!["--inline-snapshot=disable".to_owned()];
+    fs::write(
+        &worker_test,
+        format!("{setup}\nCHANGE_REPORT = False\n{stop_at_check}"),
+    )
+    .unwrap();
+    let cold = execute_unified_run(&opts).await.expect("stop notified");
+    assert_eq!(cold.report.passed, 3, "{cold:?}");
+    assert_eq!(cold.report.session_finalization_required, Some(false));
+    let warm = execute_unified_run(&opts).await.expect("warm run");
+    for case in ["test_dependency", "test_independent"] {
+        assert!(
+            warm.report.results.iter().any(|r| {
+                r.nodeid.ends_with(case) && r.outcome == pyrn_core::TestOutcome::Cached
+            }),
+            "{warm:?}"
+        );
+    }
+    fs::write(&dependency, "VALUE = 2\n").unwrap();
+    let edited = execute_unified_run(&opts).await.expect("edited dependency");
+    assert!(
+        edited.report.results.iter().any(|r| {
+            r.nodeid.ends_with("::test_dependency") && r.outcome == pyrn_core::TestOutcome::Failed
+        }),
+        "{edited:?}"
+    );
+    assert!(
+        edited.report.results.iter().any(|r| {
+            r.nodeid.ends_with("::test_independent") && r.outcome == pyrn_core::TestOutcome::Cached
+        }),
+        "{edited:?}"
+    );
+
+    // Both a changed hook after the yield and a live AnyIO worker still
+    // require the complete session, including the independent cases.
+    fs::write(&dependency, "VALUE = 1\n").unwrap();
+    let persistent = r#"
+def test_persistent():
+    import atexit
+    worker = asyncio.run(parked_worker())
+    atexit.register(worker.stop)
+"#;
+    for (label, source) in [
+        (
+            "changed-report",
+            format!("{setup}\nCHANGE_REPORT = True\n{stop_at_check}"),
+        ),
+        ("persistent", format!("{setup}\n{persistent}")),
+    ] {
+        fs::write(&worker_test, source).unwrap();
+        opts.run.cache_dir = Some(temp.path().join(label));
+        let active = execute_unified_run(&opts)
+            .await
+            .expect("completion control");
+        assert_eq!(active.report.passed, 3, "{label}: {active:?}");
+        assert_eq!(
+            active.report.session_finalization_required,
+            Some(true),
+            "{label}"
+        );
+        assert_eq!(
+            (active.cache_seeded, active.report.tests_cached),
+            (0, 0),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn stock_tmp_path_teardown_allows_cache_hits_until_a_dependency_changes() {
     disabled_logfire_cache_round_trip(true).await;
 }

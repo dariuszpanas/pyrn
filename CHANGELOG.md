@@ -26,6 +26,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- **Verify caching** gives a stopping AnyIO worker a chance to exit before checking
+  session hooks with explicitly disabled inline-snapshot.
+  [FastAPI warm reuse](https://github.com/dariuszpanas/pyrn/issues/407)
 - **Strict cache keys** can retain a verified test result after a sibling test's data file
   changes. Shared fixture inputs, collection reads and directory consumers stay protected.
   [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)

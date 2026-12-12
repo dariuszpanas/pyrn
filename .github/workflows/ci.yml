@@ -248,6 +248,22 @@ jobs:
           PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
             cargo test -p pyrn-runner --test integration metadata_inventory_separates --locked -- --nocapture
 
+      - name: Verify disabled inline-snapshot with AnyIO workers
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
+        run: |
+          uv venv .inline-snapshot-venv --python 3.12.15
+          uv pip install --python .inline-snapshot-venv 'pytest==9.1.1' 'pluggy==1.6.0' \
+            'inline-snapshot==0.37.0' 'rich==14.3.2' 'anyio==4.16.0'
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            PYRN_TEST_PYTHON="$(pwd -W)/.inline-snapshot-venv/Scripts/python.exe"
+          else
+            PYRN_TEST_PYTHON="$(pwd)/.inline-snapshot-venv/bin/python"
+          fi
+          export PYRN_TEST_PYTHON
+          PYRN_REQUIRE_ANYIO_SHUTDOWN_TESTS=1 cargo test -p pyrn-runner --test integration --locked -- \
+            anyio_shutdown_before_inline_snapshot_completion explicitly_disabled_inline_snapshot
+
       - name: Verify root fixtures on pytest 9.1
         if: runner.os == 'Windows'
         shell: bash

@@ -9890,11 +9890,12 @@ def _inline_snapshot_completion_guard() -> Any:
     from _pytest.config.argparsing import Parser
 
     thread_count, thread_identity, current_frames = _thread._count, _thread.get_ident, sys._current_frames
+    sleep = time.sleep
     if not all(
         type(fn) is BuiltinFunctionType and fn.__self__ is owner and fn.__name__ == name
         for fn, owner, name in (
             (thread_count, _thread, "_count"), (thread_identity, _thread, "get_ident"),
-            (current_frames, sys, "_current_frames"),
+            (current_frames, sys, "_current_frames"), (sleep, time, "sleep"),
         )
     ):
         return None
@@ -10017,6 +10018,41 @@ def _inline_snapshot_completion_guard() -> Any:
         frames = current_frames()
         frames.pop(thread_identity(), None)
         return len(frames) == count and all(thread_parked(frame) for frame in frames.values())
+
+    def anyio_waiter() -> bool:
+        # A scheduling hint only. Do not inspect the queue or any frame locals,
+        # or keep a reference to the thread's frames while it exits.
+        if not thread_count() or _UNVERIFIED_AUDIT_CALLBACK or type(sys.modules) is not dict:
+            return False
+        if any(type(key) is not str for key in sys.modules):
+            return False
+
+        def method(module: str, owner: str, name: str) -> CodeType | None:
+            cls = namespace(module).get(owner)
+            fn = vars(cls).get(name) if type(cls) is type else None
+            return fn.__code__ if type(fn) is FunctionType else None
+
+        run = method("anyio._backends._asyncio", "WorkerThread", "run")
+        if run is None:
+            return False
+        get = method("queue", "Queue", "get")
+        wait = method("threading", "Condition", "wait")
+        frames = current_frames()
+        frames.pop(thread_identity(), None)
+        for top in frames.values():
+            caller = top.f_back
+            if (
+                top.f_code is wait and caller is not None and caller.f_code is get
+                and caller.f_back is not None and caller.f_back.f_code is run
+            ):
+                return True
+        return False
+
+    def yield_for_shutdown() -> None:
+        # Loop teardown may have notified an AnyIO worker that has yet to
+        # consume its stop signal. A live waiter still fails other_threads_idle.
+        if anyio_waiter():
+            sleep(0.001)
 
     def stock_input_capture(config: Any) -> bool:
         manager = getattr_static(config, "pluginmanager")
@@ -10142,7 +10178,7 @@ def _inline_snapshot_completion_guard() -> Any:
             and stock_input_capture(config)
         )
 
-    return check
+    return check, yield_for_shutdown
 
 
 def _stock_tmp_path_teardown_guard() -> Any:
@@ -13066,7 +13102,7 @@ def main() -> int:
                 inline_snapshot_guard_initialized = True
             if (
                 inline_snapshot_guard is None
-                or not inline_snapshot_guard(impl, py_config, trusted_getoption)
+                or not inline_snapshot_guard[0](impl, py_config, trusted_getoption)
                 or not _stock_session_finalizers_only()
             ):
                 return False
@@ -13074,6 +13110,10 @@ def main() -> int:
             finalize_without_results = True
             return True
 
+        # Never keep hook, plugin, or thread evidence across this handoff.
+        if inline_snapshot_guard is not None:
+            with contextlib.suppress(Exception):
+                inline_snapshot_guard[1]()
         trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
         needs_results = _requires_session_finalization(
             py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower,
@@ -14088,6 +14128,10 @@ def main() -> int:
 
             db_delta_ms = round(max(0.0, float(db_stats["db_setup_ms"]) - db_before_ms), 3)
             hits_delta = max(0, int(db_stats["db_template_hits"]) - hits_before)
+            dynamic_before_completion = inline_snapshot_guard is not None and _has_dynamic_plugin_registered()
+            _record_session_finalization_requirement()
+            # A finishing thread can register a callback or plugin during the
+            # handoff. Report the resulting state, including earlier registrations.
             done_payload: dict[str, Any] = {
                 "event": "unit_done",
                 "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
@@ -14100,9 +14144,8 @@ def main() -> int:
                 done_payload["trace_backend"] = tracer.backend
                 if tracer.collected_shared_reflection:
                     done_payload["collected_shared_reflection"] = True
-            if _has_dynamic_plugin_registered():
+            if dynamic_before_completion or _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
-            _record_session_finalization_requirement()
             chan.send(done_payload)
     finally:
         tracer.uninstall()
