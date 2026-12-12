@@ -79,6 +79,84 @@ fn collection_reflection_limits_stealing_to_first_32_units() {
 }
 
 #[test]
+fn collection_reflection_limits_the_last_few_jobs_to_one_bypass() {
+    let mut q = queue(1, false);
+    assert_eq!(pop(&mut q, 0).paths, [PRODUCER]);
+    let mut other = q.hermetic.back().unwrap().clone();
+    other.unit_id = "another".to_owned();
+    other.paths = vec!["tests/test_another.py".to_owned()];
+    q.hermetic.push_back(other);
+    assert_eq!(pop(&mut q, 0).paths, [FULL]);
+    assert_eq!(pop(&mut q, 0).paths, [FIRST]);
+    assert_eq!(pop(&mut q, 0).paths, ["tests/test_another.py"]);
+}
+
+#[test]
+fn collection_reflection_bounds_repeated_steals_across_windows() {
+    for dominant in [false, true] {
+        let mut q = queue(1, false);
+        assert_eq!(pop(&mut q, 0).paths, [PRODUCER]);
+        let mut other = q.hermetic.back().unwrap().clone();
+        for i in 1..64 {
+            other.unit_id = format!("other_{i}");
+            other.paths = vec![format!("tests/test_other_{i}.py")];
+            q.hermetic.push_back(other.clone());
+        }
+        if dominant {
+            q.hermetic.front_mut().unwrap().estimated_ms = 100_000.0;
+        }
+        for _ in 0..if dominant { 1 } else { 16 } {
+            assert_ne!(pop(&mut q, 0).paths, [FIRST]);
+        }
+        assert_eq!(pop(&mut q, 0).paths, [FIRST]);
+    }
+}
+
+#[test]
+fn collection_reflection_steal_preserves_conftest_scopes() {
+    let dir = PathBuf::from("/repo/tests");
+    for loaded in [false, true] {
+        let mut q = queue(1, false);
+        assert_eq!(pop(&mut q, 0).paths, [PRODUCER]);
+        q.has_non_isolated_conftests = true;
+        for path in [FIRST, FULL] {
+            let nested = !loaded && path == FULL;
+            let parent_dir = if nested {
+                dir.join("nested")
+            } else {
+                dir.clone()
+            };
+            q.file_conftest_scopes.insert(
+                path.to_owned(),
+                FileConftestScope {
+                    non_isolated_conftests: if loaded || nested {
+                        BTreeSet::from([parent_dir.clone()])
+                    } else {
+                        BTreeSet::new()
+                    },
+                    parent_dir,
+                },
+            );
+        }
+        // Even with another clean worker, the fallback should neither enter
+        // a narrower scope nor reorder work within an already loaded scope.
+        q.active_worker_slots
+            .insert(1, (ResourceLane::Hermetic, BTreeSet::new(), false));
+        let scopes = if loaded {
+            BTreeSet::from([dir.clone()])
+        } else {
+            BTreeSet::new()
+        };
+        let PopDecision::Run(unit) =
+            q.pop_for_worker(0, ResourceLane::Hermetic, &HashSet::new(), &scopes, false)
+        else {
+            panic!("expected compatible work");
+        };
+        assert_eq!(unit.paths, [FIRST]);
+    }
+}
+
+#[test]
 fn collection_reflection_preserves_partial_priority_retries_and_affinity() {
     assert_eq!(pop(&mut queue(1, true), 0).paths, [FIRST]);
     let mut q = queue(1, false);

@@ -520,14 +520,17 @@ pub fn worker_compatible_with_paths(
 struct ReflectionPlacement {
     producer_units: HashSet<String>,
     producer_slots: usize,
+    workers: usize,
+    partial_bypasses: HashMap<String, usize>,
 }
 
 impl ReflectionPlacement {
     fn preferred_position(
-        &self,
+        &mut self,
         slot: usize,
         queue: &VecDeque<WorkUnit>,
         compatible: impl Fn(&WorkUnit) -> bool,
+        can_steal: impl Fn(&WorkUnit) -> bool,
     ) -> Option<usize> {
         let first = queue.front()?;
         if first.lane != ResourceLane::Hermetic || first.retry_attempt > 0 {
@@ -536,24 +539,40 @@ impl ReflectionPlacement {
         // Keep the LPT order within each class. A bounded lookahead allows
         // stealing without parking workers or scanning the entire queue.
         let prefers_producer = slot < self.producer_slots;
+        let window = queue.iter().take(32);
+        if let Some(pos) = window.clone().position(|unit| {
+            self.producer_units.contains(&unit.unit_id) == prefers_producer && compatible(unit)
+        }) {
+            return Some(pos);
+        }
+        if !prefers_producer {
+            return None;
+        }
+
         // A partially cached file still executes its remaining cases. Evidence
         // inherited there can change the file's shared key on the next run.
-        // When stealing from ordinary workers, first try an unfiltered unit.
-        let mut steal = None;
-        for (pos, unit) in queue.iter().take(32).enumerate() {
-            if self.producer_units.contains(&unit.unit_id) == prefers_producer {
-                if compatible(unit) {
-                    return Some(pos);
-                }
-            } else if prefers_producer
-                && steal.is_none()
-                && unit.exclude_nodeids.is_none()
-                && compatible(unit)
-            {
-                steal = Some(pos);
-            }
+        // Allow up to one worker's share of the visible jobs to go first.
+        // Charge the partial across successive windows, even if several
+        // producers are stealing. Stop sooner if it dominates the tail.
+        let mut eligible = window.clone().enumerate().filter(|(_, u)| compatible(u));
+        let (pos, next) = eligible.next()?;
+        if next.exclude_nodeids.is_none() {
+            return Some(pos);
         }
-        steal
+        let (steal, _) = eligible.find(|(_, u)| u.exclude_nodeids.is_none() && can_steal(u))?;
+        let skipped = self
+            .partial_bypasses
+            .entry(next.unit_id.clone())
+            .or_default();
+        if *skipped > 0
+            && (*skipped >= window.len() / self.workers
+                || next.estimated_ms * self.workers as f64
+                    > window.map(|u| u.estimated_ms).sum::<f64>())
+        {
+            return Some(pos);
+        }
+        *skipped += 1;
+        Some(steal)
     }
 }
 
@@ -1277,6 +1296,8 @@ impl AffinityWorkQueue {
         self.reflection_placement = Some(ReflectionPlacement {
             producer_units,
             producer_slots,
+            workers,
+            partial_bypasses: HashMap::new(),
         });
     }
 
@@ -1610,7 +1631,7 @@ impl AffinityWorkQueue {
                         })
                 };
 
-            let find_compatible_pos =
+            let mut find_compatible_pos =
                 |dq: &VecDeque<WorkUnit>, avoid_stranding: bool| -> Option<usize> {
                     let is_ok = |u: &WorkUnit| -> bool {
                         if !worker_compatible_with_paths(
@@ -1641,8 +1662,13 @@ impl AffinityWorkQueue {
                             return Some(pos);
                         }
                     }
-                    if let Some(placement) = &self.reflection_placement
-                        && let Some(pos) = placement.preferred_position(slot_index, dq, is_ok)
+                    // Don't adopt a narrower conftest scope to bypass a partial
+                    // file. The worker may be needed for that file on its next pop.
+                    if let Some(placement) = &mut self.reflection_placement
+                        && let Some(pos) =
+                            placement.preferred_position(slot_index, dq, is_ok, |u| {
+                                is_clean_general && unit_req_conftests(u).is_empty()
+                            })
                     {
                         return Some(pos);
                     }
@@ -1754,7 +1780,7 @@ impl AffinityWorkQueue {
         warm_files: &HashSet<String>,
         slot_index: Option<usize>,
     ) -> Option<WorkUnit> {
-        let pop_sticky = |dq: &mut VecDeque<WorkUnit>| -> Option<WorkUnit> {
+        let mut pop_sticky = |dq: &mut VecDeque<WorkUnit>| -> Option<WorkUnit> {
             if dq.front().is_some_and(|u| u.priority) {
                 return dq.pop_front();
             }
@@ -1768,8 +1794,8 @@ impl AffinityWorkQueue {
                     return dq.remove(pos);
                 }
             }
-            if let (Some(slot), Some(placement)) = (slot_index, &self.reflection_placement)
-                && let Some(pos) = placement.preferred_position(slot, dq, |_| true)
+            if let (Some(slot), Some(placement)) = (slot_index, &mut self.reflection_placement)
+                && let Some(pos) = placement.preferred_position(slot, dq, |_| true, |_| true)
             {
                 return dq.remove(pos);
             }
