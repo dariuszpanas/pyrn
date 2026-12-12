@@ -731,7 +731,7 @@ class _CollectionCapture:
     def __init__(self) -> None:
         self.read_assets: set[str] = set()
         self.listed_dirs: set[str] = set()
-        self.unowned_dirs: set[str] = set()
+        self.unowned_dirs: dict[str, int] = {}
         self.metadata_inventory_dirs: set[str] = set()
         self.metadata_root_absent = False
         self.env_vars_read: set[str] = set()
@@ -1015,6 +1015,7 @@ def _record_audit_dir_path(
     cap: _TestCapture | None,
     col_cap: _CollectionCapture | None,
     path_arg: str,
+    event: str | None = None,
 ) -> None:
     # A proof must refer to the path that the OS enumerates. The shared trace
     # normalizer folds backslashes and parent traversal, and JSON trace strings
@@ -1080,9 +1081,13 @@ def _record_audit_dir_path(
                 col_cap.taint_reasons.add(taint)
                 tracer.record_import_taint(caller_rel, taint)
         elif rel is not None and rel != "." and tracer._metadata_root_guard is not None:
-            # Don't attribute framework collection to an arbitrary module, but
-            # it cannot corroborate a metadata-only observation of the same path.
-            col_cap.unowned_dirs.add(rel)
+            # Count every veto immediately. Only a verified return may retire
+            # its own observation, even if another reader used the same path.
+            col_cap.unowned_dirs[rel] = col_cap.unowned_dirs.get(rel, 0) + 1
+            scan = tracer._stock_directory_monitor
+            if scan is not None and taint is None and event is not None:
+                with contextlib.suppress(Exception):
+                    scan.audit(scan.get_frame(2), col_cap, rel, event, path_arg)
 
 
 def _glob_wildcard_dir_probe(target_path: str) -> str:
@@ -1550,7 +1555,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 ):
                     listing.audited = True
                     return
-        _record_audit_dir_path(tracer, cap, col_cap, dir_str)
+        _record_audit_dir_path(tracer, cap, col_cap, dir_str, event if type(path_arg) is str else None)
     elif event == "sqlite3.connect":
         db_target, force_external = _resolve_sqlite_connect_target(args[0] if args else None)
         if force_external:
@@ -3058,7 +3063,195 @@ class _MetadataRootUse:
         self.search: Any = None
 
 
-def _metadata_root_guard() -> Any:
+class _StockDirectoryMonitor:
+    """Discharge only the unowned listing in a completed stock collection call.
+
+    This never creates a metadata dependency. A separate verified metadata
+    lookup and the runner's two inventory snapshots are still required.
+    """
+
+    def __init__(self, tracer, get_frame, native, matches, quiet, checkpoint, instance_dict, member):
+        import builtins
+        import pathlib
+        import pluggy
+
+        self.pending = None
+        self.get_frame = get_frame
+        self.checkpoint = checkpoint
+        self.instance_dict = instance_dict
+        self.member = member
+        self.root = tracer.root_str
+        self.quiet = quiet
+        self.tools = (tracer.tool_id, tracer.repo_tool_id)
+        self.builtins = vars(builtins)
+        self.native = native
+        self.listdir, self.scan, self.entry = native.listdir, native.scandir, native.DirEntry
+        self.posix_path = pathlib.PosixPath
+        self.fspath = self.posix_path.__fspath__
+        self.path_str = self.posix_path.__str__
+        self.cache = sys.path_importer_cache
+        self.external = vars(sys.modules["_frozen_importlib_external"])
+        self.finder = self.external["FileFinder"]
+        self.path_finder = self.external["PathFinder"]
+        self.main = vars(sys.modules["_pytest.main"])
+        self.pathlib = vars(sys.modules["_pytest.pathlib"])
+        self.directory = self.main["Dir"]
+        self.scan_fn = self.pathlib["scandir"]
+        self.sort_key, = self.scan_fn.__defaults__
+        self.fill = self.finder._fill_cache.__code__
+        self.find = self.finder.find_spec.__code__
+        self.get_spec = self.path_finder._get_spec.__code__
+        self.find_spec = self.path_finder.find_spec.__code__
+        self.scandir = self.scan_fn.__code__
+        self.collect = self.directory.collect.__code__
+        # These fingerprints cover the bytecode, nested code and the call and
+        # return offsets below. Never use filenames or qualnames as evidence.
+        if (
+            sys.modules["pytest"].__version__ != "9.1.1"
+            or type(self.scan) is not BuiltinFunctionType or self.scan.__self__ is not native
+            or self.scan.__name__ != "scandir"
+            or not matches(self.fill, "71c0e2704c5a0ecda2df101beb5e89cb5ecc19c00503affbb6701d922cc3adca")
+            or not matches(self.find, "c3231fbe996452a1da4e64ba5ea017d62b51efd6383384f69ea4ad89b31446fb")
+            or not matches(self.get_spec, "2d49fd1e671ce3c2f8638c834039ae8d4d09cd26ee7190d3327db904000a604e")
+            or not matches(self.find_spec, "176c84c81f821ff6c15924840a8ecc9dfd94b961fbb885d47355327f47dcf37c")
+            or not matches(self.scandir, "2deadf0916545dfe93db399708f0814c2645b9330f2f4d1f6030c743d54b5227")
+            or not matches(self.collect, "05e4e480eceff55f6c8b287f1dbf494f57da3c6c557cf08efb534a7682466345")
+            or not matches(self.sort_key.__code__, "57ca5572954444bb70309a35a50c2c8102dfbc5d2758f96d4f07d495ad117238")
+        ):
+            raise ValueError("unverified directory collector")
+        self.sort_code = self.sort_key.__code__
+        # Capture known hooks before _prepareconfig loads conftests or plugins.
+        self.config = sys.modules["_pytest.config"].Config
+        self.manager = sys.modules["_pytest.config"].PytestPluginManager
+        self.relay, self.caller, self.impl = pluggy.HookRelay, pluggy.HookCaller, pluggy.HookImpl
+        self.hooks = {}
+        for name, owners in (
+            ("pytest_ignore_collect", (sys.modules["_pytest.main"], _WorkerPlugin)),
+            ("pytest_collect_directory", (sys.modules["_pytest.main"], sys.modules["_pytest.python"])),
+            ("pytest_collect_file", (sys.modules["_pytest.python"], sys.modules["_pytest.doctest"])),
+            ("pytest_pycollect_makemodule", (sys.modules["_pytest.python"],)),
+            ("pytest_make_collect_report", (
+                sys.modules["_pytest.runner"], sys.modules["_pytest.capture"].CaptureManager,
+                sys.modules["_pytest.fixtures"].FixtureManager,
+            )),
+        ):
+            functions = [vars(owner)[name] for owner in owners]
+            self.hooks[name] = [(fn, fn.__code__) for fn in functions]
+        for code in (self.fill, self.scandir):
+            tracer._arm_metadata_root_code(code, sys.monitoring.events.CALL | sys.monitoring.events.PY_RETURN)
+
+    def stock_hooks(self, config):
+        if type(config) is not self.config:
+            return False
+        manager = vars(config)["pluginmanager"]
+        if type(manager) is not self.manager:
+            return False
+        relay = vars(manager)["hook"]
+        if type(relay) is not self.relay:
+            return False
+        for name, allowed in self.hooks.items():
+            caller = vars(relay)[name]
+            if type(caller) is not self.caller or type(caller._hookimpls) is not list:
+                return False
+            for impl in caller._hookimpls:
+                if type(impl) is not self.impl:
+                    return False
+                fn = impl.function
+                if type(fn) is MethodType:
+                    fn = fn.__func__
+                if not any(fn is expected and fn.__code__ is code for expected, code in allowed):
+                    return False
+        return True
+
+    def stock_caller(self, frame, path):
+        parent = frame.f_back
+        if not self.quiet(*self.tools) or frame.f_builtins is not self.builtins or parent.f_builtins is not self.builtins:
+            return False
+        if frame.f_code is self.fill:
+            finder = frame.f_locals["self"]
+            attrs = self.instance_dict(finder, self.finder)
+            if attrs is None or type(attrs.get("path")) is not str or attrs["path"] != path:
+                return False
+            return (
+                sys.path_importer_cache is self.cache and self.cache.get(path) is finder
+                and self.member(self.finder, "path") is None and "_fill_cache" not in attrs
+                and self.member(self.finder, "_fill_cache").__code__ is self.fill
+                and self.member(self.finder, "find_spec").__code__ is self.find
+                and self.external["_os"] is self.native and self.native.listdir is self.listdir
+                and frame.f_globals is self.external and parent.f_locals["self"] is finder
+                and parent.f_code is self.find and parent.f_lasti == 212 and parent.f_globals is self.external
+                and parent.f_back.f_code is self.get_spec and parent.f_back.f_lasti == 122
+                and parent.f_back.f_back.f_code is self.find_spec and parent.f_back.f_back.f_lasti == 72
+            )
+        return (
+            frame.f_globals is self.pathlib and parent.f_globals is self.main
+            and parent.f_code is self.collect and parent.f_lasti == 92
+            and type(parent.f_locals["self"]) is self.directory
+            and self.member(self.directory, "collect").__code__ is self.collect
+            and self.main["scandir"] is self.pathlib["scandir"] is self.scan_fn
+            and self.scan_fn.__code__ is self.scandir and self.pathlib["os"] is os
+            and os.scandir is self.native.scandir is self.scan
+            and self.member(self.posix_path, "__fspath__") is self.fspath
+            and self.member(self.posix_path, "__str__") is self.path_str
+            and frame.f_locals["sort_key"] is self.sort_key and self.sort_key.__code__ is self.sort_code
+            and self.stock_hooks(parent.f_locals["config"])
+        )
+
+    def begin(self, frame, offset, callee, arg, cap):
+        if frame.f_code is self.fill and offset == 104 and callee is self.listdir and type(arg) is str:
+            if not arg.startswith(self.root):
+                return
+            path, event = arg, "os.listdir"
+        elif frame.f_code is self.scandir and offset == 40 and callee is self.scan and type(arg) is self.posix_path:
+            # Use the string from the native audit event. Do not invoke the
+            # path protocol a second time from a monitoring callback.
+            if arg is not frame.f_locals["path"]:
+                return
+            path, event = None, "os.scandir"
+        else:
+            # Includes the helper's _ignore_error call after entry.is_file failed.
+            return
+        if not self.stock_caller(frame, path):
+            return
+        unchanged = self.checkpoint()
+        if unchanged is not None:
+            self.pending = (frame, cap, path, event, unchanged, None)
+
+    def audit(self, frame, cap, rel, event, path):
+        if self.pending is None:
+            return
+        child, owner, expected, kind, unchanged, seen = self.pending
+        if (
+            frame is child and cap is owner and seen is None and event == kind
+            and frame.f_lasti == (104 if event == "os.listdir" else 40)
+            and path == self.root + rel and (expected is None or path == expected)
+        ):
+            self.pending = (frame, cap, path, event, unchanged, rel)
+        else:
+            self.pending = None
+
+    def finish(self, pending, frame, offset, result, cap):
+        child, owner, path, event, unchanged, rel = pending
+        if frame is not child or cap is not owner or rel is None or not self.stock_caller(frame, path):
+            return
+        if event == "os.listdir":
+            # FileFinder catches missing and unreadable directories as [].
+            if offset not in (526, 528) or result is not None:
+                return
+            entries, kind = frame.f_locals["contents"], str
+        else:
+            # Only the normal sorted return, never the missing-directory branch.
+            if offset != 194 or result is not frame.f_locals["entries"]:
+                return
+            entries, kind = result, self.entry
+        if type(entries) is list and entries and all(type(e) is kind for e in entries) and unchanged():
+            if cap.unowned_dirs[rel] == 1:
+                del cap.unowned_dirs[rel]
+            else:
+                cap.unowned_dirs[rel] -= 1
+
+
+def _metadata_root_guard(tracer: _WorkerTracer) -> Any:
     """Verify stock empty metadata lookup provenance on CPython 3.12.15."""
     if sys.implementation.name != "cpython" or sys.version_info[:3] != (3, 12, 15):
         return None
@@ -3483,6 +3676,11 @@ def _metadata_root_guard() -> Any:
             return False
         return values is not None and set(values) == {"infos", "eggs"} and frozen_tables(values, info_class, infos, eggs)
 
+    if sys.platform == "linux" and tracer.capture_symbols:
+        with suppress(Exception):
+            tracer._stock_directory_monitor = _StockDirectoryMonitor(
+                tracer, get_frame, native_os, matches_code, quiet, checkpoint, instance_dict, member,
+            )
     return get_frame, listdir, reviewed_child, start, memo_parent, memo_search, checkpoint, native_chain
 
 
@@ -5011,6 +5209,7 @@ class _WorkerTracer:
         self._pending_loaded_module_path: tuple[int, str, str] | None = None
         self._metadata_monitor: _MetadataLookupMonitor | None = None
         self._metadata_root_guard: Any = None
+        self._stock_directory_monitor: _StockDirectoryMonitor | None = None
         self._metadata_root_boot_watch = metadata_root_watch
         self._metadata_root_codes: dict[int, tuple[CodeType, int]] = {}
         self._metadata_root_listing: _MetadataRootListing | None = None
@@ -5776,7 +5975,7 @@ class _WorkerTracer:
                         mon.register_callback(self.tool_id, monitor.call_event, self._on_metadata_lookup_call)
                         self._metadata_monitor = monitor
                         if self.repo_tool_id is not None and (self._metadata_root_boot_watch or self.capture_symbols):
-                            self._metadata_root_guard = _metadata_root_guard()
+                            self._metadata_root_guard = _metadata_root_guard(self)
                 mon.set_events(self.tool_id, mon.events.PY_START)
         _install_audit_hook()
         self.backend = self._format_backend()
@@ -5907,6 +6106,7 @@ class _WorkerTracer:
         self._signature_return_armed = False
         self._pending_signature = None
         self._metadata_monitor = None
+        self._stock_directory_monitor = None
         self._metadata_root_guard = None
         self._metadata_root_codes.clear()
         self._metadata_lookup_codes.clear()
@@ -6182,6 +6382,14 @@ class _WorkerTracer:
 
     def _on_metadata_lookup_call(self, code: CodeType, offset: int, callee: Any, path: Any) -> None:
         global _PENDING_FORK_AUDIT_CALL
+        scan = self._stock_directory_monitor
+        if scan is not None and (code is scan.fill or code is scan.scandir):
+            if offset in (40, 104, 260):
+                scan.pending = None
+                if _ACTIVE_TRACER is self and self.active is None and self.collect_cap is not None:
+                    with contextlib.suppress(Exception):
+                        scan.begin(scan.get_frame(1), offset, callee, path, self.collect_cap)
+            return
         if code.co_qualname in ("_register_fork_hooks", "_add_audit_hook"):
             _PENDING_FORK_AUDIT_CALL = None
             with contextlib.suppress(Exception):
@@ -6221,6 +6429,8 @@ class _WorkerTracer:
             _record_audit_taint(self, cap, col_cap, "dynamic:unverified_metadata_lookup")
 
     def _finish_metadata_root_use(self, absent: bool = False) -> None:
+        if self._stock_directory_monitor is not None:
+            self._stock_directory_monitor.pending = None
         use = self._metadata_root_use
         self._metadata_root_use = None
         if use is not None:
@@ -6413,6 +6623,13 @@ class _WorkerTracer:
         self._endpoint_context_codes[id(code)] = (code, previous, memo_return, id(frame.f_globals))
 
     def _on_py_return(self, code: CodeType, offset: int, value: Any) -> None:
+        scan = self._stock_directory_monitor
+        if scan is not None and (code is scan.fill or code is scan.scandir):
+            pending, scan.pending = scan.pending, None
+            if pending is not None and _ACTIVE_TRACER is self and self.active is None:
+                with contextlib.suppress(Exception):
+                    scan.finish(pending, scan.get_frame(1), offset, value, self.collect_cap)
+            return
         if (
             (self._metadata_root_listing is not None or self._metadata_root_use is not None)
             and id(code) in self._metadata_root_codes
@@ -6602,7 +6819,7 @@ class _WorkerTracer:
         if cap.metadata_inventory_dirs:
             for col in collections:
                 if col is not None:
-                    cap.listed_dirs.update(cap.metadata_inventory_dirs & col.unowned_dirs)
+                    cap.listed_dirs.update(cap.metadata_inventory_dirs & col.unowned_dirs.keys())
 
     def _hypothesis_taint(self, item: Any, markers: list[str]) -> str | None:
         if any(type(marker) is str and marker == "hypothesis" for marker in markers):

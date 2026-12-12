@@ -97,7 +97,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   worker reuses a lookup across tests. Verify starts a fresh result cache partition on upgrade.
   [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
 - **Empty metadata lookups** can keep their cached results after a content edit inside
-  a verified directory. Membership changes and direct reads still invalidate their consumers.
+  a verified directory, even when stock Python and pytest also scan it during collection
+  on Linux with CPython 3.12.15 and pytest 9.1.1. Membership changes and direct reads
+  still invalidate their consumers.
   [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
 - **Verify metadata lookups** can reuse passing results when a test replaces a declared
   output at the checkout root. This requires a verified absence of distribution metadata

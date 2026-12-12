@@ -93,6 +93,15 @@ selected tests execute without result reuse.
     Direct file reads and static dependencies still count.
     [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
 
+    On Linux with CPython 3.12.15 and pytest 9.1.1, the importer and pytest can also
+    scan that directory during collection. Verify checks that the standard Python
+    file finder and pytest directory collector completed their scans of the same path.
+    For example, editing a JSON file under `tests/static/` can preserve a result that
+    depends only on an empty distribution lookup in `tests/`. A test that reads the
+    JSON file still runs. Project listings, replacement collectors, unverified hooks
+    and interrupted scans keep the broader dependency. A scan alone never establishes
+    an empty distribution lookup.
+
     A worker can reuse an empty distribution lookup while another test replaces a declared
     root-level output such as `log.txt`. This applies to one-shot Verify runs with symbol
     tracing on CPython 3.12.15. The worker must observe the standard library build and reuse
