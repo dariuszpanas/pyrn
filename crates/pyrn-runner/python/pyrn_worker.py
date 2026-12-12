@@ -799,6 +799,8 @@ _EARLY_PYTEST_ASSET_OBSERVER: _EarlyPytestAssets | None = None
 _AUDIT_HOOK_ATTEMPTED = False
 _AUDIT_HOOK_INSTALLED = False
 _UNVERIFIED_AUDIT_CALLBACK = False
+_PENDING_FORK_AUDIT_CALL: tuple[Any, int, Any] | None = None
+_FORK_AUDIT_GUARD: Any = None
 _AUDIT_HOOK_PROBE: object | None = None
 _AUDIT_HOOK_PROBE_EVENT = "pyrn.worker.audit_probe"
 _ENVIRON_HOOK_INSTALLED = False
@@ -1204,8 +1206,113 @@ def _capture_early_pytest_assets(observer: _EarlyPytestAssets | None) -> Any:
         _EARLY_PYTEST_ASSET_OBSERVER = None
 
 
+def _fork_audit_verifier() -> Any:
+    """Recognize filelock's event filter without replacing the interpreter's audit API."""
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        return None
+    import _sha2
+    import _thread
+    import marshal
+
+    register, get_frame, get_ident = sys.addaudithook, sys._getframe, _thread.get_ident
+    sha256, dump_code = _sha2.sha256, marshal.dumps
+    if any(
+        type(fn) is not BuiltinFunctionType or fn.__self__ is not owner or fn.__name__ != name
+        for fn, owner, name in (
+            (register, sys, "addaudithook"), (get_frame, sys, "_getframe"),
+            (get_ident, _thread, "get_ident"), (sha256, _sha2, "sha256"), (dump_code, marshal, "dumps"),
+        )
+    ):
+        return None
+
+    native_type, text, mapping, native_len, native_any = type, str, dict, len, any
+    base, frozen = object, frozenset
+
+    def idle_fork_state(state: Any) -> bool:
+        # The active test already receives dynamic:os.fork (or the equivalent).
+        # Verify the hook can only read ordinary, empty lock tables. A descriptor,
+        # an opaque lookup or a possible call to RuntimeError invalidates the run.
+        cls = native_type(state)
+        if native_type(cls) is not native_type or cls.__bases__ != (base,):
+            return False
+        members = cls.__dict__
+        if native_any(name in members for name in ("__getattribute__", "__getattr__", "transitions", "fork_owner_depths")):
+            return False
+        descriptor = members.get("__dict__")
+        if native_type(descriptor) is not GetSetDescriptorType or descriptor.__objclass__ is not cls:
+            return False
+        fields = descriptor.__get__(state)
+        if native_type(fields) is not mapping or native_any(native_type(k) is not text for k in fields):
+            return False
+        for key in ("transitions", "fork_owner_depths"):
+            table = fields.get(key)
+            if native_type(table) is not mapping or table:
+                return False
+        return True
+
+    def verify(fn: Any) -> Any:
+        # Reviewed CPython 3.12 _audit_fork_safety from filelock 4.3.1 and 4.5.0.
+        # Include the complete code object, normalizing just its location.
+        if native_type(fn) is not FunctionType:
+            return None
+        original = fn.__code__
+        code = original.replace(co_filename="", co_firstlineno=0)
+        if sha256(dump_code(code, 2)).hexdigest() != "d51ac19941a630c617df297c28dd47629034fe2b9b12c7f35f83406487082813":
+            return None
+        defaults = fn.__kwdefaults__
+        if native_type(defaults) is not mapping or native_any(native_type(k) is not text for k in defaults):
+            return None
+        events, state = defaults.get("_fork_events"), defaults.get("_state")
+        if (
+            native_type(events) is not frozen or native_any(native_type(e) is not text for e in events)
+            or events != {"os.fork", "os.forkpty"} or defaults.get("_get_ident") is not get_ident
+            or not idle_fork_state(state)
+        ):
+            return None
+
+        def unchanged(event: str, args: tuple[Any, ...]) -> bool:
+            # CPython audits code and default rebinding, but in-place edits and
+            # __cantrace__ changes can be transient. Check before every dispatch.
+            # Reading fn.__kwdefaults__ here would itself emit an audit event.
+            if native_type(event) is not text or native_len(defaults) != 3:
+                return False
+            if event in ("object.__setattr__", "object.__delattr__") and args and args[0] is fn:
+                return False
+            attrs = fn.__dict__
+            if native_type(attrs) is not mapping or attrs:
+                return False
+            for key in defaults:
+                if native_type(key) is not text:
+                    return False
+            if (
+                defaults.get("_fork_events") is not events or defaults.get("_state") is not state
+                or defaults.get("_get_ident") is not get_ident
+            ):
+                return False
+            if event in events or event == "_posixsubprocess.fork_exec":
+                return _ACTIVE_TRACER is not None and _ACTIVE_TRACER.active is not None and idle_fork_state(state)
+            return True
+
+        if fn.__code__ is not original or fn.__kwdefaults__ is not defaults:
+            return None
+        return unchanged if unchanged("", ()) else None
+
+    return register, get_frame, verify
+
+
+_FORK_AUDIT_VERIFIER = None
+with contextlib.suppress(Exception):
+    _FORK_AUDIT_VERIFIER = _fork_audit_verifier()
+
+
+def _clear_fork_audit_call(_code: Any, _offset: int, _callee: Any, _arg: Any) -> None:
+    global _PENDING_FORK_AUDIT_CALL
+    _PENDING_FORK_AUDIT_CALL = None
+
+
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     global _AUDIT_HOOK_INSTALLED, _UNVERIFIED_AUDIT_CALLBACK, _SIGNATURE_MONITOR_EPOCH
+    global _PENDING_FORK_AUDIT_CALL, _FORK_AUDIT_GUARD
     if (
         event == _AUDIT_HOOK_PROBE_EVENT and _AUDIT_HOOK_PROBE is not None
         and len(args) == 1 and args[0] is _AUDIT_HOOK_PROBE
@@ -1213,10 +1320,25 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         _AUDIT_HOOK_INSTALLED = True
         return
     if event == "sys.addaudithook":
-        # A later callback can run Python code with monitoring suppressed.
-        # CPython sends this event before registration and may decline the hook.
+        # The event contains no arguments. Require the actual native CALL and
+        # callback at this exact frame and offset before accepting a single hook.
+        pending, _PENDING_FORK_AUDIT_CALL = _PENDING_FORK_AUDIT_CALL, None
+        if pending is not None and _FORK_AUDIT_GUARD is None and not _UNVERIFIED_AUDIT_CALLBACK:
+            with contextlib.suppress(Exception):
+                _, get_frame, verify = _FORK_AUDIT_VERIFIER
+                frame, offset, fn = pending
+                if frame is get_frame(1) and frame.f_lasti == offset:
+                    _FORK_AUDIT_GUARD = verify(fn)
+                    if _FORK_AUDIT_GUARD is not None:
+                        return
         _UNVERIFIED_AUDIT_CALLBACK = True
         return
+    if _FORK_AUDIT_GUARD is not None and not _UNVERIFIED_AUDIT_CALLBACK:
+        try:
+            if not _FORK_AUDIT_GUARD(event, args):
+                _UNVERIFIED_AUDIT_CALLBACK = True
+        except Exception:
+            _UNVERIFIED_AUDIT_CALLBACK = True
     if event in ("sys.monitoring.register_callback", "sys.setprofile", "sys.settrace"):
         _SIGNATURE_MONITOR_EPOCH += 1
     if _EARLY_PYTEST_ASSET_OBSERVER is not None:
@@ -4404,6 +4526,7 @@ class _WorkerTracer:
         self._pending_loaded_module_path: tuple[int, str, str] | None = None
         self._metadata_monitor: _MetadataLookupMonitor | None = None
         self._metadata_lookup_codes: dict[int, tuple[CodeType, int]] = {}
+        self._fork_registration_codes: dict[int, tuple[CodeType, int]] = {}
         self._endpoint_context_codes: dict[int, tuple[CodeType, int, int | None, int]] = {}
         self._endpoint_context_get_frame = getattr(sys, "_getframe", None)
         if self.capture_symbols:
@@ -5246,6 +5369,12 @@ class _WorkerTracer:
                         for code, previous in self._metadata_lookup_codes.values():
                             with contextlib.suppress(Exception):
                                 monitor.set_local(self.tool_id, code, previous)
+                        for code, previous in self._fork_registration_codes.values():
+                            with contextlib.suppress(Exception):
+                                monitor.set_local(self.tool_id, code, previous)
+                        if self._fork_registration_codes:
+                            mon.register_callback(self.tool_id, mon.events.C_RETURN, None)
+                            mon.register_callback(self.tool_id, mon.events.C_RAISE, None)
                         mon.register_callback(self.tool_id, monitor.call_event, None)
                     for code, previous, _, _ in self._endpoint_context_codes.values():
                         with contextlib.suppress(Exception):
@@ -5262,6 +5391,7 @@ class _WorkerTracer:
         self._pending_signature = None
         self._metadata_monitor = None
         self._metadata_lookup_codes.clear()
+        self._fork_registration_codes.clear()
         self._endpoint_context_codes.clear()
         self._verified_reexports.clear()
         self._invalid_reexports.clear()
@@ -5500,6 +5630,25 @@ class _WorkerTracer:
                         self.file_sym_accum.update(fcap["sym"])
                         self.file_taint_accum.update(fcap["taint"])
 
+    def _arm_fork_registration(self, code: CodeType) -> None:
+        # Limit CALL instrumentation to the two known registrars. Proof comes
+        # from the callable being registered, independent of its import path.
+        monitor = self._metadata_monitor
+        if (
+            _FORK_AUDIT_VERIFIER is None or _UNVERIFIED_AUDIT_CALLBACK or _FORK_AUDIT_GUARD is not None
+            or monitor is None or self.tool_id is None or id(code) in self._fork_registration_codes
+        ):
+            return
+        previous = monitor.get_local(self.tool_id, code)
+        if not self._fork_registration_codes:
+            # A preceding hook can veto registration without raising to the
+            # caller. In either case a pending proof ends with the native call.
+            mon = sys.monitoring
+            mon.register_callback(self.tool_id, mon.events.C_RETURN, _clear_fork_audit_call)
+            mon.register_callback(self.tool_id, mon.events.C_RAISE, _clear_fork_audit_call)
+        monitor.set_local(self.tool_id, code, previous | monitor.call_event)
+        self._fork_registration_codes[id(code)] = (code, previous)
+
     def _arm_metadata_lookup(self, code: CodeType) -> None:
         monitor = self._metadata_monitor
         if monitor is None or self.tool_id is None or id(code) in self._metadata_lookup_codes:
@@ -5512,6 +5661,14 @@ class _WorkerTracer:
         self._metadata_lookup_codes[id(code)] = (code, previous)
 
     def _on_metadata_lookup_call(self, code: CodeType, offset: int, callee: Any, path: Any) -> None:
+        global _PENDING_FORK_AUDIT_CALL
+        if code.co_qualname in ("_register_fork_hooks", "_add_audit_hook"):
+            _PENDING_FORK_AUDIT_CALL = None
+            with contextlib.suppress(Exception):
+                register, get_frame, _ = _FORK_AUDIT_VERIFIER
+                if id(code) in self._fork_registration_codes and callee is register:
+                    _PENDING_FORK_AUDIT_CALL = (get_frame(1), offset, path)
+            return
         monitor = self._metadata_monitor
         if monitor is None or offset != monitor.stat_offset or id(code) not in self._metadata_lookup_codes:
             return
@@ -5614,6 +5771,9 @@ class _WorkerTracer:
         elif code.co_qualname == "_extract_endpoint_context":
             with contextlib.suppress(Exception):
                 self._arm_endpoint_context_return(code)
+        elif code.co_qualname in ("_register_fork_hooks", "_add_audit_hook"):
+            with contextlib.suppress(Exception):
+                self._arm_fork_registration(code)
         if (
             code.co_qualname == "WorkerThread._work"
             and self._signature_trio_guard is not None and self.repo_tool_id is not None
@@ -5677,6 +5837,9 @@ class _WorkerTracer:
         elif code.co_qualname == "_extract_endpoint_context":
             with contextlib.suppress(Exception):
                 self._arm_endpoint_context_return(code)
+        elif code.co_qualname in ("_register_fork_hooks", "_add_audit_hook"):
+            with contextlib.suppress(Exception):
+                self._arm_fork_registration(code)
         rel, is_symlink = self._repo_code_path(code)
         if rel is not None:
             cap = self.active

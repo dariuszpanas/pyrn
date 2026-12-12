@@ -41,6 +41,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   audit hook registration during a worker's lifetime. A callback can observe code
   while Python tracing is suspended.
   [Audit callback dependencies](https://github.com/dariuszpanas/pyrn/issues/387)
+- **Verify cache reuse on Linux** can continue when a worker observes the standard
+  `filelock` fork callback on CPython 3.12. Tests that fork still run, and an unknown
+  callback or a change to the verified callback disables reuse.
+  [Fork callback handling](https://github.com/dariuszpanas/pyrn/issues/406)
 - **Python startup callbacks** can retain state across daemon requests. Verify now
   runs without result reuse in daemon environments with opaque Python startup code.
   Fresh-process runs use a new cache partition for those environments.

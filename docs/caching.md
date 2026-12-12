@@ -92,10 +92,17 @@ selected tests execute without result reuse.
     If a startup hook prevents registration, the worker still runs the tests and
     reports the missing audit evidence. [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)
 
-    Python can run audit callbacks with tracing suspended. If a worker observes another
+    Python can run audit callbacks with tracing suspended. If a worker observes an unverified
     registration, Verify runs any tests it initially skipped and keeps the run's results
     uncached. The daemon checks live workers before accepting cached results.
     [Audit callback dependencies](https://github.com/dariuszpanas/pyrn/issues/387)
+
+    With symbol tracing on CPython 3.12, the worker can verify one `filelock` fork
+    callback at its registration site. It checks the actual callback code, fork events
+    and bound defaults. Ordinary events bypass the callback's lock-state reads. A test
+    that forks still runs every time. Additional callbacks, changes to the registered
+    function or an unverified fork state disable reuse for the run.
+    [Fork callback handling](https://github.com/dariuszpanas/pyrn/issues/406)
 
     Python startup customization, such as a reachable `sitecustomize.py`, can
     register a callback before tracing starts. The daemon runs without result
