@@ -136,8 +136,9 @@ likely sources of reflection before batching small files. In projects with
 reflection sites, the scheduler looks for the following patterns in files without
 timing history.
 
-- A test file or a module it imports directly refers to its own reflective helper
-  during import.
+- A test file or a module it imports directly calls its own reflective helper
+  in a top-level expression or assignment. Storing that helper in a list
+  does not count as a call.
 - A decorated function passes a name to a call in a parameter default or annotation,
   as in `def endpoint(user=Depends(current_user))`. The decorator may inspect the
   signature of `current_user`.

@@ -234,10 +234,10 @@ pub struct ParsedPyFile {
     /// their decorator/default/annotation header references).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub eager_taint_referenced_names: BTreeSet<String>,
-    /// A decorated module function passes a named argument to a call in its parameters.
+    /// An import may inspect a callback or invoke a local reflective function.
     /// Optional placement hint. Older parse records can omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub decorated_parameter_call: bool,
+    pub collection_reflection_hint: bool,
     pub parse_fallback: bool,
     pub imports: Vec<ImportRef>,
     pub pytest_plugins: Vec<String>,
@@ -1295,6 +1295,23 @@ pub(crate) fn parse_python_file_with_registry_scan(
         }
     }
 
+    // Merely referring to a reflective function (for example, putting it in
+    // a dispatch table) doesn't run it. Limit this scheduling hint to direct
+    // calls in top-level expressions and initializers. Do not alter taints.
+    let collection_reflection_hint = decorated_parameter_call
+        || (!symbol_reflect_lines.is_empty() && suite.iter().any(|stmt| {
+            let value = match stmt {
+                Stmt::Assign(a) => Some(a.value.as_ref()),
+                Stmt::AnnAssign(a) => a.value.as_deref(),
+                Stmt::Expr(e) => Some(e.value.as_ref()),
+                _ => None,
+            };
+            let Some(Expr::Call(call)) = value else {
+                return false;
+            };
+            matches!(call.func.as_ref(), Expr::Name(n) if symbol_reflect_lines.contains_key(n.id.as_str()))
+        }));
+
     // Promote lazy symbol-level dynamic flags to module-level whenever the enclosing top-level
     // symbol is absent from `symbols` (e.g. conditional definition) or transitively reachable from
     // module import-time preamble / eager taint references.
@@ -1430,7 +1447,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         preamble_referenced_names,
         initializer_preamble_referenced_names,
         eager_taint_referenced_names,
-        decorated_parameter_call,
+        collection_reflection_hint,
         parse_fallback: false,
         imports: ctx.imports,
         pytest_plugins: ctx.pytest_plugins,
@@ -6664,7 +6681,7 @@ fn fallback_parsed(
         preamble_referenced_names: BTreeSet::new(),
         initializer_preamble_referenced_names: None,
         eager_taint_referenced_names: BTreeSet::new(),
-        decorated_parameter_call: false,
+        collection_reflection_hint: false,
         parse_fallback: true,
         imports,
         pytest_plugins: Vec::new(),
