@@ -3499,6 +3499,8 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     write_lp(&mut h, b"pyrn.live-directory-inventory.v1");
     // Older workers can miss directory dependencies when metadata lookups are memoized.
     write_lp(&mut h, b"pyrn.metadata-lookup-inventory.v1");
+    // Older workers can miss source dependencies when a FastAPI context lookup is memoized.
+    write_lp(&mut h, b"pyrn.fastapi-endpoint-context.v1");
     // Old traces may omit checkout reads from external pytest plugins during boot.
     write_lp(&mut h, b"pyrn.pytest-boot-assets.v1");
     // Old traces may also omit checkout inputs retained by collection hooks.

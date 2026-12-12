@@ -82,6 +82,12 @@ selected tests execute without result reuse.
     Adding or removing a directory entry invalidates each recorded consumer.
     [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
 
+    FastAPI's stock endpoint context helper can reuse a file and line number within a worker.
+    Verify can cache a result after observing the source lookup for that test. A test that
+    receives a memoized context runs again until Verify observes its own lookup. Moving the
+    endpoint to another line invalidates the existing source-dependent result.
+    [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
+
     Verify confirms audit event delivery before persisting a worker's passing results.
     If a startup hook prevents registration, the worker still runs the tests and
     reports the missing audit evidence. [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)

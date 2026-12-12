@@ -52,6 +52,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - **Memoized Python metadata lookups** retain their repository directory dependencies when a
   worker reuses a lookup across tests. Verify starts a fresh result cache partition on upgrade.
   [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
+- **FastAPI endpoint contexts** require an observed source lookup before Verify reuses the
+  reader's result. Moving the endpoint to another line invalidates that result.
+  [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
 
 - **Python startup inputs** invalidate Verify cache results when an indexed file could affect
   `sitecustomize` or `usercustomize` before tracing begins.
