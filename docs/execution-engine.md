@@ -126,6 +126,13 @@ Worker allocation differs by mode:
 
 ## LPT scheduling, heavy-file sharding, adaptive batching, and sticky work-stealing
 
+When a test module registers a fixture during collection, discovery follows imports
+such as `from pytest import register_fixture as attach` and simple assignments such
+as `attach = pytest.register_fixture`. A module scope, a computed scope, or unpacked
+keyword arguments keep the file together by default. A literal `scope="function"`
+allows sharding if the other checks pass. These checks apply to imperative calls
+and leave the rules for plugin hooks and fixture decorators unchanged.
+
 When pytest collects a batch, it imports every file before running the first test.
 If importing a schema evaluates a forward reference, every test in the batch can
 inherit the resulting reflection warning. The same worker can also carry the

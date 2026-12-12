@@ -62,6 +62,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- **Heavy-file sharding** keeps a module together by default when it registers a
+  module fixture through an alias of `pytest.register_fixture`. Previously, setup
+  and teardown could run once per shard.
+  [Fixture registration aliases](https://github.com/dariuszpanas/pyrn/issues/438)
 - **Windows uv self-update** keeps the installed executable in place when `uv` is missing
   from PATH and reports the saved executable path if a rollback fails.
   [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)

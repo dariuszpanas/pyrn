@@ -248,7 +248,7 @@ jobs:
           PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
             cargo test -p pyrn-runner --test integration metadata_inventory_separates --locked -- --nocapture
 
-      - name: Verify disabled inline-snapshot with AnyIO workers
+      - name: Check fixture registration aliases and disabled inline-snapshot on pytest 9.1
         if: runner.os == 'Linux' || runner.os == 'Windows'
         shell: bash
         run: |
@@ -262,7 +262,7 @@ jobs:
           fi
           export PYRN_TEST_PYTHON
           PYRN_REQUIRE_ANYIO_SHUTDOWN_TESTS=1 cargo test -p pyrn-runner --test integration --locked -- \
-            anyio_shutdown_before_inline_snapshot_completion explicitly_disabled_inline_snapshot
+            aliased_register_fixture anyio_shutdown_before_inline_snapshot_completion explicitly_disabled_inline_snapshot
 
       - name: Verify root fixtures on pytest 9.1
         if: runner.os == 'Windows'
