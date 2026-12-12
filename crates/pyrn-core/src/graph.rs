@@ -1490,6 +1490,13 @@ pub struct BuildTimings {
     pub total_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataRootDependency {
+    VerifiedAbsent,
+    Unverified,
+    Broad,
+}
+
 /// Full compiled repository dependency graph and BLAKE3 index.
 #[derive(Debug, Clone)]
 pub struct DependencyGraph {
@@ -1511,6 +1518,7 @@ pub struct DependencyGraph {
     pub reverse_deps: BTreeMap<String, BTreeSet<String>>,
     /// Directory-prefix asset subscriptions: `dir_prefix -> BTreeSet<test_file>`.
     pub dir_watchers: BTreeMap<String, BTreeSet<String>>,
+    metadata_root_files: BTreeMap<String, MetadataRootDependency>,
     /// All discovered test nodes.
     pub tests: Vec<TestNode>,
     /// Test file -> indices into `self.tests`.
@@ -1752,6 +1760,24 @@ pub struct ImpactResult {
 }
 
 impl DependencyGraph {
+    /// True when an audited receipt covers this file and every discovered base is traced.
+    #[must_use]
+    pub fn has_verified_metadata_root_absence(&self, file: &str) -> bool {
+        self.metadata_root_files.get(file) == Some(&MetadataRootDependency::VerifiedAbsent)
+    }
+
+    /// A broad root listing takes precedence over any receipt in the same file.
+    #[must_use]
+    pub fn requires_broad_root_inventory(&self, file: &str) -> bool {
+        self.metadata_root_files.get(file) == Some(&MetadataRootDependency::Broad)
+    }
+
+    pub(crate) fn requires_metadata_root_absence(&self, file: &str) -> bool {
+        self.metadata_root_files
+            .get(file)
+            .is_some_and(|kind| *kind != MetadataRootDependency::Broad)
+    }
+
     /// Indexed tests in this file that may run shared fixture or xunit teardown.
     pub fn deferred_fixture_teardown_consumers(&self, file: &str) -> impl Iterator<Item = &str> {
         self.tests_by_file
@@ -4709,6 +4735,32 @@ impl DependencyGraph {
                 })
             })
         });
+        let metadata_root_files = dynamic.map_or_else(BTreeMap::new, |index| {
+            index
+                .by_test_file
+                .iter()
+                .filter(|(file, deps)| {
+                    deps.has_metadata_root_observation && py_files.contains_key(*file)
+                })
+                .map(|(file, deps)| {
+                    let kind = if deps.listed_dirs.contains(".") {
+                        MetadataRootDependency::Broad
+                    } else if deps.metadata_root_absent
+                        && tests_by_file.get(file).is_some_and(|indices| {
+                            indices.iter().all(|&idx| {
+                                verified_trace_flags[idx].0
+                                    && !test_has_untraced_non_fn_fixture[idx]
+                            })
+                        })
+                    {
+                        MetadataRootDependency::VerifiedAbsent
+                    } else {
+                        MetadataRootDependency::Unverified
+                    };
+                    (file.clone(), kind)
+                })
+                .collect()
+        });
         let test_boot_absent_assets = dynamic.map_or_else(BTreeMap::new, |index| {
             tests
                 .iter()
@@ -4738,6 +4790,7 @@ impl DependencyGraph {
             forward_deps,
             reverse_deps,
             dir_watchers,
+            metadata_root_files,
             tests,
             tests_by_file,
             test_safety,
@@ -7995,36 +8048,39 @@ impl DependencyGraph {
                 }
             }
 
-            // Directory watchers (covers NEW files added to watched dirs, including root `.`
-            // watchers from `os.listdir(".")` and transitive tests of modules watching a package dir).
+            // Directory watches select inputs even when a newly added entry has no graph node.
+            let metadata_path = is_root_metadata_candidate_path(changed);
             let mut watch_dirs = ancestor_dirs(changed);
-            if !changed.contains('/') {
+            if !changed.contains('/') || metadata_path {
                 watch_dirs.push(".".to_owned());
             }
             for dir in watch_dirs {
-                if let Some(watchers) = self.dir_watchers.get(&dir) {
-                    let mut seen_w: BTreeSet<String> = BTreeSet::new();
-                    let mut q_w: VecDeque<String> = VecDeque::new();
-                    for w in watchers {
-                        if seen_w.insert(w.clone()) {
-                            q_w.push_back(w.clone());
-                        }
+                let watchers = self.dir_watchers.get(&dir).into_iter().flatten();
+                let metadata_watchers = (metadata_path && dir == ".")
+                    .then(|| self.metadata_root_files.keys())
+                    .into_iter()
+                    .flatten();
+                let mut seen_w: BTreeSet<String> = BTreeSet::new();
+                let mut q_w: VecDeque<String> = VecDeque::new();
+                for w in watchers.chain(metadata_watchers) {
+                    if seen_w.insert(w.clone()) {
+                        q_w.push_back(w.clone());
                     }
-                    while let Some(curr_w) = q_w.pop_front() {
-                        if self.tests_by_file.contains_key(&curr_w) {
-                            matched_any = true;
-                            impacted_map
-                                .entry(curr_w.clone())
-                                .or_default()
-                                .insert(format!("dir_watch:{dir}<-{changed}"));
-                        }
-                        if let Some(deps) = self.reverse_deps.get(&curr_w) {
-                            for d in deps {
-                                if !self.is_non_transitive_asset_edge(d, &curr_w)
-                                    && seen_w.insert(d.clone())
-                                {
-                                    q_w.push_back(d.clone());
-                                }
+                }
+                while let Some(curr_w) = q_w.pop_front() {
+                    if self.tests_by_file.contains_key(&curr_w) {
+                        matched_any = true;
+                        impacted_map
+                            .entry(curr_w.clone())
+                            .or_default()
+                            .insert(format!("dir_watch:{dir}<-{changed}"));
+                    }
+                    if let Some(deps) = self.reverse_deps.get(&curr_w) {
+                        for d in deps {
+                            if !self.is_non_transitive_asset_edge(d, &curr_w)
+                                && seen_w.insert(d.clone())
+                            {
+                                q_w.push_back(d.clone());
                             }
                         }
                     }
@@ -9805,7 +9861,12 @@ impl DependencyGraph {
         }
 
         // 2. Directory watchers watching any ancestor directory of `deleted`.
-        for dir in ancestor_dirs(deleted) {
+        let mut watch_dirs = ancestor_dirs(deleted);
+        if is_root_metadata_candidate_path(deleted) {
+            watch_dirs.push(".".to_owned());
+            refs.extend(self.metadata_root_files.keys().cloned());
+        }
+        for dir in watch_dirs {
             if let Some(watchers) = self.dir_watchers.get(&dir) {
                 for w in watchers {
                     if self.py_files.contains_key(w) {
@@ -12428,6 +12489,16 @@ fn ancestor_dirs(rel: &str) -> Vec<String> {
         cur = parent_dir(&cur);
     }
     dirs
+}
+
+/// Whether a checkout-relative path is a metadata candidate or contained in one.
+#[must_use]
+pub fn is_root_metadata_candidate_path(path: &str) -> bool {
+    let name = path.split('/').next().unwrap_or(path);
+    name.eq_ignore_ascii_case("egg-info")
+        || name.rsplit_once('.').is_some_and(|(_, suffix)| {
+            suffix.eq_ignore_ascii_case("dist-info") || suffix.eq_ignore_ascii_case("egg-info")
+        })
 }
 
 fn format_dynamic_import_reason(

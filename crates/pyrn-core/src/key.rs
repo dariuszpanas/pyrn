@@ -142,7 +142,7 @@ impl DependencyGraph {
         env_values: &BTreeMap<String, String>,
         tier: ConfidenceTier,
     ) -> Vec<TestCacheKeyRecord> {
-        self.compute_cache_keys_internal(None, env_values, tier, None)
+        self.compute_cache_keys_internal(None, env_values, tier, None, false)
     }
 
     /// Compute deterministic 64-hex BLAKE3 content-addressed cache keys (`pyrn.test-key.v3`)
@@ -168,10 +168,38 @@ impl DependencyGraph {
         tier: ConfidenceTier,
         interpreter_prefix: Option<&str>,
     ) -> Vec<TestCacheKeyRecord> {
+        self.compute_cache_keys_with_metadata_root_absence(
+            selected_files,
+            env_values,
+            tier,
+            interpreter_prefix,
+            false,
+        )
+    }
+
+    /// Bind a live metadata-root absence proof to every test in an eligible file.
+    ///
+    /// The caller must prove that no metadata candidates were present and that
+    /// membership remained stable throughout cache lookup or result publication.
+    #[must_use]
+    pub fn compute_cache_keys_with_metadata_root_absence(
+        &self,
+        selected_files: &BTreeSet<String>,
+        env_values: &BTreeMap<String, String>,
+        tier: ConfidenceTier,
+        interpreter_prefix: Option<&str>,
+        verified_metadata_root_absence: bool,
+    ) -> Vec<TestCacheKeyRecord> {
         if selected_files.is_empty() {
             return Vec::new();
         }
-        self.compute_cache_keys_internal(Some(selected_files), env_values, tier, interpreter_prefix)
+        self.compute_cache_keys_internal(
+            Some(selected_files),
+            env_values,
+            tier,
+            interpreter_prefix,
+            verified_metadata_root_absence,
+        )
     }
 
     fn compute_cache_keys_internal(
@@ -180,6 +208,7 @@ impl DependencyGraph {
         env_values: &BTreeMap<String, String>,
         tier: ConfidenceTier,
         interpreter_prefix: Option<&str>,
+        verified_metadata_root_absence: bool,
     ) -> Vec<TestCacheKeyRecord> {
         let force_raw_hashes = tier != ConfidenceTier::StrictImpacted;
         let symbol_aware = !force_raw_hashes && self.config.symbol_level_tia;
@@ -344,6 +373,16 @@ impl DependencyGraph {
                     reasons: vec!["runtime:unverified_interpreter_prefix".to_owned()],
                 };
             }
+            let metadata_root_verified = verified_metadata_root_absence
+                && self.has_verified_metadata_root_absence(&t.file_path);
+            if !metadata_root_verified
+                && self.requires_metadata_root_absence(&t.file_path)
+                && !safety.is_tainted()
+            {
+                safety = CacheSafety::TaintedAlwaysRun {
+                    reasons: vec!["runtime:unverified_metadata_root_absence".to_owned()],
+                };
+            }
             let (closure_len, uses_raw, use_sym, closure_digest, missing_dep) = closures
                 .get(t.file_path.as_str())
                 .map(|(c, r, s, d, m)| (*c, *r, *s, d.as_str(), m.as_deref()))
@@ -376,6 +415,9 @@ impl DependencyGraph {
             key_hasher.update(b"\0");
             key_hasher.update(closure_digest.as_bytes());
             key_hasher.update(b"\0");
+            if metadata_root_verified {
+                key_hasher.update(b"pyrn.metadata-root-absence.v1\0");
+            }
             if let Some(assets) = self.test_boot_absent_assets.get(&t.nodeid) {
                 key_hasher.update(b"absent-boot-assets\0");
                 key_hasher.update(&(assets.len() as u64).to_le_bytes());
@@ -544,7 +586,7 @@ impl DependencyGraph {
         FileCollectionKeyRecord {
             file_path: tf.to_owned(),
             cache_key: key_hasher.finalize().to_hex().to_string(),
-            pure_static_collection_surface: pure_static,
+            pure_static_collection_surface: pure_static && !self.requires_metadata_root_absence(tf),
             closure_file_count: closure.len(),
         }
     }

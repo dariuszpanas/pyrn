@@ -4010,6 +4010,233 @@ def test_reader():
     expect_outcome(&default_edited, reader, TestOutcome::Failed);
 }
 
+#[test]
+fn memoized_root_metadata_requires_stock_lookup_and_preserves_ordinary_reads() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    let worker = tmp.path().join("worker.py");
+    fs::write(&worker, pyrn_runner::EMBEDDED_WORKER_PY).unwrap();
+    let output = std::process::Command::new(python)
+        .args([
+            "-B",
+            "-c",
+            r#"
+import importlib.metadata as md, os, runpy, sys
+from pathlib import Path
+if sys.implementation.name != "cpython" or sys.version_info[:3] != (3, 12, 15):
+    sys.exit(0)
+w = runpy.run_path(sys.argv[1])
+root = Path.cwd()
+tracer = w["_WorkerTracer"](root, granularity="symbol", metadata_root_watch=True)
+def lookup(name):
+    context = md.DistributionFinder.Context(name=name, path=[str(root)])
+    assert not list(md.MetadataPathFinder.find_distributions(context))
+def sample(name, broad=False, mixed=False):
+    tracer.active = w["_ActiveTestCapture"]("test_a.py::test_a", "test_a.py", [], [], set(), 0)
+    lookup(name)
+    if mixed:
+        os.listdir(root)
+    trace = tracer.end_test("passed")
+    assert bool(trace.get("metadata_root_absent")) == (not broad), trace
+    assert ("." in trace.get("listed_dirs", [])) == broad, trace
+tracer.install()
+try:
+    lookup(None)
+    sample("missing")
+    sample(None)
+    sample("missing", broad=True, mixed=True)
+    md.FreezableDefaultDict.__getitem__ = lambda self, key: []
+    try:
+        sample("missing", broad=True)
+    finally:
+        del md.FreezableDefaultDict.__getitem__
+    tracer.begin_collect()
+    exec(compile("lookup('missing')", str(root / "test_a.py"), "exec"))
+    tracer.end_collect()
+    assert tracer._unit_collect_cap.metadata_root_absent
+    tracer.begin_collect()
+    tracer.end_collect()
+    tracer.active = w["_ActiveTestCapture"]("test_a.py::test_a", "test_a.py", [], [], set(), 0)
+    assert tracer.end_test("passed")["metadata_root_absent"]
+finally:
+    tracer.uninstall()
+"#,
+        ])
+        .arg(worker)
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn verify_memoized_root_metadata_reruns_when_distribution_appears() {
+    use std::process::Command;
+
+    let Some(base_python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("log.txt"), "original\n").unwrap();
+    let supported = Command::new(&base_python)
+        .args(["-I", "-S", "-c", "import sys; sys.exit(sys.implementation.name != 'cpython' or sys.version_info[:3] != (3, 12, 15))"])
+        .status().unwrap().success();
+    if !supported {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut probe = Command::new(&base_python)
+            .args([
+                "-I",
+                "-S",
+                "-c",
+                include_str!("../../python/pyrn_windows_metadata_watch.py"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = serde_json::json!({"root": repo, "outputs": ["log.txt"]});
+        let _ = write!(probe.stdin.take().unwrap(), "{request}\nfinish\n");
+        let support = probe.wait_with_output().unwrap();
+        assert!(support.status.success(), "metadata observer failed");
+        if support.stdout != b"ready\nverified\n" {
+            assert!(support.stdout.ends_with(b"rejected\n"), "{support:?}");
+            eprintln!("No NTFS journal coverage on this checkout");
+            return;
+        }
+    }
+
+    let (python, site) = create_offline_child_venv(&base_python, &tmp.path().join("venv"));
+    fs::write(site.join("editable.pth"), format!("{}\n", repo.display())).unwrap();
+    fs::write(repo.join(".gitignore"), "/log.txt\n/*.dist-info/\n").unwrap();
+    fs::write(
+        repo.join(".pyrn.toml"),
+        "[runner]\nverify_cache_output_paths = [\"log.txt\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\naddopts = -p no:cacheprovider\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_metadata.py"),
+        r#"
+import os
+from importlib.metadata import DistributionFinder, MetadataPathFinder
+
+context = DistributionFinder.Context(name="pyrn-root-probe", path=[os.getcwd()])
+distributions = list(MetadataPathFinder.find_distributions(context))
+
+def test_absent():
+    assert not distributions
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_writer.py"),
+        r#"
+import os
+
+def test_replace_output():
+    with open("log.txt") as log:
+        previous = log.read()
+    os.remove("log.txt")
+    with open("log.txt", "w") as log:
+        log.write(previous + "!")
+"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let env = BTreeMap::from([
+        ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
+        (
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(),
+            ENV_REMOVE_SENTINEL.to_owned(),
+        ),
+        ("PYTHONPATH".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+        ("PYTEST_ADDOPTS".to_owned(), ENV_REMOVE_SENTINEL.to_owned()),
+    ]);
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(tmp.path().join("cas")),
+            trace_granularity: "symbol".to_owned(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.expect("collect the root metadata consumer");
+    assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+    assert!(
+        cold.report
+            .traces
+            .iter()
+            .any(|trace| trace.metadata_root_absent),
+        "{:?}",
+        cold.report.traces
+    );
+    run().await.expect("seed the verified collection trace");
+    let warm = run().await.expect("reuse the metadata absence result");
+    assert_eq!(
+        fs::read_to_string(repo.join("log.txt")).unwrap(),
+        "original\n!!!"
+    );
+    for (id, outcome) in [
+        ("test_metadata.py::test_absent", TestOutcome::Cached),
+        ("test_writer.py::test_replace_output", TestOutcome::Passed),
+    ] {
+        assert!(
+            warm.report
+                .results
+                .iter()
+                .any(|r| r.nodeid == id && r.outcome == outcome),
+            "{id} expected {outcome:?}, got {:?}",
+            warm.report.results
+        );
+    }
+
+    let distribution = repo.join("pyrn_root_probe-1.0.dist-info");
+    fs::create_dir(&distribution).unwrap();
+    fs::write(
+        distribution.join("METADATA"),
+        "Name: pyrn-root-probe\nVersion: 1.0\n",
+    )
+    .unwrap();
+    let changed = run().await.expect("rerun the metadata consumer");
+    assert_eq!(changed.report.tests_cached, 0);
+    assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+}
+
 #[tokio::test]
 async fn cas_env_fingerprint_isolates_venvs_plugins_configs_and_fails_closed_on_pythonhome() {
     let Some(base_python) = find_test_python() else {

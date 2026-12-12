@@ -243,6 +243,8 @@ jobs:
           PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
             PYRN_REQUIRE_TRIO_SIGNATURE_TESTS=1 \
             cargo test -p pyrn-runner --test integration trio_signature --locked
+          PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
+            cargo test -p pyrn-runner --test integration memoized_root_metadata --locked -- --nocapture
 
       - name: Verify root fixtures on pytest 9.1
         if: runner.os == 'Windows'

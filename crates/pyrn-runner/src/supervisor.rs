@@ -138,6 +138,8 @@ pub struct RunConfig {
     pub trace: bool,
     pub trace_granularity: String,
     pub trace_symbols: bool,
+    /// The one-shot caller holds a live checkout metadata watch across the worker lifetime.
+    pub metadata_root_watch: bool,
     /// Optional map from `rel_path::top_symbol` to 1-based inclusive `(start, end)` line spans
     /// carrying static `:reflect.` taints, enabling targeted PEP 669 local `LINE` monitoring
     /// (`+reflect_lines`) inside workers.
@@ -220,6 +222,7 @@ impl Default for RunConfig {
             trace: false,
             trace_granularity: "file".to_owned(),
             trace_symbols: true,
+            metadata_root_watch: false,
             reflect_symbol_lines: None,
             cov_sysmon: false,
             cov_branch: false,
@@ -731,6 +734,7 @@ pub struct WorkerSpawnSpec {
     /// config/conftest boot (required for `--cache`, `--trace`, and warm `--daemon` workers;
     /// disabled on non-tracing one-shot cold runs to eliminate per-import boot hook overhead).
     pub capture_boot_trace: bool,
+    pub metadata_root_watch: bool,
     /// Optional `rel_path::top_symbol` -> `[(start_line, end_line), ...]` map passed to workers
     /// at boot so targeted PEP 669 local `LINE` monitoring covers import/conftest execution too.
     pub reflect_symbol_lines: Option<BTreeMap<String, Vec<(u32, u32)>>>,
@@ -999,6 +1003,7 @@ fn build_worker_boot_json(
         "extra_pytest_args": spec.extra_pytest_args,
         "env_addopts_forwarded": spec.env_addopts_forwarded,
         "capture_boot_trace": spec.capture_boot_trace,
+        "metadata_root_watch": spec.metadata_root_watch,
         "reflect_symbol_lines_file": reflect_lines_file,
     })
     .to_string())
@@ -2029,6 +2034,7 @@ async fn execute_cold_run_inner(
         },
         env_addopts_forwarded: true,
         capture_boot_trace: cfg.trace,
+        metadata_root_watch: cfg.metadata_root_watch,
         reflect_symbol_lines: cfg.reflect_symbol_lines.clone(),
         env_overrides: cfg.env_overrides.clone(),
         passthrough_stdout: cfg.passthrough_stdout,
@@ -5511,6 +5517,7 @@ mod tests {
             extra_pytest_args: Vec::new(),
             env_addopts_forwarded: false,
             capture_boot_trace: false,
+            metadata_root_watch: false,
             reflect_symbol_lines: None,
             env_overrides: BTreeMap::new(),
             passthrough_stdout: false,
@@ -5698,6 +5705,7 @@ mod tests {
                 extra_pytest_args: Vec::new(),
                 env_addopts_forwarded: false,
                 capture_boot_trace: false,
+                metadata_root_watch: false,
                 reflect_symbol_lines: None,
                 env_overrides,
                 passthrough_stdout: false,

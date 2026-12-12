@@ -1005,74 +1005,6 @@ pub async fn execute_unified_run_with_env(
         .map_or(run_cfg.tier, |i| i.effective_tier);
     let checkout_id = canonical_checkout_id(&project_root);
     let selected_file_set: BTreeSet<String> = selected_files.iter().cloned().collect();
-    let mut directory_inventories = if opts.cache && !run_cfg.collect_only && !use_daemon {
-        directory_inventory::DirectoryInventories::observe_before_run(
-            &project_root,
-            &selected_file_set,
-            &graph,
-            &dynamic_idx,
-        )
-    } else {
-        // A persistent worker can already hold state derived from an earlier directory listing.
-        directory_inventory::DirectoryInventories::default()
-    };
-    let interpreter_prefix = if opts.cache
-        && !run_cfg.collect_only
-        && !use_daemon
-        && graph
-            .py_files
-            .values()
-            .any(|parsed| !parsed.interpreter_prefix_lines.is_empty())
-    {
-        probe_interpreter_prefix(&project_root, &run_cfg.python_exe, &effective_interp_env).await
-    } else {
-        None
-    };
-    let mut all_key_records = graph.compute_cache_keys_with_interpreter_prefix(
-        &selected_file_set,
-        &env_map,
-        effective_tier,
-        interpreter_prefix.as_deref(),
-    );
-    apply_checkout_scoping_to_test_keys(
-        &mut all_key_records,
-        &graph,
-        &dynamic_idx,
-        effective_tier,
-        &checkout_id,
-    );
-    let mut selected_key_records: Vec<TestCacheKeyRecord> = all_key_records
-        .into_iter()
-        .filter(|r| selected_files.contains(&r.file_path))
-        .filter(|r| resolved_targets.allows_static_nodeid(&r.file_path, &r.nodeid))
-        .filter(|r| {
-            run_cfg
-                .explicit_nodeids_by_file
-                .as_ref()
-                .is_none_or(|caller_map| {
-                    caller_map.get(&r.file_path).is_some_and(|sels| {
-                        sels.iter().any(|sel| {
-                            !sel.contains('[') && nodeid_matches_selector(&r.nodeid, sel)
-                        })
-                    })
-                })
-        })
-        .collect();
-    if opts.cache && !run_cfg.collect_only {
-        directory_inventories.bind_keys(&mut selected_key_records, &dynamic_idx);
-    }
-
-    let tests_selected = selected_key_records.len();
-    let tests_tainted = selected_key_records
-        .iter()
-        .filter(|r| r.safety.is_tainted())
-        .count();
-    let top_taint_reasons = if opts.cache && tests_tainted > 0 {
-        collect_top_taint_reasons(&selected_key_records, 3)
-    } else {
-        Vec::new()
-    };
-
     // Include portable interpreter + site-packages + user-site metadata, marker/keyword
     // filters, explicit pytest config file contents, and extra pytest args in the CAS env
     // fingerprint so different virtualenvs/plugins/flags never collide. Fails closed (disables
@@ -1157,6 +1089,91 @@ pub async fn execute_unified_run_with_env(
     } else {
         None
     };
+    let mut metadata_root_watch = if let Some((interp_fp, _)) = &runtime_fp_opt
+        && !scoped_verify_outputs.is_empty()
+    {
+        directory_inventory::MetadataRootWatch::start(
+            &project_root,
+            &interp_fp.resolved_python_exe,
+            &scoped_verify_outputs,
+        )
+        .await
+    } else {
+        None
+    };
+    let mut directory_inventories = if opts.cache && !run_cfg.collect_only && !use_daemon {
+        directory_inventory::DirectoryInventories::observe_before_run(
+            &project_root,
+            &selected_file_set,
+            &graph,
+            &dynamic_idx,
+            metadata_root_watch.is_some(),
+        )
+    } else {
+        // A persistent worker can already hold state derived from an earlier directory listing.
+        directory_inventory::DirectoryInventories::default()
+    };
+    if !directory_inventories.verified_metadata_root_absence() {
+        metadata_root_watch = None;
+    }
+    let interpreter_prefix = if opts.cache
+        && !run_cfg.collect_only
+        && !use_daemon
+        && graph
+            .py_files
+            .values()
+            .any(|parsed| !parsed.interpreter_prefix_lines.is_empty())
+    {
+        probe_interpreter_prefix(&project_root, &run_cfg.python_exe, &effective_interp_env).await
+    } else {
+        None
+    };
+    let mut all_key_records = graph.compute_cache_keys_with_metadata_root_absence(
+        &selected_file_set,
+        &env_map,
+        effective_tier,
+        interpreter_prefix.as_deref(),
+        directory_inventories.verified_metadata_root_absence(),
+    );
+    apply_checkout_scoping_to_test_keys(
+        &mut all_key_records,
+        &graph,
+        &dynamic_idx,
+        effective_tier,
+        &checkout_id,
+    );
+    let mut selected_key_records: Vec<TestCacheKeyRecord> = all_key_records
+        .into_iter()
+        .filter(|r| selected_files.contains(&r.file_path))
+        .filter(|r| resolved_targets.allows_static_nodeid(&r.file_path, &r.nodeid))
+        .filter(|r| {
+            run_cfg
+                .explicit_nodeids_by_file
+                .as_ref()
+                .is_none_or(|caller_map| {
+                    caller_map.get(&r.file_path).is_some_and(|sels| {
+                        sels.iter().any(|sel| {
+                            !sel.contains('[') && nodeid_matches_selector(&r.nodeid, sel)
+                        })
+                    })
+                })
+        })
+        .collect();
+    if opts.cache && !run_cfg.collect_only {
+        directory_inventories.bind_keys(&mut selected_key_records, &dynamic_idx, &graph);
+    }
+
+    let tests_selected = selected_key_records.len();
+    let tests_tainted = selected_key_records
+        .iter()
+        .filter(|r| r.safety.is_tainted())
+        .count();
+    let top_taint_reasons = if opts.cache && tests_tainted > 0 {
+        collect_top_taint_reasons(&selected_key_records, 3)
+    } else {
+        Vec::new()
+    };
+
     let cas_env_fp_opt = runtime_fp_opt.as_ref().map(|(_, runtime_fp)| {
         compute_cas_env_fingerprint(
             &graph.env_fingerprint,
@@ -1567,6 +1584,7 @@ pub async fn execute_unified_run_with_env(
         // On cold runs, pass the exact resolved absolute interpreter path and environment
         // overrides that were fingerprinted so worker execution always matches the CAS key.
         if !use_daemon {
+            exec_cfg.metadata_root_watch = directory_inventories.verified_metadata_root_absence();
             if let Some((ref interp_fp, _)) = runtime_fp_opt {
                 exec_cfg.python_exe = interp_fp.resolved_python_exe.to_string_lossy().into_owned();
             }
@@ -1785,9 +1803,17 @@ pub async fn execute_unified_run_with_env(
     // Keys and exclusions use the tree captured before pytest starts. An edit can make a
     // genuine pass witness a different input, or make an exclusion skip a now-failing test.
     let mut inputs_unchanged = true;
+    let metadata_root_stable = if let Some(watch) = metadata_root_watch {
+        directory_inventory::DirectoryInventories::metadata_root_candidate_free(&project_root)
+            && watch.finish().await
+    } else {
+        false
+    };
     if let Some(dir) = directory_inventories.recheck_after_run(
         &project_root,
         &dynamic_idx,
+        &graph,
+        metadata_root_stable,
         report
             .results
             .iter()
@@ -1795,6 +1821,13 @@ pub async fn execute_unified_run_with_env(
             .map(|record| record.nodeid.as_str()),
     ) {
         bail!("listed directory '{dir}' changed during the run. Retry once inputs are stable");
+    }
+    if !metadata_root_stable {
+        for trace in &mut report.traces {
+            if std::mem::take(&mut trace.metadata_root_absent) {
+                trace.listed_dirs.push(".".to_owned());
+            }
+        }
     }
     if let Some(path) = scoped_verify_outputs
         .iter()
@@ -2095,11 +2128,12 @@ pub async fn execute_unified_run_with_env(
                     .values()
                     .map(|rec| rec.file_path.clone())
                     .collect();
-                let mut updated_keys = updated_graph.compute_cache_keys_with_interpreter_prefix(
+                let mut updated_keys = updated_graph.compute_cache_keys_with_metadata_root_absence(
                     &tracked_files,
                     &env_map,
                     effective_tier,
                     interpreter_prefix.as_deref(),
+                    directory_inventories.verified_metadata_root_absence(),
                 );
                 apply_checkout_scoping_to_test_keys(
                     &mut updated_keys,
@@ -2108,7 +2142,7 @@ pub async fn execute_unified_run_with_env(
                     effective_tier,
                     &checkout_id,
                 );
-                directory_inventories.bind_keys(&mut updated_keys, &dynamic_idx);
+                directory_inventories.bind_keys(&mut updated_keys, &dynamic_idx, &updated_graph);
                 for rec in updated_keys {
                     if key_by_base_nodeid.contains_key(&rec.nodeid) {
                         key_by_base_nodeid.insert(rec.nodeid.clone(), rec);
@@ -2154,6 +2188,7 @@ pub async fn execute_unified_run_with_env(
         }
 
         let incomplete_run_aborted = maxfail_aborted || report.crashed > 0 || report.timed_out > 0;
+        let seed_graph = updated_graph_opt.as_ref().unwrap_or(&graph);
         let eligible_families: Vec<(String, f64)> = family_outcomes
             .into_iter()
             .filter_map(|(base_nid, (passed_n, non_passed_n, dur_ms, is_param))| {
@@ -2172,7 +2207,12 @@ pub async fn execute_unified_run_with_env(
                     || missing_trace
                     || dynamic_taint_by_base.contains(&base_nid)
                     || !key_by_base_nodeid.contains_key(&base_nid)
-                    || !directory_inventories.has_proof(&dynamic_idx, &base_nid, &file_part)
+                    || !directory_inventories.has_proof(
+                        &dynamic_idx,
+                        seed_graph,
+                        &base_nid,
+                        &file_part,
+                    )
                 {
                     None
                 } else {
@@ -2287,11 +2327,12 @@ pub async fn execute_unified_run_with_env(
                         run_cfg.keyword.as_deref(),
                     );
                     let mut tier_key_vec: Vec<TestCacheKeyRecord> = tier_graph
-                        .compute_cache_keys_with_interpreter_prefix(
+                        .compute_cache_keys_with_metadata_root_absence(
                             &eligible_files,
                             &env_map,
                             lower_tier,
                             interpreter_prefix.as_deref(),
+                            directory_inventories.verified_metadata_root_absence(),
                         )
                         .into_iter()
                         .filter(|rec| eligible_set.contains(rec.nodeid.as_str()))
@@ -2303,7 +2344,7 @@ pub async fn execute_unified_run_with_env(
                         lower_tier,
                         &checkout_id,
                     );
-                    directory_inventories.bind_keys(&mut tier_key_vec, &dynamic_idx);
+                    directory_inventories.bind_keys(&mut tier_key_vec, &dynamic_idx, tier_graph);
                     let tier_lifecycle_keys = fixture_lifecycles.cache_keys(
                         &selected_files,
                         &tier_key_vec,
@@ -3840,6 +3881,7 @@ fn trace_graph_inputs_changed(existing: &DynamicTraceIndex, report: &RunReport) 
             || prev.read_assets != tr.read_assets
             || prev.boot_absent_assets != tr.boot_absent_assets
             || prev.listed_dirs != tr.listed_dirs
+            || prev.metadata_root_absent != tr.metadata_root_absent
             || prev.env_vars_read != tr.env_vars_read
             || prev.taint_reasons != tr.taint_reasons
         {
@@ -5042,6 +5084,7 @@ fn merge_traces_union_non_destructive(
             prev.boot_absent_assets =
                 sorted_vec_union(&prev.boot_absent_assets, &tr.boot_absent_assets);
             prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &tr.listed_dirs);
+            prev.metadata_root_absent |= tr.metadata_root_absent;
             for k in &tr.env_vars_read {
                 if !prev.env_vars_read.contains(k.as_str()) {
                     prev.env_vars_read.insert(k.clone());
@@ -5050,6 +5093,11 @@ fn merge_traces_union_non_destructive(
             prev.fixtures = sorted_vec_union(&prev.fixtures, &tr.fixtures);
             prev.markers = sorted_vec_union(&prev.markers, &tr.markers);
             prev.taint_reasons = sorted_vec_union(&prev.taint_reasons, &tr.taint_reasons);
+        }
+        // A union of observations from independent checkouts cannot establish
+        // that all root consumers qualify for a metadata-only receipt.
+        if std::mem::take(&mut prev.metadata_root_absent) {
+            prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &[".".to_owned()]);
         }
         prev
     };
@@ -6708,6 +6756,7 @@ mod cas_config_tests {
             read_assets: vec!["data/a.json".to_owned()],
             boot_absent_assets: vec!["data/old.conf".to_owned()],
             listed_dirs: vec!["data".to_owned()],
+            metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_A".to_owned()]),
             fixtures: vec!["fx_b".to_owned(), "fx_a".to_owned()],
             markers: vec!["slow".to_owned()],
@@ -6759,6 +6808,7 @@ mod cas_config_tests {
             read_assets: vec!["data/b.json".to_owned(), "data/a.json".to_owned()],
             boot_absent_assets: vec!["data/new.conf".to_owned()],
             listed_dirs: vec!["data".to_owned(), "data/sub".to_owned()],
+            metadata_root_absent: false,
             env_vars_read: BTreeSet::from(["ENV_B".to_owned(), "ENV_A".to_owned()]),
             fixtures: vec!["fx_a".to_owned(), "fx_c".to_owned()],
             markers: vec!["unit".to_owned()],

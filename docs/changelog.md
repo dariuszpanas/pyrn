@@ -56,6 +56,10 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - **Memoized Python metadata lookups** retain their repository directory dependencies when a
   worker reuses a lookup across tests. Verify starts a fresh result cache partition on upgrade.
   [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
+- **Verify metadata lookups** can reuse passing results when a test replaces a declared
+  output at the checkout root. This requires a verified absence of distribution metadata
+  throughout the run. Ordinary directory listings still use the full inventory.
+  [Root metadata dependencies](https://github.com/dariuszpanas/pyrn/issues/407)
 - **FastAPI endpoint contexts** require an observed source lookup before Verify reuses the
   reader's result. Moving the endpoint to another line invalidates that result.
   [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
