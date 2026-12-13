@@ -16,7 +16,7 @@ pub fn output_width(stderr: bool) -> usize {
 }
 
 #[cfg(any(unix, windows))]
-fn stream_width(stderr: bool) -> Option<usize> {
+pub(crate) fn stream_width(stderr: bool) -> Option<usize> {
     let size = if stderr {
         terminal_size::terminal_size_of(std::io::stderr())
     } else {
@@ -26,7 +26,7 @@ fn stream_width(stderr: bool) -> Option<usize> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn stream_width(_stderr: bool) -> Option<usize> {
+pub(crate) fn stream_width(_stderr: bool) -> Option<usize> {
     None
 }
 

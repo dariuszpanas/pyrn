@@ -100,6 +100,7 @@ impl LogProgress {
         if detect_live_progress_enabled(false, false, false) {
             log.layout = Layout::Terminal {
                 color: !plain && detect_use_color(),
+                soft_wrap: crate::terminal::stream_width(true) == Some(output_width(true)),
             };
         }
         log
@@ -801,7 +802,8 @@ impl LiveProgress {
             collect_only: self.collect_only,
             spinner_frame: frame,
         };
-        let line = format_progress_line(&snap, self.max_width, self.use_color);
+        // Avoid triggering a terminal wrap just before the next redraw.
+        let line = format_progress_line(&snap, self.max_width.saturating_sub(1), self.use_color);
         let mut stderr = std::io::stderr().lock();
         let _ = write!(stderr, "\r\x1b[2K{line}");
         let _ = stderr.flush();
@@ -1152,13 +1154,11 @@ mod tests {
         };
         for width in 24..=180 {
             let row = |color| {
-                Layout::Terminal { color }.result(
-                    id,
-                    TestOutcome::Passed,
-                    5123.4,
-                    width,
-                    Some(progress),
-                )
+                Layout::Terminal {
+                    color,
+                    soft_wrap: false,
+                }
+                .result(id, TestOutcome::Passed, 5123.4, width, Some(progress))
             };
             let colored = row(true);
             let plain = row(false);
@@ -1169,7 +1169,7 @@ mod tests {
             assert!(plain.replace("\n  ", "").starts_with(id));
             assert!(plain.ends_with("5123.4ms │ ~70%"), "{plain}");
             assert!(plain.lines().all(|line| line.width() <= width), "{plain}");
-            assert_eq!(plain.lines().last().unwrap().width(), width);
+            assert_eq!(plain.lines().last().unwrap().width(), width - 1);
             if width >= 70 {
                 assert!(colored.starts_with(id));
                 assert_eq!(plain.lines().count(), 1);
@@ -1177,17 +1177,27 @@ mod tests {
         }
         progress.estimated = false;
         progress.completed = 10;
-        let failed = Layout::Terminal { color: true }.result(
-            id,
-            TestOutcome::Failed,
-            0.5,
-            100,
-            Some(progress),
-        );
+        let terminal = Layout::Terminal {
+            color: true,
+            soft_wrap: true,
+        };
+        let failed = terminal.result(id, TestOutcome::Failed, 0.5, 100, Some(progress));
         assert!(failed.contains("\x1b[1;31mFAILED"));
         assert!(strip_ansi(&failed).ends_with("0.5ms │ 100%"));
         let stream = Layout::Stream.result(id, TestOutcome::Failed, 0.5, 100, Some(progress));
         assert_eq!(stream, format!("{id} FAILED (0.5ms) 100%"));
+        let long = format!("test_api.py::test_billing[{}]", "界".repeat(90));
+        let row = terminal.result(&long, TestOutcome::Passed, 12.0, 80, Some(progress));
+        assert!(row.starts_with(&format!("{long}\n  ")));
+        assert_eq!(strip_ansi(&row).lines().last().unwrap().width(), 79);
+        let stream = Layout::Stream.result(
+            &"a".repeat(60),
+            TestOutcome::Passed,
+            12.0,
+            80,
+            Some(progress),
+        );
+        assert!(stream.ends_with("\n  PASSED (12.0ms) 100%"));
     }
 
     #[test]

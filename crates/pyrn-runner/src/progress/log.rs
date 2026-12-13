@@ -21,7 +21,7 @@ impl Completion {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Layout {
     Stream,
-    Terminal { color: bool },
+    Terminal { color: bool, soft_wrap: bool },
 }
 
 const DIM: &str = "\x1b[2m";
@@ -29,7 +29,7 @@ const ACCENT: &str = "\x1b[1;36m";
 
 impl Layout {
     fn paint(self, text: &str, style: &str) -> String {
-        if matches!(self, Self::Terminal { color: true }) {
+        if matches!(self, Self::Terminal { color: true, .. }) {
             format!("{style}{text}\x1b[0m")
         } else {
             text.to_owned()
@@ -78,27 +78,24 @@ impl Layout {
         };
         let percent = completion.and_then(Completion::label);
         let width = width.clamp(24, 4096);
-        if matches!(self, Self::Stream) {
+        let Self::Terminal { soft_wrap, .. } = self else {
             // Avoid padding in CI logs and preserve the familiar duration syntax.
-            let mut line =
-                wrap_result(&id, label, &format!("({duration_ms:.1}ms)"), width).concat();
+            let mut timing = format!("({duration_ms:.1}ms)");
             if let Some(p) = percent {
-                let used = last_width(&line);
-                line.push_str(if used + 1 + p.len() <= width {
-                    " "
-                } else {
-                    "\n  "
-                });
-                line.push_str(&p);
+                timing.push(' ');
+                timing.push_str(&p);
             }
-            return line;
-        }
+            return wrap_result(&id, label, &timing, width).concat();
+        };
 
-        let mut line = wrap_text(&id, width);
+        // Leave the last column free to avoid auto-wrap joining adjacent
+        // results on copy. At the terminal's native width, let it soft-wrap
+        // long selectors so copying the whole ID never inserts indentation.
+        let width = width - 1;
+        let mut line = if soft_wrap { id } else { wrap_text(&id, width) };
         let mut used = last_width(&line);
         let time = format!("{duration_ms:.1}ms");
-        // Reserve a stable right edge for the percentage. Drop optional spacing
-        // before moving any metadata onto a continuation line.
+        // Reserve a stable right edge for the separator and percentage.
         let rail = percent.as_ref().map_or(0, |_| 3 + 4);
         let suffix = label.len() + 1 + time.len() + rail;
         if used + 2 + suffix <= width {
