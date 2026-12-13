@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
   - name: Report a vulnerability privately
-    url: https://github.com/dariuszpanas/pyrn/security/policy
-    about: Read the security policy before sharing any details. Keep vulnerability reports out of public issues.
+    url: https://github.com/dariuszpanas/pyrn/security/advisories/new
+    about: Sign in to GitHub to send a private report. Keep vulnerability details out of public issues.

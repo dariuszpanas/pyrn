@@ -1,11 +1,8 @@
 # Security Policy
 
-Keep suspected vulnerabilities out of public issues and pull requests.
-If the [Security tab](https://github.com/dariuszpanas/pyrn/security) offers
-**Report a vulnerability**, use that private form. If the option is missing,
-ask [the maintainer](https://github.com/dariuszpanas) for a private contact
-channel. A public contact request should contain only the request for a
-private conversation. Wait for that channel before sharing any details.
+[Report a vulnerability privately](https://github.com/dariuszpanas/pyrn/security/advisories/new)
+after signing in to GitHub. Keep reports, logs and reproduction steps out
+of public issues and pull requests.
 
 In the private report, include the affected version or commit, reproduction
 steps, expected behavior and observed impact. Remove credentials and personal
