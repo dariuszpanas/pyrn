@@ -10,7 +10,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 ### Added
 
 - The [benchmark page](benchmarks.md) now shows the current release and
-  the latest measured unreleased build.
+  the latest measured unreleased build, with a comparison of 12 and 24 workers
+  on the same 12-core machine.
 - **Windows crash reports** include the worker PID and any exit code observed after a
   connection failure, before the supervisor starts cleanup.
   [Windows worker exits](https://github.com/dariuszpanas/pyrn/issues/259)

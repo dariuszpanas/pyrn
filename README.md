@@ -28,8 +28,9 @@
 
 ## Benchmarks
 
-[See the current release and latest unreleased benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html)
-for cold and warm run times, passing cases reused and pytest-xdist results on public suites.
+[Compare cold and warm runs](https://dariuszpanas.github.io/pyrn/benchmarks.html)
+for the current release and latest measured unreleased build. The Linux results
+show 12 and 24 workers side by side on the same 12-core machine.
 
 ## Documentation
 

@@ -1,14 +1,14 @@
 # Benchmarks
 
-Compare Pyrn with pytest-xdist **within each table**. The machines, operating
-systems and test selections differ between builds. A cold run starts with an
+Compare timings within each build. The two builds used different machines,
+operating systems and test selections. A cold run starts with an
 empty result cache. The first warm run repeats the same tests without edits.
 Reuse counts individual passing cases, including parameters.
 
 ## Released pyrn 0.5.0
 
 The [published Windows binary](https://github.com/dariuszpanas/pyrn/releases/tag/v0.5.0)
-ran on a Ryzen 9 5950X with 16 physical cores.
+ran on a Ryzen 9 5950X with 16 workers on 16 physical cores.
 
 | Suite | Cases | pytest-xdist | Cold | Warm | Warm cases reused |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -21,32 +21,48 @@ ran on a Ryzen 9 5950X with 16 physical cores.
 ## Unreleased
 
 !!! note "Unreleased"
-    [Build `94062fe`](https://github.com/dariuszpanas/pyrn/tree/94062fef4cdb91b6af16b1f263424aaf198824e4)
-    ran on 16 physical Linux cores. This run covered four suites at the revisions
-    linked above. Rich was outside its scope. [Unreleased changes](changelog.md#unreleased)
+    [Build `b6a3fd8`](https://github.com/dariuszpanas/pyrn/tree/b6a3fd8412868795b9dd85091330d87fb01dfffe)
+    ran on one Colab V5E1 instance with 12 physical CPU cores and 24 logical CPUs.
+    The tests used the CPU only. [Unreleased changes](changelog.md#unreleased)
 
-| Suite | Cases | pytest-xdist | Cold | Warm | Warm cases reused |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Flask | 494 | 2.719 s | 0.925 s | 1.069 s | 190 |
-| Pydantic | 13,573 | 29.426 s | 18.177 s | 16.071 s | 1,307 |
-| FastAPI | 5,222 | 23.166 s | 16.078 s | 16.898 s | 1,076 |
-| django-ray | 12,675 | 73.268 s | 44.368 s | 42.508 s | 0 |
+### 12 or 24 workers?
 
-### Cache reuse after edits on 16 Linux cores
+Across the three suites, 24 workers saved **6.77 seconds cold** and
+**1.16 seconds warm**. Cold runs were faster on all three suites.
+FastAPI took 0.70 seconds longer warm with 24 workers despite reusing
+437 more cases. Django-ray’s 24-worker cold run saved no passing results,
+so its first warm run executed the entire suite again.
 
-Changing FastAPI’s decimal encoder preserved 29 cached cases. Changing
-Pydantic’s alias lookup preserved none. Both edits reran the affected tests
-and exposed the same failures as pytest-xdist. Django-ray saved no results,
-so there was no cached result to check after an edit.
+| Suite | Measurement | 12 workers | 24 workers |
+| --- | --- | ---: | ---: |
+| **FastAPI** (5,222) | pytest-xdist | 28.951 s | 32.508 s |
+|  | Cold | 18.796 s | 17.473 s |
+|  | Warm | 17.788 s | 18.488 s |
+|  | Warm cases reused | 1,017 | 1,454 |
+| **Pydantic** (13,573) | pytest-xdist | 34.287 s | 41.354 s |
+|  | Cold | 21.979 s | 20.305 s |
+|  | Warm | 21.288 s | 19.937 s |
+|  | Warm cases reused | 865 | 1,871 |
+| **django-ray** (12,675) | pytest-xdist | 76.969 s | 87.456 s |
+|  | Cold | 48.344 s | 44.574 s |
+|  | Warm | 46.788 s | 46.276 s |
+|  | Warm cases reused | 1,423 | 0 |
 
 ## How to read the results
 
-Each row shows a single cold and first warm pair. Commands ran one at a time
-with a budget of 16 workers and one hardware thread per core. Pyrn used
-`--role verify --tier strict --cache --trace-granularity symbol`.
-Cold and warm outcomes matched pytest-xdist.
+The Linux comparison used the suite revisions linked above. It ran first
+with one logical CPU per core, then with both hardware threads per core.
+Each group used the same binary and environments, a fresh Pyrn result
+cache and a fresh pytest-xdist reference with the same worker count.
+All 31,470 case outcomes matched in both cold and warm runs at both counts.
 
-Both builds used CPython 3.12.15, pytest 9.1.1 or 9.2.0 and pytest-xdist 3.8.0.
-FastAPI used `--no-logfire --inline-snapshot=disable` with grouped xdist
-scheduling. The Linux run declared `log.txt` as a generated output. The
-django-ray SQLite suite excluded real Ray, live clusters and PostgreSQL.
+Each figure is from one run. Commands ran one at a time. A warm run still
+has to validate cached results and execute misses, so more hits do not
+guarantee a shorter run.
+
+Both builds used CPython 3.12.15, pytest 9.1.1 or 9.2.0, pytest-xdist 3.8.0
+and `--role verify --tier strict --cache --trace-granularity symbol`.
+FastAPI used grouped xdist scheduling and `--no-logfire`. Windows used
+`--inline-snapshot=disable`. Linux used `-p no:inline_snapshot` and declared
+`log.txt` as a generated output. The django-ray SQLite suite excluded
+real Ray, live clusters and PostgreSQL.

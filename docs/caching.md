@@ -123,7 +123,11 @@ selected tests execute without result reuse.
     `hello`. Verify still tracks the listing and file contents. Editing a library
     imported only by `other.py` can preserve the hit. An explicit directory scan,
     a replacement loader or an incomplete trace keeps the broader checks.
-    [FastAPI tutorial tests](https://github.com/dariuszpanas/pyrn/issues/314)
+
+    In the [FastAPI comparison](https://github.com/dariuszpanas/pyrn/issues/314),
+    changing the decimal encoder reran the failing conversion test. Independent
+    tutorials and all 16 release CLI cases stayed cached. Changing the release
+    helper itself reran all 16 CLI cases and exposed both expected failures.
 
     Suppose two tests in a module both look for a distribution under the same
     directory. One test also evaluates a forward reference. If the worker records
