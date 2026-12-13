@@ -1,13 +1,16 @@
 # GitHub Actions integration
 
-`pyrn` ships a first-party composite GitHub Action at the root of `dariuszpanas/pyrn` (`action.yml`) so any repository can run `pyrn run`, `pyrn plan`, `pyrn doctor`, or `pyrn config` without bootstrapping Python tools or compiling Rust in CI.
+The [PyRN composite Action](https://github.com/dariuszpanas/pyrn/blob/main/action.yml)
+runs `run`, `plan`, `doctor` or `config` without compiling Rust on the runner.
+For test runs, check out the project and install its Python dependencies first.
+PyRN detects a project `.venv`. You can also set the `python` input.
 
 ## What the action does
 
-1. **Verifies a standalone native release binary**: downloads the matching static binary archive (`x86_64` / `aarch64` across Linux musl, macOS, and Windows) from GitHub Releases and verifies its SHA-256 digest against `pyrn-v<version>-sha256.txt`.
-2. **Caches the binary in `$RUNNER_TEMP`**: multiple `pyrn` steps inside the same job reuse the already verified binary with zero extra downloads and prepend it to `$GITHUB_PATH`.
-3. **Executes safely without shell injection**: all inputs pass through environment variables and bash arrays (never `eval`), and ambient `GITHUB_TOKEN` / `GH_TOKEN` are unset during test execution.
-4. **Publishes structured outputs and step summaries**: reads the bounded `<= 2,048 B` `CompactReceipt` to populate `$GITHUB_OUTPUT` (`exit-code`, `verdict`, `passed`, `failed`, `cached`, `skipped`, `wall-ms`, `fast-path-pct`, `receipt-path`, `coverage-path`, `junitxml-path`, `trace-path`) and appends a concise Markdown summary table to `$GITHUB_STEP_SUMMARY`.
+1. Downloads the standalone release for the runner and checks its SHA-256 digest.
+2. Reuses the verified binary across steps in the same job and adds it to `GITHUB_PATH`.
+3. Runs the selected command. The default is `run` with the `verify` role and `strict` tier.
+4. Publishes [step outputs](#action-outputs) and a job summary from the run receipt.
 
 ## Selecting the pyrn version
 
@@ -20,27 +23,35 @@
 
 ## Following long runs (Unreleased)
 
-With a matching Action and CLI, the default `progress: auto` prints
-elapsed time and running totals to the job log every few seconds. You
-can follow individual tests by adding these settings under `with`.
+!!! note "Unreleased"
+    With a matching CLI, the Action defaults to `verbose: "1"` and `progress: auto`.
+    GitHub Actions selects line-by-line output automatically. Test IDs, outcomes,
+    durations and whole percentages appear on stderr as tests finish. A status line
+    reports worker activity about every five seconds, even during a long test.
+    [Unreleased changes](changelog.md#unreleased)
 
-```yaml
-progress: log
-verbose: "1"
-```
+| Desired job log | Inputs under `with` |
+| --- | --- |
+| Each result as it finishes | Use the defaults. |
+| Running totals without individual rows | `verbose: "0"` |
+| Each result and full failure details | `verbose: "2"` with the default traceback style |
+| Verbose list only at the end | `progress: "off"` |
+| Summary without routine progress or individual rows | `quiet: "true"` |
 
-Use `verbose: "2"` for full failure details with the default traceback
-style. Set `progress: off` to keep the final report only, or `quiet: "true"`
-to suppress routine updates and per-test rows. Test output, report files,
-step outputs and the exit status keep their usual meanings.
+Use `progress: log` to force line-by-line output outside CI. With `no-capture: "true"`
+or `capture: "no"`, worker output takes the place of progress. Log settings leave
+the exit status, reports, metrics and step outputs unchanged.
 
-The v0.5.0 binary predates `--progress`. The Action omits the flag for
-`auto` so existing pins still work. Explicit `log` and `off` require a
-binary with this option. See [version selection](#selecting-the-pyrn-version).
+The published 0.5.0 CLI accepts `-v` but prints its test list at the end.
+The Action omits the `--progress` flag for `auto`, so older pins keep working.
+Explicit `log` and `off` require a binary with that flag.
+See [version selection](#selecting-the-pyrn-version).
 
 ## Basic CI workflow with `--cov-sysmon`
 
-Pin to a full commit SHA (recommended for supply-chain hygiene) or a release tag:
+This step assumes Python 3.12 or newer with pytest and coverage installed.
+The [complete workflow](https://github.com/dariuszpanas/pyrn/blob/main/examples/ci-pytest-coverage.yml)
+includes checkout, dependency installation and a pinned Action commit.
 
 ```yaml
 - name: Run pytest suite via pyrn
@@ -58,24 +69,28 @@ Pin to a full commit SHA (recommended for supply-chain hygiene) or a release tag
     receipt-out: artifacts/pyrn-receipt.json
 ```
 
-!!! tip "Worker sizing on hosted 4-vCPU runners"
-    Standard hosted `ubuntu-latest` runners expose 2 physical / 4 logical cores (`physical=2, logical=4`). Passing `workers: "4"` utilizes all 4 vCPUs on hosted CI runners, while leaving `workers: auto` uses the physical-core anti-SMT + cgroup budget ideal for bare-metal workstations and Kubernetes pods.
+!!! tip "Worker sizing"
+    Omit `workers` to use the detected CPU and memory budget. The example
+    requests four workers explicitly. Check [worker sizing](resource-budgeting.md)
+    before choosing a count for a hosted runner or container.
 
 !!! note "`pytest-cov` flags in `addopts` are stripped automatically"
     `pyrn` boots workers with `-p no:cov` and strips `--cov*` flags from `pyproject.toml`, `pytest.toml`, `pytest.ini`, and `PYTEST_ADDOPTS`. Always enable coverage explicitly via `cov-sysmon: "true"` or one of the `cov-*` action inputs (`cov-out`, `cov-source`, `cov-report`, `cov-fail-under`).
 
 ## TIA + CAS cache workflow
 
-Combine `actions/checkout@v4` (`fetch-depth: 0`) and `actions/cache@v4` with `tia: "true"` and `cache: "true"` to skip unaffected tests and serve unchanged passing test closures in milliseconds:
+For pull requests, fetch the base history and restore the result cache before
+running the affected tests. The [full example](https://github.com/dariuszpanas/pyrn/blob/main/examples/tia-shadow.yml)
+also previews the selection.
 
 ```yaml
-- uses: actions/checkout@v4
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     fetch-depth: 0
     persist-credentials: false
 
 - name: Restore pyrn CAS cache
-  uses: actions/cache@v4
+  uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
   with:
     path: ${{ runner.temp }}/pyrn-cache
     key: pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-${{ github.sha }}
@@ -104,14 +119,14 @@ Combine `actions/checkout@v4` (`fetch-depth: 0`) and `actions/cache@v4` with `ti
 To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.environ` reads once and reuse them across PR planning and incremental runs, pass `trace-out` (which automatically enables `--trace`) and optionally feed a restored trace file back via `trace-in`:
 
 ```yaml
-- uses: actions/checkout@v4
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     fetch-depth: 0
     persist-credentials: false
 
 - name: Restore pyrn dynamic trace
   id: trace-cache
-  uses: actions/cache@v4
+  uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
   with:
     path: artifacts/pyrn-trace.json
     key: pyrn-trace-${{ runner.os }}-py312-${{ github.sha }}
@@ -146,7 +161,7 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
 ```
 
 Checking for the restored file covers both a first run and a `restore-keys` prefix match.
-With a prefix match, `actions/cache@v4` sets `cache-hit: false` even when it restores a file.
+With a prefix match, `actions/cache` sets `cache-hit: false` even when it restores a file.
 Pyrn can merge newly executed traces with previous entries, including on incremental runs.
 For downstream steps, check `${{ steps.pyrn.outputs.trace-path }}` and verify that the
 current step produced a trace. A previously restored file can still exist if export was skipped.
@@ -222,8 +237,8 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `plain` | `"false"` | Disable ANSI colors and Unicode box borders (`--plain`). |
 | `tb` | `""` | Failure traceback format for `run`: `auto`, `short`, `long`, `full`, `line`, or `no`. |
 | `progress` | `"auto"` | Select [run progress](#following-long-runs-unreleased) with `auto`, `log` or `off` (Unreleased). |
-| `verbose` | `""` | Output verbosity for `run`: `0`/`false` (default), `1`/`true` (`-v`), or `2` (`-vv`). |
-| `quiet` | `"false"` | Decrease output verbosity and suppress the `Diagnostics` panel (`-q` / `--quiet`). |
+| `verbose` | `"1"` | For `run`, use `1`/`true` for individual results, `0`/`false` for compact updates or `2` for full failure details. The new default is Unreleased. |
+| `quiet` | `"false"` | Override verbosity and suppress routine progress, individual results and automatic diagnostics (`-q`). |
 | `no-capture` | `"false"` | Disable pytest capture and stream live worker stdout (`-s` / `--no-capture`). |
 | `capture` | `""` | Pytest output capturing method for `run`: `fd`, `sys`, `no`, or `tee-sys` (`--capture`). |
 | `override-ini` | `""` | Newline-separated pytest ini overrides forwarded as `-o KEY=VAL`. |
@@ -235,7 +250,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `no-sqlite-template` | `"false"` | Disable SQLite migration template cloning (`--no-sqlite-template`). |
 | `all-files` | `"false"` | List every selected file in `plan` output (`--all-files`). |
 | `extra-args` | `""` | Extra pytest arguments forwarded after `--` (supports multiline inputs, quoted arguments, and Windows backslash paths). |
-| `version` | See [version note](#selecting-the-pyrn-version) | Verified release version of `pyrn` to install. |
+| `version` | `""` | Install a specific release. An empty value uses the version in the Action checkout. See the [v0.5.0 exception](#selecting-the-pyrn-version). |
 | `step-summary` | `"true"` | Append a structured Markdown summary table to `$GITHUB_STEP_SUMMARY`. |
 
 ## Action outputs

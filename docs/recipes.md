@@ -76,67 +76,32 @@ pyrn run --repo . -w auto --no-sqlite-template tests/integration/test_migrations
 
 ## GitHub Actions CI workflow
 
-Use `fetch-depth: 0` so `--base origin/main` diffs against the real merge base without network
-fetches, cache `.pyrn-cache` between runs, and emit bounded receipts and KV metrics:
+Start from one of the complete workflows. Both install the project's test
+dependencies with `uv` and pin the Action and CLI to the published 0.5.0 release.
+
+- [Full suite with coverage](https://github.com/dariuszpanas/pyrn/blob/main/examples/ci-pytest-coverage.yml)
+  runs on pull requests and pushes to `main`. Adjust the coverage threshold for your project.
+- [Preview and run affected tests](https://github.com/dariuszpanas/pyrn/blob/main/examples/tia-shadow.yml)
+  fetches the base history, restores the result cache and runs the selected tests
+  with the `verify` role.
+
+Once your workflow has checked out the project and installed its test dependencies,
+this step runs the full suite using the detected worker budget.
 
 ```yaml
-name: Tests
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-
-permissions:
-  contents: read
-
-jobs:
-  pytest:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: astral-sh/setup-uv@v6
-        with:
-          python-version: "3.12"
-
-      - name: Install project dependencies
-        run: uv sync --frozen
-
-      - name: Restore pyrn CAS cache
-        uses: actions/cache@v4
-        with:
-          path: .pyrn-cache
-          key: pyrn-${{ runner.os }}-py312-${{ hashFiles('uv.lock', 'pyproject.toml') }}
-          restore-keys: |
-            pyrn-${{ runner.os }}-py312-
-
-      - name: Run impacted tests on PRs (full suite on main)
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            pyrn run --repo . \
-              --tia --base origin/main \
-              --cache --cache-dir .pyrn-cache \
-              --role verify --tier strict \
-              -w auto \
-              --metrics-kv \
-              --receipt-out receipt.json
-          else
-            pyrn run --repo . \
-              --cache --cache-dir .pyrn-cache \
-              --role verify --tier full \
-              -w auto \
-              --metrics-kv \
-              --receipt-out receipt.json
-          fi
-
-      - name: Prune aged cache entries
-        if: always()
-        run: pyrn cache prune --repo . --cache-dir .pyrn-cache --max-age-days 30
+- name: Run tests
+  uses: dariuszpanas/pyrn@v0.5.0
+  with:
+    version: "0.5.0"
+    command: run
+    tier: full
+    receipt-out: artifacts/receipt.json
 ```
+
+!!! note "Unreleased"
+    With a matching CLI, the [Action streams each test](github-actions.md#following-long-runs-unreleased)
+    by default. Set `verbose: "0"` for compact updates or `quiet: "true"` for a
+    summary without routine progress. [Changelog](changelog.md#unreleased)
 
 ## Docker and Kubernetes ARC runner pods
 

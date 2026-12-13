@@ -9,265 +9,125 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Added
 
-- **Run progress** shows a colored bar on interactive terminals and plain
-  status lines in CI. Use `pyrn run -v --progress log` to see the percentage
-  complete with each test's outcome and duration. Percentages round down
-  to whole numbers. The Action accepts the same `progress` modes, including
-  `off` for a final report only.
-  [#463](https://github.com/dariuszpanas/pyrn/issues/463)
-- **Readable terminal reports** use the available width, wrap long verbose
-  results and group coverage with the summary and diagnostics. Wide coverage
-  tables keep their numeric columns aligned.
-  [#464](https://github.com/dariuszpanas/pyrn/issues/464)
-  [#465](https://github.com/dariuszpanas/pyrn/issues/465)
-- The [benchmark page](benchmarks.md) now shows the current release and
-  the latest measured unreleased build, with a comparison of 12 and 24 workers
-  on the same 12-core machine.
-- **Windows crash reports** include the worker PID and any exit code observed after a
-  connection failure, before the supervisor starts cleanup.
-  [Windows worker exits](https://github.com/dariuszpanas/pyrn/issues/259)
-- **Trace exports** can omit environment dependency names with `--redact-trace-env`.
-  Replaying an affected record requires a fresh test run. The private cache continues
-  to track environment dependencies.
-  [Environment name redaction](https://github.com/dariuszpanas/pyrn/issues/420)
-- **Verify cache outputs** can preserve independent results when the bytes of a declared
-  Git-ignored text output change. The setting is opt-in and applies to cold Verify result caching.
-  [Generated asset investigation](https://github.com/dariuszpanas/pyrn/issues/344)
-- [`[runner].non_fixture_imports`](https://github.com/dariuszpanas/pyrn/issues/413) lets
-  independent files run on separate workers when a package `conftest.py` imports an external
-  name you have verified is not a fixture.
+- Add `--progress` to `pyrn run` with `auto`, `log`, and `off` modes. Show a progress bar
+  in interactive terminals and flush status lines to stderr in CI during long tests. Use
+  `-v --progress log` to see each test ID, outcome, duration, and percentage complete.
+  Progress stays below 100% while workers are still collecting tests (`#463`).
+- Add `--redact-trace-env` for `--trace-out` and `--json-out`, and `--pyrn-redact-trace-env`
+  for the standalone pytest plugin. Omit environment variable names from exported traces
+  and rerun affected tests on replay. Local cache entries retain their dependencies (`#420`).
+- Add `[runner].non_fixture_imports` for exact external names in a package `conftest.py`.
+  Declare an import you have verified cannot provide fixtures so independent files can
+  run on separate workers (`#413`).
+- Add `[runner].verify_cache_output_paths` for existing Git-ignored `.txt` outputs.
+  During cold Verify runs, content changes to declared outputs can leave independent
+  results cached. Tests that read those contents still run (`#344`).
+- Include the worker PID and any observed exit code in Windows crash diagnostics before
+  cleanup begins (`#259`).
+- Add a code of conduct, GitHub forms for bug reports and feature requests, and a pull
+  request template. Explain how to report a problem with a small, shareable example.
 
 ### Changed
 
-- **Strict Verify** can reuse a passing assertion after a change to an unrelated
-  dataclass method. The worker checks the assertion's inputs after pytest setup
-  and still runs teardown. [Pydantic alias edits](https://github.com/dariuszpanas/pyrn/issues/308)
-- **Verify caching** gives a stopping AnyIO worker a chance to exit before checking
-  session hooks with explicitly disabled inline-snapshot.
-  [FastAPI warm reuse](https://github.com/dariuszpanas/pyrn/issues/407)
-- **Strict cache keys** can retain a verified test result after a sibling test's data file
-  changes. Shared fixture inputs, collection reads and directory consumers stay protected.
-  [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
-- **Strict cache keys** can preserve independent results for literal class attribute
-  reads and simple exports alongside a dictionary of functions. Source readers and
-  eager calls still depend on the observed code. Editing a definition that contains
-  `global` or `nonlocal` invalidates importers so pytest can report a scope error
-  during collection. [Scope declarations](https://github.com/dariuszpanas/pyrn/issues/444)
-  [Class field reads](https://github.com/dariuszpanas/pyrn/issues/308)
-  · [Encoder dependencies](https://github.com/dariuszpanas/pyrn/issues/314)
-- **Verify CAS** does less work when loading and storing dependency traces.
-  It retains matching checkout traces, merges updates, and builds indexes in parallel on large runs.
-  Dependency analysis starts the file-level walk as soon as source inspection or namespace access
-  requires the conservative fallback.
-  [Cache reuse investigation](https://github.com/dariuszpanas/pyrn/issues/219)
-- **Linux x86-64 musl binaries** use mimalloc to reduce dependency analysis time.
-  [Linux wheel measurements](https://github.com/dariuszpanas/pyrn/issues/260)
-- **Strict Verify scheduling** separates small test files that may trigger reflection
-  during collection from other small files before the first run. This includes
-  modules that define a class with union or generic fields on a base imported
-  from the project. Later runs use observations saved with the local timings.
-  When pytest identifies the modules that triggered reflection in a batch,
-  Verify can schedule the other files separately on the next run. Each test
-  still needs a clean trace before its result can be reused.
-  [Pydantic collection](https://github.com/dariuszpanas/pyrn/issues/312) ·
-  [FastAPI signatures](https://github.com/dariuszpanas/pyrn/issues/317)
-- **Verify caching** can keep independent CLI tests cached when a pytest
-  parameter shares a name with a function in an imported module. This
-  requires verified direct values for every variant and a live check for
-  distribution metadata. Fixture grouping and teardown checks still apply.
-  [Direct pytest parameters](https://github.com/dariuszpanas/pyrn/issues/452)
-- **Verify caching on Linux** can reuse a test that runs a script with
-  `runpy.run_module` after an unrelated dependency changes. With symbol
-  tracing, Verify checks the executed source and paths where a new package
-  could take precedence. This requires CPython 3.12.15 and pytest 9.1.1 or 9.2.0.
-  [FastAPI encoder edits](https://github.com/dariuszpanas/pyrn/issues/314)
-- **Parallel Verify** can run one batch of small helper tests early on a
-  fresh cache. This can keep unrelated imports on the same worker from
-  invalidating the batch after a change. Each test keeps its dependency checks.
-  [FastAPI encoder edits](https://github.com/dariuszpanas/pyrn/issues/314)
-- **Parallel Verify** can keep partially cached files away from workers
-  that collect tests with reflection. This reduces the chance that a
-  shared import changes the cache key for tests that already passed.
-  [Pydantic reuse](https://github.com/dariuszpanas/pyrn/issues/312)
-- **Cold Verify runs** can start a whole file earlier when multiple tests
-  use a helper that launches a subprocess. This applies to parallel strict
-  Verify with symbol tracing before timings are available. Fixture and worker
-  groups stay together.
-  [FastAPI telemetry](https://github.com/dariuszpanas/pyrn/issues/322)
-- **Test impact analysis** tracks individual files when a nested directory helper is used
-  only for direct, literal file reads. Edits to sibling files can now reuse cached results.
-  [Local path helpers](https://github.com/dariuszpanas/pyrn/issues/414)
-- **Detailed JSON reports** serialize directly from run results and traces. Large reports can stage
-  encoded JSON in a temporary file to reduce peak process memory.
-  [Report performance](https://github.com/dariuszpanas/pyrn/issues/309)
-  · [Large report memory](https://github.com/dariuszpanas/pyrn/issues/372)
-- **Warm scheduling** uses historical durations to spread slower functions across workers
-  in eligible sharded files. Shared fixture and lifecycle restrictions still apply.
-  [FastAPI telemetry scheduling](https://github.com/dariuszpanas/pyrn/issues/322)
+- Stream individual test results by default in the GitHub Action with `verbose: "1"` and
+  `progress: auto` in CI. Use `progress: log` to request line-by-line updates explicitly,
+  `verbose: "0"` for compact status updates, or `progress: off` for the final report only
+  (`#463`).
+- Use `TERMINAL_WIDTH`, then `COLUMNS`, then the destination terminal width, with a
+  96-column fallback. Preserve long test IDs, Unicode parameters, outcomes, and timings
+  in `-v` and `-vv` output, including on terminals wider than 140 columns. Group terminal
+  coverage with the summary and diagnostics while keeping wide tables aligned (`#464`, `#465`).
+- Reuse eligible passing assertions after unrelated dataclass method edits, including
+  Pydantic alias changes. In cold strict Verify runs with symbol tracing on CPython 3.12
+  and pytest 9.1.1, check the assertion and its inputs after setup. Run the test if they
+  changed and always run teardown (`#308`).
+- Keep independent FastAPI CLI and tutorial tests cached after an encoder edit while
+  rerunning its consumers. Track literal class attributes and function registries more
+  precisely. On Linux with CPython 3.12.15 and pytest 9.1.1 or 9.2.0, also verify scripts
+  executed by `runpy.run_module` with symbol tracing (`#314`).
+- Track individual data files when a local helper returns a directory used only for literal
+  file reads. A change to one test's data can leave sibling tests cached. Shared fixture
+  inputs, collection reads, and directory listings still count (`#399`, `#414`).
+- Separate small files that inspect types during collection from independent files in
+  parallel Verify runs. Use prior collection observations to protect partial cache hits
+  when idle workers pick up more files (`#312`, `#317`).
+- Start eligible subprocess-heavy files earlier on cold runs and use recorded test
+  durations to balance function shards on warm runs. Keep fixture and worker groups
+  intact (`#322`).
+- Reduce Verify cache overhead by reusing checkout traces, merging and indexing large
+  snapshots in parallel, and skipping unnecessary dependency analysis. Use mimalloc for
+  Linux x86-64 musl binaries (`#219`, `#260`, `#337`).
+- Serialize detailed JSON reports directly from results and traces. Stage large reports
+  in a temporary file to reduce peak memory use (`#309`, `#372`).
+- Limit the [benchmark page](https://dariuszpanas.github.io/pyrn/benchmarks.html) to the
+  current release and latest measured unreleased build. Compare 12 and 24 workers on the
+  same 12-core host (`#343`).
 
 ### Fixed
 
-- A [Verify fallback](caching.md) now reports the second run's passing cases
-  and worker slots while preserving earlier failures. Parameter IDs containing
-  memory addresses could previously inflate the totals. Verify also checks
-  inherited fixture and import observations before skipping an assertion.
-  [Alias edit qualification](https://github.com/dariuszpanas/pyrn/issues/308)
-
-- **Verify cache keys** now account for removed parameter variants when
-  you rerun a whole file. A partial run keeps the observations for cached
-  siblings. The default lookup still includes dependencies from cases
-  known only to the shared cache.
-  [Trace merging](https://github.com/dariuszpanas/pyrn/issues/455)
-- **Verify cache** now tracks checkout directories that external pytest hooks scan
-  during startup or collection. A change to a file's size could previously leave a
-  cached pass in place when the plugin read the size from a directory entry.
-  [Plugin directory reads](https://github.com/dariuszpanas/pyrn/issues/442)
-- **Verify caching on Linux** can reuse a test when a pytest hook imports a package
-  that contains an unused network function. Verify still checks directory entries,
-  indexed files and code executed during collection.
-  [Imports during Django setup](https://github.com/dariuszpanas/pyrn/issues/406)
-- **Heavy-file sharding** keeps a module together by default when it registers a
-  module fixture through an alias of `pytest.register_fixture`. Previously, setup
-  and teardown could run once per shard.
-  [Fixture registration aliases](https://github.com/dariuszpanas/pyrn/issues/438)
-- **Unix worker cleanup** now signals the worker's process group directly.
-  On some Linux hosts, interrupting a run or failing to start a worker
-  pool could leave subprocesses running.
-  [Worker group cleanup](https://github.com/dariuszpanas/pyrn/issues/456)
-- **Windows uv self-update** keeps the installed executable in place when `uv` is missing
-  from PATH and reports the saved executable path if a rollback fails.
-  [Windows self-update recovery](https://github.com/dariuszpanas/pyrn/issues/355)
-- **Test impact analysis** includes readers of runtime-selected paths when planning a
-  data file edit. The plan explains how to narrow broad selections with a symbol trace.
-  [Dynamic path readers](https://github.com/dariuszpanas/pyrn/issues/419)
-
-- **Verify audit capture** confirms that Python delivers audit events to the worker.
-  A refused registration keeps that worker's results out of the cache and starts a
-  fresh runtime cache partition on upgrade.
-  [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)
-- **Audit callback dependencies** keep results uncached when Python reports another
-  audit hook registration during a worker's lifetime. A callback can observe code
-  while Python tracing is suspended.
-  [Audit callback dependencies](https://github.com/dariuszpanas/pyrn/issues/387)
-- **Verify cache reuse on Linux** can continue when a worker observes the standard
-  `filelock` fork callback on CPython 3.12. Tests that fork still run, and an unknown
-  callback or a change to the verified callback disables reuse.
-  [Fork callback handling](https://github.com/dariuszpanas/pyrn/issues/406)
-- **Python startup callbacks** can retain state across daemon requests. Verify now
-  runs without result reuse in daemon environments with opaque Python startup code.
-  Fresh-process runs use a new cache partition for those environments.
-  [Startup callback state](https://github.com/dariuszpanas/pyrn/issues/389)
-
-- **Directory listing dependencies** invalidate Verify cache results when directory entries change,
-  including Git-ignored entries. Independent tests can still reuse cached results.
-  [Directory inventory issue](https://github.com/dariuszpanas/pyrn/issues/357)
-- **Memoized Python metadata lookups** retain their repository directory dependencies when a
-  worker reuses a lookup across tests. Verify starts a fresh result cache partition on upgrade.
-  [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
-- **Empty metadata lookups** can keep their cached results after a content edit inside
-  a verified directory, even when stock Python and pytest also scan it during collection
-  on Linux with CPython 3.12.15 and pytest 9.1.1. An independent test can also keep
-  its result when another test in the file evaluates an annotation and both verify
-  the same lookup. The test with the reflection warning always runs. Membership
-  changes and direct reads still invalidate their consumers.
-  [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
-- **Verify metadata lookups** can reuse passing results when a test replaces a declared
-  output at the checkout root. This requires a verified absence of distribution metadata
-  throughout the run. Ordinary directory listings still use the full inventory.
-  [Root metadata dependencies](https://github.com/dariuszpanas/pyrn/issues/407)
-- **FastAPI endpoint contexts** require an observed source lookup before Verify reuses the
-  reader's result. Moving the endpoint to another line invalidates that result.
-  [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
-- **FastAPI traces** flag a memoized file, line number or function name that disagrees
-  with the current endpoint. The diagnostic leaves FastAPI's return value unchanged.
-  [Endpoint memo mismatches](https://github.com/dariuszpanas/pyrn/issues/434)
-
-- **Python startup inputs** invalidate Verify cache results when an indexed file could affect
-  `sitecustomize` or `usercustomize` before tracing begins.
-  The same check protects pytest imports from explicit Python search paths.
-  Record checkout data reads during pytest dependency imports and external plugin startup.
-  [Python startup dependencies](https://github.com/dariuszpanas/pyrn/issues/347)
-  · [External pytest plugin startup reads](https://github.com/dariuszpanas/pyrn/issues/351)
-  · [Pytest imports before tracing](https://github.com/dariuszpanas/pyrn/issues/353)
-  · [Early pytest dependency reads](https://github.com/dariuszpanas/pyrn/issues/360)
-- **External pytest collection hooks** retain observed checkout data dependencies across
-  collection units on the same worker. [Collection inputs](https://github.com/dariuszpanas/pyrn/issues/358)
-- **Subprocess tracing** omits command arguments and inline scripts from newly captured
-  dependencies. TIA conservatively selects the calling test file after repository changes
-  because the child can read files outside the tracer's view.
-  [Subprocess arguments](https://github.com/dariuszpanas/pyrn/issues/412)
-- **Python source line readers** invalidate Verify results after comment-only dependency edits.
-  This covers code line tables, bytecode instruction metadata, and formatted disassembly.
-  [Line tables](https://github.com/dariuszpanas/pyrn/issues/377)
-  · [Formatted disassembly](https://github.com/dariuszpanas/pyrn/issues/379)
-- **Pytest fixture lifetimes** keep package setup and teardown across files, including at
-  the checkout root. Computed parametrization scopes keep files on one worker. Reused
-  pytest 9.1 workers refresh root fixture bindings and preserve active session fixtures.
-  A Verify cache miss reruns the selected package fixture group or consumers of a module
-  fixture with deferred teardown.
-  [Package initializer lifetimes](https://github.com/dariuszpanas/pyrn/issues/334)
-  · [Package fixture cache fix](https://github.com/dariuszpanas/pyrn/issues/340)
-  · [Module fixture cache fix](https://github.com/dariuszpanas/pyrn/issues/348)
-- **Module fixture sharding** uses the effective environment of each run. Set or unset
-  `PYRN_SHARD_MODULE_FIXTURES` on a daemon client request without restarting the daemon.
-  Verify keeps enabled and disabled results in separate cache partitions. The first run
-  after upgrading repopulates the result cache.
-  [Daemon fixture sharding](https://github.com/dariuszpanas/pyrn/issues/391)
-- **Package fixture discovery** keeps independent tests separate when a package conftest
-  imports a simple FastAPI or Typer application. Real package fixtures still share setup
-  and teardown.
-  [Application imports](https://github.com/dariuszpanas/pyrn/issues/424)
-- **Async test affinity** keeps shared async fixture lifetimes together when Python declarations
-  use tabs, repeated whitespace, or explicit line continuations.
-  [Async fixture issue](https://github.com/dariuszpanas/pyrn/issues/370)
-- **Worker affinity** keeps files with the same pytest `xdist_group` on one worker, including
-  aliases imported from a shared module. It preserves parallel scheduling with the reviewed Devtools and
-  Executing versions. [Worker groups](https://github.com/dariuszpanas/pyrn/issues/257)
-  · [Devtools compatibility](https://github.com/dariuszpanas/pyrn/pull/249)
-- **Edits during a run** invalidate results and traces that could have observed the changes.
-  Refresh stale Python bytecode and daemon imports after a file is edited and restored.
-  [Run input checks](https://github.com/dariuszpanas/pyrn/issues/315)
-- **Dependency tracing** preserves independent Verify cache hits when CPython 3.12 traces verify
-  checkout paths, interpreter-prefix normalization, passive imports, and deferred namespace reads.
-  Verify can reuse Flask results when the loaded module's root path is proven from its source.
-  Dependencies on interpreter paths and executed reflective code still affect reuse.
-  [Interpreter prefix checks](https://github.com/dariuszpanas/pyrn/issues/269)
-  · [Package namespace reads](https://github.com/dariuszpanas/pyrn/issues/305)
-  · [Flask root paths](https://github.com/dariuszpanas/pyrn/issues/398)
-- **Python type introspection** can keep Verify cache reuse for resolved annotations, type registries,
-  and dataclass field reads on CPython 3.12. Use resolved signature reads when stock pytest-timeout
-  or reviewed Trio threads stay in their observed native waits. Verify exact positional partials
-  with resolved annotations in a single-threaded worker or during collection with observed Trio waits.
-  Verify also checks bound Python methods and class methods, including partials that supply one
-  positional argument. It tracks the method source and checks annotations even on parameters
-  omitted from the resulting signature.
-  Positional default tuples that can invoke custom callbacks retain the reflection taint.
-  Signature checks also skip cache reuse for custom function dictionaries without
-  invoking their `items()` methods.
-  A three-argument call to an imported `typing._eval_type` can reuse results for an
-  already resolved class. Verify checks the imported name and the module binding on
-  every call. [Pydantic annotation evaluation](https://github.com/dariuszpanas/pyrn/issues/312)
-  When a version check defines a wrapper for `typing.get_type_hints`, Verify can
-  preserve unrelated results after confirming the binding at module return.
-  Calling the wrapper or assigning the evaluator directly still requires execution.
-  Checked signatures, type evaluation calls, and boot-time dataclass field reads retain
-  the taint when the worker observes a registered garbage collection callback. The
-  reflection policy starts a fresh runtime cache partition so earlier passes are verified again.
-  [Annotation checks](https://github.com/dariuszpanas/pyrn/issues/302)
-  · [Signature reuse](https://github.com/dariuszpanas/pyrn/issues/317)
-  · [Dataclass callbacks](https://github.com/dariuszpanas/pyrn/issues/383)
-- **Plugin compatibility** allows Verify cache reuse with reviewed inline-snapshot 0.37.0 in explicit
-  disable mode and with tests that restore stock pytest logging. Workers still finish plugin cleanup.
-  [Inline Snapshot support](https://github.com/dariuszpanas/pyrn/issues/271)
-  · [Flask logging fix](https://github.com/dariuszpanas/pyrn/pull/248)
-- **Windows worker startup** retries script verification if Windows briefly denies shared
-  reads and identifies the failed step if access remains unavailable.
-  [Windows worker startup](https://github.com/dariuszpanas/pyrn/issues/311)
-- The **GitHub Action** defaults to the binary version recorded in the action checkout.
-  [Action version selection](https://github.com/dariuszpanas/pyrn/issues/341)
-- **Django detection** lets projects define their own `admin_user` fixture without sending tests
-  to the Django worker lane or adding Django model and admin dependencies.
-  [Fixture detection](https://github.com/dariuszpanas/pyrn/issues/411)
+- Resolve the GitHub Action's default binary version from its own checkout so a tagged
+  action installs the matching release. An explicit `version` still takes precedence (`#341`).
+- Honor `--tb short` for collection errors even with `-vv` (`#464`).
+- Keep independent files eligible for parallel execution when a package `conftest.py`
+  imports a simple FastAPI or Typer application. Require Django context before routing
+  tests with an `admin_user` fixture to Django workers (`#411`, `#424`).
+- Select tests that compute file paths at runtime when a data file changes. Explain
+  how symbol tracing can narrow a broad selection in `pyrn plan`. Keep path aliases
+  local to the Python functions that define them (`#253`, `#419`).
+- Omit subprocess arguments and inline scripts from new traces. Rerun callers after
+  repository changes because the tracer cannot observe files read by a child process.
+  Earlier trace files can still contain arguments (`#412`).
+- Count passing cases and worker slots once when Verify discards cache hits and reruns
+  the selection, even if parameter IDs change between processes. Retain earlier failures
+  and flaky results (`#308`).
+- Refresh dependencies when parameter variants disappear from a full run. Preserve cached
+  siblings during partial runs and keep dependencies known only to the shared cache.
+  Distinguish direct pytest parameters from fixtures with the same name (`#452`, `#455`).
+- Invalidate results and traces after edits during a run, even when the original bytes
+  are restored. Refresh stale bytecode and daemon imports (`#315`).
+- Track checkout inputs read by Python startup code, early pytest imports, and external
+  plugins. Retain hook dependencies across collection units on the same worker
+  (`#347`, `#351`, `#353`, `#358`, `#360`).
+- Verify Python audit hook registration before reusing results. Disable reuse for
+  unverified callbacks and daemon sessions with opaque startup code. The first Verify
+  run after upgrading repopulates the affected cache entries (`#385`, `#387`, `#389`).
+- Invalidate directory readers when entries change, including Git-ignored files.
+  Track plugin scans and memoized distribution lookups. Preserve eligible empty metadata
+  lookups across content-only edits and writes to declared outputs when Verify confirms
+  that no distribution metadata appeared (`#357`, `#401`, `#403`, `#407`, `#442`).
+- Invalidate source readers after line-number changes, including comment-only edits
+  observed through Python line tables or disassembly. Rerun importers when edits to
+  `global` or `nonlocal` declarations could cause a collection error (`#377`, `#379`, `#444`).
+- Track FastAPI endpoint source locations and flag stale memoized filenames, line numbers,
+  or function names without changing FastAPI's return value (`#405`, `#434`).
+- Preserve independent Verify results when Python normalizes checkout paths, imports
+  unused names, or resolves a Flask application's root path. Keep direct reads of
+  interpreter installation paths in cache keys (`#255`, `#263`, `#269`, `#305`, `#398`).
+- Reuse results for verified annotations, dataclass fields, type registries, and bound
+  method or partial function signatures on CPython 3.12. Keep running tests when custom
+  defaults, function dictionaries, or garbage collection callbacks could affect those
+  checks (`#302`, `#312`, `#317`, `#383`).
+- Preserve eligible Verify hits when a test restores standard pytest logging or when
+  inline-snapshot 0.37.0 is explicitly disabled. Let AnyIO workers exit before checking
+  session completion (`#248`, `#271`, `#407`).
+- On Linux, recognize the standard `filelock` fork callback and distinguish ordinary
+  Python import scans from executing code during Django setup. Tests that fork or call
+  the network still run (`#406`).
+- Keep package setup and teardown together across files, including root packages.
+  On a cache miss, rerun the affected package fixture group or consumers of a module
+  fixture with deferred teardown (`#334`, `#340`, `#348`).
+- Respect computed parametrization scopes, multiline async test declarations, and
+  aliases of `pytest.register_fixture` when deciding whether to split a file. Honor
+  `PYRN_SHARD_MODULE_FIXTURES` on each daemon request and separate the corresponding
+  Verify cache entries (`#370`, `#391`, `#438`).
+- Keep files sharing a pytest `xdist_group` on one worker, including markers imported
+  through aliases. Restore parallel execution with compatible Devtools and Executing
+  versions (`#249`, `#257`).
+- Stop Unix worker process groups on interruption or failed pool startup so child
+  processes in the group do not outlive the run (`#456`).
+- Retry Windows worker script verification after transient sharing errors. Keep the
+  installed executable in place when `uv` is missing during self-update and report the
+  recovery path if rollback fails (`#311`, `#355`).
 
 ## [0.5.0] - 2026-12-08
 

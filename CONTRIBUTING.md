@@ -1,8 +1,17 @@
 # Contributing to `pyrn`
 
-Thank you for contributing to `pyrn`. The full contributor guide is published in the
-[Contributing documentation](https://dariuszpanas.github.io/pyrn/contributing.html)
-([docs/contributing.md](docs/contributing.md)).
+Thanks for helping improve PyRN. A small failing example, a clearer explanation
+or a focused fix is welcome. Please follow the [Code of conduct](CODE_OF_CONDUCT.md).
+
+- **Report a bug or suggest a feature** through the [issue forms](https://github.com/dariuszpanas/pyrn/issues/new/choose).
+  A synthetic example is fine if you cannot share your project. Remove credentials,
+  private paths and personal data before posting.
+- **Report a suspected vulnerability** privately using the [security policy](SECURITY.md).
+  Keep sensitive details out of public issues and pull requests.
+- **Send a change** from a `fix/` or `feat/` branch into `main`. Describe the effect
+  and how you checked it. Link a related issue if one exists. Plain prose
+  works well. If you include a task list, CI expects every item checked. The
+  [contributor guide](docs/contributing.md) covers tests, wheels and documentation.
 
 ## Workspace Overview
 

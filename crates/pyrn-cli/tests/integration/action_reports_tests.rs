@@ -89,6 +89,19 @@ fn extract_step_script(action_yml: &str, step_name: &str) -> String {
     lines.join("\n") + "\n"
 }
 
+// Exercise the metadata defaults that GitHub supplies, independently of the
+// Bash step's fallback values for callers invoking its script directly.
+fn action_input_default(input: &str) -> &'static str {
+    let mut lines = include_str!("../../../../action.yml").lines();
+    let key = format!("  {input}:");
+    assert!(lines.any(|line| line == key), "missing input {input}");
+    lines
+        .take_while(|line| line.starts_with("    "))
+        .find_map(|line| line.strip_prefix("    default: "))
+        .unwrap_or_else(|| panic!("missing default for {input}"))
+        .trim_matches('"')
+}
+
 fn to_posix(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
@@ -271,9 +284,9 @@ impl ActionHarness {
             .env("PYRN_INPUT_JUNITXML", "")
             .env("PYRN_INPUT_JUNIT_SUITE_NAME", "")
             .env("PYRN_INPUT_TB", "")
-            .env("PYRN_INPUT_PROGRESS", "auto")
-            .env("PYRN_INPUT_VERBOSE", "")
-            .env("PYRN_INPUT_QUIET", "false")
+            .env("PYRN_INPUT_PROGRESS", action_input_default("progress"))
+            .env("PYRN_INPUT_VERBOSE", action_input_default("verbose"))
+            .env("PYRN_INPUT_QUIET", action_input_default("quiet"))
             .env("PYRN_INPUT_NO_CAPTURE", "false")
             .env("PYRN_INPUT_CAPTURE", "")
             .env("PYRN_INPUT_OVERRIDE_INI", "")
@@ -699,6 +712,98 @@ fn action_rejects_stale_reports_on_missing_target_malformed_config_startup_and_i
 }
 
 #[test]
+fn action_defaults_stream_test_timings_and_percentages_before_completion() {
+    use std::io::{BufRead, BufReader};
+
+    assert_eq!(action_input_default("progress"), "auto");
+    assert_eq!(action_input_default("verbose"), "1");
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let Some(harness) = ActionHarness::new(work.path(), python) else {
+        return;
+    };
+    let repo = work.path().join("repo");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("tests/test_progress.py"),
+        r#"from pathlib import Path
+import time
+
+def test_first():
+    pass
+
+def test_last():
+    gate = Path(__file__).resolve().parents[2] / "first-line-seen"
+    deadline = time.monotonic() + 15
+    while not gate.exists():
+        assert time.monotonic() < deadline, "first outcome did not arrive during execution"
+        time.sleep(0.05)
+"#,
+    )
+    .unwrap();
+    let gh_out = work.path().join("gh_out.txt");
+    let mut child = harness
+        .cmd(
+            "run",
+            &repo,
+            &gh_out,
+            &work.path().join("summary.md"),
+            &[
+                ("GITHUB_ACTIONS", "true"),
+                ("PYRN_INPUT_PLAIN", action_input_default("plain")),
+                ("PYRN_INPUT_METRICS_KV", action_input_default("metrics-kv")),
+                ("PYRN_INPUT_TARGETS", "tests/test_progress.py"),
+                ("TERMINAL_WIDTH", "160"),
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let gate = work.path().join("first-line-seen");
+    let reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut log = String::new();
+        loop {
+            let start = log.len();
+            if reader.read_line(&mut log).unwrap() == 0 {
+                return log;
+            }
+            let row = &log[start..];
+            if row.starts_with("tests/test_progress.py::test_first PASSED (")
+                && row.ends_with("ms) 50%\n")
+            {
+                fs::write(&gate, "").unwrap();
+            }
+        }
+    });
+    let output = child.wait_with_output().unwrap();
+    let log = reader.join().unwrap();
+    let summary = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{log}\n{summary}");
+    assert_eq!(log.matches("::test_first PASSED").count(), 1, "{log}");
+    assert!(
+        log.lines().any(|line| {
+            line.starts_with("tests/test_progress.py::test_last PASSED (")
+                && line.ends_with("ms) 100%")
+        }),
+        "{log}"
+    );
+    assert!(!log.contains(['\r', '\x1b']), "{log:?}");
+    assert!(!summary.contains("::test_first PASSED"), "{summary}");
+    assert!(summary.contains("PYRN_METRIC"), "{summary}");
+    assert_eq!(
+        parse_github_output(&gh_out)
+            .get("passed")
+            .map(String::as_str),
+        Some("2")
+    );
+}
+
+#[test]
 fn action_forwards_progress_and_preserves_outputs() {
     let Some(python) = find_test_python() else {
         return;
@@ -712,7 +817,13 @@ fn action_forwards_progress_and_preserves_outputs() {
     fs::write(repo.join("tests/test_progress.py"), "def test_ok(): pass\n").unwrap();
     let gh_out = work.path().join("gh_out.txt");
     let gh_summary = work.path().join("gh_summary.md");
-    for mode in ["auto", "log", "off", "invalid"] {
+    for (mode, verbose, quiet) in [
+        ("auto", "0", "false"),
+        ("auto", "1", "true"),
+        ("log", "2", "false"),
+        ("off", "1", "false"),
+        ("invalid", "1", "false"),
+    ] {
         let output = harness
             .cmd(
                 "run",
@@ -723,7 +834,8 @@ fn action_forwards_progress_and_preserves_outputs() {
                     ("GITHUB_ACTIONS", "true"),
                     ("PYRN_INPUT_TARGETS", "tests/test_progress.py"),
                     ("PYRN_INPUT_PROGRESS", mode),
-                    ("PYRN_INPUT_VERBOSE", "1"),
+                    ("PYRN_INPUT_VERBOSE", verbose),
+                    ("PYRN_INPUT_QUIET", quiet),
                     ("TERMINAL_WIDTH", "160"),
                 ],
             )
@@ -739,10 +851,11 @@ fn action_forwards_progress_and_preserves_outputs() {
             continue;
         }
         assert!(output.status.success(), "{mode} {log}\n{summary}");
-        assert_eq!(log.contains("pyrn ["), mode != "off", "{mode} {log}");
+        let progress = mode != "off" && quiet != "true";
+        assert_eq!(log.contains("pyrn ["), progress, "{mode} {log}");
         assert_eq!(
             log.contains("::test_ok PASSED"),
-            mode != "off",
+            progress && verbose != "0",
             "{mode} {log}"
         );
         assert_eq!(

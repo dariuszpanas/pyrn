@@ -8,9 +8,9 @@ hide:
 
 ![pyrn terminal P logo](assets/branding/pyrn_logo.png){ width="128" height="128" }
 
-`pyrn` accelerates Python and `pytest` suites end to end: pure-Rust symbol-level Test Impact
-Analysis (TIA), role-segregated BLAKE3 content-addressed test caching, and an isolated warm-pool
-execution engine with container-aware worker sizing and SQLite template cloning.
+PyRN runs pytest in parallel, selects tests affected by your changes and
+reuses verified passes. Start with `pyrn doctor` and `pyrn run` in the
+Python environment you already use for pytest.
 
 [Install and run your first suite](getting-started.md){ .md-button .md-button--primary }
 [Browse CLI commands](commands.md){ .md-button }
@@ -23,9 +23,9 @@ Evaluating `pyrn` for an existing repository or CI pipeline? [Assess and adopt i
 maps common pytest bottlenecks to concrete rollout stages, container safety bounds, and migration
 steps from `pytest-xdist` and C-trace coverage.
 
-1. **[Get started](getting-started.md):** build or install the CLI, inspect your host budget with `pyrn doctor`, preview a TIA plan, and start a warm local daemon.
-2. **[GitHub Actions](github-actions.md):** add the verified native composite action with step summaries and `$GITHUB_OUTPUT` metrics.
-3. **[Choose a recipe](recipes.md):** copy-paste setups for local TDD loops, Django + SQLite suites, GitHub Actions CI, container runners, and `--cov-sysmon`.
+1. **[Get started](getting-started.md)** with installation, worker sizing and your first test run.
+2. **[Follow a run](commands.md#following-a-run-unreleased)** in a terminal or choose how much detail appears in [GitHub Actions](github-actions.md#following-long-runs-unreleased).
+3. **[Choose a recipe](recipes.md)** for a warm daemon, Django and SQLite, GitHub Actions, containers or coverage.
 4. **[Review benchmarks](benchmarks.md)** for cold and warm timings and cache reuse on public test suites.
 
 ## Find the reference you need
@@ -45,4 +45,5 @@ steps from `pytest-xdist` and C-trace coverage.
 ## Project information
 
 `pyrn` is in beta. See the [latest release](https://github.com/dariuszpanas/pyrn/releases/latest), [benchmarks](benchmarks.md), [changelog](changelog.md),
-[security model](security.md), and [contributing guide](contributing.md).
+[security model](security.md), [contributing guide](contributing.md) and
+[code of conduct](https://github.com/dariuszpanas/pyrn/blob/main/CODE_OF_CONDUCT.md).

@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an improvement to a PyRN workflow.
+assignees:
+  - dariuszpanas
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use a public or synthetic example. For suspected vulnerabilities, follow the
+        [security policy](https://github.com/dariuszpanas/pyrn/security/policy) instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the task, what gets in the way and any workaround you use.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would help?
+      description: A sample command, expected output or example workflow can show what success looks like.

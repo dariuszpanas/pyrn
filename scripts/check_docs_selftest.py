@@ -133,6 +133,16 @@ class CheckDocsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"CONTRIBUTING\.md: missing heading anchor"):
                 check_docs.check_site(site, readme, root)
 
+    def test_broken_conduct_policy_link_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            site, readme = _seed_minimal_site_and_repo(root)
+            (root / "CODE_OF_CONDUCT.md").write_text(
+                "# Code of conduct\n\nSee [policy](missing-policy.md).\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, r"CODE_OF_CONDUCT\.md"):
+                check_docs.check_site(site, readme, root)
+
     def test_changelog_parity_detects_missing_unreleased_issue_or_section(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

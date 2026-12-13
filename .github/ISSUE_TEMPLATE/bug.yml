@@ -1,0 +1,29 @@
+name: Bug report
+description: Report unexpected behavior in PyRN.
+assignees:
+  - dariuszpanas
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove credentials, private paths and personal data.
+        For suspected vulnerabilities, follow the [security policy](https://github.com/dariuszpanas/pyrn/security/policy) instead.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Describe what you expected and what you observed. A short, redacted error or exit code helps.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: |
+        Share the command and a small example if possible. Synthetic files are welcome.
+        For cache bugs, include the edit between runs and which tests PyRN ran or reused.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include PyRN, Python and pytest versions, the operating system and any relevant plugins or Action version.

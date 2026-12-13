@@ -101,8 +101,7 @@ least-privilege permissions.
 
 ## Reporting a vulnerability
 
-Do not open a public GitHub issue for a suspected security vulnerability. Report issues privately
-via [GitHub private vulnerability reporting](https://github.com/dariuszpanas/pyrn/security/advisories/new)
-and review [SECURITY.md](https://github.com/dariuszpanas/pyrn/blob/main/SECURITY.md) before
-submitting. Include the affected version or commit, reproduction steps, and expected fail-closed
-behavior.
+Follow the [security policy](https://github.com/dariuszpanas/pyrn/blob/main/SECURITY.md)
+to report a suspected vulnerability privately. If the private form is unavailable,
+request a private contact channel before sharing any details. Keep reports,
+logs and reproduction steps out of public issues and pull requests.

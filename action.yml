@@ -228,13 +228,13 @@ inputs:
     required: false
     default: ""
   progress:
-    description: "Run progress on stderr: auto (CLI default), log (complete lines), or off"
+    description: "Run progress on stderr: auto (line-by-line in Actions), log (force complete lines), or off (final report only)"
     required: false
     default: "auto"
   verbose:
-    description: "Output verbosity for run: 0/false (default), 1/true (-v), or 2 (-vv)"
+    description: "Output verbosity for run: 1/true (default, per-test results with duration and percentage), 0/false (compact), or 2 (full failure details)"
     required: false
-    default: ""
+    default: "1"
   quiet:
     description: Decrease output verbosity and hide the Diagnostics panel (-q / --quiet)
     required: false
@@ -724,7 +724,7 @@ runs:
         : "${PYRN_INPUT_EXITFIRST:=false}" "${PYRN_INPUT_MAXFAIL:=}" "${PYRN_INPUT_LAST_FAILED:=false}"
         : "${PYRN_INPUT_FAILED_FIRST:=false}" "${PYRN_INPUT_TEST_TIMEOUT:=60}" "${PYRN_INPUT_METRICS_KV:=true}"
         : "${PYRN_INPUT_METRICS_PREFIX:=}" "${PYRN_INPUT_JUNIT_SUITE_NAME:=}" "${PYRN_INPUT_PLAIN:=false}"
-        : "${PYRN_INPUT_TB:=}" "${PYRN_INPUT_PROGRESS:=auto}" "${PYRN_INPUT_VERBOSE:=}" "${PYRN_INPUT_QUIET:=false}" "${PYRN_INPUT_NO_CAPTURE:=false}"
+        : "${PYRN_INPUT_TB:=}" "${PYRN_INPUT_PROGRESS:=auto}" "${PYRN_INPUT_VERBOSE:=1}" "${PYRN_INPUT_QUIET:=false}" "${PYRN_INPUT_NO_CAPTURE:=false}"
         : "${PYRN_INPUT_OVERRIDE_INI:=}" "${PYRN_INPUT_PYTHONWARNINGS:=}" "${PYRN_INPUT_TOP_SLOW:=}"
         : "${PYRN_INPUT_NO_FAST_PATH:=false}" "${PYRN_INPUT_NO_SHARD_HEAVY:=false}"
         : "${PYRN_INPUT_NO_SQLITE_TEMPLATE:=false}" "${PYRN_INPUT_ALL_FILES:=false}"
@@ -1079,16 +1079,20 @@ runs:
                 fail_early 2
                 ;;
             esac
-            case "$(strip_cr "${PYRN_INPUT_VERBOSE:-}")" in
-              ""|"0"|"false") ;;
-              "1"|"true") CMD+=(-v) ;;
-              "2") CMD+=(-vv) ;;
+            case "$(strip_cr "$PYRN_INPUT_VERBOSE")" in
+              ""|"0"|"false") VERBOSE_FLAG="" ;;
+              "1"|"true") VERBOSE_FLAG="-v" ;;
+              "2") VERBOSE_FLAG="-vv" ;;
               *)
                 printf '::error title=pyrn action::Invalid verbose input "%s" (expected 0, 1, 2, true, or false)\n' "$PYRN_INPUT_VERBOSE" >&2
                 fail_early 2
                 ;;
             esac
-            if [[ "$PYRN_INPUT_QUIET" == "true" ]]; then CMD+=(-q); fi
+            if [[ "$PYRN_INPUT_QUIET" == "true" ]]; then
+              CMD+=(-q)
+            elif [[ -n "$VERBOSE_FLAG" ]]; then
+              CMD+=("$VERBOSE_FLAG")
+            fi
             if [[ "$PYRN_INPUT_NO_CAPTURE" == "true" ]]; then CMD+=(-s); fi
             if [[ -n "$PYRN_INPUT_CAPTURE" ]]; then CMD+=(--capture "$PYRN_INPUT_CAPTURE"); fi
             if [[ -n "$PYRN_INPUT_OVERRIDE_INI" ]]; then

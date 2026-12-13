@@ -1,8 +1,15 @@
 # Security Policy
 
-Do not open a public GitHub issue for a suspected security vulnerability. Report security issues
-privately through [GitHub private vulnerability reporting](https://github.com/dariuszpanas/pyrn/security/advisories/new)
-with the affected version or commit, reproduction steps, and expected fail-closed behavior.
+Keep suspected vulnerabilities out of public issues and pull requests.
+If the [Security tab](https://github.com/dariuszpanas/pyrn/security) offers
+**Report a vulnerability**, use that private form. If the option is missing,
+ask [the maintainer](https://github.com/dariuszpanas) for a private contact
+channel. A public contact request should contain only the request for a
+private conversation. Wait for that channel before sharing any details.
+
+In the private report, include the affected version or commit, reproduction
+steps, expected behavior and observed impact. Remove credentials and personal
+information from any examples.
 
 For full architectural details on `pyrn`'s isolation, authentication, and trust boundaries, see the
 [Security model documentation](https://dariuszpanas.github.io/pyrn/security.html)

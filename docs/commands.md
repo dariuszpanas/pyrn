@@ -94,8 +94,8 @@ Every subcommand follows one deterministic exit code contract:
 
 Stream conventions:
 
-- **`stdout`**: human-readable summaries, `--json` envelopes, `--ndjson` `StreamEvent` streams, and `--metrics-kv` lines.
-- **`stderr`**: Clap CLI argument errors rendered in a Rich `Error` panel, operational errors prefixed with `pyrn error: ...`, diagnostic warnings (`pyrn warning: ...`), plus the readiness banner printed by `pyrn daemon start`.
+- **`stdout`** carries human-readable summaries, `--json` envelopes, `--ndjson` events and `--metrics-kv` lines.
+- **`stderr`** carries [run progress](#following-a-run-unreleased), CLI argument errors, operational errors, warnings and the readiness banner printed by `pyrn daemon start`.
 - **Output mode interactions in `pyrn run`**:
   - `--json` prints a single JSON envelope to `stdout` (which includes `metrics_kv`) and suppresses both the human summary and standalone `--metrics-kv` output.
   - `--ndjson` suppresses both the human summary and standalone `--metrics-kv` stdout lines so `stdout` remains strictly valid JSONL.
@@ -225,6 +225,9 @@ In CI, GitHub Actions, a dumb terminal or a redirected stderr stream,
 failures and worker activity. A status line appears about every five seconds
 even during a long test. Non-interactive and `--plain` progress logs contain
 no ANSI escapes.
+
+The CLI defaults to compact updates in CI. The [GitHub Action](github-actions.md#following-long-runs-unreleased)
+adds `-v` by default. Set `verbose: "0"` in the Action for compact updates.
 
 | Command | What to expect |
 | --- | --- |

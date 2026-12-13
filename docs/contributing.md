@@ -1,9 +1,34 @@
 # Contributing
 
-Keep changes focused, test-backed, and explicit about any CLI flag, configuration key, receipt
-schema, or library API boundary they affect. See
-[CONTRIBUTING.md](https://github.com/dariuszpanas/pyrn/blob/main/CONTRIBUTING.md) in the repository
-root for the quick-reference checklist.
+Small examples and documentation fixes are welcome. See the
+[quick start](https://github.com/dariuszpanas/pyrn/blob/main/CONTRIBUTING.md)
+and [Code of conduct](https://github.com/dariuszpanas/pyrn/blob/main/CODE_OF_CONDUCT.md).
+
+## Reporting a problem
+
+Use the [issue forms](https://github.com/dariuszpanas/pyrn/issues/new/choose)
+for bugs and feature requests. A few files that demonstrate the behavior can
+replace a private repository. For cache problems, include the commands, the
+edit between runs and which tests you expected to run again. Remove secrets
+and private data. Follow the [security policy](https://github.com/dariuszpanas/pyrn/blob/main/SECURITY.md)
+for suspected vulnerabilities and keep the details private.
+
+## Sending a pull request
+
+Branch from `main` using `fix/` or `feat/`. A commit subject such as
+`fix(cli): preserve long test IDs` tells reviewers what changed. Include a
+commit body explaining the change, followed by a separate issue reference
+when applicable. For Rust source or bundled worker changes, include a
+regression test in a path covered
+by the [change policy](https://github.com/dariuszpanas/pyrn/blob/main/.yaga/change-policy.toml),
+such as a Rust file under the crate's `tests/` directory.
+
+Open the pull request against `main`. Explain the user-visible effect, link
+any related issue and describe what you verified or left for CI. Mention
+changes to CLI flags, configuration, receipt formats or public APIs.
+The [description check](https://github.com/dariuszpanas/pyrn/blob/main/.yaga/description-policy.toml)
+expects at least eight words. Task lists are optional. If you include one,
+check every item once it is complete.
 
 ## Workspace layout
 

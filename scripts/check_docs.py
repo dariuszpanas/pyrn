@@ -20,7 +20,7 @@ WORDMARK_REL = Path("assets/branding/pyrn_wordmark.svg")
 INSTALL_SH_REL = Path("install.sh")
 INSTALL_PS1_REL = Path("install.ps1")
 LOGO_URL = f"{SITE}assets/branding/pyrn_logo.png"
-ROOT_DOC_NAMES = ("CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md")
+ROOT_DOC_NAMES = ("CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md", "CHANGELOG.md")
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
@@ -432,7 +432,7 @@ def check_site(site: Path, readme: Path, repo_root: Path | None = None) -> int:
                 checked += 1
                 break
 
-    # 3. Validate root repository guides (CONTRIBUTING.md, SECURITY.md, CHANGELOG.md) when present.
+    # 3. Validate root repository guides when present.
     for doc_name in ROOT_DOC_NAMES:
         doc_path = resolved_root / doc_name
         if doc_path.is_file():
