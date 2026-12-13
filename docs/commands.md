@@ -209,6 +209,11 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 
 ### Following a run (Unreleased)
 
+To see each test finish in your terminal, run `pyrn run -v --progress log`.
+With `-v` alone, an interactive terminal shows a single updating line and
+prints the list of results when the run ends. Add `--top-slow 0` to hide
+the slowest-test list at the end.
+
 `pyrn run --progress auto` redraws one line on an interactive terminal.
 In CI, GitHub Actions, a dumb terminal or a redirected stderr stream, it
 flushes complete lines with elapsed time, completed tests, failures and

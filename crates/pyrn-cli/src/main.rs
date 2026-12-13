@@ -377,11 +377,11 @@ struct RunArgs {
     #[arg(long = "tb", value_enum, default_value_t = TracebackStyle::Auto)]
     tb: TracebackStyle,
 
-    /// Show progress on stderr (auto selects terminal redraws or log lines, log forces lines, off hides updates).
-    #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
+    /// Use `-v --progress log` to stream each test as it finishes. `auto` redraws in a terminal and logs in CI. `off` hides progress.
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = ProgressArg::Auto)]
     progress: ProgressArg,
 
-    /// Increase output verbosity (`-v` prints per-test outcome lines; `-vv` also shows full untruncated tracebacks).
+    /// Show each test result. Add `--progress log` for live results in a terminal. `-vv` adds full tracebacks.
     #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
     verbose: u8,
 
