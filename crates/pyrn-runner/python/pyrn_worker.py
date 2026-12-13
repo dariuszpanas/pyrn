@@ -7509,6 +7509,22 @@ class _WorkerTracer:
                 if col is not None:
                     cap.listed_dirs.update(cap.metadata_inventory_dirs & col.unowned_dirs.keys())
 
+    def can_reuse_assertion(self, item: Any) -> bool:
+        """Decline a skip if the partial trace would already force a full rerun."""
+        cap = self.active
+        if (
+            cap is None or self._active_item is not item or self.granularity != "test"
+            or not self.capture_symbols or cap.taint_reasons or cap.nodeid in cap.executed_symbols
+        ):
+            return False
+        # Preview end_test without folding inherited evidence into the live capture.
+        # Fixture code can add test modules whose import evidence also applies.
+        probe = _ActiveTestCapture(cap.nodeid, cap.file_path, cap.fixtures, cap.markers, set(), cap.start_ns)
+        probe.executed_py_files.update(cap.executed_py_files)
+        self._merge_cached_fixtures(probe)
+        self._merge_collection_capture(probe)
+        return not probe.taint_reasons and cap.nodeid not in probe.executed_symbols
+
     def _hypothesis_taint(self, item: Any, markers: list[str]) -> str | None:
         if any(type(marker) is str and marker == "hypothesis" for marker in markers):
             return "dynamic:hypothesis"
@@ -12157,6 +12173,8 @@ def _item_input_plugin(pytest: Any, tracer: Any, root: str) -> Any:
             self.called = True
             try:
                 if type(pyfuncitem) is not Function or not quiet(self.epoch):
+                    return None
+                if self.expected != "capture" and not tracer.can_reuse_assertion(pyfuncitem):
                     return None
                 # Never displace another plugin's call or short-circuit its wrapper.
                 hook = pyfuncitem.ihook.pytest_pyfunc_call

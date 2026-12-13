@@ -96,6 +96,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- A Verify fallback no longer counts a passing parameter twice when its pytest
+  ID changes between processes. Earlier failures remain visible.
+  [Alias edit qualification](https://github.com/dariuszpanas/pyrn/issues/308)
+
 - **Verify cache keys** now account for removed parameter variants when
   you rerun a whole file. A partial run keeps the observations for cached
   siblings. The default lookup still includes dependencies from cases

@@ -96,6 +96,12 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- A [Verify fallback](caching.md) now reports the second run's passing cases
+  and worker slots while preserving earlier failures. Parameter IDs containing
+  memory addresses could previously inflate the totals. Verify also checks
+  inherited fixture and import observations before skipping an assertion.
+  [Alias edit qualification](https://github.com/dariuszpanas/pyrn/issues/308)
+
 - **Verify cache keys** now account for removed parameter variants when
   you rerun a whole file. A partial run keeps the observations for cached
   siblings. The default lookup still includes dependencies from cases

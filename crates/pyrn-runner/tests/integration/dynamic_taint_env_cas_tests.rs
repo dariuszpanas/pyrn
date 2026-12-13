@@ -6970,6 +6970,47 @@ fn runpy_project(temp: &Path, python: String) -> (UnifiedRunOptions, BTreeMap<St
     (options, env)
 }
 
+#[test]
+fn verify_method_edit_checks_inherited_taint_before_skipping() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let probe = Command::new(python)
+        .args([
+            "-B",
+            "-c",
+            r#"
+from pathlib import Path
+import pyrn_worker as pw
+
+tracer = pw._WorkerTracer(Path('.'), granularity='test', capture_symbols=True)
+tracer.tool_id = 5
+pw._AUDIT_HOOK_INSTALLED = True
+item = tracer._active_item = object()
+node = 'test_value.py::test_value'
+cap = tracer.active = pw._ActiveTestCapture(node, 'test_value.py', [], [], set(), 0)
+assert tracer.can_reuse_assertion(item)
+assert not tracer.can_reuse_assertion(object())
+cap.executed_symbols.add(node)
+assert not tracer.can_reuse_assertion(item)
+cap.executed_symbols.clear()
+reason = 'dynamic:reflect_line:provider.py:4'
+tracer._import_captures.record('provider.py', 'taint_reasons', reason)
+assert not tracer.can_reuse_assertion(item)
+assert not cap.taint_reasons
+assert reason in tracer.end_test('passed')['taint_reasons']
+"#,
+        ])
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("python"))
+        .output()
+        .expect("run worker assertion probe");
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn verify_method_edit_checks_live_assertion_inputs_after_setup() {

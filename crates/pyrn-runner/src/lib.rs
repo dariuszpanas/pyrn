@@ -18,6 +18,8 @@ pub mod diagnostics;
 mod directory_inventory;
 pub mod discovery;
 pub mod env_fp;
+#[cfg(test)]
+mod fallback_tests;
 mod fixture_lifecycle;
 pub mod isolation;
 mod item_checks;
@@ -1566,6 +1568,7 @@ pub async fn execute_unified_run_with_env(
         lifecycle: &fixture_lifecycles,
     };
     let mut item_permits = BTreeMap::new();
+    let mut discarded_item_evidence = false;
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
     //    completely when 100% of selected files are provably cached!).
     let emit_ndjson_after = run_cfg.ndjson;
@@ -1806,6 +1809,10 @@ pub async fn execute_unified_run_with_env(
             && (cached_count > 0 || empty_cached_count > 0 || late_hits)
         {
             item_permits.clear();
+            discarded_item_evidence = incomplete_checks;
+            cached_base_nodeids.clear();
+            exclude_by_file.clear();
+            empty_cached_by_file.clear();
             let mut fallback_cfg = exec_cfg.clone();
             if let Some(lines) = fallback_cfg.reflect_symbol_lines.as_mut() {
                 lines.remove("\0item-inputs:v1");
@@ -2113,6 +2120,7 @@ pub async fn execute_unified_run_with_env(
         cas_env_fp_opt.as_deref(),
         runtime_fp_opt.as_ref(),
     ) && inputs_unchanged
+        && !discarded_item_evidence
         && daemon_env_matches
         && !sysmon_unavailable_in_worker
         && !report.unverified_audit_callback
@@ -6076,51 +6084,43 @@ fn account_cached_results(
     }
 }
 
-/// Merge Pass 1 (with cache exclusions) and Pass 2 (full fallback without exclusions) after a
-/// dynamic plugin registration was detected. Preserves Pass 1 failures when `reruns == 0`,
-/// classifies Pass 1 failure -> Pass 2 pass as `Flaky` when `reruns > 0`, and recomputes all
-/// aggregate counts and verdicts cleanly.
+/// The complete rerun owns the roster. A parameter's repr can contain a process-specific
+/// address, so unioning successful node IDs across processes can invent extra cases.
+/// Carry forward failures and flaky results even if the exact ID never appears again.
 fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -> RunReport {
-    let mut by_nodeid: BTreeMap<String, TestRecord> = BTreeMap::new();
-    for rec in pass1.results {
-        if rec.outcome == TestOutcome::Cached {
+    let mut prior: BTreeMap<_, _> = pass1
+        .results
+        .into_iter()
+        .filter(|r| r.outcome.is_failure() || r.outcome == TestOutcome::Flaky)
+        .map(|r| (r.nodeid.clone(), r))
+        .collect();
+    let mut traces = pass1.traces;
+    traces.retain(|tr| prior.contains_key(&tr.nodeid));
+    let mut results = pass2.results;
+    results.retain(|r| r.outcome != TestOutcome::Cached);
+    // An unmatched first-pass error cannot fill a missing collection slot.
+    let missing = pass2.total_collected.saturating_sub(results.len());
+    for current in &mut results {
+        let Some(mut first) = prior.remove(&current.nodeid) else {
+            continue;
+        };
+        let recovered = matches!(current.outcome, TestOutcome::Passed | TestOutcome::Flaky);
+        if first.outcome.is_failure() {
+            if reruns > 0 && first.outcome != TestOutcome::TimedOut && recovered {
+                first.outcome = TestOutcome::Flaky;
+            } else if !current.outcome.is_failure() {
+                *current = first;
+                continue;
+            }
+        } else if !recovered {
             continue;
         }
-        by_nodeid.insert(rec.nodeid.clone(), rec);
+        first.attempts = first.attempts.saturating_add(current.attempts.max(1));
+        *current = first;
     }
-    for rec2 in pass2.results {
-        if rec2.outcome == TestOutcome::Cached {
-            continue;
-        }
-        match by_nodeid.get_mut(&rec2.nodeid) {
-            Some(rec1) => {
-                if rec1.outcome.is_failure() {
-                    let combined_attempts = rec1.attempts.saturating_add(rec2.attempts.max(1));
-                    if reruns > 0
-                        && rec1.outcome != TestOutcome::TimedOut
-                        && matches!(rec2.outcome, TestOutcome::Passed | TestOutcome::Flaky)
-                    {
-                        rec1.outcome = TestOutcome::Flaky;
-                        rec1.attempts = combined_attempts;
-                    } else if rec2.outcome.is_failure() {
-                        rec1.attempts = combined_attempts;
-                    }
-                    // When `reruns == 0` (or `TimedOut`), preserve Pass 1's failure record untouched.
-                } else if rec1.outcome == TestOutcome::Flaky
-                    && matches!(rec2.outcome, TestOutcome::Passed | TestOutcome::Flaky)
-                {
-                    rec1.attempts = rec1.attempts.saturating_add(rec2.attempts.max(1));
-                } else {
-                    *rec1 = rec2;
-                }
-            }
-            None => {
-                by_nodeid.insert(rec2.nodeid.clone(), rec2);
-            }
-        }
-    }
-
-    let results: Vec<TestRecord> = by_nodeid.into_values().collect();
+    results.extend(prior.into_values());
+    results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
+    let total_collected = results.len().saturating_add(missing);
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
@@ -6177,14 +6177,14 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         }
     }
 
-    let mut worker_stats = pass1.worker_stats;
-    worker_stats.extend(pass2.worker_stats);
+    // The runs are sequential. Report the workers assigned to the final schedule
+    // and charge both attempts to the elapsed time and restart counters.
     let (
         trace_symbols_verified,
         trace_reflect_lines_verified,
         trace_getattr_ctx_verified,
         trace_cwd_abspath_verified,
-    ) = match (pass1.traces.is_empty(), pass2.traces.is_empty()) {
+    ) = match (traces.is_empty(), pass2.traces.is_empty()) {
         (true, true) => (
             pass1.trace_symbols_verified && pass2.trace_symbols_verified,
             pass1.trace_reflect_lines_verified && pass2.trace_reflect_lines_verified,
@@ -6210,7 +6210,6 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
             pass1.trace_cwd_abspath_verified && pass2.trace_cwd_abspath_verified,
         ),
     };
-    let mut traces = pass1.traces;
     traces.extend(pass2.traces);
 
     RunReport {
@@ -6230,8 +6229,8 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         collect_total_ms: pass1.collect_total_ms + pass2.collect_total_ms,
         db_setup_total_ms: pass1.db_setup_total_ms + pass2.db_setup_total_ms,
         db_template_hits: pass1.db_template_hits + pass2.db_template_hits,
-        total_collected: results.len(),
-        tests_selected: results.len(),
+        total_collected,
+        tests_selected: total_collected,
         tests_cached: 0,
         tests_tainted: pass2.tests_tainted,
         deselected: pass2.deselected,
@@ -6254,7 +6253,7 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         collection_errors,
         verdict,
         exit_code,
-        worker_stats,
+        worker_stats: pass2.worker_stats,
         results,
         collected_nodeids: pass2.collected_nodeids,
         traces,

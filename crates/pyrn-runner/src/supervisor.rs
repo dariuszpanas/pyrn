@@ -2156,6 +2156,9 @@ async fn execute_cold_run_inner(
             hints,
             &spawn_spec.extra_pytest_args,
         );
+        if let Some(checks) = item_checks {
+            queue.prefer_item_checks(checks, herm_w, &spawn_spec.extra_pytest_args);
+        }
     }
 
     spawn_stale_sandbox_sweep(short_sandbox_root());

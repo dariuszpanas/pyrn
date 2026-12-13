@@ -1190,6 +1190,61 @@ impl AffinityWorkQueue {
         (queue, total_hermetic, total_sqlite)
     }
 
+    /// Start at most one intact unit early, before unrelated imports can taint
+    /// its live assertion checks. An existing offer takes precedence over learning
+    /// inputs for a later run. Never split a batch or displace explicit priority.
+    pub(crate) fn prefer_item_checks(
+        &mut self,
+        checks: &BTreeMap<String, String>,
+        workers: usize,
+        worker_args: &[String],
+    ) {
+        if workers < 2
+            || self.hermetic.len() <= workers
+            || worker_pytest_args_have_item_filter(worker_args)
+            || worker_pytest_args_maxfail(worker_args).is_some()
+        {
+            return;
+        }
+        let mut files = BTreeMap::new();
+        for (node, check) in checks {
+            if let Some((path, _)) = node.split_once("::") {
+                *files.entry(path).or_insert(false) |= check != "capture";
+            }
+        }
+        let units = self.hermetic.make_contiguous();
+        let start = units.partition_point(|u| u.priority);
+        if start >= workers {
+            return;
+        }
+        let best = units[start..]
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| {
+                unit.shard_total == 1
+                    && unit.explicit_nodeids.is_none()
+                    && unit.exclude_nodeids.is_none()
+                    && unit.speculative_custom_paths.is_empty()
+                    && unit.paths.iter().all(|file| {
+                        !self.package_fixture_files.contains(file)
+                            && !self.worker_group_files.contains(file)
+                    })
+            })
+            .filter_map(|(i, unit)| {
+                let offer = unit
+                    .paths
+                    .iter()
+                    .filter_map(|p| files.get(p.as_str()))
+                    .max()?;
+                Some((!*offer, i))
+            })
+            .min();
+        if let Some((_, i)) = best {
+            units[start..=start + i].rotate_right(1);
+            units[start].priority = true;
+        }
+    }
+
     /// Before timings exist, protect a fresh start for an independent helper
     /// and an early start for a file that repeatedly launches subprocesses.
     pub(crate) fn prefer_cold_starts(
@@ -3724,6 +3779,19 @@ mod tests {
         let (mut ordinary, _, _) = AffinityWorkQueue::build(&files, &history, 2, false, None, None);
         ordinary.prefer_collection_reflection(&history, 2);
         assert_eq!(pop(&mut ordinary, 1, &warm, &loaded), a);
+
+        let checks = BTreeMap::from([
+            (format!("{b}::test_capture"), "capture".to_owned()),
+            (format!("{d}::test_offer"), "a".repeat(64)),
+        ]);
+        let mut early = AffinityWorkQueue::build(&files, &history, 2, false, None, None).0;
+        early.hermetic[0].priority = true;
+        early.prefer_item_checks(&checks, 2, &[]);
+        assert_eq!(pop(&mut early, 0, &warm, &loaded), a);
+        assert_eq!(pop(&mut early, 1, &warm, &loaded), d);
+        let mut filtered = AffinityWorkQueue::build(&files, &history, 2, false, None, None).0;
+        filtered.prefer_item_checks(&checks, 2, &["-x".to_owned()]);
+        assert_eq!(pop(&mut filtered, 0, &warm, &loaded), a);
 
         history.collection_reflection = BTreeSet::from([a.clone(), d.clone()]);
         let build = || {

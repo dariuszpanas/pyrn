@@ -744,6 +744,18 @@ inputs makes the body run. Pytest still runs teardown and reports any failure.
 A reused assertion counts once as `cached` and may have nonzero setup, hook
 and teardown times. Its partial trace cannot replace the earlier full trace.
 
+On a parallel run, Verify can start one eligible group of tests early, before
+imports from other groups affect what the worker can verify. If setup,
+collection or an earlier import makes the evidence incomplete, pytest runs
+the assertion. A problem discovered after a skip can still force a full rerun.
+
+When Verify discards cached results and reruns the selection, the second
+collection determines which passing cases appear in the report. A parameter
+whose display name includes a memory address can change names between
+processes. It counts once. Earlier failures and flaky results remain visible.
+Worker statistics describe the final schedule. Elapsed time and restart counts
+include both attempts.
+
 ## Negative skip-list guarantee and zero-worker cache hits
 
 Rather than passing a positive allowlist of static AST nodeids to pytest (which would silently skip inherited `unittest.TestCase` methods or dynamically parametrized items), `pyrn` passes a **negative skip-list** (`exclude_nodeids_by_file`) containing only verified CAS hits.
