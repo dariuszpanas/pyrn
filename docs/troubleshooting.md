@@ -91,12 +91,27 @@ PID and waits up to 250 ms for its exit status before cleanup. A reported exit c
 belongs to the worker. If the process is still running, the diagnostic says that no
 exit was observed. A reset alone cannot identify a timeout.
 
-In repeated FastAPI runs both pyrn and pytest-xdist encountered stalled asyncio
-loopback setup. Stack captures showed pytest-timeout ending the affected workers.
-For a repeat comparison, run each command separately, allow loopback connections in
-`TIME_WAIT` to drain between commands, and keep that wait outside the measured run.
-Compare the collected outcomes and worker restarts before using elapsed times.
-Record telemetry subprocess timeouts separately unless the stack captures link them.
+On a Windows host running the FastAPI suite repeatedly, both pyrn and pytest-xdist
+lost workers while Python was creating loopback socket pairs. In one instrumented
+pyrn run, the affected workers and a telemetry subprocess were all waiting in
+`socket._fallback_socketpair` at `accept()`. The subprocess hit its 15-second
+deadline. The workers hit pytest-timeout's separate 20-second deadline and exited
+before supervisor cleanup.
+
+If the first run succeeds and later runs fail, check the number of loopback
+connections in `TIME_WAIT` before each run. In PowerShell, use
+
+```powershell
+@(Get-NetTCPConnection | Where-Object {
+    $_.State -eq 'TimeWait' -and $_.LocalAddress -in '127.0.0.1', '::1'
+}).Count
+```
+
+Run each command separately and let the count return near its starting level
+between runs. Keep the wait outside the measured time. For an xdist comparison,
+use the same worker count and plugin options with `--dist loadgroup` and
+`--max-worker-restart=0`. Compare test IDs, outcomes and worker restarts before
+comparing times. A high connection count alone cannot diagnose another failure.
 [Windows FastAPI investigation](https://github.com/dariuszpanas/pyrn/issues/259)
 
 In the Pydantic benchmarks, the standard plugin set used one worker. The Windows diagnostic
