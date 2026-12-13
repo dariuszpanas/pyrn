@@ -1,19 +1,20 @@
-//! Live interactive TTY progress indicator rendered on `stderr` during test execution.
-//!
-//! Automatically suppressed when `stderr` is not a TTY, or under `--plain`, `--json`, `--ndjson`,
-//! `CI`/`GITHUB_ACTIONS`, or `TERM=dumb`/`unknown` so non-interactive pipes and structured outputs
-//! remain 100% free of carriage-return or ANSI escape pollution.
+//! Interactive redraws and line-oriented CI progress on stderr.
 
-use crate::protocol::TestOutcome;
+use crate::protocol::{TestOutcome, TestRecord};
+use crate::terminal::{output_width, wrap_result};
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MIN_RENDER_INTERVAL_MS: u64 = 60;
-const DEFAULT_PROGRESS_WIDTH: usize = 96;
+const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
+const LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Pure decision inputs governing whether live stderr progress is enabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,21 +61,115 @@ pub fn detect_live_progress_enabled(plain: bool, json: bool, ndjson: bool) -> bo
     })
 }
 
-fn detect_progress_width() -> usize {
-    env::var("TERMINAL_WIDTH")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| {
-            env::var("COLUMNS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-        })
-        .unwrap_or(DEFAULT_PROGRESS_WIDTH)
-        .clamp(40, 140)
+/// Detect a non-interactive destination. The CLI also checks the selected output mode.
+#[must_use]
+pub fn detect_log_progress_enabled() -> bool {
+    !detect_live_progress_enabled(false, false, false)
 }
 
 fn detect_use_color() -> bool {
     !env_truthy("NO_COLOR")
+}
+
+/// One run's line-oriented progress. Clones share elapsed time and the set of
+/// verbose outcomes actually written, including across cache fallback passes.
+#[derive(Clone, Debug)]
+pub struct LogProgress {
+    start: Instant,
+    streamed: Option<Arc<Mutex<HashMap<String, TestOutcome>>>>,
+}
+
+impl LogProgress {
+    #[must_use]
+    pub fn new(verbose: bool) -> Self {
+        Self {
+            start: Instant::now(),
+            streamed: verbose.then(Default::default),
+        }
+    }
+
+    /// Leave late cache hits, resolved retries and synthetic errors for the
+    /// final report. A changed outcome must always be shown again.
+    #[must_use]
+    pub fn was_streamed(&self, record: &TestRecord) -> bool {
+        self.streamed.as_ref().is_some_and(|rows| {
+            rows.lock()
+                .is_ok_and(|rows| rows.get(&record.nodeid) == Some(&record.outcome))
+        })
+    }
+
+    pub(crate) fn fallback(&self) {
+        self.status("rerunning selection without cached results");
+    }
+
+    fn status(&self, message: &str) {
+        let elapsed = self.start.elapsed().as_secs_f64();
+        write_line(
+            &mut std::io::stderr().lock(),
+            &format!("pyrn [{elapsed:.1}s] {message}"),
+        );
+    }
+
+    fn result(
+        &self,
+        writer: &mut impl Write,
+        outcome: TestOutcome,
+        nodeid: &str,
+        duration_ms: f64,
+        width: usize,
+    ) {
+        let Some(rows) = &self.streamed else { return };
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let line = format_result(elapsed, nodeid, outcome, duration_ms, width);
+        if write_line(writer, &line)
+            && let Ok(mut rows) = rows.lock()
+        {
+            rows.insert(nodeid.to_owned(), outcome);
+        }
+    }
+}
+
+fn write_line(writer: &mut impl Write, line: &str) -> bool {
+    writeln!(writer, "{line}")
+        .and_then(|()| writer.flush())
+        .is_ok()
+}
+
+/// Keep parameter IDs readable without allowing embedded controls or line breaks.
+#[must_use]
+pub fn safe_nodeid(nodeid: &str) -> String {
+    let mut text = String::with_capacity(nodeid.len());
+    for ch in nodeid.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            text.extend(ch.escape_default());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+fn format_result(
+    elapsed: f64,
+    nodeid: &str,
+    outcome: TestOutcome,
+    duration_ms: f64,
+    width: usize,
+) -> String {
+    let label = match outcome {
+        TestOutcome::TimedOut => "TIMED OUT".to_owned(),
+        TestOutcome::Xfailed => "XFAIL".to_owned(),
+        TestOutcome::Xpassed => "XPASS".to_owned(),
+        other => other.as_str().to_ascii_uppercase(),
+    };
+    let nodeid = safe_nodeid(nodeid);
+    wrap_result(
+        &format!("pyrn [{elapsed:.1}s] {nodeid}"),
+        &label,
+        &format!("({duration_ms:.1}ms)"),
+        width,
+    )
+    .concat()
 }
 
 /// Immutable snapshot formatted into a single live progress line.
@@ -147,13 +242,13 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
         snap.total_workers,
         snap.elapsed_secs.max(0.0),
     );
-    let head_len = head_plain.chars().count();
+    let head_len = head_plain.width();
 
     let node_suffix = if head_len + 4 < width {
         snap.latest_nodeid
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|nid| truncate_nodeid(nid, width - head_len - 2))
+            .map(|nid| truncate_nodeid(&safe_nodeid(nid), width - head_len - 2))
     } else {
         None
     };
@@ -208,36 +303,39 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
     styled
 }
 
-fn truncate_right(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
+fn truncate_right(text: &str, width: usize) -> String {
+    if text.width() <= width {
         return text.to_owned();
     }
-    if max_chars <= 1 {
-        return text.chars().take(max_chars).collect();
+    let mut used = 1;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        used += grapheme.width();
+        if used > width {
+            return format!("{}…", &text[..index]);
+        }
     }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
+    text.to_owned()
 }
 
-fn truncate_nodeid(nodeid: &str, max_chars: usize) -> String {
-    let count = nodeid.chars().count();
-    if count <= max_chars {
+fn truncate_nodeid(nodeid: &str, width: usize) -> String {
+    if nodeid.width() <= width {
         return nodeid.to_owned();
     }
-    if max_chars <= 1 {
-        return nodeid.chars().take(max_chars).collect();
-    }
     // Keep the trailing `<file>::<test_name>` tail since it is the most informative part.
-    let keep = max_chars - 1;
-    let tail: String = nodeid.chars().skip(count.saturating_sub(keep)).collect();
-    format!("…{tail}")
+    let mut used = 1;
+    for (index, grapheme) in nodeid.grapheme_indices(true).rev() {
+        used += grapheme.width();
+        if used > width {
+            return format!("…{}", &nodeid[index + grapheme.len()..]);
+        }
+    }
+    nodeid.to_owned()
 }
 
 /// Thread-safe live stderr progress tracker shared across worker tasks.
 pub struct LiveProgress {
     enabled: bool,
+    log: Option<LogProgress>,
     use_color: bool,
     max_width: usize,
     collect_only: bool,
@@ -257,6 +355,7 @@ pub struct LiveProgress {
     spinner_tick: AtomicUsize,
     last_render_ms: AtomicU64,
     rendered_any: AtomicBool,
+    finished: AtomicBool,
     latest_nodeid: Mutex<Option<String>>,
     write_lock: Mutex<()>,
 }
@@ -287,8 +386,9 @@ impl LiveProgress {
     ) -> Self {
         Self {
             enabled,
+            log: None,
             use_color: detect_use_color(),
-            max_width: detect_progress_width(),
+            max_width: output_width(true),
             collect_only,
             total_workers,
             units_total,
@@ -306,8 +406,37 @@ impl LiveProgress {
             spinner_tick: AtomicUsize::new(0),
             last_render_ms: AtomicU64::new(0),
             rendered_any: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             latest_nodeid: Mutex::new(None),
             write_lock: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn for_run(
+        cfg: &crate::RunConfig,
+        workers: usize,
+        units: usize,
+        start: Instant,
+    ) -> Self {
+        let enabled = !cfg.ndjson && (cfg.live_progress || cfg.log_progress.is_some());
+        let mut progress = Self::new(enabled, workers, units, cfg.collect_only, start);
+        if enabled && let Some(log) = &cfg.log_progress {
+            let action = if cfg.collect_only {
+                "collecting"
+            } else {
+                "running"
+            };
+            log.status(&format!("{action} | units {units} | workers {workers}"));
+            progress.log = Some(log.clone());
+        }
+        progress
+    }
+
+    pub(crate) fn tick_interval(&self) -> Duration {
+        if self.log.is_some() {
+            LOG_INTERVAL
+        } else {
+            SPINNER_INTERVAL
         }
     }
 
@@ -336,7 +465,7 @@ impl LiveProgress {
     }
 
     pub fn on_test_started(&self, nodeid: &str) {
-        if !self.enabled {
+        if !self.enabled || self.log.is_some() {
             return;
         }
         if let Ok(mut g) = self.latest_nodeid.lock() {
@@ -346,7 +475,62 @@ impl LiveProgress {
     }
 
     pub fn on_test_finished(&self, outcome: TestOutcome, nodeid: &str) {
+        self.on_worker_result(outcome, nodeid, 0.0, false);
+    }
+
+    // TTY progress already counted the original attempt. For line-oriented logs
+    // keep only the latest outcome per case until inline verification finishes.
+    pub(crate) fn record_inline_retry(
+        &self,
+        pending: &mut BTreeMap<String, (TestOutcome, f64)>,
+        record: &TestRecord,
+    ) {
+        if self.log.is_some() {
+            pending.insert(record.nodeid.clone(), (record.outcome, record.total_ms));
+        }
+    }
+
+    pub(crate) fn on_worker_result(
+        &self,
+        outcome: TestOutcome,
+        nodeid: &str,
+        duration_ms: f64,
+        deferred: bool,
+    ) {
         if !self.enabled {
+            return;
+        }
+        if let Some(log) = &self.log {
+            // Cache decisions may still be invalidated. Failed attempts can become flaky.
+            if outcome == TestOutcome::Cached || deferred || self.finished.load(Ordering::Relaxed) {
+                return;
+            }
+            // Routine CI updates need only the counters. Serialize individual
+            // verbose rows with their status so the counts follow the output.
+            let verbose = log.streamed.is_some();
+            if !verbose && !self.advance_log(outcome) {
+                return;
+            }
+            let Ok(_guard) = self.write_lock.lock() else {
+                return;
+            };
+            if self.finished.load(Ordering::Relaxed) {
+                return;
+            }
+            if verbose {
+                let show_status = self.advance_log(outcome);
+                log.result(
+                    &mut std::io::stderr(),
+                    outcome,
+                    nodeid,
+                    duration_ms,
+                    self.max_width,
+                );
+                if !show_status {
+                    return;
+                }
+            }
+            self.log_status(log);
             return;
         }
         self.completed.fetch_add(1, Ordering::Relaxed);
@@ -363,17 +547,58 @@ impl LiveProgress {
             TestOutcome::Xpassed => {
                 self.xpassed.fetch_add(1, Ordering::Relaxed);
             }
-            TestOutcome::Error => {
-                self.errors.fetch_add(1, Ordering::Relaxed);
-            }
-            TestOutcome::Failed | TestOutcome::TimedOut | TestOutcome::Crashed => {
-                self.failed.fetch_add(1, Ordering::Relaxed);
+            other => {
+                self.record_problem(other);
             }
         }
         if let Ok(mut g) = self.latest_nodeid.lock() {
             *g = Some(nodeid.to_owned());
         }
         self.render(false);
+    }
+
+    fn record_problem(&self, outcome: TestOutcome) -> bool {
+        match outcome {
+            TestOutcome::Error => self.errors.fetch_add(1, Ordering::Relaxed) == 0,
+            TestOutcome::Failed | TestOutcome::TimedOut | TestOutcome::Crashed => {
+                self.failed.fetch_add(1, Ordering::Relaxed) == 0
+            }
+            _ => false,
+        }
+    }
+
+    // Between heartbeats only the first result, failure and error need a status line.
+    fn advance_log(&self, outcome: TestOutcome) -> bool {
+        let first = self.completed.fetch_add(1, Ordering::Relaxed) == 0;
+        self.record_problem(outcome) || first
+    }
+
+    pub(crate) fn on_collection_error(&self) {
+        if let Some(log) = &self.log
+            && let Ok(_guard) = self.write_lock.lock()
+            && !self.finished.load(Ordering::Relaxed)
+            && self.record_problem(TestOutcome::Error)
+        {
+            self.log_status(log);
+        }
+    }
+
+    fn log_status(&self, log: &LogProgress) {
+        let done = self.units_done.load(Ordering::Relaxed);
+        let units = self.units_total.max(done);
+        let active = self.active_workers.load(Ordering::Relaxed);
+        let workers = self.total_workers;
+        let errors = self.errors.load(Ordering::Relaxed);
+        let counts = if self.collect_only {
+            format!("{} collected", self.total_collected.load(Ordering::Relaxed))
+        } else {
+            let completed = self.completed.load(Ordering::Relaxed);
+            let failed = self.failed.load(Ordering::Relaxed);
+            format!("{completed} completed, {failed} failed")
+        };
+        log.status(&format!(
+            "{counts}, {errors} errors | units {done}/{units} | workers {active}/{workers}"
+        ));
     }
 
     pub fn on_unit_finished(&self) {
@@ -398,6 +623,7 @@ impl LiveProgress {
             return;
         }
         if let Ok(_guard) = self.write_lock.lock()
+            && !self.finished.swap(true, Ordering::Relaxed)
             && self.rendered_any.swap(false, Ordering::AcqRel)
         {
             let mut stderr = std::io::stderr().lock();
@@ -407,6 +633,15 @@ impl LiveProgress {
     }
 
     fn render(&self, force: bool) {
+        if let Some(log) = &self.log {
+            if force
+                && let Ok(_guard) = self.write_lock.lock()
+                && !self.finished.load(Ordering::Relaxed)
+            {
+                self.log_status(log);
+            }
+            return;
+        }
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         if !force {
             let prev = self.last_render_ms.load(Ordering::Relaxed);
@@ -417,6 +652,9 @@ impl LiveProgress {
         let Ok(_guard) = self.write_lock.lock() else {
             return;
         };
+        if self.finished.load(Ordering::Relaxed) {
+            return;
+        }
         let prev = self.last_render_ms.load(Ordering::Relaxed);
         if !force && prev != 0 && elapsed_ms.saturating_sub(prev) < MIN_RENDER_INTERVAL_MS {
             return;
@@ -468,9 +706,17 @@ impl DaemonProgressGuard {
     /// Start a live stderr spinner when `enabled == true`; returns a no-op guard otherwise.
     #[must_use]
     pub fn start(enabled: bool, collect_only: bool) -> Self {
+        Self::start_with_log(enabled, collect_only, None)
+    }
+
+    pub(crate) fn start_with_log(
+        enabled: bool,
+        collect_only: bool,
+        log: Option<LogProgress>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let rendered_any = Arc::new(AtomicBool::new(false));
-        if !enabled {
+        if !enabled && log.is_none() {
             return Self {
                 stop,
                 rendered_any,
@@ -487,7 +733,20 @@ impl DaemonProgressGuard {
         } else {
             "running via warm daemon"
         };
+        // The daemon returns its complete report in a single RPC response.
+        if let Some(log) = &log {
+            log.status(label);
+        }
         let task = tokio::spawn(async move {
+            if let Some(log) = log {
+                loop {
+                    tokio::time::sleep(LOG_INTERVAL).await;
+                    if stop_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    log.status(label);
+                }
+            }
             let mut tick = 0usize;
             while !stop_bg.load(Ordering::Acquire) {
                 let spin = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
@@ -504,7 +763,7 @@ impl DaemonProgressGuard {
                     let _ = stderr.flush();
                     rendered_bg.store(true, Ordering::Release);
                 }
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(SPINNER_INTERVAL).await;
             }
         });
         Self {
@@ -592,6 +851,163 @@ mod tests {
             dumb_term: true,
             ..interactive
         }));
+    }
+
+    #[test]
+    fn ndjson_disables_both_kinds_of_progress() {
+        let cfg = crate::RunConfig {
+            ndjson: true,
+            live_progress: true,
+            log_progress: Some(LogProgress::new(true)),
+            ..Default::default()
+        };
+        let progress = LiveProgress::for_run(&cfg, 1, 1, Instant::now());
+        assert!(!progress.is_enabled());
+        progress.on_test_finished(TestOutcome::Passed, "test.py::test_ok");
+        assert_eq!(progress.completed.load(Ordering::Relaxed), 0);
+    }
+
+    fn test_record() -> TestRecord {
+        TestRecord {
+            nodeid: "test.py::test_ok".to_owned(),
+            outcome: TestOutcome::Passed,
+            total_ms: 1.5,
+            setup_ms: 0.0,
+            call_ms: 1.5,
+            teardown_ms: 0.0,
+            worker_id: "w0".to_owned(),
+            lane: crate::protocol::ResourceLane::Hermetic,
+            fast_path: false,
+            attempts: 1,
+            longrepr: None,
+        }
+    }
+
+    #[test]
+    fn verbose_log_flushes_only_delivered_outcomes_and_keeps_changed_results_visible() {
+        let mut record = test_record();
+        let mut writer = std::io::BufWriter::new(Vec::new());
+        let quiet = LogProgress::new(false);
+        quiet.result(
+            &mut writer,
+            record.outcome,
+            &record.nodeid,
+            record.total_ms,
+            96,
+        );
+        assert!(writer.get_ref().is_empty());
+        assert!(!quiet.was_streamed(&record));
+
+        let verbose = LogProgress::new(true);
+        let final_report = verbose.clone();
+        let mut full = &mut [0u8; 0][..];
+        verbose.result(
+            &mut full,
+            record.outcome,
+            &record.nodeid,
+            record.total_ms,
+            96,
+        );
+        assert!(!final_report.was_streamed(&record));
+        verbose.result(
+            &mut writer,
+            record.outcome,
+            &record.nodeid,
+            record.total_ms,
+            96,
+        );
+        let output = std::str::from_utf8(writer.get_ref()).unwrap();
+        assert!(output.starts_with("pyrn ["));
+        assert!(
+            output.ends_with("s] test.py::test_ok PASSED (1.5ms)\n"),
+            "{output}"
+        );
+        assert!(final_report.was_streamed(&record));
+        record.outcome = TestOutcome::Failed;
+        assert!(!final_report.was_streamed(&record));
+    }
+
+    #[test]
+    fn large_suites_get_bounded_status_updates_between_heartbeats() {
+        let mut progress = LiveProgress::new(true, 4, 10, false, Instant::now());
+        progress.log = Some(LogProgress::new(false));
+        assert!(progress.advance_log(TestOutcome::Passed));
+        // A stalled heartbeat writer must not block routine completions.
+        std::thread::scope(|scope| {
+            let guard = progress.write_lock.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let progress = &progress;
+            scope.spawn(move || {
+                for _ in 0..10_000 {
+                    progress.on_worker_result(TestOutcome::Passed, "test_ok", 1.0, false);
+                }
+                let _ = tx.send(());
+            });
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            drop(guard);
+            result.expect("routine updates waited for the progress writer");
+        });
+        assert!(progress.advance_log(TestOutcome::Failed));
+        assert!(!progress.advance_log(TestOutcome::Crashed));
+        assert!(progress.advance_log(TestOutcome::Error));
+        assert!(!progress.advance_log(TestOutcome::Error));
+        assert_eq!(progress.completed.load(Ordering::Relaxed), 10_005);
+        assert_eq!(progress.failed.load(Ordering::Relaxed), 2);
+        assert_eq!(progress.errors.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn inline_retries_count_only_the_resolved_outcome_in_logs() {
+        let mut progress = LiveProgress::new(true, 1, 2, false, Instant::now());
+        let mut record = test_record();
+        record.outcome = TestOutcome::Failed;
+        let mut pending = BTreeMap::new();
+        progress.record_inline_retry(&mut pending, &record);
+        assert!(pending.is_empty(), "TTY already counted the first attempt");
+
+        progress.log = Some(LogProgress::new(false));
+        assert!(progress.advance_log(TestOutcome::Passed));
+        progress.on_worker_result(record.outcome, &record.nodeid, record.total_ms, true);
+        progress.record_inline_retry(&mut pending, &record);
+        record.outcome = TestOutcome::Flaky;
+        progress.record_inline_retry(&mut pending, &record);
+        assert_eq!(pending.len(), 1);
+        for (nodeid, (outcome, duration_ms)) in pending {
+            assert_eq!(outcome, TestOutcome::Flaky);
+            progress.on_worker_result(outcome, &nodeid, duration_ms, false);
+        }
+        assert_eq!(progress.completed.load(Ordering::Relaxed), 2);
+        assert_eq!(progress.failed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn log_ignores_provisional_attempts_and_stops_at_finish() {
+        let mut progress = LiveProgress::new(true, 2, 4, false, Instant::now());
+        progress.log = Some(LogProgress::new(true));
+        assert_eq!(progress.tick_interval(), Duration::from_secs(5));
+        progress.on_worker_result(TestOutcome::Failed, "test_retry", 1.0, true);
+        progress.on_worker_result(TestOutcome::Cached, "test_hit", 0.0, false);
+        progress.finish();
+        progress.on_worker_result(TestOutcome::Passed, "test_late", 2.0, false);
+        progress.tick_render();
+        assert_eq!(progress.completed.load(Ordering::Relaxed), 0);
+        assert_eq!(progress.failed.load(Ordering::Relaxed), 0);
+        assert!(!progress.rendered_any.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn verbose_log_wraps_complete_ids_and_escapes_embedded_controls() {
+        let id = "test.py::test_界界界[hello\r\n\u{1b}[31m👩‍💻\u{2028}]";
+        let clean = safe_nodeid(id);
+        assert!(!clean.contains(['\r', '\n', '\u{1b}', '\u{2028}']));
+        assert!(clean.contains(r"hello\r\n"));
+        let line = format_result(2.5, id, TestOutcome::TimedOut, 50.0, 32);
+        assert!(line.lines().count() > 1);
+        assert!(line.lines().all(|row| row.width() <= 32));
+        assert!(line.replace("\n  ", "").contains(&clean));
+        assert!(line.ends_with("TIMED OUT (50.0ms)"), "{line}");
+        assert_eq!(truncate_nodeid("abc界👩‍💻", 5), "…界👩‍💻");
+        assert_eq!(truncate_right("界e\u{301}界界", 4), "界e\u{301}…");
     }
 
     #[test]

@@ -10,6 +10,15 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Added
 
+- **CI progress** shows elapsed time and running totals on stderr. Use
+  `pyrn run --progress log -v` to follow individual tests or `--progress off`
+  for a final report only. The Action accepts the same `progress` modes.
+  [#463](https://github.com/dariuszpanas/pyrn/issues/463)
+- **Readable terminal reports** use the available width, wrap long verbose
+  results and group coverage with the summary and diagnostics. Wide coverage
+  tables keep their numeric columns aligned.
+  [#464](https://github.com/dariuszpanas/pyrn/issues/464)
+  [#465](https://github.com/dariuszpanas/pyrn/issues/465)
 - The [benchmark page](docs/benchmarks.md) now shows the current release and
   the latest measured unreleased build, with a comparison of 12 and 24 workers
   on the same 12-core machine.

@@ -227,6 +227,10 @@ inputs:
     description: "Failure traceback style for run: auto, short, long, full, line, or no"
     required: false
     default: ""
+  progress:
+    description: "Run progress on stderr: auto (CLI default), log (complete lines), or off"
+    required: false
+    default: "auto"
   verbose:
     description: "Output verbosity for run: 0/false (default), 1/true (-v), or 2 (-vv)"
     required: false
@@ -536,6 +540,7 @@ runs:
         PYRN_INPUT_JUNIT_SUITE_NAME: ${{ inputs.junit-suite-name }}
         PYRN_INPUT_PLAIN: ${{ inputs.plain }}
         PYRN_INPUT_TB: ${{ inputs.tb }}
+        PYRN_INPUT_PROGRESS: ${{ inputs.progress }}
         PYRN_INPUT_VERBOSE: ${{ inputs.verbose }}
         PYRN_INPUT_QUIET: ${{ inputs.quiet }}
         PYRN_INPUT_NO_CAPTURE: ${{ inputs.no-capture }}
@@ -719,7 +724,7 @@ runs:
         : "${PYRN_INPUT_EXITFIRST:=false}" "${PYRN_INPUT_MAXFAIL:=}" "${PYRN_INPUT_LAST_FAILED:=false}"
         : "${PYRN_INPUT_FAILED_FIRST:=false}" "${PYRN_INPUT_TEST_TIMEOUT:=60}" "${PYRN_INPUT_METRICS_KV:=true}"
         : "${PYRN_INPUT_METRICS_PREFIX:=}" "${PYRN_INPUT_JUNIT_SUITE_NAME:=}" "${PYRN_INPUT_PLAIN:=false}"
-        : "${PYRN_INPUT_TB:=}" "${PYRN_INPUT_VERBOSE:=}" "${PYRN_INPUT_QUIET:=false}" "${PYRN_INPUT_NO_CAPTURE:=false}"
+        : "${PYRN_INPUT_TB:=}" "${PYRN_INPUT_PROGRESS:=auto}" "${PYRN_INPUT_VERBOSE:=}" "${PYRN_INPUT_QUIET:=false}" "${PYRN_INPUT_NO_CAPTURE:=false}"
         : "${PYRN_INPUT_OVERRIDE_INI:=}" "${PYRN_INPUT_PYTHONWARNINGS:=}" "${PYRN_INPUT_TOP_SLOW:=}"
         : "${PYRN_INPUT_NO_FAST_PATH:=false}" "${PYRN_INPUT_NO_SHARD_HEAVY:=false}"
         : "${PYRN_INPUT_NO_SQLITE_TEMPLATE:=false}" "${PYRN_INPUT_ALL_FILES:=false}"
@@ -1066,6 +1071,14 @@ runs:
             fi
             if [[ -n "$PYRN_INPUT_JUNIT_SUITE_NAME" ]]; then CMD+=(--junit-suite-name "$(strip_cr "$PYRN_INPUT_JUNIT_SUITE_NAME")"); fi
             if [[ -n "$PYRN_INPUT_TB" ]]; then CMD+=(--tb "$(strip_cr "$PYRN_INPUT_TB")"); fi
+            case "$(strip_cr "$PYRN_INPUT_PROGRESS")" in
+              ""|auto) ;;
+              log|off) CMD+=(--progress "$(strip_cr "$PYRN_INPUT_PROGRESS")") ;;
+              *)
+                printf '::error title=pyrn action::Invalid progress input (expected auto, log, or off)\n' >&2
+                fail_early 2
+                ;;
+            esac
             case "$(strip_cr "${PYRN_INPUT_VERBOSE:-}")" in
               ""|"0"|"false") ;;
               "1"|"true") CMD+=(-v) ;;

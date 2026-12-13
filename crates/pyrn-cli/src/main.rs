@@ -88,6 +88,14 @@ enum Commands {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum ProgressArg {
+    #[default]
+    Auto,
+    Log,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum LfnfArg {
     #[default]
     All,
@@ -368,6 +376,10 @@ struct RunArgs {
     /// Failure traceback format (`auto`, `short`, `long`/`full`, `line`, `no`).
     #[arg(long = "tb", value_enum, default_value_t = TracebackStyle::Auto)]
     tb: TracebackStyle,
+
+    /// Show progress on stderr (auto selects terminal redraws or log lines, log forces lines, off hides updates).
+    #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
+    progress: ProgressArg,
 
     /// Increase output verbosity (`-v` prints per-test outcome lines; `-vv` also shows full untruncated tracebacks).
     #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
@@ -1342,6 +1354,14 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         .filter(|&c| c != 0);
     let defer_ndjson = args.ndjson
         && (empty_exit_code.is_some() || (args.last_failed && args.lfnf == LfnfArg::None));
+    let human_progress = !args.quiet && !args.json && !args.ndjson && !passthrough_stdout;
+    let log_progress = (human_progress
+        && match args.progress {
+            ProgressArg::Auto => pyrn_runner::detect_log_progress_enabled(),
+            ProgressArg::Log => true,
+            ProgressArg::Off => false,
+        })
+    .then(|| pyrn_runner::LogProgress::new(args.verbose > 0));
 
     let opts = UnifiedRunOptions {
         run: RunConfig {
@@ -1368,8 +1388,10 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             shard_heavy: !args.no_shard_heavy,
             sqlite_template: !args.no_sqlite_template,
             ndjson: args.ndjson && !defer_ndjson,
-            live_progress: !passthrough_stdout
+            live_progress: human_progress
+                && args.progress == ProgressArg::Auto
                 && detect_live_progress_enabled(plain, args.json, args.ndjson),
+            log_progress,
             passthrough_stdout,
             trace: trace_enabled,
             trace_granularity: worker_trace_granularity,
@@ -1512,6 +1534,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&envelope)?);
     } else if !args.ndjson {
         let mut out = RichOutput::new(false, plain);
+        out.streamed = opts.run.log_progress.clone();
         let effective_verbose = if args.quiet { 0 } else { args.verbose };
         if args.collect_only {
             out.render_collect_only(
@@ -3183,31 +3206,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_report_renders_verbatim_without_wrapping_and_plan_avoids_negative_zero() {
-        let wide_row = "src/very/deep/nested/package/runner/cancellation_recovery.py     412     14     86      5  95.82%   12-18, 44-50, 91-97";
-        let term_table = format!(
-            "Name                                                            Stmts   Miss Branch BrPart   Cover   Missing\n------------------------------------------------------------------------------------------------------------\n{wide_row}\n------------------------------------------------------------------------------------------------------------\nTOTAL                                                             412     14     86      5  95.82%\n"
-        );
-        let mut report = pyrn_runner::empty_report(
-            "cold",
-            SlotRole::Verify,
-            ConfidenceTier::FullVerified,
-            1,
-            "physical_cpus",
-            10,
-            0,
-        );
-        report.coverage_term_report = Some(term_table);
-
-        let mut out = RichOutput::new(false, true);
-        out.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Auto, false);
-        let rendered = out.finish();
-        assert!(rendered.contains("-- Coverage Report --"));
-        assert!(
-            rendered.lines().any(|line| line == wide_row),
-            "expected wide coverage table row to remain unwrapped on a single line, got:\n{rendered}"
-        );
-
+    fn plan_avoids_negative_zero() {
         // Zero reduction in `pyrn plan` renders `0.0% reduction`, never `-0.0% reduction`.
         let mut tree = InMemoryTree::default();
         tree.insert("app.py", b"def a(): return 1\n".to_vec());

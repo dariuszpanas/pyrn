@@ -183,9 +183,9 @@ worker_mem_mb = 300
 | `PRE_COMMIT_LOCAL_BRANCH` | `pyrn pre-push` | unset | Local branch ref supplied by `pre-commit` when formatting pre-push diagnostics. |
 | `NO_COLOR` | `pyrn-cli` (`presentation.rs`), `pyrn-runner` (`progress.rs`) | unset | Disables ANSI color styling when set (per [no-color.org](https://no-color.org/)). |
 | `FORCE_COLOR` / `CLICOLOR_FORCE` | `pyrn-cli` (`presentation.rs`) | unset | Forces ANSI color output on `stdout` even when piped (stripped inside worker sandboxes so test assertions stay deterministic). |
-| `CI` / `GITHUB_ACTIONS` | `pyrn-runner` (`progress.rs`) | unset | Suppresses interactive single-line `stderr` TTY progress updates in CI logs. |
-| `TERM` | `pyrn-runner` (`progress.rs`) | unset | `TERM=dumb` disables interactive `stderr` TTY progress rendering. |
-| `TERMINAL_WIDTH` / `COLUMNS` | `pyrn-cli` (`presentation.rs`) | Auto-detected TTY width (`100` fallback) | Explicit terminal column width used when rendering Rich summary tables and panels. |
+| `CI` / `GITHUB_ACTIONS` | `pyrn-runner` (`progress.rs`) | unset | A truthy value selects line-oriented progress in [automatic mode](commands.md#following-a-run-unreleased). Use `--progress off` to suppress updates. |
+| `TERM` | `pyrn-runner` (`progress.rs`) | unset | `dumb` and `unknown` select log lines in automatic mode. |
+| `TERMINAL_WIDTH` / `COLUMNS` | `pyrn-runner` (`terminal.rs`) | Terminal width or `96` | PyRN checks `TERMINAL_WIDTH` first, then `COLUMNS`. It skips invalid or zero values, then measures the destination separately for stderr progress and stdout reports. Redirected streams default to 96 columns. Widths are limited to 24–4096 columns. |
 
 ### Python, pytest, and coverage runtime variables hashed into `cas_env_fp`
 

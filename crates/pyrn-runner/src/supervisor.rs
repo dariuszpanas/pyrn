@@ -25,7 +25,7 @@ use crate::isolation::{
     should_use_selective_pycache_bootstrap, spawn_stale_sandbox_sweep, validate_cov_fail_under,
     validate_cov_filters, validate_cov_report_specs,
 };
-use crate::progress::LiveProgress;
+use crate::progress::{LiveProgress, LogProgress};
 use crate::protocol::{
     CheckedRunUnit, ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile,
     ExecVerdict, LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome,
@@ -134,6 +134,8 @@ pub struct RunConfig {
     pub ndjson: bool,
     /// Stream a single-line live progress indicator to stderr when running on an interactive TTY.
     pub live_progress: bool,
+    /// Flush line-oriented progress to stderr, optionally including each completed outcome.
+    pub log_progress: Option<LogProgress>,
     /// Forward raw worker stdout directly to this process's stdout (used for `-s` / `--capture=no`).
     pub passthrough_stdout: bool,
     pub trace: bool,
@@ -219,6 +221,7 @@ impl Default for RunConfig {
             sqlite_template: true,
             ndjson: false,
             live_progress: false,
+            log_progress: None,
             passthrough_stdout: false,
             trace: false,
             trace_granularity: "file".to_owned(),
@@ -2475,19 +2478,22 @@ impl PoolExecState {
         let total_units = queue.remaining();
         let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
         let collect_only = cfg.collect_only;
-        let progress = Arc::new(LiveProgress::new(
-            cfg.live_progress && !cfg.ndjson,
+        let progress = Arc::new(LiveProgress::for_run(
+            cfg,
             workers_requested,
             total_units,
-            collect_only,
             t_start,
         ));
         let progress_ticker = if progress.is_enabled() {
-            let p = Arc::clone(&progress);
+            let interval = progress.tick_interval();
+            let progress = Arc::downgrade(&progress);
             Some(tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    p.tick_render();
+                    tokio::time::sleep(interval).await;
+                    let Some(progress) = progress.upgrade() else {
+                        break;
+                    };
+                    progress.tick_render();
                 }
             }))
         } else {
@@ -4404,6 +4410,7 @@ async fn run_worker_loop(
                         if record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1) {
                             hit_maxfail_locally = true;
                         }
+                        progress.on_collection_error();
                         progress.on_unit_finished();
                         unit_finished = true;
                     }
@@ -4459,10 +4466,10 @@ async fn run_worker_loop(
                             unit_needs_backend = true;
                             traces.lock().await.push(*tr);
                         }
-                        progress.on_test_finished(outcome, &nodeid);
-                        let defer_ndjson =
+                        let defer_result =
                             reruns > 0 && outcome.is_failure() && outcome != TestOutcome::TimedOut;
-                        if ndjson && !defer_ndjson {
+                        progress.on_worker_result(outcome, &nodeid, total_ms, defer_result);
+                        if ndjson && !defer_result {
                             ndjson_emitted.lock().await.insert(nodeid.clone());
                             emit_stream(&StreamEvent::TestFinished {
                                 nodeid: nodeid.clone(),
@@ -4658,7 +4665,12 @@ async fn run_worker_loop(
                 } else if maxfail.is_some() {
                     unit_failures_to_verify.push(culprit_nodeid.clone());
                 }
-                progress.on_test_finished(outcome, culprit_nodeid);
+                progress.on_worker_result(
+                    outcome,
+                    culprit_nodeid,
+                    dur,
+                    reruns > 0 && outcome != TestOutcome::TimedOut,
+                );
                 results.lock().await.push(TestRecord {
                     nodeid: culprit_nodeid.clone(),
                     outcome,
@@ -4831,6 +4843,7 @@ async fn run_worker_loop(
 
             for (file, mut remaining) in verify_by_file {
                 let file_verified_nodeids = remaining.clone();
+                let mut retry_log = BTreeMap::new();
                 for attempt in 1..=reruns {
                     if remaining.is_empty() || !worker_alive {
                         break;
@@ -4951,6 +4964,7 @@ async fn run_worker_loop(
                                         rec.outcome = TestOutcome::Flaky;
                                         remaining.retain(|x| x != &nid);
                                     }
+                                    progress.record_inline_retry(&mut retry_log, rec);
                                 }
                             }
                         }
@@ -4992,6 +5006,7 @@ async fn run_worker_loop(
                                     } else {
                                         rec.outcome = TestOutcome::Crashed;
                                     }
+                                    progress.record_inline_retry(&mut retry_log, rec);
                                 }
                             } else if let Some(first) = attempt_remaining.first() {
                                 handled.insert(first.clone());
@@ -5029,6 +5044,11 @@ async fn run_worker_loop(
                             break;
                         }
                     }
+                }
+
+                // Publish each resolved retry once, outside the shared results lock.
+                for (nodeid, (outcome, duration_ms)) in retry_log {
+                    progress.on_worker_result(outcome, &nodeid, duration_ms, false);
                 }
 
                 if ndjson {

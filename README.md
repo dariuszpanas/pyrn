@@ -98,6 +98,9 @@ pyrn plan --repo . --base HEAD --tier strict --json
 # Fast full run with automatic physical-core + cgroup sizing
 pyrn run --repo . -w auto
 
+# Follow results as they finish, including in CI logs (Unreleased)
+pyrn run --progress log -v
+
 # Unified TIA + CAS cache + warm daemon run with structured receipt & KV metrics
 # Note: `pyrn daemon start` runs in the foreground (start it in a separate terminal; stop via Ctrl-C or `pyrn daemon stop`)
 pyrn daemon start --repo . -w auto --role agent

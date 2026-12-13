@@ -2338,6 +2338,7 @@ async fn execute_daemon_run_locked(
         sqlite_template: rt.cfg.sqlite_template,
         ndjson: false,
         live_progress: false,
+        log_progress: None,
         passthrough_stdout: params.passthrough_stdout,
         trace: params.trace,
         trace_granularity: params.trace_granularity,
@@ -2914,8 +2915,15 @@ async fn execute_via_daemon_inner(
     )?;
 
     let client_env = collect_client_env_for_daemon(&cfg.env_overrides);
-    let mut progress_guard =
-        DaemonProgressGuard::start(cfg.live_progress && !cfg.ndjson, cfg.collect_only);
+    let mut progress_guard = DaemonProgressGuard::start_with_log(
+        cfg.live_progress && !cfg.ndjson,
+        cfg.collect_only,
+        if cfg.ndjson {
+            None
+        } else {
+            cfg.log_progress.clone()
+        },
+    );
     let resp = send_daemon_request(&cache.daemon_state_path, |auth_token| DaemonRequest::Run {
         auth_token,
         paths: cfg.targets.clone(),

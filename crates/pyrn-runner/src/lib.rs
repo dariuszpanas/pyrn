@@ -29,6 +29,7 @@ pub mod protocol;
 pub mod resources;
 pub mod scheduler;
 pub mod supervisor;
+pub mod terminal;
 #[cfg(test)]
 mod trace_refresh_tests;
 mod worker_groups;
@@ -63,8 +64,9 @@ pub use isolation::{
     validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
 };
 pub use progress::{
-    DaemonProgressGuard, LiveProgress, ProgressDecisionInputs, ProgressSnapshot,
-    detect_live_progress_enabled, format_progress_line, should_enable_live_progress,
+    DaemonProgressGuard, LiveProgress, LogProgress, ProgressDecisionInputs, ProgressSnapshot,
+    detect_live_progress_enabled, detect_log_progress_enabled, format_progress_line,
+    should_enable_live_progress,
 };
 pub use protocol::{
     BottleneckHint, BottleneckSeverity, CompactReceipt, ConfidenceTier, CoverageFilterOptions,
@@ -337,6 +339,12 @@ pub async fn execute_unified_run_with_env(
         })?);
 
     let mut run_cfg = opts.run.clone();
+    // Daemon and cache paths may defer NDJSON until the final report is ready.
+    // Keep human progress off even if the inner run disables event streaming.
+    if run_cfg.ndjson {
+        run_cfg.log_progress = None;
+        run_cfg.live_progress = false;
+    }
     run_cfg.project_root = project_root.clone();
     let orig_client_markers = run_cfg.markers.clone();
     let orig_client_config_file = run_cfg.config_file.clone();
@@ -1809,6 +1817,9 @@ pub async fn execute_unified_run_with_env(
             && (cached_count > 0 || empty_cached_count > 0 || late_hits)
         {
             item_permits.clear();
+            if let Some(log) = &exec_cfg.log_progress {
+                log.fallback();
+            }
             discarded_item_evidence = incomplete_checks;
             cached_base_nodeids.clear();
             exclude_by_file.clear();

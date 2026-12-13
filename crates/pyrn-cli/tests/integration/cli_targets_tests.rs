@@ -422,15 +422,18 @@ fn cli_cov_branch_reports_fail_under_and_cache_guard_exit_codes() {
     assert!(
         parsed["coverage_term_report"]
             .as_str()
-            .is_some_and(|s| s.contains("Branch")),
-        "expected branch table in {parsed}"
+            .is_some_and(|s| s.contains("Branch") && !s.contains("Coverage Report")),
+        "expected raw branch table in {parsed}"
     );
 
-    // 3. Passing threshold exits 0 and writes JSON with branch_coverage=true.
+    // 3. A narrow terminal keeps the full branch table without side borders.
     let pass_out = Command::new(bin)
+        .env("TERMINAL_WIDTH", "40")
         .args([
             "--plain",
             "run",
+            "--role",
+            "verify",
             "--repo",
             repo_s,
             "--python",
@@ -497,13 +500,21 @@ fn cli_non_tty_plain_json_ndjson_emit_zero_progress_escapes() {
     let cache_s = cache.path().to_str().unwrap();
 
     // Non-TTY piped execution under default, --plain, --json, and --ndjson MUST emit zero `\r` or ANSI escapes on stderr.
-    let modes: &[(&str, &[&str])] = &[
-        ("default-piped", &["run"]),
-        ("plain", &["--plain", "run"]),
-        ("json", &["run", "--json"]),
-        ("ndjson", &["run", "--ndjson"]),
+    let modes: &[(&str, &[&str], bool)] = &[
+        ("default-piped", &["run"], true),
+        ("plain", &["--plain", "run"], true),
+        ("log", &["run", "--progress=log"], true),
+        ("off", &["run", "--progress=off"], false),
+        ("quiet", &["run", "-q", "--progress=log"], false),
+        (
+            "capture-no",
+            &["run", "--capture=no", "--progress=log"],
+            false,
+        ),
+        ("json", &["run", "--json", "--progress=log"], false),
+        ("ndjson", &["run", "--ndjson", "--progress=log"], false),
     ];
-    for (label, prefix) in modes {
+    for (label, prefix, show_progress) in modes {
         let mut args: Vec<&str> = prefix.to_vec();
         args.extend([
             "--repo",
@@ -517,10 +528,21 @@ fn cli_non_tty_plain_json_ndjson_emit_zero_progress_escapes() {
         ]);
         let out = Command::new(bin)
             .args(&args)
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
             .output()
             .unwrap_or_else(|e| panic!("failed mode {label}: {e}"));
         assert_eq!(out.status.code(), Some(0), "{label}: {out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.contains("pyrn ["),
+            *show_progress,
+            "{label}: {stderr}"
+        );
+        if *show_progress {
+            assert!(stderr.contains("completed, 0 failed"), "{label}: {stderr}");
+            assert!(!stderr.contains("::test_one"), "{label}: {stderr}");
+        }
         assert!(
             !stderr.contains('\r') && !stderr.contains("\x1b["),
             "mode {label} leaked progress control characters to stderr: {stderr:?}"
@@ -537,6 +559,113 @@ fn cli_non_tty_plain_json_ndjson_emit_zero_progress_escapes() {
             }
         }
     }
+}
+
+#[test]
+fn cli_actions_verbose_streams_completed_test_and_heartbeat_before_release() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let repo = work.path().join("repo");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_gate.py"),
+        r#"from pathlib import Path
+import time
+
+def test_first():
+    pass
+
+def test_gate():
+    root = Path(__file__).resolve().parents[2]
+    (root / "waiting").touch()
+    deadline = time.monotonic() + 40
+    while not (root / "release").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    assert False, "deliberate failure after release"
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pyrn"))
+        .args([
+            "--plain",
+            "run",
+            "-v",
+            "--top-slow=0",
+            "-w",
+            "1",
+            "--python",
+            &python,
+            "--repo",
+        ])
+        .arg(&repo)
+        .args(["--cache-dir"])
+        .arg(work.path().join("cache"))
+        .env("GITHUB_ACTIONS", "true")
+        .env("TERMINAL_WIDTH", "160")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut log = String::new();
+        loop {
+            let start = log.len();
+            if reader.read_line(&mut log).unwrap() == 0 {
+                break;
+            }
+            let line = &log[start..];
+            if line.ends_with('\n') {
+                tx.send(line.to_owned()).unwrap();
+            }
+        }
+        log
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut passed = false;
+    let mut updates = 0;
+    let mut blocked = false;
+    while let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        passed |= line.starts_with("pyrn [") && line.contains("::test_first PASSED");
+        if line.contains("1 completed, 0 failed") {
+            updates += 1;
+            if passed && updates >= 2 && work.path().join("waiting").is_file() {
+                blocked = true;
+                break;
+            }
+        }
+    }
+    // Always unblock the worker before asserting, even if no update arrived.
+    fs::write(work.path().join("release"), "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let log = reader.join().unwrap();
+    let summary = String::from_utf8_lossy(&output.stdout);
+    assert!(blocked, "{log}\n{summary}");
+    assert_eq!(output.status.code(), Some(1), "{log}\n{summary}");
+    assert_eq!(log.matches("::test_first PASSED").count(), 1, "{log}");
+    assert!(log.contains("::test_gate FAILED"), "{log}");
+    assert!(!log.contains(['\r', '\x1b']), "{log:?}");
+    assert!(!summary.contains("::test_first"), "{summary}");
+    assert!(
+        summary.contains("deliberate failure after release"),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -637,6 +766,7 @@ fn cli_cov_alias_no_cov_append_report_none_and_coverage_file_env() {
     // 3. Phase 2 with `--cov=pkg --cov-append --cov-report=term --cov-fail-under=95` combines into COVERAGE_FILE and passes.
     let phase2 = Command::new(bin)
         .env("COVERAGE_FILE", &cov_env_path)
+        .env("TERMINAL_WIDTH", "140")
         .args([
             "--plain",
             "run",
@@ -658,8 +788,21 @@ fn cli_cov_alias_no_cov_append_report_none_and_coverage_file_env() {
         .expect("phase2");
     assert_eq!(phase2.status.code(), Some(0), "{phase2:?}");
     let p2_out = String::from_utf8_lossy(&phase2.stdout);
+    let (summary, rest) = p2_out
+        .split_once("+- Coverage Report ")
+        .expect("framed coverage");
+    let (coverage, _) = rest
+        .split_once("+- Diagnostics ")
+        .expect("diagnostics after coverage");
+    assert!(summary.contains("pyrn run · agent"), "{p2_out}");
     assert!(
-        p2_out.contains("a.py") && p2_out.contains("b.py"),
+        coverage
+            .lines()
+            .any(|line| line.starts_with("| TOTAL") && line.ends_with('|')),
+        "{p2_out}"
+    );
+    assert!(
+        coverage.contains("a.py") && coverage.contains("b.py"),
         "{p2_out}"
     );
 
@@ -732,6 +875,7 @@ fn cli_interspersed_flags_quiet_durations_warnings_override_ini_and_live_stdout(
             "-k",
             "test_live_print",
             "-v",
+            "--progress=off",
             "-n",
             "1",
             "--repo",

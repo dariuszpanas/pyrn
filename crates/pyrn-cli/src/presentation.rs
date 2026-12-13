@@ -17,13 +17,16 @@ use fast_rich::{
 };
 use pyrn_core::{CacheStats, ExecVerdict, PyrnConfig, ReplaySummary, SlotRole, TestPlan};
 use pyrn_runner::{
-    BottleneckHint, BottleneckSeverity, DoctorReport, RunReport, TestOutcome, TestRecord,
-    analyze_plan_bottlenecks,
+    BottleneckHint, BottleneckSeverity, DoctorReport, LogProgress, RunReport, TestOutcome,
+    TestRecord, analyze_plan_bottlenecks,
+    progress::safe_nodeid,
+    terminal::{output_width, wrap_result},
 };
 use std::collections::BTreeMap;
 use std::env;
 use std::io::IsTerminal;
 use std::path::Path;
+use unicode_width::UnicodeWidthStr;
 
 /// Failure traceback presentation style for `pyrn run --tb`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -146,6 +149,8 @@ fn outcome_badge(outcome: TestOutcome) -> (&'static str, Style) {
 
 /// Styled Rich output renderer targeting either stdout or stderr.
 pub struct RichOutput {
+    /// Keep completed CI progress rows out of the final verbose listing.
+    pub streamed: Option<LogProgress>,
     context: RenderContext,
     styled: bool,
     colors: bool,
@@ -166,16 +171,7 @@ impl RichOutput {
         } else {
             std::io::stdout().is_terminal()
         };
-        let width = env::var("TERMINAL_WIDTH")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .or_else(|| {
-                env::var("COLUMNS")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-            })
-            .unwrap_or(96)
-            .clamp(60, 140);
+        let width = output_width(stderr);
         let dumb = env::var("TERM")
             .is_ok_and(|s| matches!(s.to_ascii_lowercase().as_str(), "dumb" | "unknown"));
         let forced =
@@ -183,6 +179,7 @@ impl RichOutput {
         let styled = !plain && !dumb && (terminal || forced);
         let colors = styled && !env_flag("NO_COLOR");
         Self {
+            streamed: None,
             context: RenderContext {
                 width,
                 height: None,
@@ -203,23 +200,27 @@ impl RichOutput {
         self.buffer
     }
 
+    fn append_span(&mut self, text: &str, style: &Style) {
+        let prefix = if self.styled {
+            sgr(style, self.colors)
+        } else {
+            String::new()
+        };
+        if prefix.is_empty() || text.is_empty() {
+            self.buffer.push_str(text);
+        } else {
+            self.buffer.push_str("\x1b[");
+            self.buffer.push_str(&prefix);
+            self.buffer.push('m');
+            self.buffer.push_str(text);
+            self.buffer.push_str("\x1b[0m");
+        }
+    }
+
     fn append(&mut self, item: &impl Renderable) {
         for segment in item.render(&self.context) {
             for span in segment.spans {
-                let prefix = if self.styled {
-                    sgr(&span.style, self.colors)
-                } else {
-                    String::new()
-                };
-                if !prefix.is_empty() && !span.text.is_empty() {
-                    self.buffer.push_str("\x1b[");
-                    self.buffer.push_str(&prefix);
-                    self.buffer.push('m');
-                    self.buffer.push_str(&span.text);
-                    self.buffer.push_str("\x1b[0m");
-                } else {
-                    self.buffer.push_str(&span.text);
-                }
+                self.append_span(&span.text, &span.style);
             }
             if segment.newline {
                 self.buffer.push('\n');
@@ -227,32 +228,43 @@ impl RichOutput {
         }
     }
 
-    fn append_section_heading(&mut self, title: &str, style: Style) {
-        let rule_ch = if matches!(self.border, BorderStyle::Ascii) {
-            '-'
-        } else {
-            '─'
+    fn render_coverage(&mut self, report: &RunReport) {
+        let Some(table) = report
+            .coverage_term_report
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
         };
-        let prefix = format!("{rule_ch}{rule_ch} {title} ");
-        let prefix_chars = prefix.chars().count();
-        let pad = self.context.width.saturating_sub(prefix_chars).max(4);
-        let mut line = prefix;
-        line.extend(std::iter::repeat_n(rule_ch, pad));
-        let sgr_prefix = if self.styled {
-            sgr(&style, self.colors)
+        let table = table.trim_end_matches(['\r', '\n']);
+        let style = if report.coverage_threshold_error.is_some() {
+            Style::new().foreground(Color::Red).bold()
         } else {
-            String::new()
+            Style::new().foreground(Color::Cyan).bold()
         };
-        if !sgr_prefix.is_empty() {
-            self.buffer.push_str("\x1b[");
-            self.buffer.push_str(&sgr_prefix);
-            self.buffer.push('m');
-            self.buffer.push_str(&line);
-            self.buffer.push_str("\x1b[0m\n");
-        } else {
-            self.buffer.push_str(&line);
-            self.buffer.push('\n');
+
+        // Reserve one border and one padding cell per side. Keep coverage.py's
+        // columns together even when only a single missing-line list overflows.
+        let width = self.context.width;
+        if table
+            .lines()
+            .all(|line| line.width() <= width.saturating_sub(4))
+        {
+            let body = Text::plain(table.replace("\r\n", "\n")).no_wrap();
+            self.append(&self.panel("Coverage Report", body, style));
+            return;
         }
+
+        let rule = self.border.to_box().top.mid;
+        let mut heading = format!("{rule}{rule} Coverage Report ");
+        let pad = width.saturating_sub(heading.width());
+        heading.extend(std::iter::repeat_n(rule, pad));
+        self.append_span(&heading, &style);
+        self.buffer.push('\n');
+        self.buffer.push_str(table);
+        self.buffer.push('\n');
+        self.append_span(&rule.to_string().repeat(width), &style);
+        self.buffer.push('\n');
     }
 
     fn panel(
@@ -271,7 +283,7 @@ impl RichOutput {
             .padding(1, 0)
     }
 
-    fn kv_table(rows: Vec<(&'static str, Text)>) -> Table {
+    fn kv_table(&self, rows: Vec<(&'static str, Text)>) -> Table {
         let mut table = Table::new()
             .show_header(false)
             .show_border(false)
@@ -282,8 +294,8 @@ impl RichOutput {
             .expand(true);
         table.add_column(
             Column::new("")
-                .width(ColumnWidth::Fixed(18))
-                .no_wrap(true)
+                .width(ColumnWidth::Fixed((self.context.width / 3).min(18)))
+                .overflow(Overflow::Wrap)
                 .style(Style::new().dim()),
         );
         table.add_column(Column::new("").overflow(Overflow::Wrap));
@@ -433,6 +445,20 @@ impl RichOutput {
         self.append(&Padding::new(footer, PaddingSpec::new(0, 1, 1, 1)));
     }
 
+    fn append_verbose_result(&mut self, rec: &TestRecord) {
+        let (label, style) = outcome_badge(rec.outcome);
+        let [nodeid, outcome, timing] = wrap_result(
+            &safe_nodeid(&rec.nodeid),
+            label,
+            &format!("({:.1}ms)", rec.total_ms),
+            self.context.width,
+        );
+        self.buffer.push_str(&nodeid);
+        self.append_span(&outcome, &style);
+        self.append_span(&timing, &Style::new().dim());
+        self.buffer.push('\n');
+    }
+
     /// Render a Rich summary + diagnostics report for `pyrn run`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_run_report(
@@ -446,17 +472,23 @@ impl RichOutput {
         tia_zero_impact: bool,
     ) {
         if verbose >= 1 && !report.results.is_empty() {
-            let mut sorted: Vec<&TestRecord> = report.results.iter().collect();
+            let mut sorted: Vec<_> = report
+                .results
+                .iter()
+                .filter(|record| {
+                    !self
+                        .streamed
+                        .as_ref()
+                        .is_some_and(|p| p.was_streamed(record))
+                })
+                .collect();
             sorted.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
-            for rec in sorted {
-                let (label, label_style) = outcome_badge(rec.outcome);
-                let mut line = Text::new();
-                line.push(format!("{} ", rec.nodeid));
-                line.push_styled(label, label_style);
-                line.push_styled(format!(" ({:.1}ms)", rec.total_ms), Style::new().dim());
-                self.append(&line);
+            for rec in &sorted {
+                self.append_verbose_result(rec);
             }
-            self.buffer.push('\n');
+            if !sorted.is_empty() {
+                self.buffer.push('\n');
+            }
         }
 
         let is_empty_non_tia = !tia_zero_impact
@@ -643,22 +675,10 @@ impl RichOutput {
             ));
         }
 
-        let summary_table = Self::kv_table(rows);
+        let summary_table = self.kv_table(rows);
         let title = format!("pyrn run · {}", report.role.as_str());
         self.append(&self.panel(&title, summary_table, border_style));
-
-        if let Some(ref term_cov) = report.coverage_term_report
-            && !term_cov.trim().is_empty()
-        {
-            let cov_style = if report.coverage_threshold_error.is_some() {
-                Style::new().foreground(Color::Red).bold()
-            } else {
-                Style::new().foreground(Color::Cyan).bold()
-            };
-            self.append_section_heading("Coverage Report", cov_style);
-            self.buffer.push_str(term_cov.trim_end());
-            self.buffer.push('\n');
-        }
+        self.render_coverage(report);
 
         // Failures / Faults / Flakes panel
         let effective_tb = if tb == TracebackStyle::Auto && verbose >= 2 {
@@ -906,7 +926,7 @@ impl RichOutput {
             diag_rows.push(("Slowest files", top_files));
         }
 
-        self.append(&self.panel("Diagnostics", Self::kv_table(diag_rows), Style::new().dim()));
+        self.append(&self.panel("Diagnostics", self.kv_table(diag_rows), Style::new().dim()));
     }
 
     /// Render `pyrn plan` output.
@@ -1108,7 +1128,7 @@ impl RichOutput {
         }
         self.append(&self.panel(
             "pyrn plan",
-            Self::kv_table(rows),
+            self.kv_table(rows),
             Style::new().foreground(Color::Yellow).bold(),
         ));
         let bottlenecks = analyze_plan_bottlenecks(&plan.impact);
@@ -1200,7 +1220,7 @@ impl RichOutput {
         }
         self.append(&self.panel(
             "pyrn doctor",
-            Self::kv_table(rows),
+            self.kv_table(rows),
             Style::new().foreground(Color::Cyan).bold(),
         ));
     }
@@ -1257,7 +1277,7 @@ impl RichOutput {
         ];
         self.append(&self.panel(
             "pyrn cache status",
-            Self::kv_table(rows),
+            self.kv_table(rows),
             Style::new().foreground(Color::Cyan).bold(),
         ));
     }
@@ -1272,12 +1292,11 @@ impl RichOutput {
         if errors.is_empty() {
             return;
         }
-        let effective_tb =
-            if verbose >= 2 && matches!(tb_style, TracebackStyle::Auto | TracebackStyle::Short) {
-                TracebackStyle::Long
-            } else {
-                tb_style
-            };
+        let effective_tb = if verbose >= 2 && tb_style == TracebackStyle::Auto {
+            TracebackStyle::Long
+        } else {
+            tb_style
+        };
         let limit = if verbose >= 2 || matches!(effective_tb, TracebackStyle::Long) {
             errors.len()
         } else {
@@ -1406,11 +1425,7 @@ impl RichOutput {
                 )]),
             ));
         }
-        self.append(&self.panel(
-            "pyrn run --collect-only",
-            Self::kv_table(rows),
-            border_style,
-        ));
+        self.append(&self.panel("pyrn run --collect-only", self.kv_table(rows), border_style));
 
         self.render_collection_errors_panel(
             &report.collection_errors,
@@ -1501,7 +1516,7 @@ impl RichOutput {
         ];
         self.append(&self.panel(
             "pyrn config",
-            Self::kv_table(rows),
+            self.kv_table(rows),
             Style::new().foreground(Color::Yellow).bold(),
         ));
     }
@@ -1520,7 +1535,7 @@ impl RichOutput {
         ];
         self.append(&self.panel(
             "pyrn self status",
-            Self::kv_table(rows),
+            self.kv_table(rows),
             Style::new().foreground(Color::Cyan).bold(),
         ));
     }
@@ -1573,7 +1588,7 @@ impl RichOutput {
         ));
         self.append(&self.panel(
             "pyrn replay-git",
-            Self::kv_table(rows),
+            self.kv_table(rows),
             Style::new().foreground(Color::Yellow).bold(),
         ));
         for row in &summary.rows {
@@ -1627,4 +1642,200 @@ fn sgr(style: &Style, colors: bool) -> String {
         }
     }
     bits.join(";")
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+    use pyrn_runner::{ConfidenceTier, ResourceLane, empty_report};
+
+    fn record(nodeid: String, outcome: TestOutcome) -> TestRecord {
+        TestRecord {
+            nodeid,
+            outcome,
+            setup_ms: 0.0,
+            call_ms: 42.0,
+            teardown_ms: 0.0,
+            total_ms: 42.0,
+            worker_id: "w0".to_owned(),
+            lane: ResourceLane::Hermetic,
+            fast_path: false,
+            attempts: 1,
+            longrepr: None,
+        }
+    }
+
+    fn render(records: Vec<TestRecord>, width: usize, verbose: u8, tb: TracebackStyle) -> String {
+        let mut report = empty_report(
+            "cold",
+            SlotRole::Verify,
+            ConfidenceTier::FullVerified,
+            1,
+            "test",
+            42,
+            0,
+        );
+        report.total_collected = records.len();
+        report.results = records;
+        let mut out = RichOutput::new(false, true);
+        out.context.width = width;
+        out.render_run_report(&report, 0, 0, 3, verbose, tb, false);
+        out.finish()
+    }
+
+    #[test]
+    fn verbose_rows_keep_long_unicode_parameter_ids_outcomes_and_durations() {
+        let prefix = format!("tests/test_cli.py::test_typer[{}", "入力".repeat(30));
+        let a = format!("{prefix}-a]");
+        let b = format!("{prefix}-b]");
+        for verbose in [1, 2] {
+            for width in [24, 41, 96, 216] {
+                let rendered = render(
+                    vec![
+                        record(b.clone(), TestOutcome::Cached),
+                        record(a.clone(), TestOutcome::Passed),
+                    ],
+                    width,
+                    verbose,
+                    TracebackStyle::Auto,
+                );
+                assert!(!rendered.contains('\x1b'));
+                let (listing, summary) = rendered.split_once("\n\n").unwrap();
+                assert!(summary.contains("PASSED"), "{summary}");
+                assert!(
+                    listing.lines().all(|line| line.width() <= width),
+                    "{listing}"
+                );
+                let joined = listing.replace("\n  ", "");
+                assert!(joined.contains(&a));
+                assert!(joined.contains(&b));
+                assert!(joined.contains("PASSED (42.0ms)"));
+                assert!(joined.contains("CACHED (42.0ms)"));
+                if width == 216 {
+                    assert_eq!(listing, format!("{a} PASSED (42.0ms)\n{b} CACHED (42.0ms)"));
+                } else {
+                    assert!(listing.contains("\n  "));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_failure_panels_preserve_exception_and_full_capture_when_requested() {
+        let exception = format!("AssertionError:{}-exception_end", "界".repeat(80));
+        let capture = format!("capture_start-{}-capture_end", "x".repeat(120));
+        let mut failure = record(
+            "tests/test_cli.py::test_failure".to_owned(),
+            TestOutcome::Failed,
+        );
+        failure.longrepr = Some(format!(
+            "first_frame\n{}E {exception}\n--- Captured stdout call ---\n{capture}",
+            "another_frame\n".repeat(15),
+        ));
+        for (verbose, tb) in [(1, TracebackStyle::Long), (2, TracebackStyle::Auto)] {
+            let rendered = render(vec![failure.clone()], 42, verbose, tb);
+            let text = rendered
+                .lines()
+                .map(|line| line.trim_matches('|').trim())
+                .collect::<String>();
+            assert!(text.contains("first_frame"));
+            assert!(text.contains(&exception));
+            assert!(text.contains(&capture));
+        }
+    }
+
+    #[test]
+    fn explicit_short_tracebacks_stay_short_for_collection_errors_under_double_verbose() {
+        let error = format!(
+            "Collection failed\nfirst_frame\n{}E ImportError: missing_dependency",
+            "another_frame\n".repeat(10),
+        );
+        let mut out = RichOutput::new(false, true);
+        out.context.width = 80;
+        out.render_collection_errors_panel(&[error], 1, 2, TracebackStyle::Short);
+        let text = out.finish();
+        assert!(!text.contains("first_frame"));
+        assert!(text.contains("earlier lines omitted"));
+        assert!(text.contains("ImportError: missing_dependency"));
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use pyrn_core::ConfidenceTier;
+
+    fn report(role: SlotRole) -> RunReport {
+        pyrn_runner::empty_report("cold", role, ConfidenceTier::FullVerified, 1, "test", 10, 0)
+    }
+
+    #[test]
+    fn coverage_fits_exactly_or_keeps_the_entire_table_unwrapped() {
+        let row = "src/very/deep/nested/包/runner/cancellation_recovery.py     412     14     86      5  95.82%   12-18, 44-50, 91-97, 152->158, 164, 171-180, 212, 354-359";
+        let table = format!(
+            "Name                                                       Stmts   Miss Branch BrPart   Cover   Missing\n\
+             {row}\n\
+             TOTAL                                                        412     14     86      5  95.82%\n\
+             \n1 file skipped due to complete coverage.\n"
+        );
+        let mut report = report(SlotRole::Verify);
+        report.coverage_term_report = Some(table.clone());
+        report.coverage_threshold_error = Some("95.82% below 99%".into());
+
+        // Redirected output keeps the same Unicode borders as the role summary.
+        let mut out = RichOutput::new(false, false);
+        out.styled = false;
+        out.context.width = row.width() + 4;
+        out.render_run_report(&report, 0, 0, 20, 0, TracebackStyle::Auto, false);
+        let rendered = out.finish();
+        let (summary, coverage) = rendered.split_once("╭─ Coverage Report ").unwrap();
+        assert!(summary.contains("pyrn run · verify"));
+        assert!(summary.contains("95.82% below 99%"));
+        assert!(!rendered.contains('\x1b'));
+        assert!(coverage.contains(&format!("│ {row} │")));
+        assert!(coverage.contains("│ TOTAL"));
+        assert!(coverage.contains("│ 1 file skipped due to complete coverage."));
+
+        for width in [40, row.width() + 3] {
+            let mut out = RichOutput::new(false, true);
+            out.context.width = width;
+            out.render_coverage(&report);
+            let rendered = out.finish();
+            assert!(rendered.starts_with("-- Coverage Report --"));
+            assert_eq!(rendered.lines().next().unwrap().width(), width);
+            assert!(rendered.ends_with(&format!("\n{table}{}\n", "-".repeat(width))));
+        }
+    }
+
+    #[test]
+    fn coverage_styling_reflects_the_threshold_in_both_layouts() {
+        let mut report = report(SlotRole::Agent);
+        report.coverage_term_report = Some(
+            "Name          Stmts   Miss  Cover\r\nTOTAL             4      1    75%\r\n".into(),
+        );
+        for width in [32, 80] {
+            for (error, color) in [(None, "36"), (Some("75% below 90%"), "31")] {
+                report.coverage_threshold_error = error.map(str::to_owned);
+                let mut out = RichOutput::new(false, false);
+                out.context.width = width;
+                out.styled = true;
+                out.colors = true;
+                out.render_coverage(&report);
+                let rendered = out.finish();
+                assert!(rendered.starts_with(&format!("\x1b[1;{color}m")));
+                assert!(rendered.contains("TOTAL             4      1    75%"));
+            }
+        }
+    }
+
+    #[test]
+    fn absent_or_blank_coverage_leaves_no_empty_section() {
+        let mut report = report(SlotRole::Agent);
+        for table in [None, Some(" \n\r\n".into())] {
+            report.coverage_term_report = table;
+            let mut out = RichOutput::new(false, true);
+            out.render_coverage(&report);
+            assert!(out.finish().is_empty());
+        }
+    }
 }

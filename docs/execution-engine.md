@@ -344,6 +344,44 @@ Passing `--cov-sysmon`, bare `--cov`, or any `--cov-*` flag enables CPython 3.12
 - Because the worker's PEP 669 dynamic tracer allocates tool IDs from `(5, 4, 3, 2)` and avoids `COVERAGE_ID (1)`, `--cov-sysmon` and `--trace` / `--cache` compose simultaneously without conflict.
 - After execution completes, Rust invokes a single Python subprocess (`merge_and_report_coverage_shards`) that combines shards (with `--append` under `--cov-append` and `--rcfile` under `--cov-config`), generates all requested `--cov-report` outputs, enforces both CLI `--cov-fail-under` and `.coveragerc` / `pyproject.toml` `fail_under` (even when `--cov-report` is omitted), surfaces missing `coverage` or malformed `--cov-config` errors as exit `2`, and removes the temporary shard directory.
 
+### Terminal coverage
+
+!!! note "Unreleased"
+    The [updated coverage layout](changelog.md#unreleased) places the table immediately
+    after the run summary. A failed coverage threshold turns the border red when
+    colors are enabled. The summary shows the reason under `Cov Gate`.
+
+For example, `pyrn --plain run --role agent --cov-source pkg --cov-report term`
+at `TERMINAL_WIDTH=52` shows a framed table.
+
+```text
++- Coverage Report --------------------------------+
+| Name          Stmts   Miss  Cover                |
+| ---------------------------------                |
+| pkg/calc.py       4      1    75%                |
+| ---------------------------------                |
+| TOTAL             4      1    75%                |
++--------------------------------------------------+
+```
+
+At the same width, `pyrn --plain run --role verify --cov-source pkg --cov-branch --cov-report term-missing`
+needs more space. The side borders disappear for the whole table so each row
+stays on one line in a log. Increase `TERMINAL_WIDTH` to fit wider tables inside a frame.
+
+```text
+-- Coverage Report ---------------------------------
+Name          Stmts   Miss Branch BrPart  Cover   Missing
+---------------------------------------------------------
+pkg/calc.py       4      1      2      1    67%   4
+---------------------------------------------------------
+TOTAL             4      1      2      1    67%
+----------------------------------------------------
+```
+
+Use `--cov-report term-missing:skip-covered` to hide files with complete coverage.
+Use `--cov-report=none` to suppress the section while enforcing `--cov-fail-under`.
+With `--json`, `coverage_term_report` contains the original coverage.py text.
+
 ## Watchdogs, crash isolation, and multi-fault flake reruns
 
 - **Hard watchdogs & fast `-x`/`--maxfail` cancellation**: Workers emit `WorkerEvent::TestStart` before every test. The Rust supervisor enforces `--test-timeout` (default `60` s, clamped `>= 1` s) while a test is active, and `2 * test_timeout` seconds during unit collection (no hardcoded 45 s floor). Once `-x` or `--maxfail` is tripped, in-flight sibling workers are canceled immediately.

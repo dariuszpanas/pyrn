@@ -18,6 +18,26 @@
     corresponding published binary. Features marked Unreleased require a source build.
     [Release notes](https://github.com/dariuszpanas/pyrn/releases/tag/v0.5.0)
 
+## Following long runs (Unreleased)
+
+With a matching Action and CLI, the default `progress: auto` prints
+elapsed time and running totals to the job log every few seconds. You
+can follow individual tests by adding these settings under `with`.
+
+```yaml
+progress: log
+verbose: "1"
+```
+
+Use `verbose: "2"` for full failure details with the default traceback
+style. Set `progress: off` to keep the final report only, or `quiet: "true"`
+to suppress routine updates and per-test rows. Test output, report files,
+step outputs and the exit status keep their usual meanings.
+
+The v0.5.0 binary predates `--progress`. The Action omits the flag for
+`auto` so existing pins still work. Explicit `log` and `off` require a
+binary with this option. See [version selection](#selecting-the-pyrn-version).
+
 ## Basic CI workflow with `--cov-sysmon`
 
 Pin to a full commit SHA (recommended for supply-chain hygiene) or a release tag:
@@ -201,6 +221,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `junit-suite-name` | `""` | Custom suite name recorded in `--junitxml` output (default `pyrn`). |
 | `plain` | `"false"` | Disable ANSI colors and Unicode box borders (`--plain`). |
 | `tb` | `""` | Failure traceback format for `run`: `auto`, `short`, `long`, `full`, `line`, or `no`. |
+| `progress` | `"auto"` | Select [run progress](#following-long-runs-unreleased) with `auto`, `log` or `off` (Unreleased). |
 | `verbose` | `""` | Output verbosity for `run`: `0`/`false` (default), `1`/`true` (`-v`), or `2` (`-vv`). |
 | `quiet` | `"false"` | Decrease output verbosity and suppress the `Diagnostics` panel (`-q` / `--quiet`). |
 | `no-capture` | `"false"` | Disable pytest capture and stream live worker stdout (`-s` / `--no-capture`). |

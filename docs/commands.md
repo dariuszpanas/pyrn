@@ -199,6 +199,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--top-slow <N>` | `--durations` | — | `5` (`0` under `-q`) | Number of slowest tests and files shown in human diagnostics (`0` disables slow diagnostics). |
 | `--show-failures <N>` | — | — | `20` | Maximum failure/fault/flake entries printed in human diagnostics. |
 | `--tb <STYLE>` | — | — | `auto` | Failure and collection-error traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
+| `--progress <MODE>` | — | — | `auto` | Select `auto`, `log` or `off` for progress on stderr (Unreleased). |
 | `--verbose` | `-v` / `-vv` | — | `0` | Increase output verbosity: `-v` prints per-test outcome lines (`PASSED`, `FAILED`, `SKIPPED`, `XFAIL`, `FLAKY`, `CACHED`); `-vv` also disables traceback and captured-output truncation under `--tb=auto`. |
 | `--quiet` | `-q` | — | `false` | Decrease output verbosity (suppresses the `Diagnostics` panel unless `--top-slow`/`--durations` is explicitly set). |
 | `--no-capture` | `-s` | — | `false` | Disable pytest stdout/stderr capture (`-s` / `--capture=no`) and stream live worker stdout in human mode (suppressed under `--json` / `--ndjson`). Supported in both cold and `--daemon` runs. |
@@ -206,8 +207,33 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--override-ini <KEY=VAL>` | `-o` | — | empty | Override a pytest ini option (repeatable; honored by Rust test discovery—including empty `-o testpaths=` / `-o norecursedirs=`—and forwarded to cold and `--daemon` workers as `-o KEY=VAL`). |
 | `--pythonwarnings <SPEC>` | `-W` | — | empty | Forward a Python warning filter to cold and `--daemon` workers (repeatable; e.g., `-W error`). |
 
-!!! note "Live interactive TTY progress"
-    When `stderr` is an interactive TTY (and none of `--plain`, `--json`, `--ndjson`, `CI`, `GITHUB_ACTIONS`, or `TERM=dumb` are active), `pyrn run` renders a single-line live progress indicator on `stderr` showing completed/collected test counts, passed/failed/errors/skipped/xfailed/xpassed tallies, active workers, elapsed time, and the latest test nodeid, then clears the line cleanly before printing the final summary panel.
+### Following a run (Unreleased)
+
+`pyrn run --progress auto` redraws one line on an interactive terminal.
+In CI, GitHub Actions, a dumb terminal or a redirected stderr stream, it
+flushes complete lines with elapsed time, completed tests, failures and
+worker activity. A status line appears about every five seconds even when
+one test takes a long time. `--plain` disables redraws and styling.
+
+| Command | What to expect |
+| --- | --- |
+| `pyrn run --progress log` | Compact updates on stderr, even at a terminal. |
+| `pyrn run --progress log -v` | Individual outcomes and durations as they arrive. The final report includes pending results, the summary and failure details. |
+| `pyrn run --progress log -vv` | The same updates with full tracebacks and captured output under `--tb=auto`. Explicit traceback styles take precedence. |
+| `pyrn run --progress off -v` | A complete verbose list in the final report only. |
+| `pyrn run -q` | No routine progress or per-test lines. Use `--top-slow` to request diagnostics. |
+
+Progress stays off for `--json`, `--ndjson` and live worker output
+(`-s` or `--capture=no`). Use `--json-out report.json` to save a structured
+report while following the human log. Cache hits, retries and results from
+a warm daemon can appear at the end when their outcomes are known.
+
+Long test IDs continue on indented lines. To set the width, try
+`TERMINAL_WIDTH=200 pyrn run -v`. PyRN uses the first valid setting from
+`TERMINAL_WIDTH` and `COLUMNS`, then the destination terminal's width,
+then 96 columns. See [configuration](configuration.md) for limits and
+[terminal coverage](execution-engine.md#terminal-coverage) for tables that
+need more space.
 
 !!! note "Tracing granularity and symbol capture"
     In `pyrn_worker.py`, `--trace-granularity file` (the default) resets `sys.monitoring` one-shot events once per test file, `--trace-granularity test` resets per test item, and `--trace-granularity symbol` maps to per-test resets with `--trace-symbols` enabled so shared helpers are recorded for every test in the file. Pass `--trace-out <PATH>` to enable `--trace` automatically and write merged traces even on incremental or 100%-cached runs.

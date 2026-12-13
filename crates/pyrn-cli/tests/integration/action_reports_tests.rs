@@ -271,6 +271,7 @@ impl ActionHarness {
             .env("PYRN_INPUT_JUNITXML", "")
             .env("PYRN_INPUT_JUNIT_SUITE_NAME", "")
             .env("PYRN_INPUT_TB", "")
+            .env("PYRN_INPUT_PROGRESS", "auto")
             .env("PYRN_INPUT_VERBOSE", "")
             .env("PYRN_INPUT_QUIET", "false")
             .env("PYRN_INPUT_NO_CAPTURE", "false")
@@ -695,6 +696,63 @@ fn action_rejects_stale_reports_on_missing_target_malformed_config_startup_and_i
         "2",
     );
     assert!(!receipt.exists(), "stale plan receipt must be removed");
+}
+
+#[test]
+fn action_forwards_progress_and_preserves_outputs() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let Some(harness) = ActionHarness::new(work.path(), python) else {
+        return;
+    };
+    let repo = work.path().join("repo");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("tests/test_progress.py"), "def test_ok(): pass\n").unwrap();
+    let gh_out = work.path().join("gh_out.txt");
+    let gh_summary = work.path().join("gh_summary.md");
+    for mode in ["auto", "log", "off", "invalid"] {
+        let output = harness
+            .cmd(
+                "run",
+                &repo,
+                &gh_out,
+                &gh_summary,
+                &[
+                    ("GITHUB_ACTIONS", "true"),
+                    ("PYRN_INPUT_TARGETS", "tests/test_progress.py"),
+                    ("PYRN_INPUT_PROGRESS", mode),
+                    ("PYRN_INPUT_VERBOSE", "1"),
+                    ("TERMINAL_WIDTH", "160"),
+                ],
+            )
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        let summary = String::from_utf8_lossy(&output.stdout);
+        let outputs = parse_github_output(&gh_out);
+        if mode == "invalid" {
+            assert_eq!(output.status.code(), Some(2), "{log}");
+            assert!(log.contains("Invalid progress input"), "{log}");
+            assert_no_stale_outputs(&outputs, &fs::read_to_string(&gh_summary).unwrap(), "2");
+            continue;
+        }
+        assert!(output.status.success(), "{mode} {log}\n{summary}");
+        assert_eq!(log.contains("pyrn ["), mode != "off", "{mode} {log}");
+        assert_eq!(
+            log.contains("::test_ok PASSED"),
+            mode != "off",
+            "{mode} {log}"
+        );
+        assert_eq!(
+            summary.contains("::test_ok PASSED"),
+            mode == "off",
+            "{mode} {summary}"
+        );
+        assert_eq!(outputs.get("exit-code").map(String::as_str), Some("0"));
+        assert_eq!(outputs.get("passed").map(String::as_str), Some("1"));
+    }
 }
 
 #[test]
