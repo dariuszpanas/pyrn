@@ -13,8 +13,7 @@ pub(super) struct Completion {
 impl Completion {
     fn label(self) -> Option<String> {
         let value = test_percent(self.completed, self.total, self.estimated)?;
-        let marker = if self.estimated { "~" } else { "" };
-        Some(format!("{marker}{value}%"))
+        Some(format!("{value}%"))
     }
 }
 

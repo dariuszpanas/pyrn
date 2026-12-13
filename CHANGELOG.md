@@ -12,8 +12,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 - **Run progress** shows a colored bar on interactive terminals and plain
   status lines in CI. Use `pyrn run -v --progress log` to see the percentage
-  complete with each test's outcome and duration. `~` marks estimates
-  during collection. The Action accepts the same `progress` modes, including
+  complete with each test's outcome and duration. Percentages round down
+  to whole numbers. The Action accepts the same `progress` modes, including
   `off` for a final report only.
   [#463](https://github.com/dariuszpanas/pyrn/issues/463)
 - **Readable terminal reports** use the available width, wrap long verbose

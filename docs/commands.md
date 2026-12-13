@@ -216,9 +216,9 @@ starts with the test ID so you can copy it directly. The outcome follows
 in color. The duration in milliseconds and percentage complete line up at
 the right edge of the terminal. Narrow windows wrap without dropping text.
 
-The percentage covers tests scheduled in the current worker pool. When
-execution overlaps collection, `~` marks an estimate based on tests discovered
-so far. The percentage becomes exact once all units finish collection.
+PyRN rounds the percentage of completed tests down to a whole number.
+While workers are still collecting tests, the estimated total can change.
+Progress stays below 100% until collection finishes.
 
 In CI, GitHub Actions, a dumb terminal or a redirected stderr stream,
 `--progress auto` flushes complete lines with elapsed time, completed tests,

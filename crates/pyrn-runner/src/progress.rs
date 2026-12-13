@@ -220,10 +220,7 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
         test_percent(snap.completed, snap.total_collected, snap.estimated)
     };
     let lead = match percent {
-        Some(value) => {
-            let marker = if snap.estimated { "~" } else { "" };
-            format!("{spin} {marker}{value}%")
-        }
+        Some(value) => format!("{spin} {value}%"),
         None => spin.to_owned(),
     };
     let elapsed = format!("{:.1}s", snap.elapsed_secs.max(0.0));
@@ -1167,7 +1164,7 @@ mod tests {
             assert!(colored.contains("\x1b[2m5123.4ms\x1b[0m"));
             assert!(!plain.contains(['\x1b', '\r']));
             assert!(plain.replace("\n  ", "").starts_with(id));
-            assert!(plain.ends_with("5123.4ms │ ~70%"), "{plain}");
+            assert!(plain.ends_with("5123.4ms │  70%"), "{plain}");
             assert!(plain.lines().all(|line| line.width() <= width), "{plain}");
             assert_eq!(plain.lines().last().unwrap().width(), width - 1);
             if width >= 70 {
@@ -1175,6 +1172,17 @@ mod tests {
                 assert_eq!(plain.lines().count(), 1);
             }
         }
+        let partial = Some(Completion {
+            completed: 2,
+            total: 3,
+            estimated: true,
+        });
+        let row = Layout::Stream.result(id, TestOutcome::Passed, 0.5, 100, partial);
+        assert!(row.ends_with(" (0.5ms) 66%"), "{row}");
+        assert_eq!(
+            Layout::Stream.status(1.2, "running", partial),
+            "pyrn [1.2s] running | 66%"
+        );
         progress.estimated = false;
         progress.completed = 10;
         let terminal = Layout::Terminal {
@@ -1260,10 +1268,10 @@ mod tests {
         assert!(colored.contains("\x1b[32m  10 passed\x1b[0m"));
 
         snap.estimated = true;
-        assert!(format_progress_line(&snap, 24, false).starts_with("⠋ ~25% 10/40"));
+        assert!(format_progress_line(&snap, 24, false).starts_with("⠋ 25% 10/40"));
         snap.total_collected = 10;
         let pending = format_progress_line(&snap, 96, false);
-        assert!(pending.starts_with("⠋ ~99% "), "{pending}");
+        assert!(pending.starts_with("⠋ 99% "), "{pending}");
         assert_eq!(pending.matches('━').count(), 15);
         assert_eq!(pending.matches('─').count(), 1);
         snap.estimated = false;
