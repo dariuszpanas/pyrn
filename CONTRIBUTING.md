@@ -14,10 +14,15 @@ Thank you for contributing to `pyrn`. The full contributor guide is published in
 | `src/pyrn/` & `scripts/native_wheel.py` | Zero-dependency `py3-none-<platform>` Python launcher wheel |
 | `docs/` & `zensical.toml` | Zensical documentation site and `scripts/check_docs.py` link verifier |
 
-## Local Verification Gate
+## Verification options
 
-Prerequisites: Rust stable toolchain (edition 2024, `rustfmt`, `clippy`), Python 3.11+ (3.12+
-recommended with `pytest` and `coverage`), and `uv`.
+GitHub Actions runs the checks for each pull request. You can also run the relevant
+commands in a remote development environment or locally. No particular workstation
+is required. See [workload qualification](docs/contributing.md#workload-qualification)
+for platform-specific checks.
+
+For these commands, use stable Rust (edition 2024, `rustfmt`, `clippy`), Python 3.11+
+(3.12+ recommended with `pytest` and `coverage`), and `uv`.
 
 ```sh
 # 1. Formatting and pure in-memory pyrn-core build (zero FS/SQLite/subprocess/FFI)

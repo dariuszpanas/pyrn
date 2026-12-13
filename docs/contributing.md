@@ -22,9 +22,12 @@ root for the quick-reference checklist.
   for the live `pyrn-runner` integration tests.
 - **`uv`:** used for building the zero-dependency wheel and running Zensical locally.
 
-## Local verification commands
+## Verification options
 
-Run the same checks that `.github/workflows/ci.yml` executes before opening a pull request:
+GitHub Actions selects checks for each change in
+[`ci.yml`](https://github.com/dariuszpanas/pyrn/blob/main/.github/workflows/ci.yml).
+Use the commands below to reproduce individual checks in a remote development
+environment or locally. A personal workstation is optional.
 
 ```sh
 # 1. Formatting
@@ -49,6 +52,25 @@ On Windows PowerShell:
 $env:PYRN_TEST_PYTHON = ".\.ci-venv\Scripts\python.exe"
 cargo test --workspace --locked
 ```
+
+## Workload qualification
+
+Use a local or remote runner that provides the operating system and resources
+needed for the specific check. For example, reproducing Windows worker exits
+requires native Windows. A hosted Windows machine can run that workload.
+The regular Windows wheel build exercises a different set of tests.
+
+For a matched comparison, record the PyRN commit, workload revision, Python
+and plugin versions, operating system, physical cores, CPU affinity and worker
+count. Run PyRN and pytest-xdist one at a time on the same machine with the
+same inputs. Use one worker per selected physical core for both runners.
+Report runs using additional hardware threads separately.
+
+For Verify cache checks, start with an empty cache, repeat without changing
+the environment, then edit a dependency of a test that was cached. Compare
+the full outcome inventory with fresh pytest-xdist results before and after
+the edit. Confirm that the reader ran again and unrelated hits survived.
+Record worker restarts and any pauses between invocations.
 
 ## Building and smoke-testing the Python wheel
 
