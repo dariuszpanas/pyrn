@@ -65,7 +65,7 @@ pub fn wrap_result(nodeid: &str, label: &str, timing: &str, width: usize) -> [St
 }
 
 // Measure display cells and never split a grapheme cluster.
-fn wrap_text(text: &str, width: usize) -> String {
+pub(crate) fn wrap_text(text: &str, width: usize) -> String {
     if text.len() <= width {
         return text.to_owned();
     }

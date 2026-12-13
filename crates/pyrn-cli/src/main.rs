@@ -1361,7 +1361,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             ProgressArg::Log => true,
             ProgressArg::Off => false,
         })
-    .then(|| pyrn_runner::LogProgress::new(args.verbose > 0));
+    .then(|| pyrn_runner::LogProgress::for_cli(args.verbose > 0, plain));
 
     let opts = UnifiedRunOptions {
         run: RunConfig {

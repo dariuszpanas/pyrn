@@ -474,6 +474,24 @@ fn cli_cov_branch_reports_fail_under_and_cache_guard_exit_codes() {
 }
 
 #[test]
+fn run_help_explains_how_to_stream_each_test_in_a_terminal() {
+    let output = Command::new(env!("CARGO_BIN_EXE_pyrn"))
+        .args(["--plain", "run", "--help"])
+        .env("TERMINAL_WIDTH", "140")
+        .output()
+        .expect("run --help");
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    let progress = help
+        .lines()
+        .find(|s| s.contains("--progress MODE"))
+        .unwrap();
+    let verbose = help.lines().find(|s| s.contains("-v, --verbose")).unwrap();
+    assert!(progress.contains("-v --progress log"), "{progress}");
+    assert!(verbose.contains("--progress log"), "{verbose}");
+}
+
+#[test]
 fn cli_non_tty_plain_json_ndjson_emit_zero_progress_escapes() {
     let Some(python) = find_test_python() else {
         eprintln!("skipping CLI progress suppression test: no Python with pytest found");
@@ -642,7 +660,8 @@ def test_gate():
     let mut updates = 0;
     let mut blocked = false;
     while let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        passed |= line.starts_with("pyrn [") && line.contains("::test_first PASSED");
+        passed |= line.starts_with("tests/test_gate.py::test_first PASSED")
+            && line.trim_end().ends_with(" 50%");
         if line.contains("1 completed, 0 failed") {
             updates += 1;
             if passed && updates >= 2 && work.path().join("waiting").is_file() {
@@ -659,7 +678,13 @@ def test_gate():
     assert!(blocked, "{log}\n{summary}");
     assert_eq!(output.status.code(), Some(1), "{log}\n{summary}");
     assert_eq!(log.matches("::test_first PASSED").count(), 1, "{log}");
-    assert!(log.contains("::test_gate FAILED"), "{log}");
+    assert!(
+        log.lines().any(
+            |line| line.starts_with("tests/test_gate.py::test_gate FAILED")
+                && line.ends_with(" 100%")
+        ),
+        "{log}"
+    );
     assert!(!log.contains(['\r', '\x1b']), "{log:?}");
     assert!(!summary.contains("::test_first"), "{summary}");
     assert!(

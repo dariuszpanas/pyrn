@@ -2164,6 +2164,9 @@ async fn execute_cold_run_inner(
         }
     }
 
+    if !cfg.collect_only && !cfg.ndjson && (cfg.live_progress || cfg.log_progress.is_some()) {
+        queue.prepare_progress_estimates(&files);
+    }
     spawn_stale_sandbox_sweep(short_sandbox_root());
 
     let pool_cfg: std::borrow::Cow<'_, RunConfig> = if cfg.explicit_init_paths.is_some() {
@@ -2468,7 +2471,7 @@ impl Drop for BootSlotGuard {
 
 impl PoolExecState {
     fn new(
-        queue: AffinityWorkQueue,
+        mut queue: AffinityWorkQueue,
         spawn_spec: &WorkerSpawnSpec,
         cfg: &RunConfig,
         workers_requested: usize,
@@ -2478,12 +2481,17 @@ impl PoolExecState {
         let total_units = queue.remaining();
         let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
         let collect_only = cfg.collect_only;
-        let progress = Arc::new(LiveProgress::for_run(
-            cfg,
-            workers_requested,
-            total_units,
-            t_start,
-        ));
+        let mut progress = LiveProgress::for_run(cfg, workers_requested, total_units, t_start);
+        if progress.is_enabled() && !collect_only {
+            let mut estimates = queue.take_progress_estimates();
+            if estimates.is_empty() && total_units > 0 {
+                // Direct execute_on_pool callers can supply a queue without discovery data.
+                queue.prepare_progress_estimates(&[]);
+                estimates = queue.take_progress_estimates();
+            }
+            progress.set_estimates(estimates);
+        }
+        let progress = Arc::new(progress);
         let progress_ticker = if progress.is_enabled() {
             let interval = progress.tick_interval();
             let progress = Arc::downgrade(&progress);
@@ -3156,6 +3164,24 @@ impl PoolExecState {
                     }
                     if !still_failing {
                         break;
+                    }
+                }
+                // Only the global pass's deferred cases need publishing. Inline retries
+                // and TTY progress have already counted their outcomes. If a worker
+                // never returned a verdict, leave that record for the final report.
+                if cfg.log_progress.is_some() && self.progress.is_enabled() {
+                    for &index in rerun_map.values().flatten() {
+                        let record = &all_results[index];
+                        if record.attempts > cfg.reruns
+                            || matches!(record.outcome, TestOutcome::Flaky | TestOutcome::TimedOut)
+                        {
+                            self.progress.on_worker_result(
+                                record.outcome,
+                                &record.nodeid,
+                                record.total_ms,
+                                false,
+                            );
+                        }
                     }
                 }
                 surviving_workers = worker_pool;
@@ -4380,7 +4406,7 @@ async fn run_worker_loop(
                         if !zero_test_files.is_empty() {
                             zero_test_files_store.lock().await.extend(zero_test_files);
                         }
-                        progress.on_unit_collected(nodeids.len());
+                        progress.collected(&unit.unit_id, nodeids.len());
                         if collect_only && !nodeids.is_empty() {
                             collected_store.lock().await.extend(nodeids.iter().cloned());
                         }
@@ -4410,6 +4436,7 @@ async fn run_worker_loop(
                         if record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1) {
                             hit_maxfail_locally = true;
                         }
+                        progress.collected(&unit.unit_id, 0);
                         progress.on_collection_error();
                         progress.on_unit_finished();
                         unit_finished = true;
@@ -4579,6 +4606,9 @@ async fn run_worker_loop(
                         if record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1) {
                             hit_maxfail_locally = true;
                         }
+                        progress.collected(&unit.unit_id, 0);
+                        progress.on_collection_error();
+                        progress.on_unit_finished();
                         unit_finished = true;
                     }
                     _ => {}
@@ -4694,6 +4724,7 @@ async fn run_worker_loop(
                     ..unit.clone()
                 };
                 requeued_paths = retry.paths.len();
+                progress.replace_pending(&unit.unit_id, std::slice::from_ref(&retry.unit_id));
                 queue.lock().await.push_front(retry);
             } else if recover_collection && !grouped {
                 // Pre-`UnitCollected` crash/timeout on a multi-file batch: bisect and requeue both
@@ -4703,6 +4734,7 @@ async fn run_worker_loop(
                 let left_paths = unit.paths[..mid].to_vec();
                 let right_paths = unit.paths[mid..].to_vec();
                 let mut q = queue.lock().await;
+                let mut replacements = Vec::with_capacity(2);
                 for half_paths in [right_paths, left_paths] {
                     let half_explicit =
                         filter_nodeids_for_paths(unit.explicit_nodeids.as_ref(), &half_paths);
@@ -4719,6 +4751,7 @@ async fn run_worker_loop(
                         .collect();
                     let rseq = recovery_seq.fetch_add(1, Ordering::Relaxed);
                     requeued_paths += half_paths.len();
+                    replacements.push(format!("bisect-{rseq:04}"));
                     q.push_front(WorkUnit {
                         unit_id: format!("bisect-{rseq:04}"),
                         lane: unit.lane,
@@ -4733,7 +4766,9 @@ async fn run_worker_loop(
                         speculative_custom_paths: half_speculative,
                     });
                 }
+                progress.replace_pending(&unit.unit_id, &replacements);
             } else {
+                progress.replace_pending(&unit.unit_id, &[]);
                 let paths_label = unit.paths.join(",");
                 let annotated =
                     if paths_label.is_empty() || reason.starts_with(&format!("{paths_label}: ")) {
@@ -4743,6 +4778,7 @@ async fn run_worker_loop(
                     };
                 collect_errors.lock().await.push(annotated);
                 record_failure_and_notify(&failure_count, maxfail, &maxfail_notify, 1);
+                progress.on_collection_error();
             }
 
             let remaining_nodeids: Vec<String> = collected_nodeids
@@ -4773,6 +4809,9 @@ async fn run_worker_loop(
             }
 
             let requeued_count = requeued_nodeids + requeued_paths;
+            if requeued_count == 0 {
+                progress.on_unit_finished();
+            }
 
             if ndjson {
                 emit_stream(&StreamEvent::WorkerFault {

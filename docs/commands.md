@@ -209,21 +209,27 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 
 ### Following a run (Unreleased)
 
-To see each test finish in your terminal, run `pyrn run -v --progress log`.
-With `-v` alone, an interactive terminal shows a single updating line and
-prints the list of results when the run ends. Add `--top-slow 0` to hide
-the slowest-test list at the end.
+On an interactive terminal, `pyrn run -v` updates one line and prints the
+result list at the end. A progress bar appears when space permits. To see
+each test finish, run `pyrn run -v --progress log`. Each streamed test line
+starts with the test ID so you can copy it directly. The outcome follows
+in color. The duration in milliseconds and percentage complete line up at
+the right edge of the terminal. Narrow windows wrap without dropping text.
 
-`pyrn run --progress auto` redraws one line on an interactive terminal.
-In CI, GitHub Actions, a dumb terminal or a redirected stderr stream, it
-flushes complete lines with elapsed time, completed tests, failures and
-worker activity. A status line appears about every five seconds even when
-one test takes a long time. `--plain` disables redraws and styling.
+The percentage covers tests scheduled in the current worker pool. When
+execution overlaps collection, `~` marks an estimate based on tests discovered
+so far. The percentage becomes exact once all units finish collection.
+
+In CI, GitHub Actions, a dumb terminal or a redirected stderr stream,
+`--progress auto` flushes complete lines with elapsed time, completed tests,
+failures and worker activity. A status line appears about every five seconds
+even during a long test. Non-interactive and `--plain` progress logs contain
+no ANSI escapes.
 
 | Command | What to expect |
 | --- | --- |
 | `pyrn run --progress log` | Compact updates on stderr, even at a terminal. |
-| `pyrn run --progress log -v` | Individual outcomes and durations as they arrive. The final report includes pending results, the summary and failure details. |
+| `pyrn run -v --progress log` | Individual outcomes as they arrive. The final report includes pending results, the summary and failure details. Use `--top-slow 0` to hide the slowest tests. |
 | `pyrn run --progress log -vv` | The same updates with full tracebacks and captured output under `--tb=auto`. Explicit traceback styles take precedence. |
 | `pyrn run --progress off -v` | A complete verbose list in the final report only. |
 | `pyrn run -q` | No routine progress or per-test lines. Use `--top-slow` to request diagnostics. |
