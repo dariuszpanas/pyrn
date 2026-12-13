@@ -95,7 +95,7 @@ Every subcommand follows one deterministic exit code contract:
 Stream conventions:
 
 - **`stdout`** carries human-readable summaries, `--json` envelopes, `--ndjson` events and `--metrics-kv` lines.
-- **`stderr`** carries [run progress](#following-a-run-unreleased), CLI argument errors, operational errors, warnings and the readiness banner printed by `pyrn daemon start`.
+- **`stderr`** carries [run progress](#following-a-run), CLI argument errors, operational errors, warnings and the readiness banner printed by `pyrn daemon start`.
 - **Output mode interactions in `pyrn run`**:
   - `--json` prints a single JSON envelope to `stdout` (which includes `metrics_kv`) and suppresses both the human summary and standalone `--metrics-kv` output.
   - `--ndjson` suppresses both the human summary and standalone `--metrics-kv` stdout lines so `stdout` remains strictly valid JSONL.
@@ -189,7 +189,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--trace` | — | — | `false` | Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers. |
 | `--trace-in <PATH>` | — | — | unset | Load pre-existing `DynamicTraceFile` JSON to enrich TIA edges and cache keys (fails fast if missing). |
 | `--trace-out <PATH>` | — | — | unset | Enable tracing and write merged `DynamicTraceFile` JSON to `PATH`. Pyrn prunes deleted or renamed tests. Input changes during a run can prevent export. [Trace contents](tia.md#sharing-traces) |
-| `--redact-trace-env` | — | — | `false` | **Unreleased.** Remove environment variable names from trace records in `--trace-out` and `--json-out`. [Replaying a redacted trace](tia.md#sharing-traces) prevents cache reuse for affected tests. |
+| `--redact-trace-env` | — | — | `false` | Remove environment variable names from trace records in `--trace-out` and `--json-out`. [Replaying a redacted trace](tia.md#sharing-traces) prevents cache reuse for affected tests. |
 | `--trace-granularity <MODE>` | — | — | `file` | Dynamic `sys.monitoring` restart granularity: `file` restarts once per test file (low overhead); `test` restarts per test item; `symbol` restarts per test item and automatically enables `--trace-symbols`. |
 | `--trace-symbols` | — | — | `false` | Also capture per-code-object `rel_path::qualname` symbols during `--trace` (implied by `--trace-granularity symbol`). |
 | `--commit-sha <SHA>` | — | — | `"working-tree"` | Commit SHA metadata recorded when seeding CAS cache rows. |
@@ -199,7 +199,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--top-slow <N>` | `--durations` | — | `5` (`0` under `-q`) | Number of slowest tests and files shown in human diagnostics (`0` disables slow diagnostics). |
 | `--show-failures <N>` | — | — | `20` | Maximum failure/fault/flake entries printed in human diagnostics. |
 | `--tb <STYLE>` | — | — | `auto` | Failure and collection-error traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
-| `--progress <MODE>` | — | — | `auto` | Select `auto`, `log` or `off` for progress on stderr (Unreleased). |
+| `--progress <MODE>` | — | — | `auto` | Select `auto`, `log` or `off` for progress on stderr. |
 | `--verbose` | `-v` / `-vv` | — | `0` | Increase output verbosity: `-v` prints per-test outcome lines (`PASSED`, `FAILED`, `SKIPPED`, `XFAIL`, `FLAKY`, `CACHED`); `-vv` also disables traceback and captured-output truncation under `--tb=auto`. |
 | `--quiet` | `-q` | — | `false` | Decrease output verbosity (suppresses the `Diagnostics` panel unless `--top-slow`/`--durations` is explicitly set). |
 | `--no-capture` | `-s` | — | `false` | Disable pytest stdout/stderr capture (`-s` / `--capture=no`) and stream live worker stdout in human mode (suppressed under `--json` / `--ndjson`). Supported in both cold and `--daemon` runs. |
@@ -207,7 +207,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--override-ini <KEY=VAL>` | `-o` | — | empty | Override a pytest ini option (repeatable; honored by Rust test discovery—including empty `-o testpaths=` / `-o norecursedirs=`—and forwarded to cold and `--daemon` workers as `-o KEY=VAL`). |
 | `--pythonwarnings <SPEC>` | `-W` | — | empty | Forward a Python warning filter to cold and `--daemon` workers (repeatable; e.g., `-W error`). |
 
-### Following a run (Unreleased)
+### Following a run
 
 On an interactive terminal, `pyrn run -v` updates one line and prints the
 result list at the end. A progress bar appears when space permits. To see
@@ -226,7 +226,7 @@ failures and worker activity. A status line appears about every five seconds
 even during a long test. Non-interactive and `--plain` progress logs contain
 no ANSI escapes.
 
-The CLI defaults to compact updates in CI. The [GitHub Action](github-actions.md#following-long-runs-unreleased)
+The CLI defaults to compact updates in CI. The [GitHub Action](github-actions.md#following-long-runs)
 adds `-v` by default. Set `verbose: "0"` in the Action for compact updates.
 
 | Command | What to expect |
@@ -468,7 +468,7 @@ pyrn self update [--dry-run] [--version <VERSION>] [--json]
 | --- | --- | --- | --- |
 | `status`, `update` | `--json` | `false` | Emit structured `pyrn.v1` JSON (`self.status` or `self.update`) to `stdout`. |
 | `update` | `--dry-run` | `false` | Print the planned update command without modifying the installation. |
-| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.4.0` or `v0.4.0`). |
+| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.6.0` or `v0.6.0`). |
 
 ---
 

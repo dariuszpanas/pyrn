@@ -77,7 +77,7 @@ pyrn run --repo . -w auto --no-sqlite-template tests/integration/test_migrations
 ## GitHub Actions CI workflow
 
 Start from one of the complete workflows. Both install the project's test
-dependencies with `uv` and pin the Action and CLI to the published 0.5.0 release.
+dependencies with `uv` and pin the Action to a specific commit.
 
 - [Full suite with coverage](https://github.com/dariuszpanas/pyrn/blob/main/examples/ci-pytest-coverage.yml)
   runs on pull requests and pushes to `main`. Adjust the coverage threshold for your project.
@@ -90,18 +90,17 @@ this step runs the full suite using the detected worker budget.
 
 ```yaml
 - name: Run tests
-  uses: dariuszpanas/pyrn@v0.5.0
+  uses: dariuszpanas/pyrn@v0.6.0
   with:
-    version: "0.5.0"
     command: run
     tier: full
     receipt-out: artifacts/receipt.json
 ```
 
-!!! note "Unreleased"
-    With a matching CLI, the [Action streams each test](github-actions.md#following-long-runs-unreleased)
-    by default. Set `verbose: "0"` for compact updates or `quiet: "true"` for a
-    summary without routine progress. [Changelog](changelog.md#unreleased)
+The [0.6.0 Action](changelog.md#060-2026-12-12) installs the matching CLI and
+[streams each test result](github-actions.md#following-long-runs) by default.
+Set `verbose: "0"` for compact updates or `quiet: "true"` for a summary without
+routine progress.
 
 ## Docker and Kubernetes ARC runner pods
 

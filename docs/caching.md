@@ -21,7 +21,7 @@ registration and completion hooks that need the selected test bodies to run prev
 When a worker detects either condition, the runner also reruns the selection with its provisional
 cache exclusions removed.
 
-!!! note "Unreleased"
+!!! note "Package initializer hooks in 0.6.0"
     Passing results for a package with initializer hooks are reused together. The keys
     include the selected files and the dependency keys of all their tests. A miss in
     one file reruns the selected tests in the package. An explicit node ID runs the
@@ -29,7 +29,7 @@ cache exclusions removed.
     Impact analysis includes the other eligible files when it selects a package member.
     [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
 
-!!! note "Unreleased"
+!!! note "Explicitly disabling inline-snapshot in 0.6.0"
     Verify on CPython 3.12 can reuse results with inline-snapshot 0.37.0 and an explicit
     `--inline-snapshot=disable`. It checks the live reporting hook, inactive state,
     pytest input capture, and pending session cleanup. The check covers stock assertion rewriting
@@ -41,14 +41,14 @@ cache exclusions removed.
     Active reporting, implicit CI diagnostics, changed hooks, and unchecked cleanup can require
     the full selection to execute. [Issue #271](https://github.com/dariuszpanas/pyrn/issues/271)
 
-!!! note "Unreleased"
-    With the fix on `main`, a test can temporarily unregister and restore pytest's stock logging
+!!! note "Restoring the pytest logging plugin in 0.6.0"
+    A test can temporarily unregister and restore pytest's stock logging
     plugin without blocking reuse for other tests. The runner checks the original plugin and hook
     order and requires stock registration callbacks. The test that changes the registration runs
     every time. A custom registration observer or an unverified restoration triggers the run-wide
-    fallback. [Unreleased changes](changelog.md#unreleased)
+    fallback. [0.6.0 release notes](changelog.md#060-2026-12-12)
 
-!!! note "Unreleased"
+!!! note "Interpreter paths in 0.6.0"
     Direct interpreter installation path reads can force a rerun, including when they occur
     during a shared import. A CPython 3.12 run that launches fresh workers can reuse a verified
     `os.path.abspath(sys.prefix)` assignment with the stock path functions and the same
@@ -57,7 +57,7 @@ cache exclusions removed.
     results. [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
     · [Verified prefix normalization](https://github.com/dariuszpanas/pyrn/issues/269)
 
-!!! note "Unreleased"
+!!! note "Shared fixture lifetimes in 0.6.0"
     Tests that share a discovered package fixture or package initializer lifecycle reuse
     results together. Selected consumers of a module fixture that may defer teardown also
     reuse results as a group.
@@ -70,7 +70,7 @@ Explicit `--tier full --cache` can reuse results. An automatic TIA fallback with
 bypasses cache reads. With `--cache` omitted, pytest and TIA selection rules still apply and the
 selected tests execute without result reuse.
 
-!!! note "Unreleased"
+!!! note "Directory listings in 0.6.0"
     Verify cache keys include the live names and file types of traced repository directory listings.
     The inventory follows filesystem order and includes Git-ignored entries. A test can seed
     a passing result after pyrn verifies the same inventory before and after execution.
@@ -318,7 +318,7 @@ impact analysis still selects the affected files for verification.
 
 Python checks `global` and `nonlocal` declarations when it compiles the entire module.
 Removing the enclosing binding of a nested `nonlocal` can therefore break an import
-even when the test never calls the function. In Unreleased, the module preamble
+even when the test never calls the function. In 0.6.0, the module preamble
 includes the top-level function or class containing the declaration. Editing that
 definition makes Verify check the import again. Other plain definitions can still
 be tracked separately. [Issue #444](https://github.com/dariuszpanas/pyrn/issues/444)
@@ -402,20 +402,20 @@ function's source as a raw dependency, including edits that only change annotati
 String annotations, wrapped callables, and other unverified calls use ordinary reflective
 tracing.
 
-!!! note "Unreleased"
+!!! note "Resolved annotations in 0.6.0"
     The resolved annotation check covers classes with native metaclass lookup and the
     standard `__class__` descriptor, plus exact `types.GenericAlias` and `types.UnionType`
     objects. Overridden attribute lookups retain the reflection taint.
     [Issue #301](https://github.com/dariuszpanas/pyrn/issues/301)
 
-!!! note "Unreleased"
+!!! note "pytest-timeout timers in 0.6.0"
     The stock pytest-timeout 2.4.0 timer can stay active during a checked signature read.
     The worker verifies that the timer is the only background Python thread and that it
     stays in the same native lock wait from before the call through its return.
     Custom timer callbacks and unobserved returns retain the reflection taint.
     [Issue #297](https://github.com/dariuszpanas/pyrn/issues/297)
 
-!!! note "Unreleased"
+!!! note "Trio workers in 0.6.0"
     Collection can reuse the same resolved signature read with verified Trio 0.32.0 workers
     parked on native locks. The worker observes each lock invocation before it blocks and
     requires the same invocations through signature return. A worker that wakes and parks
@@ -444,7 +444,7 @@ tracing.
     contains a callback. [Signature and typing callbacks](https://github.com/dariuszpanas/pyrn/issues/375)
     · [Dataclass callbacks](https://github.com/dariuszpanas/pyrn/issues/383)
 
-!!! note "Unreleased"
+!!! note "Type evaluation in 0.6.0"
     Verify symbol tracing can accept a direct call to CPython 3.12's `typing._eval_type`
     or a verified forwarding call when the evaluator returns the original, already resolved
     class. The worker checks the call instructions and live bindings, including each traced
@@ -471,7 +471,7 @@ tracing.
     `__class__` descriptor. Custom lookup keeps the reflection taint.
     [Issue #302](https://github.com/dariuszpanas/pyrn/issues/302)
 
-!!! note "Unreleased"
+!!! note "Type membership checks in 0.6.0"
     Verify with symbol tracing can reuse passing results when CPython 3.12 confirms that a
     module-level set containing `types.CodeType` or `types.FunctionType` is read only for
     type membership, or that a tuple containing either constructor type is passed to native
@@ -496,7 +496,7 @@ cacheable after the worker verifies the frozen standard-library functions, their
 bindings, and the working directory at the assignment. These results are keyed to the
 checkout location.
 
-!!! note "Unreleased"
+!!! note "Flask root paths in 0.6.0"
     Verify can reuse results from the loaded-module branch in Flask's `get_root_path` in
     single-threaded workers on the reviewed CPython 3.12 path. The module's absolute
     `__file__` must match a live caller's indexed source. The worker verifies the stock path
@@ -505,7 +505,7 @@ checkout location.
     discovery and changed module paths retain the reflection taint.
     [Issue #398](https://github.com/dariuszpanas/pyrn/issues/398)
 
-!!! note "Unreleased"
+!!! note "Local path aliases in 0.6.0"
     The parser tracks inferred path-object aliases within the assigning function. A local name
     reused in a sibling function can qualify for Verify cache reuse. Assignments through
     `global` and `nonlocal` declarations retain conservative filesystem escape tracking.
@@ -517,14 +517,14 @@ checkout location.
     carry a reflective taint.
     [Windows path normalization](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew)
 
-!!! note "Unreleased"
+!!! note "Imported function aliases in 0.6.0"
     On CPython 3.12, Verify tracing can distinguish a module assignment such as
     `alias = imported_module.helper` from a call to a reflective helper. Reuse requires a
     verified binding to the original Python function and a complete symbol trace with no call
     to that function. Missing evidence or a replacement callable keeps the conservative
     reflection checks. [Issue #282](https://github.com/dariuszpanas/pyrn/issues/282)
 
-!!! note "Unreleased"
+!!! note "Dataclass field lookups in 0.6.0"
     CPython 3.12 workers can verify boot-time `getattr(receiver, field.name)` assignments
     inside a dataclass's `__post_init__`. The guard checks the built-in lookup, an ordinary
     instance dictionary, and an existing integer field on a class defined in the same module.
@@ -557,7 +557,7 @@ Non-Python repository files read by tests or imported modules—including root-l
 
 ### Workspace edits during execution
 
-!!! note "Unreleased"
+!!! note "Edits during a cached run in 0.6.0"
     Cached runs recheck the indexed worktree after execution. A detected edit suppresses
     cache entries and reusable trace writes from that run. Hypothesis's default and
     configured runtime storage can change during a run, as can SQLite's shared-memory read
@@ -567,7 +567,7 @@ Non-Python repository files read by tests or imported modules—including root-l
     File version changes also invalidate mirrored Python
     bytecode and resident daemon imports, including edits followed by a restore. The first run
     after upgrading seeds fresh entries under a new cache partition. Restart any daemon that
-    predates this change to use the updated file version checks. [Unreleased changes](changelog.md#unreleased)
+    predates this change to use the updated file version checks. [0.6.0 release notes](changelog.md#060-2026-12-12)
     · [Concurrent dependency edit](https://github.com/dariuszpanas/pyrn/issues/315)
 
 ### Runtime environment, marker, and keyword isolation (`cas_env_fp`)
@@ -586,8 +586,8 @@ historical entries that could contain only a passing filtered subset of a test f
 The Hypothesis tracing policy also changes the runtime fingerprint, so cached passes from before
 the policy are skipped when first running the updated version.
 
-The unreleased worker-group policy also changes the runtime fingerprint. Its first run
-computes fresh results for the new schedule.
+The worker grouping rules in 0.6.0 also change the runtime fingerprint. The first run
+after upgrading computes fresh results for the new schedule.
 
 When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v2` covering the resolved interpreter binary, stdlib, `site-packages` code/extensions/metadata and non-`.py` package data files up to `4 MiB`, `[pytest11]` entry points, user-site, `.pth`/editable targets and their non-`.py` package data files up to `4 MiB` including `<venv>/src/`, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active or authoritative `--base` pytest config files including `-c` / `-o pythonpath=...` from sanitized `PYTEST_ADDOPTS`, sanitized `PYTEST_ADDOPTS` tokens, and extra pytest arguments) and folds it with `env_fingerprint`, authoritative `--base` configuration digests (`pyrn.auth-root-cfg.v1`), `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v5`):
 
@@ -711,7 +711,7 @@ A test is marked `tainted_always_run` if **any** of the following apply:
 
 Suppose `test_value[a]` reads `a.txt` and `test_value[b]` reads `b.txt`.
 You remove `b` and rerun the whole file. The local trace now contains only
-`a`. In Unreleased, Verify uses the merged observations to store the result,
+`a`. In 0.6.0, Verify uses the merged observations to store the result,
 so the next unchanged run can reuse it. Changing `a.txt` still runs the test.
 When only part of a file runs, Pyrn keeps observations for cached siblings.
 
@@ -723,7 +723,7 @@ trace file, refresh it before using it again.
 
 ### Reuse after pytest setup
 
-In Unreleased, a change to a dataclass method's final return expression can leave
+In 0.6.0, a change to a dataclass method's final return expression can leave
 an independent assertion eligible for reuse. This applies to one-shot
 `pyrn run --role verify --tier strict --cache --trace-granularity symbol` on
 CPython 3.12 with pytest 9.1.1. It requires an earlier passing run with complete

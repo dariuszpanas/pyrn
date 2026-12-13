@@ -46,9 +46,9 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `norecursedirs` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (matching `pytest`'s built-in defaults; explicit overrides including `norecursedirs = []`, INI `norecursedirs =`, or `-o norecursedirs=` replace or clear defaults). |
 | `source_roots` | pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools]`, `[tool.poetry].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` including PEP 420 namespaces when `src/` contains Python files and no `src/__init__.py`, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override auto-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
-| `non_fixture_imports` | `[runner]` | `list[str]` | `[]` | **Unreleased.** Exact external names imported by a package `conftest.py` that you have verified are not fixtures. Allows independent files in that package to run on separate workers. |
+| `non_fixture_imports` | `[runner]` | `list[str]` | `[]` | Exact external names imported by a package `conftest.py` that you have verified are not fixtures. Allows independent files in that package to run on separate workers. |
 | `pure_collection_hooks` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in repository-relative paths to deterministic `conftest.py` or pytest plugin modules whose collection/startup hooks are pure functions of the repository files and hashed environment. Required before `--cache` caches zero-item collection results (`collection_empty_cache`) when custom repository hooks or impure `conftest.py` modules are active. Paths outside the repository or using `..` traversal are rejected. |
-| `verify_cache_output_paths` | top-level, `[runner]` | `list[str]` | `[]` | **Unreleased.** Exact repository-relative paths to Git-ignored regular text outputs whose contents may change between Verify runs. Applies to cold Verify result caching for plain project-root editable installs. |
+| `verify_cache_output_paths` | top-level, `[runner]` | `list[str]` | `[]` | Exact repository-relative paths to Git-ignored regular text outputs whose contents may change between Verify runs. Applies to cold Verify result caching for plain project-root editable installs. |
 | `serial_markers` | top-level, `[runner]` | `list[str]` | `[]` | Pytest marker names whose test files route to the dedicated single-worker `serial_external` lane (unless excluded via `-m "not <marker>"`). |
 | `tainted_markers` | top-level, `[runner]`, `[tia]` | `list[str]` | `[]` | Pytest marker names whose tests are classified `TaintedAlwaysRun` and excluded from CAS cache hits and seeding. |
 | `tainted_fixtures` | top-level, `[runner]`, `[tia]` | `list[str]` | `["live_server"]` | Pytest fixture names whose requesting tests are classified `TaintedAlwaysRun` and excluded from CAS cache hits and seeding. |
@@ -64,9 +64,8 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `unknown_path_policy` | top-level, `[tia]` | `"full"` \| `"mapped_only"` | `"full"` | Fail-closed policy when a changed file matches neither a known Python module/asset edge nor a known non-impacting file (`.md`, `.txt`, etc.). `"full"` upgrades the run to `FullVerified`; `"mapped_only"` runs only tests with explicit static or dynamic edges. |
 | `symbol_level_tia` | top-level, `[tia]` | `bool` | `true` | Enables `def`/`class`/constant symbol-level AST diffing, reverse BFS edge pruning, and symbol-scoped closure hashing under `strict` tier. Always disabled under `transitive` and `full` tiers. |
 
-!!! note "Unreleased"
-    `verify_cache_output_paths` requires a source build newer than v0.5.0. In a standalone
-    `.pyrn.toml`, set it under `[runner]`.
+!!! note "New in 0.6.0"
+    In a standalone `.pyrn.toml`, set `verify_cache_output_paths` under `[runner]`.
 
     ```toml
     [runner]
@@ -183,7 +182,7 @@ worker_mem_mb = 300
 | `PRE_COMMIT_LOCAL_BRANCH` | `pyrn pre-push` | unset | Local branch ref supplied by `pre-commit` when formatting pre-push diagnostics. |
 | `NO_COLOR` | `pyrn-cli` (`presentation.rs`), `pyrn-runner` (`progress.rs`) | unset | Disables ANSI color styling when set (per [no-color.org](https://no-color.org/)). |
 | `FORCE_COLOR` / `CLICOLOR_FORCE` | `pyrn-cli` (`presentation.rs`) | unset | Forces ANSI color output on `stdout` even when piped (stripped inside worker sandboxes so test assertions stay deterministic). |
-| `CI` / `GITHUB_ACTIONS` | `pyrn-runner` (`progress.rs`) | unset | A truthy value selects line-oriented progress in [automatic mode](commands.md#following-a-run-unreleased). Use `--progress off` to suppress updates. |
+| `CI` / `GITHUB_ACTIONS` | `pyrn-runner` (`progress.rs`) | unset | A truthy value selects line-oriented progress in [automatic mode](commands.md#following-a-run). Use `--progress off` to suppress updates. |
 | `TERM` | `pyrn-runner` (`progress.rs`) | unset | `dumb` and `unknown` select log lines in automatic mode. |
 | `TERMINAL_WIDTH` / `COLUMNS` | `pyrn-runner` (`terminal.rs`) | Terminal width or `96` | PyRN checks `TERMINAL_WIDTH` first, then `COLUMNS`. It skips invalid or zero values, then measures the destination separately for stderr progress and stdout reports. Redirected streams default to 96 columns. Widths are limited to 24–4096 columns. |
 

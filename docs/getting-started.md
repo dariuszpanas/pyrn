@@ -158,12 +158,12 @@ pyrn run --maxfail 3 tests/unit/ -- -p no:doctest
 The default report includes outcomes, wall time and a breakdown of the slowest
 tests and files. Use `--top-slow 0` to omit that list.
 
-!!! note "Unreleased"
+!!! note "New in 0.6.0"
     In an interactive terminal, `pyrn run -v` redraws one line and lists results
     at the end. Use `pyrn run -v --progress log` to see individual results with
-    timings and percentages as they arrive. The [GitHub Action](github-actions.md#following-long-runs-unreleased)
-    selects this output automatically with a matching binary.
-    [More progress options](commands.md#following-a-run-unreleased) · [Changelog](changelog.md#unreleased)
+    timings and percentages as they arrive. The [GitHub Action](github-actions.md#following-long-runs)
+    streams individual results by default.
+    [More progress options](commands.md#following-a-run) · [Changelog](changelog.md#060-2026-12-12)
 
 ### Check pytest plugins on your first run
 

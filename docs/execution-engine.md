@@ -24,7 +24,7 @@ Pytest 9.1 attaches fixtures from the root `conftest.py` to its directory collec
 Pyrn refreshes that binding for each work unit and carries over any active fixture instance
 whose lifetime reaches the worker session. Pytest 9.2 binds the root conftest to Session.
 
-!!! note "Unreleased"
+!!! note "Package setup and teardown in 0.6.0"
     Pytest also runs `setup_module` and `teardown_module` hooks from a package's
     `__init__.py`. When discovery finds those hooks or their unittest-style names,
     Pyrn keeps the package's selected files on one worker, including nested tests.
@@ -37,7 +37,7 @@ whose lifetime reaches the worker session. Pytest 9.2 binds the root conftest to
 additional tests that share a package fixture's setup and teardown. This also applies
 when a package's `conftest.py` imports code that might register fixtures dynamically.
 
-!!! note "Unreleased"
+!!! note "Grouping files by shared imports in 0.6.0"
     The simple application patterns below and the [external import setting](configuration.md#external-imports-in-package-conftests)
     apply to worker grouping. For a broad `pyrn plan` selection, investigate
     [shared imports and runtime reads](tia.md#when-a-shared-import-selects-most-of-the-suite).
@@ -112,7 +112,7 @@ Worker allocation differs by mode:
 - **Cold runs (`plan_worker_split`)**: splits `effective_workers` proportionally to total estimated CPU time across `hermetic` vs `sqlite_django`, clamping both lanes to `[1, total - 1]` when both have work (and adds 1 dedicated `serial_external` worker if `serial_external` units exist).
 - **Warm daemon (`serve_daemon`)**: pre-allocates `sqlite_w = max(1, (w * 2) / 5)` (or `1` when `w == 1`) `sqlite_django` workers and `w - sqlite_w` `hermetic` workers, and lazily spawns a dedicated `serial_external` worker whenever a warm run schedules `serial_external` units.
 
-!!! note "Unreleased"
+!!! note "Worker groups in 0.6.0"
     Pyrn keeps files that declare the same `xdist_group("name")` on one worker. Static discovery
     recognizes literal markers in decorators, `pytestmark`, and literal parameter lists. It also
     follows a `from … import …` alias to a direct marker assignment in the repository.
@@ -150,8 +150,8 @@ timing history.
   as in `def endpoint(user=Depends(current_user))`. The decorator may inspect the
   signature of `current_user`.
 
-!!! note "Unreleased"
-    [Strict Verify](changelog.md#unreleased) also looks for a top-level class
+!!! note "Type annotations during collection in 0.6.0"
+    [Strict Verify](changelog.md#060-2026-12-12) also looks for a top-level class
     that inherits from a base imported from a module in the project. Constructing
     the class can resolve annotations such as `items: list["Item"]` or
     `label: str | None`. The scheduler checks for a subscript or union on a
@@ -167,7 +167,7 @@ type lookup separately from a small test of a color formatter. Small untimed
 units with these hints run later. Long, sharded and grouped units keep their
 usual priority. A base class alone does not trigger this preference.
 
-Pyrn saves collection observations alongside local timings. In Unreleased,
+Pyrn saves collection observations alongside local timings. In 0.6.0,
 the worker counts new reflection events while pytest collects each test module.
 When all events fall within known, nonoverlapping pytest module collections,
 the scheduler can separate the files that triggered reflection from their
@@ -201,7 +201,7 @@ produce a clean trace before it can be reused. The scheduling history provides n
 evidence for cache eligibility.
 [Pydantic collection and reuse](https://github.com/dariuszpanas/pyrn/issues/312)
 
-!!! note "Unreleased"
+!!! note "Scheduling subprocess tests in 0.6.0"
     Starting a child process for each test can make a small file finish last.
     On a fresh cache, parallel strict Verify with symbol tracing can start that
     file earlier. The scheduler looks for two or more top-level tests that
@@ -242,7 +242,7 @@ evidence for cache eligibility.
      or a computed override that could select package scope stay together under their package
      ancestors.
    - `max_shards = clamp(workers, 2, 32)`.
-   - For eligible whole files of plain functions, the Unreleased scheduler estimates the cost of
+   - For eligible whole files of plain functions, the 0.6.0 scheduler estimates the cost of
      each position from source order, historical parameter counts and mean durations. It sends
      the same assignment to every worker if the predicted longest shard improves by more than
      5%. The assignment preserves collection order inside each shard. If the collected count
@@ -302,12 +302,12 @@ Each worker owns a `WorkerSandbox` with RAII cleanup on worker drop:
 - **Per-request override & env parity**: `pyrn run --daemon` forwards client environment diffs, `-c`, `-W`, `-o`, `--` extra pytest args (appending client `--` arguments after daemon startup `--` arguments so startup flags like `--strict-markers -W error` stay active unless overridden, while stripping duplicate daemon `-c` flags when the client specifies `-c`), `-s`/`--capture=no` live stdout passthrough, `--cov-report`, and `--cov-fail-under` per request, advertises startup `config_file`, `extra_pytest_args`, and `daemon_runtime_env_fp` via `DaemonResponse::Status`, recycles the warm pool before `--cov` for import-time accuracy, stops coverage cleanly on `UnitCollectError` or non-cov runs, and lazily spawns a `serial_external` worker when serial units exist.
 - **Unlimited-depth `core_epoch` and runtime-environment auto-recycle**: Before every run, the daemon runs `scan_repo_fingerprint_excluding` (unlimited directory depth, cycle-safe symlinks, covering both Python files and non-Python repository data assets via Unix `ctime_ns` stat caching / Windows 8-thread parallel BLAKE3 while excluding configured in-repo report, log, coverage, cache, and runtime state output paths—such as pytest `log_file`, `--junit-xml`, `--json-out`, `--trace-out`, `--cov-out`, `--cov-report` paths, `COVERAGE_FILE`, `cache_dir` / `PYRN_CACHE_DIR`, `PYTHONPYCACHEPREFIX`, and sandbox directories—so warm workers stay reusable across runs) and checks `compute_runtime_env_fingerprint`. `core_epoch` (`pyrn.core-epoch.v3`) covers non-test `.py` files (including gitignored runtime modules imported by tracked tests), `conftest.py`, repo data assets, `pyproject.toml`, `.pyrn.toml`, `pyrn.toml`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, and `uv.lock`. If `core_epoch` changed, the runtime interpreter/`site-packages`/config fingerprint changed (`runtime_env_changed`), or the pool has shrunk, the daemon shuts down all workers in parallel, clears mirrored `site-packages` `.pyc` subtrees on runtime changes, refreshes `migrations_hash` and `PyrnConfig` settings, and spawns a fresh pool transparently.
 
-    !!! note "Unreleased"
+    !!! note "Daemon file checks in 0.6.0"
         The daemon includes observed file versions in its repository fingerprints. An updated
         version invalidates resident imports and mirrored Python bytecode even when the file has
         returned to its earlier contents. Test-only edits still invalidate affected modules,
         and source or configuration edits recycle the pool.
-        [Unreleased changes](changelog.md#unreleased)
+        [0.6.0 release notes](changelog.md#060-2026-12-12)
         · [Concurrent dependency edit](https://github.com/dariuszpanas/pyrn/issues/315)
 
 - **Broadcast `Invalidate` for test-only edits and per-run abort-state reset**: If `core_epoch` is unchanged, `diff_changed_test_files` compares BLAKE3 content hashes across all test files (including explicitly targeted gitignored test files)—catching additions, deletions, and same-second, same-size edits. When any test file changed, the daemon unlinks persistent `.pyc` / pytest-rewritten `.pyc` files (and symlink aliases) and broadcasts `WorkerCommand::Invalidate { changed_paths }` to **every** worker in parallel (10-second timeout per worker; unresponsive workers are hard-killed and respawned). Workers evict matching modules and transitive repository importers from `sys.modules`, clear parent package attributes, call `importlib.invalidate_caches()`, prune stale tracer captures, and clear `session._collection_cache` and `module_safe_cache`. After each warm run, surviving workers also receive a non-destructive empty-path `Invalidate` reset so per-run pytest abort state (`session_exited`, `session.testsfailed`, `_shouldstop`, `_shouldfail`) never leaks into subsequent unchanged invocations.
@@ -346,8 +346,8 @@ Passing `--cov-sysmon`, bare `--cov`, or any `--cov-*` flag enables CPython 3.12
 
 ### Terminal coverage
 
-!!! note "Unreleased"
-    The [updated coverage layout](changelog.md#unreleased) places the table immediately
+!!! note "Terminal coverage in 0.6.0"
+    The [updated coverage layout](changelog.md#060-2026-12-12) places the table immediately
     after the run summary. A failed coverage threshold turns the border red when
     colors are enabled. The summary shows the reason under `Cov Gate`.
 
@@ -386,7 +386,7 @@ With `--json`, `coverage_term_report` contains the original coverage.py text.
 
 - **Hard watchdogs & fast `-x`/`--maxfail` cancellation**: Workers emit `WorkerEvent::TestStart` before every test. The Rust supervisor enforces `--test-timeout` (default `60` s, clamped `>= 1` s) while a test is active, and `2 * test_timeout` seconds during unit collection (no hardcoded 45 s floor). Once `-x` or `--maxfail` is tripped, in-flight sibling workers are canceled immediately.
 - **Process-tree termination, batch bisection & requeue**: On timeout, segfault, `os._exit(...)`, or unexpected EOF:
-  1. The supervisor stops the worker and waits for it to exit. Windows uses `taskkill /F /T /PID`. On Unix, each worker starts in a dedicated process group. In Unreleased, the supervisor signals that group directly through `rustix`, including during interruption and failed pool startup. This reaches subprocesses that remain in the group. A subprocess that starts a separate session can outlive the worker.
+  1. The supervisor stops the worker and waits for it to exit. Windows uses `taskkill /F /T /PID`. On Unix, each worker starts in a dedicated process group. In 0.6.0, the supervisor signals that group directly through `rustix`, including during interruption and failed pool startup. This reaches subprocesses that remain in the group. A subprocess that starts a separate session can outlive the worker.
   2. If the crash or timeout occurred during a multi-file batch before `unit_collected`, the supervisor bisects and requeues remaining files so sibling tests still execute while attributing the crashing file in `collection_errors`; otherwise, only the active test is recorded as `timed_out` or `crashed` (with the last 2 KiB of captured `stderr`).
   3. All remaining unexecuted `collected_nodeids` from that unit are pushed to the front of the queue as a `recover-NNNN` unit with `explicit_nodeids`.
   4. The slot respawns a clean worker (using a fresh `.coverage.<worker_id>.g<restarts>` shard when coverage is active) up to `MAX_RESTARTS_PER_SLOT = 16`, guaranteeing termination instead of infinite crash loops.

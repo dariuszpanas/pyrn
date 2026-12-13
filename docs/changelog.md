@@ -7,6 +7,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
 ### Added
 
 - Add `--progress` to `pyrn run` with `auto`, `log`, and `off` modes. Show a progress bar

@@ -14,21 +14,21 @@ PyRN detects a project `.venv`. You can also set the `python` input.
 
 ## Selecting the pyrn version
 
-!!! warning "Version input for v0.5.0"
-    Set `version: "0.5.0"` with `dariuszpanas/pyrn@v0.5.0`. The published action defaults to
-    the 0.4.0 binary. The Unreleased action reads the package version from its own checkout
-    when `version` is omitted. Selecting the action from `main` still downloads the
-    corresponding published binary. Features marked Unreleased require a source build.
-    [Release notes](https://github.com/dariuszpanas/pyrn/releases/tag/v0.5.0)
+Use `dariuszpanas/pyrn@v0.6.0` to install the 0.6.0 CLI. When you omit `version`,
+the Action reads the package version from its own checkout. Even `@main` downloads
+a published binary. Set `version` explicitly to select a different release.
 
-## Following long runs (Unreleased)
+!!! warning "Workflows pinned to v0.5.0"
+    If you still use `dariuszpanas/pyrn@v0.5.0`, set `version: "0.5.0"`.
+    That Action tag defaults to the 0.4.0 binary.
 
-!!! note "Unreleased"
-    With a matching CLI, the Action defaults to `verbose: "1"` and `progress: auto`.
-    GitHub Actions selects line-by-line output automatically. Test IDs, outcomes,
-    durations and whole percentages appear on stderr as tests finish. A status line
-    reports worker activity about every five seconds, even during a long test.
-    [Unreleased changes](changelog.md#unreleased)
+## Following long runs
+
+The [0.6.0 Action](changelog.md#060-2026-12-12) defaults to `verbose: "1"` and
+`progress: auto`. GitHub Actions selects line-by-line output automatically.
+Test IDs, outcomes, durations and whole percentages appear on stderr as tests
+finish. A status line reports worker activity about every five seconds, even
+during a long test.
 
 | Desired job log | Inputs under `with` |
 | --- | --- |
@@ -56,9 +56,8 @@ includes checkout, dependency installation and a pinned Action commit.
 ```yaml
 - name: Run pytest suite via pyrn
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.5.0
+  uses: dariuszpanas/pyrn@v0.6.0
   with:
-    version: "0.5.0"
     command: run
     workers: "4"
     role: verify
@@ -98,9 +97,8 @@ also previews the selection.
       pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-
 
 - name: Run impacted tests with CAS cache
-  uses: dariuszpanas/pyrn@v0.5.0
+  uses: dariuszpanas/pyrn@v0.6.0
   with:
-    version: "0.5.0"
     command: run
     tia: "true"
     base: origin/${{ github.base_ref }}
@@ -145,9 +143,8 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
 
 - name: Run impacted tests and update dynamic trace
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.5.0
+  uses: dariuszpanas/pyrn@v0.6.0
   with:
-    version: "0.5.0"
     command: run
     tia: "true"
     base: origin/${{ github.base_ref }}
@@ -166,9 +163,10 @@ Pyrn can merge newly executed traces with previous entries, including on increme
 For downstream steps, check `${{ steps.pyrn.outputs.trace-path }}` and verify that the
 current step produced a trace. A previously restored file can still exist if export was skipped.
 
-Review [trace contents](tia.md#sharing-traces) before uploading them. The v0.5.0
-binary can include subprocess arguments and environment variable names. The action
-forwards `extra-args` to pytest, so use the Unreleased CLI directly for `--redact-trace-env`.
+Review [trace contents](tia.md#sharing-traces) before uploading them. PyRN 0.6.0
+omits subprocess arguments from new traces. Older traces can retain those arguments.
+To omit environment variable names, run the CLI directly with `--redact-trace-env`.
+The Action forwards `extra-args` to pytest.
 
 See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas/pyrn/tree/main/examples):
 
@@ -236,8 +234,8 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `junit-suite-name` | `""` | Custom suite name recorded in `--junitxml` output (default `pyrn`). |
 | `plain` | `"false"` | Disable ANSI colors and Unicode box borders (`--plain`). |
 | `tb` | `""` | Failure traceback format for `run`: `auto`, `short`, `long`, `full`, `line`, or `no`. |
-| `progress` | `"auto"` | Select [run progress](#following-long-runs-unreleased) with `auto`, `log` or `off` (Unreleased). |
-| `verbose` | `"1"` | For `run`, use `1`/`true` for individual results, `0`/`false` for compact updates or `2` for full failure details. The new default is Unreleased. |
+| `progress` | `"auto"` | Select [run progress](#following-long-runs) with `auto`, `log` or `off`. |
+| `verbose` | `"1"` | For `run`, use `1`/`true` for individual results, `0`/`false` for compact updates or `2` for full failure details. |
 | `quiet` | `"false"` | Override verbosity and suppress routine progress, individual results and automatic diagnostics (`-q`). |
 | `no-capture` | `"false"` | Disable pytest capture and stream live worker stdout (`-s` / `--no-capture`). |
 | `capture` | `""` | Pytest output capturing method for `run`: `fd`, `sys`, `no`, or `tee-sys` (`--capture`). |

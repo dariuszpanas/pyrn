@@ -8,6 +8,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
 ### Added
 
 - Add `--progress` to `pyrn run` with `auto`, `log`, and `off` modes. Show a progress bar

@@ -22,9 +22,8 @@ The standalone installer and the Python wheel ship the same executable.
 
 ## Benchmarks
 
-[Compare cold and warm runs](https://dariuszpanas.github.io/pyrn/benchmarks.html)
-for the current release and latest measured unreleased build. The Linux results
-show 12 and 24 workers side by side on the same 12-core machine.
+[Compare PyRN with pytest-xdist](https://dariuszpanas.github.io/pyrn/benchmarks.html)
+on public test suites. See how worker count and cache reuse affect cold and warm runs.
 
 ## Documentation
 
@@ -94,7 +93,7 @@ pyrn run tests/test_billing.py
 pyrn run --cov-sysmon --cov-report term-missing
 ```
 
-### Follow a run (Unreleased)
+### Follow a run
 
 In a terminal, `pyrn run -v` updates one line and lists results at the end.
 Use both flags below to see tests finish as you go.
@@ -105,27 +104,25 @@ pyrn run -v --progress log
 
 Each row starts with the test ID for easy copying. The outcome follows in color,
 with the duration in milliseconds and completion percentage on the right.
-[More output options](https://dariuszpanas.github.io/pyrn/commands.html#following-a-run-unreleased)
+[More output options](https://dariuszpanas.github.io/pyrn/commands.html#following-a-run)
 include compact updates, plain logs and a final report only.
 
 ### GitHub Actions
 
 After checking out your project and installing its test dependencies, add this step.
-The published `v0.5.0` Action defaults to the 0.4.0 binary, so pin both versions.
+The `v0.6.0` Action installs the matching CLI automatically.
 
 ```yaml
-- uses: dariuszpanas/pyrn@v0.5.0
+- uses: dariuszpanas/pyrn@v0.6.0
   with:
-    version: "0.5.0"
     command: run
     role: verify
     tier: full
 ```
 
-**Unreleased** — With a matching CLI, the Action streams individual results by
-default. Set `verbose: "0"` for compact progress. The Action downloads a published
-binary even when the workflow references `main`. See the
-[GitHub Actions guide](https://dariuszpanas.github.io/pyrn/github-actions.html#following-long-runs-unreleased)
+The Action logs each test as it finishes and reports worker activity during long tests.
+Set `verbose: "0"` for compact progress. See the
+[GitHub Actions guide](https://dariuszpanas.github.io/pyrn/github-actions.html#following-long-runs)
 and [example workflows](https://github.com/dariuszpanas/pyrn/tree/main/examples).
 
 ## Configuration (`.pyrn.toml` / `pyproject.toml`)

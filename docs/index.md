@@ -24,7 +24,7 @@ maps common pytest bottlenecks to concrete rollout stages, container safety boun
 steps from `pytest-xdist` and C-trace coverage.
 
 1. **[Get started](getting-started.md)** with installation, worker sizing and your first test run.
-2. **[Follow a run](commands.md#following-a-run-unreleased)** in a terminal or choose how much detail appears in [GitHub Actions](github-actions.md#following-long-runs-unreleased).
+2. **[Follow a run](commands.md#following-a-run)** in a terminal or choose how much detail appears in [GitHub Actions](github-actions.md#following-long-runs).
 3. **[Choose a recipe](recipes.md)** for a warm daemon, Django and SQLite, GitHub Actions, containers or coverage.
 4. **[Review benchmarks](benchmarks.md)** for cold and warm timings and cache reuse on public test suites.
 

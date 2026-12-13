@@ -69,7 +69,7 @@ For a run that can omit snapshot reporting, compare with `-p no:inline_snapshot`
 arguments after `--`. Check case outcomes and elapsed time before keeping that profile.
 Excluding a plugin can also change fixture availability or test behavior.
 
-!!! note "Unreleased"
+!!! note "Disabling inline-snapshot in 0.6.0"
     Verify can reuse results with the verified inline-snapshot 0.37.0 implementation on CPython
     3.12 when you explicitly pass `--inline-snapshot=disable`. CI's implicit disable mode
     can still print a diagnostic at session finish and keeps the full-execution requirement.
@@ -79,14 +79,14 @@ Excluding a plugin can also change fixture availability or test behavior.
     · [Native Windows comparison](https://github.com/dariuszpanas/pyrn/pull/296)
 
 On Windows, pytest-timeout's background timer can contribute to `dynamic:reflect_line`
-taints on calls to `inspect.signature`. The Unreleased build verifies stock timers
+taints on calls to `inspect.signature`. PyRN 0.6.0 verifies stock timers
 that stay parked during a resolved signature read.
 [FastAPI timer comparison](https://github.com/dariuszpanas/pyrn/pull/298)
 
 ### Investigating Windows worker exits
 
 If the supervisor reports EOF or a connection reset, check the crashed case's
-`longrepr` in the detailed report. On Windows the Unreleased build records the worker
+`longrepr` in the detailed report. On Windows, PyRN 0.6.0 records the worker
 PID and waits up to 250 ms for its exit status before cleanup. A reported exit code
 belongs to the worker. If the process is still running, the diagnostic says that no
 exit was observed. A reset alone cannot identify a timeout.
@@ -168,11 +168,11 @@ If a worker fails during startup (for example, a syntax error in `conftest.py` o
 `pytest` plugin), `pyrn` polls child process exit status during the handshake and fails fast with
 the captured Python `stderr` instead of waiting for the 60-second startup timeout.
 
-!!! note "Unreleased"
+!!! note "Worker script checks on Windows in 0.6.0"
     On Windows, worker script verification retries briefly if another process holds the file
     with a sharing mode that blocks reads. A persistent sharing failure identifies the failing
     operation and includes the Windows error.
-    [Unreleased changes](changelog.md#unreleased)
+    [0.6.0 release notes](changelog.md#060-2026-12-12)
 
 ## Warm daemon invalidation and stale state
 

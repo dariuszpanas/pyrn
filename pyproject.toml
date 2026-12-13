@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "pyrn"
-version = "0.5.0"
+version = "0.6.0"
 description = "Rust-powered Python/pytest Test Impact Analysis, content-addressed test caching, and isolated warm-pool execution engine"
 readme = "README.md"
 license = "Apache-2.0"
@@ -55,6 +55,7 @@ only-include = [
     ".pre-commit-hooks.yaml",
     ".yaga",
     "CHANGELOG.md",
+    "CODE_OF_CONDUCT.md",
     "CONTRIBUTING.md",
     "Cargo.lock",
     "Cargo.toml",
