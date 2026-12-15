@@ -8,6 +8,7 @@
 *.egg-info/
 .venv/
 .ci-venv/
+.ci-wheel/
 __pycache__/
 *.py[cod]
 .pytest_cache/

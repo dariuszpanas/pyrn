@@ -344,6 +344,14 @@ jobs:
               )
           PY
           uv run --no-project --with "$WHEEL" pyrn doctor --repo . --python "$PYRN_TEST_PYTHON"
+          # Use a clean install. Ephemeral --with overlays can add startup hooks.
+          uv venv .ci-wheel --python 3.12
+          uv pip install --python .ci-wheel "$WHEEL" pytest coverage
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            .ci-wheel/Scripts/python.exe scripts/check_child_wheel.py
+          else
+            .ci-wheel/bin/python scripts/check_child_wheel.py
+          fi
 
   gate:
     name: CI Prerequisites

@@ -105,9 +105,30 @@ PYRN_PREBUILT_BINARY=target/release/pyrn uv build --wheel
 uv run --no-project --with dist/pyrn-*.whl pyrn --version
 uv run --no-project --with dist/pyrn-*.whl python -m pyrn --version
 uv run --no-project --with dist/pyrn-*.whl pyrn doctor --repo .
+uv venv .ci-wheel --python 3.12
+uv pip install --python .ci-wheel dist/pyrn-*.whl pytest coverage
+.ci-wheel/bin/python scripts/check_child_wheel.py
 ```
 
-Remove the generated `dist/` directory once smoke checks finish.
+Use `.ci-wheel/Scripts/python.exe` on Windows. The last check installs the
+wheel in a clean environment to exercise Python child tracing without extra
+startup hooks. Remove the generated `.ci-wheel/` and `dist/` directories
+once smoke checks finish.
+
+## Preparing a release
+
+1. Review all open issues against the milestone, including unassigned issues
+   and issues with no milestone. Check the acceptance criteria against the
+   merged changes and tests. Resolve any remaining scope questions before tagging.
+2. Keep the published version in install examples and the Action default while
+   development continues. Prepare the version bump and dated changelog on a
+   release branch after the fixes land.
+3. Run the Release workflow manually on that branch. A branch rehearsal builds
+   and tests the packages without publishing. Check the wheels, native archives
+   and source distribution against the same commit.
+4. Before pushing a version tag, confirm the release is approved, review the
+   open issue list again and verify the final `main` tree and CI results.
+   Pushing a `v*` tag starts publication to GitHub, PyPI and crates.io.
 
 ## Building and verifying documentation locally
 
