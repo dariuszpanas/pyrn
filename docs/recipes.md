@@ -90,14 +90,14 @@ this step runs the full suite using the detected worker budget.
 
 ```yaml
 - name: Run tests
-  uses: dariuszpanas/pyrn@v0.7.0
+  uses: dariuszpanas/pyrn@v0.6.0
   with:
     command: run
     tier: full
     receipt-out: artifacts/receipt.json
 ```
 
-The [0.7.0 Action](changelog.md#070-2026-12-14) installs the matching CLI and
+The [0.6.0 Action](changelog.md#060-2026-12-12) installs the matching CLI and
 [streams each test result](github-actions.md#following-long-runs) by default.
 Set `verbose: "0"` for compact updates or `quiet: "true"` for a summary without
 routine progress.

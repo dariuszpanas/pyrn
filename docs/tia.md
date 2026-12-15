@@ -115,8 +115,8 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 
 ### Selecting individual fixture consumers
 
-!!! note "New in 0.7.0"
-    [Strict selection](changelog.md#070-2026-12-14) can now run just the tests that
+!!! note "Unreleased"
+    [Strict selection](changelog.md#unreleased) can now run just the tests that
     request a changed fixture provider, even when they share a file with other tests.
     The CLI requires `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` for this optimization.
     Keep your suite's usual plugins enabled if it relies on them. In that case,
@@ -238,8 +238,8 @@ literal child with `read_text()` or `read_bytes()`. Listing the directory, passi
 helper to another function or building a filename dynamically keeps the directory
 dependency. Other reads of the same directory also keep their own dependencies.
 
-!!! note "New in 0.7.0"
-    [Literal file reads](changelog.md#070-2026-12-14) can also share a module-level
+!!! note "Unreleased"
+    [Literal file reads](changelog.md#unreleased) can also share a module-level
     helper in an isolated test file. The example below tracks two named files.
     Editing another file in `resources/` leaves the plan and cache keys unchanged.
 
@@ -344,8 +344,8 @@ Exception for linter-only edits: when a modification to `pyproject.toml` touches
 
 ### Unknown-path policy and deletions
 
-!!! note "New in 0.7.0"
-    [Strict impact analysis](changelog.md#070-2026-12-14) can skip a deleted Python
+!!! note "Unreleased"
+    [Strict impact analysis](changelog.md#unreleased) can skip a deleted Python
     module when all its consumers were removed in the same change. With
     `pyrn plan --base HEAD` or `pyrn run --base HEAD`, PyRN checks the earlier
     import graph and the remaining files. This requires an isolated deletion of

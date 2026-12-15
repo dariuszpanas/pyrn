@@ -22,7 +22,7 @@ Add the pure in-memory core to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-pyrn-core = { version = "0.7.0", default-features = false }
+pyrn-core = { version = "0.6.0", default-features = false }
 ```
 
 Verify a zero-FFI build at any time with:
@@ -32,6 +32,9 @@ cargo check -p pyrn-core --no-default-features
 ```
 
 ## Upgrading from 0.6
+
+!!! note "Unreleased"
+    These [API changes](changelog.md#unreleased) apply to builds from source.
 
 Use `PyrnConfig::default()` and the constructors on `ChangedFileSpec` to pick up
 the new fields. Existing Rust struct literals need updating.

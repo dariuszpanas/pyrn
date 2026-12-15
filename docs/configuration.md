@@ -85,6 +85,9 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 
 ### Worker identity
 
+!!! note "Unreleased"
+    The [xdist compatibility setting](changelog.md#unreleased) is available in builds from source.
+
 PyRN always supplies `PYRN_WORKER_ID` (for example, `w0-hermetic`). With
 `xdist_worker_id = true` under `[runner]` or `[tool.pyrn.runner]`, each worker also gets
 `PYTEST_XDIST_WORKER` based on its slot, including `gw0` for a single worker. The daemon
