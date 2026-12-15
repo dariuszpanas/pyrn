@@ -22,6 +22,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   call, keeping fixture setup and teardown measured (#498).
 - Report pytest warnings after collection and execution with source locations
   and repeat counts. Respect pytest filters and summary suppression (#499).
+- Allow unrelated regular edits and additions alongside the deletion of a
+  Python module and all its consumers when both trees support the decision (#503).
 
 ## [0.7.0] - 2026-12-14
 

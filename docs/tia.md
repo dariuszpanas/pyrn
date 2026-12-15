@@ -470,11 +470,13 @@ resolutions, unsupported lock or workspace layouts, incomplete inputs,
     [Strict impact analysis](changelog.md#070-2026-12-14) can skip a deleted Python
     module when all its consumers were removed in the same change. With
     `pyrn plan --base HEAD` or `pyrn run --base HEAD`, PyRN checks the earlier
-    import graph and the remaining files. This requires an isolated deletion of
-    regular Python files, including their tests, with no unaccounted collection
+    import graph and the remaining files. This requires deletion of regular
+    Python files, including their tests, with no unaccounted collection
     effects. The CLI checks for [external plugins](#selecting-individual-fixture-consumers)
-    because hooks can import removed helpers. Mixed edits,
-    dynamic lookups or incomplete history retain the conservative fallback.
+    because hooks can import removed helpers. Other regular files can change
+    in the same commit. PyRN reconstructs the earlier tree and selects tests
+    for those edits separately. A surviving consumer in either tree, a change
+    to import resolution, dynamic lookups or incomplete history keeps the full run.
     Listing removed paths with `--changed` alone gives
     PyRN no evidence about their former consumers.
 

@@ -855,6 +855,201 @@ fn removed_consumers_require_a_complete_isolated_base_closure() {
 }
 
 #[test]
+fn removed_consumers_preserve_other_edits_and_check_both_versions() {
+    let mut base = InMemoryTree::default();
+    base.insert("retired.py", b"def old(): return 1\n".to_vec());
+    base.insert(
+        "test_retired.py",
+        b"from retired import old\ndef test_old(): assert old()\n".to_vec(),
+    );
+    base.insert("active.py", b"def current(): return 1\n".to_vec());
+    base.insert(
+        "test_active.py",
+        b"from active import current\ndef test_active(): assert current()\n".to_vec(),
+    );
+    base.insert("test_keep.py", b"def test_keep(): pass\n".to_vec());
+    base.insert("README.md", b"old\n".to_vec());
+    let mut candidate = base.clone();
+    candidate.remove("retired.py");
+    candidate.remove("test_retired.py");
+    candidate.insert("README.md", b"updated\n".to_vec());
+    let plan = |before: &InMemoryTree, after: &InMemoryTree| {
+        plan_python_tests(Some(before), after, None, &PlanOptions::default())
+    };
+    let docs = plan(&base, &candidate);
+    assert_eq!(docs.impact.effective_tier, ConfidenceTier::StrictImpacted);
+    assert!(docs.selected_files.is_empty());
+    candidate.insert("active.py", b"def current(): return 2\n".to_vec());
+    let active = plan(&base, &candidate);
+    assert_eq!(
+        active.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "{:?}",
+        active.impact
+    );
+    assert_eq!(active.selected_files, ["test_active.py"]);
+    candidate.insert("fresh.py", b"def extra(): return True\n".to_vec());
+    candidate.insert(
+        "test_new.py",
+        b"import fresh\ndef test_new(): assert fresh.extra()\n".to_vec(),
+    );
+    let combined = plan(&base, &candidate);
+    assert_eq!(
+        combined.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "{:?}",
+        combined.impact
+    );
+    assert_eq!(combined.selected_files, ["test_active.py", "test_new.py"]);
+
+    let full = |before: &InMemoryTree, after: &InMemoryTree| {
+        let result = plan(before, after);
+        assert_eq!(
+            result.impact.effective_tier,
+            ConfidenceTier::FullVerified,
+            "{:?}",
+            result.impact
+        );
+    };
+    for text in [
+        "from retired import old\ndef current(): return old()\n",
+        "register()\ndef current(): return 1\n",
+        "def current(): return __import__(name)\n",
+        "import external_plugin\ndef current(): return 1\n",
+    ] {
+        let mut before = base.clone();
+        before.insert("active.py", text.as_bytes().to_vec());
+        full(&before, &candidate);
+        let mut after = candidate.clone();
+        after.insert("active.py", text.as_bytes().to_vec());
+        full(&base, &after);
+    }
+    let mut reintroduced = candidate.clone();
+    reintroduced.insert(
+        "fresh.py",
+        b"import retired\ndef extra(): return True\n".to_vec(),
+    );
+    full(&base, &reintroduced);
+    let mut shadowed = base.clone();
+    shadowed.insert(
+        "test_keep.py",
+        b"import fresh\ndef test_keep(): pass\n".to_vec(),
+    );
+    let mut current = candidate.clone();
+    current.insert(
+        "test_keep.py",
+        b"import fresh\ndef test_keep(): pass\n".to_vec(),
+    );
+    full(&shadowed, &current);
+    let mut namespace = base.clone();
+    namespace.insert("fresh/names.py", b"NAME = 'ok'\n".to_vec());
+    let mut current = candidate.clone();
+    current.insert("fresh/names.py", b"NAME = 'ok'\n".to_vec());
+    full(&namespace, &current);
+
+    // A caller cannot drop a surviving edit from its supplied changes, or
+    // label an executable change as formatting-only.
+    let mut specs = pyrn_core::diff_trees_with_symbols(&base, &candidate, &PyrnConfig::default());
+    let graph = DependencyGraph::build(&candidate, None, GraphConfig::default());
+    for omit in [false, true] {
+        if omit {
+            specs.retain(|s| s.path != "active.py");
+        } else {
+            specs
+                .iter_mut()
+                .find(|s| s.path == "active.py")
+                .unwrap()
+                .symbols = pyrn_core::ChangedSymbols::None;
+        }
+        let impact =
+            graph.compute_impact_with_base(&specs, ConfidenceTier::StrictImpacted, Some(&base));
+        assert_eq!(
+            impact.effective_tier,
+            ConfidenceTier::FullVerified,
+            "{impact:?}"
+        );
+    }
+}
+
+#[cfg(all(feature = "process", feature = "fs"))]
+#[test]
+fn removed_consumers_git_base_overlays_edits_and_hides_new_files() {
+    use pyrn_core::TreeSource;
+    use pyrn_core::git_replay::git_changed_specs_with_deletion_base;
+    use std::{fs, process::Command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    let write = |path: &str, text: &str| fs::write(root.join(path), text).unwrap();
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Tester"]);
+    git(&["config", "core.autocrlf", "false"]);
+    write("retired.py", "def old(): return 1\n");
+    write(
+        "test_retired.py",
+        "from retired import old\ndef test_old(): assert old()\n",
+    );
+    write("test_keep.py", "def test_keep(): pass\n");
+    write("test_edit.py", "def test_edit(): pass\n");
+    write("README.md", "initial\n");
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["rm", "-q", "retired.py", "test_retired.py"]);
+    write("test_edit.py", "def test_edit(): assert True\n");
+    write("test_added.py", "def test_added(): assert 1\n");
+    write("README.md", "updated\n");
+    let plan = |rev: &str| {
+        let tree = InMemoryTree::load_from_fs(root).unwrap();
+        let cfg = PyrnConfig::from_tree(&tree);
+        let (diff, previous) =
+            git_changed_specs_with_deletion_base(root, rev, &cfg, &tree).unwrap();
+        let before = previous.expect("complete Git base for a mixed deletion");
+        assert!(before.contains("retired.py"));
+        assert_eq!(before.get("README.md").unwrap(), b"initial\n");
+        assert!(!before.contains("test_added.py"));
+        assert!(before.get("test_added.py").is_none());
+        assert!(before.raw_blob_hash("test_added.py").is_none());
+        let graph = DependencyGraph::build(&tree, None, GraphConfig::from_project(cfg));
+        graph.compute_impact_with_base(&diff.specs, ConfidenceTier::StrictImpacted, Some(&before))
+    };
+    let check = |rev: &str| {
+        let impact = plan(rev);
+        assert_eq!(
+            impact.effective_tier,
+            ConfidenceTier::StrictImpacted,
+            "{impact:?}"
+        );
+        let files: Vec<_> = impact
+            .impacted
+            .iter()
+            .map(|i| i.test_file.as_str())
+            .collect();
+        assert_eq!(files, ["test_added.py", "test_edit.py"]);
+    };
+    check("HEAD");
+    git(&["add", "."]);
+    git(&["commit", "-qm", "mixed"]);
+    check("HEAD^");
+    write("test_edit.py", "import retired\ndef test_edit(): pass\n");
+    assert_eq!(plan("HEAD^").effective_tier, ConfidenceTier::FullVerified);
+    git(&["update-index", "--chmod=+x", "README.md"]);
+    let tree = InMemoryTree::load_from_fs(root).unwrap();
+    let (_, previous) =
+        git_changed_specs_with_deletion_base(root, "HEAD^", &PyrnConfig::from_tree(&tree), &tree)
+            .unwrap();
+    assert!(previous.is_none(), "a mode change is not an ordinary edit");
+}
+
+#[test]
 fn deleted_unimported_test_and_renames_avoid_full_fallback_while_imported_deletions_are_caught() {
     let mut base = InMemoryTree::default();
     base.insert(

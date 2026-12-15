@@ -546,6 +546,7 @@ pub fn git_changed_specs_with_base_signals(
 pub struct GitDeletionBase<'a> {
     candidate: &'a dyn TreeSource,
     previous: InMemoryTree,
+    added: BTreeSet<String>,
     paths: Vec<String>,
 }
 
@@ -554,12 +555,19 @@ impl TreeSource for GitDeletionBase<'_> {
         &self.paths
     }
     fn get(&self, path: &str) -> Option<&[u8]> {
+        if self.added.contains(path) {
+            return None;
+        }
         self.previous.get(path).or_else(|| self.candidate.get(path))
     }
     fn contains(&self, path: &str) -> bool {
-        self.candidate.contains(path) || self.previous.contains(path)
+        !self.added.contains(path)
+            && (self.candidate.contains(path) || self.previous.contains(path))
     }
     fn raw_blob_hash(&self, path: &str) -> Option<String> {
+        if self.added.contains(path) {
+            return None;
+        }
         self.previous
             .raw_blob_hash(path)
             .or_else(|| self.candidate.raw_blob_hash(path))
@@ -574,20 +582,7 @@ pub fn git_changed_specs_with_deletion_base<'a>(
     config: &PyrnConfig,
     candidate: &'a dyn TreeSource,
 ) -> Result<(GitChangedSpecsWithBase, Option<GitDeletionBase<'a>>)> {
-    let (diff, previous) =
-        changed_specs_and_preimages(repo_root, base_ref, config, Some(candidate))?;
-    let base = previous.map(|previous| {
-        let mut paths = candidate.paths().to_vec();
-        paths.extend_from_slice(previous.paths());
-        paths.sort_unstable();
-        paths.dedup();
-        GitDeletionBase {
-            candidate,
-            previous,
-            paths,
-        }
-    });
-    Ok((diff, base))
+    changed_specs_and_preimages(repo_root, base_ref, config, Some(candidate))
 }
 
 fn workspace_preimages(
@@ -631,12 +626,12 @@ fn workspace_preimages(
     (PyrnConfig::from_tree(&tree).workspace.as_ref() == Some(policy)).then_some(tree)
 }
 
-fn changed_specs_and_preimages(
+fn changed_specs_and_preimages<'a>(
     repo_root: &Path,
     base_ref: &str,
     config: &PyrnConfig,
-    candidate: Option<&dyn TreeSource>,
-) -> Result<(GitChangedSpecsWithBase, Option<InMemoryTree>)> {
+    candidate: Option<&'a dyn TreeSource>,
+) -> Result<(GitChangedSpecsWithBase, Option<GitDeletionBase<'a>>)> {
     let resolved_base = resolve_git_base_ref(repo_root, base_ref)?;
 
     let git_prefix = git_repo_prefix(repo_root);
@@ -681,21 +676,23 @@ fn changed_specs_and_preimages(
     let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
     let mut content_only_regular: BTreeSet<String> = BTreeSet::new();
     let mut submodule_base_indicated_django = false;
-    let mut only_regular_deletions = std::str::from_utf8(&diff_out.stdout).is_ok()
+    let mut regular_changes = std::str::from_utf8(&diff_out.stdout).is_ok()
         && untracked_out.status.success()
         && std::str::from_utf8(&untracked_out.stdout).is_ok();
 
     for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
         let Some(entry) = parse_git_raw_diff_line(line) else {
-            only_regular_deletions = false;
+            regular_changes = false;
             continue;
         };
         let status = entry.status.as_str();
         let norm1 = normalize_rel_path(&entry.path1);
-        only_regular_deletions &= status == "D"
-            && is_regular_file_git_mode(&entry.old_mode)
-            && norm1 == entry.path1
-            && norm1.ends_with(".py");
+        regular_changes &= norm1 == entry.path1
+            && ((status == "D"
+                && norm1.ends_with(".py")
+                && is_regular_file_git_mode(&entry.old_mode))
+                || (status == "A" && is_regular_file_git_mode(&entry.new_mode))
+                || is_regular_same_mode_edit(&entry));
         if norm1.is_empty() {
             continue;
         }
@@ -780,6 +777,7 @@ fn changed_specs_and_preimages(
             {
                 continue;
             }
+            regular_changes &= norm == raw_line;
             added_paths.insert(norm);
         }
     }
@@ -808,6 +806,28 @@ fn changed_specs_and_preimages(
         }
     }
 
+    // A surviving file may have removed its last import of a deleted module.
+    // Overlay all regular edits so that we can check both versions for consumers.
+    let check_deletions = regular_changes
+        && deleted_only.len() >= 2
+        && modified_paths == content_only_regular
+        // Workspace manifests require their own policy and preimage checks.
+        && !modified_paths.iter().chain(&added_paths).any(|p| crate::workspace::is_manifest(p))
+        && deleted_only.iter().any(|p| config.matches_test_filename(p))
+        && deleted_only
+            .iter()
+            .any(|p| !config.matches_test_filename(p))
+        && candidate.is_some_and(|tree| {
+            deleted_only
+                .iter()
+                .all(|p| !tree.contains(p) && !config.is_ignored(p))
+                && modified_paths.iter().all(|p| tree.get(p).is_some())
+                && added_paths.iter().all(|p| {
+                    tree.get(p).is_some()
+                        && std::fs::symlink_metadata(repo_root.join(p)).is_ok_and(|m| m.is_file())
+                })
+        });
+
     // Also inspect deleted or modified Django markers/modules at `resolved_base` in the same
     // batched `git cat-file --batch` call so removing the last Django marker or import in the
     // candidate tree cannot disable Django edges or deletion recovery.
@@ -815,7 +835,9 @@ fn changed_specs_and_preimages(
         .iter()
         .chain(direct_all.iter().filter(|p| !added_paths.contains(*p)))
         .filter(|p| {
-            is_django_marker_candidate_path(p) || (p.ends_with(".py") && !config.is_ignored(p))
+            check_deletions
+                || is_django_marker_candidate_path(p)
+                || (p.ends_with(".py") && !config.is_ignored(p))
         })
         .cloned()
         .collect();
@@ -838,22 +860,22 @@ fn changed_specs_and_preimages(
 
     let diff_results: Vec<(ChangedFileSpec, bool)> = diff_candidates
         .into_par_iter()
-        .zip(base_blobs.into_par_iter())
+        .zip(base_blobs.par_iter())
         .map(|(path, before_opt)| {
             let mut base_django = before_opt
                 .as_ref()
                 .is_some_and(|before| path_blob_indicates_django_marker(&path, before));
             if let (Some(before), Ok(after)) = (before_opt, std::fs::read(repo_root.join(&path))) {
                 if path.ends_with(".py") {
-                    if before == after {
+                    if before == &after {
                         return (
                             ChangedFileSpec::with_symbols(path, ChangedSymbols::None),
                             base_django,
                         );
                     }
-                    let raw_b = blake3_domain_hex(DOMAIN_RAW_BLOB, &before);
+                    let raw_b = blake3_domain_hex(DOMAIN_RAW_BLOB, before);
                     let raw_a = blake3_domain_hex(DOMAIN_RAW_BLOB, &after);
-                    let pb = parse_python_file(&path, &before, &raw_b, config);
+                    let pb = parse_python_file(&path, before, &raw_b, config);
                     if !config.is_ignored(&path) && parsed_file_indicates_django(&pb) {
                         base_django = true;
                     }
@@ -861,7 +883,7 @@ fn changed_specs_and_preimages(
                     return (ChangedFileSpec::python_edit(&path, &pb, &pa), base_django);
                 }
                 if (path == "pyproject.toml" || path == "setup.cfg")
-                    && is_non_test_config_edit(&path, &before, &after, config)
+                    && is_non_test_config_edit(&path, before, &after, config)
                 {
                     return (
                         ChangedFileSpec::with_symbols(path, ChangedSymbols::NonGlobalAssetOnly),
@@ -889,21 +911,12 @@ fn changed_specs_and_preimages(
         }
     }
 
-    let removed = if only_regular_deletions
-        && !base_indicated_django
-        && direct_all.is_empty()
-        && diff_results.is_empty()
-        && deleted_only.len() >= 2
-        && deleted_only == extra_django_check_paths
-        && extra_base_blobs.len() == deleted_only.len()
-        && deleted_only.iter().any(|p| config.matches_test_filename(p))
-        && deleted_only
+    let deletion_preimages = if check_deletions && !base_indicated_django {
+        diff_results
             .iter()
-            .any(|p| !config.matches_test_filename(p))
-    {
-        extra_django_check_paths
-            .into_iter()
-            .zip(extra_base_blobs)
+            .map(|(spec, _)| spec.path.clone())
+            .chain(extra_django_check_paths)
+            .zip(base_blobs.into_iter().chain(extra_base_blobs))
             .map(|(path, bytes)| bytes.map(|bytes| (path, bytes)))
             .collect::<Option<BTreeMap<_, _>>>()
             .map(InMemoryTree::from_map)
@@ -928,9 +941,26 @@ fn changed_specs_and_preimages(
     }
     specs.sort_by(|a, b| a.path.cmp(&b.path));
     let previous = candidate.and_then(|candidate| {
-        removed
-            .filter(|tree| tree.paths().iter().all(|p| !candidate.contains(p)))
-            .or_else(|| workspace_preimages(repo_root, &resolved_base, &git_prefix, config, &specs))
+        let (previous, added) = if let Some(previous) = deletion_preimages {
+            (previous, added_paths)
+        } else {
+            let previous =
+                workspace_preimages(repo_root, &resolved_base, &git_prefix, config, &specs)?;
+            (previous, BTreeSet::new())
+        };
+        let mut paths = candidate.paths().to_vec();
+        if !added.is_empty() {
+            paths.retain(|p| !added.contains(p));
+        }
+        paths.extend_from_slice(previous.paths());
+        paths.sort_unstable();
+        paths.dedup();
+        Some(GitDeletionBase {
+            candidate,
+            previous,
+            added,
+            paths,
+        })
     });
     Ok((
         GitChangedSpecsWithBase {
