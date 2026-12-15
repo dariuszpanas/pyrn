@@ -77,6 +77,38 @@ for every slot, including a dedicated serial worker if used. Concurrent jobs nee
 namespaces or service instances because slot numbering starts over in each pool. This option
 does not load pytest-xdist or provide its fixtures, worker count or test run UID.
 
+### Why does `-w 8` show `1/1`?
+
+The worker count sets a budget. A cold run starts only as many workers as it
+can give independent work. Inspect the schedule without running test bodies
+by using the same Python environment, targets and filters as the slow run.
+
+```bash
+pyrn run -w 8 --collect-only --json-out schedule.json tests/
+```
+
+Read `worker_limit_reason` and `schedule_diagnostics` in the report. Keep the
+report local if test names or paths are private.
+
+| What the schedule shows | What to check |
+| --- | --- |
+| `worker_budget` is 8, `scheduled_units` is 1 and `package_grouped_files` covers the suite | Inspect the listed `package_fixture_roots` and their ancestor conftests. Shared fixtures, package setup hooks and calls that PyRN cannot rule out as fixture registration can all keep files together. |
+| `serial_external_files` covers the suite | Review `[runner].serial_markers` and any inherited marks. |
+| `files_scheduled` is 1 | Check the selected paths. A single file with a stateful Django `TestCase` stays on one worker. |
+
+Verify database isolation before running in parallel. When using `--daemon`, check
+`pyrn daemon status` as well. The daemon's worker count is set at startup.
+
+!!! note "Unreleased"
+    The [collection summary](changelog.md#unreleased) now shows the worker
+    budget, file count and work units when a larger budget results in one
+    worker. It also identifies package grouping and serial markers where applicable.
+    Ordinary Django startup calls such as `django.setup()` and
+    `User = get_user_model()` can stay at the top of `conftest.py`. See
+    [Django startup and package scope](execution-engine.md#django-startup-and-package-scope).
+
+### Checking shared fixtures
+
 A package grouping warning can mean discovery found a possible shared fixture. Inspect
 imports, calls and plugin registration in the enclosing `conftest.py`. Ordinary function
 and session fixtures can stay in place. For more precise impact selection, move expensive

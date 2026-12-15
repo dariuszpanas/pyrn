@@ -25,6 +25,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use walkdir::WalkDir;
 
 mod class_startup;
+mod django_startup;
 mod scalar_bindings;
 
 /// Discovered Python test file with static affinity and weight heuristics.
@@ -7530,6 +7531,8 @@ struct FixtureScanCtx<'a> {
     shared: Option<&'a SharedDiscoveryCache>,
     /// Supplied only for direct package conftest scans. Never applies to recursive imports.
     package_config: Option<&'a PyrnConfig>,
+    /// Interpreter paths for literal plugin declarations, separate from project imports.
+    plugin_pythonpath: Option<&'a [String]>,
     recorder: Option<&'a mut PluginProbeRecorder>,
     now_ns: i128,
     /// `true` when scanning `conftest.py` files or active plugins where cross-module
@@ -16057,6 +16060,15 @@ fn scan_module_level_fixture_bindings(
         .direct_package(depth)
         .is_some_and(|cfg| cfg.xdist_worker_id)
         && content.contains("PYTEST_XDIST_WORKER");
+    let check_django_startup = strict_conftest_mode
+        && !site_plugin_mode
+        && depth == 0
+        && file_path
+            .file_name()
+            .is_some_and(|name| name == "conftest.py")
+        && content.contains("django")
+        && (content.contains("setup") || content.contains("get_user_model"))
+        && inert_package_initializers(root_canon, file_path, ctx);
     let mut shadowed = |module: &str| {
         resolve_module_file_with_cache(
             root_canon,
@@ -16071,6 +16083,18 @@ fn scan_module_level_fixture_bindings(
     };
     let worker_constants = if check_worker_names && !shadowed("os") && !shadowed("pytest") {
         scalar_bindings::verified(content)
+    } else {
+        HashSet::new()
+    };
+    let django_startup = if check_django_startup
+        && !shadowed("django")
+        && !shadowed("django.contrib")
+        && !shadowed("django.contrib.auth")
+        && !shadowed("django.setup")
+        && !shadowed("django.contrib.auth.get_user_model")
+        && (!content.contains("setdefault") || !shadowed("os"))
+    {
+        django_startup::verified(logical_lines)
     } else {
         HashSet::new()
     };
@@ -16094,7 +16118,7 @@ fn scan_module_level_fixture_bindings(
         && (content.contains("get_plugin") || content.contains("getplugin"))
         && content_potentially_shadows_bool(logical_lines));
 
-    for &(indent, ref stmt) in logical_lines {
+    for (line_idx, &(indent, ref stmt)) in logical_lines.iter().enumerate() {
         let code = stmt.trim();
         if code.is_empty() || tc_tracker.should_skip(indent, code) {
             continue;
@@ -17950,7 +17974,7 @@ fn scan_module_level_fixture_bindings(
                         if matches!(plug.as_str(), "pytester" | "_pytest.pytester") {
                             continue;
                         }
-                        if let Some(target) = resolve_module_file_with_cache(
+                        let sub = if let Some(target) = resolve_module_file_with_cache(
                             root_canon,
                             file_path,
                             0,
@@ -17971,6 +17995,18 @@ fn scan_module_level_fixture_bindings(
                                 track_local_helpers,
                             );
                             outcome.merge_child(child_out);
+                            Some(sub)
+                        } else if depth == 0 && plug == "pytest_django.plugin" {
+                            installed_django_conftest_plugin(
+                                root_canon,
+                                file_path,
+                                pythonpath,
+                                ctx.plugin_pythonpath,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(sub) = sub {
                             summary.dynamic_module_scope |= sub.dynamic_module_scope;
                             summary.dynamic_package_scope |= sub.dynamic_package_scope;
                             summary.has_dynamic_scope |= sub.has_dynamic_scope;
@@ -18240,8 +18276,11 @@ fn scan_module_level_fixture_bindings(
                         continue;
                     }
 
-                    // An application instance is callable. Do not whitelist it for later calls.
-                    if application.as_ref().is_some_and(|app| app.instance == lhs) {
+                    // Application instances and Django models remain callable. Only
+                    // exempt the verified assignment, never later uses of its result.
+                    if django_startup.contains(&line_idx)
+                        || application.as_ref().is_some_and(|app| app.instance == lhs)
+                    {
                         summary.known_non_fixture_symbols.insert(lhs);
                         continue;
                     }
@@ -18337,6 +18376,7 @@ fn scan_module_level_fixture_bindings(
             // namespace or register hooks dynamically; fail closed across plugin aggregation.
             if strict_conftest_mode
                 && !strict_exec_flags_saturated(summary)
+                && !django_startup.contains(&line_idx)
                 && !is_benign_hypothesis_profile_stmt(
                     part,
                     &hypothesis_modules,
@@ -20089,6 +20129,7 @@ fn resolve_test_file_direct_fixture_imports(
     let mut ctx = FixtureScanCtx {
         shared: shared_cache,
         package_config: None,
+        plugin_pythonpath: None,
         recorder: None,
         now_ns: 0,
         track_conftest_registration: false,
@@ -21277,6 +21318,27 @@ fn verified_devtools_pytest11_summary(
     Some(summary)
 }
 
+/// A literal `pytest_plugins` declaration may repeat an installed plugin already loaded
+/// by `-p`. Use the same fixture dependencies in both cases. Never look through a local
+/// package initializer to a same-named submodule in site-packages.
+fn installed_django_conftest_plugin(
+    root: &Path,
+    conftest: &Path,
+    pythonpath: &[String],
+    plugin_pythonpath: Option<&[String]>,
+) -> Option<ConftestFixtureSummary> {
+    let paths = plugin_pythonpath?;
+    if resolve_module_file_in_repo(root, conftest, 0, "pytest_django", pythonpath).is_some() {
+        return None;
+    }
+    let package = resolve_module_file_in_repo(root, conftest, 0, "pytest_django", paths)?;
+    let target = resolve_module_file_in_repo(root, conftest, 0, "pytest_django.plugin", paths)?;
+    if !package.ends_with("__init__.py") || target.parent() != package.parent() {
+        return None;
+    }
+    known_installed_pytest11_summary(root, "pytest_django.plugin", &target, paths)
+}
+
 fn known_installed_pytest11_summary(
     root_canon: &Path,
     plug: &str,
@@ -21878,6 +21940,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
                     let mut ctx = FixtureScanCtx {
                         shared: None,
                         package_config: None,
+                        plugin_pythonpath: None,
                         recorder: Some(&mut rec),
                         now_ns,
                         track_conftest_registration: true,
@@ -21924,6 +21987,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
                 let mut ctx = FixtureScanCtx {
                     shared: shared_plugin_cache.as_ref(),
                     package_config: None,
+                    plugin_pythonpath: None,
                     recorder: None,
                     now_ns: 0,
                     track_conftest_registration: true,
@@ -24562,6 +24626,7 @@ fn resolve_effective_conftest_module_scope<'a>(
     root_canon: &Path,
     file_dir: &Path,
     pythonpath: &[String],
+    plugin_pythonpath: &[String],
     cfg: &PyrnConfig,
     root_plugin_summary: &ConftestFixtureSummary,
     asyncio_stateful_loop_scope: bool,
@@ -24614,6 +24679,7 @@ fn resolve_effective_conftest_module_scope<'a>(
                     let mut ctx = FixtureScanCtx {
                         shared: shared_cache,
                         package_config: pkg_dir_rel.as_ref().map(|_| cfg),
+                        plugin_pythonpath: Some(plugin_pythonpath),
                         recorder: None,
                         now_ns: 0,
                         track_conftest_registration: true,
@@ -25659,6 +25725,7 @@ fn discover_test_files_inner(
             &root_canon,
             parent_dir,
             &search_pythonpath,
+            &plugin_pythonpath,
             cfg,
             &cli_plugin_summary,
             effective.asyncio_stateful_loop_scope,

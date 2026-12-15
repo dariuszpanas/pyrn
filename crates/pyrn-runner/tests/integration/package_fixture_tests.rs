@@ -5983,6 +5983,120 @@ fn pep701_whitespace_and_pep695_non_autouse_package_fixture_requests_detected() 
     }
 }
 
+#[test]
+fn django_startup_keeps_independent_package_files_parallel() {
+    use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
+
+    const SETUP: &str = "import django\ndjango.setup()\n";
+    const MODEL: &str = "from django.contrib.auth import get_user_model\nUser = get_user_model()\n";
+    const STARTUP: &str = r#"import os
+import django
+import pytest
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "project.settings")
+django.setup()
+from django.contrib.auth import get_user_model
+User = get_user_model()
+
+@pytest.fixture
+def user_model():
+    return User
+"#;
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write_repo_file(root, "tests/__init__.py", "");
+    for name in ["a", "b"] {
+        write_repo_file(
+            root,
+            &format!("tests/test_{name}.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_db(): pass\n",
+        );
+    }
+    let check = |project: &str, package: &str, units: usize| {
+        write_repo_file(root, "conftest.py", project);
+        write_repo_file(root, "tests/conftest.py", package);
+        for disable_shared_discovery_cache in [false, true] {
+            let files = discover_test_files_with_cache_report(
+                root,
+                &[],
+                None,
+                &pyrn_core::PyrnConfig::default(),
+                &DiscoveryOptions::default(),
+                &ExplicitDiscoveryEnv {
+                    disable_shared_discovery_cache,
+                    disable_plugin_autoload: true,
+                    disable_plugin_cache: true,
+                    ..ExplicitDiscoveryEnv::default()
+                },
+            )
+            .unwrap()
+            .files;
+            assert_eq!(files.len(), 2);
+            let roots: &[&str] = if units == 1 { &["tests"] } else { &[] };
+            for file in &files {
+                assert_eq!(file.package_fixture_roots, roots, "{project}\n{package}");
+            }
+            let (_, hermetic, django) =
+                AffinityWorkQueue::build(&files, &TimingHistory::default(), 8, false, None, None);
+            assert_eq!((hermetic, django), (0, units), "{project}\n{package}");
+        }
+    };
+
+    check("", SETUP, 2);
+    check("", MODEL, 2);
+    check(
+        "",
+        "from django import setup as init\ninit(set_prefix=False)\nfrom django.contrib import auth\nUser = auth.get_user_model()\n",
+        2,
+    );
+    check("", STARTUP, 2);
+    check(STARTUP, "", 2);
+    check(
+        "import django as dj\ndj.setup()\n",
+        "from django.contrib.auth import get_user_model as resolve_user\nUser = resolve_user()\n",
+        2,
+    );
+    check(
+        "",
+        &STARTUP.replace(
+            "@pytest.fixture",
+            "@pytest.fixture(scope='package', autouse=True)",
+        ),
+        1,
+    );
+    for unsafe_source in [
+        "import django\ndjango = replacement\ndjango.setup()\n",
+        "import django\ndjango.setup = install\ndjango.setup()\n",
+        "from django.contrib.auth import get_user_model\nget_user_model = factory\nUser = get_user_model()\n",
+        "import django\ndjango.setup(install())\n",
+        "import django\ndjango.setup(set_prefix=install())\n",
+        "import django\ndjango.setup(); install()\n",
+        "import django\ndjango.setup()\ndjango = replacement\ndjango.setup()\n",
+        "from django.contrib.auth import get_user_model\nUser = get_user_model()\nUser()\n",
+        "from django.contrib.auth import get_user_model\nUser = get_user_model(install())\n",
+    ] {
+        check("", unsafe_source, 1);
+    }
+    for extra in [
+        "install()",
+        "def pytest_configure(config): config.pluginmanager.register(extra)",
+        "pytest_plugins = ['unknown_plugin']",
+    ] {
+        check(&format!("{STARTUP}{extra}\n"), "", 1);
+    }
+
+    // The same names can be project code instead of Django's startup functions.
+    write_repo_file(root, "django/__init__.py", "def setup(): pass\n");
+    write_repo_file(root, "django/contrib/__init__.py", "");
+    write_repo_file(
+        root,
+        "django/contrib/auth.py",
+        "def get_user_model(): pass\n",
+    );
+    check("", SETUP, 1);
+    check("", MODEL, 1);
+}
+
 const ORDINARY_MODEL: &str = "from parent import Base\nclass Item(Base): pass\n";
 const DECLARATIVE_MODELS: &str = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 class Base(DeclarativeBase): pass

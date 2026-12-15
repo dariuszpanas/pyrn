@@ -1448,6 +1448,16 @@ impl AffinityWorkQueue {
         None
     }
 
+    /// A dynamic fixture could have been installed after static discovery
+    /// (for example in AppConfig.ready). Guard independent units before setup.
+    pub(crate) fn check_package_scope(&self, unit: &WorkUnit) -> bool {
+        self.schedule_diagnostics.scheduled_units > 1
+            && !unit
+                .paths
+                .iter()
+                .any(|p| self.package_fixture_files.contains(p))
+    }
+
     pub(crate) fn shard_positions(&self, unit: &WorkUnit) -> Vec<usize> {
         if let [path] = unit.paths.as_slice()
             && unit.shard_total > 1

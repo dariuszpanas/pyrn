@@ -133,6 +133,31 @@ Reading a worker ID never overrides a package fixture, setup hook or unresolved 
 registration. An imported base class can run `__init_subclass__` at import time and
 install a fixture, so unknown bases can also cause grouping.
 
+### Django startup and package scope
+
+PyRN can schedule independent test files on separate workers with this
+`conftest.py` in the project root or in a Python package. No PyRN setting is needed.
+
+```python
+import django
+from django.contrib.auth import get_user_model
+
+django.setup()
+User = get_user_model()
+```
+
+Discovery follows direct imports and aliases through simple startup statements.
+It checks for local modules shadowing Django, rebinding and calls it cannot verify.
+A literal `pytest_plugins` entry for the installed `pytest_django.plugin` uses the
+same fixture dependencies as the plugin loaded with `-p`. Actual package fixtures,
+setup hooks and unresolved registration can still require grouping.
+
+If an independently scheduled unit encounters an unexpected fixture owned by
+a pytest package, the worker reports a setup error before running the fixture.
+This protects against duplicate setup when application startup installs a fixture
+dynamically. A package fixture that pytest attaches to the session still works
+once per worker.
+
 !!! note "Worker groups in 0.6.0"
     Pyrn keeps files that declare the same `xdist_group("name")` on one worker. Static discovery
     recognizes literal markers in decorators, `pytestmark`, and literal parameter lists. It also

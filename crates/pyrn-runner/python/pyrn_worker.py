@@ -14719,9 +14719,21 @@ def main() -> int:
     early_boot_requires_restart = early_assets is not None and early_assets.merge_into(tracer)
 
     class _FixtureTracePlugin:
+        check_package_scope = False
+
         @pytest.hookimpl(hookwrapper=True)
         def pytest_fixture_setup(self, fixturedef: Any, request: Any) -> Any:
-            del request
+            if (
+                self.check_package_scope
+                and fixturedef.scope == "package"
+                and request.scope == "package"
+                and not _is_session_lifetime_fdef(request.node, fixturedef)
+            ):
+                pytest.fail(
+                    f"Unexpected package fixture {fixturedef.argname!r} for {request.node.nodeid!r}. "
+                    "Discovery scheduled independent units. Stopping before duplicate setup.",
+                    pytrace=False,
+                )
             active_tr = _ACTIVE_TRACER
             token = (
                 active_tr.begin_fixture_setup(fixturedef) if active_tr is not None else None
@@ -15138,6 +15150,7 @@ def main() -> int:
                 continue
 
             worker_received_unit = True
+            fixture_trace_plugin.check_package_scope = bool(msg.get("check_package_scope"))
             unit_id: str = msg["unit_id"]
             paths: list[str] = msg["paths"]
             markers: str | None = msg.get("markers")

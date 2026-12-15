@@ -329,6 +329,140 @@ fn compute_migrations_hash_covers_models_packages_sql_root_settings_and_pytest_t
 }
 
 #[tokio::test]
+async fn django_setup_and_user_model_in_package_conftest_keep_sqlite_workers_parallel() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let tests = repo.path().join("tests");
+    fs::create_dir(&tests).unwrap();
+    fs::write(tests.join("__init__.py"), "").unwrap();
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\nDJANGO_SETTINGS_MODULE = tests.settings\n",
+    )
+    .unwrap();
+    fs::write(
+        tests.join("settings.py"),
+        r#"SECRET_KEY = "test"
+INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.auth"]
+DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tests.join("conftest.py"),
+        r#"import django
+import pytest
+from django.contrib.auth import get_user_model
+
+django.setup()
+User = get_user_model()
+
+@pytest.fixture
+def user_model():
+    return User
+"#,
+    )
+    .unwrap();
+    // Reuse a unique username across files so a leaked transaction fails the next test.
+    for idx in 0..4 {
+        fs::write(
+            tests.join(format!("test_users_{idx}.py")),
+            r#"import pytest
+
+@pytest.mark.django_db
+def test_isolated_users(user_model):
+    assert not user_model.objects.exists()
+    user = user_model.objects.create(username="alice")
+    assert user_model.objects.get() == user
+"#,
+        )
+        .unwrap();
+    }
+
+    let config = RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.path().to_path_buf()),
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    };
+    let report = execute_cold_run(&config).await.unwrap();
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert_eq!(report.passed, 4, "{report:?}");
+    assert_eq!(report.workers_requested, 2, "{report:?}");
+    assert_eq!(report.worker_stats.len(), 2, "{report:?}");
+    assert_eq!(report.worker_restarts, 0, "{report:?}");
+    let schedule = report.schedule_diagnostics.as_ref().unwrap();
+    assert_eq!(schedule.package_grouped_files, 0, "{schedule:?}");
+    assert!(schedule.package_fixture_roots.is_empty(), "{schedule:?}");
+}
+
+#[tokio::test]
+async fn django_app_startup_cannot_duplicate_an_unexpected_package_fixture() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let tests = repo.path().join("tests");
+    fs::create_dir(&tests).unwrap();
+    fs::write(tests.join("__init__.py"), "").unwrap();
+    fs::write(tests.join("conftest.py"), "import django\ndjango.setup()\n").unwrap();
+    // Import the settings during setup, after pytest has started loading the
+    // conftest. Static discovery cannot see this runtime registration.
+    fs::write(
+        tests.join("settings.py"),
+        r#"import pytest, sys
+from pathlib import Path
+SECRET_KEY = "test"
+INSTALLED_APPS = []
+
+@pytest.fixture(scope="package", autouse=True)
+def shared():
+    Path(__file__).with_name("ran").touch()
+sys.modules["tests.conftest"].shared = shared
+"#,
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            tests.join(format!("test_{name}.py")),
+            "def test_ok(): pass\n",
+        )
+        .unwrap();
+    }
+    let config = RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python,
+        workers: Some(2),
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: [
+            ("DJANGO_SETTINGS_MODULE".into(), "tests.settings".into()),
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+        ]
+        .into(),
+        ..RunConfig::default()
+    };
+    let report = execute_cold_run(&config).await.unwrap();
+    assert_eq!(report.workers_requested, 2, "{report:?}");
+    assert_ne!(report.exit_code, 0, "{report:?}");
+    assert_eq!(report.errors, 2, "{report:?}");
+    assert!(
+        report.results.iter().all(|rec| rec
+            .longrepr
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Unexpected package fixture 'shared'"))),
+        "{report:?}"
+    );
+    assert!(!tests.join("ran").exists());
+}
+
+#[tokio::test]
 async fn multi_worker_cold_and_repeat_runs_clone_sqlite_templates_under_warnings_as_errors() {
     let Some(python) = django_python() else {
         return;

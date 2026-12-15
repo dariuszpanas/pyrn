@@ -8,11 +8,19 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Added
+
+- Show the worker budget, file count and scheduling limits in `--collect-only`
+  when PyRN selects one worker from a larger budget (#497).
+
 ### Fixed
 
+- Keep independent files parallel during common Django startup calls and
+  recognize literal registrations of the installed pytest-django plugin.
+  Check for unexpected package fixtures before setup (#497).
 - Preserve pytest-cov's `no_cover` marker and fixture when PyRN suppresses the
   installed plugin. Strict collection works and coverage excludes only the test
-  call, keeping fixture setup and teardown measured.
+  call, keeping fixture setup and teardown measured (#498).
 
 ## [0.7.0] - 2026-12-14
 

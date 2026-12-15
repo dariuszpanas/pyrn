@@ -145,6 +145,104 @@ def test_first():
 }
 
 #[test]
+fn literal_pytest_django_plugin_preserves_parallel_files_and_shared_overrides() {
+    use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let venv = tmp.path().join("venv");
+    let site = venv.join("Lib/site-packages");
+    let python = venv.join(if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    });
+    fs::create_dir_all(python.parent().unwrap()).unwrap();
+    fs::write(&python, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        venv.join("pyvenv.cfg"),
+        "version = 3.12.0\ninclude-system-site-packages = false\n",
+    )
+    .unwrap();
+    // Resolve pytest capabilities from source without invoking the synthetic interpreter.
+    fs::create_dir_all(site.join("_pytest/config")).unwrap();
+    fs::write(site.join("_pytest/config/__init__.py"), "").unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("tests/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        "import django\npytest_plugins = ['pytest_django.plugin']\ndjango.setup()\n",
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            root.join(format!("tests/test_{name}.py")),
+            "import pytest\n@pytest.mark.django_db\ndef test_query(db): pass\n",
+        )
+        .unwrap();
+    }
+    let cache = tmp.path().join("cache");
+    let check = |grouped: bool| {
+        for disabled in [false, true] {
+            for addopts in [None, Some("-p pytest_django.plugin")] {
+                let files = discover_test_files_with_cache_report(
+                    &root,
+                    &["tests".to_owned()],
+                    None,
+                    &PyrnConfig::default(),
+                    &DiscoveryOptions::default(),
+                    &ExplicitDiscoveryEnv {
+                        python_exe: python.to_str(),
+                        cache_dir: Some(&cache),
+                        disable_plugin_autoload: true,
+                        disable_plugin_cache: disabled,
+                        disable_shared_discovery_cache: disabled,
+                        addopts,
+                        ..ExplicitDiscoveryEnv::default()
+                    },
+                )
+                .unwrap()
+                .files;
+                assert_eq!(files.len(), 2);
+                let (_, _, sqlite) = AffinityWorkQueue::build(
+                    &files,
+                    &TimingHistory::default(),
+                    2,
+                    true,
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    sqlite,
+                    if grouped { 1 } else { 2 },
+                    "{addopts:?}, {files:?}"
+                );
+            }
+        }
+    };
+    check(true); // Missing plugin.
+    fs::create_dir_all(site.join("pytest_django")).unwrap();
+    fs::write(site.join("pytest_django/__init__.py"), "").unwrap();
+    fs::write(site.join("pytest_django/plugin.py"), "").unwrap();
+    check(false);
+    fs::write(
+        root.join("tests/conftest.py"),
+        "import pytest\n@pytest.fixture(scope='package')\ndef django_db_setup(): yield\n",
+    )
+    .unwrap();
+    check(true); // db depends on the overridden django_db_setup.
+    fs::write(root.join("tests/conftest.py"), "").unwrap();
+    fs::create_dir_all(root.join("pytest_django")).unwrap();
+    fs::write(root.join("pytest_django/__init__.py"), "").unwrap();
+    check(true); // A local package shadows the installed plugin.
+}
+
+#[test]
 fn aliased_register_fixture_pins_only_shared_or_uncertain_scopes() {
     use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
 

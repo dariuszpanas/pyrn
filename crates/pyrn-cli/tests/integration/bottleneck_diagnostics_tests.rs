@@ -355,6 +355,34 @@ fn cli_run_surfaces_serial_collapse_and_high_cas_taint_when_present() {
         "missing serial_unit_collapse in --json-out: {report_json}"
     );
 
+    // A user can inspect the scheduling decision before running a slow suite.
+    fs::write(
+        pkg_repo.path().join("tests/test_pkg_0.py"),
+        "def test_pkg_0(): raise AssertionError('collection must not execute me')\n",
+    )
+    .unwrap();
+    let collected = Command::new(bin)
+        .args(["--plain", "run", "--collect-only", "-w", "8", "--repo"])
+        .arg(pkg_repo.path())
+        .args(["--python", &python, "--cache-dir"])
+        .arg(pkg_cache.path())
+        .output()
+        .expect("inspect package scheduling during collection");
+    assert!(collected.status.success(), "{collected:?}");
+    let output = String::from_utf8_lossy(&collected.stdout);
+    for expected in [
+        "1 selected from a budget of 8",
+        "4 files, 1 unit",
+        "Package grouping",
+        "conftest.py",
+        "test_pkg_0.py::test_pkg_0",
+    ] {
+        assert!(
+            output.contains(expected),
+            "missing {expected:?} in {output}"
+        );
+    }
+
     // 3. --cache with 6/6 statically tainted tests emits high_cas_taint in --json.
     let taint_repo = tempfile::tempdir().expect("taint repo");
     let taint_cache = tempfile::tempdir().expect("taint cache");

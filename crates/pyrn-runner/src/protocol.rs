@@ -142,14 +142,15 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
-/// Cold Verify may request live input checks for a subset of the dispatched items.
-/// Keep this extension private to the supervisor, off the daemon and public command APIs.
+/// Supervisor-only checks for a dispatched unit. Cold Verify may also request live input checks.
 #[derive(Serialize)]
 pub(crate) struct CheckedRunUnit<'a> {
     #[serde(flatten)]
     pub command: &'a WorkerCommand,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub item_checks: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub check_package_scope: bool,
 }
 
 fn default_trace_granularity() -> String {
@@ -616,6 +617,7 @@ mod tests {
             serde_json::to_value(CheckedRunUnit {
                 command: &command,
                 item_checks,
+                check_package_scope: false,
             })
             .unwrap()
         };

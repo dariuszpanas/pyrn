@@ -1419,6 +1419,44 @@ impl RichOutput {
                 )),
             ),
         ];
+        if let Some(schedule) = &report.schedule_diagnostics
+            && schedule.worker_budget > 1
+            && report.workers_requested == 1
+            && schedule.scheduled_units > 0
+        {
+            let files = schedule.files_scheduled;
+            let units = schedule.scheduled_units;
+            rows.push((
+                "Workers",
+                Text::from(format!(
+                    "1 selected from a budget of {} ({} {}, {} {})",
+                    schedule.worker_budget,
+                    files,
+                    if files == 1 { "file" } else { "files" },
+                    units,
+                    if units == 1 { "unit" } else { "units" },
+                )),
+            ));
+            if schedule.package_grouped_files > 1 {
+                let roots = schedule.package_fixture_roots.join(", ");
+                rows.push((
+                    "Package grouping",
+                    Text::from(format!(
+                        "{} files may share package fixtures or setup hooks. Check conftest.py imports and calls for {}.",
+                        schedule.package_grouped_files,
+                        safe_nodeid(&roots)
+                    )),
+                ));
+            }
+            if schedule.serial_external_files > 0 {
+                rows.push((
+                    "Serial lane",
+                    Text::from(
+                        "Check [runner].serial_markers for tests requiring exclusive access.",
+                    ),
+                ));
+            }
+        }
         if is_empty_non_tia {
             rows.push((
                 "Warning",

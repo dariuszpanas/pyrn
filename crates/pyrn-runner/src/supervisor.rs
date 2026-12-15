@@ -4211,13 +4211,14 @@ async fn run_worker_loop(
             }
         };
         boot_guard.release();
-        let (unit, shard_positions) = match pop_decision {
+        let (unit, shard_positions, check_package_scope) = match pop_decision {
             PopDecision::Run(u) => {
                 let q = queue.lock().await;
                 let adopted = q.non_isolated_conftests_for_paths(&u.paths);
                 worker.loaded_subdir_conftests.extend(adopted);
                 let positions = q.shard_positions(&u);
-                (u, positions)
+                let check_package_scope = q.check_package_scope(&u);
+                (u, positions, check_package_scope)
             }
             PopDecision::RecycleWorker => {
                 let Some(fresh_w) = recycle_slot_worker(
@@ -4311,6 +4312,7 @@ async fn run_worker_loop(
         let wire = CheckedRunUnit {
             command: &cmd,
             item_checks: &checks,
+            check_package_scope,
         };
         if let Err(send_err) = worker.send_wire(&wire).await {
             queue.lock().await.push_front(unit);
