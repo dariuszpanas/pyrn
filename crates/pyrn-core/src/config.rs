@@ -144,6 +144,9 @@ pub struct PyrnConfig {
     /// Expose the worker slot as `PYTEST_XDIST_WORKER=gw<N>` without loading pytest-xdist.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub xdist_worker_id: bool,
+    /// Verify input receipts from isolated `pyrn.child` launches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_python_children: bool,
     /// Optional hard cap on worker count (`[runner].max_workers` or top-level `max_workers`).
     pub max_workers: Option<usize>,
     /// Estimated per-worker memory budget in MiB for container OOM protection (default 300 MiB).
@@ -207,6 +210,7 @@ impl Default for PyrnConfig {
             non_fixture_imports: Vec::new(),
             implicit_fixture_requests: false,
             xdist_worker_id: false,
+            follow_python_children: false,
             max_workers: None,
             worker_mem_mb: None,
             env_allowlist_prefixes: vec!["DJANGO_".to_string()],
@@ -282,6 +286,7 @@ struct PyrnRunnerSection {
     non_fixture_imports: Option<Vec<String>>,
     #[serde(default)]
     xdist_worker_id: Option<bool>,
+    follow_python_children: Option<bool>,
     #[serde(default)]
     norecursedirs: Option<Vec<String>>,
     #[serde(default)]
@@ -1006,6 +1011,9 @@ impl PyrnConfig {
             }
             if let Some(v) = runner.xdist_worker_id {
                 self.xdist_worker_id = v;
+            }
+            if let Some(v) = runner.follow_python_children {
+                self.follow_python_children = v;
             }
             if let Some(v) = runner.norecursedirs {
                 self.norecursedirs = v;

@@ -155,6 +155,17 @@ impl SharedFileTrace {
     }
 }
 
+/// A completed isolated Python child. Never stores argv, output or environment values.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PythonChildEvidence {
+    pub version: u8,
+    pub entry: String,
+    pub parent_sha256: String,
+    pub inputs: BTreeMap<String, String>,
+    pub manifest_sha256: String,
+}
+
 /// One test node's dynamically observed runtime dependencies and execution metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DynamicTestTrace {
@@ -204,6 +215,10 @@ pub struct DynamicTestTrace {
     /// Direct runpy target verified against the executed code and source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_run_module: Option<String>,
+    /// Retain the process audit taint alongside this evidence. A reader that
+    /// cannot verify the entire manifest must treat the launch as opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_python_child: Option<Box<PythonChildEvidence>>,
     /// Live assertion and fixture fingerprint. Only the current passing execution
     /// may supply it to CAS. Never export this value to a persisted or shared trace.
     #[serde(default, skip_serializing)]
@@ -234,6 +249,25 @@ pub struct DynamicTestTrace {
 }
 
 impl DynamicTestTrace {
+    /// This is only a candidate for graph validation. Never grants a cache hit.
+    #[must_use]
+    pub fn has_only_child_launch_taints(&self) -> bool {
+        self.verified_python_child.is_some()
+            && self
+                .taint_reasons
+                .iter()
+                .any(|t| t == "dynamic:subprocess.Popen")
+            && self.taint_reasons.iter().all(|t| {
+                matches!(
+                    t.as_str(),
+                    "dynamic:subprocess.Popen"
+                        | "dynamic:_winapi.CreateProcess"
+                        | "dynamic:_posixsubprocess.fork_exec"
+                        | "dynamic:os.posix_spawn"
+                )
+            })
+    }
+
     // Validate before compaction can fold distinct spellings into one listing. Keep
     // the receipt per test even when the listing itself moves to file_shared.
     fn validate_metadata_inventory_dirs(&mut self) {

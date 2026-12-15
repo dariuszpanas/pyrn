@@ -2224,7 +2224,9 @@ pub async fn execute_unified_run_with_env(
         for tr in &report.traces {
             let base = base_nodeid(&tr.nodeid);
             traced_bases.insert(base.clone());
-            if !tr.taint_reasons.is_empty() {
+            // A complete child receipt still carries its process audit event.
+            // The rebuilt graph must verify it before a seed can be eligible.
+            if !tr.taint_reasons.is_empty() && !tr.has_only_child_launch_taints() {
                 dynamic_taint_by_base.insert(base);
             }
         }
@@ -4145,6 +4147,7 @@ fn trace_graph_inputs_changed(
             || prev.metadata_inventory_dirs != tr.metadata_inventory_dirs
             || prev.finder_dirs != tr.finder_dirs
             || prev.verified_run_module != tr.verified_run_module
+            || prev.verified_python_child != tr.verified_python_child
             || prev.metadata_root_absent != tr.metadata_root_absent
             || prev.env_vars_read != tr.env_vars_read
             || prev.taint_reasons != tr.taint_reasons
@@ -5371,6 +5374,7 @@ fn merge_traces_union_non_destructive(
         prev.metadata_inventory_dirs.clear();
         prev.finder_dirs.clear();
         prev.verified_run_module = None;
+        prev.verified_python_child = None;
         if std::mem::take(&mut prev.metadata_root_absent) {
             prev.listed_dirs = sorted_vec_union(&prev.listed_dirs, &[".".to_owned()]);
         }
@@ -7181,6 +7185,7 @@ mod cas_config_tests {
             listed_dirs: vec!["data".to_owned()],
             finder_dirs: Vec::new(),
             verified_run_module: None,
+            verified_python_child: None,
             verified_item_inputs: None,
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,
@@ -7239,6 +7244,7 @@ mod cas_config_tests {
             listed_dirs: vec!["data".to_owned(), "data/sub".to_owned()],
             finder_dirs: vec!["data/sub".to_owned()],
             verified_run_module: None,
+            verified_python_child: None,
             verified_item_inputs: None,
             metadata_inventory_dirs: vec!["data".to_owned()],
             metadata_root_absent: false,

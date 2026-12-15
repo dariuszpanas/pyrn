@@ -15170,6 +15170,10 @@ impl ExtractCtx<'_> {
             }
             if m == "subprocess" || m.starts_with("subprocess.") {
                 self.uses_dynamic_file_exec = true;
+            } else if m == "pyrn.child" {
+                self.uses_dynamic_file_exec = true;
+                self.dynamic_import_reasons
+                    .insert("import:pyrn.child".to_owned());
             } else if m == "runpy" || m.starts_with("runpy.") {
                 self.uses_dynamic_file_exec = true;
                 self.dynamic_import_reasons

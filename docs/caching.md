@@ -391,7 +391,7 @@ and class/module attribute aliases; benign `os`/`requests`/`importlib.import_mod
 PEP 578 audit events while computed reflection and direct callable escapes remain tainted
 statically),
 static `network:*` calls (including DNS/resolver and protocol clients),
-configured `marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and all runtime
+configured `marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and unverified runtime
 `dynamic:*` taints (including PEP 578 `subprocess.Popen`, `os.system`, `os.exec`, `os.spawn`,
 `os.posix_spawn`, `os.fork`, `os.forkpty`, `os.kill`, `os.killpg`, `os.startfile`, `pty.spawn`,
 `_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`, `socket.connect`,
@@ -402,6 +402,12 @@ configured `marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and
 `fcntl.ioctl`, `ctypes.dlopen`/`dlsym`/`dlsym/handle`/`call_function` outside stdlib
 `ctypes/__init__.py` initialization, and `winreg.*` key/value events) always remain
 `tainted_always_run`.
+
+The [unreleased](changelog.md#unreleased) `[runner].follow_python_children`
+option allows one [isolated Python child](tia.md#isolated-python-children)
+to supply a complete input receipt. Only the matching launch events can be
+cleared. The command source and all its observed files participate in the
+cache key. A new launch is required if their contents change.
 
 With verified symbol tracing, a direct `inspect.signature(function, eval_str=True)` call can
 reuse a passing result when a reviewed CPython 3.12 implementation reads already resolved

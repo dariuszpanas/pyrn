@@ -40,6 +40,21 @@ from collections import namedtuple
 from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType, MemberDescriptorType, MethodType, ModuleType
 
+_FOLLOW_PYTHON_CHILDREN = os.environ.pop("PYRN_FOLLOW_PYTHON_CHILDREN", None) == "1"
+if _FOLLOW_PYTHON_CHILDREN:
+    import ast as _child_ast
+    import hashlib as _child_hashlib
+    import subprocess as _child_process
+
+    _CHILD_PYTHON = sys.executable
+    _CHILD_RUN = _child_process.run.__code__
+    _CHILD_INIT = _child_process.Popen.__init__.__code__
+    _CHILD_EXEC = _child_process.Popen._execute_child.__code__
+    _CHILD_RESULT = _child_process.CompletedProcess
+    _CHILD_COMMAND_LINE = _child_process.list2cmdline
+    _CHILD_SHA256 = _child_hashlib.sha256
+    _CHILD_FRAME = sys._getframe
+
 
 # CPython keeps this list in interpreter state. Reassigning the gc module's
 # attribute after bootstrap does not replace the list used for collection.
@@ -672,6 +687,123 @@ def _repo_caller_rel(
     return None
 
 
+_CHILD_LAUNCHER = "d1b0c43e06d4a92e52f2f9997d64b56bf47ed6a0991350ba2b434dedcf467f4d"
+_CHILD_EVENTS = frozenset((
+    "subprocess.Popen", "_winapi.CreateProcess", "_posixsubprocess.fork_exec", "os.posix_spawn",
+))
+
+
+def _literal_child_parent(tracer, cap, caller, mode, argv):
+    """Bind the observed invocation to one direct, literal test call."""
+    ast = _child_ast
+    parent = tracer.root / cap.file_path
+    if (Path.cwd() != tracer.root or parent.resolve(strict=True) != parent
+            or Path(caller.f_code.co_filename).resolve(strict=True) != parent
+            or parent.stat().st_size > 65536):
+        return None
+    source = parent.read_bytes()
+    body = ast.parse(source).body
+    if len(body) != 2 or not isinstance(body[0], ast.ImportFrom):
+        return None
+    imp, test = body
+    if (imp.module != "pyrn.child" or imp.level or len(imp.names) != 1
+            or imp.names[0].name != mode or imp.names[0].asname
+            or not isinstance(test, ast.FunctionDef) or test.decorator_list
+            or test.name != caller.f_code.co_name or cap.nodeid != cap.file_path + "::" + test.name
+            or test.args.args or test.args.posonlyargs or test.args.kwonlyargs
+            or test.args.vararg or test.args.kwarg or test.returns or len(test.body) < 2):
+        return None
+    assign, *checks = test.body
+    if (not isinstance(assign, ast.Assign) or len(assign.targets) != 1
+            or not isinstance(assign.targets[0], ast.Name)):
+        return None
+    call = assign.value
+    if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+            or call.func.id != mode or not call.args or len(call.args) > 17
+            or not all(isinstance(arg, ast.Constant) and type(arg.value) is str for arg in call.args)
+            or any(kw.arg != "check" or not isinstance(kw.value, ast.Constant)
+                   or type(kw.value.value) is not bool for kw in call.keywords)):
+        return None
+    entry, *args = [arg.value for arg in call.args]
+    if mode == "run_module":
+        entry = entry.replace(".", "/") + ".py"
+    if [entry, *args] != argv[9:]:
+        return None
+    for stmt in checks:
+        if not isinstance(stmt, ast.Assert) or stmt.msg is not None:
+            return None
+        for n in ast.walk(stmt.test):
+            if isinstance(n, ast.Name) and n.id != assign.targets[0].id:
+                return None
+            if isinstance(n, ast.Attribute) and n.attr not in ("stdout", "stderr", "returncode", "strip"):
+                return None
+            if isinstance(n, ast.Call) and (
+                not isinstance(n.func, ast.Attribute) or n.func.attr != "strip" or n.args or n.keywords
+            ):
+                return None
+            if not isinstance(n, (
+                ast.Compare, ast.Eq, ast.NotEq, ast.In, ast.NotIn, ast.Load, ast.Attribute,
+                ast.Name, ast.Constant, ast.Call,
+            )):
+                return None
+    return _CHILD_SHA256(source).hexdigest()
+
+
+class _ChildLaunch:
+    """Pair one audited Popen with the corresponding subprocess.run return."""
+
+    def __init__(self, tracer, cap, frame, args):
+        self.proof = None
+        self.native = None
+        run = frame.f_back.f_back
+        helper = run.f_back
+        if (frame.f_code is not _CHILD_EXEC or frame.f_back.f_code is not _CHILD_INIT
+                or run.f_code is not _CHILD_RUN or helper.f_globals.get("__name__") != "pyrn.child"
+                or helper.f_code.co_name != "run_script" or args[2] is not None or args[3] is not None):
+            raise ValueError()
+        argv = run.f_locals["popenargs"][0]
+        if (type(argv) is not list or not 10 <= len(argv) <= 26 or not all(type(a) is str for a in argv)
+                or argv[:7] != [_CHILD_PYTHON, "-I", "-S", "-B", "-X", "utf8", "-c"]
+                or len(argv[7]) > 16384 or _CHILD_SHA256(argv[7].encode()).hexdigest() != _CHILD_LAUNCHER
+                or len(argv[8]) != 24 or not argv[8].isascii() or not os.path.isabs(_CHILD_PYTHON)):
+            raise ValueError()
+        if os.name == "nt":
+            if args[0] is not None or args[1] != _CHILD_COMMAND_LINE(argv):
+                raise ValueError()
+        elif args[0] != _CHILD_PYTHON or type(args[1]) is not list or args[1] != argv:
+            raise ValueError()
+        mode = "run_script"
+        caller = helper.f_back
+        if caller.f_globals is helper.f_globals and caller.f_code.co_name == "run_module":
+            mode = "run_module"
+            caller = caller.f_back
+        self.parent_digest = _literal_child_parent(tracer, cap, caller, mode, argv)
+        if self.parent_digest is None:
+            raise ValueError()
+        self.entry = argv[9]
+        self.prefix = b"\x1epyrn:" + argv[8].encode("ascii") + b":"
+        self.launch_frame = id(frame)
+        self.run_frame = id(run)
+        tracer._arm_metadata_root_code(_CHILD_RUN, sys.monitoring.events.PY_RETURN)
+
+    def finish(self, cap, frame, result):
+        if (self.run_frame != id(frame) or type(result) is not _CHILD_RESULT
+                or result.returncode != 0 or type(result.stderr) is not bytes
+                or len(result.stderr) > 4096 or not result.stderr.startswith(self.prefix)
+                or (os.name == "nt" and self.native != "_winapi.CreateProcess")):
+            return
+        data = result.stderr[len(self.prefix):]
+        inputs = json.loads(data)
+        if (type(inputs) is not dict or not 1 <= len(inputs) <= 9 or self.entry not in inputs
+                or not all(type(digest) is str and len(digest) == 64 for digest in inputs.values())):
+            return
+        cap.read_assets.update(inputs)
+        self.proof = {
+            "version": 1, "entry": self.entry, "parent_sha256": self.parent_digest,
+            "inputs": inputs, "manifest_sha256": _CHILD_SHA256(data).hexdigest(),
+        }
+
+
 class _ActiveTestCapture:
     __slots__ = (
         "nodeid",
@@ -683,6 +815,7 @@ class _ActiveTestCapture:
         "listed_dirs",
         "module_finders",
         "run_module_source",
+        "child_launch",
         "metadata_inventory_dirs",
         "metadata_root_absent",
         "env_vars_read",
@@ -710,6 +843,7 @@ class _ActiveTestCapture:
         self.listed_dirs: set[str] = set()
         self.module_finders: set[str] = set()
         self.run_module_source: str | None = None
+        self.child_launch: _ChildLaunch | None = None
         self.metadata_inventory_dirs: set[str] = set()
         self.metadata_root_absent = False
         self.env_vars_read: set[str] = set()
@@ -1773,6 +1907,20 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         norm_event = "os.startfile" if event == "os.startfile/2" else event
         reason = f"dynamic:{norm_event}"
         if cap is not None:
+            if _FOLLOW_PYTHON_CHILDREN and event in _CHILD_EVENTS:
+                # Always retain the process taint, including in serialized traces.
+                # Only the graph can discharge it against a matching project tree.
+                child, cap.child_launch = cap.child_launch, None
+                with contextlib.suppress(Exception):
+                    frame = _CHILD_FRAME(1)
+                    if event == "subprocess.Popen":
+                        if (not cap.taint_reasons and tracer.capture_symbols and not _UNVERIFIED_AUDIT_CALLBACK
+                                and (tracer.granularity == "test" or not tracer.file_taint_accum)):
+                            cap.child_launch = _ChildLaunch(tracer, cap, frame, args)
+                    elif (child is not None and child.native is None and child.proof is None
+                          and child.launch_frame == id(frame) and frame.f_code is _CHILD_EXEC):
+                        child.native = event
+                        cap.child_launch = child
             tracer._add_cap_taint(cap, reason)
         elif col_cap is not None:
             caller_rel = _repo_caller_rel(
@@ -7328,6 +7476,12 @@ class _WorkerTracer:
             self._add_cap_taint(call.cap, f"dynamic:reflect_line:{call.sym_key}")
 
     def _on_py_return(self, code: CodeType, offset: int, value: Any) -> None:
+        if _FOLLOW_PYTHON_CHILDREN and code is _CHILD_RUN:
+            cap = self.active
+            if cap is not None and cap.child_launch is not None and _ACTIVE_TRACER is self:
+                with contextlib.suppress(Exception):
+                    cap.child_launch.finish(cap, _CHILD_FRAME(1), value)
+            return
         call = self._pending_module
         if call is not None and code is call.code:
             if _ACTIVE_TRACER is self and offset == 100:
@@ -7703,6 +7857,11 @@ class _WorkerTracer:
         if cap is None:
             self._active_item = None
             return None
+        # An inherited launch and this one may have the same set-valued
+        # process taint. Check inherited observations separately before union.
+        own_taints = None
+        if cap.child_launch is not None:
+            own_taints, cap.taint_reasons = cap.taint_reasons, set()
         self._merge_cached_fixtures(cap)
         self._active_item = None
         verified_fields = [
@@ -7720,6 +7879,10 @@ class _WorkerTracer:
                 - cap.executed_py_files - cap.read_assets
             )
         self._merge_collection_capture(cap)
+        if own_taints is not None:
+            if cap.taint_reasons:
+                cap.child_launch = None
+            cap.taint_reasons.update(own_taints)
         duration_ms = (time.perf_counter_ns() - cap.start_ns) / 1_000_000.0
         exec_py = (
             sorted(self.file_py_accum | cap.executed_py_files)
@@ -7796,6 +7959,9 @@ class _WorkerTracer:
         finders = retained.finder_dirs | cap.module_finders if cap.module_finders else retained.finder_dirs
         if cap.run_module_source is not None and not taint_reasons:
             rec["verified_run_module"] = cap.run_module_source
+        if (cap.child_launch is not None and cap.child_launch.proof is not None and outcome == "passed"
+                and not _UNVERIFIED_AUDIT_CALLBACK):
+            rec["verified_python_child"] = cap.child_launch.proof
         if cap.listed_dirs or cap.metadata_inventory_dirs or finders:
             rec["listed_dirs"] = sorted(cap.listed_dirs | cap.metadata_inventory_dirs | finders)
             if finders:

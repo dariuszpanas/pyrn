@@ -28,6 +28,7 @@ use crate::tree::{
 
 mod fixture_scope;
 mod passive_provider;
+mod python_children;
 mod removed_consumers;
 
 /// Safety classification for content-addressed caching.
@@ -2061,6 +2062,7 @@ impl DependencyGraph {
         // `GraphConfig::from_project(...)` with `-c custom.ini`, `-o`, or authoritative `base_tree`).
         let tree_dsm = if !config.project_resolved {
             let detected_proj = PyrnConfig::from_tree(tree);
+            config.project.follow_python_children |= detected_proj.follow_python_children;
             if config.project.source_roots.is_empty() {
                 config.project.source_roots = detected_proj.source_roots;
             }
@@ -4012,11 +4014,29 @@ impl DependencyGraph {
             );
         }
 
+        // Verified children load exact source bytes as data. All other launches
+        // keep the broad execution mask and the original process taint.
+        let verified_children = python_children::verified_files(
+            tree,
+            &mut py_files,
+            dynamic,
+            &config.project,
+            &module_to_path,
+        );
         // 7. Merge dynamic traces (if provided) into forward edges & dir watchers
         let mut has_dynamic_traces = false;
         let mut file_durations_ms = BTreeMap::new();
         let mut dynamic_file_refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut subprocess_test_files = BTreeSet::new();
+        let mut subprocess_test_files: BTreeSet<_> = tests_by_file
+            .keys()
+            .filter(|path| {
+                py_files
+                    .get(*path)
+                    .is_some_and(python_children::uses_launcher)
+                    && !verified_children.contains(*path)
+            })
+            .cloned()
+            .collect();
         let mut initializer_preamble_traces = BTreeMap::new();
         if let Some(dyn_idx) = dynamic
             && !dyn_idx.is_empty()
@@ -4032,6 +4052,7 @@ impl DependencyGraph {
                 .map(|(test_file, agg)| {
                     if agg.taint_reasons.contains("dynamic:subprocess.Popen")
                         && tests_by_file.contains_key(test_file)
+                        && !verified_children.contains(test_file)
                     {
                         subprocess_test_files.insert(test_file.clone());
                     }
@@ -4562,6 +4583,17 @@ impl DependencyGraph {
                             .or_else(|| dyn_idx.by_test_file.get(&t.file_path))
                     });
                     let Some(d) = dyn_entry else {
+                        if py_files
+                            .get(&t.file_path)
+                            .is_some_and(python_children::uses_launcher)
+                        {
+                            return (
+                                CacheSafety::TaintedAlwaysRun {
+                                    reasons: vec!["dynamic:unverified_python_child".to_owned()],
+                                },
+                                trace_flags,
+                            );
+                        }
                         if !t.taint_reasons.is_empty() {
                             return (
                                 CacheSafety::TaintedAlwaysRun {
@@ -4630,8 +4662,11 @@ impl DependencyGraph {
                         })
                         .cloned()
                         .collect();
-                    for r in &d.taint_reasons {
-                        taint_reasons.insert(r.clone());
+                    if !verified_children.contains(&t.file_path) {
+                        taint_reasons.extend(d.taint_reasons.iter().cloned());
+                        if self_py.is_some_and(python_children::uses_launcher) {
+                            taint_reasons.insert("dynamic:unverified_python_child".to_owned());
+                        }
                     }
                     // A warm importer may not list anything. Require an observed
                     // target even in that case and for every parameter variant.

@@ -797,6 +797,7 @@ pub struct WorkerSpawnSpec {
     pub env_addopts_forwarded: bool,
     /// Export a slot-specific xdist worker name for suites that isolate resources by it.
     pub xdist_worker_id: bool,
+    pub follow_python_children: bool,
     /// True when the worker should install PEP 578 audit + `os.environ` capture during pytest
     /// config/conftest boot (required for `--cache`, `--trace`, and warm `--daemon` workers;
     /// disabled on non-tracing one-shot cold runs to eliminate per-import boot hook overhead).
@@ -900,6 +901,10 @@ fn build_worker_command(
     // Install only the requested ID after the sandbox strips inherited xdist state.
     if spec.xdist_worker_id {
         cmd.env("PYTEST_XDIST_WORKER", format!("gw{slot_index}"));
+    }
+    cmd.env_remove("PYRN_FOLLOW_PYTHON_CHILDREN");
+    if spec.follow_python_children {
+        cmd.env("PYRN_FOLLOW_PYTHON_CHILDREN", "1");
     }
     let effective_addopts = match env_override_lookup(&spec.env_overrides, "PYTEST_ADDOPTS") {
         Some(v) if v == ENV_REMOVE_SENTINEL => None,
@@ -2147,6 +2152,7 @@ async fn execute_cold_run_inner(
         },
         env_addopts_forwarded: true,
         xdist_worker_id: pyrn_cfg.xdist_worker_id,
+        follow_python_children: pyrn_cfg.follow_python_children,
         capture_boot_trace: cfg.trace,
         metadata_root_watch: cfg.metadata_root_watch,
         reflect_symbol_lines: cfg.reflect_symbol_lines.clone(),
@@ -6033,6 +6039,7 @@ mod tests {
             extra_pytest_args: Vec::new(),
             env_addopts_forwarded: false,
             xdist_worker_id: false,
+            follow_python_children: false,
             capture_boot_trace: false,
             metadata_root_watch: false,
             reflect_symbol_lines: None,
@@ -6223,6 +6230,7 @@ mod tests {
                 extra_pytest_args: Vec::new(),
                 env_addopts_forwarded: false,
                 xdist_worker_id: false,
+                follow_python_children: false,
                 capture_boot_trace: false,
                 metadata_root_watch: false,
                 reflect_symbol_lines: None,

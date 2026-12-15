@@ -312,7 +312,7 @@ The embedded worker (`pyrn_worker.py`) and standalone pytest plugin
      and indexed file contents still affect test selection and cache keys.
    - Records `dynamic:subprocess.Popen` when a test or its collection code launches a child.
      Since 0.6.0, the tracer omits command arguments, including inline scripts. Files opened by the
-     traced Python process still appear in `read_assets`. Child reads are unknown, so
+     traced Python process still appear in `read_assets`. By default child reads are unknown, so
      the test stays out of the result cache and TIA selects its file for any change
      that survives `tia_exclude`. Earlier trace snapshots can contain command arguments.
      Use a fresh cache and omit `--trace-in` when regenerating those snapshots.
@@ -320,6 +320,84 @@ The embedded worker (`pyrn_worker.py`) and standalone pytest plugin
 - **In-place `os.environ` / `os.environb` read proxy (`DynamicTraceFile` schema v2)**:
    - Wraps `type(os.environ).__getitem__`, `__iter__`, and `copy` in place without replacing `os.environ` or `os.environb`, preserving `id(os.environ)`, `isinstance`, `monkeypatch.setenv`, and `mock.patch.dict`.
    - Captures `os.environ[k]`, `os.environ.get(k)`, `os.getenv(k)`, `k in os.environ`, and POSIX `os.environb` / `os.getenvb` as a sorted set of variable **names** only (`env_vars_read: ["FOO", "BAR"]`, including missing `KeyError` lookups, canonicalizing Windows keys and `env_allowlist_prefixes` case-insensitively, factoring per-file shared reads into `DynamicTraceFile::file_shared`, and **never** writing raw environment secret values to `--trace-out` or `dynamic_traces.json`; current `SET:<val>` vs `UNSET` state is hashed in memory during cache-key construction). Emits fail-closed `dynamic:environ_iter` / `dynamic:environ_bytes` taints on bulk iteration/copy or non-UTF-8 byte keys while ignoring ephemeral worker sandbox variables (`TMP`, `TEMP`, `TMPDIR`, `PYTEST_CURRENT_TEST`, `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, `COVERAGE_*`, `COV_CORE_*`).
+
+### Isolated Python children
+
+[Unreleased](changelog.md#unreleased). A test that runs a small Python command can
+reuse a passing result when PyRN can verify everything the child read. Install
+the PyRN wheel alongside pytest in a clean CPython 3.12+ environment. Enable
+the option in `.pyrn.toml` and run from the project root.
+
+```toml
+[runner]
+follow_python_children = true
+```
+
+For example, put `Ada` in `name.txt` and save this command as `greet.py`.
+
+```python
+from pathlib import Path
+import sys
+
+print(Path(sys.argv[1]).read_text(encoding="utf-8").strip())
+```
+
+Save the test in its own `test_greet.py`.
+
+```python
+from pyrn.child import run_module
+
+def test_greet():
+    result = run_module("greet", "name.txt")
+    assert result.stdout.strip() == "Ada"
+```
+
+```sh
+python -m pytest -q
+pyrn run --cache --trace-granularity symbol --trace-out ../trace.json
+pyrn plan --trace-in ../trace.json --changed name.txt
+pyrn run --cache
+```
+
+Both runners execute the same child. A change to the command or its input selects
+the test. An edit covered only by a different test can skip it. The usual
+[unknown-path policy](#unknown-path-policy-and-deletions) still applies.
+
+- `run_module("tools.greet", "name.txt")` executes exactly `tools/greet.py`.
+  `run_script("tools/greet.py", "name.txt")` takes the path directly. Each
+  returns a `subprocess.CompletedProcess` with captured UTF-8 text and raises
+  `CalledProcessError` on failure unless you set `check=False`.
+- The interpreter starts in isolated mode with site processing disabled.
+  The launcher compiles the named source directly, bypassing package initializers,
+  import search and cached bytecode for that file. The project and installed
+  packages are unavailable for imports. Use a normal subprocess when the test
+  needs normal Python package startup.
+- For verification, use a single plain test with a direct import, one assignment
+  calling the launcher with at most 16 literal string arguments after the entry
+  point, then simple assertions on `stdout`, `stderr` or `returncode`. Both test
+  and command must fit in 64 KiB each. Supported commands use straight-line
+  assignments, `sys.argv` indexing, `Path(...).read_text()` or `open(...).read()`,
+  simple string operations, JSON conversion and printing. A parameterless
+  `main()` and an `if __name__ == "__main__"` guard are supported.
+- The launcher records up to eight distinct data files of at most 1 MiB each.
+  Use regular project files with relative ASCII paths of up to 240 characters,
+  using letters, digits, underscores, hyphens, periods and forward slashes.
+  Symlinks, directory enumeration, environment reads, external data and
+  grandchildren prevent reuse.
+
+The embedded worker pairs a PEP 578 process event with the successful
+`subprocess.run` return observed through PEP 669. The child installs its own
+audit hook before executing the command. Traces retain the process event,
+the actual input paths in `read_assets` and SHA-256 digests in
+`verified_python_child`. The receipt omits arguments, environment values
+and captured output. Treat file names and digests as potentially sensitive.
+
+PyRN checks the complete receipt against the current tree when planning and
+when reading or seeding the cache. Missing or stale evidence, failed launches,
+partial startup, other process events, and unsupported code keep the conservative
+rerun. An executable `.pth` overlay in a temporary environment can also prevent
+verification. Ordinary subprocesses and traces from the standalone pytest
+plugin retain their existing behavior.
 
 ### Sharing traces
 

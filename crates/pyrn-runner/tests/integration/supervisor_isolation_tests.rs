@@ -832,6 +832,7 @@ async fn graceful_shutdown_collects_worker_error_and_nonzero_exit() {
         extra_pytest_args: Vec::new(),
         env_addopts_forwarded: false,
         xdist_worker_id: false,
+        follow_python_children: false,
         capture_boot_trace: false,
         metadata_root_watch: false,
         reflect_symbol_lines: None,

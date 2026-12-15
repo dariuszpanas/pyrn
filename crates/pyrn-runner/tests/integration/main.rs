@@ -18,6 +18,7 @@ mod integration_runner;
 mod package_fixture_tests;
 mod posix_isolation_permissions_tests;
 mod pytest_addopts_cache_tests;
+mod python_child_tests;
 mod round2_runtime_tests;
 mod round2_scheduler_tests;
 mod round2_worker_tests;
