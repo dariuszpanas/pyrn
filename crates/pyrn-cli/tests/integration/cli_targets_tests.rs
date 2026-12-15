@@ -41,6 +41,74 @@ fn find_test_python() -> Option<String> {
 }
 
 #[test]
+fn cli_module_path_helper_keeps_external_plugin_reads() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("repo");
+    fs::create_dir_all(root.join("resources")).unwrap();
+    fs::write(
+        root.join("test_assets.py"),
+        "from pathlib import Path\ndef assets(): return Path('resources')\ndef test_title():\n    assert (assets() / 'title.txt').read_text()\n",
+    )
+    .unwrap();
+    fs::write(root.join("resources/title.txt"), "Title").unwrap();
+    fs::write(root.join("resources/extra.txt"), "updated").unwrap();
+    fs::write(
+        work.path().join("asset_plugin.py"),
+        "def pytest_runtest_setup(item):\n    assert (item.module.assets() / 'extra.txt').read_text() == 'original', 'unexpected plugin input'\n",
+    )
+    .unwrap();
+    let command = |disable_autoload: bool, plugin: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyrn"));
+        cmd.current_dir(&root)
+            .env("PYTHONPATH", work.path())
+            .env_remove("PYTEST_PLUGINS")
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("PYTEST_DISABLE_PLUGIN_AUTOLOAD");
+        if disable_autoload {
+            cmd.env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1");
+        }
+        if plugin {
+            cmd.env("PYTEST_PLUGINS", "asset_plugin");
+        }
+        cmd
+    };
+    for (disabled, plugin, expected) in [(true, false, 0), (true, true, 1), (false, false, 1)] {
+        let result = command(disabled, plugin)
+            .args(["plan", "--json", "--changed", "resources/extra.txt"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let plan: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(plan["selected_nodeids_count"], expected, "{plan}");
+    }
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let result = command(true, true)
+        .args([
+            "--plain",
+            "run",
+            "--python",
+            &python,
+            "--changed",
+            "resources/extra.txt",
+            "-w",
+            "1",
+            "--cache-dir",
+        ])
+        .arg(work.path().join("cache"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("unexpected plugin input") || stderr.contains("unexpected plugin input"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+#[test]
 fn cli_plan_exposes_only_proven_fixture_consumers_when_plugins_are_disabled() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

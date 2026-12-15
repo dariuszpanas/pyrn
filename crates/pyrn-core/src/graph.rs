@@ -1408,6 +1408,9 @@ fn narrow_module_path_reads(
         }
     }
     if candidates.is_empty()
+        // External pytest hooks can call helpers through item.module without
+        // importing the collected module or leaving an in-tree reference.
+        || project.implicit_fixture_requests
         || !project.package_dir_aliases.is_empty()
         || paths.iter().any(|p| {
             p.ends_with(".pyw")
@@ -2212,8 +2215,6 @@ impl DependencyGraph {
             }
         }
 
-        narrow_module_path_reads(&mut py_files, all_paths, &config.project, dynamic);
-
         // An ini-level usefixtures applies without a test parameter. Keep
         // fixture-local imports shared until these requests can be resolved.
         if let Some(path) = config.project.pytest_config_source.as_deref() {
@@ -2227,6 +2228,7 @@ impl DependencyGraph {
                 config.project.implicit_fixture_requests = true;
             }
         }
+        narrow_module_path_reads(&mut py_files, all_paths, &config.project, dynamic);
 
         // 2. Discover Python source roots (`src/` layout via pyproject.toml + auto-detect)
         let source_roots = detect_source_roots(&config.project, &py_files);

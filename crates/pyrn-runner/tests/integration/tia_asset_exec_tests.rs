@@ -77,7 +77,14 @@ async fn removed_consumers_skip_only_a_proven_git_deletion_in_verify() {
         base_ref: Some("HEAD".to_owned()),
         ..UnifiedRunOptions::default()
     };
-    let isolated = execute_unified_run(&options).await.unwrap();
+    let mut env = std::collections::BTreeMap::from([
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+        ("PYTEST_PLUGINS".to_owned(), String::new()),
+        ("PYTEST_ADDOPTS".to_owned(), String::new()),
+    ]);
+    let isolated = pyrn_runner::execute_unified_run_with_env(&options, Some(&env))
+        .await
+        .unwrap();
     let impact = isolated.impact.unwrap();
     assert_eq!(
         impact.effective_tier,
@@ -87,6 +94,16 @@ async fn removed_consumers_skip_only_a_proven_git_deletion_in_verify() {
     assert_eq!(impact.impacted_test_files, 0);
     assert_eq!(isolated.report.total_collected, 0);
     assert!(isolated.report.worker_stats.is_empty());
+
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), String::new());
+    let unverified = pyrn_runner::execute_unified_run_with_env(&options, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(
+        unverified.impact.unwrap().effective_tier,
+        ConfidenceTier::FullVerified
+    );
+    assert_eq!(unverified.report.passed, 1);
 
     options.base_ref = None;
     options.changed_files = vec!["retired.py".into(), "test_old.py".into()];

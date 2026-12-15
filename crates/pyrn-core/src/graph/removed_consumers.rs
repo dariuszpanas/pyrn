@@ -54,7 +54,10 @@ impl DependencyGraph {
     }
 
     fn isolated_deletions(&self, tree: &dyn TreeSource, removed: &BTreeSet<&str>) -> bool {
-        if self.is_django_project
+        // An external collection hook can import a removed helper on behalf
+        // of surviving tests without any in-tree import edge.
+        if self.config.project.implicit_fixture_requests
+            || self.is_django_project
             || !self.subprocess_test_files.is_empty()
             || self.py_files.iter().any(|(path, file)| {
                 has_unresolved_lookups_or_registration(file)

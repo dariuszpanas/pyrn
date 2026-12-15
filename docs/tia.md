@@ -257,8 +257,10 @@ def test_icon():
 ```
 
 This narrower rule requires plain tests without arguments and only fixed reads.
-Imports of the test module, dynamic execution, hooks, or other possible callers
-can keep the directory dependency. For a helper shared across modules, put the
+The CLI also needs `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` and no extra plugins.
+External hooks can call the helper through `item.module`. PyRN keeps the directory
+dependency when plugins, imports of the test module, dynamic execution or other
+possible callers prevent it from proving isolation. For a helper shared across modules, put the
 complete read inside it, for example `return (Path("docs") / "guide.md").read_text()`.
 
 ## Dynamic tracing (PEP 669 + PEP 578 + `os.environ` proxy)
@@ -348,8 +350,10 @@ Exception for linter-only edits: when a modification to `pyproject.toml` touches
     `pyrn plan --base HEAD` or `pyrn run --base HEAD`, PyRN checks the earlier
     import graph and the remaining files. This requires an isolated deletion of
     regular Python files, including their tests, with no unaccounted collection
-    effects. Mixed edits, dynamic lookups or incomplete history retain the
-    conservative fallback. Listing removed paths with `--changed` alone gives
+    effects. The CLI requires `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` and no extra
+    plugins, since external hooks can import removed helpers. Mixed edits,
+    dynamic lookups or incomplete history retain the conservative fallback.
+    Listing removed paths with `--changed` alone gives
     PyRN no evidence about their former consumers.
 
 If a semantically changed file reaches zero tests through dependency edges, directory watchers, or migration rules:

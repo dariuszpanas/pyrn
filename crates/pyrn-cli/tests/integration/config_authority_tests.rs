@@ -78,6 +78,9 @@ fn removed_consumers_plan_needs_an_exact_git_base() {
     let plan = |args: &[&str]| {
         let out = Command::new(pyrn_bin())
             .current_dir(root)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .env_remove("PYTEST_PLUGINS")
+            .env_remove("PYTEST_ADDOPTS")
             .args(["plan", "--json"])
             .args(args)
             .output()

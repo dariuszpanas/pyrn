@@ -2777,6 +2777,7 @@ def test_docs():
             "from tests.test_assets import docs_dir as root\n",
         ),
         ("helper.py", "from tests import test_assets\n"),
+        ("pytest.ini", "[pytest]\naddopts = -p outside_hook\n"),
         (
             "helper.py",
             "import tests\nfiles = tests.test_assets.docs_dir().iterdir()\n",

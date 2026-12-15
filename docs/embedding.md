@@ -39,8 +39,8 @@ the new fields. Existing Rust struct literals need updating.
 - `PyrnConfig.xdist_worker_id` and `WorkerSpawnSpec.xdist_worker_id` default to
   off in the CLI. Enable both when building custom workers that rely on xdist names.
 - Set `PyrnConfig.implicit_fixture_requests` when plugins or options can add
-  fixture requests outside the indexed Python files. Pure in-memory plans have
-  no installed plugin inventory.
+  fixture requests, call test helpers or import modules outside the indexed
+  Python files. Pure in-memory plans have no installed plugin inventory.
 - Leave `ChangedFileSpec.same_fixture_exports` false for caller-supplied changes.
   `diff_trees_with_symbols` compares both revisions for you. Serializing a
   change list drops this evidence, so replay may select more tests.
