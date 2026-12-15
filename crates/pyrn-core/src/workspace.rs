@@ -345,9 +345,20 @@ impl Workspace {
     /// unresolved reader invalidates the isolation proof for its consumers.
     pub(crate) fn index_consumers(&mut self, graph: &DependencyGraph) {
         let mut pending = vec![PROJECT.to_owned(), LOCK.to_owned()];
+        if let Some(readers) = graph.dir_watchers.get(".") {
+            pending.extend(readers.iter().cloned());
+        }
         for (path, parsed) in &graph.py_files {
             let owner = self.owner(path);
             let foreign = |target: &str| !target.is_empty() && target != owner;
+            let foreign_module = |module: &String| {
+                module
+                    .split('.')
+                    .next()
+                    .and_then(normalized)
+                    .and_then(|name| self.package_owners.get(&name))
+                    .is_some_and(|o| foreign(o))
+            };
             if parsed.parse_fallback
                 || parsed.uses_dynamic_file_exec
                 || parsed.uses_unresolvable_dynamic_import
@@ -359,14 +370,13 @@ impl Workspace {
                         Some(module) => std::slice::from_ref(module),
                         None => i.names.as_slice(),
                     };
-                    modules.iter().any(|m| {
-                        m.split('.')
-                            .next()
-                            .and_then(normalized)
-                            .and_then(|name| self.package_owners.get(&name))
-                            .is_some_and(|o| foreign(o))
-                    })
+                    modules.iter().any(foreign_module)
                 })
+                || parsed
+                    .explicit_module_refs
+                    .iter()
+                    .any(|(m, _)| foreign_module(m))
+                || parsed.pkgutil_package_refs.iter().any(foreign_module)
                 || graph
                     .forward_deps
                     .get(path)

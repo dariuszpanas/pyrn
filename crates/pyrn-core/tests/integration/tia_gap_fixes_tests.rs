@@ -829,6 +829,24 @@ fn removed_consumers_require_a_complete_isolated_base_closure() {
         &PlanOptions::default(),
     );
     assert_eq!(observed.impact.effective_tier, ConfidenceTier::FullVerified);
+    // An old root listing survives even when the directory no longer has an
+    // edge to the removed file in the candidate graph.
+    let scan = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        tests: vec![DynamicTestTrace {
+            nodeid: "tests/test_keep.py::test_keep".to_owned(),
+            file_path: "tests/test_keep.py".to_owned(),
+            listed_dirs: vec![".".to_owned()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let listed = plan_python_tests(
+        Some(&base),
+        &candidate,
+        Some(&scan),
+        &PlanOptions::default(),
+    );
+    assert_eq!(listed.impact.effective_tier, ConfidenceTier::FullVerified);
     let mut mixed = candidate.clone();
     mixed.insert("new.py", b"x = 1\n".to_vec());
     full(&base, &mixed);
@@ -851,6 +869,83 @@ fn removed_consumers_require_a_complete_isolated_base_closure() {
             .impact
             .effective_tier,
         ConfidenceTier::FullVerified
+    );
+}
+
+#[test]
+fn removed_consumers_preserve_surviving_module_probes_and_directory_scans() {
+    let mut current = InMemoryTree::default();
+    current.insert("active.py", b"def active(): return 2\n".to_vec());
+    current.insert(
+        "test_active.py",
+        b"from active import active\ndef test_active(): assert active()\n".to_vec(),
+    );
+    let before = |tree: &InMemoryTree| {
+        let mut old = tree.clone();
+        old.insert("active.py", b"def active(): return 1\n".to_vec());
+        old.insert("retired.py", b"def value(): return 1\n".to_vec());
+        old.insert(
+            "tests/test_old.py",
+            b"from retired import value\ndef test_old(): assert value()\n".to_vec(),
+        );
+        old
+    };
+    let plan = |base: &InMemoryTree, candidate: &InMemoryTree| {
+        plan_python_tests(Some(base), candidate, None, &PlanOptions::default())
+    };
+    for source in [
+        "from importlib.util import find_spec\ndef test_live(): assert find_spec('retired')\n",
+        "from importlib.util import find_spec as probe\ndef test_live(): assert probe(name='retired')\n",
+        "import pytest\ndef test_live(): pytest.importorskip('retired')\n",
+        "import pkgutil\ndef test_live(): assert pkgutil.get_loader('retired')\n",
+        "import importlib.util\ndef test_live():\n    name = 'retired'\n    assert importlib.util.find_spec(name)\n",
+        "import os\ndef test_live(): assert len([n for n in os.listdir() if n.endswith('.py')]) == 4\n",
+        "from pathlib import Path\ndef test_live(): assert len(list(Path().glob('*.py'))) == 4\n",
+        "from pathlib import Path\ndef test_live(): assert len(list(Path('tests').glob('*.py'))) == 1\n",
+    ] {
+        current.insert("test_live.py", source.as_bytes().to_vec());
+        let old = before(&current);
+        let result = plan(&old, &current);
+        assert_eq!(
+            result.impact.effective_tier,
+            ConfidenceTier::FullVerified,
+            "{source}"
+        );
+        assert_eq!(
+            result.selected_files,
+            ["test_active.py", "test_live.py"],
+            "{source}"
+        );
+        if source.contains("find_spec(name)") {
+            assert!(
+                result
+                    .cache_keys
+                    .iter()
+                    .any(|key| { key.file_path == "test_live.py" && key.safety.is_tainted() })
+            );
+        } else if source.contains("'retired'") {
+            let key = |tree: &InMemoryTree| {
+                DependencyGraph::build(tree, None, GraphConfig::default())
+                    .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+                    .into_iter()
+                    .find(|k| k.file_path == "test_live.py")
+                    .unwrap()
+                    .cache_key
+            };
+            assert_ne!(key(&old), key(&current), "{source}");
+        }
+    }
+    current.insert(
+        "test_live.py",
+        b"from importlib.util import find_spec\nfrom pathlib import Path\ndef test_live(): return find_spec('unrelated'), list(Path('docs').iterdir())\n".to_vec(),
+    );
+    current.insert("docs/guide.md", b"hello".to_vec());
+    let result = plan(&before(&current), &current);
+    assert_eq!(
+        result.selected_files,
+        ["test_active.py"],
+        "{:?}",
+        result.impact
     );
 }
 

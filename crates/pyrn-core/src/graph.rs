@@ -757,6 +757,7 @@ pub(crate) struct NodeMeta {
     pub is_py: bool,
     pub is_hub: bool,
     pub is_pkg_init: bool,
+    pub has_lookup_probe: bool,
     pub parse_fallback: bool,
     pub uses_source_introspection: bool,
     pub uses_unresolved_namespace: bool,
@@ -2833,7 +2834,11 @@ impl DependencyGraph {
                     }
                     cur_dir = parent_dir(&cur_dir);
                 }
-                if all_dirs.contains(&norm) && !is_broad_code_root(&norm) {
+                // A direct scan still watches its directory after deletion of
+                // the last entry. Ordinary source-root literals remain exempt.
+                if parsed.scanned_code_roots.contains(&norm)
+                    || (all_dirs.contains(&norm) && !is_broad_code_root(&norm))
+                {
                     dir_watchers
                         .entry(norm.clone())
                         .or_default()
@@ -4324,6 +4329,7 @@ impl DependencyGraph {
                 is_py: py.is_some(),
                 is_hub,
                 is_pkg_init: name == "__init__.py" || name.ends_with("/__init__.py"),
+                has_lookup_probe: py.is_some_and(|p| p.has_lookup_probe),
                 parse_fallback: py.is_some_and(|p| p.parse_fallback),
                 uses_source_introspection: py.is_some_and(|p| p.uses_source_introspection),
                 uses_unresolved_namespace: py.is_some_and(|p| p.uses_unresolved_namespace),
@@ -10663,8 +10669,11 @@ impl DependencyGraph {
 
         // 2. Directory watchers watching any ancestor directory of `deleted`.
         let mut watch_dirs = ancestor_dirs(deleted);
-        if is_root_metadata_candidate_path(deleted) {
+        let metadata_path = is_root_metadata_candidate_path(deleted);
+        if !deleted.contains('/') || metadata_path {
             watch_dirs.push(".".to_owned());
+        }
+        if metadata_path {
             refs.extend(self.metadata_root_files.keys().cloned());
         }
         for dir in watch_dirs {
@@ -12864,7 +12873,7 @@ pub(crate) fn is_conftest_path(rel: &str) -> bool {
     rel == "conftest.py" || rel.ends_with("/conftest.py")
 }
 
-fn is_broad_code_root(dir: &str) -> bool {
+pub(crate) fn is_broad_code_root(dir: &str) -> bool {
     if matches!(
         dir,
         "src" | "tests" | "tests/unit" | "tests/integration" | "scripts"

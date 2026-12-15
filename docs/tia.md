@@ -458,6 +458,10 @@ manifest reads or unresolved file access. A selected file reports
 Installing a member by its bare name from a default development group does
 not make the member's private dependency tree global when the manifest and
 lock both confirm the [workspace source](configuration.md#isolated-uv-workspaces).
+Tests can still observe a shared input without importing a package. For example,
+a test that reads lockfiles through `Path.cwd().glob("*.lock")` must run even
+when the changed dependency belongs to another member.
+
 Shared dependencies, root project dependencies, changes to default or unassigned groups,
 pytest and plugin packages, and changes to build, source or test settings retain
 global invalidation. Marker-bearing requirements and their reachable packages
@@ -480,6 +484,8 @@ resolutions, unsupported lock or workspace layouts, incomplete inputs,
     in the same commit. PyRN reconstructs the earlier tree and selects tests
     for those edits separately. A surviving consumer in either tree, a change
     to import resolution, dynamic lookups or incomplete history keeps the full run.
+    Checking a module with `importlib.util.find_spec()` or `pytest.importorskip()`
+    also counts as consuming it, even if the test never imports the module.
     Listing removed paths with `--changed` alone gives
     PyRN no evidence about their former consumers.
 

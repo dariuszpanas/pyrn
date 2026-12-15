@@ -279,11 +279,17 @@ pub struct ParsedPyFile {
     /// paired with the optional enclosing top-level symbol name.
     #[serde(default)]
     pub explicit_module_refs: Vec<(String, Option<String>)>,
+    /// Older cache entries could miss module probes or reads through a directory listing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) has_lookup_probe: bool,
     /// Package module names iterated via `pkgutil.iter_modules` / `pkgutil.walk_packages`.
     #[serde(default)]
     pub pkgutil_package_refs: Vec<String>,
     pub django_call_commands: Vec<String>,
     pub asset_path_refs: Vec<String>,
+    /// Only an explicit directory scan can turn a broad source root into a watcher.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) scanned_code_roots: BTreeSet<String>,
     /// Pending proof only. The graph can narrow these reads after checking for outside callers.
     #[serde(skip)]
     pub(crate) module_path_reads: Option<Box<ModulePathReads>>,
@@ -985,12 +991,14 @@ pub(crate) fn parse_python_file_with_registry_scan(
         classes: Vec::new(),
         string_module_refs: BTreeSet::new(),
         explicit_module_refs: BTreeSet::new(),
+        has_lookup_probe: false,
         pkgutil_package_refs: BTreeSet::new(),
         current_enclosing_symbol: None,
         current_fn_qualname: None,
         in_class_body: false,
         django_call_commands: BTreeSet::new(),
         asset_path_refs: BTreeSet::new(),
+        scanned_code_roots: BTreeSet::new(),
         local_path_reads: None,
         body_asset_refs: BTreeMap::new(),
         env_vars_read: BTreeSet::new(),
@@ -1504,9 +1512,11 @@ pub(crate) fn parse_python_file_with_registry_scan(
         classes: ctx.classes,
         string_module_refs: ctx.string_module_refs.into_iter().collect(),
         explicit_module_refs: ctx.explicit_module_refs.into_iter().collect(),
+        has_lookup_probe: ctx.has_lookup_probe,
         pkgutil_package_refs: ctx.pkgutil_package_refs.into_iter().collect(),
         django_call_commands: ctx.django_call_commands.into_iter().collect(),
         asset_path_refs: ctx.asset_path_refs.into_iter().collect(),
+        scanned_code_roots: ctx.scanned_code_roots,
         module_path_reads: if config.matches_test_filename(rel_path) {
             module_path_reads(&suite, config, &provenance, &nested_rebindings).map(Box::new)
         } else {
@@ -6846,9 +6856,11 @@ fn fallback_parsed(
         classes: Vec::new(),
         string_module_refs: Vec::new(),
         explicit_module_refs: Vec::new(),
+        has_lookup_probe: false,
         pkgutil_package_refs: Vec::new(),
         django_call_commands: Vec::new(),
         asset_path_refs: Vec::new(),
+        scanned_code_roots: BTreeSet::new(),
         module_path_reads: None,
         asset_body_owners: BTreeMap::new(),
         env_vars_read: Vec::new(),
@@ -7267,12 +7279,14 @@ struct ExtractCtx<'a> {
     classes: Vec<ClassHierarchyInfo>,
     string_module_refs: BTreeSet<String>,
     explicit_module_refs: BTreeSet<(String, Option<String>)>,
+    has_lookup_probe: bool,
     pkgutil_package_refs: BTreeSet<String>,
     current_enclosing_symbol: Option<String>,
     current_fn_qualname: Option<String>,
     in_class_body: bool,
     django_call_commands: BTreeSet<String>,
     asset_path_refs: BTreeSet<String>,
+    scanned_code_roots: BTreeSet<String>,
     local_path_reads: Option<LocalPathReads>,
     body_asset_refs: BTreeMap<String, BTreeSet<String>>,
     env_vars_read: BTreeSet<String>,
@@ -10452,6 +10466,14 @@ impl ExtractCtx<'_> {
                     &mut self.uses_unresolvable_dynamic_import,
                     &mut self.dynamic_import_reasons,
                 );
+                if is_module_probe(callee) {
+                    self.has_lookup_probe = true;
+                    if !handled_explicit_module_arg {
+                        // A finder can answer from its own cache without importing
+                        // the module or issuing a filesystem audit event.
+                        self.push_taint_unique(taints, "call:reflect.module_presence".to_owned());
+                    }
+                }
 
                 let io_callee = if raw_callee.is_empty() {
                     dotted_expr_name(unwrap_named_expr(call.func.as_ref())).unwrap_or_default()
@@ -12265,6 +12287,29 @@ impl ExtractCtx<'_> {
         Some(self.byte_offset_to_line_1based(expression.start().into()))
     }
 
+    fn record_listing(&mut self, attr: &str, dir: Option<&str>) {
+        if let Some(path) = dir.filter(|path| is_valid_io_asset_path(path))
+            && let Some((dir, None)) = collapse_relative_path_segments(path)
+        {
+            // Ordinary literal directories already have prefix edges. Source
+            // roots need evidence of a scan, because a bare "tests" or "src"
+            // string is common and does not imply reading every file.
+            if crate::graph::is_broad_code_root(&dir) {
+                self.has_lookup_probe = true;
+                self.asset_path_refs.insert(dir.clone());
+                self.scanned_code_roots.insert(dir);
+            }
+            return;
+        }
+        // The yielded filenames can be used as read targets without a literal
+        // asset edge. A verified audit observes the scan and any file opens.
+        self.has_lookup_probe = true;
+        self.uses_unresolvable_audited_asset_io = true;
+        self.has_other_audited_io = true;
+        self.dynamic_import_reasons
+            .insert(format!("reflected_io:direct.{attr}(<dynamic>)"));
+    }
+
     fn check_direct_dynamic_fs_metadata_call(
         &mut self,
         callee: &str,
@@ -12281,6 +12326,19 @@ impl ExtractCtx<'_> {
         }
         let mut handled_mod_meta = false;
         for cand in &cands {
+            if matches!(
+                cand.as_str(),
+                "os.listdir"
+                    | "os.scandir"
+                    | "os.walk"
+                    | "posix.listdir"
+                    | "posix.scandir"
+                    | "nt.listdir"
+                    | "nt.scandir"
+            ) {
+                self.record_listing(cand, find_call_str_arg(call, 0, &["path", "top"]));
+                return;
+            }
             if let Some((m, attr)) = cand.rsplit_once('.')
                 && is_unaudited_fs_io_module(m)
                 && (is_unaudited_fs_metadata_attr(attr) || attr == "exists")
@@ -12363,6 +12421,26 @@ impl ExtractCtx<'_> {
             return;
         };
         let attr = attr_expr.attr.as_str();
+        if matches!(attr, "glob" | "rglob" | "iterdir")
+            || (attr == "walk"
+                && (call.arguments.args.is_empty() || self.is_path_like_expr(&attr_expr.value)))
+        {
+            // Parent traversal or an unknown pattern can escape a literal directory.
+            let mut dirs = BTreeSet::new();
+            let escapes = matches!(attr, "glob" | "rglob")
+                && find_call_str_arg(call, 0, &["pattern"])
+                    .is_none_or(|pattern| pattern.split(['/', '\\']).any(|p| p == ".."));
+            let dir = if !escapes
+                && self.extract_literal_path_receiver(&attr_expr.value, &mut dirs)
+                && dirs.len() == 1
+            {
+                dirs.first().map(String::as_str)
+            } else {
+                None
+            };
+            self.record_listing(attr, dir);
+            return;
+        }
         if matches!(attr, "read_text" | "read_bytes" | "open") {
             // Path construction alone does no I/O. The receiver carries the
             // path, while method arguments describe the encoding or mode.
@@ -17240,6 +17318,11 @@ fn canonical_loader_submodule(mod_name: &str, attr: &str) -> Option<&'static str
 fn canonical_loader_callable(mod_name: &str, attr: &str) -> Option<&'static str> {
     match (mod_name, attr) {
         ("importlib", "import_module") => Some("importlib.import_module"),
+        ("importlib.util", "find_spec") => Some("importlib.util.find_spec"),
+        ("importlib", "find_loader") => Some("importlib.find_loader"),
+        ("pkgutil", "find_loader") => Some("pkgutil.find_loader"),
+        ("pkgutil", "get_loader") => Some("pkgutil.get_loader"),
+        ("pytest", "importorskip") => Some("pytest.importorskip"),
         ("importlib.util", "spec_from_file_location") => {
             Some("importlib.util.spec_from_file_location")
         }
@@ -17257,6 +17340,18 @@ fn canonical_loader_callable(mod_name: &str, attr: &str) -> Option<&'static str>
         ("unittest.mock", "patch") => Some("unittest.mock.patch"),
         _ => None,
     }
+}
+
+fn is_module_probe(callee: &str) -> bool {
+    matches!(
+        callee,
+        "find_spec"
+            | "importorskip"
+            | "importlib.find_loader"
+            | "pkgutil.find_loader"
+            | "pkgutil.get_loader"
+    ) || callee.ends_with(".find_spec")
+        || callee.ends_with(".importorskip")
 }
 
 /// Resolve Python `importlib.import_module(name, package)` when `name` begins with `.`
@@ -17368,9 +17463,11 @@ fn extract_explicit_module_call(
         return false;
     }
 
-    // 2. `importlib.import_module(name, package=None)`
-    if callee == "import_module" || callee.ends_with(".import_module") {
-        if let Some(raw_name) = find_call_str_arg(call, 0, &["name"]) {
+    // 2. A presence check can change a result without executing the target.
+    if callee == "import_module" || callee.ends_with(".import_module") || is_module_probe(callee) {
+        if let Some(raw_name) =
+            find_call_str_arg(call, 0, &["name", "fullname", "modname", "module_or_name"])
+        {
             let trimmed = raw_name.trim();
             if trimmed.starts_with('.') {
                 let has_package_arg = call_args.len() >= 2

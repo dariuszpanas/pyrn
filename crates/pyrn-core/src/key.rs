@@ -475,6 +475,11 @@ impl DependencyGraph {
                         let dep = &self.node_names[i];
                         hasher.update(dep.as_bytes());
                         hasher.update(b"=");
+                        // A missing module has no edge to change an older key
+                        // that was computed without tracking its presence.
+                        if meta.has_lookup_probe {
+                            hasher.update(b"pyrn.lookup.v1\0");
+                        }
                         if scoped_leaves.is_some_and(|assets| assets.contains_key(dep)) {
                             // Bind these bytes per case below. The path remains part of
                             // the shared digest, including when it is added or removed.
@@ -831,6 +836,9 @@ impl DependencyGraph {
             key_hasher.update(d.as_bytes());
             key_hasher.update(b"\n");
             if let Some(parsed) = self.py_files.get(dep) {
+                if parsed.has_lookup_probe {
+                    key_hasher.update(b"pyrn.lookup.v1\0");
+                }
                 for k in &parsed.env_vars_read {
                     closure_env_keys.insert(env_view.normalize_key(k));
                 }

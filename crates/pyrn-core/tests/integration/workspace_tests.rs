@@ -399,6 +399,50 @@ fn manifest_readers_foreign_imports_and_unowned_tests_are_never_pruned() {
 }
 
 #[test]
+fn workspace_directory_readers_and_module_probes_use_both_raw_manifests() {
+    for source in [
+        "from pathlib import Path\ndef test_b(): assert any('0.4' in f.read_text() for f in Path.cwd().glob('*.lock'))\n",
+        "from pathlib import Path\ndef test_b(): assert any('click>=8' in f.read_text() for f in Path().iterdir() if f.suffix == '.toml')\n",
+        "from pathlib import Path\ndef test_b(): assert list(Path('docs').glob('../*.lock'))\n",
+        "from os import scandir as scan\ndef test_b(): assert list(scan())\n",
+        "from importlib import import_module\ndef test_b(): assert import_module('click')\n",
+        "def test_b(): assert __import__('colorama')\n",
+        "from importlib.util import find_spec as probe\ndef test_b(): assert probe('click')\n",
+    ] {
+        let mut base = installed_members(false);
+        base.insert(B, source.as_bytes().to_vec());
+        let initial = plan(&base, &base);
+        for config in [false, true] {
+            let mut next = base.clone();
+            if config {
+                // The normalized requirement is unchanged, so the lock stays current.
+                replace(&mut next, "pyproject.toml", "click>=8", "Click>=8");
+            } else {
+                replace(&mut next, "uv.lock", "0.4", "0.5");
+            }
+            let result = plan(&base, &next);
+            assert_eq!(result.impact.effective_tier, ConfidenceTier::StrictImpacted);
+            assert_eq!(result.selected_files, [A, B], "{source} {config}");
+            assert_ne!(key(&result, B), key(&initial, B), "{source} {config}");
+            assert_ne!(
+                collection(&base, B),
+                collection(&next, B),
+                "{source} {config}"
+            );
+        }
+    }
+    let mut base = installed_members(false);
+    base.insert(
+        B,
+        b"from pathlib import Path\nfrom importlib.util import find_spec\ndef test_b(): return find_spec('unrelated'), list(Path('docs').glob('*.md'))\n".to_vec(),
+    );
+    base.insert("docs/guide.md", b"hi".to_vec());
+    let mut next = base.clone();
+    replace(&mut next, "uv.lock", "0.4", "0.5");
+    isolated(&base, &next);
+}
+
+#[test]
 fn shared_dependency_plugin_environment_marker_or_default_group_is_global() {
     for (path, from, to) in [
         (
