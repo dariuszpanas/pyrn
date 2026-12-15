@@ -305,6 +305,58 @@ impl ActionHarness {
     }
 }
 
+#[test]
+fn action_plan_only_forwards_explicit_python_to_supported_versions() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let Some(harness) = ActionHarness::new(root, String::new()) else {
+        return;
+    };
+    let fake = root.join("pyrn.sh");
+    fs::write(
+        &fake,
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$ARGS_FILE\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let args = root.join("args.txt");
+    for (version, python, expected) in [
+        ("0.6.0", "custom python", false),
+        ("0.7.0", "", false),
+        ("0.7.0", "custom python", true),
+        ("0.10.0", "custom python", true),
+        ("1.0.0", "custom python", true),
+    ] {
+        let output = harness
+            .cmd(
+                "plan",
+                root,
+                &root.join("out"),
+                &root.join("summary"),
+                &[
+                    ("PYRN_VERSION", version),
+                    ("PYRN_INPUT_PYTHON", python),
+                    ("PYRN_BIN", &to_posix(&fake)),
+                    ("ARGS_FILE", &to_posix(&args)),
+                ],
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = fs::read_to_string(&args).unwrap();
+        let mut lines = text.lines();
+        assert!(lines.any(|arg| arg == "plan"), "{text}");
+        let forwarded = lines
+            .find(|arg| *arg == "--python")
+            .and_then(|_| lines.next());
+        assert_eq!(forwarded, expected.then_some(python), "{version}: {text}");
+    }
+}
+
 fn seed_stale_reports(out_dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     fs::create_dir_all(out_dir).unwrap();
     let receipt = out_dir.join("receipt.json");

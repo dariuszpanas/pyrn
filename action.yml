@@ -12,7 +12,7 @@ inputs:
     required: false
     default: "."
   python:
-    description: Python interpreter executable (auto-detects .venv when omitted)
+    description: Python executable for run and doctor. On plan with PyRN 0.7+, an explicit path supplies plugin metadata without invoking the interpreter.
     required: false
     default: ""
   workers:
@@ -484,6 +484,7 @@ runs:
       shell: bash
       env:
         PYRN_BIN: ${{ steps.setup.outputs.binary }}
+        PYRN_VERSION: ${{ steps.banner.outputs.version }}
         PYRN_INPUT_COMMAND: ${{ inputs.command }}
         PYRN_INPUT_REPO: ${{ inputs.repo }}
         PYRN_INPUT_PYTHON: ${{ inputs.python }}
@@ -1227,6 +1228,12 @@ runs:
 
           plan)
             CMD+=(plan --repo "$(to_native_path "$PYRN_INPUT_REPO")" --role "$PYRN_INPUT_ROLE" --tier "$PYRN_INPUT_TIER")
+            # Older binaries do not accept --python on plan. Forward the path
+            # verbatim for inventory checks without probing the interpreter.
+            if [[ -n "$PYRN_INPUT_PYTHON" && "${PYRN_VERSION:-}" =~ ^([0-9]+)\.([0-9]+)\. ]] &&
+                (( 10#${BASH_REMATCH[1]} > 0 || 10#${BASH_REMATCH[2]} >= 7 )); then
+              CMD+=(--python "$(to_native_path "$PYRN_INPUT_PYTHON")")
+            fi
             if [[ -n "$PYRN_INPUT_BASE" ]]; then CMD+=(--base "$PYRN_INPUT_BASE"); fi
             if [[ -n "$PYRN_INPUT_CHANGED" ]]; then
               while IFS= read -r line; do

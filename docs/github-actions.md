@@ -186,7 +186,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | --- | --- | --- |
 | `command` | `run` | Subcommand to invoke: `run`, `plan`, `doctor`, or `config` (`config show`). |
 | `repo` | `.` | Target repository root directory. |
-| `python` | `""` | Python interpreter executable (auto-detects `.venv` when omitted). |
+| `python` | `""` | Interpreter path for `run` and `doctor`. With PyRN 0.7 or later, `plan` can also read plugin metadata from an explicit environment path without running its Python. Older versions ignore this input for `plan`. |
 | `workers` | `auto` | Worker count for `run`: `auto` or positive integer (`>= 1`). |
 | `role` | `verify` | Cache/isolation role (`verify` or `agent`). |
 | `tier` | `strict` | TIA confidence tier (`strict`, `transitive`, or `full`). |

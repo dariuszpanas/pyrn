@@ -1161,6 +1161,7 @@ fn action_yml_skips_exit_9009_python_stubs_discovers_venv_and_parses_python_free
         )
         .env("PYRN_BIN", env!("CARGO_BIN_EXE_pyrn").replace('\\', "/"))
         .env("PYRN_INPUT_COMMAND", "plan")
+        .env("PYRN_VERSION", "0.7.0")
         .env("PYRN_INPUT_REPO", repo.to_string_lossy().replace('\\', "/"))
         .env("PYRN_INPUT_PYTHON", ".venv/bin/python")
         .env("PYRN_INPUT_CHANGED", "mod_a.py\ndocs/notes.md")
