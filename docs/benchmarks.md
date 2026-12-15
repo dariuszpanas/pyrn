@@ -1,51 +1,81 @@
 # Benchmarks
 
-## Released PyRN 0.6.0
+## Released PyRN 0.7.0
 
-The [Windows x64 release](https://github.com/dariuszpanas/pyrn/releases/tag/v0.6.0)
-ran five public suites on a Ryzen 9 5950X. With 16 workers, each physical core
-contributed one hardware thread. With 32 workers, both threads were available.
+With one worker per physical core, [PyRN 0.7.0](https://github.com/dariuszpanas/pyrn/releases/tag/v0.7.0)
+ran **32,945 cases across five suites in 91.60 seconds cold and 84.46 seconds
+warm**. The same suites took 145.12 seconds with pytest-xdist. That works out
+to 36.9% less time cold and 41.8% less time warm.
 
-Across all 32,242 cases, **PyRN with 16 workers finished about 2.5 seconds
-sooner cold and 19.3 seconds sooner warm**. The best count varied by suite.
-For example, django-ray finished 10.19 seconds sooner cold at 32 workers
-and 6.19 seconds sooner warm at 16.
+| Workers | pytest-xdist | PyRN cold | PyRN warm | Cold savings | Warm savings |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 | 145.12 s | 91.60 s | 84.46 s | 53.52 s | 60.67 s |
+| 24 | 173.42 s | 91.74 s | 84.35 s | 81.69 s | 89.07 s |
+
+Savings compare each PyRN run with pytest-xdist at the same worker count.
+Using both hardware threads per core changed the PyRN totals by less than
+0.15 seconds, a smaller difference than the variation between samples. At
+24 workers, django-ray finished sooner while Flask and FastAPI took longer.
+
+### Results by suite
 
 A cold run starts with an empty PyRN result cache. The warm run repeats the
-same tests without edits. Reuse counts passing cases, including individual
-parameters. The suite links point to the tested revisions.
+same tests without edits. The last column counts passing cases served from
+cache, including individual parameters. A range shows the two observed counts.
+Each suite links to the revision we tested.
 
-| Suite | Workers | pytest-xdist | PyRN cold | PyRN warm | Cases reused |
+| Suite | Workers | pytest-xdist | PyRN cold | PyRN warm | Warm cases reused |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [Flask](https://github.com/pallets/flask/tree/49943b5a94413a530761350f04e896f76e8d620e) (494) | 16 | 4.14 s | 2.99 s | 2.63 s | 192 |
-| | 32 | 7.07 s | 4.10 s | 3.59 s | 185 |
-| [Rich](https://github.com/Textualize/rich/tree/3a109ccdffe5b2d0e30684a304fbd388e99ce57b) (1,007) | 16 | 6.48 s | 4.89 s | 2.84 s | 640 |
-| | 32 | 9.85 s | 6.10 s | 4.11 s | 772 |
-| [Pydantic](https://github.com/pydantic/pydantic/tree/37dc34b4f001191b4f3db707cc52bac95baf17f0) (12,844) | 16 | 27.95 s | 16.96 s | 16.72 s | 1,188 |
-| | 32 | 42.59 s | 20.33 s | 21.50 s | 1,906 |
-| [FastAPI](https://github.com/fastapi/fastapi/tree/0124309edd2a59c8413716739e267c4f4e6e2d14) (5,222) | 16 | 29.14 s | 28.40 s | 29.30 s | 16 |
-| | 32 | 41.15 s | 35.46 s | 35.40 s | 25 |
-| [django-ray](https://github.com/dariuszpanas/django-ray/tree/901c5c5e8856b29b165f1834e9774e753721280e) (12,675) | 16 | 88.88 s | 80.02 s | 69.18 s | 0 |
-| | 32 | 114.20 s | 69.82 s | 75.37 s | 0 |
-| **All suites** (32,242) | **16** | 156.60 s | 133.27 s | 120.68 s | 2,036 |
-| | **32** | 214.87 s | 135.81 s | 139.96 s | 2,888 |
-
-More cache hits can still mean a longer run. At 32 workers, Pydantic reused
-1,906 cases but took 1.17 seconds longer warm than cold. PyRN still checks
-dependencies and executes cache misses. On django-ray, both warm runs executed
-the full selection.
+| [Flask](https://github.com/pallets/flask/tree/49943b5a94413a530761350f04e896f76e8d620e) (494) | 12 | 3.50 s | 1.79 s | 0.94 s | 191–199 |
+| | 24 | 4.23 s | 2.23 s | 1.12 s | 173–177 |
+| [Rich](https://github.com/Textualize/rich/tree/3a109ccdffe5b2d0e30684a304fbd388e99ce57b) (981) | 12 | 5.48 s | 3.42 s | 1.77 s | 883 |
+| | 24 | 6.41 s | 3.78 s | 1.45 s | 883 |
+| [Pydantic](https://github.com/pydantic/pydantic/tree/37dc34b4f001191b4f3db707cc52bac95baf17f0) (13,573) | 12 | 32.63 s | 20.86 s | 19.16 s | 650–869 |
+| | 24 | 40.57 s | 21.49 s | 19.81 s | 2,157–2,275 |
+| [FastAPI](https://github.com/fastapi/fastapi/tree/0124309edd2a59c8413716739e267c4f4e6e2d14) (5,222) | 12 | 28.57 s | 17.48 s | 16.88 s | 16 |
+| | 24 | 32.99 s | 18.72 s | 17.61 s | 16 |
+| [django-ray](https://github.com/dariuszpanas/django-ray/tree/901c5c5e8856b29b165f1834e9774e753721280e) (12,675) | 12 | 74.94 s | 48.04 s | 45.71 s | 1,414–1,647 |
+| | 24 | 89.22 s | 45.52 s | 44.37 s | 2,435–2,515 |
 
 ### How we measured
 
-- We timed one command at a time with explicit worker counts. Each suite timing
-  comes from one run. Totals use the unrounded times. PyRN matched all
-  pytest-xdist outcomes at each worker count with zero worker restarts.
-- We used CPython 3.12.15, pytest 9.1.1 or 9.2.0, and pytest-xdist 3.8.0.
+We run full benchmarks on dedicated Google Colab TPU instances. On December 15,
+2026 (UTC), both tools used the **host CPUs** of one v5e1 instance running
+Ubuntu 24.04.5. The AMD EPYC 7B13 exposed 12 physical cores and 24 logical
+CPUs with no CPU quota. We pinned both runners to one thread per core for the
+12-worker runs, then allowed both threads per core for the 24-worker runs.
+The TPU itself performed no test computation.
+
+- We verified the published Linux x86-64 binary against the release checksum.
+  The suites used CPython 3.12.15, pytest 9.1.1 or 9.2.0 and pytest-xdist 3.8.0.
   PyRN used `--role verify --tier strict --cache --trace-granularity symbol`.
-- FastAPI used grouped xdist scheduling, `--no-logfire` and
-  `--inline-snapshot=disable`. We let Windows release loopback connections
-  before each FastAPI run and excluded that wait from the timings.
-- Both runners used the same test isolation adjustments. Rich copied
-  `box.ASCII` for a table test. Pydantic restored `sys.modules` entries
-  after checking exports. The django-ray SQLite suite excluded real Ray,
-  live clusters and PostgreSQL.
+- For each suite and worker count, we ran one pytest-xdist control, two
+  independent cold and warm pairs, then a second control. Commands ran one
+  at a time. Each suite timing is the median of two wall times,
+  including collection and report writing. We excluded setup and builds.
+  Totals and savings use unrounded measurements.
+- Across all 60 commands, each suite matched its pytest-xdist controls on
+  normalized case IDs and outcomes. We verified **32,362 passes, 545 skips
+  and 38 expected failures** per full run. For each cached test, we counted
+  its passing cases from the corresponding cold run. There were no worker
+  restarts.
+- All cold runs used the requested worker count. With 24 workers requested,
+  warm Flask runs used 20–21 workers and warm Rich runs used 21–22.
+  All other warm runs used the requested count.
+
+### Suite settings
+
+Both runners used the same suite revisions and isolation adjustments.
+
+- Rich copied `box.ASCII` for a table test. Pydantic restored `sys.modules`
+  entries after checking exports.
+- Pydantic included its Linux documentation tests and used a debug build of
+  `pydantic-core` 2.50.0 from the same checkout. We disabled the devtools,
+  Hypothesis, inline-snapshot, Faker and Pretty plugins. Pytest-xdist used
+  `--dist=loadfile`.
+- FastAPI used `--no-logfire -p no:inline_snapshot` and pytest-xdist used
+  `--dist=loadgroup`. We moved generated log and coverage files out of the
+  checkout between samples.
+- The django-ray SQLite suite excluded real Ray, live clusters and PostgreSQL.
+  Both runners used a Linux subreaper and stored temporary test files in
+  `/dev/shm`.
