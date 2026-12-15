@@ -37,8 +37,8 @@ whose lifetime reaches the worker session. Pytest 9.2 binds the root conftest to
 additional tests that share a package fixture's setup and teardown. This also applies
 when a package's `conftest.py` imports code that might register fixtures dynamically.
 
-!!! note "Unreleased"
-    [Worker grouping](changelog.md#unreleased) recognizes a class-only module that
+!!! note "New in 0.7.0"
+    [Worker grouping](changelog.md#070-2026-12-14) recognizes a class-only module that
     imports a single ordinary base from another local module. It also recognizes a
     SQLAlchemy module that declares a `DeclarativeBase` and models using
     `Mapped[int]` or other basic scalar types with `mapped_column()` and literal

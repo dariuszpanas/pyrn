@@ -47,7 +47,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `source_roots` | pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools]`, `[tool.poetry].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` including PEP 420 namespaces when `src/` contains Python files and no `src/__init__.py`, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override auto-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
 | `xdist_worker_id` | `[runner]` | `bool` | `false` | Set `PYTEST_XDIST_WORKER=gw<slot>` before worker startup. See [per-worker resources](ci-adoption.md#per-worker-resources). |
-| `follow_python_children` | `[runner]` | `bool` | `false` | Verify input files for supported [isolated Python children](tia.md#isolated-python-children) launched through the wheel's `pyrn.child` API. [Unreleased](changelog.md#unreleased). |
+| `follow_python_children` | `[runner]` | `bool` | `false` | Verify input files for supported [isolated Python children](tia.md#isolated-python-children) launched through the wheel's `pyrn.child` API. [New in 0.7.0](changelog.md#070-2026-12-14). |
 | `non_fixture_imports` | `[runner]` | `list[str]` | `[]` | Exact external names imported by a package `conftest.py` that you have verified are not fixtures. Allows independent files in that package to run on separate workers. |
 | `pure_collection_hooks` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in repository-relative paths to deterministic `conftest.py` or pytest plugin modules whose collection/startup hooks are pure functions of the repository files and hashed environment. Required before `--cache` caches zero-item collection results (`collection_empty_cache`) when custom repository hooks or impure `conftest.py` modules are active. Paths outside the repository or using `..` traversal are rejected. |
 | `verify_cache_output_paths` | top-level, `[runner]` | `list[str]` | `[]` | Exact repository-relative paths to Git-ignored regular text outputs whose contents may change between Verify runs. Applies to cold Verify result caching for plain project-root editable installs. |
@@ -86,7 +86,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 
 ### Isolated uv workspaces
 
-[Unreleased](changelog.md#unreleased). By default a root dependency change runs the
+[New in 0.7.0](changelog.md#070-2026-12-14). By default a root dependency change runs the
 whole suite. If a workspace enforces private dependency boundaries, declare every
 non-root member in `.pyrn.toml` and list the root dependency groups each member uses.
 
@@ -121,9 +121,6 @@ external hooks are needed. Without evidence that collection is isolated, the
 [workspace checks](tia.md#workspace-dependency-changes) keep the global fallback.
 
 ### Worker identity
-
-!!! note "Unreleased"
-    The [xdist compatibility setting](changelog.md#unreleased) is available in builds from source.
 
 PyRN always supplies `PYRN_WORKER_ID` (for example, `w0-hermetic`). With
 `xdist_worker_id = true` under `[runner]` or `[tool.pyrn.runner]`, each worker also gets

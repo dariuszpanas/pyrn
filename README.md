@@ -22,8 +22,7 @@ The standalone installer and the Python wheel ship the same executable.
   a pass. [The cache](https://dariuszpanas.github.io/pyrn/caching.html) keeps the local
   `agent` role separate from the `verify` role used by the GitHub Action.
 
-**[Unreleased](https://dariuszpanas.github.io/pyrn/changelog.html#unreleased)**.
-The development build checks installed plugin metadata for fixture selection.
+[PyRN 0.7.0](https://dariuszpanas.github.io/pyrn/changelog.html#070-2026-12-14) checks installed plugin metadata for fixture selection.
 It also supports opt-in tracking for isolated Python child scripts and private
 dependency groups in uv workspaces. See the changelog for setup and limits.
 
@@ -117,10 +116,10 @@ include compact updates, plain logs and a final report only.
 ### GitHub Actions
 
 After checking out your project and installing its test dependencies, add this step.
-The `v0.6.0` Action installs the matching CLI automatically.
+The `v0.7.0` Action installs the matching CLI automatically.
 
 ```yaml
-- uses: dariuszpanas/pyrn@v0.6.0
+- uses: dariuszpanas/pyrn@v0.7.0
   with:
     command: run
     role: verify

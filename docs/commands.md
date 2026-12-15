@@ -242,10 +242,6 @@ Progress stays off for `--json`, `--ndjson` and live worker output
 report while following the human log. Cache hits, retries and results from
 a warm daemon can appear at the end when their outcomes are known.
 
-!!! note "Unreleased"
-    [Single-line results](changelog.md#unreleased) in redirected output require
-    a build from source. PyRN 0.6.0 wraps at 96 columns by default.
-
 At the terminal's native width, streamed test IDs wrap naturally so you
 can copy the entire selector. In CI and redirected output, each verbose
 result stays on one line by default, even for long parameter IDs.
@@ -474,7 +470,7 @@ pyrn self update [--dry-run] [--version <VERSION>] [--json]
 | --- | --- | --- | --- |
 | `status`, `update` | `--json` | `false` | Emit structured `pyrn.v1` JSON (`self.status` or `self.update`) to `stdout`. |
 | `update` | `--dry-run` | `false` | Print the planned update command without modifying the installation. |
-| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.6.0` or `v0.6.0`). |
+| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.7.0` or `v0.7.0`). |
 
 ---
 

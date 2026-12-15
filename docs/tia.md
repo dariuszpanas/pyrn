@@ -115,8 +115,8 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 
 ### Selecting individual fixture consumers
 
-!!! note "Unreleased"
-    [Strict selection](changelog.md#unreleased) can now run just the tests that
+!!! note "New in 0.7.0"
+    [Strict selection](changelog.md#070-2026-12-14) can now run just the tests that
     request a changed fixture provider, even when they share a file with other tests.
     Keep your suite's usual plugins enabled. PyRN checks the interpreter used by
     `run` for installed plugins. Pass that interpreter to `plan` to check the
@@ -159,7 +159,7 @@ files appear in this map. PyRN follows fixture requests through other fixtures
 and includes autouse fixtures for every applicable test. The runner keeps
 the cache entries and traces of unaffected siblings.
 
-!!! note "Unreleased"
+!!! note "New in 0.7.0"
     Both file and symbol traces can distinguish the Python loader reading an
     eagerly imported module from a test reading its source. The trace keeps
     the raw observations. A real source read or function call keeps that
@@ -261,8 +261,8 @@ literal child with `read_text()` or `read_bytes()`. Listing the directory, passi
 helper to another function or building a filename dynamically keeps the directory
 dependency. Other reads of the same directory also keep their own dependencies.
 
-!!! note "Unreleased"
-    [Literal file reads](changelog.md#unreleased) can also share a module-level
+!!! note "New in 0.7.0"
+    [Literal file reads](changelog.md#070-2026-12-14) can also share a module-level
     helper in an isolated test file. The example below tracks two named files.
     Editing another file in `resources/` leaves the plan and cache keys unchanged.
 
@@ -323,7 +323,7 @@ The embedded worker (`pyrn_worker.py`) and standalone pytest plugin
 
 ### Isolated Python children
 
-[Unreleased](changelog.md#unreleased). A test that runs a small Python command can
+[New in 0.7.0](changelog.md#070-2026-12-14). A test that runs a small Python command can
 reuse a passing result when PyRN can verify everything the child read. Install
 the PyRN wheel alongside pytest in a clean CPython 3.12+ environment. Enable
 the option in `.pyrn.toml` and run from the project root.
@@ -445,7 +445,7 @@ Exception for linter-only edits: when a modification to `pyproject.toml` touches
 
 ### Workspace dependency changes
 
-[Unreleased](changelog.md#unreleased). With [isolated uv workspaces](configuration.md#isolated-uv-workspaces)
+[New in 0.7.0](changelog.md#070-2026-12-14). With [isolated uv workspaces](configuration.md#isolated-uv-workspaces)
 enabled, strict `pyrn plan --base`, `pyrn run --tia --base` and embedded plans
 with both trees resolve the root manifest and lock separately on each revision.
 PyRN follows group includes, runtime, development and optional dependency edges,
@@ -466,8 +466,8 @@ resolutions, unsupported lock or workspace layouts, incomplete inputs,
 
 ### Unknown-path policy and deletions
 
-!!! note "Unreleased"
-    [Strict impact analysis](changelog.md#unreleased) can skip a deleted Python
+!!! note "New in 0.7.0"
+    [Strict impact analysis](changelog.md#070-2026-12-14) can skip a deleted Python
     module when all its consumers were removed in the same change. With
     `pyrn plan --base HEAD` or `pyrn run --base HEAD`, PyRN checks the earlier
     import graph and the remaining files. This requires an isolated deletion of

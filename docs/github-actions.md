@@ -14,7 +14,7 @@ PyRN detects a project `.venv`. You can also set the `python` input.
 
 ## Selecting the pyrn version
 
-Use `dariuszpanas/pyrn@v0.6.0` to install the 0.6.0 CLI. When you omit `version`,
+Use `dariuszpanas/pyrn@v0.7.0` to install the 0.7.0 CLI. When you omit `version`,
 the Action reads the package version from its own checkout. Even `@main` downloads
 a published binary. Set `version` explicitly to select a different release.
 
@@ -24,17 +24,13 @@ a published binary. Set `version` explicitly to select a different release.
 
 ## Following long runs
 
-The [0.6.0 Action](changelog.md#060-2026-12-12) defaults to `verbose: "1"` and
+The [0.7.0 Action](changelog.md#070-2026-12-14) defaults to `verbose: "1"` and
 `progress: auto`. GitHub Actions selects line-by-line output automatically.
 Test IDs, outcomes, durations and whole percentages appear on stderr as tests
-finish. A status line reports worker activity about every five seconds, even
-during a long test.
-
-!!! note "Unreleased"
-    [Builds from source](changelog.md#unreleased) keep each result on one line
-    so you can search for a full test ID. Set `TERMINAL_WIDTH` or `COLUMNS` to
-    wrap long results at a fixed width. The 0.6.0 CLI wraps at 96 columns by
-    default in redirected output.
+finish. PyRN keeps each result on one line so you can search for a full test
+ID. Set `TERMINAL_WIDTH` or `COLUMNS` to wrap long results at a fixed width.
+A status line reports worker activity about every five seconds, even during
+a long test.
 
 | Desired job log | Inputs under `with` |
 | --- | --- |
@@ -62,7 +58,7 @@ includes checkout, dependency installation and a pinned Action commit.
 ```yaml
 - name: Run pytest suite via pyrn
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.6.0
+  uses: dariuszpanas/pyrn@v0.7.0
   with:
     command: run
     workers: "4"
@@ -103,7 +99,7 @@ also previews the selection.
       pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-
 
 - name: Run impacted tests with CAS cache
-  uses: dariuszpanas/pyrn@v0.6.0
+  uses: dariuszpanas/pyrn@v0.7.0
   with:
     command: run
     tia: "true"
@@ -149,7 +145,7 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
 
 - name: Run impacted tests and update dynamic trace
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.6.0
+  uses: dariuszpanas/pyrn@v0.7.0
   with:
     command: run
     tia: "true"

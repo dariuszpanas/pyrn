@@ -7,6 +7,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
 ### Added
 
 - Set `[runner].xdist_worker_id = true` to give cold and daemon workers an xdist-style

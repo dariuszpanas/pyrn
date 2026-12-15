@@ -57,7 +57,7 @@ cache exclusions removed.
     results. [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
     · [Verified prefix normalization](https://github.com/dariuszpanas/pyrn/issues/269)
 
-!!! note "Fixture providers (Unreleased)"
+!!! note "Fixture providers in 0.7.0"
     [Individual fixture consumers](tia.md#selecting-individual-fixture-consumers)
     can retain separate cache keys when they share a test file. The worker
     checks each eligible case even with file tracing. The optional
@@ -262,7 +262,7 @@ readable; old entries can be pruned normally and are never reused as v3 evidence
 
 ### Workspace dependency keys
 
-[Unreleased](changelog.md#unreleased). For a verified
+[New in 0.7.0](changelog.md#070-2026-12-14). For a verified
 [isolated uv workspace](configuration.md#isolated-uv-workspaces), PyRN hashes the
 root configuration separately from dependency groups. The environment key
 covers the shared groups, shared package records and lock settings. Each test
@@ -420,7 +420,7 @@ configured `marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and
 `ctypes/__init__.py` initialization, and `winreg.*` key/value events) always remain
 `tainted_always_run`.
 
-The [unreleased](changelog.md#unreleased) `[runner].follow_python_children`
+The [0.7.0](changelog.md#070-2026-12-14) `[runner].follow_python_children`
 option allows one [isolated Python child](tia.md#isolated-python-children)
 to supply a complete input receipt. Only the matching launch events can be
 cleared. The command source and all its observed files participate in the
