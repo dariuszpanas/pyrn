@@ -191,6 +191,43 @@ fn default_norecursedirs_matches_pytest_and_honors_explicit_empty_overrides() {
 }
 
 #[test]
+fn xdist_worker_id_is_runner_only_and_partitions_cache_inputs() {
+    let mut tree = InMemoryTree::default();
+    assert!(!PyrnConfig::from_tree(&tree).xdist_worker_id);
+    tree.insert(
+        "pyproject.toml",
+        b"[tool.pyrn.runner]\nxdist_worker_id = true\n".to_vec(),
+    );
+    assert!(PyrnConfig::from_tree(&tree).xdist_worker_id);
+    tree.insert("pyrn.toml", b"[runner]\nxdist_worker_id = false\n".to_vec());
+    assert!(!PyrnConfig::from_tree(&tree).xdist_worker_id);
+
+    let fingerprint = |tree: &InMemoryTree, enabled: bool| {
+        let cfg = PyrnConfig::from_tree(tree);
+        assert!(cfg.config_errors.is_empty());
+        assert_eq!(cfg.xdist_worker_id, enabled);
+        DependencyGraph::build(tree, None, GraphConfig::from_project(cfg)).env_fingerprint
+    };
+    tree.insert(".pyrn.toml", b"[runner]\nxdist_worker_id = true\n".to_vec());
+    let enabled = fingerprint(&tree, true);
+    tree.insert(
+        ".pyrn.toml",
+        b"[runner]\nxdist_worker_id = false\n".to_vec(),
+    );
+    assert_ne!(enabled, fingerprint(&tree, false));
+
+    for invalid in [
+        "xdist_worker_id = true",
+        "[runner]\nxdist_worker_id = 'yes'",
+    ] {
+        tree.insert(".pyrn.toml", invalid.as_bytes().to_vec());
+        let cfg = PyrnConfig::from_tree(&tree);
+        assert!(!cfg.config_errors.is_empty());
+        assert!(!cfg.xdist_worker_id);
+    }
+}
+
+#[test]
 fn plan_python_tests_fails_closed_on_malformed_pyrn_toml_and_tool_pyrn() {
     let mut base = InMemoryTree::default();
     base.insert(

@@ -46,6 +46,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `norecursedirs` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (matching `pytest`'s built-in defaults; explicit overrides including `norecursedirs = []`, INI `norecursedirs =`, or `-o norecursedirs=` replace or clear defaults). |
 | `source_roots` | pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools]`, `[tool.poetry].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` including PEP 420 namespaces when `src/` contains Python files and no `src/__init__.py`, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override auto-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
+| `xdist_worker_id` | `[runner]` | `bool` | `false` | Set `PYTEST_XDIST_WORKER=gw<slot>` before worker startup. See [per-worker resources](ci-adoption.md#per-worker-resources). |
 | `non_fixture_imports` | `[runner]` | `list[str]` | `[]` | Exact external names imported by a package `conftest.py` that you have verified are not fixtures. Allows independent files in that package to run on separate workers. |
 | `pure_collection_hooks` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in repository-relative paths to deterministic `conftest.py` or pytest plugin modules whose collection/startup hooks are pure functions of the repository files and hashed environment. Required before `--cache` caches zero-item collection results (`collection_empty_cache`) when custom repository hooks or impure `conftest.py` modules are active. Paths outside the repository or using `..` traversal are rejected. |
 | `verify_cache_output_paths` | top-level, `[runner]` | `list[str]` | `[]` | Exact repository-relative paths to Git-ignored regular text outputs whose contents may change between Verify runs. Applies to cold Verify result caching for plain project-root editable installs. |
@@ -81,6 +82,15 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
     and changes that make a path ineligible affect the Verify cache partition. Opaque startup
     uses full content hashing or disables result caching when startup cannot be fingerprinted.
     While the setting is active for a run, pyrn collects empty files directly.
+
+### Worker identity
+
+PyRN always supplies `PYRN_WORKER_ID` (for example, `w0-hermetic`). With
+`xdist_worker_id = true` under `[runner]` or `[tool.pyrn.runner]`, each worker also gets
+`PYTEST_XDIST_WORKER` based on its slot, including `gw0` for a single worker. The daemon
+recycles its workers when this setting changes. Under `--base`, the base configuration
+controls the setting. Test a new configuration with a full run before enabling it in CI.
+The setting has no effect on actual package fixture lifetimes or xdist group markers.
 
 ### External imports in package conftests
 

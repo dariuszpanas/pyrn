@@ -106,6 +106,89 @@ fn read_pid_set(dir: &Path) -> BTreeSet<String> {
 }
 
 #[tokio::test]
+async fn warm_daemon_sets_xdist_worker_id_before_conftest_import_and_reloads_opt_out() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let pid_dir = tmp.path().join("pids");
+    fs::create_dir_all(&pid_dir).expect("pid dir");
+    write_rel(&repo, ".pyrn.toml", "[runner]\nxdist_worker_id = true\n");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os
+from pathlib import Path
+import pytest
+
+WORKER = os.environ["PYRN_WORKER_ID"]
+XDIST = os.environ.get("PYTEST_XDIST_WORKER")
+assert "PYTEST_XDIST_WORKER_COUNT" not in os.environ
+assert "PYTEST_XDIST_TESTRUNUID" not in os.environ
+
+@pytest.fixture
+def worker_identity():
+    assert WORKER == os.environ["PYRN_WORKER_ID"]
+    assert XDIST == os.environ.get("PYTEST_XDIST_WORKER")
+    (Path(__file__).parent.parent / "pids" / "worker.pid").write_text(str(os.getpid()))
+    return WORKER, XDIST
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_worker.py",
+        r#"def test_enabled(worker_identity):
+    worker, xdist = worker_identity
+    assert worker.startswith("w0-")
+    assert xdist == "gw0"
+
+def test_disabled(worker_identity):
+    worker, xdist = worker_identity
+    assert worker.startswith("w0-")
+    assert xdist is None
+"#,
+    );
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["test_worker.py::test_enabled".to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        env_overrides: [
+            ("PYTEST_XDIST_WORKER".to_owned(), "gw99".to_owned()),
+            ("PYTEST_XDIST_WORKER_COUNT".to_owned(), "100".to_owned()),
+            ("PYTEST_XDIST_TESTRUNUID".to_owned(), "outer".to_owned()),
+        ]
+        .into(),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    };
+
+    let first = execute_via_daemon(&cfg).await.expect("first run");
+    let first_pids = read_pid_set(&pid_dir);
+    let warm = execute_via_daemon(&cfg).await.expect("warm run");
+    let warm_pids = read_pid_set(&pid_dir);
+    write_rel(&repo, ".pyrn.toml", "[runner]\nxdist_worker_id = false\n");
+    cfg.targets = vec!["test_worker.py::test_disabled".to_owned()];
+    let disabled = execute_via_daemon(&cfg).await.expect("run after opt-out");
+    let disabled_pids = read_pid_set(&pid_dir);
+    stop_daemon(&repo, &cache, &python, handle).await;
+
+    for report in [first, warm, disabled] {
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        assert_eq!(report.passed, 1, "{report:?}");
+    }
+    assert_eq!(first_pids.len(), 1);
+    assert_eq!(warm_pids, first_pids, "same configuration stays warm");
+    assert_eq!(disabled_pids.len(), 1);
+    assert_ne!(disabled_pids, warm_pids, "opt-out must recycle the worker");
+}
+
+#[tokio::test]
 async fn warm_daemon_seeds_subdir_conftest_with_pytest_plugins_and_addoption() {
     let Some(python) = test_python() else {
         return;

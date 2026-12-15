@@ -44,6 +44,47 @@ Review `cochange_recall_pct` and `full_fallback_commits` before enabling selecti
 | Coverage overhead | `COVERAGE_CORE=ctrace` and `pytest-cov` in `addopts` add heavy interpreter overhead | Strips `pytest-cov` (`--cov*`) from `addopts`/`PYTEST_ADDOPTS` (`-p no:cov`); pass `--cov` / `--cov-sysmon` (`COVERAGE_CORE=sysmon` on Python 3.12+) to merge isolated per-worker shards cleanly |
 | Incremental runs | Re-runs full suite on small edits | Symbol-level Rust TIA (`--tia`) + role-segregated BLAKE3 SQLite WAL cache (`--cache`) |
 
+### Per-worker resources
+
+Check the names your suite computes **before** connecting to a shared service. By default
+PyRN removes inherited xdist variables. An xdist-only lookup such as
+`os.getenv("PYTEST_XDIST_WORKER", "master")` can therefore give every worker the same name.
+
+!!! note "Unreleased"
+    The [unreleased version](changelog.md#unreleased) can supply `gw0`, `gw1` and so on
+    before Python starts. Enable this option in `.pyrn.toml` for suites that parse those names.
+
+```toml
+[runner]
+xdist_worker_id = true
+```
+
+With PyRN 0.6.0, or to support both runners in Python, read the PyRN slot first.
+The following example computes the name and numeric slot locally.
+
+```python
+import os
+
+slot = os.getenv("PYRN_WORKER_ID", "").split("-")[0]
+worker = "gw" + slot[1:] if slot else os.getenv("PYTEST_XDIST_WORKER", "master")
+database = f"test_app_{worker}"
+slot_index = int(worker[2:]) if worker.startswith("gw") else 0
+```
+
+Run a small suite with `pyrn run -w 2 --json-out run.json` and check that distinct
+`results[].worker_id` values map to distinct resources. Reserve enough resources
+for every slot, including a dedicated serial worker if used. Concurrent jobs need separate
+namespaces or service instances because slot numbering starts over in each pool. This option
+does not load pytest-xdist or provide its fixtures, worker count or test run UID.
+
+A package grouping warning can mean discovery found a possible shared fixture. Inspect
+imports, calls and plugin registration in the enclosing `conftest.py`. Ordinary function
+and session fixtures can stay in place. For more precise impact selection, move expensive
+imports used only by a particular fixture inside it when the application permits deferred
+initialization. Keep imports needed by hooks and autouse fixtures available when they run.
+PyRN reads pytest's `pythonpath` setting. If you configure PyRN `source_roots` explicitly,
+include the directories that your script tests import from.
+
 ## 3. Container and Kubernetes / ARC runner pod safety
 
 Hosted Linux containers, Docker builds, and Kubernetes Actions Runner Controller (ARC) pods often

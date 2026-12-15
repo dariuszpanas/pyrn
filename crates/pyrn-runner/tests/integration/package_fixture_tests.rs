@@ -1423,6 +1423,159 @@ def pytest_configure(config):
     );
 }
 
+#[tokio::test]
+async fn worker_names_are_distinct_at_conftest_import_and_package_fixtures_stay_together() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_repo_file(root, "tests/__init__.py", "");
+    let source = r#"import os
+import pytest
+
+WORKER = os.environ.get("PYTEST_XDIST_WORKER", "master")
+
+def database_name(worker: str) -> str:
+    return f"test_{worker}"
+
+def index() -> int:
+    return int(WORKER.removeprefix("gw")) if WORKER.startswith("gw") else 0
+
+DATABASE = database_name(WORKER)
+INDEX = index()
+
+@pytest.fixture(autouse=True)
+def verify_names():
+    slot = int(os.environ["PYRN_WORKER_ID"].split("-")[0][1:])
+    assert DATABASE == f"test_gw{slot}"
+    assert INDEX == slot
+    assert "PYTEST_XDIST_WORKER_COUNT" not in os.environ
+    assert "PYTEST_XDIST_TESTRUNUID" not in os.environ
+"#;
+    write_repo_file(root, "tests/conftest.py", source);
+    for i in 0..5 {
+        write_repo_file(
+            root,
+            &format!("tests/test_{i}.py"),
+            "import time\ndef test_worker(): time.sleep(0.05)\n",
+        );
+    }
+    write_repo_file(root, ".pyrn.toml", "[runner]\nxdist_worker_id = true\n");
+    let cache = tempfile::tempdir().unwrap();
+    let cfg = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: python,
+        workers: Some(2),
+        cache_dir: Some(cache.path().to_path_buf()),
+        env_overrides: BTreeMap::from([
+            ("PYTEST_XDIST_WORKER".into(), "gw99".into()),
+            ("PYTEST_XDIST_WORKER_COUNT".into(), "100".into()),
+            ("PYTEST_XDIST_TESTRUNUID".into(), "outer".into()),
+        ]),
+        ..RunConfig::default()
+    };
+    for expected in [2, 1] {
+        if expected == 1 {
+            write_repo_file(
+                root,
+                "tests/conftest.py",
+                &format!(
+                    "{source}\n@pytest.fixture(scope='package', autouse=True)\ndef shared(): yield\n"
+                ),
+            );
+        }
+        let report = execute_cold_run(&cfg).await.unwrap();
+        assert_eq!(report.verdict, ExecVerdict::Pass, "{report:?}");
+        assert_eq!(report.passed, 5);
+        let workers: BTreeSet<_> = report.results.iter().map(|r| &r.worker_id).collect();
+        assert_eq!(workers.len(), expected, "{report:?}");
+    }
+}
+
+#[test]
+fn xdist_worker_names_do_not_waive_possible_package_fixtures() {
+    use pyrn_core::PyrnConfig;
+    use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_repo_file(root, "tests/__init__.py", "");
+    write_repo_file(root, "tests/test_a.py", "def test_a(): pass\n");
+    write_repo_file(root, "tests/test_b.py", "def test_b(): pass\n");
+    let check = |source: &str, enabled: bool, grouped: bool| {
+        write_repo_file(root, "tests/conftest.py", source);
+        let cfg = PyrnConfig {
+            xdist_worker_id: enabled,
+            ..PyrnConfig::default()
+        };
+        for disable_shared_discovery_cache in [false, true] {
+            let files = discover_test_files_with_cache_report(
+                root,
+                &[],
+                None,
+                &cfg,
+                &DiscoveryOptions::default(),
+                &ExplicitDiscoveryEnv {
+                    disable_plugin_autoload: true,
+                    disable_plugin_cache: true,
+                    disable_shared_discovery_cache,
+                    ..ExplicitDiscoveryEnv::default()
+                },
+            )
+            .unwrap()
+            .files;
+            assert_eq!(files.len(), 2);
+            for file in &files {
+                assert_eq!(!file.package_fixture_roots.is_empty(), grouped, "{source}");
+            }
+        }
+    };
+    let names = "import os\nimport pytest\nW = os.getenv('PYTEST_XDIST_WORKER', 'gw0')\ndef name(): return f'db_{W}'\nDB = name()\n";
+    check(names, false, true);
+    check(names, true, false);
+    check(
+        &format!("{names}SLOT = W.removeprefix('gw')\n"),
+        true,
+        false,
+    );
+    check(
+        "import os\nW = os.environ['PYTEST_XDIST_WORKER']\ndef index(): return int(W[2:])\nSLOT = index()\n",
+        true,
+        false,
+    );
+    for extra in [
+        "DB = factory()",
+        "if flag: DB = factory()",
+        "def installer(): return pytest.fixture(scope='package', autouse=True)(resource)\nfx = installer()",
+        "def get_fixture(): return resource\nfx = get_fixture()",
+        "def index(): return int(W[2:])\nint = factory\nfx = index()",
+        "def derive(value): return value[mutate():]\nfx = derive(W)",
+        "def namespaced(): return f'{W:{mutate()}}'\nfx = namespaced()",
+        "UNKNOWN = os.getenv('MISSING', fallback)\nfx = UNKNOWN.removeprefix('gw')",
+        "def pytest_configure(config): config.pluginmanager.register(extra)",
+        "from sdk import Base\nclass Model(Base): pass",
+        "class Base:\n    def __init_subclass__(cls): globals().update(resource=fx)\nclass Model(Base): pass",
+    ] {
+        check(&format!("{names}{extra}\n"), true, true);
+    }
+    for prefix in [
+        "from other import *",
+        "os = replacement",
+        "OTHER = (os := replacement)",
+        "SIDE = list(map(mutate, [0]))",
+        "__builtins__ = dict(int=factory)",
+    ] {
+        check(
+            &names.replace("W = os", &format!("{prefix}\nW = os")),
+            true,
+            true,
+        );
+    }
+    write_repo_file(root, "os.py", "def getenv(*args): return other\n");
+    check(names, true, true);
+}
+
 #[test]
 fn pytest_plugins_conftest_registration_and_in_repo_shadow_imports_fail_closed() {
     let tmp = tempfile::tempdir().expect("temp repo");

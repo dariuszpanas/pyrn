@@ -112,6 +112,17 @@ Worker allocation differs by mode:
 - **Cold runs (`plan_worker_split`)**: splits `effective_workers` proportionally to total estimated CPU time across `hermetic` vs `sqlite_django`, clamping both lanes to `[1, total - 1]` when both have work (and adds 1 dedicated `serial_external` worker if `serial_external` units exist).
 - **Warm daemon (`serve_daemon`)**: pre-allocates `sqlite_w = max(1, (w * 2) / 5)` (or `1` when `w == 1`) `sqlite_django` workers and `w - sqlite_w` `hermetic` workers, and lazily spawns a dedicated `serial_external` worker whenever a warm run schedules `serial_external` units.
 
+Discovery checks package `conftest.py` assignments for possible fixture factories.
+When [`xdist_worker_id`](configuration.md#worker-identity) is enabled and the file uses
+`PYTEST_XDIST_WORKER`, PyRN checks simple calculations at the beginning of the module.
+A local helper that returns a formatted string or converts a worker suffix to an integer
+can leave independent files eligible for parallel execution. Rebinding a name, using an
+unknown factory or calling a helper after unverified startup code can still cause grouping.
+
+Reading a worker ID never overrides a package fixture, setup hook or unresolved plugin
+registration. An imported base class can run `__init_subclass__` at import time and
+install a fixture, so unknown bases can also cause grouping.
+
 !!! note "Worker groups in 0.6.0"
     Pyrn keeps files that declare the same `xdist_group("name")` on one worker. Static discovery
     recognizes literal markers in decorators, `pytestmark`, and literal parameter lists. It also
@@ -290,7 +301,9 @@ Each worker owns a `WorkerSandbox` with RAII cleanup on worker drop:
 - **Compact sandbox directory**: `<OS temp>/pr-<uid>/w<slot>-<12hex>` on POSIX (`0700`, UID-verified) or `<OS temp>/pr/w<slot>-<12hex>` on Windows (intentionally `< 48` characters with 48-bit CSPRNG exclusive creation to prevent collisions and Windows 260-character `MAX_PATH` failures under pytest's `tmp_path`), passed as `TMPDIR`, `TEMP`, `TMP`, and pytest `--basetemp <tmp>/t`.
 - **Disjoint port range**: each worker allocates a 100-port block in `[20000..49000)` from a process-seeded atomic cursor with a loopback bind probe so concurrent `pyrn run` invocations do not collide, exported via `PYRN_PORT_START`, `PYRN_PORT_END`, and `DJANGO_LIVE_TEST_SERVER_ADDRESS=127.0.0.1:<start>-<end>`.
 - **Sanitized / stripped ambient environment variables** (cleaned before spawn to eliminate bleed):
-  Strips `PYTEST_CURRENT_TEST`, `PYTEST_XDIST_WORKER`, `PYTEST_XDIST_WORKER_COUNT`, `PYTEST_XDIST_TESTRUNUID`, `PYTHONDONTWRITEBYTECODE`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_SOURCE`, `COV_CORE_CONFIG`, `COV_CORE_DATAFILE`, `FORCE_COLOR`, `CLICOLOR_FORCE`. `PYTEST_ADDOPTS` is sanitized via `sanitize_pytest_addopts` (preserving `-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, quoted empty arguments, and Windows backslashes while stripping conflicting `xdist` 2.x/3.x, `pytest-cov`, worker-owned `--basetemp`, and disabled-plugin `-p` flags) and applied once during pytest config boot before restoring `os.environ["PYTEST_ADDOPTS"]` for tests.
+  With [`xdist_worker_id`](configuration.md#worker-identity) enabled, PyRN assigns
+  `PYTEST_XDIST_WORKER=gw<slot>` after removing the inherited xdist environment.
+  The sandbox strips `PYTEST_CURRENT_TEST`, `PYTEST_XDIST_WORKER`, `PYTEST_XDIST_WORKER_COUNT`, `PYTEST_XDIST_TESTRUNUID`, `PYTHONDONTWRITEBYTECODE`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_SOURCE`, `COV_CORE_CONFIG`, `COV_CORE_DATAFILE`, `FORCE_COLOR`, `CLICOLOR_FORCE`. `PYTEST_ADDOPTS` is sanitized via `sanitize_pytest_addopts` (preserving `-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, quoted empty arguments, and Windows backslashes while stripping conflicting `xdist` 2.x/3.x, `pytest-cov`, worker-owned `--basetemp`, and disabled-plugin `-p` flags) and applied once during pytest config boot before restoring `os.environ["PYTEST_ADDOPTS"]` for tests.
 - **Injected sterile Python variables**:
   `PYTHONPYCACHEPREFIX=<OS temp>/pc-<uid>/<12hex>` on POSIX (`<OS temp>/pc/<12hex>` on Windows; per-repository persistent external bytecode cache `pyrn.pycache.v2` keyed by OS, arch, canonical interpreter, and canonical repository root—preventing sibling-repo cache bloat while keeping `__pycache__` out of the repository. It stays active during Python startup (`sitecustomize.py` and `.pth` hooks) and then delegates post-startup stdlib and `site-packages` imports to prebuilt `.pyc` files via a selective `sys.meta_path` bootstrap, while a BLAKE3 + racy-mtime manifest covering symlinked `.py` files and retargeted directory symlinks plus two-tier PEP 552 16-byte header pruning—`2 s` for external stdlib/`site-packages`, `30 s` for in-repo virtualenvs and local `PYTHONPATH` trees—guarantees zero stale bytecode), `PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1`, `PYTHONUTF8=1`, `PYRN_WORKER_ID=w<slot>-<lane>`.
 

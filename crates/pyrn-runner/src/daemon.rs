@@ -1066,6 +1066,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: initial_worker_args,
         env_addopts_forwarded: true,
+        xdist_worker_id: pyrn_cfg.xdist_worker_id,
         capture_boot_trace: true,
         metadata_root_watch: false,
         reflect_symbol_lines: None,
@@ -2067,6 +2068,7 @@ async fn execute_daemon_run_locked(
         .count();
     let flags_changed = effective_config_file != rt.active_config_file
         || effective_raw_extra_args != rt.active_extra_pytest_args
+        || rt.pyrn_cfg.xdist_worker_id != rt.spawn_spec.xdist_worker_id
         || params.passthrough_stdout != rt.active_passthrough_stdout;
     // When `--cov` is requested on a pool that already imported repo modules in an earlier run,
     // recycle fresh workers so module-level `def`/`class`/import lines are accurately measured.
@@ -2118,6 +2120,7 @@ async fn execute_daemon_run_locked(
         rt.spawn_spec.config_file = effective_config_file.clone();
         rt.spawn_spec.extra_pytest_args = effective_worker_args;
         rt.spawn_spec.env_addopts_forwarded = true;
+        rt.spawn_spec.xdist_worker_id = rt.pyrn_cfg.xdist_worker_id;
         rt.spawn_spec.cov_branch = cov_branch;
         rt.spawn_spec.passthrough_stdout = params.passthrough_stdout;
         rt.spawn_spec.env_overrides = req_env_overrides.clone();

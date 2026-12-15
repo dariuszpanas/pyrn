@@ -26,6 +26,11 @@ pub const MAX_BOTTLENECK_HINTS: usize = 6;
 const MAX_HINT_SUMMARY_CHARS: usize = 200;
 const MAX_HINT_DETAIL_CHARS: usize = 320;
 
+// The scheduler records package roots for both known and possible shared lifetimes.
+const PACKAGE_GROUPING_ADVICE: &str = "Check conftest.py imports, module-level calls and dynamic plugin registration. \
+    Use [runner].non_fixture_imports only for external names verified to be non-fixtures. \
+    Consider module or function scope for stateless fixtures. Verify per-worker resource isolation before splitting tests.";
+
 /// Optional run-level context supplementing [`RunReport`] during bottleneck analysis.
 #[derive(Clone, Debug, Default)]
 pub struct RunBottleneckContext<'a> {
@@ -418,9 +423,9 @@ fn detect_serial_unit_collapse(
         };
         (
             format!(
-                "{pkg_grouped}/{files_count} files share active package-scoped fixture root(s) ({roots_desc}), merging them into a lifecycle-bound WorkUnit (scheduled_units={scheduled_units})."
+                "PyRN grouped {pkg_grouped}/{files_count} files because they may share a package-scoped fixture or setup hook ({roots_desc})."
             ),
-            "Lower fixture scope from package to module/function where stateless, move unrelated suites out of the shared package root, or split package-scoped conftest fixtures to unlock parallel workers.".to_owned(),
+            PACKAGE_GROUPING_ADVICE.to_owned(),
         )
     } else if serial_files >= 2 {
         (
@@ -971,7 +976,7 @@ fn detect_worker_tail_skew(report: &RunReport) -> Option<BottleneckHint> {
                 .to_owned()
         }
         Some("package_fixture") => {
-            "; package-scoped fixture pins sibling files together and disables intra-file sharding"
+            ". PyRN kept this file intact because its tests may share a package-scoped fixture or setup hook"
                 .to_owned()
         }
         Some("serial_marker") => {
@@ -1025,9 +1030,7 @@ fn detect_worker_tail_skew(report: &RunReport) -> Option<BottleneckHint> {
         Some("strict_module_hook") => format!(
             "Split `{target_label}` into smaller modules or replace `setup_module`/`teardown_module` with function-scoped fixtures to enable intra-file sharding."
         ),
-        Some("package_fixture") => format!(
-            "Split `{target_label}` out of the shared `scope=\"package\"` fixture directory or lower fixture scope to module/function where safe."
-        ),
+        Some("package_fixture") => PACKAGE_GROUPING_ADVICE.to_owned(),
         Some("serial_marker") => format!(
             "Split only the exclusive tests out of `{target_label}` so the remaining tests leave the `serial_external` lane."
         ),

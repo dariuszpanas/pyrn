@@ -7,6 +7,17 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+### Added
+
+- Set `[runner].xdist_worker_id = true` to give cold and daemon workers an xdist-style
+  `PYTEST_XDIST_WORKER` value before `conftest.py` loads. The default remains off (#478).
+
+### Fixed
+
+- With `xdist_worker_id` enabled, keep independent files eligible for parallel execution
+  when simple helpers in a package `conftest.py` compute worker names and indices.
+- Explain when PyRN groups files because they may share package setup or teardown.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added

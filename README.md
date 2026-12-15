@@ -11,7 +11,9 @@ The standalone installer and the Python wheel ship the same executable.
 - **Run a suite in parallel.** `pyrn run` starts isolated workers. With
   [automatic sizing](https://dariuszpanas.github.io/pyrn/resource-budgeting.html), PyRN
   accounts for physical cores, memory and container limits. A [warm daemon](https://dariuszpanas.github.io/pyrn/recipes.html#local-warm-daemon-tdd-loop)
-  can keep workers ready between edits.
+  can keep workers ready between edits. If your suite names databases by worker,
+  [check worker IDs](https://dariuszpanas.github.io/pyrn/ci-adoption.html#per-worker-resources)
+  before running in parallel.
 - **See which tests a change affects.** `pyrn plan --base HEAD` previews the selection
   without executing tests. [Test impact analysis](https://dariuszpanas.github.io/pyrn/tia.html)
   follows imports, changed Python symbols, pytest fixtures and other dependencies.

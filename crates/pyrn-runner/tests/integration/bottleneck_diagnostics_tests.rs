@@ -237,7 +237,7 @@ fn healthy_runs_stay_silent_and_omit_bottlenecks_from_json() {
 
 #[test]
 fn detects_serial_unit_collapse_for_package_fixtures_serial_markers_and_bundling() {
-    // 1. Package-scoped fixture collapse (workers capped to 1 by scheduled_units).
+    // 1. Package roots include inferred lifetimes even when no fixture is confirmed.
     let mut pkg_rep = empty_report(
         "cold",
         SlotRole::Verify,
@@ -275,11 +275,13 @@ fn detects_serial_unit_collapse_for_package_fixtures_serial_markers_and_bundling
         "{}",
         pkg_hints[0].cause
     );
-    assert!(
-        pkg_hints[0].cause.contains("package-scoped fixture"),
-        "{}",
-        pkg_hints[0].cause
-    );
+    let pkg = &pkg_hints[0];
+    assert!(pkg.cause.contains("may share a package-scoped fixture"));
+    assert!(pkg.suggestion.contains("conftest.py imports"));
+    assert!(pkg.suggestion.contains("dynamic plugin registration"));
+    assert!(pkg.suggestion.contains("[runner].non_fixture_imports"));
+    assert!(pkg.suggestion.contains("module or function scope"));
+    assert!(pkg.suggestion.contains("per-worker resource isolation"));
 
     // 2. Serial markers routing all files to serial_external.
     let mut serial_rep = empty_report(
@@ -1022,6 +1024,18 @@ fn detects_worker_tail_skew_and_names_unsharded_reason() {
         "{}",
         cls_hints[0].cause
     );
+
+    // The package reason can also reflect uncertainty during discovery.
+    rep.schedule_diagnostics
+        .as_mut()
+        .unwrap()
+        .slowest_file_unsharded_reason = Some("package_fixture".to_owned());
+    let pkg_hints = analyze_run_bottlenecks(&rep, &RunBottleneckContext::default());
+    let pkg = &pkg_hints[0];
+    assert_eq!(pkg.code, "worker_tail_skew");
+    assert!(pkg.cause.contains("may share a package-scoped fixture"));
+    assert!(pkg.suggestion.contains("conftest.py imports"));
+    assert!(pkg.suggestion.contains("module or function scope"));
 
     // Dominant single test fallback when unsharded reason is absent.
     rep.schedule_diagnostics

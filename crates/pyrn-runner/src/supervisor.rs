@@ -795,6 +795,8 @@ pub struct WorkerSpawnSpec {
     /// instructing `pyrn_worker.py` to suppress `os.environ["PYTEST_ADDOPTS"]` during pytest config
     /// parsing so repeatable options (`action="append"`, `-v`, `-W`, `-o`, etc.) are applied once.
     pub env_addopts_forwarded: bool,
+    /// Export a slot-specific xdist worker name for suites that isolate resources by it.
+    pub xdist_worker_id: bool,
     /// True when the worker should install PEP 578 audit + `os.environ` capture during pytest
     /// config/conftest boot (required for `--cache`, `--trace`, and warm `--daemon` workers;
     /// disabled on non-tracing one-shot cold runs to eliminate per-import boot hook overhead).
@@ -860,6 +862,7 @@ fn should_default_pythonhashseed(overrides: &BTreeMap<String, String>) -> bool {
 fn build_worker_command(
     spec: &WorkerSpawnSpec,
     sandbox: &WorkerSandbox,
+    slot_index: usize,
     cfg_json: &str,
     use_selective_pycache: bool,
 ) -> Command {
@@ -894,6 +897,10 @@ fn build_worker_command(
         cmd.env("PYTHONHASHSEED", "0");
     }
     sandbox.apply_env_with_cov_branch(&mut cmd, spec.cov_sysmon, spec.cov_branch);
+    // Install only the requested ID after the sandbox strips inherited xdist state.
+    if spec.xdist_worker_id {
+        cmd.env("PYTEST_XDIST_WORKER", format!("gw{slot_index}"));
+    }
     let effective_addopts = match env_override_lookup(&spec.env_overrides, "PYTEST_ADDOPTS") {
         Some(v) if v == ENV_REMOVE_SENTINEL => None,
         Some(v) => Some(v.to_owned()),
@@ -944,7 +951,8 @@ pub async fn spawn_worker_with_generation(
     )?;
 
     let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox)?;
-    let mut cmd = build_worker_command(spec, &sandbox, &cfg_json, use_selective_pycache);
+    let mut cmd =
+        build_worker_command(spec, &sandbox, slot_index, &cfg_json, use_selective_pycache);
 
     let mut child = cmd
         .spawn()
@@ -1238,7 +1246,8 @@ fn spawn_single_worker_slot(
         pycache_prefix,
     )?;
     let cfg_json = build_worker_boot_json(spec, &worker_id, lane, &sandbox)?;
-    let mut cmd = build_worker_command(spec, &sandbox, &cfg_json, use_selective_pycache);
+    let mut cmd =
+        build_worker_command(spec, &sandbox, slot_index, &cfg_json, use_selective_pycache);
 
     let child = cmd
         .spawn()
@@ -2137,6 +2146,7 @@ async fn execute_cold_run_inner(
             worker_extra_args
         },
         env_addopts_forwarded: true,
+        xdist_worker_id: pyrn_cfg.xdist_worker_id,
         capture_boot_trace: cfg.trace,
         metadata_root_watch: cfg.metadata_root_watch,
         reflect_symbol_lines: cfg.reflect_symbol_lines.clone(),
@@ -6022,6 +6032,7 @@ mod tests {
             tainted_fixtures: Vec::new(),
             extra_pytest_args: Vec::new(),
             env_addopts_forwarded: false,
+            xdist_worker_id: false,
             capture_boot_trace: false,
             metadata_root_watch: false,
             reflect_symbol_lines: None,
@@ -6211,6 +6222,7 @@ mod tests {
                 tainted_fixtures: Vec::new(),
                 extra_pytest_args: Vec::new(),
                 env_addopts_forwarded: false,
+                xdist_worker_id: false,
                 capture_boot_trace: false,
                 metadata_root_watch: false,
                 reflect_symbol_lines: None,

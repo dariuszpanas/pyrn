@@ -831,6 +831,7 @@ async fn graceful_shutdown_collects_worker_error_and_nonzero_exit() {
         tainted_fixtures: Vec::new(),
         extra_pytest_args: Vec::new(),
         env_addopts_forwarded: false,
+        xdist_worker_id: false,
         capture_boot_trace: false,
         metadata_root_watch: false,
         reflect_symbol_lines: None,

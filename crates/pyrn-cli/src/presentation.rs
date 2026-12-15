@@ -1481,6 +1481,10 @@ impl RichOutput {
                 Text::from(format!("{:?}", cfg.serial_markers)),
             ),
             (
+                "xdist_worker_id",
+                Text::from(cfg.xdist_worker_id.to_string()),
+            ),
+            (
                 "tainted_markers",
                 Text::from(format!("{:?}", cfg.tainted_markers)),
             ),
