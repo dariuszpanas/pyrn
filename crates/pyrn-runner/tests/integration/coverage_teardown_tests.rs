@@ -103,6 +103,169 @@ fn read_coverage_file_entry(
     (executed, missing, pct)
 }
 
+fn suppressed_cov_config(root: &Path, python: String) -> RunConfig {
+    let repo = root.join("repo");
+    write_repo_file(
+        &repo,
+        "pytest.ini",
+        "[pytest]\naddopts = --strict-markers -W error\n",
+    );
+    let site = root.join("site-packages");
+    let stub = r#"from pathlib import Path
+Path(__file__).with_name("imported").touch()
+raise AssertionError("pytest-cov must stay suppressed")
+"#;
+    write_repo_file(&site, "pytest_cov/__init__.py", stub);
+    write_repo_file(&site, "pytest_cov/plugin.py", stub);
+    write_repo_file(
+        &site,
+        "pytest_cov-7.0.0.dist-info/METADATA",
+        "Metadata-Version: 2.1\nName: pytest-cov\nVersion: 7.0.0\n",
+    );
+    write_repo_file(
+        &site,
+        "pytest_cov-7.0.0.dist-info/entry_points.txt",
+        "[pytest11]\npytest_cov = pytest_cov.plugin\n",
+    );
+    RunConfig {
+        project_root: repo,
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(root.join("cache")),
+        env_overrides: [("PYTHONPATH".to_owned(), site.to_string_lossy().into_owned())].into(),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn suppressed_pytest_cov_no_cover_respects_plugin_selection_and_project_marker() {
+    let Some(python) = test_python_with_coverage() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = suppressed_cov_config(tmp.path(), python);
+    write_repo_file(
+        &cfg.project_root,
+        "test_disabled.py",
+        r#"import pytest
+
+def test_disabled(request):
+    with pytest.raises(pytest.fail.Exception, match="no_cover"):
+        pytest.mark.no_cover
+    with pytest.raises(pytest.FixtureLookupError):
+        request.getfixturevalue("no_cover")
+"#,
+    );
+    cfg.targets = vec!["test_disabled.py".to_owned()];
+    let mut blocked = cfg.clone();
+    blocked.extra_pytest_args = vec!["-p".to_owned(), "no:cov".to_owned()];
+    let mut no_autoload = cfg.clone();
+    no_autoload
+        .env_overrides
+        .insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into());
+    for (case, run) in [("no:cov", blocked), ("no autoload", no_autoload)] {
+        let report = execute_cold_run(&run).await.expect("disabled pytest-cov");
+        assert_eq!(
+            (report.exit_code, report.passed),
+            (0, 1),
+            "{case}: {report:?}"
+        );
+    }
+
+    write_repo_file(
+        &cfg.project_root,
+        "test_project.py",
+        r#"import pytest
+
+@pytest.mark.no_cover
+def test_project(no_cover, pytestconfig):
+    markers = [m for m in pytestconfig.getini("markers") if m.startswith("no_cover")]
+    assert markers == ["no_cover: project marker"]
+"#,
+    );
+    let mut project = cfg.clone();
+    project.targets = vec!["test_project.py".to_owned()];
+    project.extra_pytest_args = vec!["-o".into(), "markers=no_cover: project marker".into()];
+    let report = execute_cold_run(&project)
+        .await
+        .expect("project no_cover marker");
+    assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+
+    // A package without a pytest11 entry point must not provide either API.
+    let site = tmp.path().join("site-packages");
+    fs::remove_file(site.join("pytest_cov-7.0.0.dist-info/entry_points.txt")).unwrap();
+    let report = execute_cold_run(&cfg)
+        .await
+        .expect("missing pytest-cov entry point");
+    assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+    assert!(!site.join("pytest_cov/imported").exists());
+}
+
+#[tokio::test]
+async fn suppressed_pytest_cov_no_cover_excludes_only_marked_and_fixture_test_calls() {
+    let Some(python) = test_python_with_coverage() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = suppressed_cov_config(tmp.path(), python);
+    write_repo_file(
+        &cfg.project_root,
+        "measured.py",
+        r#"def marked():
+    return 1
+def requested():
+    return 2
+def ordinary():
+    return 3
+def cleanup(name):
+    if name == "test_marked":
+        return 4
+    return 5
+"#,
+    );
+    write_repo_file(
+        &cfg.project_root,
+        "test_calls.py",
+        r#"import pytest
+import measured
+
+@pytest.fixture
+def cleanup(request):
+    yield
+    measured.cleanup(request.node.name)
+
+@pytest.mark.no_cover
+def test_marked(cleanup):
+    assert measured.marked() == 1
+
+def test_requested(no_cover, cleanup):
+    assert measured.requested() == 2
+
+def test_ordinary():
+    assert measured.ordinary() == 3
+"#,
+    );
+    let cov = tmp.path().join("pyrn.coverage");
+    cfg.cov_sysmon = true;
+    cfg.cov_out = Some(cov.clone());
+    cfg.cov_source = vec!["measured".to_owned()];
+    let report = execute_cold_run(&cfg)
+        .await
+        .expect("coverage with suppressed pytest-cov");
+    assert_eq!((report.exit_code, report.passed), (0, 3), "{report:?}");
+    assert!(
+        !tmp.path()
+            .join("site-packages/pytest_cov/imported")
+            .exists()
+    );
+    let (executed, missing, _) =
+        read_coverage_file_entry(&cfg.python_exe, &cfg.project_root, &cov, "measured.py");
+    assert_eq!(missing, [2, 4]);
+    assert_eq!(executed, [1, 3, 5, 6, 7, 8, 9, 10]);
+}
+
 #[tokio::test]
 async fn cold_coverage_captures_session_fixture_teardown_matching_pytest_and_threshold() {
     let Some(python) = test_python_with_coverage() else {

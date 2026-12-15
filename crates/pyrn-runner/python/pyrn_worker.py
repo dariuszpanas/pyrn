@@ -10597,6 +10597,9 @@ def _has_custom_runtest_hooks(
         for impl in get_hookimpls():
             if impl.plugin is worker_plugin:
                 continue
+            if hname == "pytest_runtest_call" and impl.plugin is worker_plugin.no_cover_plugin:
+                # _check_fast_path rejects both marked items and requests for no_cover.
+                continue
             if input_plugin is not None and hname == "pytest_pyfunc_call" and impl.plugin is input_plugin:
                 continue
             mod = getattr(impl.function, "__module__", "") or ""
@@ -10693,6 +10696,7 @@ class _WorkerPlugin:
     """Lightweight pytest plugin to track deselected items, collected modules, reports, and errors."""
 
     def __init__(self, root_str: str, root_lower: str, module_cls: type[Any]) -> None:
+        self.no_cover_plugin: Any = None
         self._root_str = root_str
         self._root_lower = root_lower
         self._module_cls = module_cls
@@ -12599,6 +12603,8 @@ def _check_fast_path(
     for marker in item.iter_markers():
         if marker.name != "parametrize":
             return False, []
+    if "no_cover" in getattr(item, "fixturenames", ()):
+        return False, []
 
     callspec = getattr(item, "callspec", None)
     param_names = set(callspec.params.keys()) if callspec is not None else set()
@@ -14320,6 +14326,7 @@ def _compute_sanitized_addopts_override(
     config_file: str | None,
     extra_pytest_args: list[str],
     seed_args: list[str],
+    configured_plugins: list[str],
 ) -> str | None:
     """Inspect active pytest config `addopts`; return sanitized `-o addopts=...` value ONLY if conflicts exist."""
     inifile, overrides = _extract_ini_overrides_and_inifile(config_file, extra_pytest_args)
@@ -14362,6 +14369,8 @@ def _compute_sanitized_addopts_override(
         return None
     if not tokens:
         return None
+    # Remember explicit plugin requests even when the worker strips them from addopts.
+    configured_plugins.extend(_extract_p_plugin_args(tokens))
     kept = _strip_conflicting_addopts(tokens)
     if kept == tokens:
         return None
@@ -14411,51 +14420,46 @@ def _extract_p_plugin_args(tokens: list[str] | tuple[str, ...]) -> list[str]:
     return out
 
 
-def _xdist_plugin_installed() -> bool:
-    """Return True when pytest-xdist's `xdist` plugin is discoverable without importing it."""
+def _pytest_plugin_installed(module: str, distribution: str, names: tuple[str, ...]) -> bool:
+    """Check for a pytest11 entry point without importing a suppressed plugin."""
     import importlib.metadata
     import importlib.util
 
     try:
-        spec = importlib.util.find_spec("xdist")
+        spec = importlib.util.find_spec(module)
     except (ImportError, ValueError, AttributeError):
         return False
     if spec is None:
         return False
     try:
-        dist = importlib.metadata.distribution("pytest-xdist")
+        dist = importlib.metadata.distribution(distribution)
     except importlib.metadata.PackageNotFoundError:
         try:
             return any(
-                ep.name == "xdist"
+                ep.name in names
                 for ep in importlib.metadata.entry_points(group="pytest11")
             )
         except Exception:
             return False
     except Exception:
         return False
-    return any(ep.group == "pytest11" and ep.name == "xdist" for ep in dist.entry_points)
+    return any(ep.group == "pytest11" and ep.name in names for ep in dist.entry_points)
 
 
-def _register_disabled_xdist_group_marker(
+def _restore_suppressed_markers(
     py_config: Any,
     extra_pytest_args: list[str],
     orig_env_addopts: str | None,
-) -> None:
-    """Preserve `xdist_group` marker registration when pyrn suppresses an installed `pytest-xdist`."""
+    configured_plugins: list[str],
+) -> bool:
+    """Restore markers of plugins PyRN suppressed. Return whether to provide no_cover."""
     pm = py_config.pluginmanager
-    if pm.hasplugin("xdist") or pm.hasplugin("xdist.plugin") or not pm.is_blocked("xdist"):
-        return
-
-    existing_markers = py_config.getini("markers") or ()
-    if any(
-        isinstance(line, str)
-        and line.split(":", 1)[0].split("(", 1)[0].strip() == "xdist_group"
-        for line in existing_markers
-    ):
-        return
-
-    user_plugin_args = _extract_p_plugin_args(extra_pytest_args)
+    existing_markers = {
+        line.split(":", 1)[0].split("(", 1)[0].strip()
+        for line in py_config.getini("markers") or ()
+        if isinstance(line, str)
+    }
+    user_plugin_args = configured_plugins + _extract_p_plugin_args(extra_pytest_args)
     ini_addopts = py_config.getini("addopts")
     if isinstance(ini_addopts, (list, tuple)):
         user_plugin_args.extend(_extract_p_plugin_args(ini_addopts))
@@ -14470,18 +14474,32 @@ def _register_disabled_xdist_group_marker(
         if part.strip()
     )
 
-    if any(arg in ("no:xdist", "no:xdist.plugin") for arg in user_plugin_args):
-        return
-
     autoload_disabled = bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")) or bool(
         getattr(py_config.option, "disable_plugin_autoload", False)
     )
-    explicit_xdist = any(arg in ("xdist", "xdist.plugin") for arg in user_plugin_args)
-    if autoload_disabled and not explicit_xdist:
-        return
 
-    if _xdist_plugin_installed():
+    def suppressed(name: str, *aliases: str) -> bool:
+        names = (name, *aliases)
+        return (
+            pm.is_blocked(name)
+            and not any(pm.hasplugin(n) or "no:" + n in user_plugin_args for n in names)
+            and (not autoload_disabled or any(n in user_plugin_args for n in names))
+        )
+
+    if (
+        "xdist_group" not in existing_markers
+        and suppressed("xdist", "xdist.plugin")
+        and _pytest_plugin_installed("xdist", "pytest-xdist", ("xdist",))
+    ):
         py_config.addinivalue_line("markers", _XDIST_GROUP_MARKER_LINE)
+    if not (
+        suppressed("cov", "pytest_cov", "pytest_cov.plugin")
+        and _pytest_plugin_installed("pytest_cov", "pytest-cov", ("pytest_cov", "cov"))
+    ):
+        return False
+    if "no_cover" not in existing_markers:
+        py_config.addinivalue_line("markers", "no_cover: disable coverage for this test.")
+    return True
 
 
 def main() -> int:
@@ -14715,6 +14733,28 @@ def main() -> int:
                     active_tr.end_fixture_setup(fixturedef, token)
 
     fixture_trace_plugin = _FixtureTracePlugin()
+
+    class _NoCoverHook:
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_call(self, item: Any) -> Any:
+            # Pytest-cov leaves fixture setup and teardown covered. The daemon can
+            # change controllers between units, so consult the current one here.
+            if not cov_running or not (
+                item.get_closest_marker("no_cover") or "no_cover" in getattr(item, "fixturenames", ())
+            ):
+                yield
+                return
+            cov_ctrl.stop()
+            try:
+                yield
+            finally:
+                cov_ctrl.start()
+
+    class _NoCoverPlugin(_NoCoverHook):
+        @pytest.fixture
+        def no_cover(self) -> None:
+            """Request the same call-phase exclusion as pytest.mark.no_cover."""
+
     input_plugin = _item_input_plugin(pytest, tracer, _get_trusted_dirs()[0]) if check_items else None
 
     pytest_args: list[str] = [
@@ -14747,11 +14787,12 @@ def main() -> int:
         if extra_seed not in seed_args and Path(extra_seed).exists():
             seed_args.append(extra_seed)
 
+    configured_plugins: list[str] = []
     if "sanitized_addopts" in cfg:
         sanitized_addopts: str | None = cfg.get("sanitized_addopts")
     else:
         sanitized_addopts = _compute_sanitized_addopts_override(
-            project_root, config_file, extra_pytest_args, seed_args
+            project_root, config_file, extra_pytest_args, seed_args, configured_plugins
         )
     if sanitized_addopts is not None:
         pytest_args.extend(["-o", f"addopts={sanitized_addopts}"])
@@ -14794,9 +14835,16 @@ def main() -> int:
             if input_plugin is not None:
                 boot_plugins.append(input_plugin)
             py_config = _prepareconfig(pytest_args, plugins=boot_plugins)
-            _register_disabled_xdist_group_marker(
-                py_config, extra_pytest_args, orig_env_addopts
-            )
+            if _restore_suppressed_markers(
+                py_config, extra_pytest_args, orig_env_addopts, configured_plugins
+            ):
+                worker_plugin.no_cover_plugin = _NoCoverPlugin()
+            elif py_config.pluginmanager.hasplugin("pytest_cov.plugin"):
+                # An explicit -p pytest_cov.plugin provides the fixture and marker,
+                # but only PyRN controls the worker's coverage.py instance.
+                worker_plugin.no_cover_plugin = _NoCoverHook()
+            if worker_plugin.no_cover_plugin is not None:
+                py_config.pluginmanager.register(worker_plugin.no_cover_plugin, "pyrn-no-cover")
             py_config._do_configure()
             session = Session.from_config(py_config)
             py_config.hook.pytest_sessionstart(session=session)

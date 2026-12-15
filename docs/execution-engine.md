@@ -359,6 +359,14 @@ Any item that fails any check runs through pytest's full `item.ihook.pytest_runt
 
 ## Built-in `--cov-sysmon` coverage
 
+!!! note "Unreleased"
+    When pytest-cov is installed and would normally load, PyRN
+    [preserves its `no_cover` marker and fixture](changelog.md#unreleased).
+    Use `@pytest.mark.no_cover` or request the `no_cover` fixture to pause
+    measurement during the test call. Setup and teardown still count. Both forms
+    work with strict markers and warnings treated as errors. Explicitly disabling
+    the plugin with `-p no:cov` also disables this compatibility behavior.
+
 Passing `--cov-sysmon`, bare `--cov`, or any `--cov-*` flag enables CPython 3.12+ `COVERAGE_CORE=sysmon` coverage without `pytest-cov`:
 
 - Each cold-run worker starts coverage right after `import pytest` and before `_prepareconfig` (recording import-time project/conftest lines without wasting cycles tracing pytest's own boot), writes to its own isolated `.coverage.<worker_id>.g<restarts>` shard in an ephemeral temp directory outside the repository, checkpoints durably after each unit's fixture teardown (`collector.flush_data() + data.write()`) so hard crashes preserve completed test and module/package teardown coverage, and keeps coverage active through final session fixture teardown, `pytest_sessionfinish`, and `pytest_unconfigure` before persisting inside a shutdown `finally` block (so failing session teardown hooks still persist their measured lines while failing the run).

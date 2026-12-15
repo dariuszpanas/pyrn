@@ -8,6 +8,12 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve pytest-cov's `no_cover` marker and fixture when PyRN suppresses the
+  installed plugin. Strict collection works and coverage excludes only the test
+  call, keeping fixture setup and teardown measured.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added
