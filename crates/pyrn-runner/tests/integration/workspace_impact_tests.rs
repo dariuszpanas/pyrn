@@ -120,6 +120,19 @@ async fn isolated_workspace_change_preserves_unrelated_result_and_empty_collecti
         ..UnifiedRunOptions::default()
     };
     let run = |opts| execute_unified_run_with_env(opts, Some(&env));
+    // A standalone trace should distinguish pytest's own discovery from
+    // tests that actually read the manifest, even without symbol tracing.
+    let trace = work.path().join("baseline.json");
+    let standalone = UnifiedRunOptions {
+        run: RunConfig {
+            trace_symbols: false,
+            ..full.run.clone()
+        },
+        cache: false,
+        trace_out: Some(trace.clone()),
+        ..full.clone()
+    };
+    assert_eq!(run(&standalone).await.unwrap().report.passed, 2);
     let cold = run(&full).await.unwrap().report;
     assert_eq!((cold.passed, cold.deselected), (2, 1), "{cold:?}");
     assert_eq!(cold.empty_collected_files.len(), 1, "{cold:?}");
@@ -135,6 +148,14 @@ async fn isolated_workspace_change_preserves_unrelated_result_and_empty_collecti
         base_ref: Some("HEAD".to_owned()),
         ..full.clone()
     };
+    let replay = UnifiedRunOptions {
+        cache: false,
+        trace_in: Some(trace),
+        ..partial.clone()
+    };
+    let selected = run(&replay).await.unwrap().impact.unwrap();
+    assert_eq!(selected.impacted_test_files, 1, "{selected:?}");
+    assert_eq!(selected.impacted[0].test_file, "packages/a/tests/test_a.py");
     let changed = run(&partial).await.unwrap();
     let impact = changed.impact.unwrap();
     assert_eq!(

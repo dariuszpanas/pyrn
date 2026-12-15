@@ -228,6 +228,21 @@ pub fn open_cas_cache_recovering(path: &Path) -> Result<CasTestCache> {
     }
 }
 
+// Exported traces must carry the same startup evidence as cache-seeding runs.
+// A warm daemon may already have loaded its pytest configuration.
+fn extend_trace_plan(config: &mut RunConfig, graph: &DependencyGraph, daemon: bool) {
+    let mut plan = graph.fixture_trace_plan();
+    if !daemon && graph.has_isolated_workspace() {
+        plan.insert("\0workspace-config:v1".to_owned(), Vec::new());
+    }
+    if !plan.is_empty() {
+        config
+            .reflect_symbol_lines
+            .get_or_insert_with(|| graph.collect_reflect_symbol_lines())
+            .extend(plan);
+    }
+}
+
 /// Execute the unified `pyrn` pipeline:
 /// 1. When neither `--tia` nor `--cache` is enabled, runs directly in cold or `--daemon` pool.
 /// 2. When `--tia` and/or `--cache` is enabled:
@@ -506,13 +521,7 @@ pub async fn execute_unified_run_with_env(
         {
             let graph =
                 DependencyGraph::build(&tree, None, GraphConfig::from_project(cand_pyrn_cfg));
-            let plan = graph.fixture_trace_plan();
-            if !plan.is_empty() {
-                let lines = exec_cfg
-                    .reflect_symbol_lines
-                    .get_or_insert_with(|| graph.collect_reflect_symbol_lines());
-                lines.extend(plan);
-            }
+            extend_trace_plan(&mut exec_cfg, &graph, opts.daemon);
         }
         let (mut report, streamed_live) = if opts.daemon {
             let rep = execute_via_daemon(&exec_cfg).await?;
@@ -1788,16 +1797,7 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.reflect_symbol_lines = Some(graph.collect_reflect_symbol_lines());
         }
         if exec_cfg.trace {
-            let mut plan = graph.fixture_trace_plan();
-            if workspace.is_some() {
-                plan.insert("\0workspace-config:v1".to_owned(), Vec::new());
-            }
-            if !plan.is_empty() {
-                exec_cfg
-                    .reflect_symbol_lines
-                    .get_or_insert_with(BTreeMap::new)
-                    .extend(plan);
-            }
+            extend_trace_plan(&mut exec_cfg, &graph, use_daemon);
         }
         let can_stream_cold_live =
             emit_ndjson_after && !use_daemon && cached_count == 0 && empty_cached_count == 0;
