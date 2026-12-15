@@ -50,8 +50,8 @@ Check the names your suite computes **before** connecting to a shared service. B
 PyRN removes inherited xdist variables. An xdist-only lookup such as
 `os.getenv("PYTEST_XDIST_WORKER", "master")` can therefore give every worker the same name.
 
-!!! note "Unreleased"
-    The [unreleased version](changelog.md#unreleased) can supply `gw0`, `gw1` and so on
+!!! note "New in 0.7.0"
+    [PyRN 0.7.0](changelog.md#070-2026-12-14) can supply `gw0`, `gw1` and so on
     before Python starts. Enable this option in `.pyrn.toml` for suites that parse those names.
 
 ```toml

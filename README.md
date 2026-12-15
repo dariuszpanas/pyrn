@@ -112,10 +112,10 @@ include compact updates, plain logs and a final report only.
 ### GitHub Actions
 
 After checking out your project and installing its test dependencies, add this step.
-The `v0.6.0` Action installs the matching CLI automatically.
+The `v0.7.0` Action installs the matching CLI automatically.
 
 ```yaml
-- uses: dariuszpanas/pyrn@v0.6.0
+- uses: dariuszpanas/pyrn@v0.7.0
   with:
     command: run
     role: verify

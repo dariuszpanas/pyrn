@@ -22,7 +22,7 @@ Add the pure in-memory core to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-pyrn-core = { version = "0.6.0", default-features = false }
+pyrn-core = { version = "0.7.0", default-features = false }
 ```
 
 Verify a zero-FFI build at any time with:
@@ -30,6 +30,23 @@ Verify a zero-FFI build at any time with:
 ```sh
 cargo check -p pyrn-core --no-default-features
 ```
+
+## Upgrading from 0.6
+
+Use `PyrnConfig::default()` and the constructors on `ChangedFileSpec` to pick up
+the new fields. Existing Rust struct literals need updating.
+
+- `PyrnConfig.xdist_worker_id` and `WorkerSpawnSpec.xdist_worker_id` default to
+  off in the CLI. Enable both when building custom workers that rely on xdist names.
+- Set `PyrnConfig.implicit_fixture_requests` when plugins or options can add
+  fixture requests outside the indexed Python files. Pure in-memory plans have
+  no installed plugin inventory.
+- Leave `ChangedFileSpec.same_fixture_exports` false for caller-supplied changes.
+  `diff_trees_with_symbols` compares both revisions for you. Serializing a
+  change list drops this evidence, so replay may select more tests.
+- `ImpactResult.selected_nodeids_by_file` lists selectors for partially selected
+  files. An impacted file missing from the map remains selected in full.
+  The JSON field is omitted when the map is empty.
 
 ## Implementing `TreeSource`
 

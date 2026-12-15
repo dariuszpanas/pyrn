@@ -7,10 +7,18 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
 ### Added
 
 - Set `[runner].xdist_worker_id = true` to give cold and daemon workers an xdist-style
   `PYTEST_XDIST_WORKER` value before `conftest.py` loads. The default remains off (#478).
+
+### Changed
+
+- Rust callers that construct `PyrnConfig`, `WorkerSpawnSpec`, `ChangedFileSpec`
+  or `ImpactResult` directly need to supply the new fields. JSON plans include
+  `impact.selected_nodeids_by_file` only for partial file selections.
 
 ### Fixed
 

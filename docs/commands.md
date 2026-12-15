@@ -469,7 +469,7 @@ pyrn self update [--dry-run] [--version <VERSION>] [--json]
 | --- | --- | --- | --- |
 | `status`, `update` | `--json` | `false` | Emit structured `pyrn.v1` JSON (`self.status` or `self.update`) to `stdout`. |
 | `update` | `--dry-run` | `false` | Print the planned update command without modifying the installation. |
-| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.6.0` or `v0.6.0`). |
+| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.7.0` or `v0.7.0`). |
 
 ---
 
