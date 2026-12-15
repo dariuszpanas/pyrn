@@ -28018,7 +28018,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_migrations_and_fingerprint_preserve_target_packages_and_skip_root_build_dirs() {
+    fn discovery_and_fingerprints_distinguish_pytest_defaults_from_explicit_build_targets() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let write = |rel: &str, body: &str| {
@@ -28046,24 +28046,24 @@ mod tests {
             "tests/site/test_site.py",
             "def test_site():\n    assert True\n",
         );
-        // Root build directories (without `__init__.py`) MUST be skipped everywhere, including
-        // when targeted explicitly at walk depth 0 (staying in sync with `scan_repo_fingerprint`).
-        write("target/debug/test_ignored.py", "def test_bad(): pass\n");
-        write("build/test_build_ignored.py", "def test_bad(): pass\n");
-        write("build/sub/test_sub_ignored.py", "def test_bad(): pass\n");
+        // Pytest recurses into target/ by default. build/ is excluded from
+        // recursive collection, but initial paths take precedence.
+        write("target/debug/test_generated.py", "def test_bad(): pass\n");
+        write("build/test_build.py", "def test_bad(): pass\n");
+        write("build/sub/test_sub.py", "def test_bad(): pass\n");
 
         let cfg = PyrnConfig::default();
         for targets in [vec!["tests".to_owned()], vec![".".to_owned()]] {
             let files = discover_test_files(root, &targets, None, &cfg).unwrap();
             let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
-            assert_eq!(
-                rels,
-                vec![
-                    "tests/site/test_site.py",
-                    "tests/target/test_attestation.py"
-                ],
-                "targets={targets:?} should discover tests/target and tests/site while skipping root build/target dirs"
-            );
+            let mut expected = vec![
+                "tests/site/test_site.py",
+                "tests/target/test_attestation.py",
+            ];
+            if targets[0] == "." {
+                expected.insert(0, "target/debug/test_generated.py");
+            }
+            assert_eq!(rels, expected, "targets={targets:?}");
         }
         let target_only =
             discover_test_files(root, &["tests/target".to_owned()], None, &cfg).unwrap();
@@ -28074,12 +28074,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["tests/target/test_attestation.py"]
         );
-        for skipped_target in ["build", "build/sub", "target"] {
-            let skipped =
-                discover_test_files(root, &[skipped_target.to_owned()], None, &cfg).unwrap();
-            assert!(
-                skipped.is_empty(),
-                "explicit root build target '{skipped_target}' must stay skipped to match scan_repo_fingerprint"
+        for (target, expected) in [
+            (
+                "build",
+                vec!["build/sub/test_sub.py", "build/test_build.py"],
+            ),
+            ("build/sub", vec!["build/sub/test_sub.py"]),
+            ("target", vec!["target/debug/test_generated.py"]),
+        ] {
+            let files = discover_test_files(root, &[target.to_owned()], None, &cfg).unwrap();
+            assert_eq!(
+                files
+                    .iter()
+                    .map(|f| f.rel_path.as_str())
+                    .collect::<Vec<_>>(),
+                expected
             );
         }
 
@@ -28091,7 +28100,12 @@ mod tests {
                 .contains_key("tests/target/test_attestation.py")
         );
         assert!(fp_v1.test_files.contains_key("tests/site/test_site.py"));
-        assert!(!fp_v1.test_files.contains_key("build/test_build_ignored.py"));
+        assert!(
+            fp_v1
+                .test_files
+                .contains_key("target/debug/test_generated.py")
+        );
+        assert!(!fp_v1.test_files.contains_key("build/test_build.py"));
 
         write(
             "src/demo/target/models.py",

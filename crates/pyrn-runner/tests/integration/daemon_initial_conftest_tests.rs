@@ -557,6 +557,38 @@ def test_read():
 }
 
 #[tokio::test]
+async fn explicit_build_target_cannot_retain_an_unindexed_import() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(&repo, "pytest.ini", "[pytest]\n");
+    write_rel(&repo, "build/support.py", "VALUE = 1\n");
+    write_rel(
+        &repo,
+        "build/test_generated.py",
+        "from support import VALUE\ndef test_generated(): assert VALUE == 1\n",
+    );
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.clone()),
+        targets: vec!["build".into()],
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let first = execute_via_daemon(&cfg).await.unwrap();
+    write_rel(&repo, "build/support.py", "VALUE = 222\n");
+    let edited = execute_via_daemon(&cfg).await.unwrap();
+    stop_daemon(&repo, &cache, &python, handle).await;
+    assert_eq!((first.exit_code, first.passed), (0, 1));
+    assert_eq!((edited.exit_code, edited.failed), (1, 1));
+}
+
+#[tokio::test]
 async fn warm_daemon_discards_imports_from_patched_env_and_mutated_conftest_instances() {
     let Some(python) = test_python() else {
         return;

@@ -2177,6 +2177,12 @@ async fn execute_daemon_run_locked(
     // When `--cov` is requested on a pool that already imported repo modules in an earlier run,
     // recycle fresh workers so module-level `def`/`class`/import lines are accurately measured.
     let cov_needs_fresh_imports = effective_cov_sysmon && rt.pool_has_executed_runs;
+    // An explicit directory can override pytest's norecursedirs. If a test
+    // is absent from the daemon's normal scan, we cannot see edits to its
+    // neighboring imports either. Never reuse a live session for that case.
+    let untracked_selection = files.iter().any(|file| {
+        file.rel_path.ends_with(".py") && !new_fp.test_files.contains_key(&file.rel_path)
+    });
     let boot_absence_changed = rt.pool.iter().any(|worker| {
         worker.boot_absent_assets.as_ref().is_none_or(|assets| {
             assets
@@ -2192,6 +2198,7 @@ async fn execute_daemon_run_locked(
         || flags_changed
         || initial_conftests_changed
         || cov_needs_fresh_imports
+        || (untracked_selection && rt.pool_has_executed_runs)
         || base_parallel_count < rt.base_lanes.len();
 
     if must_recycle {
@@ -2502,6 +2509,8 @@ async fn execute_daemon_run_locked(
         acknowledged_runtime_fp = None;
     }
 
+    // An untracked import can also be used by the next, unrelated request.
+    let finalized_sessions = finalized_sessions || untracked_selection;
     // Custom completion validation must run before the client sees success. Such
     // sessions cannot stay warm; once the reply flushes, the daemon pre-warms a
     // fresh replacement pool using the active `spawn_spec` and `base_lanes`.
