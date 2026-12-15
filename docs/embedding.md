@@ -41,6 +41,13 @@ the new fields. Existing Rust struct literals need updating.
 
 - `PyrnConfig.xdist_worker_id` and `WorkerSpawnSpec.xdist_worker_id` default to
   off in the CLI. Enable both when building custom workers that rely on xdist names.
+- Leave `PyrnConfig.workspace` unset unless the project can guarantee
+  [workspace isolation](configuration.md#isolated-uv-workspaces). Provide both
+  the base and candidate trees for [dependency comparisons](tia.md#workspace-dependency-changes).
+- Set `PyrnConfig.follow_python_children` and `WorkerSpawnSpec.follow_python_children`
+  together to opt into [Python child tracing](tia.md#isolated-python-children).
+  Preserve the worker's `DynamicTestTrace.verified_python_child` evidence and
+  the original process observations. Set the field to `None` for older traces.
 - Set `PyrnConfig.implicit_fixture_requests` when plugins or options can add
   fixture requests, call test helpers or import modules outside the indexed
   Python files. Pure in-memory plans have no installed plugin inventory.

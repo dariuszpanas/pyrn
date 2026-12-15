@@ -2105,6 +2105,7 @@ tainted_fixtures = [\"live_server\"]\n\
 [runner]\n\
 worker_mem_mb = 300\n\
 # xdist_worker_id = true  # Export PYTEST_XDIST_WORKER=gw<slot> for per-worker resources\n\
+# follow_python_children = true  # Verify inputs from supported pyrn.child calls\n\
 pure_autouse_guards = []\n\
 serial_markers = []\n"
             );
