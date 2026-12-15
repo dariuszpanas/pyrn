@@ -2060,47 +2060,57 @@ fn is_ignored_builtin_or_disabled_plugin(name: &str) -> bool {
     )
 }
 
+/// Match pytest's preparse of both `-p name` and `-pname` arguments.
+fn plugin_arguments(tokens: &[String]) -> impl Iterator<Item = &str> {
+    let mut args = tokens.iter();
+    std::iter::from_fn(move || {
+        while let Some(arg) = args.next() {
+            if let Some(attached) = arg.strip_prefix("-p") {
+                let name = if attached.is_empty() {
+                    args.next()?.as_str()
+                } else {
+                    attached
+                };
+                if !name.trim().is_empty() {
+                    return Some(name.trim());
+                }
+            }
+        }
+        None
+    })
+}
+
+pub(crate) fn requests_plugin(tokens: &[String]) -> bool {
+    // A later block cannot undo a plugin's import-time side effects.
+    plugin_arguments(tokens).any(|name| !name.starts_with("no:"))
+}
+
 fn collect_active_plugins_from_tokens(
     tokens: &[String],
     active: &mut Vec<String>,
     disabled: &mut BTreeSet<String>,
 ) {
-    let mut i = 0usize;
-    while i < tokens.len() {
-        let tok = tokens[i].as_str();
-        if tok == "--" {
-            break;
-        }
-        let val = if tok == "-p" {
-            i += 1;
-            let Some(next) = tokens.get(i) else {
-                break;
-            };
-            next.as_str()
-        } else if let Some(rest) = tok.strip_prefix("-p")
-            && !rest.is_empty()
-            && !tok.starts_with("--")
-        {
-            rest
-        } else {
-            i += 1;
-            continue;
-        };
-        let clean = val.trim();
-        if let Some(blocked) = clean.strip_prefix("no:") {
-            let blocked_name = blocked.trim();
-            if !blocked_name.is_empty() {
-                disabled.insert(blocked_name.to_owned());
-                active.retain(|p| p != blocked_name);
+    for arg in plugin_arguments(tokens) {
+        if let Some(blocked) = arg.strip_prefix("no:") {
+            let name = blocked.trim();
+            if !name.is_empty() {
+                disabled.insert(name.to_owned());
+                if !name.starts_with("pytest_") {
+                    disabled.insert(format!("pytest_{name}"));
+                }
+                active.retain(|p| !disabled.contains(p));
             }
-        } else if !clean.is_empty()
-            && !is_ignored_builtin_or_disabled_plugin(clean)
-            && !disabled.contains(clean)
-            && !active.iter().any(|p| p == clean)
-        {
-            active.push(clean.to_owned());
+        } else {
+            // pytest's consider_pluginarg explicitly re-enables a previously
+            // blocked plugin and its pytest_ alias in argument order.
+            disabled.remove(arg);
+            if !arg.starts_with("pytest_") {
+                disabled.remove(&format!("pytest_{arg}"));
+            }
+            if !is_ignored_builtin_or_disabled_plugin(arg) && !active.iter().any(|p| p == arg) {
+                active.push(arg.to_owned());
+            }
         }
-        i += 1;
     }
 }
 
@@ -28445,6 +28455,26 @@ mod tests {
         let kept_val =
             effective_worker_pytest_args_with_env(root, &base, None, &[], Some("-f -k -f -- -f"));
         assert_eq!(kept_val, vec!["-k", "-f", "--", "-f"]);
+    }
+
+    #[test]
+    fn repeated_plugin_arguments_unblock_in_order_but_keep_import_effects() {
+        let mut active = Vec::new();
+        let mut disabled = BTreeSet::new();
+        let block = ["-p".to_owned(), "no:extras".to_owned()];
+        assert!(!requests_plugin(&block));
+        collect_active_plugins_from_tokens(&block, &mut active, &mut disabled);
+        assert!(disabled.contains("extras") && disabled.contains("pytest_extras"));
+
+        let enable = ["-pextras".to_owned()];
+        collect_active_plugins_from_tokens(&enable, &mut active, &mut disabled);
+        assert!(disabled.is_empty());
+        assert_eq!(active, ["extras"]);
+
+        let later_block = ["-p", "extras", "-pno:extras"].map(str::to_owned);
+        collect_active_plugins_from_tokens(&later_block, &mut active, &mut disabled);
+        assert!(active.is_empty());
+        assert!(requests_plugin(&later_block));
     }
 
     #[test]

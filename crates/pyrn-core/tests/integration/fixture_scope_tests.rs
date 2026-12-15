@@ -279,6 +279,7 @@ fn implicit_plugin_requests_cover_files_without_static_parameters() {
             format!("{FIXTURES}\ndef pytest_collection_modifyitems(items):\n    pass\n"),
         ),
         ("pytest.ini", "[pytest]\npythonpath = ../extra\n".to_owned()),
+        ("pytest.ini", "[pytest]\nusefixtures = client\n".to_owned()),
     ] {
         let mut base = suite(false);
         base.insert(path, source.as_bytes().to_vec());
@@ -286,6 +287,9 @@ fn implicit_plugin_requests_cover_files_without_static_parameters() {
             "tests/test_other.py",
             b"def test_other(): assert True\n".to_vec(),
         );
+        let graph =
+            pyrn_core::DependencyGraph::build(&base, None, pyrn_core::GraphConfig::default());
+        assert!(graph.config.project.implicit_fixture_requests, "{source}");
         let mut edited = base.clone();
         edited.insert("provider.py", b"def number(): return 20\n".to_vec());
         let opts = PlanOptions::default();

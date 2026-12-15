@@ -782,6 +782,7 @@ pub async fn execute_unified_run_with_env(
         || env_addopts.is_some_and(|v| !v.is_empty())
         || !effective_discovery.usefixtures.is_empty()
         || !effective_discovery.active_plugins.is_empty()
+        || discovery::requests_plugin(&run_cfg.extra_pytest_args)
         || effective_discovery.doctest_modules
         || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty())
         || (env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)

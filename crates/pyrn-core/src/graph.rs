@@ -2067,6 +2067,7 @@ impl DependencyGraph {
             if config.project.workspace.is_none() {
                 config.project.workspace = detected_proj.workspace;
             }
+            config.project.implicit_fixture_requests |= detected_proj.implicit_fixture_requests;
             if config.project.source_roots.is_empty() {
                 config.project.source_roots = detected_proj.source_roots;
             }
@@ -2226,10 +2227,8 @@ impl DependencyGraph {
         if let Some(path) = config.project.pytest_config_source.as_deref() {
             if let Some(raw) = tree.get(path) {
                 let options = String::from_utf8_lossy(raw).to_ascii_lowercase();
-                if options.contains("usefixtures") {
-                    config.conftest_policy = ConftestPolicy::StrictAllImports;
-                }
-                config.project.implicit_fixture_requests |= options.contains("addopts");
+                config.project.implicit_fixture_requests |=
+                    options.contains("usefixtures") || options.contains("addopts");
             } else {
                 config.project.implicit_fixture_requests = true;
             }

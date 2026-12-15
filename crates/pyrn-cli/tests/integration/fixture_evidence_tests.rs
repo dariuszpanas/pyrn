@@ -323,8 +323,42 @@ fn fixture_import_evidence_matches_pytest_through_cache_and_plugin_changes() {
     assert_eq!(plan(true, true)["selected_nodeids_count"], 3);
     let impacted = run("file", true, true, 1);
     let reference = pytest(1);
+    let plugins = ["-p", "no:requests_plugin", "-p", "requests_plugin"];
+    let explicit_reference = output(
+        command(&python, root)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .args(["-m", "pytest", "-q"])
+            .args(plugins),
+        1,
+    );
+    output(
+        command(binary, root)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .args(["run", "--python"])
+            .arg(&python)
+            .args(["-w", "1", "--base", "HEAD", "--json-out"])
+            .arg(&report)
+            .arg("--cache-dir")
+            .arg(tmp.path().join("cache-file"))
+            .arg("--")
+            .args(plugins),
+        1,
+    );
+    let explicit: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
     for id in [CLIENT, PLAIN, OTHER] {
         assert!(reference.contains(id), "{reference}");
+        assert!(
+            String::from_utf8_lossy(&explicit_reference.stdout).contains(id),
+            "{explicit_reference:?}"
+        );
+        assert!(
+            explicit["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["nodeid"] == id && r["outcome"] == "error"),
+            "{explicit}"
+        );
         assert!(
             impacted["results"]
                 .as_array()
