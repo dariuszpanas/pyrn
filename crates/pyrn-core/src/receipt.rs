@@ -466,6 +466,7 @@ impl RunMetrics {
 /// Extract the most informative error line from a traceback or message.
 #[must_use]
 pub fn first_useful_line(text: &str) -> &str {
+    let mut promoted_warning = None;
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with("E   ")
@@ -476,6 +477,17 @@ pub fn first_useful_line(text: &str) -> &str {
         {
             return t;
         }
+        // A filter can promote a warning to an exception, including in
+        // session teardown. A later assertion or error still takes priority.
+        if let Some((category, _)) = t.split_once(':')
+            && category.ends_with("Warning")
+            && !category.contains(char::is_whitespace)
+        {
+            promoted_warning = Some(t);
+        }
+    }
+    if let Some(line) = promoted_warning {
+        return line;
     }
     text.lines()
         .map(str::trim)

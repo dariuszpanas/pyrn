@@ -656,6 +656,15 @@ fn policy_reads_authoritative_config_from_base_tree_and_bounds_receipts() {
     let cap =
         CrashCapsule::from_failure("pyrn-test", "tests/unit/test_big.py::test_boom", &long_err);
     assert!(cap.summary.len() <= MAX_CRASH_CAPSULE_BYTES);
+    let trace = "Traceback (most recent call last):\n  ...\nDeprecationWarning: old API";
+    let cap = CrashCapsule::from_failure("pyrn-test", "teardown", trace);
+    assert_eq!(cap.summary, "teardown :: DeprecationWarning: old API");
+    let cap = CrashCapsule::from_failure(
+        "pyrn-test",
+        "teardown",
+        &format!("{trace}\nValueError: invalid"),
+    );
+    assert_eq!(cap.summary, "teardown :: ValueError: invalid");
     assert_eq!(ExecVerdict::Pass.as_str(), "pass");
     assert_eq!(ExecVerdict::Failed.as_str(), "failed");
     assert_eq!(ExecVerdict::Flaky.as_str(), "flaky");
