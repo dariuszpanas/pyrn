@@ -1463,6 +1463,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             metadata_root_absent: false,
             env_vars_read: BTreeSet::new(),
             taint_reasons: Vec::new(),
+            verified_fixture_imports: BTreeSet::new(),
             verified_reexport_bindings: BTreeSet::new(),
             verified_type_registries: BTreeSet::new(),
             verified_dataclass_field_reads: BTreeSet::new(),

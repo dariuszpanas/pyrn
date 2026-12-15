@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn find_test_python() -> Option<String> {
+pub(super) fn find_test_python() -> Option<String> {
     if let Ok(p) = std::env::var("PYRN_TEST_PYTHON")
         && !p.is_empty()
     {

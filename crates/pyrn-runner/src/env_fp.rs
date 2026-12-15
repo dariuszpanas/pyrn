@@ -15,7 +15,10 @@
 //!   lines (such as `import sys; sys.path.append(...)`), unresolved/broken interpreters, missing or
 //!   unreadable `site-packages`, broken symlinks, or walks exceeding safety caps.
 
+mod plugin_inventory;
+
 use crate::isolation::clean_canonical_path;
+pub use plugin_inventory::verified_empty_pytest_plugins;
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::tree::{InMemoryTree, TreeSource, normalize_rel_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -5412,6 +5415,61 @@ mod tests {
         write_file(&venv_site.join("pytest").join("submod.py"), b"VAL = 1\n");
 
         (exe_path, venv_site)
+    }
+
+    #[test]
+    fn plugin_inventory_requires_positive_evidence_and_rechecks_warm_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let venv = tmp.path().join("venv");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let (exe, site) = create_mock_venv(&venv, &tmp.path().join("base"), &root, false, "3.12.1");
+        let empty = BTreeMap::new();
+        let proof = |env: &BTreeMap<String, String>, paths: &[String]| {
+            verified_empty_pytest_plugins(&root, exe.to_str().unwrap(), env, paths)
+        };
+        assert!(proof(&empty, &[]));
+        write_file(&root.join("pytest.ini"), b"[pytest]\n");
+        assert!(proof(&empty, &[]));
+        write_file(&root.join("pytest.py"), b"pass\n");
+        assert!(!proof(&empty, &[]));
+        fs::remove_file(root.join("pytest.py")).unwrap();
+        let plugin = b"[pytest11]\ncustom = hooks\n";
+        for dir in [&site, &root, &root.join("src")] {
+            let path = dir.join("custom-1.0.dist-info/entry_points.txt");
+            write_file(&path, plugin);
+            assert!(!proof(&empty, &[]), "{}", path.display());
+            write_file(&path, b"[console_scripts]\ncustom = hooks:main\n");
+            assert!(proof(&empty, &[]));
+        }
+        let extra = root.join("extra");
+        write_file(&extra.join("custom.egg-info/entry_points.txt"), plugin);
+        assert!(!proof(&empty, &["extra".to_owned()]));
+        assert!(!proof(
+            &BTreeMap::from([("PYTHONPATH".to_owned(), "extra".to_owned())]),
+            &[]
+        ));
+        assert!(!proof(&empty, &["missing".to_owned()]));
+        assert!(proof(&empty, &[]));
+        let pth = site.join("custom.pth");
+        write_file(&pth, b"import hidden_hook\n");
+        assert!(!proof(&empty, &[]));
+        write_file(&pth, b"# inactive\n");
+        assert!(proof(&empty, &[]));
+        write_file(&root.join("sitecustomize.py"), b"pass\n");
+        assert!(!proof(&empty, &[]));
+        fs::remove_file(root.join("sitecustomize.py")).unwrap();
+        for name in ["PYTHONHOME", "PYTEST_ADDOPTS", "PYTEST_PLUGINS"] {
+            assert!(!proof(
+                &BTreeMap::from([(name.to_owned(), "custom".to_owned())]),
+                &[]
+            ));
+        }
+        write_file(
+            &venv.join("pyvenv.cfg"),
+            b"include-system-site-packages = true\nversion = 3.12\n",
+        );
+        assert!(!proof(&empty, &[]));
     }
 
     #[test]

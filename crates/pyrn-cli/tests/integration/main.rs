@@ -6,6 +6,7 @@ mod changed_paths_157_tests;
 mod cli_hardening_159_tests;
 mod cli_targets_tests;
 mod config_authority_tests;
+mod fixture_evidence_tests;
 mod pre_push_tests;
 mod round2_cli_tests;
 mod self_update_owner_tests;

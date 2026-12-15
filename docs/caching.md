@@ -57,6 +57,14 @@ cache exclusions removed.
     results. [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
     · [Verified prefix normalization](https://github.com/dariuszpanas/pyrn/issues/269)
 
+!!! note "Fixture providers (Unreleased)"
+    [Individual fixture consumers](tia.md#selecting-individual-fixture-consumers)
+    can retain separate cache keys when they share a test file. The worker
+    checks each eligible case even with file tracing. The optional
+    `verified_fixture_imports` field records import-only paths. An ordinary
+    read, a shared fixture or missing evidence keeps the corresponding input
+    in the cache key. Partial runs retain traces for the skipped siblings.
+
 !!! note "Shared fixture lifetimes in 0.6.0"
     Tests that share a discovered package fixture or package initializer lifecycle reuse
     results together. Selected consumers of a module fixture that may defer teardown also

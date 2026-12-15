@@ -415,6 +415,10 @@ struct RunArgs {
 
 #[derive(Args, Debug)]
 struct PlanArgs {
+    /// Inspect this Python environment for installed pytest plugins without running it.
+    #[arg(long)]
+    python: Option<String>,
+
     /// Target repository root directory.
     #[arg(long, alias = "project", default_value = ".")]
     repo: PathBuf,
@@ -1666,16 +1670,24 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         None
     };
 
-    // Static planning cannot inspect the worker's installed pytest11 hooks.
+    let env_values = collect_env_map();
+    // A source-only plan has no interpreter inventory. Never infer that the
+    // worker's plugin environment matches whichever Python is on PATH.
     if std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(|v| v.is_empty()) {
-        authoritative_config
-            .get_or_insert(cand_cfg)
-            .implicit_fixture_requests = true;
+        let cfg = authoritative_config.get_or_insert(cand_cfg);
+        cfg.implicit_fixture_requests |= args.python.as_deref().is_none_or(|python| {
+            !pyrn_runner::verified_empty_pytest_plugins(
+                &project_root,
+                python,
+                &env_values,
+                &cfg.source_roots,
+            )
+        });
     }
     let mut opts = PlanOptions {
         tier,
         role,
-        env_values: collect_env_map(),
+        env_values,
         explicit_changed,
         extra_ignore: normalize_ignore_entries(&project_root, &args.ignore),
         extra_ignore_globs: args.ignore_glob,
@@ -2730,6 +2742,7 @@ mod tests {
         let receipt_path = repo.path().join("out/receipt.json");
         let code = cmd_plan(
             PlanArgs {
+                python: None,
                 repo: repo.path().to_path_buf(),
                 base: None,
                 changed: vec!["src/app.py".to_owned()],

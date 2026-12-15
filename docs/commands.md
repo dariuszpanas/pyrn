@@ -278,6 +278,7 @@ If neither `--base` nor `--changed` is provided, `pyrn plan` conservatively sele
 | Flag | Alias | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
 | `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
+| `--python <PYTHON>` | — | — | unset | Inspect the selected interpreter's plugin search paths without starting Python. An isolated environment with a verified empty pytest plugin inventory can enable [fixture-specific selection](tia.md#selecting-individual-fixture-consumers). |
 | `--base <BASE>` | — | — | unset | Git base ref to diff the working tree against (read-only symbol-level AST diff). |
 | `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Marks present paths `ChangedSymbols::All` and absent paths `ChangedSymbols::Deleted` (while consulting `--base` when supplied for base-tree policy/Django authority). |
 | `--tier <TIER>` | — | — | `strict` | Confidence tier: `strict`, `transitive`, or `full`. |

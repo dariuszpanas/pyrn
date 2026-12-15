@@ -54,6 +54,7 @@ pub use discovery::{
 };
 pub use env_fp::{
     InterpreterEnvFingerprint, compute_interpreter_env_fingerprint, resolve_python_exe_for_project,
+    verified_empty_pytest_plugins,
 };
 pub use isolation::{
     CacheLayout, CoverageReportKind, CoverageReportOutcome, EMBEDDED_TRACE_PLUGIN_PY,
@@ -498,6 +499,21 @@ pub async fn execute_unified_run_with_env(
         let emit_ndjson = run_cfg.ndjson;
         let mut exec_cfg = run_cfg.clone();
         exec_cfg.ndjson = emit_ndjson && !opts.daemon;
+        // Standalone trace exports are also consumed by `plan --trace-in`.
+        // Without this evidence the worker retains ordinary file-wide reads.
+        if opts.trace_out.is_some()
+            && let Ok(tree) = InMemoryTree::load_from_fs(&project_root)
+        {
+            let graph =
+                DependencyGraph::build(&tree, None, GraphConfig::from_project(cand_pyrn_cfg));
+            let plan = graph.fixture_trace_plan();
+            if !plan.is_empty() {
+                let lines = exec_cfg
+                    .reflect_symbol_lines
+                    .get_or_insert_with(|| graph.collect_reflect_symbol_lines());
+                lines.extend(plan);
+            }
+        }
         let (mut report, streamed_live) = if opts.daemon {
             let rep = execute_via_daemon(&exec_cfg).await?;
             if !exec_cfg.trace {
@@ -751,13 +767,21 @@ pub async fn execute_unified_run_with_env(
     }
 
     let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
-    // Runtime additions can request fixtures outside the source-level closure.
-    if env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)
+    // A running daemon may have loaded plugins before the current on-disk
+    // inventory or client environment. Its startup contract omits that list.
+    if use_daemon
         || env_addopts.is_some_and(|v| !v.is_empty())
         || !effective_discovery.usefixtures.is_empty()
         || !effective_discovery.active_plugins.is_empty()
         || effective_discovery.doctest_modules
         || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty())
+        || (env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)
+            && !verified_empty_pytest_plugins(
+                &project_root,
+                &run_cfg.python_exe,
+                &env_map,
+                &effective_discovery.extra_pythonpath,
+            ))
     {
         base_graph_cfg.project.implicit_fixture_requests = true;
     }
@@ -1758,6 +1782,15 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.reflect_symbol_lines = Some(reflect_lines);
         } else if exec_cfg.trace && exec_cfg.trace_symbols {
             exec_cfg.reflect_symbol_lines = Some(graph.collect_reflect_symbol_lines());
+        }
+        if exec_cfg.trace {
+            let plan = graph.fixture_trace_plan();
+            if !plan.is_empty() {
+                exec_cfg
+                    .reflect_symbol_lines
+                    .get_or_insert_with(BTreeMap::new)
+                    .extend(plan);
+            }
         }
         let can_stream_cold_live =
             emit_ndjson_after && !use_daemon && cached_count == 0 && empty_cached_count == 0;
@@ -4101,6 +4134,7 @@ fn trace_graph_inputs_changed(
             || prev.markers != tr.markers
             || prev.executed_py_files != tr.executed_py_files
             || prev.executed_symbols != tr.executed_symbols
+            || prev.verified_fixture_imports != tr.verified_fixture_imports
             || prev.verified_reexport_bindings != tr.verified_reexport_bindings
             || prev.verified_type_registries != tr.verified_type_registries
             || prev.verified_dataclass_field_reads != tr.verified_dataclass_field_reads
@@ -5308,6 +5342,8 @@ fn merge_traces_union_non_destructive(
             prev.duration_ms = tr.duration_ms;
             prev.executed_py_files = merged_py;
             prev.executed_symbols = merged_syms;
+            prev.verified_fixture_imports
+                .retain(|path| tr.verified_fixture_imports.contains(path));
             prev.verified_reexport_bindings
                 .retain(|binding| tr.verified_reexport_bindings.contains(binding));
             prev.verified_type_registries
@@ -7154,6 +7190,7 @@ mod cas_config_tests {
             taint_reasons: vec!["dynamic:t1".to_owned()],
             verified_dataclass_field_reads: BTreeSet::new(),
             verified_direct_params: BTreeSet::from(["value".to_owned(), "previous".to_owned()]),
+            verified_fixture_imports: BTreeSet::from(["shared.py".to_owned(), "old.py".to_owned()]),
             verified_reexport_bindings: BTreeSet::from([
                 "shared".to_owned(),
                 "previous".to_owned(),
@@ -7211,6 +7248,7 @@ mod cas_config_tests {
             taint_reasons: vec!["dynamic:t2".to_owned()],
             verified_dataclass_field_reads: BTreeSet::new(),
             verified_direct_params: BTreeSet::from(["value".to_owned(), "incoming".to_owned()]),
+            verified_fixture_imports: BTreeSet::from(["shared.py".to_owned(), "new.py".to_owned()]),
             verified_reexport_bindings: BTreeSet::from([
                 "shared".to_owned(),
                 "incoming".to_owned(),
@@ -7265,6 +7303,10 @@ mod cas_config_tests {
             vec!["data/new.conf", "data/old.conf"]
         );
         assert_eq!(mix.listed_dirs, vec!["data", "data/sub"]);
+        assert_eq!(
+            mix.verified_fixture_imports,
+            BTreeSet::from(["shared.py".to_owned()])
+        );
         assert!(mix.metadata_inventory_dirs.is_empty());
         assert!(mix.finder_dirs.is_empty());
         assert_eq!(

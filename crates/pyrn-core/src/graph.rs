@@ -2272,6 +2272,11 @@ impl DependencyGraph {
                 module_to_all_paths.insert(mod_name, paths);
             }
         }
+        config.project.implicit_fixture_requests |=
+            fixture_scope::has_implicit_requests(&py_files, &module_to_all_paths);
+        if config.project.implicit_fixture_requests {
+            config.conftest_policy = ConftestPolicy::StrictAllImports;
+        }
         retain_unexposed_type_registries(
             tree,
             &mut py_files,

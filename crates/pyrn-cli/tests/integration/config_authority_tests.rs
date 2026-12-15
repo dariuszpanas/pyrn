@@ -44,7 +44,7 @@ fn pyrn_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pyrn")
 }
 
-fn git_ok(repo: &Path, args: &[&str]) {
+pub(super) fn git_ok(repo: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)

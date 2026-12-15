@@ -4,7 +4,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{ConftestPolicy, DependencyGraph, DynamicTraceIndex, EdgeKind, is_conftest_path};
-use crate::parser::{fixture_scope::Surface, passive_provider};
+use crate::parser::{ImportRef, fixture_scope::Surface, passive_provider};
+
+// A plugin can inject a fixture into a file without any explicit parameter.
+// Preserve the existing local-import rule for in-tree fixture-only plugins.
+pub(super) fn has_implicit_requests(
+    files: &BTreeMap<String, super::ParsedPyFile>,
+    modules: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    files.iter().any(|(path, file)| {
+        (is_conftest_path(path)
+            && (!file.hook_symbols.is_empty()
+                || (file.symbols.contains_key("pytest_plugins") && file.pytest_plugins.is_empty())))
+            || file.pytest_plugins.iter().any(|plugin| {
+                !matches!(modules.get(plugin).map(Vec::as_slice), Some([target])
+                    if files[target].fixture_surface == Some(Surface::Fixtures))
+            })
+    })
+}
 
 impl super::ChangedFileSpec {
     pub(crate) fn python_edit(
@@ -16,9 +33,20 @@ impl super::ChangedFileSpec {
             Self::with_symbols(path, crate::parser::diff_python_symbols(before, after));
         change.same_fixture_exports = before.fixture_surface == Some(Surface::Provider)
             && after.fixture_surface == Some(Surface::Provider)
-            && before.symbols.keys().eq(after.symbols.keys());
+            && before.symbols.keys().eq(after.symbols.keys())
+            && before.imports.len() == after.imports.len()
+            && before
+                .imports
+                .iter()
+                .zip(&after.imports)
+                .all(|(a, b)| a.module == b.module && a.level == b.level && a.names == b.names);
         change
     }
+}
+
+struct FixtureInputs<'a> {
+    owners: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    eager: BTreeSet<&'a str>,
 }
 
 impl DependencyGraph {
@@ -36,14 +64,95 @@ impl DependencyGraph {
                     self.forward_deps
                         .get(src)
                         .and_then(|deps| deps.get(&path))
-                        .is_none_or(|edge| edge.kinds.contains(&EdgeKind::ConftestTopImport))
+                        .is_none_or(|edge| {
+                            edge.kinds.contains(&EdgeKind::ConftestTopImport)
+                                || edge.kinds.contains(&EdgeKind::StaticImport)
+                        })
                 })
     }
 
-    fn fixture_owners(&self, file: &str) -> Option<BTreeMap<&str, BTreeSet<&str>>> {
+    fn fixture_provider(&self, source: &str, import: &ImportRef) -> Option<&str> {
+        let module = if import.level == 0 {
+            import.module.clone()?
+        } else {
+            super::resolve_relative_module(
+                self.path_to_module.get(source)?,
+                source.ends_with("/__init__.py"),
+                import.level,
+                import.module.as_deref(),
+            )?
+        };
+        let [target] = self.module_to_all_paths.get(&module)?.as_slice() else {
+            return None;
+        };
+        let provider = self.py_files.get(target)?;
+        if is_conftest_path(target)
+            || target == "__init__.py"
+            || target.ends_with("/__init__.py")
+            || provider.fixture_surface != Some(Surface::Provider)
+            || import
+                .names
+                .iter()
+                .any(|name| !provider.symbols.contains_key(name))
+        {
+            return None;
+        }
+        Some(target)
+    }
+
+    // A named re-export can pass through several modules. Include every hop
+    // in the same fixture's inputs. Reject cycles, package initialization and
+    // any route other than the static imports certified by the parser.
+    fn provider_chain<'a>(&'a self, root: &'a str) -> Option<BTreeSet<&'a str>> {
+        let mut pending = vec![(root, false)];
+        let mut visiting = BTreeSet::new();
+        let mut done = BTreeSet::new();
+        while let Some((path, exiting)) = pending.pop() {
+            if exiting {
+                visiting.remove(path);
+                done.insert(path);
+                continue;
+            }
+            if done.contains(path) {
+                continue;
+            }
+            if !visiting.insert(path) {
+                return None;
+            }
+            pending.push((path, true));
+            let edges = self.forward_deps.get(path);
+            let mut named = BTreeSet::new();
+            for import in &self.py_files.get(path)?.imports {
+                let target = self.fixture_provider(path, import)?;
+                if !edges?.get(target)?.kinds.contains(&EdgeKind::StaticImport) {
+                    return None;
+                }
+                named.insert(target);
+                pending.push((target, false));
+            }
+            for (target, edge) in edges.into_iter().flatten() {
+                if !edge.kinds.iter().all(|kind| match kind {
+                    EdgeKind::StaticImport => named.contains(target.as_str()),
+                    EdgeKind::PackageInit => self.py_files.get(target).is_some_and(|p| {
+                        matches!(
+                            p.passive_surface.as_deref(),
+                            Some(passive_provider::Surface::Empty)
+                        )
+                    }),
+                    _ => false,
+                }) {
+                    return None;
+                }
+            }
+        }
+        Some(done)
+    }
+
+    fn fixture_owners(&self, file: &str) -> Option<FixtureInputs<'_>> {
         let edges = self.forward_deps.get(file)?;
         let mut bindings = BTreeSet::new();
         let mut owners = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let mut eager = BTreeSet::new();
         let mut requested = BTreeSet::new();
         for test in &self.py_files[file].tests {
             requested.extend(test.fixture_params.iter());
@@ -80,30 +189,14 @@ impl DependencyGraph {
                 requested.extend(fx.params.iter());
             }
             for import in &conf.imports {
-                let Some(module) = &import.module else {
+                if import.module.is_none() {
                     // The only plain import allowed by the parser is pytest.
                     if self.module_to_path.contains_key("pytest") {
                         return None;
                     }
                     continue;
-                };
-                let [target] = self.module_to_all_paths.get(module)?.as_slice() else {
-                    return None;
-                };
-                let provider = self.py_files.get(target)?;
-                if is_conftest_path(target)
-                    || provider.fixture_surface != Some(Surface::Provider)
-                    || import
-                        .names
-                        .iter()
-                        .any(|name| !provider.symbols.contains_key(name))
-                    || self
-                        .forward_deps
-                        .get(target)
-                        .is_some_and(|out| !out.is_empty())
-                {
-                    return None;
                 }
+                let target = self.fixture_provider(path, import)?;
                 if !import.is_local
                     && !self
                         .forward_deps
@@ -113,27 +206,33 @@ impl DependencyGraph {
                 {
                     return None;
                 }
-                if import.is_local {
+                let consumers = if import.is_local {
                     if !edges
                         .get(target)
                         .is_some_and(|e| e.kinds.contains(&EdgeKind::FixtureDep))
                     {
                         continue;
                     }
-                    let owner = import.enclosing_symbol.as_deref()?;
-                    owners.entry(target).or_default().insert(owner);
+                    BTreeSet::from([import.enclosing_symbol.as_deref()?])
                 } else {
-                    // The import itself is shared. Only a module with ordinary
-                    // literal assignments and scalar-returning functions can
-                    // prove that evaluating the binding has no other effect.
-                    for fx in &conf.fixtures {
-                        if import
-                            .names
-                            .iter()
-                            .any(|name| fx.referenced_names.contains(name))
-                        {
-                            owners.entry(target).or_default().insert(&fx.name);
-                        }
+                    conf.fixtures
+                        .iter()
+                        .filter(|fx| {
+                            import
+                                .names
+                                .iter()
+                                .any(|name| fx.referenced_names.contains(name))
+                        })
+                        .map(|fx| fx.name.as_str())
+                        .collect()
+                };
+                if consumers.is_empty() {
+                    return None;
+                }
+                for input in self.provider_chain(target)? {
+                    owners.entry(input).or_default().extend(&consumers);
+                    if !import.is_local {
+                        eager.insert(input);
                     }
                 }
             }
@@ -166,7 +265,33 @@ impl DependencyGraph {
                 return None;
             }
         }
-        Some(owners)
+        Some(FixtureInputs { owners, eager })
+    }
+
+    fn allow_fixture_scope(&self) -> bool {
+        !self.config.project.implicit_fixture_requests
+            && self.config.symbol_level_tia
+            && self.config.conftest_policy == ConftestPolicy::SmartFixtureScoped
+            && !self.py_files.values().any(|p| !p.pytest_plugins.is_empty())
+    }
+
+    /// Ask the worker for per-item file evidence only where static analysis
+    /// can use it. A missing or stale trace must never suppress fresh evidence.
+    #[must_use]
+    pub fn fixture_trace_plan(&self) -> BTreeMap<String, Vec<(u32, u32)>> {
+        let mut plan = BTreeMap::new();
+        if self.allow_fixture_scope() {
+            for file in self.tests_by_file.keys() {
+                if self.py_files[file].fixture_surface == Some(Surface::Tests)
+                    && let Some(inputs) = self.fixture_owners(file)
+                {
+                    for provider in inputs.owners.keys() {
+                        plan.insert(format!("\0fixture-import:{file}\0{provider}"), Vec::new());
+                    }
+                }
+            }
+        }
+        plan
     }
 
     pub(super) fn index_fixture_inputs(
@@ -174,11 +299,7 @@ impl DependencyGraph {
         dynamic: Option<&DynamicTraceIndex>,
         active: &[BTreeSet<String>],
     ) {
-        if self.config.project.implicit_fixture_requests
-            || !self.config.symbol_level_tia
-            || self.config.conftest_policy != ConftestPolicy::SmartFixtureScoped
-            || self.py_files.values().any(|p| !p.pytest_plugins.is_empty())
-        {
+        if !self.allow_fixture_scope() {
             return;
         }
         for (file, indices) in &self.tests_by_file {
@@ -190,10 +311,13 @@ impl DependencyGraph {
             {
                 continue;
             }
-            let Some(owners) = self.fixture_owners(file) else {
+            let Some(FixtureInputs { owners, eager }) = self.fixture_owners(file) else {
                 continue;
             };
-            let traced = dynamic.filter(|d| d.by_test_file.contains_key(file));
+            let traced = dynamic.filter(|d| !d.is_empty());
+            if traced.is_some_and(|d| !d.by_test_file.contains_key(file)) {
+                continue;
+            }
             if traced.is_some_and(|d| {
                 let agg = &d.by_test_file[file];
                 !agg.verified_pep669_audit
@@ -208,12 +332,44 @@ impl DependencyGraph {
                             .get(id)
                             .is_none_or(|trace| trace.file_path != *file)
                             || !d.has_verified_base_trace(id)
-                            || d.by_base_nodeid
-                                .get(id)
-                                .is_none_or(|base| base.dynamic_test_count != 1)
+                            || d.by_base_nodeid.get(id).is_none_or(|base| {
+                                base.dynamic_test_count != 1
+                                    || !base.executed_py_files.contains(file)
+                                    || (base.verified_symbols
+                                        && !base.executed_symbols.contains(id))
+                            })
                     })
             }) {
                 continue;
+            }
+            // A wrapper can read a value imported from a leaf without
+            // executing the leaf. Retain every input of an observed owner.
+            let mut observed = BTreeMap::<usize, BTreeSet<&str>>::new();
+            if let Some(index) = traced {
+                for &idx in indices {
+                    let id = &self.tests[idx].nodeid;
+                    let Some(deps) = index.by_base_nodeid.get(id) else {
+                        continue;
+                    };
+                    for (&path, names) in &owners {
+                        let loader_only = index.by_nodeid.get(id).is_some_and(|trace| {
+                            trace.verified_fixture_imports.contains(path)
+                                && (!deps.verified_symbols
+                                    || deps.executed_symbols.contains(&format!("{path}::<module>")))
+                        });
+                        if deps.executed_py_files.contains(path)
+                            || (!loader_only
+                                && (eager.contains(path) || deps.read_assets.contains(path)))
+                            || deps.executed_symbols.iter().any(|name| {
+                                name.split_once("::").is_some_and(|(p, symbol)| {
+                                    p == path && !(loader_only && symbol == "<module>")
+                                })
+                            })
+                        {
+                            observed.entry(idx).or_default().extend(names);
+                        }
+                    }
+                }
             }
             let mut exclusions = BTreeMap::new();
             for (path, fixtures) in owners {
@@ -221,19 +377,9 @@ impl DependencyGraph {
                     .iter()
                     .copied()
                     .filter(|&idx| {
-                        if fixtures.iter().any(|name| active[idx].contains(*name)) {
-                            return false;
-                        }
-                        traced.is_none_or(|index| {
-                            let Some(deps) = index.by_base_nodeid.get(&self.tests[idx].nodeid)
-                            else {
-                                return false;
-                            };
-                            !deps.executed_py_files.contains(path)
-                                && !deps.read_assets.contains(path)
-                                && !deps.executed_symbols.iter().any(|name| {
-                                    name.split_once("::").is_some_and(|(p, _)| p == path)
-                                })
+                        !fixtures.iter().any(|name| {
+                            active[idx].contains(*name)
+                                || observed.get(&idx).is_some_and(|names| names.contains(name))
                         })
                     })
                     .collect();

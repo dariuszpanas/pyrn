@@ -118,9 +118,9 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 !!! note "Unreleased"
     [Strict selection](changelog.md#unreleased) can now run just the tests that
     request a changed fixture provider, even when they share a file with other tests.
-    The CLI requires `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` for this optimization.
-    Keep your suite's usual plugins enabled if it relies on them. In that case,
-    PyRN can still narrow by file.
+    Keep your suite's usual plugins enabled. PyRN checks the interpreter used by
+    `run` for installed plugins. Pass that interpreter to `plan` to check the
+    same environment without executing Python.
 
 For example, a fixture in `tests/conftest.py` can import a function that returns
 a scalar value.
@@ -145,19 +145,42 @@ def test_plain():
     assert True
 ```
 
-Look for `impact.selected_nodeids_by_file` in `pyrn plan --base HEAD --json`.
-Only partially selected files appear in this map. PyRN follows fixture requests
-through other fixtures and includes autouse fixtures for every applicable test.
-The runner keeps the cache entries and traces of unaffected siblings. For
-more precise evidence, use `--trace-granularity symbol` on the baseline run.
-File-level traces and observed startup reads can keep the entire file selected.
+Run the suite once on the baseline, then edit the provider before planning.
+Use the same interpreter for all three commands.
 
-This applies to simple, function-scoped fixtures and plain tests. A top-level
-named import also requires evidence from both revisions that the provider has
-the same exports and only defines scalar constants or simple functions returning
-literals. Imports with startup effects, dynamic fixture requests, overrides,
-parametrization, shared lifetimes, explicit plugins and `addopts` can still
-select whole files.
+```sh
+pyrn run --python .venv/bin/python --cache --trace-out ../baseline.json
+pyrn plan --python .venv/bin/python --base HEAD --trace-in ../baseline.json --json
+pyrn run --python .venv/bin/python --cache --base HEAD
+```
+
+Look for `impact.selected_nodeids_by_file` in the plan. Only partially selected
+files appear in this map. PyRN follows fixture requests through other fixtures
+and includes autouse fixtures for every applicable test. The runner keeps
+the cache entries and traces of unaffected siblings.
+
+!!! note "Unreleased"
+    Both file and symbol traces can distinguish the Python loader reading an
+    eagerly imported module from a test reading its source. The trace keeps
+    the raw observations. A real source read or function call keeps that
+    dependency. Older traces without this evidence can select more tests.
+
+This applies to simple, function-scoped fixtures and plain tests. A named
+import can pass through re-exports and functions that combine arguments and
+scalar values. For eager imports, PyRN checks both revisions for the same
+exports, unchanged imports and no other startup work. Use `--base` for that
+comparison. A list of `--changed` paths alone cannot establish it. Startup
+effects, dynamic requests, overrides, parametrization, shared lifetimes and
+incomplete traces keep the affected files together.
+
+The CLI permits individual selection when plugin autoload is disabled with
+`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` or when it verifies an isolated CPython
+environment has no `pytest11` entry points. Without `--python`, a plan has
+no interpreter inventory. Extra plugins, ambiguous search paths, executable
+path configuration, hooks and options such as `usefixtures` can introduce
+implicit requests. In those cases, PyRN also keeps fixture-local imports
+for files with no explicit fixture parameters. A running daemon can have
+plugins loaded before the inventory changed, so it keeps the broader scope.
 
 ### When a shared import selects most of the suite
 
@@ -257,7 +280,7 @@ def test_icon():
 ```
 
 This narrower rule requires plain tests without arguments and only fixed reads.
-The CLI also needs `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` and no extra plugins.
+The CLI also needs [evidence that no external plugins are active](#selecting-individual-fixture-consumers).
 External hooks can call the helper through `item.module`. PyRN keeps the directory
 dependency when plugins, imports of the test module, dynamic execution or other
 possible callers prevent it from proving isolation. For a helper shared across modules, put the
@@ -350,8 +373,8 @@ Exception for linter-only edits: when a modification to `pyproject.toml` touches
     `pyrn plan --base HEAD` or `pyrn run --base HEAD`, PyRN checks the earlier
     import graph and the remaining files. This requires an isolated deletion of
     regular Python files, including their tests, with no unaccounted collection
-    effects. The CLI requires `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` and no extra
-    plugins, since external hooks can import removed helpers. Mixed edits,
+    effects. The CLI checks for [external plugins](#selecting-individual-fixture-consumers)
+    because hooks can import removed helpers. Mixed edits,
     dynamic lookups or incomplete history retain the conservative fallback.
     Listing removed paths with `--changed` alone gives
     PyRN no evidence about their former consumers.

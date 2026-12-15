@@ -41,7 +41,7 @@ fn plain(f: &StmtFunctionDef) -> bool {
 }
 
 fn named_import(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::ImportFrom(i) if i.level == 0 && !i.is_lazy && i.module.is_some()
+    matches!(stmt, Stmt::ImportFrom(i) if !i.is_lazy && i.module.is_some()
         && i.names.iter().all(|alias| alias.asname.is_none() && alias.name.as_str() != "*"
             && alias.name.as_str() != "pytest" && !alias.name.starts_with('_') && !alias.name.starts_with("pytest_")))
 }
@@ -58,6 +58,30 @@ fn value(expr: &Expr, calls: bool) -> bool {
                 && c.arguments.keywords.is_empty()
         }
         Expr::Compare(c) => c.operands.iter().all(|e| value(e, calls)),
+        _ => scalar(expr),
+    }
+}
+
+// Provider functions may forward a named import or combine literals and
+// arguments. No arbitrary globals, calls through attributes or startup work.
+fn provider_value(expr: &Expr, bindings: &BTreeSet<&str>, f: &StmtFunctionDef) -> bool {
+    let valid = |expr| provider_value(expr, bindings, f);
+    match expr {
+        Expr::Name(n) => {
+            bindings.contains(n.id.as_str())
+                || f.parameters
+                    .args
+                    .iter()
+                    .any(|a| a.parameter.name.as_str() == n.id.as_str())
+        }
+        Expr::Call(c) => {
+            matches!(c.func.as_ref(), Expr::Name(n) if bindings.contains(n.id.as_str()))
+                && c.arguments.keywords.is_empty()
+                && c.arguments.args.iter().all(valid)
+        }
+        Expr::BinOp(op) => valid(&op.left) && valid(&op.right),
+        Expr::UnaryOp(op) => valid(&op.operand),
+        Expr::Compare(c) => c.operands.iter().all(valid),
         _ => scalar(expr),
     }
 }
@@ -120,7 +144,7 @@ pub(super) fn analyze(
             {
                 continue;
             }
-            (Surface::Fixtures, Stmt::ImportFrom(i)) if named_import(stmt) => {
+            (Surface::Fixtures | Surface::Provider, Stmt::ImportFrom(i)) if named_import(stmt) => {
                 if !i
                     .names
                     .iter()
@@ -149,9 +173,8 @@ pub(super) fn analyze(
                     }
                     Surface::Fixtures => fixture_body(f),
                     Surface::Provider => {
-                        f.parameters.is_empty()
-                            && f.decorator_list.is_empty()
-                            && matches!(f.body.as_slice(), [Stmt::Return(ret)] if ret.value.as_deref().is_some_and(scalar))
+                        f.decorator_list.is_empty()
+                            && matches!(f.body.as_slice(), [Stmt::Return(ret)] if ret.value.as_deref().is_some_and(|expr| provider_value(expr, &bindings, f)))
                     }
                 };
                 if !ok {

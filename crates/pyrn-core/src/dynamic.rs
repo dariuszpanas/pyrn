@@ -172,6 +172,10 @@ pub struct DynamicTestTrace {
     /// Executed `rel_path::qualname` symbols captured by `PY_START`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub executed_symbols: Vec<String>,
+    /// Passive fixture providers observed exclusively through the stock import
+    /// loader and module initialization during collection. Keep the raw reads.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub verified_fixture_imports: BTreeSet<String>,
     /// Exact module attribute bindings checked while executing the reflection plan.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub verified_reexport_bindings: BTreeSet<String>,

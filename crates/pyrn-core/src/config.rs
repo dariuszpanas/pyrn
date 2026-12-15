@@ -533,6 +533,15 @@ impl PyrnConfig {
             );
         }
         cfg.record_unresolved_testpaths(windows_paths);
+        // Static plugin inventory checks only know the retained source roots.
+        // A path stripped or replaced during normalization can hide pytest11.
+        cfg.implicit_fixture_requests |= pytest_meta.raw_pythonpath.iter().any(|raw| {
+            match classify_pytest_rel_path(raw, windows_paths) {
+                NormalizedPytestPath::OutsideOrInvalid => true,
+                NormalizedPytestPath::Relative(path) => !cfg.source_roots.contains(&path),
+                NormalizedPytestPath::RepoRoot => false,
+            }
+        });
 
         cfg
     }

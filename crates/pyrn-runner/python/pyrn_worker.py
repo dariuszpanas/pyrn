@@ -1249,6 +1249,7 @@ class _EarlyPytestAssets:
             if _is_boot_site_asset(rel, is_symlink, tracer):
                 continue
             needs_fresh_worker = True
+            tracer._fixture_sources.discard(rel)
             cap.read_assets.add(rel)
             if is_symlink:
                 cap.taint_reasons.add("dynamic:symlink_read")
@@ -1391,6 +1392,46 @@ def _clear_fork_audit_call(_code: Any, _offset: int, _callee: Any, _arg: Any) ->
     _PENDING_FORK_AUDIT_CALL = None
 
 
+def _fixture_source_loader() -> Any:
+    """Recognize the actual CPython source-loader stack, never just a .py suffix."""
+    try:
+        from importlib.machinery import SourceFileLoader
+
+        codes = (
+            SourceFileLoader.get_data.__code__,
+            SourceFileLoader.get_code.__code__,
+            SourceFileLoader.exec_module.__code__,
+        )
+        get_frame = sys._getframe
+        if type(get_frame) is not BuiltinFunctionType or any(
+            code.co_filename != "<frozen importlib._bootstrap_external>" for code in codes
+        ):
+            return None
+    except (AttributeError, ImportError):
+        return None
+
+    def matches(path: Any) -> bool:
+        try:
+            frame = get_frame(2)
+            loader = frame.f_locals.get("self")
+            if type(loader) is not SourceFileLoader or type(path) is not str or type(loader.path) is not str:
+                return False
+            if loader.path != path:
+                return False
+            for code in codes:
+                if frame.f_code is not code or frame.f_locals.get("self") is not loader:
+                    return False
+                frame = frame.f_back
+            return True
+        except Exception:
+            return False
+
+    return matches
+
+
+_FIXTURE_SOURCE_LOADER = _fixture_source_loader()
+
+
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     global _AUDIT_HOOK_INSTALLED, _UNVERIFIED_AUDIT_CALLBACK, _SIGNATURE_MONITOR_EPOCH
     global _PENDING_FORK_AUDIT_CALL, _FORK_AUDIT_GUARD
@@ -1516,6 +1557,11 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 if rel is not None:
                     if rel.endswith(".pyc"):
                         return
+                    if rel in tracer._fixture_sources and (
+                        is_symlink or _FIXTURE_SOURCE_LOADER is None or not _FIXTURE_SOURCE_LOADER(path_arg)
+                    ):
+                        # A single ordinary read always dominates the loader's read.
+                        tracer._fixture_sources.discard(rel)
                     caller_rel = _repo_caller_rel(
                         tracer.root_str,
                         tracer.root_lower,
@@ -1529,7 +1575,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         if observe_collection_only:
                             return
                         col_cap.read_assets.add(rel)
-                        tracer.record_import_asset(caller_rel, rel)
+                        tracer.record_import_asset(caller_rel, rel, checked_loader=True)
                         if is_symlink:
                             col_cap.taint_reasons.add("dynamic:symlink_read")
                             tracer.record_import_taint(caller_rel, "dynamic:symlink_read")
@@ -1935,6 +1981,7 @@ def _top_sym_from_qualname(qualname: str) -> str:
 
 _GCTX_PREFIX = "\x00gctx:"
 _CWD_ABSPATH_PREFIX = "\x00cwd:"
+_FIXTURE_IMPORT_PREFIX = "\x00fixture-import:"
 _REEXPORT_PREFIX = "\x00reexport:"
 _TYPE_EXPORT_PREFIX = "\x00type-export:"
 _TYPE_REGISTRY_PREFIX = "\x00type-registry:"
@@ -5042,7 +5089,7 @@ def _expand_reflect_symbol_lines(
         if not isinstance(sym_key, str):
             gctx_valid = False
             continue
-        if sym_key.startswith((_REEXPORT_PREFIX, _TYPE_EXPORT_PREFIX, _DATACLASS_FIELDS_PREFIX, _TYPE_REGISTRY_PREFIX)):
+        if sym_key.startswith((_REEXPORT_PREFIX, _TYPE_EXPORT_PREFIX, _DATACLASS_FIELDS_PREFIX, _TYPE_REGISTRY_PREFIX, _FIXTURE_IMPORT_PREFIX)):
             continue
         if sym_key.startswith(_INTERPRETER_PREFIX_VALUE):
             value = sym_key[len(_INTERPRETER_PREFIX_VALUE):]
@@ -5811,6 +5858,18 @@ class _WorkerTracer:
             self._reflect_lines, self._getattr_ctx_specs, self._cwd_abspath_specs,
             self._interpreter_prefix_specs, self._interpreter_prefix_value,
         ) = _expand_reflect_symbol_lines(reflect_symbol_lines)
+        # Only paths known before pytest boot can receive loader evidence.
+        # A daemon with an older plan continues to return ordinary reads.
+        self._fixture_files: set[str] = set()
+        self._fixture_sources: set[str] = set()
+        self._fixture_modules: set[str] = set()
+        if type(reflect_symbol_lines) is dict:
+            for key, spans in reflect_symbol_lines.items():
+                if type(key) is str and key.startswith(_FIXTURE_IMPORT_PREFIX) and spans == []:
+                    file, _, provider = key[len(_FIXTURE_IMPORT_PREFIX):].partition("\x00")
+                    if file and provider:
+                        self._fixture_files.add(file)
+                        self._fixture_sources.add(provider)
         self._reexport_specs = _reexport_plans(reflect_symbol_lines)
         self._type_export_specs = _type_export_plans(reflect_symbol_lines)
         self._type_export_seen: dict[str, CodeType | None] = {}
@@ -5873,7 +5932,9 @@ class _WorkerTracer:
     def record_import_env(self, caller_rel: str, key: str) -> None:
         self._import_captures.record(caller_rel, "env_vars_read", key)
 
-    def record_import_asset(self, caller_rel: str, rel: str) -> None:
+    def record_import_asset(self, caller_rel: str, rel: str, *, checked_loader: bool = False) -> None:
+        if not checked_loader:
+            self._fixture_sources.discard(rel)
         self._import_captures.record(caller_rel, "read_assets", rel)
 
     def record_import_dir(self, caller_rel: str, rel: str) -> None:
@@ -6772,6 +6833,7 @@ class _WorkerTracer:
         self._type_registry_snapshots.clear()
         self._clear_boot_field_observations()
         for rel in changed_rels:
+            self._fixture_modules.discard(rel)
             self._import_captures.discard(rel)
             if self._reflect_lines is not None:
                 prefix = f"{rel}::"
@@ -6815,6 +6877,11 @@ class _WorkerTracer:
         self, rel: str, code: Any, is_symlink: bool = False
     ) -> None:
         qn = code.co_qualname
+        if rel in self._fixture_sources:
+            if qn == "<module>" and not is_symlink:
+                self._fixture_modules.add(rel)
+            else:
+                self._fixture_sources.discard(rel)
         top_sym = _top_sym_from_qualname(qn)
         sym_key = f"{rel}::{top_sym}"
         if self.capture_symbols:
@@ -7578,16 +7645,22 @@ class _WorkerTracer:
         if hypothesis_taint is not None:
             taints.add(hypothesis_taint)
 
+        # A file trace normally carries earlier items' executions forward.
+        # Rearm these files so an actual second call is distinguishable from
+        # inherited evidence. Keep every taint for the duration of the file.
+        fixture_file = rel_file in self._fixture_files
         should_restart = (
             self._needs_restart
+            or fixture_file
             or self.granularity in ("test", "symbol")
             or rel_file != self.last_file_path
         )
         self._needs_restart = False
-        if rel_file != self.last_file_path:
-            self.last_file_path = rel_file
+        if fixture_file or rel_file != self.last_file_path:
             self.file_py_accum.clear()
             self.file_sym_accum.clear()
+        if rel_file != self.last_file_path:
+            self.last_file_path = rel_file
             self.file_taint_accum.clear()
 
         self._active_item = item
@@ -7640,6 +7713,12 @@ class _WorkerTracer:
             and (self.granularity != "file" or scope not in self.file_sym_accum)
             and lines.issubset(self._boot_field_lines.get(scope, ()))
         ]
+        fixture_imports = set()
+        if cap.file_path in self._fixture_files and self.tool_id is not None:
+            fixture_imports = (
+                (self._fixture_sources & self._fixture_modules)
+                - cap.executed_py_files - cap.read_assets
+            )
         self._merge_collection_capture(cap)
         duration_ms = (time.perf_counter_ns() - cap.start_ns) / 1_000_000.0
         exec_py = (
@@ -7705,6 +7784,8 @@ class _WorkerTracer:
                 rec["verified_type_registries"] = sorted(registries)
         if verified_fields:
             rec["verified_dataclass_field_reads"] = sorted(verified_fields)
+        if fixture_imports and not taint_reasons and outcome == "passed":
+            rec["verified_fixture_imports"] = sorted(fixture_imports)
         if cap.read_assets:
             rec["read_assets"] = sorted(cap.read_assets)
         if cap.boot_absent_assets:

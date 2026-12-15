@@ -132,6 +132,20 @@ async fn fixture_provider_keeps_partial_execution_cache_and_exported_traces_cons
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(),
         ENV_REMOVE_SENTINEL.into(),
     );
+    // Keep this negative control independent of the host's installed plugins.
+    let plugins = temp.path().join("external");
+    write_text(
+        &plugins.join("options_plugin.py"),
+        "def pytest_configure(config): pass\n",
+    );
+    autoload
+        .run
+        .env_overrides
+        .insert("PYTHONPATH".into(), plugins.to_string_lossy().into_owned());
+    autoload
+        .run
+        .env_overrides
+        .insert("PYTEST_PLUGINS".into(), "options_plugin".into());
     let broad = execute_unified_run(&autoload).await.unwrap();
     assert_eq!(broad.report.results.len(), 2, "{broad:?}");
     let mut filtered = opts(true, false);
