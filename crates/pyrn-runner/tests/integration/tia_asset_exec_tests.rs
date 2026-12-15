@@ -95,7 +95,21 @@ async fn removed_consumers_skip_only_a_proven_git_deletion_in_verify() {
     assert_eq!(isolated.report.total_collected, 0);
     assert!(isolated.report.worker_stats.is_empty());
 
+    // An isolated interpreter can now prove that autoload has no entry points.
+    // Supply an actual external plugin so this guard also runs on clean CI hosts.
+    let plugins = tempfile::tempdir().unwrap();
+    fs::write(
+        plugins.path().join("outside_plugin.py"),
+        "def pytest_configure(config): pass\n",
+    )
+    .unwrap();
     env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), String::new());
+    env.insert("PYTEST_PLUGINS".into(), "outside_plugin".into());
+    env.insert(
+        "PYTHONPATH".into(),
+        plugins.path().to_string_lossy().into_owned(),
+    );
+    options.run.env_overrides = env.clone();
     let unverified = pyrn_runner::execute_unified_run_with_env(&options, Some(&env))
         .await
         .unwrap();
@@ -105,6 +119,7 @@ async fn removed_consumers_skip_only_a_proven_git_deletion_in_verify() {
     );
     assert_eq!(unverified.report.passed, 1);
 
+    options.run.env_overrides.clear();
     options.base_ref = None;
     options.changed_files = vec!["retired.py".into(), "test_old.py".into()];
     let explicit = execute_unified_run(&options).await.unwrap();
