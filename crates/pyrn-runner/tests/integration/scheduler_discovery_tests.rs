@@ -176,7 +176,7 @@ fn literal_pytest_django_plugin_preserves_parallel_files_and_shared_overrides() 
     fs::write(root.join("tests/__init__.py"), "").unwrap();
     fs::write(
         root.join("conftest.py"),
-        "import django\npytest_plugins = ['pytest_django.plugin']\ndjango.setup()\n",
+        "pytest_plugins = ['pytest_django.plugin']\n",
     )
     .unwrap();
     for name in ["a", "b"] {

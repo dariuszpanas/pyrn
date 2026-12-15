@@ -337,6 +337,8 @@ pub struct LiveWorker {
     pub reflect_lines_loaded: bool,
     /// Complete boot absence manifest, or `None` if the worker could not send it in `Hello`.
     pub boot_absent_assets: Option<Vec<String>>,
+    /// Loaded conftests when pytest has no package fixtures or dynamic startup plugins.
+    pub independent_conftests: Option<Vec<String>>,
     /// Callback audit visibility is unknown when an older worker omits its boot report.
     pub unverified_audit_callback: Option<bool>,
 }
@@ -347,6 +349,7 @@ struct AuthenticatedWorkerHello {
     pid: u32,
     reflect_lines_loaded: bool,
     boot_absent_assets: Option<Vec<String>>,
+    independent_conftests: Option<Vec<String>>,
     unverified_audit_callback: Option<bool>,
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -473,6 +476,7 @@ async fn authenticate_worker_hello(
         boot_ms,
         reflect_lines_loaded,
         boot_absent_assets,
+        independent_conftests,
         unverified_audit_callback,
         ..
     }) = serde_json::from_str::<WorkerEvent>(line.trim_end())
@@ -488,6 +492,7 @@ async fn authenticate_worker_hello(
         pid,
         reflect_lines_loaded,
         boot_absent_assets,
+        independent_conftests,
         unverified_audit_callback,
         reader,
         writer: write_half,
@@ -1013,6 +1018,7 @@ pub async fn spawn_worker_with_generation(
         tainted_dynamic_plugin: false,
         reflect_lines_loaded: hello.reflect_lines_loaded,
         boot_absent_assets: hello.boot_absent_assets,
+        independent_conftests: hello.independent_conftests,
         unverified_audit_callback: hello.unverified_audit_callback,
     })
 }
@@ -1351,6 +1357,7 @@ where
 fn launch_worker_processes(
     spec: &WorkerSpawnSpec,
     lanes: &[ResourceLane],
+    first_slot: usize,
 ) -> Result<Vec<LaunchedWorker>> {
     let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
     if let Some(ref prefix) = pycache_prefix {
@@ -1362,7 +1369,7 @@ fn launch_worker_processes(
     launch_worker_processes_with(spec, lanes, |slot_index, lane| {
         spawn_single_worker_slot(
             spec,
-            slot_index,
+            first_slot + slot_index,
             lane,
             pycache_prefix.clone(),
             use_selective_pycache,
@@ -1377,7 +1384,7 @@ pub async fn spawn_worker_pool(
     lanes: &[ResourceLane],
 ) -> Result<Vec<LiveWorker>> {
     let expected_count = lanes.len();
-    let mut launched = launch_worker_processes(spec, lanes)?;
+    let mut launched = launch_worker_processes(spec, lanes, 0)?;
 
     let expected_ids: HashSet<String> = launched.iter().map(|lw| lw.worker_id.clone()).collect();
     let max_inflight = expected_count.saturating_mul(4).max(32);
@@ -1520,6 +1527,7 @@ pub async fn spawn_worker_pool(
             tainted_dynamic_plugin: false,
             reflect_lines_loaded: hello.reflect_lines_loaded,
             boot_absent_assets: hello.boot_absent_assets,
+            independent_conftests: hello.independent_conftests,
             unverified_audit_callback: hello.unverified_audit_callback,
         });
     }
@@ -1725,7 +1733,11 @@ pub(crate) fn discover_run_files(
     auth_base_cfg_dir: Option<&Path>,
     merged_env: &BTreeMap<String, String>,
     effective_python_exe: &str,
-) -> Result<(Vec<DiscoveredFile>, crate::discovery::ResolvedTargets)> {
+) -> Result<(
+    Vec<DiscoveredFile>,
+    crate::discovery::ResolvedTargets,
+    crate::discovery::PackageGrouping,
+)> {
     let discovery_env = DiscoveryEnv {
         addopts: crate::env_fp::env_get(merged_env, "PYTEST_ADDOPTS"),
         plugins: crate::env_fp::env_get(merged_env, "PYTEST_PLUGINS"),
@@ -1793,7 +1805,7 @@ async fn execute_cold_run_inner(
     .unwrap_or_else(|| cfg.python_exe.clone());
     let env_addopts = crate::env_fp::env_get(&merged_env, "PYTEST_ADDOPTS").map(str::to_owned);
     let env_pythonpath = crate::env_fp::env_get(&merged_env, "PYTHONPATH").map(str::to_owned);
-    let (discovered_files, resolved_targets) = discover_run_files(
+    let (discovered_files, resolved_targets, grouping) = discover_run_files(
         cfg,
         &pyrn_cfg,
         auth_base_cfg_dir,
@@ -1938,21 +1950,30 @@ async fn execute_cold_run_inner(
             .iter()
             .any(|file| file.lane == ResourceLane::SqliteDjango))
     .then(|| history.collection_reflection_hints(&files, graph));
-    let (mut queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
-        &files,
-        &history,
-        initial_budget.selected_workers,
-        cfg.shard_heavy,
-        &nodeid_filters_by_file,
-        exclude_nodeids_by_file,
-        priority_files.as_ref(),
-        cfg.priority_empty_candidates.as_ref(),
-        file_conftest_scopes,
-        &worker_groups,
-        crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
-            .is_some_and(module_fixture_sharding_enabled),
-        reflection_hints.as_ref(),
-    );
+    let build = |files: &[DiscoveredFile], scopes| {
+        AffinityWorkQueue::build_with_worker_groups(
+            files,
+            &history,
+            initial_budget.selected_workers,
+            cfg.shard_heavy,
+            &nodeid_filters_by_file,
+            exclude_nodeids_by_file,
+            priority_files.as_ref(),
+            cfg.priority_empty_candidates.as_ref(),
+            scopes,
+            &worker_groups,
+            crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
+                .is_some_and(module_fixture_sharding_enabled),
+            reflection_hints.as_ref(),
+        )
+    };
+    let check_lifetimes = initial_budget.selected_workers > 1
+        && grouping.needs_check(&files)
+        && !files
+            .iter()
+            .any(|file| file.lane == ResourceLane::SerialExternal);
+    let scopes = check_lifetimes.then(|| file_conftest_scopes.clone());
+    let (mut queue, mut herm_units, mut sqlite_units) = build(&files, file_conftest_scopes);
     let has_serial = queue.has_serial_external();
     let total_units = queue.remaining();
 
@@ -1993,45 +2014,6 @@ async fn execute_cold_run_inner(
 
     if let Some(flag) = streamed_live_out {
         *flag = cfg.ndjson;
-    }
-
-    // Re-resolve budget with exact scheduled unit cap so we never spawn idle interpreters.
-    let parallel_units = herm_units + sqlite_units;
-    let budget = detect_worker_budget(
-        Some(&cfg.project_root),
-        cfg.workers,
-        Some(parallel_units.max(usize::from(has_serial))),
-    );
-    let effective_parallel_workers = if parallel_units == 0 {
-        0
-    } else {
-        detect_worker_budget(Some(&cfg.project_root), cfg.workers, Some(parallel_units))
-            .selected_workers
-    };
-
-    let (herm_w, sqlite_w) = plan_worker_split(
-        &files,
-        &history,
-        effective_parallel_workers,
-        herm_units,
-        sqlite_units,
-    );
-    if reflection_hints.is_some() {
-        queue.prefer_collection_reflection(&history, herm_w);
-    }
-
-    let mut lanes = Vec::with_capacity(herm_w + sqlite_w + usize::from(has_serial));
-    for _ in 0..sqlite_w {
-        lanes.push(ResourceLane::SqliteDjango);
-    }
-    for _ in 0..herm_w {
-        lanes.push(ResourceLane::Hermetic);
-    }
-    if has_serial {
-        lanes.push(ResourceLane::SerialExternal);
-    }
-    if lanes.is_empty() {
-        lanes.push(ResourceLane::Hermetic);
     }
 
     let auth_token = generate_auth_token();
@@ -2176,6 +2158,71 @@ async fn execute_cold_run_inner(
         auth_token,
     };
 
+    // Use the first real worker as the source of startup evidence. Do not
+    // start a second pytest session to inspect the same application.
+    let t_pool = Instant::now();
+    let mut primed = None;
+    if let Some(scopes) = scopes {
+        let lane = if sqlite_units > 0 {
+            ResourceLane::SqliteDjango
+        } else {
+            ResourceLane::Hermetic
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut spec = spawn_spec.clone();
+        spec.port = listener.local_addr()?.port();
+        let listener = Arc::new(Mutex::new(listener));
+        let mut interrupt = ColdInterruptWatcher::register(None);
+        let lanes = [lane];
+        let mut first = tokio::select! {
+            result = spawn_worker_pool(&spec, &listener, &lanes) => result?,
+            () = interrupt.recv() => bail!("test run interrupted during fixture discovery"),
+        };
+        if grouping.verify(&mut files, &first) {
+            (queue, herm_units, sqlite_units) = build(&files, scopes);
+        }
+        primed = first.pop();
+    }
+    queue.set_package_grouping(&files, &grouping);
+    // Re-resolve budget with exact scheduled unit cap so we never spawn idle interpreters.
+    let parallel_units = herm_units + sqlite_units;
+    let budget = detect_worker_budget(
+        Some(&cfg.project_root),
+        cfg.workers,
+        Some(parallel_units.max(usize::from(has_serial))),
+    );
+    let effective_parallel_workers = if parallel_units == 0 {
+        0
+    } else {
+        detect_worker_budget(Some(&cfg.project_root), cfg.workers, Some(parallel_units))
+            .selected_workers
+    };
+
+    let (herm_w, sqlite_w) = plan_worker_split(
+        &files,
+        &history,
+        effective_parallel_workers,
+        herm_units,
+        sqlite_units,
+    );
+    if reflection_hints.is_some() {
+        queue.prefer_collection_reflection(&history, herm_w);
+    }
+
+    let mut lanes = Vec::with_capacity(herm_w + sqlite_w + usize::from(has_serial));
+    for _ in 0..sqlite_w {
+        lanes.push(ResourceLane::SqliteDjango);
+    }
+    for _ in 0..herm_w {
+        lanes.push(ResourceLane::Hermetic);
+    }
+    if has_serial {
+        lanes.push(ResourceLane::SerialExternal);
+    }
+    if lanes.is_empty() {
+        lanes.push(ResourceLane::Hermetic);
+    }
+
     if let (Some(graph), Some(hints)) = (graph, reflection_hints.as_ref())
         && cfg.markers.is_none()
         && cfg.keyword.is_none()
@@ -2206,11 +2253,11 @@ async fn execute_cold_run_inner(
         std::borrow::Cow::Owned(owned)
     };
 
-    let t_pool = Instant::now();
     let (mut report, surviving_workers, observed_reflection) =
         Box::pin(spawn_and_execute_cold_streaming(
             &spawn_spec,
             &lanes,
+            primed,
             queue,
             &pool_cfg,
             files.len(),
@@ -3064,11 +3111,14 @@ impl PoolExecState {
                                 .explicit_init_paths
                                 .as_ref()
                                 .map(|s| s.iter().cloned().collect());
+                            let check_package_scope =
+                                self.shared_queue.lock().await.check_package_scope(&unit);
                             let rerun = if let Some(ref mut watcher) = interrupt {
                                 tokio::select! {
                                     res = run_single_unit_for_flake(
                                         &mut w,
                                         &unit,
+                                        check_package_scope,
                                         cfg.markers.as_deref(),
                                         cfg.keyword.as_deref(),
                                         cfg.test_timeout_secs.max(1),
@@ -3097,6 +3147,7 @@ impl PoolExecState {
                                 run_single_unit_for_flake(
                                     &mut w,
                                     &unit,
+                                    check_package_scope,
                                     cfg.markers.as_deref(),
                                     cfg.keyword.as_deref(),
                                     cfg.test_timeout_secs.max(1),
@@ -3465,6 +3516,7 @@ impl PoolExecState {
 async fn spawn_and_execute_cold_streaming(
     base_spec: &WorkerSpawnSpec,
     lanes: &[ResourceLane],
+    primed: Option<LiveWorker>,
     queue: AffinityWorkQueue,
     cfg: &RunConfig,
     files_discovered: usize,
@@ -3478,6 +3530,7 @@ async fn spawn_and_execute_cold_streaming(
     spawn_and_execute_cold_streaming_with_cancel(
         base_spec,
         lanes,
+        primed,
         queue,
         cfg,
         files_discovered,
@@ -3496,6 +3549,7 @@ async fn spawn_and_execute_cold_streaming(
 async fn spawn_and_execute_cold_streaming_with_cancel(
     base_spec: &WorkerSpawnSpec,
     lanes: &[ResourceLane],
+    primed: Option<LiveWorker>,
     queue: AffinityWorkQueue,
     cfg: &RunConfig,
     files_discovered: usize,
@@ -3524,7 +3578,8 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     let mut respawn_spec = base_spec.clone();
     respawn_spec.port = respawn_port;
 
-    let launched_vec = launch_worker_processes(&boot_spec, lanes)?;
+    let first_slot = usize::from(primed.is_some());
+    let launched_vec = launch_worker_processes(&boot_spec, &lanes[first_slot..], first_slot)?;
     let mut booting: HashMap<String, LaunchedWorker> = HashMap::with_capacity(expected_count);
     for lw in launched_vec {
         booting.insert(lw.worker_id.clone(), lw);
@@ -3552,6 +3607,31 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     state.set_booting_general(initial_general_workers);
     let mut handles = Vec::with_capacity(expected_count);
     let mut emitted_started = false;
+    if let Some(worker) = primed {
+        debug_assert_eq!(lanes.first(), Some(&worker.lane));
+        if cfg.ndjson {
+            emitted_started = true;
+            emit_stream(&StreamEvent::RunStarted {
+                mode: "cold".to_owned(),
+                role: cfg.role,
+                tier: cfg.tier,
+                project_root: cfg.project_root.to_string_lossy().into_owned(),
+                workers: expected_count,
+                files_discovered,
+                units_scheduled: total_units,
+                tests_cached: 0,
+            });
+        }
+        handles.push(state.spawn_worker_task(
+            worker,
+            &respawn_spec,
+            &respawn_listener,
+            cfg,
+            &[],
+            run_cov_shard_dir,
+            true,
+        ));
+    }
     let deadline = Instant::now() + Duration::from_secs(60);
     let max_inflight = expected_count.saturating_mul(4).max(32);
     let mut handshakes: JoinSet<Option<AuthenticatedWorkerHello>> = JoinSet::new();
@@ -3664,6 +3744,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         tainted_dynamic_plugin: false,
                         reflect_lines_loaded: hello.reflect_lines_loaded,
                         boot_absent_assets: hello.boot_absent_assets,
+                        independent_conftests: hello.independent_conftests,
                         unverified_audit_callback: hello.unverified_audit_callback,
                     };
                     handles.push(state.spawn_worker_task(
@@ -3720,6 +3801,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     tainted_dynamic_plugin: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
+                    independent_conftests: hello.independent_conftests,
                     unverified_audit_callback: hello.unverified_audit_callback,
                 };
                 handles.push(state.spawn_worker_task(
@@ -3782,6 +3864,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     tainted_dynamic_plugin: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
+                    independent_conftests: hello.independent_conftests,
                     unverified_audit_callback: hello.unverified_audit_callback,
                 };
                 handles.push(state.spawn_worker_task(
@@ -4966,7 +5049,7 @@ async fn run_worker_loop(
                             priority: true,
                             speculative_custom_paths: Vec::new(),
                         };
-                        let (is_compat, adopted_conftests) = {
+                        let (is_compat, adopted_conftests, check_package_scope) = {
                             let q = queue.lock().await;
                             let compat = worker_compatible_with_paths(
                                 &worker.loaded_subdir_conftests,
@@ -4975,7 +5058,7 @@ async fn run_worker_loop(
                                 q.file_conftest_scopes(),
                             );
                             let adopted = q.non_isolated_conftests_for_paths(&rerun_unit.paths);
-                            (compat, adopted)
+                            (compat, adopted, q.check_package_scope(&rerun_unit))
                         };
                         if !is_compat {
                             let Some(fresh_w) = recycle_slot_worker(
@@ -5020,6 +5103,7 @@ async fn run_worker_loop(
                         let rerun = run_single_unit_for_flake(
                             &mut worker,
                             &rerun_unit,
+                            check_package_scope,
                             markers.as_deref(),
                             keyword.as_deref(),
                             timeout_secs,
@@ -5352,6 +5436,7 @@ struct FlakeRerunResult {
 async fn run_single_unit_for_flake(
     worker: &mut LiveWorker,
     unit: &WorkUnit,
+    check_package_scope: Option<Vec<String>>,
     markers: Option<&str>,
     keyword: Option<&str>,
     timeout_secs: u64,
@@ -5401,7 +5486,12 @@ async fn run_single_unit_for_flake(
         explicit_init_paths: unit_explicit_init_paths(explicit_init_paths, &unit.paths)
             .map(Box::new),
     };
-    if worker.send_cmd(&cmd).await.is_err() {
+    let wire = CheckedRunUnit {
+        command: &cmd,
+        item_checks: &BTreeMap::new(),
+        check_package_scope,
+    };
+    if worker.send_wire(&wire).await.is_err() {
         res.worker_faulted = true;
         res.fault_kind = Some("crashed");
         return res;
@@ -6129,6 +6219,7 @@ mod tests {
         let res = spawn_and_execute_cold_streaming_with_cancel(
             &spec,
             &[ResourceLane::Hermetic],
+            None,
             queue,
             &cfg,
             1,

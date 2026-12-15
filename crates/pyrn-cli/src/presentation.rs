@@ -1511,6 +1511,9 @@ impl RichOutput {
                         safe_nodeid(&roots)
                     )),
                 ));
+                for cause in &schedule.package_grouping_causes {
+                    rows.push(("Grouping source", Text::from(safe_nodeid(cause))));
+                }
             }
             if schedule.serial_external_files > 0 {
                 rows.push((

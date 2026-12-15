@@ -106,7 +106,9 @@ fn cold_starts_keep_a_private_import_separate_from_heavy_work() {
     assert_eq!(queue.hermetic[0].paths[0], "pkg/test_plain.py");
     assert_eq!(queue.hermetic[3].paths[0], cli);
     let mut queue = build();
-    queue.package_fixture_files.insert(cli.to_owned());
+    queue
+        .package_fixture_files
+        .insert(cli.to_owned(), vec!["pkg".to_owned()]);
     queue.prefer_cold_starts(&graph, &history, 2, &hints, &[]);
     assert_eq!(queue.hermetic[3].paths[0], cli);
 }
@@ -173,7 +175,8 @@ fn cold_starts_move_an_intact_leaf_batch_only_when_a_slot_is_available() {
                 q.worker_group_files.insert(paths[0].clone());
             }
             "fixture" => {
-                q.package_fixture_files.insert(paths[1].clone());
+                q.package_fixture_files
+                    .insert(paths[1].clone(), vec!["pkg".to_owned()]);
             }
             "reflect" => {
                 hints.insert(paths[2].clone());

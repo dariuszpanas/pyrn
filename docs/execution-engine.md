@@ -146,11 +146,22 @@ django.setup()
 User = get_user_model()
 ```
 
-Discovery follows direct imports and aliases through simple startup statements.
-It checks for local modules shadowing Django, rebinding and calls it cannot verify.
+When static discovery cannot tell whether an import, class or helper creates
+a package fixture, PyRN checks the fixtures and conftests loaded by the first
+worker. That worker also runs tests. PyRN does not import the application in a
+separate probe. A warm daemon checks the evidence from its existing workers.
+The check also covers local models, classes with third-party bases and helpers
+that parse worker IDs. No list of their names is required.
+
+PyRN can split a tentative group when the relevant conftests loaded, no package
+fixture appeared and no additional application plugin registered during startup.
+It keeps groups when evidence is missing, including for conftests outside the
+worker's startup path. Explicit worker groups, package setup hooks and
+parametrization that can promote a fixture to package scope still take priority.
+Static impact and cache checks keep their conservative dependencies.
+
 A literal `pytest_plugins` entry for the installed `pytest_django.plugin` uses the
-same fixture dependencies as the plugin loaded with `-p`. Actual package fixtures,
-setup hooks and unresolved registration can still require grouping.
+same fixture dependencies as the plugin loaded with `-p`.
 
 If an independently scheduled unit encounters an unexpected fixture owned by
 a pytest package, the worker reports a setup error before running the fixture.
@@ -390,7 +401,8 @@ identical messages by category and source location and shows repeat counts.
 Use `-v` to show more than ten groups. The report retains up to 256 distinct
 records, bounds individual fields and counts additional occurrences it drops.
 
-Use `pyrn run tests -- --disable-warnings` to show only the count in the terminal.
+Use `pyrn run --disable-warnings tests` to show only the count in the terminal.
+For a lasting project preference, add `--disable-warnings` to pytest's `addopts`.
 The `warnings` array in `--json` and `--json-out` still includes the phase, node ID
 when available, location, category, message and count. A warning promoted by
 `filterwarnings = error` or `-W error` can still fail startup, collection or a test.

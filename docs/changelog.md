@@ -10,13 +10,17 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 ### Added
 
 - Show the worker budget, file count and scheduling limits in `--collect-only`
-  when PyRN selects one worker from a larger budget (#497).
+  when PyRN selects one worker from a larger budget. Include the conftest
+  path, line and reason for package grouping when known (#497, #501).
+- Use `pyrn run --disable-warnings` or add `--disable-warnings` to pytest's
+  `addopts` to keep warning totals in logs and details in JSON (#499).
 
 ### Fixed
 
-- Keep independent files parallel during common Django startup calls and
-  recognize literal registrations of the installed pytest-django plugin.
-  Check for unexpected package fixtures before setup (#497).
+- Check uncertain conftest imports, classes and startup calls against the
+  running pytest worker so independent files can run in parallel. Preserve
+  shared package lifetimes and check for unexpected fixtures before setup
+  (#497, #504).
 - Preserve pytest-cov's `no_cover` marker and fixture when PyRN suppresses the
   installed plugin. Strict collection works and coverage excludes only the test
   call, keeping fixture setup and teardown measured (#498).

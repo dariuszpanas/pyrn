@@ -424,7 +424,8 @@ INSTALLED_APPS = []
 
 @pytest.fixture(scope="package", autouse=True)
 def shared():
-    Path(__file__).with_name("ran").touch()
+    with Path(__file__).with_name("ran").open("a") as log:
+        log.write("once")
 sys.modules["tests.conftest"].shared = shared
 "#,
     )
@@ -449,17 +450,104 @@ sys.modules["tests.conftest"].shared = shared
         ..RunConfig::default()
     };
     let report = execute_cold_run(&config).await.unwrap();
-    assert_eq!(report.workers_requested, 2, "{report:?}");
-    assert_ne!(report.exit_code, 0, "{report:?}");
-    assert_eq!(report.errors, 2, "{report:?}");
-    assert!(
-        report.results.iter().all(|rec| rec
-            .longrepr
-            .as_deref()
-            .is_some_and(|msg| msg.contains("Unexpected package fixture 'shared'"))),
-        "{report:?}"
-    );
-    assert!(!tests.join("ran").exists());
+    assert_eq!(report.workers_requested, 1, "{report:?}");
+    assert_eq!(report.exit_code, 0, "{report:?}");
+    assert_eq!(report.passed, 2, "{report:?}");
+    assert_eq!(fs::read_to_string(tests.join("ran")).unwrap(), "once");
+}
+
+#[tokio::test]
+async fn child_package_fixtures_do_not_authorize_late_parent_setup_on_rerun() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let tests = repo.path().join("tests");
+    fs::create_dir(&tests).unwrap();
+    fs::write(tests.join("__init__.py"), "").unwrap();
+    for name in ["a", "b"] {
+        let child = tests.join(name);
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("__init__.py"), "").unwrap();
+        fs::write(
+            child.join("conftest.py"),
+            r#"import pytest
+from pathlib import Path
+
+@pytest.fixture(scope="package", autouse=True)
+def local_setup():
+    Path(__file__).with_name("local_ran").touch()
+"#,
+        )
+        .unwrap();
+        fs::write(child.join("test_local.py"), "def test_local(): pass\n").unwrap();
+        // A module-level generation hook runs during collection, after the
+        // workers have reported startup fixtures and received separate units.
+        fs::write(
+            child.join("test_late.py"),
+            r#"import pytest
+from pathlib import Path
+
+def pytest_generate_tests(metafunc):
+    parent = metafunc.definition.getparent(pytest.Package).parent
+    def shared():
+        Path(__file__).parents[1].joinpath("parent_ran").touch()
+    promote = Path(__file__).parent.name == "b"
+    scope = "function" if promote else "package"
+    if hasattr(pytest, "register_fixture"):
+        pytest.register_fixture(name="shared", func=shared, node=parent, scope=scope)
+    else:
+        parent.session._fixturemanager._register_fixture(
+            name="shared", func=shared, nodeid=parent.nodeid, scope=scope
+        )
+    if promote:
+        # A late scope override changes request.scope without changing fixturedef.scope.
+        configure = metafunc.parametrize
+        configure("shared", [1], indirect=True, scope="package")
+
+def test_late(shared):
+    pass
+"#,
+        )
+        .unwrap();
+    }
+    // Both the ordinary and inline (--maxfail) retry paths must keep checking.
+    for maxfail in [None, Some(3)] {
+        let config = RunConfig {
+            project_root: repo.path().to_path_buf(),
+            python_exe: python.clone(),
+            workers: Some(2),
+            reruns: 1,
+            maxfail,
+            cache_dir: Some(cache.path().to_path_buf()),
+            env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+            ..RunConfig::default()
+        };
+        let report = execute_cold_run(&config).await.unwrap();
+        assert_eq!(report.workers_requested, 2, "{report:?}");
+        assert_ne!(report.exit_code, 0, "{report:?}");
+        assert_eq!((report.passed, report.errors), (2, 2), "{report:?}");
+        let late: Vec<_> = report
+            .results
+            .iter()
+            .filter(|r| r.nodeid.contains("::test_late"))
+            .collect();
+        assert_eq!(late.len(), 2, "{report:?}");
+        for rec in late {
+            assert_eq!(rec.attempts, 2, "{rec:?}");
+            assert!(
+                rec.longrepr.as_deref().is_some_and(
+                    |msg| msg.contains("Unexpected package fixture 'shared' for 'tests'")
+                ),
+                "{rec:?}"
+            );
+        }
+        assert!(!tests.join("parent_ran").exists());
+        for name in ["a", "b"] {
+            assert!(tests.join(name).join("local_ran").exists());
+        }
+    }
 }
 
 #[tokio::test]

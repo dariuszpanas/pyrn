@@ -340,6 +340,7 @@ fn cli_run_surfaces_serial_collapse_and_high_cas_taint_when_present() {
         plain_s.contains("package-scoped fixture"),
         "got:\n{plain_s}"
     );
+    assert!(plain_s.contains("tests/conftest.py:3"), "got:\n{plain_s}");
     assert!(
         !plain_s.contains("\x1b["),
         "got ANSI in --plain:\n{plain_s}"
@@ -350,6 +351,10 @@ fn cli_run_surfaces_serial_collapse_and_high_cas_taint_when_present() {
     let r_hints = report_json["bottlenecks"]
         .as_array()
         .expect("json-out bottlenecks");
+    assert_eq!(
+        report_json["schedule_diagnostics"]["package_grouping_causes"],
+        serde_json::json!(["tests/conftest.py:3 (package-scoped fixture)"])
+    );
     assert!(
         r_hints.iter().any(|h| h["code"] == "serial_unit_collapse"),
         "missing serial_unit_collapse in --json-out: {report_json}"
@@ -374,7 +379,7 @@ fn cli_run_surfaces_serial_collapse_and_high_cas_taint_when_present() {
         "1 selected from a budget of 8",
         "4 files, 1 unit",
         "Package grouping",
-        "conftest.py",
+        "tests/conftest.py:3",
         "test_pkg_0.py::test_pkg_0",
     ] {
         assert!(

@@ -103,6 +103,8 @@ Verify database isolation before running in parallel. When using `--daemon`, che
     The [collection summary](changelog.md#unreleased) now shows the worker
     budget, file count and work units when a larger budget results in one
     worker. It also identifies package grouping and serial markers where applicable.
+    When a source location is known, check `schedule_diagnostics.package_grouping_causes`
+    for the conftest path, line number and reason. PyRN shows up to three locations.
     Ordinary Django startup calls such as `django.setup()` and
     `User = get_user_model()` can stay at the top of `conftest.py`. See
     [Django startup and package scope](execution-engine.md#django-startup-and-package-scope).
@@ -116,6 +118,14 @@ imports used only by a particular fixture inside it when the application permits
 initialization. Keep imports needed by hooks and autouse fixtures available when they run.
 PyRN reads pytest's `pythonpath` setting. If you configure PyRN `source_roots` explicitly,
 include the directories that your script tests import from.
+
+### Keeping warning counts in CI
+
+Use `pyrn run --disable-warnings --json-out results.json tests` to keep the
+warning count in logs and the individual messages in the JSON artifact.
+For a project-wide default, append `--disable-warnings` to pytest's `addopts`.
+Both options preserve the project's [warning filters](execution-engine.md#pytest-warnings),
+including warnings treated as errors.
 
 ## 3. Container and Kubernetes / ARC runner pod safety
 

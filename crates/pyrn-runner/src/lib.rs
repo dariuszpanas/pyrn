@@ -949,7 +949,7 @@ pub async fn execute_unified_run_with_env(
                 resolve_python_exe_for_project(&run_cfg.python_exe, &project_root, &env_map)
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_else(|| run_cfg.python_exe.clone());
-            let (mut files, _) = supervisor::discover_run_files(
+            let (mut files, _, _) = supervisor::discover_run_files(
                 &run_cfg,
                 &fixture_discovery_cfg,
                 ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path),

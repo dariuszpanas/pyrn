@@ -421,12 +421,17 @@ fn detect_serial_unit_collapse(
         } else {
             roots.join(", ")
         };
-        (
-            format!(
-                "PyRN grouped {pkg_grouped}/{files_count} files because they may share a package-scoped fixture or setup hook ({roots_desc})."
-            ),
-            PACKAGE_GROUPING_ADVICE.to_owned(),
-        )
+        let mut cause = format!(
+            "PyRN grouped {pkg_grouped}/{files_count} files because they may share a package-scoped fixture or setup hook ({roots_desc})."
+        );
+        if let Some(schedule) = sched
+            && !schedule.package_grouping_causes.is_empty()
+        {
+            cause.push_str(" See ");
+            cause.push_str(&schedule.package_grouping_causes.join(", "));
+            cause.push('.');
+        }
+        (cause, PACKAGE_GROUPING_ADVICE.to_owned())
     } else if serial_files >= 2 {
         (
             format!(

@@ -149,8 +149,9 @@ pub(crate) struct CheckedRunUnit<'a> {
     pub command: &'a WorkerCommand,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub item_checks: &'a BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub check_package_scope: bool,
+    /// An empty list requires session fallback for every package fixture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_package_scope: Option<Vec<String>>,
 }
 
 fn default_trace_granularity() -> String {
@@ -198,6 +199,8 @@ pub enum WorkerEvent {
         boot_ms: f64,
         #[serde(default)]
         reflect_lines_loaded: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        independent_conftests: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         boot_absent_assets: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,6 +396,9 @@ pub struct ScheduleDiagnostics {
     /// Up to 3 repo-relative package roots driving multi-file package-fixture grouping.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_fixture_roots: Vec<String>,
+    /// Up to three source locations and reasons behind package grouping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_grouping_causes: Vec<String>,
     /// Files assigned to the single `serial_external` lane (via `serial_markers`).
     #[serde(default)]
     pub serial_external_files: usize,
@@ -643,18 +649,22 @@ mod tests {
             "changed_paths": [],
         }))
         .unwrap();
-        let encode = |item_checks: &BTreeMap<String, String>| {
+        let encode = |item_checks: &BTreeMap<String, String>, check_package_scope| {
             serde_json::to_value(CheckedRunUnit {
                 command: &command,
                 item_checks,
-                check_package_scope: false,
+                check_package_scope,
             })
             .unwrap()
         };
         let mut expected = serde_json::to_value(&command).unwrap();
-        assert_eq!(encode(&BTreeMap::new()), expected);
+        assert_eq!(encode(&BTreeMap::new(), None), expected);
         let checks = BTreeMap::from([("a.py::test_new".to_owned(), "capture".to_owned())]);
         expected["item_checks"] = serde_json::to_value(&checks).unwrap();
-        assert_eq!(encode(&checks), expected);
+        assert_eq!(encode(&checks, None), expected);
+        expected["check_package_scope"] = serde_json::json!([]);
+        assert_eq!(encode(&checks, Some(Vec::new())), expected);
+        expected["check_package_scope"] = serde_json::json!(["pkg"]);
+        assert_eq!(encode(&checks, Some(vec!["pkg".to_owned()])), expected);
     }
 }

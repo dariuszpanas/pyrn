@@ -592,7 +592,7 @@ pub struct AffinityWorkQueue {
     // Files already admitted by the fixture/lifecycle gates. Explicit subsets
     // and cold shards have no worker-side timing hints.
     sharded_files: HashMap<String, Vec<usize>>,
-    package_fixture_files: HashSet<String>,
+    package_fixture_files: HashMap<String, Vec<String>>,
     worker_group_files: HashSet<String>,
     module_fixture_files: HashSet<String>,
     serial_files: HashSet<String>,
@@ -796,12 +796,12 @@ impl AffinityWorkQueue {
         let mut package_grouped_files = 0usize;
         let mut package_root_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut sharded_files = HashMap::new();
-        let mut package_fixture_files = HashSet::new();
+        let mut package_fixture_files = HashMap::new();
         let mut module_fixture_files = HashSet::new();
         let mut serial_files = HashSet::new();
         for f in files {
             if !f.package_fixture_roots.is_empty() {
-                package_fixture_files.insert(f.rel_path.clone());
+                package_fixture_files.insert(f.rel_path.clone(), f.package_fixture_roots.clone());
             }
             if f.has_module_fixture {
                 module_fixture_files.insert(f.rel_path.clone());
@@ -1127,6 +1127,7 @@ impl AffinityWorkQueue {
             scheduled_units: hermetic_units.len() + sqlite_units.len() + serial_units.len(),
             package_grouped_files,
             package_fixture_roots,
+            package_grouping_causes: Vec::new(),
             serial_external_files: serial_files.len(),
             bundled_small_files,
             largest_unit_files,
@@ -1152,7 +1153,7 @@ impl AffinityWorkQueue {
                     && unit.estimated_ms <= SMALL_UNIT_MAX_MS
                     && unit.paths.iter().all(|path| {
                         hints.contains(path)
-                            && !package_fixture_files.contains(path)
+                            && !package_fixture_files.contains_key(path)
                             && !worker_groups.contains_key(path)
                     })
             });
@@ -1228,7 +1229,7 @@ impl AffinityWorkQueue {
                     && unit.exclude_nodeids.is_none()
                     && unit.speculative_custom_paths.is_empty()
                     && unit.paths.iter().all(|file| {
-                        !self.package_fixture_files.contains(file)
+                        !self.package_fixture_files.contains_key(file)
                             && !self.worker_group_files.contains(file)
                     })
             })
@@ -1278,7 +1279,7 @@ impl AffinityWorkQueue {
                 && unit.exclude_nodeids.is_none()
                 && unit.speculative_custom_paths.is_empty()
                 && unit.paths.iter().all(|path| {
-                    !self.package_fixture_files.contains(path)
+                    !self.package_fixture_files.contains_key(path)
                         && !self.worker_group_files.contains(path)
                         && !reflection_hints.contains(path)
                 })
@@ -1408,6 +1409,15 @@ impl AffinityWorkQueue {
         self.schedule_diagnostics.clone()
     }
 
+    pub(crate) fn set_package_grouping(
+        &mut self,
+        files: &[DiscoveredFile],
+        grouping: &crate::discovery::PackageGrouping,
+    ) {
+        self.schedule_diagnostics.package_grouping_causes =
+            grouping.causes_for(files, &self.schedule_diagnostics.package_fixture_roots);
+    }
+
     /// Explain why `rel_path` was scheduled as a single unsharded unit, if applicable.
     ///
     /// Called only on the single slowest file of a skewed parallel run (`active >= 4`,
@@ -1423,7 +1433,7 @@ impl AffinityWorkQueue {
         if self.sharded_files.contains_key(&norm) {
             return None;
         }
-        if self.package_fixture_files.contains(&norm) {
+        if self.package_fixture_files.contains_key(&norm) {
             return Some("package_fixture");
         }
         if self.serial_files.contains(&norm) {
@@ -1448,14 +1458,20 @@ impl AffinityWorkQueue {
         None
     }
 
-    /// A dynamic fixture could have been installed after static discovery
-    /// (for example in AppConfig.ready). Guard independent units before setup.
-    pub(crate) fn check_package_scope(&self, unit: &WorkUnit) -> bool {
-        self.schedule_diagnostics.scheduled_units > 1
-            && !unit
-                .paths
-                .iter()
-                .any(|p| self.package_fixture_files.contains(p))
+    /// Only the owners used to group this unit can safely host package fixtures.
+    /// A known child package must not exempt a newly registered parent fixture.
+    pub(crate) fn check_package_scope(&self, unit: &WorkUnit) -> Option<Vec<String>> {
+        if self.schedule_diagnostics.scheduled_units <= 1 {
+            return None;
+        }
+        let roots: BTreeSet<_> = unit
+            .paths
+            .iter()
+            .filter_map(|path| self.package_fixture_files.get(path))
+            .flatten()
+            .map(|root| if root.is_empty() { "." } else { root.as_str() })
+            .collect();
+        Some(roots.into_iter().map(str::to_owned).collect())
     }
 
     pub(crate) fn shard_positions(&self, unit: &WorkUnit) -> Vec<usize> {

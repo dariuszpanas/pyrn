@@ -1885,24 +1885,25 @@ async fn execute_daemon_run_locked(
         python_exe: Some(effective_python_exe.as_str()),
         env_map: Some(&effective_env_normalized),
     };
-    let (discovered_files, resolved_targets) = discover_test_files_with_config_root_and_cache(
-        &rt.cfg.project_root,
-        None,
-        &params.paths,
-        effective_markers.as_deref(),
-        &effective_pyrn_cfg,
-        &DiscoveryOptions {
-            config_file: effective_config_file.as_deref(),
-            extra_pytest_args: &effective_raw_extra_args,
-            doctest_modules: false,
-        },
-        &DiscoveryEnvWithCache {
-            env: &discovery_env,
-            cache_dir: rt.cfg.cache_dir.as_deref(),
-            disable_plugin_cache: false,
-            disable_shared_discovery_cache: false,
-        },
-    )?;
+    let (discovered_files, resolved_targets, grouping) =
+        discover_test_files_with_config_root_and_cache(
+            &rt.cfg.project_root,
+            None,
+            &params.paths,
+            effective_markers.as_deref(),
+            &effective_pyrn_cfg,
+            &DiscoveryOptions {
+                config_file: effective_config_file.as_deref(),
+                extra_pytest_args: &effective_raw_extra_args,
+                doctest_modules: false,
+            },
+            &DiscoveryEnvWithCache {
+                env: &discovery_env,
+                cache_dir: rt.cfg.cache_dir.as_deref(),
+                disable_plugin_cache: false,
+                disable_shared_discovery_cache: false,
+            },
+        )?;
 
     let mut last_failed_store =
         LastFailedStore::load_existing(&rt.cache.last_failed_path, &rt.cfg.project_root);
@@ -2047,19 +2048,36 @@ async fn execute_daemon_run_locked(
         &effective_raw_extra_args,
         effective_env_addopts,
     );
-    let required_initial_conftests = collect_required_initial_conftests(&InitialConftestQuery {
-        project_root: &rt.cfg.project_root,
-        canon_root: &rt.canon_root,
-        raw_targets: &params.paths,
-        effective_pyrn_cfg: &effective_pyrn_cfg,
-        effective_config_file: effective_config_file.as_deref(),
-        effective_raw_extra_args: &effective_raw_extra_args,
-        effective_env_addopts,
-        effective_worker_args: &effective_worker_args,
-        norm_ignores: &norm_ignores,
-        ignore_globs: &ignore_globs,
-        discovered_files: &files,
-    });
+    let mut required_initial_conftests =
+        collect_required_initial_conftests(&InitialConftestQuery {
+            project_root: &rt.cfg.project_root,
+            canon_root: &rt.canon_root,
+            raw_targets: &params.paths,
+            effective_pyrn_cfg: &effective_pyrn_cfg,
+            effective_config_file: effective_config_file.as_deref(),
+            effective_raw_extra_args: &effective_raw_extra_args,
+            effective_env_addopts,
+            effective_worker_args: &effective_worker_args,
+            norm_ignores: &norm_ignores,
+            ignore_globs: &ignore_globs,
+            discovered_files: &files,
+        });
+    // Only seed the common ancestor of this request, just as in a cold
+    // run. Sibling conftests must remain isolated. Changes to the seed
+    // follow the existing worker recycle path.
+    if rt.base_lanes.len() > 1
+        && grouping.needs_check(&files)
+        && required_initial_conftests.is_empty()
+        && !effective_worker_args
+            .iter()
+            .any(|arg| arg == "--noconftest")
+        && let Some(seed) = crate::supervisor::find_conftest_seed_dir(&rt.canon_root, &files)
+        && seed.file_name().is_some_and(|name| name == "conftest.py")
+        && seed.parent() != Some(rt.canon_root.as_path())
+        && path_is_within(&seed, &rt.canon_root)
+    {
+        required_initial_conftests.push(seed);
+    }
     let initial_conftests_changed = required_initial_conftests != rt.active_initial_conftests;
 
     let base_parallel_count = rt
@@ -2214,7 +2232,8 @@ async fn execute_daemon_run_locked(
 
     let worker_groups =
         crate::worker_groups::collect_worker_groups(&rt.canon_root, &files, &conftest_pythonpath);
-    let (queue, _, _) = AffinityWorkQueue::build_with_worker_groups(
+    grouping.verify(&mut files, &rt.pool);
+    let (mut queue, _, _) = AffinityWorkQueue::build_with_worker_groups(
         &files,
         &rt.history,
         rt.base_lanes.len(),
@@ -2228,6 +2247,7 @@ async fn execute_daemon_run_locked(
         allow_module_fixture_sharding,
         None,
     );
+    queue.set_package_grouping(&files, &grouping);
 
     if queue.remaining() == 0 {
         let mut rep = build_empty_cov_append_report(rt, discovery_ms);

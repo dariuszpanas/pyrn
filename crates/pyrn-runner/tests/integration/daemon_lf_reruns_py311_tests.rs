@@ -86,6 +86,80 @@ async fn stop_daemon(
 }
 
 #[tokio::test]
+async fn warm_daemon_checks_shared_conftest_and_keeps_warning_details_per_request() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    let tests = repo.join("tests");
+    fs::create_dir_all(&tests).unwrap();
+    fs::write(tests.join("__init__.py"), "").unwrap();
+    fs::write(
+        tests.join("conftest.py"),
+        "def value(): return 1\nINDEX = value()\n",
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            tests.join(format!("test_{name}.py")),
+            "import warnings\ndef test_warn(): warnings.warn('old api', DeprecationWarning)\n",
+        )
+        .unwrap();
+    }
+    let role = SlotRole::Verify;
+    let (handle, _) = start_daemon_with_cfg(DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(2),
+        role,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: Vec::new(),
+    })
+    .await;
+    let mut run = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(2),
+        role,
+        cache_dir: Some(cache.clone()),
+        targets: vec!["tests".to_owned()],
+        ..RunConfig::default()
+    };
+    let mut runs = Vec::new();
+    for hidden in [false, true, false] {
+        run.extra_pytest_args = if hidden {
+            vec!["--disable-warnings".to_owned()]
+        } else {
+            vec![]
+        };
+        runs.push((hidden, execute_via_daemon(&run).await));
+    }
+    stop_daemon(&repo, &cache, &python, role, handle).await;
+    for (hidden, result) in runs {
+        let report = result.unwrap();
+        assert_eq!(report.passed, 2, "{:?}", report.results);
+        let schedule = report.schedule_diagnostics.unwrap();
+        assert_eq!(schedule.scheduled_units, 2, "{schedule:?}");
+        assert_eq!(schedule.package_grouped_files, 0);
+        assert_eq!(report.warnings_suppressed, hidden);
+        assert_eq!(
+            report
+                .warnings
+                .iter()
+                .filter(|w| w.message == "old api")
+                .map(|w| w.count)
+                .sum::<usize>(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
 async fn warm_daemon_module_sharding_uses_request_environment() {
     const CHILD: &str = "PYRN_TEST_DAEMON_MODULE_SHARDING_CHILD";
     const OPT_IN: &str = "PYRN_SHARD_MODULE_FIXTURES";
@@ -1581,6 +1655,7 @@ async fn reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_er
         tainted_dynamic_plugin: false,
         reflect_lines_loaded: false,
         boot_absent_assets: Some(Vec::new()),
+        independent_conftests: None,
         unverified_audit_callback: Some(false),
     };
 

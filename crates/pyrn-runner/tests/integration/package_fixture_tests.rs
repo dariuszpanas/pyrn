@@ -5983,118 +5983,92 @@ fn pep701_whitespace_and_pep695_non_autouse_package_fixture_requests_detected() 
     }
 }
 
-#[test]
-fn django_startup_keeps_independent_package_files_parallel() {
-    use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
-
-    const SETUP: &str = "import django\ndjango.setup()\n";
-    const MODEL: &str = "from django.contrib.auth import get_user_model\nUser = get_user_model()\n";
-    const STARTUP: &str = r#"import os
-import django
-import pytest
-
-os.environ.setdefault("DJANGO_SETTINGS_MODULE", "project.settings")
-django.setup()
-from django.contrib.auth import get_user_model
-User = get_user_model()
-
-@pytest.fixture
-def user_model():
-    return User
-"#;
+#[tokio::test]
+async fn startup_uses_registered_scope_instead_of_guessing_the_type_of_a_binding() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
     let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
     let root = repo.path();
     write_repo_file(root, "tests/__init__.py", "");
+    write_repo_file(root, ".pyrn.toml", "[runner]\nxdist_worker_id=true\n");
+    write_repo_file(
+        root,
+        "local_models.py",
+        "from collections import UserDict\nclass Base(UserDict): pass\n",
+    );
     for name in ["a", "b"] {
         write_repo_file(
             root,
             &format!("tests/test_{name}.py"),
-            "import pytest\n@pytest.mark.django_db\ndef test_db(): pass\n",
+            "def test_ok(): pass\n",
         );
     }
-    let check = |project: &str, package: &str, units: usize| {
-        write_repo_file(root, "conftest.py", project);
-        write_repo_file(root, "tests/conftest.py", package);
-        for disable_shared_discovery_cache in [false, true] {
-            let files = discover_test_files_with_cache_report(
-                root,
-                &[],
-                None,
-                &pyrn_core::PyrnConfig::default(),
-                &DiscoveryOptions::default(),
-                &ExplicitDiscoveryEnv {
-                    disable_shared_discovery_cache,
-                    disable_plugin_autoload: true,
-                    disable_plugin_cache: true,
-                    ..ExplicitDiscoveryEnv::default()
-                },
-            )
-            .unwrap()
-            .files;
-            assert_eq!(files.len(), 2);
-            let roots: &[&str] = if units == 1 { &["tests"] } else { &[] };
-            for file in &files {
-                assert_eq!(file.package_fixture_roots, roots, "{project}\n{package}");
-            }
-            let (_, hermetic, django) =
-                AffinityWorkQueue::build(&files, &TimingHistory::default(), 8, false, None, None);
-            assert_eq!((hermetic, django), (0, units), "{project}\n{package}");
-        }
+    let startup = r#"import os, re
+from pathlib import Path
+from local_models import Base
+
+class Record(Base):
+    value: int | None = None
+
+def slot(worker: str | None) -> int | None:
+    if worker is None:
+        return None
+    match = re.fullmatch(r"gw([0-9]+)", worker)
+    if match is None:
+        raise ValueError(worker)
+    return int(match.group(1))
+
+INDEX = slot(os.getenv("PYTEST_XDIST_WORKER"))
+with Path(__file__).with_name("started").open("a") as log:
+    print(INDEX, file=log)
+"#;
+    let mut config = RunConfig {
+        project_root: root.to_path_buf(),
+        python_exe: python,
+        workers: Some(2),
+        cache_dir: Some(cache.path().to_owned()),
+        ..RunConfig::default()
     };
-
-    check("", SETUP, 2);
-    check("", MODEL, 2);
-    check(
-        "",
-        "from django import setup as init\ninit(set_prefix=False)\nfrom django.contrib import auth\nUser = auth.get_user_model()\n",
-        2,
-    );
-    check("", STARTUP, 2);
-    check(STARTUP, "", 2);
-    check(
-        "import django as dj\ndj.setup()\n",
-        "from django.contrib.auth import get_user_model as resolve_user\nUser = resolve_user()\n",
-        2,
-    );
-    check(
-        "",
-        &STARTUP.replace(
-            "@pytest.fixture",
-            "@pytest.fixture(scope='package', autouse=True)",
+    let started = root.join("tests/started");
+    for (extra, workers) in [
+        ("", 2),
+        (
+            "class Plugin: pass\ndef pytest_configure(config): config.pluginmanager.register(Plugin())\n",
+            1,
         ),
-        1,
-    );
-    for unsafe_source in [
-        "import django\ndjango = replacement\ndjango.setup()\n",
-        "import django\ndjango.setup = install\ndjango.setup()\n",
-        "from django.contrib.auth import get_user_model\nget_user_model = factory\nUser = get_user_model()\n",
-        "import django\ndjango.setup(install())\n",
-        "import django\ndjango.setup(set_prefix=install())\n",
-        "import django\ndjango.setup(); install()\n",
-        "import django\ndjango.setup()\ndjango = replacement\ndjango.setup()\n",
-        "from django.contrib.auth import get_user_model\nUser = get_user_model()\nUser()\n",
-        "from django.contrib.auth import get_user_model\nUser = get_user_model(install())\n",
+        (
+            "import pytest\ndef make():\n    return pytest.fixture(scope='package', autouse=True)(lambda: 1)\nshared = make()\n",
+            1,
+        ),
     ] {
-        check("", unsafe_source, 1);
+        write_repo_file(root, "tests/conftest.py", &format!("{startup}{extra}"));
+        for collect_only in [false, true] {
+            config.collect_only = collect_only;
+            fs::write(&started, "").unwrap();
+            let report = execute_cold_run(&config).await.unwrap();
+            assert_eq!(report.exit_code, 0, "{report:?}");
+            assert_eq!(report.workers_requested, workers, "{report:?}");
+            let mut slots = read_events(&started);
+            slots.sort();
+            assert_eq!(
+                slots,
+                (0..workers).map(|x| x.to_string()).collect::<Vec<_>>()
+            );
+            if !collect_only {
+                assert_eq!(report.passed, 2);
+                assert_eq!(
+                    report
+                        .worker_stats
+                        .iter()
+                        .filter(|w| w.tests_run > 0)
+                        .count(),
+                    workers
+                );
+            }
+        }
     }
-    for extra in [
-        "install()",
-        "def pytest_configure(config): config.pluginmanager.register(extra)",
-        "pytest_plugins = ['unknown_plugin']",
-    ] {
-        check(&format!("{STARTUP}{extra}\n"), "", 1);
-    }
-
-    // The same names can be project code instead of Django's startup functions.
-    write_repo_file(root, "django/__init__.py", "def setup(): pass\n");
-    write_repo_file(root, "django/contrib/__init__.py", "");
-    write_repo_file(
-        root,
-        "django/contrib/auth.py",
-        "def get_user_model(): pass\n",
-    );
-    check("", SETUP, 1);
-    check("", MODEL, 1);
 }
 
 const ORDINARY_MODEL: &str = "from parent import Base\nclass Item(Base): pass\n";
