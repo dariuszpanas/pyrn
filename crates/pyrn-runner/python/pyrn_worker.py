@@ -215,6 +215,10 @@ _TRACE._DIRECT_ENV_WRITE = False
 # Only the pytest lifecycle and option parser are needed on every run.
 _state = _load_worker_module("state")
 _options = _load_worker_module("options")
+_options._WORKER_FILES = [__file__] + [
+    str(Path(__file__).with_name(f"pyrn_worker_{name}.py"))
+    for name in (_BUNDLED_MODULES or ())
+]
 _session = _load_worker_module("pytest")
 _session._state = _state
 _session._normalize_repo_rel = _normalize_repo_rel
@@ -299,79 +303,6 @@ def _django_is_configured() -> bool:
     return bool(settings_obj is not None and getattr(settings_obj, "configured", False))
 
 
-def _independent_conftests(session: Any, initial_plugins: set[int], root: str,
-                            root_lower: str) -> list[str] | None:
-    """Report only already loaded conftests, without collecting or importing anything.
-
-    A fixture registered on another worker or later during collection is also
-    checked at setup. Unknown plugin and fixture managers do not opt in.
-    """
-    try:
-        pm = session.config.pluginmanager
-        for plugin in pm.get_plugins():
-            if id(plugin) in initial_plugins:
-                continue
-            if type(plugin) is ModuleType:
-                module = vars(plugin).get("__name__")
-            elif type(plugin) is type:
-                # pytest 8 registers its legacy tmpdir plugin as a class.
-                module = vars(plugin).get("__module__")
-            else:
-                module = type(plugin).__module__
-            if type(module) is not str or not module.startswith("_pytest."):
-                return None
-        manager = session._fixturemanager
-        if hasattr(manager, "_get_all_fixture_defs"):
-            definitions = manager._get_all_fixture_defs()
-        else:
-            definitions = (fd for entries in manager._arg2fixturedefs.values() for fd in entries)
-        for fixture in definitions:
-            if fixture.scope != "package":
-                continue
-            # pytest's get_scope_package falls back to Session for global
-            # plugins. A package declaration alone cannot tell us the owner.
-            if getattr(fixture, "node", None) is session:
-                continue
-            # Before pytest exposed the collector, a plugin fixture had
-            # no location and an empty baseid. Rule out a root Package
-            # whose nodeid could match that empty string.
-            if (not hasattr(fixture, "node") and fixture.baseid == ""
-                    and not fixture.has_location
-                    and not (session.config.rootpath / "__init__.py").exists()):
-                continue
-            return None
-        # Recent pytest versions defer parsing a conftest until its directory
-        # is collected. Inspect only concrete marker objects. Never evaluate
-        # user descriptors or a scope callback a second time.
-        if getattr(manager, "_pending_conftests", None):
-            from _pytest.fixtures import FixtureFunctionDefinition
-
-            for holder in manager._pending_conftests.values():
-                if type(holder) is not ModuleType:
-                    return None
-                namespace = vars(holder)
-                if "__dir__" in namespace or "__getattr__" in namespace:
-                    return None
-                for value in namespace.values():
-                    if type(value) is FixtureFunctionDefinition:
-                        scope = value._fixture_function_marker.scope
-                        if type(scope) is not str or scope == "package":
-                            return None
-        paths = set()
-        for plugin in pm._conftest_plugins:
-            path = _normalize_repo_rel(vars(plugin).get("__file__"), root, root_lower)
-            if not path:
-                return None
-            paths.add(path)
-        result = sorted(paths)
-        # The handshake also has a bounded allowance for absent boot assets.
-        if len(json.dumps(result, ensure_ascii=True)) <= 8192:
-            return result
-    except Exception:
-        pass
-    return None
-
-
 def main() -> int:
 
     t_boot0 = time.perf_counter()
@@ -386,6 +317,12 @@ def main() -> int:
     worker_id: str = cfg["worker_id"]
     lane: str = cfg["lane"]
     project_root = Path(cfg["project_root"]).resolve()
+    invocation_dir = project_root
+    if cfg.get("invocation_dir"):
+        relative = Path(cfg["invocation_dir"])
+        invocation_dir = (project_root / relative).resolve(strict=True)
+        if relative.anchor or not invocation_dir.is_relative_to(project_root):
+            raise ValueError("invocation directory must be inside the project root")
     raw_config_file: str | None = cfg.get("config_file")
     config_file: str | None = None
     if raw_config_file:
@@ -804,6 +741,9 @@ def main() -> int:
                     os.environ["PYTEST_ADDOPTS"] = shlex.join(kept_env_tokens)
                     restored_env_addopts = True
 
+    # Keep coverage/configuration paths project-relative, but give pytest,
+    # initial conftests and test modules the caller's working directory.
+    os.chdir(invocation_dir)
     devnull_out = _DevNullStream()
     if capture_boot_trace:
         tracer.begin_boot_capture()
@@ -976,7 +916,7 @@ def main() -> int:
     chan = _JsonChannel(host, port)
     hello: dict[str, Any] = {
         "event": "hello",
-        "independent_conftests": _independent_conftests(session, initial_plugins, root_str, root_lower),
+        "independent_conftests": _session._independent_conftests(session, initial_plugins, root_str, root_lower),
         "auth_token": auth_token,
         "worker_id": worker_id,
         "pid": os.getpid(),
@@ -1133,9 +1073,9 @@ def main() -> int:
                 else None
             )
 
-            # Keep discovery and relative collection paths independent of prior tests.
-            with contextlib.suppress(OSError):
-                os.chdir(project_root)
+            # Keep collection independent of prior tests. A missing directory
+            # must fail rather than silently executing in some other location.
+            os.chdir(invocation_dir)
 
             if (
                 session_exited is not None
@@ -1360,8 +1300,13 @@ def main() -> int:
                             contextlib.redirect_stdout(io.StringIO()),
                             _session._catch_warnings_context(py_config, py_config.hook, "collect", None),
                         ):
+                            # The scheduler always sends project-relative paths.
+                            # Pytest resolves relative arguments from invocation_params.dir.
+                            collect_args = current_paths
+                            if invocation_dir != project_root:
+                                collect_args = [str(project_root / p) for p in current_paths]
                             collected = list(
-                                session.perform_collect(args=current_paths, genitems=True)
+                                session.perform_collect(args=collect_args, genitems=True)
                             )
                         items = collected
                         break
@@ -1820,7 +1765,7 @@ def main() -> int:
                 if tracer is not None:
                     tracer.pause()
                 with contextlib.suppress(OSError):
-                    os.chdir(next(reversed(session_cwds.values()), project_root))
+                    os.chdir(next(reversed(session_cwds.values()), invocation_dir))
                 # Tear down module/class/function fixtures while coverage is still active so
                 # fixture-teardown paths are measured, while keeping session fixtures warm.
                 try:

@@ -3135,6 +3135,9 @@ fn reverse_reachable_from_changes(
 pub(crate) fn collect_normalized_env() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (k, v) in std::env::vars() {
+        if k.eq_ignore_ascii_case(env_fp::INVOCATION_DIR_KEY) {
+            continue;
+        }
         #[cfg(windows)]
         {
             map.insert(k.to_ascii_uppercase(), v.clone());

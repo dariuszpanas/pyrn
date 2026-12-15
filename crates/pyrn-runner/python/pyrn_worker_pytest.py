@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sys
 from collections import namedtuple
 from pathlib import Path
-from types import BuiltinFunctionType, CodeType, FunctionType, MethodType
+from types import BuiltinFunctionType, CodeType, FunctionType, MethodType, ModuleType
 from typing import Any
 
 
@@ -21,6 +22,79 @@ _WorkerTracer = _JsonChannel = Any
 # ---------------------------------------------------------------------------
 # Pytest session helpers and sharding
 # ---------------------------------------------------------------------------
+
+def _independent_conftests(session: Any, initial_plugins: set[int], root: str,
+                            root_lower: str) -> list[str] | None:
+    """Report only already loaded conftests, without collecting or importing anything.
+
+    A fixture registered on another worker or later during collection is also
+    checked at setup. Unknown plugin and fixture managers do not opt in.
+    """
+    try:
+        pm = session.config.pluginmanager
+        for plugin in pm.get_plugins():
+            if id(plugin) in initial_plugins:
+                continue
+            if type(plugin) is ModuleType:
+                module = vars(plugin).get("__name__")
+            elif type(plugin) is type:
+                # pytest 8 registers its legacy tmpdir plugin as a class.
+                module = vars(plugin).get("__module__")
+            else:
+                module = type(plugin).__module__
+            if type(module) is not str or not module.startswith("_pytest."):
+                return None
+        manager = session._fixturemanager
+        if hasattr(manager, "_get_all_fixture_defs"):
+            definitions = manager._get_all_fixture_defs()
+        else:
+            definitions = (fd for entries in manager._arg2fixturedefs.values() for fd in entries)
+        for fixture in definitions:
+            if fixture.scope != "package":
+                continue
+            # pytest's get_scope_package falls back to Session for global
+            # plugins. A package declaration alone cannot tell us the owner.
+            if getattr(fixture, "node", None) is session:
+                continue
+            # Before pytest exposed the collector, a plugin fixture had
+            # no location and an empty baseid. Rule out a root Package
+            # whose nodeid could match that empty string.
+            if (not hasattr(fixture, "node") and fixture.baseid == ""
+                    and not fixture.has_location
+                    and not (session.config.rootpath / "__init__.py").exists()):
+                continue
+            return None
+        # Recent pytest versions defer parsing a conftest until its directory
+        # is collected. Inspect only concrete marker objects. Never evaluate
+        # user descriptors or a scope callback a second time.
+        if getattr(manager, "_pending_conftests", None):
+            from _pytest.fixtures import FixtureFunctionDefinition
+
+            for holder in manager._pending_conftests.values():
+                if type(holder) is not ModuleType:
+                    return None
+                namespace = vars(holder)
+                if "__dir__" in namespace or "__getattr__" in namespace:
+                    return None
+                for value in namespace.values():
+                    if type(value) is FixtureFunctionDefinition:
+                        scope = value._fixture_function_marker.scope
+                        if type(scope) is not str or scope == "package":
+                            return None
+        paths = set()
+        for plugin in pm._conftest_plugins:
+            path = _normalize_repo_rel(vars(plugin).get("__file__"), root, root_lower)
+            if not path:
+                return None
+            paths.add(path)
+        result = sorted(paths)
+        # The handshake also has a bounded allowance for absent boot assets.
+        if len(json.dumps(result, ensure_ascii=True)) <= 8192:
+            return result
+    except Exception:
+        pass
+    return None
+
 
 _PYTEST_COLLECTION_HOOK_NAMES = (
     "pytest_addhooks",

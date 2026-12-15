@@ -243,17 +243,11 @@ jobs:
           uv venv .pytest-timeout-venv --python 3.12.15
           uv pip install --python .pytest-timeout-venv 'pytest==9.1.1' 'pytest-timeout==2.4.0' 'trio==0.32.0'
           PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
-            PYRN_REQUIRE_PYTEST_TIMEOUT_TESTS=1 \
-            cargo test -p pyrn-runner --test integration parked_pytest_timeout_preserves_signature_dependency_invalidation --locked
-          PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
-            cargo test -p pyrn-runner --test integration bound_method_signature_invalidates_an_edited_annotation --locked
-          PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
-            PYRN_REQUIRE_TRIO_SIGNATURE_TESTS=1 \
-            cargo test -p pyrn-runner --test integration trio_signature --locked
-          PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
-            cargo test -p pyrn-runner --test integration memoized_root_metadata --locked -- --nocapture
-          PYRN_TEST_PYTHON="$(pwd -W)/.pytest-timeout-venv/Scripts/python.exe" \
-            cargo test -p pyrn-runner --test integration metadata_inventory_separates --locked -- --nocapture
+            PYRN_REQUIRE_PYTEST_TIMEOUT_TESTS=1 PYRN_REQUIRE_TRIO_SIGNATURE_TESTS=1 \
+            cargo test -p pyrn-runner --test integration --locked -- \
+              parked_pytest_timeout_preserves_signature_dependency_invalidation \
+              bound_method_signature_invalidates_an_edited_annotation trio_signature \
+              memoized_root_metadata metadata_lookups_keep_directory_inputs_across_memoized_calls
 
       - name: Check fixture registration aliases and disabled inline-snapshot on pytest 9.1
         if: runner.os == 'Linux' || runner.os == 'Windows'
@@ -303,12 +297,13 @@ jobs:
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
-            export PYRN_TEST_BINARY="$(pwd -W)/target/release/pyrn.exe"
+            PYRN_TEST_BINARY="$(pwd -W)/target/release/pyrn.exe"
             python_bin=Scripts/python.exe
           else
-            export PYRN_TEST_BINARY="$PWD/target/release/pyrn"
+            PYRN_TEST_BINARY="$PWD/target/release/pyrn"
             python_bin=bin/python
           fi
+          export PYRN_TEST_BINARY
           profiles=(3.12:8.4.2 3.12:9.2.0)
           if [ "${{ runner.os }}" != "macOS" ]; then
             profiles+=(3.10:8.4.2 3.11:9.2.0 3.13:9.2.0 3.14:9.2.0 3.15:9.2.0)

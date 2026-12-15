@@ -140,7 +140,9 @@ for name in ('.venv', 'env'):
         site = subprocess.check_output([str(exe), '-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'], text=True).strip()
         link = pathlib.Path(site) / 'shared.pth'
         link.write_text(str(pathlib.Path(pytest.__file__).resolve().parents[1]) + '\n')
-        print(link.relative_to(pathlib.Path(name).resolve()))
+        # Windows temp paths can use a short alias even when the interpreter
+        # reports the long path, or vice versa.
+        print(link.resolve().relative_to(pathlib.Path(name).resolve()))
 "#,
         ])
         .output()

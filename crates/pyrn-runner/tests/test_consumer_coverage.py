@@ -130,6 +130,26 @@ def test_plain_run_tracks_failing_edit_and_empty_suite(tmp_path):
         assert "1 failed" in output and "test_result" in output
 
 
+def test_plain_run_bare_coverage_preserves_project_files_and_config(tmp_path):
+    repo = tmp_path / "project"
+    tests = repo / "tests"
+    tests.mkdir(parents=True)
+    (repo / "pytest.ini").write_text("[pytest]\npythonpath = .\n")
+    (repo / ".coveragerc").write_text("[run]\nomit = */skip_this.py\n")
+    (repo / "skip_this.py").write_text("VALUE = 1\n")
+    (repo / "pyrn_worker_options.py").write_text("VALUE = 2\n")
+    (tests / "test_cli.py").write_text(
+        "import pyrn_worker_options, skip_this\n"
+        "def test_ok(): assert pyrn_worker_options.VALUE + skip_this.VALUE == 3\n"
+    )
+    (tests / "test_other.py").write_text("def test_other(): assert False\n")
+    plain_run(repo, "pyrn", 0, "--cov", "tests/test_cli.py", "--cov-report=json:report.json")
+    files = json.loads((repo / "report.json").read_text())["files"]
+    assert files["pyrn_worker_options.py"]["executed_lines"] == [1]
+    assert "skip_this.py" not in files
+    assert not any(Path(name).name.startswith("pyrn_worker_") and name != "pyrn_worker_options.py" for name in files)
+
+
 def test_plain_run_inherits_parent_fixtures_and_limits_child_scope(tmp_path):
     for runner in ("pytest", "pyrn"):
         repo = tmp_path / runner / "project"

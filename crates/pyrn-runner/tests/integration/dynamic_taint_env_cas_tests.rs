@@ -7068,13 +7068,9 @@ def test_reflect():
             assert!(t.taint_reasons.is_empty(), "{t:?}");
         }
         assert!(t.listed_dirs.iter().any(|d| d == "metadata_root"));
-        assert_eq!(
-            t.metadata_inventory_dirs
-                .iter()
-                .any(|d| d == "metadata_root"),
-            t.nodeid != "tests/test_mixed.py::test_reflect",
-            "{t:?}"
-        );
+        // A call-level observer cannot distinguish an importlib metadata
+        // scan from a neighbouring explicit listing. Keep the full input.
+        assert!(t.metadata_inventory_dirs.is_empty(), "{t:?}");
     }
     let seeded = run().await.expect("establish live directory snapshots");
     assert_eq!(seeded.report.exit_code, 0);
@@ -7086,8 +7082,11 @@ def test_reflect():
         assert_eq!(result.report.results.len(), 4);
         for row in &result.report.results {
             let expected = match row.nodeid.as_str() {
-                "tests/test_inventory.py::test_clean" => TestOutcome::Cached,
-                "tests/test_mixed.py::test_clean" if !edited => TestOutcome::Cached,
+                "tests/test_inventory.py::test_clean" | "tests/test_mixed.py::test_clean"
+                    if !edited =>
+                {
+                    TestOutcome::Cached
+                }
                 _ => TestOutcome::Passed,
             };
             assert_eq!(row.outcome, expected, "edited={edited}, {}", row.nodeid);
@@ -7356,6 +7355,19 @@ def test_finalize():
 }
 
 #[cfg(target_os = "linux")]
+fn assert_only_runpy_control_cached(report: &pyrn_runner::protocol::RunReport) {
+    assert_eq!(report.tests_cached, 1, "{:?}", report.results);
+    assert!(
+        report.results.iter().any(|row| {
+            row.nodeid == "tests/test_control.py::test_control"
+                && row.outcome == TestOutcome::Cached
+        }),
+        "{:?}",
+        report.results
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn metadata_inventory_runpy_rejects_substitutions_and_keeps_explicit_listings() {
     let Some(python) = stock_collection_python(&["9.1.1", "9.2.0"]) else {
@@ -7364,6 +7376,10 @@ async fn metadata_inventory_runpy_rejects_substitutions_and_keeps_explicit_listi
     let temp = tempfile::tempdir().unwrap();
     let (options, env) = runpy_project(temp.path(), python);
     let repo = &options.run.project_root;
+    write_text(
+        &repo.join("tests/test_control.py"),
+        "def test_control():\n    assert 2 + 2 == 4\n",
+    );
     write_text(&repo.join("demos/scanned/__init__.py"), "");
     write_text(&repo.join("demos/scanned/entry.py"), "VALUE = 1\n");
     write_text(&repo.join("demos/wrapped.py"), "VALUE = 1\n");
@@ -7386,7 +7402,8 @@ from unittest.mock import patch
 
 def test_scanned():
     runpy.run_module("demos.scanned.entry", run_name="__main__")
-    assert "entry.py" in os.listdir("demos/scanned")
+    listing = os.listdir("demos/scanned")
+    assert "entry.py" in listing and "unexpected" not in listing
 
 def test_terminal():
     runpy.run_module("demos.extra", run_name="__main__")
@@ -7422,61 +7439,56 @@ def test_changed():
         runpy.run_module("demos.changed", run_name="__main__")
 "#,
     );
-    let cold = execute_unified_run_with_env(&options, Some(&env))
-        .await
-        .unwrap()
-        .report;
-    assert_eq!(cold.passed, 8, "{:?}", cold.results);
-    assert_eq!(cold.traces.len(), 8);
+    let run = || execute_unified_run_with_env(&options, Some(&env));
+    let cold = run().await.unwrap().report;
+    assert_eq!(cold.passed, 9, "{:?}", cold.results);
+    assert_eq!(cold.traces.len(), 9);
     for trace in &cold.traces {
-        if trace.nodeid.ends_with("::test_terminal") {
-            assert_eq!(
-                trace.verified_run_module.as_deref(),
-                Some("demos/extra.py"),
-                "{trace:?}"
-            );
-        } else if trace.nodeid.ends_with("::test_scanned") {
-            assert_eq!(
-                trace.verified_run_module.as_deref(),
-                Some("demos/scanned/entry.py"),
-                "{trace:?}"
-            );
-            assert!(trace.listed_dirs.iter().any(|d| d == "demos/scanned"));
-            assert!(!trace.finder_dirs.iter().any(|d| d == "demos/scanned"));
-        } else {
-            let target = if trace.nodeid.ends_with("::test_changed") {
-                "demos/changed.py"
-            } else if trace.nodeid.ends_with("::test_guarded") {
-                "demos/guarded.py"
-            } else if trace.nodeid.ends_with("::test_package_path") {
-                "demos/scanned/path.py"
-            } else if trace.nodeid.ends_with("::test_added_path")
-                || trace.nodeid.ends_with("::test_explicit_return")
-            {
-                "demos/extra.py"
-            } else {
-                "demos/wrapped.py"
-            };
-            assert!(
-                trace.executed_py_files.iter().any(|f| f == target),
-                "{trace:?}"
-            );
-            assert!(trace.verified_run_module.is_none(), "{trace:?}");
-            assert!(
-                trace
-                    .taint_reasons
-                    .contains(&format!("dynamic:reflect_symbol:{}", trace.nodeid)),
-                "{trace:?}"
-            );
-        }
+        // Observing the executed path cannot prove which code the loader supplied,
+        // even when run_module is the caller's final statement.
+        let target = match trace.nodeid.rsplit("::").next().unwrap() {
+            "test_control" => continue,
+            "test_scanned" => {
+                assert!(trace.listed_dirs.iter().any(|d| d == "demos/scanned"));
+                assert!(!trace.finder_dirs.iter().any(|d| d == "demos/scanned"));
+                "demos/scanned/entry.py"
+            }
+            "test_changed" => "demos/changed.py",
+            "test_guarded" => "demos/guarded.py",
+            "test_package_path" => "demos/scanned/path.py",
+            "test_terminal" | "test_added_path" | "test_explicit_return" => "demos/extra.py",
+            "test_wrapped" => "demos/wrapped.py",
+            _ => panic!("unexpected trace: {trace:?}"),
+        };
+        assert!(
+            trace.executed_py_files.iter().any(|f| f == target),
+            "{trace:?}"
+        );
+        assert!(trace.verified_run_module.is_none(), "{trace:?}");
+        assert!(
+            trace
+                .taint_reasons
+                .contains(&format!("dynamic:reflect_symbol:{}", trace.nodeid)),
+            "{trace:?}"
+        );
     }
+    let warm = run().await.unwrap().report;
+    assert_only_runpy_control_cached(&warm);
+    assert_eq!(warm.passed, 8, "{:?}", warm.results);
+    let unexpected = repo.join("demos/scanned/unexpected");
+    write_text(&unexpected, "");
+    let listed = run().await.unwrap().report;
+    assert_only_runpy_control_cached(&listed);
+    assert_eq!(listed.failed, 1, "{:?}", listed.results);
+    assert!(listed.results.iter().any(|row| {
+        row.nodeid.ends_with("::test_scanned") && row.outcome == TestOutcome::Failed
+    }));
+    fs::remove_file(unexpected).unwrap();
     // The parser treats the body as dormant on import. Running as __main__
     // can observe an untracked existence check outside the package.
     write_text(&repo.join("feature-7"), "");
-    let replay = execute_unified_run_with_env(&options, Some(&env))
-        .await
-        .unwrap()
-        .report;
+    let replay = run().await.unwrap().report;
+    assert_only_runpy_control_cached(&replay);
     assert_eq!(replay.failed, 1, "{:?}", replay.results);
     assert!(replay.results.iter().any(|row| {
         row.nodeid.ends_with("::test_guarded") && row.outcome == TestOutcome::Failed
@@ -7492,6 +7504,10 @@ async fn metadata_inventory_runpy_tracks_parameter_targets_and_package_shadows()
     let temp = tempfile::tempdir().unwrap();
     let (options, env) = runpy_project(temp.path(), python);
     let repo = &options.run.project_root;
+    write_text(
+        &repo.join("tests/test_control.py"),
+        "def test_control():\n    assert 2 + 2 == 4\n",
+    );
     // A namespace parent, an ordinary package and two distinct runpy targets.
     // Only the unused sibling depends on the backend.
     let examples = repo.join("demos/examples");
@@ -7533,17 +7549,25 @@ def test_mixed():
     let run = || execute_unified_run_with_env(&options, Some(&env));
     const FAMILY: &str = "tests/test_examples.py::test_run_module";
     let cold = run().await.unwrap().report;
-    assert_eq!(cold.passed, 3, "{:?}", cold.results);
+    assert_eq!(cold.passed, 4, "{:?}", cold.results);
     assert!(cold.trace_symbols_verified);
-    assert_eq!(cold.traces.len(), 3);
+    assert_eq!(cold.traces.len(), 4);
     for name in ["one", "two"] {
         let nodeid = format!("{FAMILY}[{name}]");
         let trace = cold.traces.iter().find(|t| t.nodeid == nodeid).unwrap();
-        assert!(trace.taint_reasons.is_empty(), "{trace:?}");
-        assert!(trace.verified_direct_params.contains("module_name"));
-        let stem = format!("demos/examples/{name}");
-        assert!(trace.executed_py_files.contains(&format!("{stem}.py")));
-        assert!(trace.boot_absent_assets.contains(&stem), "{trace:?}");
+        assert!(
+            trace
+                .taint_reasons
+                .contains(&format!("dynamic:reflect_symbol:{FAMILY}")),
+            "{trace:?}"
+        );
+        assert!(trace.verified_run_module.is_none(), "{trace:?}");
+        assert!(trace.verified_direct_params.is_empty(), "{trace:?}");
+        assert!(
+            trace
+                .executed_py_files
+                .contains(&format!("demos/examples/{name}.py"))
+        );
     }
 
     let mixed = cold
@@ -7560,23 +7584,19 @@ def test_mixed():
     );
     let warm = run().await.unwrap().report;
     assert_eq!(warm.exit_code, 0, "{:?}", warm.results);
+    assert_only_runpy_control_cached(&warm);
     for edited in [false, true] {
         if edited {
             write_text(&backend, "VALUE = 2\n");
         }
         let replay = run().await.unwrap().report;
         assert_eq!(replay.exit_code, 0, "{:?}", replay.results);
-        assert_eq!(replay.tests_cached, 1, "{:?}", replay.results);
-        assert_eq!(replay.passed, 1, "{:?}", replay.results);
-        assert!(
-            replay
-                .results
-                .iter()
-                .any(|row| row.nodeid == FAMILY && row.outcome == TestOutcome::Cached)
-        );
+        assert_only_runpy_control_cached(&replay);
+        assert_eq!(replay.passed, 3, "{:?}", replay.results);
     }
     write_text(&two, "print('changed')\n");
     let changed = run().await.unwrap().report;
+    assert_only_runpy_control_cached(&changed);
     assert_eq!(changed.failed, 1, "{:?}", changed.results);
     assert!(changed.results.iter().any(|row| {
         row.nodeid == format!("{FAMILY}[two]") && row.outcome == TestOutcome::Failed
@@ -7584,11 +7604,12 @@ def test_mixed():
 
     write_text(&two, "print('hello')\n");
     assert_eq!(run().await.unwrap().report.exit_code, 0);
-    assert_eq!(run().await.unwrap().report.tests_cached, 1);
+    assert_only_runpy_control_cached(&run().await.unwrap().report);
     // A new package takes precedence over the unchanged one.py.
     write_text(&examples.join("one/__init__.py"), "");
     write_text(&examples.join("one/__main__.py"), "print('shadow')\n");
     let shadow = run().await.unwrap().report;
+    assert_only_runpy_control_cached(&shadow);
     assert_eq!(shadow.failed, 1, "{:?}", shadow.results);
     assert!(shadow.results.iter().any(|row| {
         row.nodeid == format!("{FAMILY}[one]") && row.outcome == TestOutcome::Failed
@@ -7682,9 +7703,14 @@ def pytest_configure(config):
         assert_eq!(cold.passed, 1, "{scan}: {:?}", cold.results);
         let trace = &cold.traces[0];
         assert!(trace.listed_dirs.iter().any(|d| d == "sample_pkg"));
-        assert_eq!(
-            trace.finder_dirs.iter().any(|d| d == "sample_pkg"),
-            scan.is_empty(),
+        // Finder attribution previously depended on exact interpreter
+        // instructions. Require the complete listing and the module read.
+        assert!(trace.finder_dirs.is_empty(), "{scan}: {trace:?}");
+        assert!(
+            trace
+                .read_assets
+                .iter()
+                .any(|path| path == "sample_pkg/reader.py"),
             "{scan}: {trace:?}"
         );
         let warm = run().await.unwrap().report;

@@ -912,6 +912,7 @@ fn build_worker_command(
             cmd.env(k, v);
         }
     }
+    cmd.env_remove(crate::env_fp::INVOCATION_DIR_KEY);
     if should_default_pythonhashseed(&spec.env_overrides) {
         cmd.env("PYTHONHASHSEED", "0");
     }
@@ -1076,6 +1077,8 @@ fn build_worker_boot_json(
         "worker_id": worker_id,
         "lane": lane.as_str(),
         "project_root": spec.project_root.to_string_lossy(),
+        "invocation_dir": env_override_lookup(&spec.env_overrides, crate::env_fp::INVOCATION_DIR_KEY)
+            .filter(|dir| *dir != ENV_REMOVE_SENTINEL),
         "config_file": spec.config_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "trusted_config_root": trusted_config_root,
         "conftest_seed_dir": effective_seed,

@@ -26,9 +26,11 @@ fn project_root(cwd: &Path) -> &Path {
     fallback.unwrap_or(cwd)
 }
 
-pub(super) fn resolve(args: &mut RunArgs) -> Result<PathBuf> {
+/// Discovery uses the project root. Only an implicit ancestor changes the
+/// invocation directory relative to that root, including for daemon clients.
+pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
     if let Some(repo) = &args.repo {
-        return resolve_repo_root(repo);
+        return Ok((resolve_repo_root(repo)?, None));
     }
     let cwd = resolve_repo_root(Path::new("."))?;
     let root = if let Some(file) = &args.config_file {
@@ -42,10 +44,10 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<PathBuf> {
     };
     // An external config file must not move collection outside the project.
     let Ok(relative) = cwd.strip_prefix(&root) else {
-        return Ok(cwd);
+        return Ok((cwd, None));
     };
     if relative.as_os_str().is_empty() {
-        return Ok(cwd);
+        return Ok((cwd, None));
     }
 
     // Explicit paths were supplied from the caller's directory. A bare Python
@@ -82,7 +84,7 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<PathBuf> {
             *ignore = format!("{prefix}/{ignore}");
         }
     }
-    Ok(root)
+    Ok((root, Some(prefix)))
 }
 
 #[cfg(test)]

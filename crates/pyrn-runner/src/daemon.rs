@@ -754,7 +754,7 @@ fn is_volatile_daemon_env_key(key: &str) -> bool {
 fn collect_raw_env_filtered() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (k, v) in std::env::vars() {
-        if !is_volatile_daemon_env_key(&k) {
+        if !is_volatile_daemon_env_key(&k) && !k.eq_ignore_ascii_case(env_fp::INVOCATION_DIR_KEY) {
             map.insert(k, v);
         }
     }

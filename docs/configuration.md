@@ -6,7 +6,7 @@
 
 When you omit `--repo`, `pyrn run` searches upward for pytest or PyRN configuration, stopping at the Git or Mercurial checkout boundary. A nearby `pyproject.toml` without pytest options or a `setup.py` can supply the root if no configuration matches. With `-c` / `--config-file`, an ancestor configuration directory becomes the root. Use `--repo .` to keep the current directory as the root.
 
-Running from `tests/unit/` loads the project's configuration and ancestor `conftest.py` files while selecting only that subtree by default. Relative targets such as `test_cart.py::test_total` still start in `tests/unit/`. Run from the project root to use its configured `testpaths`.
+Running from `tests/unit/` loads the project's configuration and ancestor `conftest.py` files while selecting only that subtree by default. Relative targets such as `test_cart.py::test_total` and file reads such as `Path("data.txt")` start in `tests/unit/`. Changing the invocation directory also changes the cache context. Run from the project root to use its configured `testpaths`.
 
 Choose an interpreter with `--python` or `PYRN_PYTHON`. Otherwise PyRN checks `VIRTUAL_ENV`, `UV_PROJECT_ENVIRONMENT`, and `CONDA_PREFIX` in that order, followed by `.venv/`, `venv/`, and `env/` under the project root. It skips environments where it cannot find pytest, including empty pre-commit environments. It then searches `PATH`, ignoring Windows Store aliases.
 

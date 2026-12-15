@@ -102,6 +102,11 @@ const RUNTIME_ENV_VARS: &[&str] = &[
     "SETUPTOOLS_USE_DISTUTILS",
 ];
 
+/// Reserved per-request setting for a nested invocation. The daemon already
+/// compares run overrides before reusing a pool. Never inherit this key from
+/// the host or pass it to test code as a process environment variable.
+pub const INVOCATION_DIR_KEY: &str = "PYRN_INVOCATION_DIR";
+
 /// Inputs the interpreter and native libraries may consume before a Python
 /// environment read can be observed. Share the digest between cache keys and
 /// impact selection. Do not persist paths or locale values in trace files.
@@ -115,7 +120,9 @@ pub(crate) fn ambient_runtime_fingerprint(env_map: &BTreeMap<String, String>) ->
             || key.starts_with("XDG_")
             || matches!(
                 key,
-                "TZ" | "TZDIR"
+                INVOCATION_DIR_KEY
+                    | "TZ"
+                    | "TZDIR"
                     | "LANG"
                     | "LANGUAGE"
                     | "HOME"

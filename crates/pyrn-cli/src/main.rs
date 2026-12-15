@@ -1116,7 +1116,7 @@ fn load_file_durations_csv(path: &Path) -> Result<BTreeMap<String, f64>> {
 }
 
 async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
-    let project_root = run_location::resolve(&mut args)?;
+    let (project_root, invocation_dir) = run_location::resolve(&mut args)?;
     report_options::apply_configured_reports(
         &mut args,
         &project_root,
@@ -1366,7 +1366,10 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             cov_fail_under,
             report_outputs,
             extra_pytest_args,
-            env_overrides: Default::default(),
+            env_overrides: invocation_dir
+                .map(|dir| (pyrn_runner::env_fp::INVOCATION_DIR_KEY.to_owned(), dir))
+                .into_iter()
+                .collect(),
             explicit_nodeids_by_file: None,
             pure_static_collection_files: None,
             priority_empty_candidates: None,

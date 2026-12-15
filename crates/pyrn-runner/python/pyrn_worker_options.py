@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+_WORKER_FILES: list[str] = []
+
 
 def _normalize_cov_list(raw: Any) -> list[str]:
     if not raw:
@@ -69,7 +71,14 @@ def _create_coverage_controller(
         kwargs["include"] = includes
     if omits:
         kwargs["omit"] = omits
-    return coverage.Coverage(**kwargs)
+    controller = coverage.Coverage(**kwargs)
+    # Bare --cov traces every Python file. Bundled helpers have synthetic
+    # filenames, so coverage cannot read them when generating a report.
+    # Keep configured omissions and exclude only this worker's own files.
+    if _WORKER_FILES:
+        configured = controller.get_option("run:omit") or []
+        controller.set_option("run:omit", [*configured, *_WORKER_FILES])
+    return controller
 
 
 _CONFLICTING_ADDOPTS_WITH_ARG = frozenset(
