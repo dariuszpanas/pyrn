@@ -65,13 +65,6 @@ fn clean_env() -> BTreeMap<String, String> {
 #[tokio::test]
 async fn fixture_provider_keeps_partial_execution_cache_and_exported_traces_consistent() {
     let Some(python) = test_python() else { return };
-    if !Command::new(&python)
-        .args(["-c", "import sys; sys.exit(sys.version_info < (3, 12))"])
-        .status()
-        .is_ok_and(|status| status.success())
-    {
-        return;
-    }
     const CLIENT: &str = "tests/test_mixed.py::test_client";
     const PLAIN: &str = "tests/test_mixed.py::test_plain";
     let temp = tempfile::tempdir().unwrap();
@@ -262,15 +255,6 @@ async fn source_line_readers_rerun_after_comment_only_dependency_edit() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check symbol tracing support")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
@@ -417,14 +401,6 @@ def capture_failure():
 #[tokio::test]
 async fn passive_provider_nonlocal_error_invalidates_independent_hit() {
     let Some(python) = test_python() else { return };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .status()
-        .expect("check symbol tracing")
-        .success()
-    {
-        return;
-    }
     let mut env = clean_env();
     env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
     env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
@@ -498,15 +474,6 @@ async fn literal_class_field_keeps_its_hit_when_lookup_and_source_readers_rerun(
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check symbol tracing support")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
@@ -616,15 +583,6 @@ async fn verified_initializer_preserves_cache_for_unentered_lazy_imports() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check symbol tracing support")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
@@ -1480,17 +1438,6 @@ async fn compacted_large_trace_reruns_when_a_runtime_dependency_changes() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
-        ])
-        .status()
-        .expect("check sys.monitoring support")
-        .success()
-    {
-        return;
-    }
 
     const CASES_PER_FILE: usize = 128;
     const DEPENDENT_FILES: [&str; 2] = ["test_dependent_a.py", "test_dependent_b.py"];
@@ -1624,17 +1571,6 @@ async fn class_import_does_not_execute_reflective_method_for_cache_eligibility()
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
-        ])
-        .status()
-        .expect("check sys.monitoring support")
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
@@ -2657,14 +2593,6 @@ def test_called():
 #[tokio::test]
 async fn passive_encoder_registry_keeps_independent_export_and_tracks_source() {
     let Some(python) = test_python() else { return };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .status()
-        .expect("check symbol tracing")
-        .success()
-    {
-        return;
-    }
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     write_text(
@@ -2918,17 +2846,6 @@ async fn previously_tainted_checkout_key_is_rebuilt_and_tracks_dependency_edits(
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
-        ])
-        .status()
-        .expect("check sys.monitoring support")
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
@@ -2988,17 +2905,6 @@ async fn local_path_alias_allows_sibling_test_reuse_until_dependency_changes() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
-        ])
-        .status()
-        .expect("check sys.monitoring support")
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
@@ -3074,17 +2980,6 @@ async fn imported_worker_group_preserves_fixture_order_and_invalidates_cached_de
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
-        ])
-        .status()
-        .expect("check sys.monitoring support")
-        .success()
-    {
-        return;
-    }
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
     write_text(
@@ -3210,17 +3105,6 @@ async fn changing_an_installed_devtools_fixture_dependency_forces_a_rerun() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))",
-        ])
-        .status()
-        .expect("check sys.monitoring support")
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temp project");
     let repo = tmp.path().join("repo");
@@ -3304,14 +3188,6 @@ async fn checkout_local_cache_reuses_passes_and_invalidates_changed_dependencies
     let Some(python) = test_python() else {
         return;
     };
-    let monitoring = Command::new(&python)
-        .args(["-c", "import sys; print(hasattr(sys, 'monitoring'))"])
-        .output()
-        .expect("check sys.monitoring support");
-    assert!(monitoring.status.success());
-    if String::from_utf8_lossy(&monitoring.stdout).trim() != "True" {
-        return;
-    }
 
     let cwd = std::env::current_dir().expect("test cwd");
     let tmp = tempfile::tempdir_in(&cwd).expect("tempdir in caller cwd");
@@ -3764,15 +3640,6 @@ async fn check_leaf_imports_after_edits(batched: bool) {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check sys.monitoring")
-        .status
-        .success()
-    {
-        return;
-    }
 
     const CLI: &str = "tests/test_z_cli.py::test_version";
     const OTHER: &str = "tests/test_z_other.py::test_label";
@@ -4161,15 +4028,6 @@ async fn shared_import_asset_invalidates_cached_results_across_worker_units() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check sys.monitoring")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
@@ -5039,15 +4897,6 @@ async fn external_audit_callback_keeps_verify_source_line_reader_uncached() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check symbol tracing support")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
@@ -5168,15 +5017,6 @@ async fn audit_callback_registered_at_config_cleanup_blocks_verify_cache() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check symbol tracing support")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
@@ -5272,16 +5112,6 @@ async fn vetoed_audit_hook_keeps_verify_results_uncached() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(0 if hasattr(sys, 'monitoring') else 1)",
-        ])
-        .status()
-        .is_ok_and(|status| status.success())
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
@@ -5381,18 +5211,6 @@ async fn verified_pep669_audit_cold_run_seeds_immediately_and_hits_on_run2() {
     let Some(python) = test_python() else {
         return;
     };
-    // `sys.monitoring` (PEP 669) requires Python 3.12+; older interpreters emit
-    // `dynamic:sys_monitoring_unavailable` and stay fail-closed tainted.
-    let has_monitoring = Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(0 if hasattr(sys, 'monitoring') else 1)",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_monitoring {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
@@ -7850,15 +7668,6 @@ async fn live_directory_inventory_invalidates_only_listing_consumers() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check tracing support")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let temp = tempfile::tempdir().expect("temporary project");
     let repo = temp.path().join("repo");
@@ -9550,16 +9359,6 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
     let Some(python) = test_python() else {
         return;
     };
-    let is_py312_plus = Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !is_py312_plus {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
@@ -10530,16 +10329,6 @@ async fn issue_219_live_hypothesis_and_fail_closed_guards() {
     let Some(python) = test_python() else {
         return;
     };
-    let is_312_plus = Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !is_312_plus {
-        return;
-    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     let cache_dir = tmp.path().join("cas");

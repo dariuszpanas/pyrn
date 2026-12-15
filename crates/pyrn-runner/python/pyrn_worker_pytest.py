@@ -235,23 +235,17 @@ def _catch_warnings_context(
     when: str,
     item: Any = None,
 ) -> contextlib.AbstractContextManager[Any]:
-    """Wrap execution in pytest's configured warning filter context (with safe version fallback)."""
-    pm = getattr(py_config, "pluginmanager", None)
-    if pm is not None and not pm.hasplugin("warnings"):
+    """Use pytest's warning filters and recording hooks unless explicitly disabled."""
+    if not py_config.pluginmanager.hasplugin("warnings"):
         return contextlib.nullcontext()
-    try:
-        from _pytest.warnings import catch_warnings_for_item
+    from _pytest.warnings import catch_warnings_for_item
 
-        return catch_warnings_for_item(
-            config=py_config,
-            ihook=ihook,
-            when=when,  # type: ignore[arg-type]
-            item=item,
-        )
-    except Exception:
-        import warnings
-
-        return warnings.catch_warnings()
+    return catch_warnings_for_item(
+        config=py_config,
+        ihook=ihook,
+        when=when,  # type: ignore[arg-type]
+        item=item,
+    )
 
 
 _RecordedWarning = namedtuple(
@@ -610,25 +604,16 @@ def _filter_ignored_collect_paths(
             _record_init(root_abs)
 
     pm = py_config.pluginmanager
-    load_conftests = getattr(pm, "_loadconftestmodules", None)
     importmode = py_config.getoption("importmode")
-    conf_rootpath = py_config.rootpath
-    try:
-        consider_ns_pkgs = bool(py_config.getini("consider_namespace_packages"))
-    except ValueError:
-        consider_ns_pkgs = False
+    consider_ns_pkgs = py_config.getini("consider_namespace_packages")
 
     def _hookproxy_for_parent(parent_dir: Path) -> Any:
-        if load_conftests is not None:
-            try:
-                load_conftests(
-                    parent_dir,
-                    importmode,
-                    conf_rootpath,
-                    consider_namespace_packages=consider_ns_pkgs,
-                )
-            except TypeError:
-                load_conftests(parent_dir, importmode, conf_rootpath)
+        pm._loadconftestmodules(
+            parent_dir,
+            importmode,
+            py_config.rootpath,
+            consider_namespace_packages=consider_ns_pkgs,
+        )
         return session.gethookproxy(parent_dir)
 
     dir_ignored_cache: dict[str, bool] = {}
@@ -1234,12 +1219,9 @@ def _is_session_lifetime_fdef(node: Any, fdef: Any) -> bool:
         return True
     if scope != "package":
         return False
-    try:
-        from _pytest.python import Package as _PytestPackage
+    from pytest import Package
 
-        return not isinstance(node, _PytestPackage)
-    except Exception:
-        return type(node).__name__ != "Package"
+    return not isinstance(node, Package)
 
 
 def _same_fixture_func(old_func: Any, new_func: Any) -> bool:

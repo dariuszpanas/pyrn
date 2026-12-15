@@ -31,7 +31,7 @@ Settings merge from lowest to highest precedence:
 
 !!! note "Custom pytest TOML files"
     For a custom file such as `-c tests.toml`, use `[tool.pytest]` with pytest 9.0 or 9.1,
-    or `[tool.pytest.ini_options]` if you also need pytest 8 compatibility. Pytest 9.2
+    or `[tool.pytest.ini_options]` if you also need pytest 8.4 compatibility. Pytest 9.2
     added support for `[pytest]` in custom TOML files passed with `-c`.
     [pytest 9.2 changelog](https://docs.pytest.org/en/stable/changelog.html#pytest-9-2-0)
 
@@ -53,7 +53,7 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `python_functions` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*"]` | Wildcard (`*`, `?`) patterns matched against test function and method names. |
 | `norecursedirs` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (matching `pytest`'s built-in defaults; explicit overrides including `norecursedirs = []`, INI `norecursedirs =`, or `-o norecursedirs=` replace or clear defaults). |
 | `source_roots` | pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools]`, `[tool.poetry].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` including PEP 420 namespaces when `src/` contains Python files and no `src/__init__.py`, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override auto-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
-| `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Opt-in names of project `conftest.py` autouse fixtures verified to be pure/DB-conditional guards. Enables both TIA fixture-scoped import filtering and hybrid direct fast-path elision (never elided when explicitly requested as a test parameter). |
+| `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Names of `conftest.py` autouse fixtures you have verified as pure database guards. Under `smart_fixture_scoped`, TIA treats their local imports as database-conditional. Pytest still runs the fixtures. |
 | `xdist_worker_id` | `[runner]` | `bool` | `false` | Set `PYTEST_XDIST_WORKER=gw<slot>` before worker startup. See [per-worker resources](ci-adoption.md#per-worker-resources). |
 | `follow_python_children` | `[runner]` | `bool` | `false` | Verify input files for supported [isolated Python children](tia.md#isolated-python-children) launched through the wheel's `pyrn.child` API. [New in 0.7.0](changelog.md#070-2026-12-14). |
 | `non_fixture_imports` | `[runner]` | `list[str]` | `[]` | Exact external names imported by a package `conftest.py` that you have verified are not fixtures. Allows independent files in that package to run on separate workers. |
@@ -253,7 +253,7 @@ worker_mem_mb = 300
 | `CONDA_PREFIX` | Interpreter discovery | unset | Active Conda environment, including a root-level `python.exe` on Windows. |
 | `PYTEST_ADDOPTS` | `pyrn-runner` discovery, CAS & workers | unset | Sanitized and forwarded once (preserving `-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, quoted empty arguments, and Windows backslashes while stripping conflicting `xdist` 2.x/3.x, `pytest-cov`, worker-owned `--basetemp`, and disabled-plugin `-p` flags); hashed into `pyrn.runtime-env.v2` (`cas_env_fp` and `collection_env_fp`), suppressed during worker pytest config boot so options never double-apply, restored for tests, and overridden by explicit CLI flags. |
 | `COVERAGE_FILE` | `pyrn run` (only when coverage is enabled via CLI flags) | `<cache>/.../coverage/.coverage` | Default destination for `--cov-out` when coverage is enabled via CLI flags and `--cov-out` is omitted. Ignored when no coverage flag is active. |
-| `COVERAGE_CORE` | `pyrn-runner` workers (when coverage is active) | `sysmon` on Python 3.12+ (line mode) or `coverage.py` default (Python 3.11 / branch mode) | Explicit coverage measurement core forwarded into workers when coverage is enabled (`sysmon`, `ctrace`, or `pytrace`). |
+| `COVERAGE_CORE` | `pyrn-runner` workers (when coverage is active) | `sysmon` for lines or `coverage.py` default for branches | Explicit coverage measurement core forwarded into workers when coverage is enabled (`sysmon`, `ctrace`, or `pytrace`). |
 
 ### Pre-push hook and terminal/CI variables
 

@@ -220,7 +220,7 @@ jobs:
         shell: bash
         run: |
           uv venv .ci-venv --python 3.12
-          uv pip install --python .ci-venv pytest coverage
+          uv pip install --python .ci-venv 'pytest>=8.4' coverage
           if [ "${{ runner.os }}" = "Windows" ]; then
             echo "PYRN_TEST_PYTHON=$(pwd -W)/.ci-venv/Scripts/python.exe" >> "$GITHUB_ENV"
           else
@@ -280,7 +280,7 @@ jobs:
         shell: bash
         run: |
           uv venv .django-venv --python 3.12
-          uv pip install --python .django-venv pytest coverage 'Django>=5.2,<6.2' pytest-django
+          uv pip install --python .django-venv 'pytest>=8.4' coverage 'Django>=5.2,<6.2' pytest-django
           if [ "${{ runner.os }}" = "Windows" ]; then
             PYRN_TEST_PYTHON="$(pwd -W)/.django-venv/Scripts/python.exe"
           else
@@ -306,7 +306,7 @@ jobs:
           export PYRN_TEST_BINARY
           profiles=(3.12:8.4.2 3.12:9.2.0)
           if [ "${{ runner.os }}" != "macOS" ]; then
-            profiles+=(3.10:8.4.2 3.11:9.2.0 3.13:9.2.0 3.14:9.2.0 3.15:9.2.0)
+            profiles+=(3.13:9.2.0 3.14:9.2.0 3.15:9.2.0)
           fi
           for profile in "${profiles[@]}"; do
             version="${profile%:*}"
@@ -323,6 +323,7 @@ jobs:
         shell: bash
         run: |
           export PYRN_TEST_PYTHON="$PWD/.consumer-3.12-8.4.2/bin/python"
+          cargo test -p pyrn-runner --locked --test pytest_runtime_parity
           uv pip install --python "$PYRN_TEST_PYTHON" 'SQLAlchemy>=2,<2.1'
           PYRN_REQUIRE_SQLALCHEMY_TESTS=1 cargo test -p pyrn-runner --locked --test integration -- \
             class_startup_declarative_session_schema_is_independent_per_worker \
@@ -330,29 +331,27 @@ jobs:
           PYRN_TEST_BINARY="$PWD/target/release/pyrn" "$PYRN_TEST_PYTHON" -m pytest -q \
             crates/pyrn-runner/tests/test_consumer_coverage.py::test_cli_coverage_and_warning_count
 
-      - name: Verify Python 3.11 and 3.13 worker compatibility
+      - name: Reject unsupported Python and pytest versions before collection
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          uv venv .ci-venv-3.11 --python 3.11
-          uv pip install --python .ci-venv-3.11 pytest coverage
-          PY311="${PWD}/.ci-venv-3.11/bin/python"
-          ./target/release/pyrn doctor --repo . --python "$PY311"
-          for test_name in \
-            python_311_ \
-            reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_error \
-            live_cold_ndjson_reconciles_flaky_crashed_and_timed_out_events \
-            boot_listener_isolates_stalled_invalid_and_oversized_pre_auth_probes; do
-            PYRN_TEST_PYTHON="$PY311" \
-              cargo test -p pyrn-runner --test integration "$test_name" --locked
+          for profile in 3.11:9.2.0 3.12:8.3.5; do
+            venv=".unsupported-${profile%:*}"
+            uv venv --no-project "$venv" --python "${profile%:*}"
+            uv pip install --python "$venv/bin/python" "pytest==${profile#*:}"
+            "$venv/bin/python" scripts/check_runtime_floor.py target/release/pyrn
           done
 
+      - name: Verify Python 3.13 daemon, rerun and coverage behavior
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
           uv venv .ci-venv-3.13 --python 3.13
-          uv pip install --python .ci-venv-3.13 pytest coverage
+          uv pip install --python .ci-venv-3.13 'pytest>=9,<10' coverage
           PY313="${PWD}/.ci-venv-3.13/bin/python"
           ./target/release/pyrn doctor --repo . --python "$PY313"
           PYRN_TEST_PYTHON="$PY313" \
-            cargo test -p pyrn-runner --test integration daemon_lf_reruns_py311_tests --locked
+            cargo test -p pyrn-runner --test integration daemon_lf_reruns_tests --locked
 
       - name: Build and smoke-test zero-dependency Python wheel
         shell: bash
@@ -382,7 +381,7 @@ jobs:
           uv run --no-project --with "$WHEEL" pyrn doctor --repo . --python "$PYRN_TEST_PYTHON"
           # Use a clean install. Ephemeral --with overlays can add startup hooks.
           uv venv .ci-wheel --python 3.12
-          uv pip install --python .ci-wheel "$WHEEL" pytest coverage
+          uv pip install --python .ci-wheel "$WHEEL" 'pytest>=8.4' coverage
           if [ "$RUNNER_OS" = "Windows" ]; then
             .ci-wheel/Scripts/python.exe scripts/check_child_wheel.py
           else

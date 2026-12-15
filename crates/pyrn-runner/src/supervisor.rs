@@ -6350,7 +6350,7 @@ mod tests {
             .chain(["python".to_owned(), "python3".to_owned()])
             .find(|cand| {
                 std::process::Command::new(cand)
-                    .args(["-c", "import sys; assert sys.version_info >= (3, 9)"])
+                    .args(["-c", "import sys; assert sys.version_info >= (3, 12)"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

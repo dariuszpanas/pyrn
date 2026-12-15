@@ -7,9 +7,10 @@ and exit codes.
 
 ## Prerequisites
 
-- **Target repository environment:** Python 3.11+ with `pytest >= 8.0` installed (Python 3.12+
-  recommended for PEP 669 `sys.monitoring` dynamic-traced `--cache` and `--cov-sysmon` coverage,
-  plus the `coverage` package when using `--cov` / `--cov-sysmon`).
+- The test environment needs **Python 3.12+ and pytest 8.4+** in the
+  development build. Install `coverage` there for coverage reports.
+- The Python wheel requires Python 3.12+. The standalone CLI can select
+  a different project interpreter using `--python`.
 - **Building from source:** Rust stable toolchain (edition 2024) and `uv` if building the Python
   wheel.
 

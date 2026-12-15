@@ -24,6 +24,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- Require Python 3.12+ and pytest 8.4+ in the test environment. Run
+  `pyrn doctor` to check your interpreter. Older installations get an
+  upgrade message before test collection. The worker uses Python's
+  monitoring API and no longer installs a profiling fallback (#518).
 - Empty collection now exits 5 by default. Use `--allow-empty` when an empty
   suite is intentional. A verified zero-impact selection still exits 0 (#510).
 - Read configured coverage and JUnit options before running workers. Accept

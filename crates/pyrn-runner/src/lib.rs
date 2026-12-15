@@ -2282,7 +2282,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
     });
     if cas_opt.is_some() && sysmon_unavailable_in_worker {
         eprintln!(
-            "pyrn warning: skipping cache storage because call tracking was unavailable or another profiler was active."
+            "pyrn warning: skipping cache storage because no sys.monitoring tool slot was available."
         );
     }
     let daemon_env_matches = if use_daemon {

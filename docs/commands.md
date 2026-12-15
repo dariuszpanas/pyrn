@@ -133,6 +133,11 @@ The default command is `run`. Try `pyrn`, `pyrn -k login` or
 `pyrn tests/test_login.py -vv`. Named subcommands retain their own options.
 Use `pyrn run ./plan` for a path that would otherwise be read as a subcommand.
 
+Run commands and daemon startup require Python 3.12+ and pytest 8.4+.
+Use `pyrn doctor` to check the selected environment. An unsupported runtime
+exits before collection with status 2 for a run or 1 for doctor. With
+`--json`, look for `ok: false` and the upgrade message in `error`.
+
 PyRN reads coverage and JUnit options from pytest configuration and
 `PYTEST_ADDOPTS`. Explicit report paths and thresholds take precedence.
 For example, a configured `--cov-fail-under=95` still applies when you pass
@@ -278,8 +283,8 @@ then 96 columns for tables. See [configuration](configuration.md) for limits and
 need more space.
 
 !!! note "Tracing granularity and symbol capture"
-    The worker records project calls using `sys.monitoring` where available.
-    On older Python versions it can use an unoccupied profile hook.
+    The worker records project calls using `sys.monitoring`. If no monitoring
+    slot is available, PyRN skips reuse and leaves application profilers alone.
     `--trace-out <PATH>` enables tracing and writes the merged observations.
 
 See [Execution engine](execution-engine.md), [Test Impact Analysis](tia.md), [Content-addressed caching](caching.md), and [Receipts and telemetry](receipts-and-telemetry.md) for detailed semantics.

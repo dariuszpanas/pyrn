@@ -937,6 +937,28 @@ struct LocatedPyvenvCfg {
     cfg_hash: [u8; 32],
 }
 
+/// The common case needs only two small files, even on a warm daemon request.
+/// An overlay, a shim or an inherited installation needs a live interpreter probe.
+pub(crate) fn local_venv_versions(exe_path: &Path) -> Option<((u32, u32), (u32, u32))> {
+    if ["PYTHONPATH", "PYTHONHOME"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let venv = locate_pyvenv_cfg(exe_path)??;
+    let python = venv.cfg.version?;
+    let dirs = discover_site_dirs_under_prefix(&venv.canon_root, Some(python), false);
+    for dir in dirs {
+        if dir.join("pytest/__init__.py").is_file() {
+            let text = fs::read_to_string(dir.join("_pytest/_version.py")).ok()?;
+            let pytest = crate::discovery::parse_pytest_version_py(&text)?;
+            return Some(((python.major, python.minor), pytest));
+        }
+    }
+    None
+}
+
 fn locate_pyvenv_cfg(exe_path: &Path) -> Option<Option<LocatedPyvenvCfg>> {
     let bin_dir = exe_path.parent()?;
     let mut dirs_to_check = vec![bin_dir.to_path_buf()];
@@ -4653,11 +4675,7 @@ impl ProbedInterpreterLayout {
     }
 
     fn is_still_valid_on_disk(&self, venv_root: Option<&Path>) -> bool {
-        if self
-            .python_version()
-            .is_some_and(|v| (v.major, v.minor) >= (3, 10))
-            && self.stdlib_module_count == 0
-        {
+        if self.stdlib_module_count == 0 {
             return false;
         }
         let mut any_usable_dir = false;

@@ -301,23 +301,13 @@ class _MonkeyPatchLeakTracker:
     def install(self) -> None:
         if self._installed:
             return
-        try:
-            import _pytest.monkeypatch as _mp_mod
-            from _pytest.monkeypatch import MonkeyPatch
-        except Exception:
-            return
+        import _pytest.monkeypatch as _mp_mod
+
+        MonkeyPatch = _mp_mod.MonkeyPatch
         if getattr(MonkeyPatch, "_pyrn_leak_tracked", False):
             return
-        notset_sentinel = getattr(_mp_mod, "NOTSET", None)
-        if notset_sentinel is None:
-            notset_sentinel = getattr(_mp_mod, "notset", None)
-        if notset_sentinel is None:
-            try:
-                from _pytest.compat import NOTSET as _compat_notset
-            except Exception:
-                return
-            notset_sentinel = _compat_notset
-        self._notset = notset_sentinel
+        # pytest 8.4 uses its own lowercase sentinel, newer pytest shares NOTSET.
+        self._notset = _mp_mod.NOTSET if hasattr(_mp_mod, "NOTSET") else _mp_mod.notset
         tracker = self
 
         import weakref
@@ -943,6 +933,5 @@ def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, se
     _unlink_cached_pyc_files(pyc_source_paths)
 
     importlib.invalidate_caches()
-    if hasattr(session, "_collection_cache"):
-        session._collection_cache.clear()
+    session._collection_cache.clear()
     return False

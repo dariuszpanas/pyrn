@@ -374,19 +374,8 @@ async fn wait_for_payload_test_signal(signal: &Path, expected: &[&str]) {
     .unwrap_or_else(|_| panic!("expected worker signal {expected:?}"));
 }
 
-fn python_with_symbol_tracing() -> Option<String> {
-    let python = test_python()?;
-    std::process::Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check Python tracing")
-        .status
-        .success()
-        .then_some(python)
-}
-
 async fn concurrent_asset_edit_keeps_cas_consistent(daemon: bool) {
-    let Some(python) = python_with_symbol_tracing() else {
+    let Some(python) = test_python() else {
         return;
     };
 
@@ -558,7 +547,7 @@ fn write_source_version(path: &Path, source: &str, modified: SystemTime) {
 }
 
 async fn restored_import_forces_dependency_rerun(daemon: bool) {
-    let Some(python) = python_with_symbol_tracing() else {
+    let Some(python) = test_python() else {
         return;
     };
     let temp = tempfile::tempdir().unwrap();
@@ -690,7 +679,7 @@ async fn restored_import_forces_daemon_rerun() {
 
 #[tokio::test]
 async fn hypothesis_storage_can_change_until_a_test_reads_it() {
-    let Some(python) = python_with_symbol_tracing() else {
+    let Some(python) = test_python() else {
         return;
     };
 

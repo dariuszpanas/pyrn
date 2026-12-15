@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           uv venv .ci-venv --python 3.12
-          uv pip install --python .ci-venv pytest coverage
+          uv pip install --python .ci-venv 'pytest>=8.4' coverage
           PYRN_TEST_PYTHON="$(pwd)/.ci-venv/bin/python" cargo test --workspace --release --locked
 
       - name: Verify documentation build and links

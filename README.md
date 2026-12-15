@@ -46,9 +46,9 @@ on public test suites. See how worker count and cache reuse affect cold and warm
 
 ### Install `pyrn`
 
-Use Python 3.11 or newer with pytest 8 or newer in your project. Use Python 3.12+
-for monitoring-based tracing and coverage. Install `coverage` in the test environment
-if you plan to collect coverage.
+The next release requires **Python 3.12 or newer and pytest 8.4 or newer**
+in the project's test environment. Use `pyrn doctor` to check the selected
+interpreter. Install `coverage` there if you plan to collect coverage.
 
 Choose one installation method.
 

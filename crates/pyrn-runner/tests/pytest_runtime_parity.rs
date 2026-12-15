@@ -132,6 +132,18 @@ def test_{letter}():
     assert_eq!(fs::read_to_string(root.join("order")).unwrap(), "ab");
     fs::write(root.join("fixed"), "").unwrap();
     fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+
+    // A partial run with stepwise inactive must leave the previous failure
+    // intact so the next --stepwise starts at b, not at a.
+    let partial = execute_cold_run(&RunConfig {
+        targets: vec!["tests/test_c.py".into()],
+        ..run.clone()
+    })
+    .await
+    .unwrap();
+    assert_eq!(partial.passed, 1, "{partial:?}");
+    assert_eq!(fs::read_to_string(root.join("order")).unwrap(), "abc");
+
     run.extra_pytest_args = vec!["--stepwise".into()];
     let retry = execute_unified_run(&UnifiedRunOptions {
         run,
@@ -146,7 +158,117 @@ def test_{letter}():
         (2, 0, 0),
         "{retry:?}"
     );
-    assert_eq!(fs::read_to_string(root.join("order")).unwrap(), "abbc");
+    assert_eq!(fs::read_to_string(root.join("order")).unwrap(), "abcbc");
+}
+
+#[tokio::test]
+async fn sibling_conftests_preserve_local_fixtures_and_session_ownership() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    run.workers = Some(1);
+    let root = &run.project_root;
+    fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        r#"import os
+import pytest
+
+@pytest.fixture(scope="session")
+def shared(pytestconfig):
+    with (pytestconfig.rootpath / "setups").open("a") as f:
+        print(os.getpid(), pytest.version_tuple[:2] >= (9, 2), file=f)
+    return []
+"#,
+    )
+    .unwrap();
+    // Exercise real pytest scope resolution across collections, including
+    // changes to its fixture indexes, without depending on their layout.
+    for name in ["left", "right"] {
+        let dir = root.join("tests").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("conftest.py"),
+            format!("import pytest\n@pytest.fixture(autouse=True)\ndef local(shared):\n    shared.append('{name}')\n    return '{name}'\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(format!("test_{name}.py")),
+            format!("def test_auto(shared): assert shared[-1] == '{name}'\ndef test_local(local): assert local == '{name}'\n"),
+        )
+        .unwrap();
+    }
+    let report = execute_cold_run(&run).await.unwrap();
+    assert_eq!((report.exit_code, report.passed), (0, 4), "{report:?}");
+    let setups = fs::read_to_string(root.join("setups")).unwrap();
+    // Older fixture managers require a fresh process for sibling conftests.
+    // From pytest 9.2, the same worker should handle both directories.
+    let mut pids = std::collections::HashSet::new();
+    for line in setups.lines() {
+        let (pid, isolated) = line.split_once(' ').unwrap();
+        assert!(pids.insert(pid), "duplicate session setup: {setups}");
+        if isolated == "True" {
+            assert_eq!(setups.lines().count(), 1, "{setups}");
+        }
+    }
+    assert!(!pids.is_empty());
+}
+
+#[tokio::test]
+async fn nested_conftest_scopes_ignored_paths_fixtures_and_custom_collection() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = &run.project_root;
+    let nested = root.join("tests/nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\nconsider_namespace_packages = true\naddopts = --import-mode=importlib\n",
+    )
+    .unwrap();
+    fs::write(
+        nested.join("conftest.py"),
+        r#"import pytest
+
+@pytest.fixture
+def local():
+    return 42
+
+def pytest_ignore_collect(collection_path):
+    if collection_path.name == 'test_ignored.py':
+        return True
+
+def pytest_collect_file(file_path, parent):
+    if file_path.name.endswith('.spec.json'):
+        (parent.config.rootpath / 'checked').touch()
+        return None
+"#,
+    )
+    .unwrap();
+    fs::write(nested.join("unused.spec.json"), "{}").unwrap();
+    fs::write(nested.join("test_ignored.py"), "raise AssertionError").unwrap();
+    fs::write(
+        nested.join("test_local.py"),
+        "def test_local(local): assert local == 42\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_ignored.py"),
+        "def test_outside(): pass\n",
+    )
+    .unwrap();
+    run.workers = Some(1);
+    let report = execute_cold_run(&run).await.unwrap();
+    assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
+    assert!(root.join("checked").exists());
+
+    // A custom collector declining a directory candidate is fine. An explicit
+    // target must still surface pytest's collection error.
+    run.targets = vec!["tests/nested/unused.spec.json".into()];
+    let explicit = execute_cold_run(&run).await.unwrap();
+    assert_ne!(explicit.exit_code, 0, "{explicit:?}");
+    assert!(!explicit.collection_errors.is_empty(), "{explicit:?}");
 }
 
 #[tokio::test]

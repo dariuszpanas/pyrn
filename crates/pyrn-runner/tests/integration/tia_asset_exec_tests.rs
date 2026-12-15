@@ -135,18 +135,6 @@ async fn tia_asset_edit_and_delete_reruns_subprocess_and_parse_fallback_tests_e2
     let Some(python) = test_python() else {
         return;
     };
-    // Verify Python >= 3.12 so PEP 701 nested double-quote f-strings execute cleanly in CPython
-    // while triggering `parse_fallback` in `rustpython-parser` 0.4.
-    let py312 = Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !py312 {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");

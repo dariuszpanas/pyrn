@@ -366,9 +366,9 @@ An ordinary run with neither option leaves it off.
 
 1. **Python calls.** The worker observes entries into project code through
    `sys.monitoring` (`PY_START`) on Python 3.12 and later. It uses one available
-   tool ID from 5 through 2, leaving ID 1 available for coverage. On older
-   Python versions it uses `sys.setprofile` if the application has no active
-   profiler. If neither hook is available, affected tests cannot reuse results.
+   tool ID from 5 through 2, leaving ID 1 available for coverage. When those
+   slots are occupied, affected tests run without result reuse. PyRN leaves
+   existing application profilers in place.
    - The default `--trace-granularity file` accumulates executed files across
      tests in a file. Use `test` for per-item observations or `symbol` to also
      record qualified names in `executed_symbols`.

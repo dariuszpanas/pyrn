@@ -30,8 +30,8 @@ commands in a remote development environment or locally. No particular workstati
 is required. See [workload qualification](docs/contributing.md#workload-qualification)
 for platform-specific checks.
 
-For these commands, use stable Rust (edition 2024, `rustfmt`, `clippy`), Python 3.11+
-(3.12+ recommended with `pytest` and `coverage`), and `uv`.
+For these commands, use stable Rust (edition 2024, `rustfmt`, `clippy`), Python 3.12+
+with `pytest>=8.4` and `coverage`, and `uv`.
 
 ```sh
 # 1. Formatting and pure in-memory pyrn-core build (zero FS/SQLite/subprocess/FFI)

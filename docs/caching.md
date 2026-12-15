@@ -12,8 +12,8 @@ Tests that observe checkout location include a digest of the checkout path in th
 A normal `pyrn run` executes the selected tests. Enable result reuse with
 `pyrn run --cache` for repeated runs in a controlled environment. PyRN combines
 a static dependency graph with observations of Python calls, imports, file and
-directory reads, and environment keys. The worker uses `sys.monitoring` when
-available and can use a free profile hook on older Python versions. Previously
+directory reads, and environment keys. The worker uses `sys.monitoring`. If all usable
+monitoring slots are occupied, PyRN runs the tests without reuse. Previously
 stored results are isolated from the new observer by a runtime fingerprint change.
 
 Use this marker for live databases, external services, time-dependent behavior,
@@ -70,21 +70,16 @@ without opening it. PyRN checks common Python metadata calls such as
 `Path.is_file()` and `os.stat()` in dependencies. If it cannot validate the
 observed metadata on a later request, the affected tests run again.
 
-!!! note "Restoring the pytest logging plugin in 0.6.0"
-    A test can temporarily unregister and restore pytest's stock logging
-    plugin without blocking reuse for other tests. The runner checks the original plugin and hook
-    order and requires stock registration callbacks. The test that changes the registration runs
-    every time. A custom registration observer or an unverified restoration triggers the run-wide
-    fallback. [0.6.0 release notes](changelog.md#060-2026-12-12)
+!!! note "Restoring a pytest plugin"
+    A fixture that unregisters pytest's logging plugin and registers it again
+    during teardown still triggers the dynamic registration safeguard.
+    PyRN reruns any provisional hits and skips storing results for the run.
 
-!!! note "Interpreter paths in 0.6.0"
-    Direct interpreter installation path reads can force a rerun, including when they occur
-    during a shared import. A CPython 3.12 run that launches fresh workers can reuse a verified
-    `os.path.abspath(sys.prefix)` assignment with the stock path functions and the same
-    absolute prefix. The cache key includes that prefix. Changing it forces dependent results
-    to rerun. Runtime fingerprints let equivalent environments share location-independent
-    results. [Interpreter path issue](https://github.com/dariuszpanas/pyrn/issues/263)
-    · [Verified prefix normalization](https://github.com/dariuszpanas/pyrn/issues/269)
+!!! note "Interpreter paths"
+    Tests that read `sys.prefix` directly or through `os.path.abspath(sys.prefix)`
+    run again even when the interpreter has not moved. A shared import that reads
+    the prefix can affect several tests. Tests independent of the installation
+    path can still reuse passing results across equivalent environments.
 
 !!! note "Fixture providers in 0.7.0"
     [Individual fixture consumers](tia.md#selecting-individual-fixture-consumers)
@@ -354,7 +349,7 @@ Under selector-filtered runs (for example `-m "not slow and not postgresql"`), p
   - When `--cache-dir` / `PYRN_CACHE_DIR` is specified explicitly, `cas_cache.sqlite3` is stored at `<cache_dir>/<role>/cas_cache.sqlite3` so separate `git clone` checkouts, CI runner workspaces, and linked worktrees sharing `--cache-dir` hit the same content-addressed SQLite database (partitioned inside SQLite by `(role, pyrn.project-fp.v1, env_fingerprint, cache_key)`).
   - Under the default OS-temp cache root (`<OS temp>/pyrn-<uid>` on POSIX, `<OS temp>/pyrn-cache` on Windows), Git repositories and linked `git worktree`s share `<cache_dir>/<role>/shared-cas/<16-hex-blake3(git_common_dir, repo_subdir_prefix)>/cas_cache.sqlite3` automatically (falling back to `<cache_dir>/<role>/<project_fp>/cas_cache.sqlite3` outside Git).
   - Per-worktree mutable state (`daemon.json`, `last_failed.json`, `timings.json` exposed via `DoctorReport.timings_path`, `sqlite_template_v3_*.sqlite3`, and local `dynamic_traces.json`) always stays isolated under `<cache_dir>/<role>/<project_fp>/`, while a non-destructive merged `dynamic_traces_<fp>.json` snapshot alongside `cas_cache.sqlite3` seeds dynamic trace closures into fresh worktrees and CI restores (and is cleaned alongside SQLite files by `pyrn cache clear`).
-  - Tests whose AST, active/autouse fixtures (`request`, `pytestconfig`, `recwarn`, `caplog`, `doctest_namespace`), or transitive module/symbol closure observe checkout-location state (`__file__`, `__path__`, `os.getcwd()`, `Path.resolve()`, `sys.path`, `traceback`, `inspect`, or bare module `__repr__`) automatically mix the canonical checkout directory into their CAS `cache_key` (`pyrn.checkout-scoped-key.v1`), preserving 100% single-checkout CAS hits without serving stale passes across differently located worktrees.
+  - Tests whose AST, active/autouse fixtures (`request`, `pytestconfig`, `recwarn`, `caplog`, `doctest_namespace`), or transitive module/symbol closure observe checkout-location state (`__file__`, `__path__`, `os.getcwd()`, `Path.resolve()`, `sys.path`, `traceback`, `inspect`, or bare module `__repr__`) automatically mix the canonical checkout directory into their CAS `cache_key` (`pyrn.checkout-scoped-key.v1`), so the same result cannot serve as a hit in another worktree.
 - **SQLite pragmas, lock-free reads, and corrupt-DB auto-recovery**: `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000` (5 seconds). `lookup_passing_hits` executes lock-free read-only chunked `IN (...)` queries without taking synchronous write locks (intentionally skipping `UPDATE test_cache SET hit_count = ...` to avoid serializing warm readers, so `pyrn cache status` prints `Cache hits: not tracked (read-only lock-free CAS lookups)` while JSON `stats` sets `"hits_tracked": false` and keeps `stats.total_hits` as `0` unless rows hold pre-existing counts; `Empty-collect` still increments `collection_empty_cache.hit_count`), and `CasTestCache::open` automatically detects `SQLITE_NOTADB` / `SQLITE_CORRUPT`, quarantines the corrupt DB + `-wal`/`-shm` sidecars with a `stderr` warning, and recreates a clean cache database.
 - **Schema**:
 
@@ -438,18 +433,13 @@ known only to the shared cache. While that cache retains `b`, changing
 local trace, the dependency on `b.txt` is gone. If you supply a separate
 trace file, refresh it before using it again.
 
-### Reuse after pytest setup
-
-All executed items use the full pytest protocol. The call observer cannot verify
-individual expression offsets. Expect fewer partial hits after edits inside a
-test body. Inspect the actual counts in the run receipt.
-
 ## Negative skip-list guarantee and zero-worker cache hits
 
 Rather than passing a positive allowlist of static AST nodeids to pytest (which would silently skip inherited `unittest.TestCase` methods or dynamically parametrized items), `pyrn` passes a **negative skip-list** (`exclude_nodeids_by_file`) containing only verified CAS hits.
 
-Workers match exclusions by exact nodeid or base nodeid prefix before `[`. Other
-tests proceed to execution, including any [checks after pytest setup](#reuse-after-pytest-setup).
+Workers match exclusions by exact nodeid or base nodeid prefix before `[`.
+On a cache miss, pytest runs the item through its usual protocol. PyRN does
+not skip the test body based on assertion inputs observed during setup.
 
 A test file can bypass worker execution completely—allowing a **0-worker, sub-second run** (`mode = "cold+cas"` or `"warm-daemon+cas"`, `worker_limit_reason = "all_cached"`) when all selected files qualify—only if **all four** conditions hold:
 

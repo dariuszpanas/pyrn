@@ -2639,17 +2639,14 @@ async fn cov_branch_reports_fail_under_and_cache_guard_work_in_cold_and_daemon_m
     };
 
     let Some(python) = find_test_python() else {
-        eprintln!("skipping cov branch/report test: no Python 3.12+ with pytest + coverage");
+        eprintln!("skipping cov branch/report test: no Python with pytest");
         return;
     };
     let check = std::process::Command::new(&python)
-        .args([
-            "-c",
-            "import coverage, sys; assert sys.version_info >= (3, 12)",
-        ])
+        .args(["-c", "import coverage"])
         .status();
     if !check.is_ok_and(|s| s.success()) {
-        eprintln!("skipping cov branch/report test: coverage or Python 3.12+ unavailable");
+        eprintln!("skipping cov branch/report test: coverage unavailable");
         return;
     }
 
@@ -3739,15 +3736,6 @@ async fn timed_function_shards_rerun_an_edited_import_and_reuse_an_independent_p
     let Some(python) = find_test_python() else {
         return;
     };
-    if !std::process::Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .unwrap()
-        .status
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
@@ -3847,15 +3835,6 @@ async fn continued_async_tests_share_the_anyio_module_backend() {
     let Some(base_python) = find_test_python() else {
         return;
     };
-    if !std::process::Command::new(&base_python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check tracing support")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temp workspace");
     let repo = tmp.path().join("repo");
@@ -4137,15 +4116,6 @@ async fn verify_result_cache_scopes_declared_ignored_output_bytes() {
     let Some(base_python) = find_test_python() else {
         return;
     };
-    if !std::process::Command::new(&base_python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring')"])
-        .output()
-        .expect("check tracing support")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let tmp = tempfile::tempdir().expect("temp project");
     let repo = tmp.path().join("repo");

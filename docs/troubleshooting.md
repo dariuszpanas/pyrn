@@ -74,10 +74,10 @@ Check `session_finalization_required` on the **cold** run. A value of
 development build no longer uses the interpreter-specific exception for
 disabled inline-snapshot reporting in 0.6.0.
 
-On Windows, pytest-timeout's background timer can contribute to `dynamic:reflect_line`
-taints on calls to `inspect.signature`. PyRN 0.6.0 verifies stock timers
-that stay parked during a resolved signature read.
-[FastAPI timer comparison](https://github.com/dariuszpanas/pyrn/pull/298)
+For a test that calls `inspect.signature`, check the worker trace for
+`dynamic:reflect_symbol:<file>::<function>`. The worker records entry into
+a function with unresolved reflective access. It cannot tell which branch
+read an annotation, so the test can run again even on an unchanged checkout.
 
 ### Investigating Windows worker exits
 
@@ -227,11 +227,11 @@ pyrn cache clear --repo . --role agent
 - `--cov-sysmon` uses `COVERAGE_CORE=sysmon`, which requires **Python 3.12+** and the `coverage`
   package installed in the target environment.
 - Run `pyrn doctor --repo .` and confirm `sys.monitoring=true` and a valid `coverage=` version.
-- On Python 3.11, `sys.monitoring` is unavailable (`sys.monitoring=false`): `pyrn` omits
-  default `COVERAGE_CORE=sysmon` injection so `--cov` runs cleanly via `coverage.py`'s default
-  `ctrace`/`pytrace` core, and `--cache` fails closed with a clear `stderr` warning (`dynamic:sys_monitoring_unavailable`)
-  rather than seeding unverified cache entries. Upgrade the test interpreter to Python 3.12+ to
-  enable `COVERAGE_CORE=sysmon` and PEP 669 dynamic-traced CAS caching.
+- If the selected interpreter is older than Python 3.12, create a new
+  environment with `uv venv --python 3.12 .venv-312` and install the project's test
+  dependencies there. With an existing supported interpreter, upgrade
+  pytest using `python -m pip install --upgrade "pytest>=8.4"`. Run
+  `pyrn doctor` again or pass `--python` to select another environment.
 - When `--cov-out` is omitted, `pyrn` writes the merged `.coverage` file inside its cache directory
   so your repository stays clean. Pass `--cov-out .coverage` to write to the repository root.
 
@@ -254,15 +254,12 @@ If a dynamically generated test file still misses TIA selection, verify it match
 `python_files` in `pyrn doctor --repo .`. For a standalone plan, save a trace before editing
 and pass it back with `--trace-in`. [Baseline and plan commands](tia.md#when-a-shared-import-selects-most-of-the-suite)
 
-## Debugging with `--no-fast-path`, `--no-sqlite-template`, and `--no-shard-heavy`
+## Debugging SQLite templates and heavy-file sharding
 
-`pyrn` enables three performance optimizations by default that can each be disabled independently
-for bisecting an issue:
+If a failure depends on database setup or which tests share a worker, try
+disabling one optimization at a time.
 
 ```sh
-# Route every test through full pytest protocol (disables direct pure-function fast-path)
-pyrn run --repo . --no-fast-path path/to/test_file.py
-
 # Disable :memory: and file-backed SQLite migration template cloning
 pyrn run --repo . --no-sqlite-template path/to/test_file.py
 
@@ -270,13 +267,10 @@ pyrn run --repo . --no-sqlite-template path/to/test_file.py
 pyrn run --repo . --no-shard-heavy path/to/test_file.py
 ```
 
-The hybrid direct fast-path only accelerates provably pure zero-fixture functions (plus opt-in
-`pure_autouse_guards` listed in `.pyrn.toml`), and on standard pytest 8+ environments its built-in
-`threadexception` and `unraisableexception` plugins already route tests through the full pytest
-protocol (`fast_path_tests = 0`) unless explicitly disabled via
-`-- -p no:threadexception -p no:unraisableexception`. If a custom pytest plugin hook or autouse
-fixture behaves unexpectedly when fast-path is opted into, re-run with `--no-fast-path` and remove
-any non-pure fixture from `pure_autouse_guards`.
+Every executed test uses pytest's setup, call and teardown hooks.
+`--no-fast-path` remains available for compatibility and has no effect.
+If an expected test is missing, run without `--tia` and `--cache` to check
+whether impact selection or a cached result explains the difference.
 
 ## One worker finishes much later than the others
 

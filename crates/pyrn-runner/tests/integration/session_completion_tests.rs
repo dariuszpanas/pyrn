@@ -84,7 +84,7 @@ async fn restoring_the_logging_plugin_still_counts_as_dynamic_registration() {
     if !Command::new(&python)
         .args([
             "-c",
-            "import sys, pytest; raise SystemExit(not (hasattr(sys, 'monitoring') and pytest.version_tuple[:2] >= (9, 1)))",
+            "import pytest; raise SystemExit(pytest.version_tuple[:2] < (9, 1))",
         ])
         .status()
         .unwrap()

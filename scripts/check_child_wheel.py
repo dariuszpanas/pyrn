@@ -2,13 +2,18 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from importlib.metadata import distribution
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
 def check(work: Path) -> None:
+    wheel = distribution("pyrn")
+    assert wheel.metadata["Requires-Python"] == ">=3.12"
+    assert not wheel.requires, "The standalone launcher must install without pytest"
+
     repo = work / "project"
     repo.mkdir()
     report = work / "report.json"
@@ -21,7 +26,7 @@ def check(work: Path) -> None:
     def invoke(module: str, *args: str, expected: int = 0) -> str:
         result = subprocess.run(
             [sys.executable, "-m", module, *args],
-            cwd=repo, env=env, timeout=90, capture_output=True, text=True,
+            cwd=repo, env=env, timeout=90, capture_output=True, text=True, check=False,
         )
         if result.returncode != expected:
             raise RuntimeError(f"{module} exited {result.returncode}\n{result.stdout}\n{result.stderr}")

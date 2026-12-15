@@ -15,10 +15,7 @@ use std::process::Command;
 fn python() -> Option<String> {
     let executable = std::env::var("PYRN_TEST_PYTHON").unwrap_or_else(|_| "python".to_owned());
     Command::new(&executable)
-        .args([
-            "-c",
-            "import pytest, sys; sys.exit(sys.version_info < (3, 12))",
-        ])
+        .args(["-c", "import pytest"])
         .status()
         .is_ok_and(|s| s.success())
         .then_some(executable)

@@ -62,19 +62,6 @@ fn find_test_python() -> Option<String> {
     None
 }
 
-fn python_supports_pep695(py: &str) -> bool {
-    Command::new(py)
-        .args([
-            "-B",
-            "-c",
-            "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 fn try_symlink_file(target: &Path, link: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -196,9 +183,7 @@ async fn multiline_triple_quotes_and_pep695_preserve_stateful_class_and_fixture_
         "PEP 695 class requesting PEP 695 scope='class' fixture must mark has_stateful_class = true"
     );
 
-    if let Some(py) = find_test_python()
-        && python_supports_pep695(&py)
-    {
+    if let Some(py) = find_test_python() {
         let counter_path = root.join("setup_count.log");
         fs::write(
             &pep695_file,

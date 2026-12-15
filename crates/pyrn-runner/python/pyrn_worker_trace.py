@@ -51,13 +51,10 @@ _METADATA_PROBES = tuple(
     if hasattr(owner, name)
 )
 _METADATA_CALL_IDS = frozenset(map(id, _METADATA_PROBES))
-_METADATA_CODE_IDS = frozenset(
-    id(probe.__code__) for probe in _METADATA_PROBES if type(probe) is FunctionType
-)
 
 
 def _external_probe_caller(frame) -> bool:
-    if frame is None or id(frame.f_globals) in _WORKER_GLOBALS:
+    if id(frame.f_globals) in _WORKER_GLOBALS:
         return False
     name = frame.f_globals.get("__name__")
     if type(name) is not str:
@@ -131,7 +128,7 @@ _DIRECT_TAINT_AUDIT_EVENTS = frozenset(
     }
 )
 _DIRECTORY_AUDIT_EVENTS = frozenset(
-    {"os.listdir", "os.scandir", "glob.glob", "glob.glob/2", "pathlib.Path.glob", "pathlib.Path.rglob"}
+    {"os.listdir", "os.scandir", "glob.glob/2", "pathlib.Path.glob", "pathlib.Path.rglob"}
 )
 _AUDIT_EVENTS = (
     frozenset({"open", "sqlite3.connect"})
@@ -1521,10 +1518,10 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     if has_sidecar:
                         _record_audit_asset_path(tracer, cap, col_cap, sidecar)
                 _record_audit_taint(tracer, cap, col_cap, "dynamic:sqlite3.connect")
-    elif event == "glob.glob/2" or (event == "glob.glob" and sys.version_info < (3, 10)):
+    elif event == "glob.glob/2":
         path_arg = args[0] if args else None
-        root_dir = args[2] if (event == "glob.glob/2" and len(args) > 2) else None
-        dir_fd = args[3] if (event == "glob.glob/2" and len(args) > 3) else None
+        root_dir = args[2] if len(args) > 2 else None
+        dir_fd = args[3] if len(args) > 3 else None
         if dir_fd is not None:
             _record_directory_error(tracer, cap, col_cap)
             return
@@ -1930,7 +1927,6 @@ class _WorkerTracer:
         self.file_sym_accum: set[str] = set()
         self.file_taint_accum: set[str] = set()
         self.tool_id: int | None = None
-        self._profile_active = False
         # A daemon must not pin dynamically generated dependency functions.
         self._metadata_observers: weakref.WeakValueDictionary[int, CodeType] = (
             weakref.WeakValueDictionary()
@@ -2077,27 +2073,21 @@ class _WorkerTracer:
         _ = self.benign_external_prefixes, self.non_benign_venv_src_prefixes
         _install_audit_hook()
         _install_environ_read_proxy()
-        monitor = getattr(sys, "monitoring", None)
-        if monitor is not None:
-            for slot in (5, 4, 3, 2):
-                try:
-                    monitor.use_tool_id(slot, "pyrn-worker-tia")
-                except ValueError:
-                    continue
-                self.tool_id = slot
-                monitor.register_callback(slot, monitor.events.PY_START, self._on_start)
-                monitor.register_callback(slot, monitor.events.CALL, self._on_metadata_call)
-                monitor.set_events(slot, monitor.events.PY_START)
-                break
-        elif sys.getprofile() is None:
-            # A profile hook supplies the same call observations on older Python.
-            # Never replace a profiler owned by the target application.
-            sys.setprofile(self._profile)
-            self._profile_active = True
+        monitor = sys.monitoring
+        for slot in (5, 4, 3, 2):
+            try:
+                monitor.use_tool_id(slot, "pyrn-worker-tia")
+            except ValueError:
+                continue
+            self.tool_id = slot
+            monitor.register_callback(slot, monitor.events.PY_START, self._on_start)
+            monitor.register_callback(slot, monitor.events.CALL, self._on_metadata_call)
+            monitor.set_events(slot, monitor.events.PY_START)
+            break
         self._set_backend()
 
     def _set_backend(self) -> None:
-        mode = "sys.monitoring.PY_START" if self.tool_id is not None else "profile"
+        mode = "sys.monitoring.PY_START" if self.tool_id is not None else "no-sys-monitoring"
         self.backend = f"{mode}({self.granularity})+audit+environ"
         if self.capture_symbols:
             self.backend += "+symbols"
@@ -2124,24 +2114,6 @@ class _WorkerTracer:
             function = function.__func__
         if id(function) in _METADATA_CALL_IDS:
             self._observe_external_metadata()
-
-    def _profile(self, frame, event, arg):
-        if _ACTIVE_TRACER is not self:
-            return
-        if event == "call":
-            if id(frame.f_code) in _METADATA_CODE_IDS:
-                caller = frame.f_back
-                if _external_probe_caller(caller) and self._repo_code_path(caller.f_code)[0] is None:
-                    self._observe_external_metadata()
-            self._on_start(frame.f_code, 0, frame)
-        elif event == "c_call" and id(arg) in _METADATA_CALL_IDS:
-            if _external_probe_caller(frame) and self._repo_code_path(frame.f_code)[0] is None:
-                self._observe_external_metadata()
-        elif event == "return" and _FOLLOW_PYTHON_CHILDREN and frame.f_code is _CHILD_RUN:
-            cap = self.active
-            if cap is not None and cap.child_launch is not None:
-                with contextlib.suppress(Exception):
-                    cap.child_launch.finish(cap, frame, arg)
 
     def _observe_metadata_lookup(self, frame):
         # importlib.metadata memoizes directory scans across tests. Account for
@@ -2172,11 +2144,11 @@ class _WorkerTracer:
             else:
                 _record_audit_taint(self, cap, collection, "dynamic:metadata_search_path")
 
-    def _on_start(self, code: CodeType, offset: int, frame=None):
+    def _on_start(self, code: CodeType, offset: int):
         if _ACTIVE_TRACER is not self:
             return None
         if code.co_name == "find_distributions":
-            self._observe_metadata_lookup(frame if frame is not None else sys._getframe(1))
+            self._observe_metadata_lookup(sys._getframe(1))
             # This call needs observing again for the next consumer.
             if self._repo_code_path(code)[0] is None:
                 return None
@@ -2185,13 +2157,13 @@ class _WorkerTracer:
             # Project metadata probes are handled by the source graph.
             # Observe actual calls from dependency code, including aliases,
             # without instrumenting every call in pytest or the interpreter.
-            if self.tool_id is not None and _external_probe_caller(sys._getframe(1)):
+            if _external_probe_caller(sys._getframe(1)):
                 monitor = sys.monitoring
                 monitor.set_local_events(self.tool_id, code, monitor.events.CALL)
                 self._metadata_observers[id(code)] = code
             # Exclude non-project code once. Project calls stay enabled so
             # every test and every fixture records its own dependencies.
-            return sys.monitoring.DISABLE if self.tool_id is not None else None
+            return sys.monitoring.DISABLE
         if self.active is not None:
             self._record_repo_hit(self.active, rel, code, symlink)
         elif self.collect_cap is not None:
@@ -2248,9 +2220,6 @@ class _WorkerTracer:
                 monitor.set_local_events(slot, _CHILD_RUN, 0)
                 monitor.register_callback(slot, monitor.events.PY_RETURN, None)
             monitor.free_tool_id(slot)
-        if self._profile_active and sys.getprofile() == self._profile:
-            sys.setprofile(None)
-        self._profile_active = False
         self._installed = False
 
     def on_invalidate(self, changed_paths: list[str]) -> None:
@@ -2284,7 +2253,7 @@ class _WorkerTracer:
             self._cached_fixture_caps.pop(fk, None)
 
     def _record_import_code_hit(self, rel, code, is_symlink=False):
-        qn = getattr(code, "co_qualname", code.co_name)
+        qn = code.co_qualname
         if rel in self._fixture_sources:
             if qn == "<module>" and not is_symlink:
                 self._fixture_modules.add(rel)
@@ -2311,7 +2280,7 @@ class _WorkerTracer:
                 self.file_taint_accum.add("dynamic:symlink_code")
         sym: str | None = None
         if self.capture_symbols:
-            sym = f"{rel}::{getattr(code, 'co_qualname', code.co_name)}"
+            sym = f"{rel}::{code.co_qualname}"
             cap.executed_symbols.add(sym)
             if sym in self._reflective:
                 self._add_cap_taint(cap, "dynamic:reflect_symbol:" + sym)
@@ -2427,7 +2396,7 @@ class _WorkerTracer:
 
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
         """Merge boot, per-unit collection, and prior non-test import captures into `cap`."""
-        if self.tool_id is None and not (self._profile_active and sys.getprofile() == self._profile):
+        if self.tool_id is None:
             cap.taint_reasons.add("dynamic:sys_monitoring_unavailable")
         if not _AUDIT_HOOK_INSTALLED:
             cap.taint_reasons.add("dynamic:audit_hook_unavailable")

@@ -5,8 +5,8 @@ Key capabilities:
 - Single persistent `pytest.Config` + `pytest.Session` per worker process (amortizes interpreter
   boot, `conftest.py` loading, `django.setup()`, and session fixtures across work units and
   warm daemon runs).
-- Incremental per-unit collection via `session.perform_collect(args=...)` with exact pytest 9.x
-  parity (markers, fixtures, hooks, parametrization, `unittest.TestCase`, assertion rewriting).
+- Incremental per-unit collection via `session.perform_collect(args=...)` on pytest 8.4+
+  (markers, fixtures, hooks, parametrization, `unittest.TestCase`, assertion rewriting).
 - Session fixture keep-alive across units via `SetupState.teardown_exact(keepalive_sentinel)`.
 - BLAKE3-keyed SQLite template snapshot cloning for BOTH:
     1. In-memory `:memory:` Django test DBs (`BaseDatabaseCreation.create_test_db` via
@@ -641,13 +641,6 @@ def main() -> int:
                     f"{flag} is not supported in worker passthrough arguments. "
                     "Use PyRN's own selection flags or run pytest directly."
                 )
-        # Before pytest 8.4, even an inactive stepwise plugin wrote shared
-        # resume state at session finish. No partial collection may do so.
-        if pytest.version_tuple < (8, 4) and pm.hasplugin("stepwise") and not (
-            config.getoption("stepwise", default=False)
-            or config.getoption("stepwise_skip", default=False)
-        ):
-            pm.unregister(name="stepwise")
 
         class _WorkerCache(provider.Cache):
             # pytestconfig.cache and request.config.cache bypass the fixture.
@@ -785,10 +778,6 @@ def main() -> int:
                 py_config._do_configure()
                 session = Session.from_config(py_config)
                 py_config.hook.pytest_sessionstart(session=session)
-            for seed_path in seed_args:
-                if Path(seed_path).exists():
-                    with contextlib.suppress(Exception):
-                        py_config.pluginmanager._getconftestmodules(Path(seed_path))
     finally:
         if capture_boot_trace:
             tracer.end_boot_capture()
@@ -1024,14 +1013,9 @@ def main() -> int:
                 executed_test_modules.clear()
                 session_exited = None
                 session.testsfailed = 0
-                if hasattr(session, "_shouldstop"):
-                    session._shouldstop = False
-                else:
-                    session.shouldstop = False
-                if hasattr(session, "_shouldfail"):
-                    session._shouldfail = False
-                else:
-                    session.shouldfail = False
+                # Session's public setters deliberately reject clearing a stop.
+                session._shouldstop = False
+                session._shouldfail = False
                 worker_had_failures = False
                 worker_had_collect_errors = False
                 finalize_cov_on_shutdown = False
@@ -1282,13 +1266,11 @@ def main() -> int:
                     abs_p = Path(raw_p) if os.path.isabs(raw_p) else (project_root / raw_p)
                     if os.path.normcase(os.path.normpath(str(abs_p))) != cand_norm:
                         return False
-                    pm = py_config.pluginmanager
-                    active_conftests = set(pm._getconftestmodules(abs_p))
-                    all_conftests = set(getattr(pm, "_conftest_plugins", ()))
-                    remove_mods = all_conftests.difference(active_conftests)
-                    hook_caller = pm.subset_hook_caller(
-                        "pytest_collect_file", remove_plugins=remove_mods
-                    )
+                    # Let pytest scope the hook to this path. pytest 8.4 wraps
+                    # the caller to translate legacy path arguments.
+                    from inspect import unwrap
+
+                    hook_caller = unwrap(session.gethookproxy(abs_p).pytest_collect_file)
                     return any(
                         getattr(h, "plugin_name", "") not in ("python", "doctest")
                         for h in hook_caller.get_hookimpls()

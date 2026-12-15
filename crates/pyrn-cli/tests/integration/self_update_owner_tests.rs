@@ -592,7 +592,7 @@ fn real_installations_distinguish_pip_uv_venv_uv_project_uv_tool_uvx_and_standal
     fs::write(
         uv_proj.join("pyproject.toml"),
         format!(
-            "[project]\nname = \"demo-proj\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = [\"pyrn==0.4.0\"]\n\n[tool.uv.sources]\npyrn = {{ path = \"{wheel_for_toml}\" }}\n"
+            "[project]\nname = \"demo-proj\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = [\"pyrn==0.4.0\"]\n\n[tool.uv.sources]\npyrn = {{ path = \"{wheel_for_toml}\" }}\n"
         ),
     )
     .expect("write pyproject.toml");

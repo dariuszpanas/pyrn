@@ -21739,7 +21739,7 @@ fn pytest_version_probe_cache() -> &'static RwLock<HashMap<String, bool>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn parse_major_minor_version_str(raw: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_major_minor_version_str(raw: &str) -> Option<(u32, u32)> {
     let trimmed = raw
         .trim()
         .trim_matches(|c| c == '\'' || c == '"' || c == ' ');
@@ -21753,7 +21753,7 @@ fn parse_major_minor_version_str(raw: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-fn parse_pytest_version_py(text: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_pytest_version_py(text: &str) -> Option<(u32, u32)> {
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if (line.starts_with("__version__") || line.starts_with("version "))

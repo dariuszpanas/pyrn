@@ -90,7 +90,6 @@ _AUDIT_EVENTS = (
             "os.listdir",
             "os.scandir",
             "sqlite3.connect",
-            "glob.glob",
             "glob.glob/2",
             "pathlib.Path.glob",
             "pathlib.Path.rglob",
@@ -999,10 +998,10 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     if has_sidecar:
                         _record_audit_asset_path(tracer, cap, col_cap, sidecar)
                 _record_audit_taint(tracer, cap, col_cap, "dynamic:sqlite3.connect")
-    elif event == "glob.glob/2" or (event == "glob.glob" and sys.version_info < (3, 10)):
+    elif event == "glob.glob/2":
         path_arg = args[0] if args else None
-        root_dir = args[2] if (event == "glob.glob/2" and len(args) > 2) else None
-        dir_fd = args[3] if (event == "glob.glob/2" and len(args) > 3) else None
+        root_dir = args[2] if len(args) > 2 else None
+        dir_fd = args[3] if len(args) > 3 else None
         if dir_fd is not None:
             _record_audit_external_taint(tracer, cap, col_cap)
             return
@@ -1549,7 +1548,7 @@ class _PyrnTracer:
         if not _code_overlaps_lines(code, tainted_lines):
             return False
         repo_tid = self.repo_tool_id
-        if repo_tid is None or not hasattr(sys, "monitoring"):
+        if repo_tid is None:
             self._emit_reflect_line_taint(rel, sym_key)
             return False
         mon = sys.monitoring
@@ -1597,32 +1596,31 @@ class _PyrnTracer:
         self.check_preimported_repo_modules(extra_plugins)
         _ACTIVE_TRACER = self
 
-        if hasattr(sys, "monitoring"):
-            mon = sys.monitoring
-            claimed: list[int] = []
-            for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
-                try:
-                    name = "pyrn-tia" if not claimed else "pyrn-tia-repo"
-                    mon.use_tool_id(candidate, name)
-                    claimed.append(candidate)
-                    if len(claimed) == 2:
-                        break
-                except ValueError:
-                    continue
-            if len(claimed) == 2:
-                self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
-                mon.register_callback(
-                    self.tool_id, mon.events.PY_START, self._on_discover_py_start
-                )
-                mon.register_callback(
-                    self.repo_tool_id, mon.events.PY_START, self._on_repo_py_start
-                )
-                mon.register_callback(self.repo_tool_id, mon.events.LINE, self._on_repo_line)
-                mon.set_events(self.tool_id, mon.events.PY_START)
-            elif len(claimed) == 1:
-                self.tool_id = claimed[0]
-                mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
-                mon.set_events(self.tool_id, mon.events.PY_START)
+        mon = sys.monitoring
+        claimed: list[int] = []
+        for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
+            try:
+                name = "pyrn-tia" if not claimed else "pyrn-tia-repo"
+                mon.use_tool_id(candidate, name)
+                claimed.append(candidate)
+                if len(claimed) == 2:
+                    break
+            except ValueError:
+                continue
+        if len(claimed) == 2:
+            self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
+            mon.register_callback(
+                self.tool_id, mon.events.PY_START, self._on_discover_py_start
+            )
+            mon.register_callback(
+                self.repo_tool_id, mon.events.PY_START, self._on_repo_py_start
+            )
+            mon.register_callback(self.repo_tool_id, mon.events.LINE, self._on_repo_line)
+            mon.set_events(self.tool_id, mon.events.PY_START)
+        elif len(claimed) == 1:
+            self.tool_id = claimed[0]
+            mon.register_callback(self.tool_id, mon.events.PY_START, self._on_py_start)
+            mon.set_events(self.tool_id, mon.events.PY_START)
         if self.enable_audit:
             _install_audit_hook()
         self.backend = self._format_backend()
@@ -1638,24 +1636,23 @@ class _PyrnTracer:
         self.collect_cap = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
-        if hasattr(sys, "monitoring"):
-            mon = sys.monitoring
-            if self.repo_tool_id is not None:
-                with contextlib.suppress(Exception):
-                    for code, _, _ in list(self._repo_code_rels.values()):
-                        with contextlib.suppress(Exception):
-                            mon.set_local_events(self.repo_tool_id, code, 0)
-                    mon.set_events(self.repo_tool_id, 0)
-                    mon.register_callback(self.repo_tool_id, mon.events.PY_START, None)
-                    mon.register_callback(self.repo_tool_id, mon.events.LINE, None)
-                    mon.free_tool_id(self.repo_tool_id)
-                self.repo_tool_id = None
-            if self.tool_id is not None:
-                with contextlib.suppress(Exception):
-                    mon.set_events(self.tool_id, 0)
-                    mon.register_callback(self.tool_id, mon.events.PY_START, None)
-                    mon.free_tool_id(self.tool_id)
-                self.tool_id = None
+        mon = sys.monitoring
+        if self.repo_tool_id is not None:
+            with contextlib.suppress(Exception):
+                for code, _, _ in list(self._repo_code_rels.values()):
+                    with contextlib.suppress(Exception):
+                        mon.set_local_events(self.repo_tool_id, code, 0)
+                mon.set_events(self.repo_tool_id, 0)
+                mon.register_callback(self.repo_tool_id, mon.events.PY_START, None)
+                mon.register_callback(self.repo_tool_id, mon.events.LINE, None)
+                mon.free_tool_id(self.repo_tool_id)
+            self.repo_tool_id = None
+        if self.tool_id is not None:
+            with contextlib.suppress(Exception):
+                mon.set_events(self.tool_id, 0)
+                mon.register_callback(self.tool_id, mon.events.PY_START, None)
+                mon.free_tool_id(self.tool_id)
+            self.tool_id = None
         self._repo_code_rels.clear()
         self._fired_repo_codes.clear()
         self._line_armed_codes.clear()
@@ -1696,7 +1693,7 @@ class _PyrnTracer:
                     frame["sym"].add(sym)
 
     def _rearm_fired_repo_codes(self, count_restart: bool = False) -> None:
-        if self.tool_id is None or not hasattr(sys, "monitoring"):
+        if self.tool_id is None:
             return
         mon = sys.monitoring
         if self.repo_tool_id is not None:

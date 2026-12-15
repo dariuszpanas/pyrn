@@ -1326,6 +1326,9 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             return Err(error);
         }
     };
+    if let Err(error) = pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await {
+        return Ok(runtime_error("run", args.json || args.ndjson, &error));
+    }
     let opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: project_root.clone(),
@@ -1734,6 +1737,7 @@ async fn cmd_daemon(args: DaemonArgs) -> Result<i32> {
             let project_root = resolve_repo_root(&repo)?;
             let _ = PyrnConfig::try_load_from_dir(&project_root)?;
             let python_exe = resolve_python_exe(&project_root, python.as_deref())?;
+            pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await?;
             let role = SlotRole::parse(&role)?;
             let workers = parse_workers(&workers)?;
             serve_daemon(DaemonServeConfig {
@@ -2138,13 +2142,43 @@ fn cmd_completion(args: CompletionArgs) -> Result<i32> {
     Ok(0)
 }
 
+fn runtime_error(command: &str, json: bool, error: &dyn std::fmt::Display) -> i32 {
+    let code = if command == "doctor" { 1 } else { 2 };
+    if json {
+        println!(
+            "{}",
+            json!({
+                "schema_version": "pyrn.v1",
+                "command": command,
+                "ok": false,
+                "error": error.to_string(),
+                "exit_code": code,
+            })
+        );
+    } else {
+        eprintln!("{error}");
+    }
+    code
+}
+
 async fn cmd_doctor(args: DoctorArgs, plain: bool) -> Result<i32> {
     let project_root = resolve_repo_root(&args.repo)?;
-    let python_exe = resolve_python_exe(&project_root, args.python.as_deref())?;
+    let python_exe = match resolve_python_exe(&project_root, args.python.as_deref()) {
+        Ok(python) => python,
+        Err(error) => return Ok(runtime_error("doctor", args.json, &error)),
+    };
     let role = SlotRole::parse(&args.role)?;
 
     let report =
-        collect_doctor_report(&project_root, &python_exe, role, args.cache_dir.as_deref()).await?;
+        match collect_doctor_report(&project_root, &python_exe, role, args.cache_dir.as_deref())
+            .await
+        {
+            Ok(report) => report,
+            Err(error) if error.is::<pyrn_runner::diagnostics::UnsupportedRuntime>() => {
+                return Ok(runtime_error("doctor", args.json, &error));
+            }
+            Err(error) => return Err(error),
+        };
 
     let history = TimingHistory::load(Path::new(&report.timings_path));
     let mut slowest_files: Vec<(String, f64)> = history
@@ -2156,15 +2190,13 @@ async fn cmd_doctor(args: DoctorArgs, plain: bool) -> Result<i32> {
     let top_slow_files: Vec<(String, f64)> =
         slowest_files.into_iter().take(args.top_slow).collect();
 
-    let healthy = report.python_version.is_some() && report.pytest_version.is_some();
-
     if args.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "schema_version": "pyrn.v1",
                 "command": "doctor",
-                "ok": healthy,
+                "ok": true,
                 "doctor": report,
                 "slowest_historical_files_ms": top_slow_files,
             }))?
@@ -2175,7 +2207,7 @@ async fn cmd_doctor(args: DoctorArgs, plain: bool) -> Result<i32> {
         print!("{}", out.finish());
     }
 
-    Ok(if healthy { 0 } else { 1 })
+    Ok(0)
 }
 
 fn cmd_replay_git(args: ReplayGitArgs, plain: bool) -> Result<i32> {

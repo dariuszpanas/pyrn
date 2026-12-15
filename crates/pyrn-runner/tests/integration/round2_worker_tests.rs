@@ -942,8 +942,7 @@ fn r2_25_and_r2_30_cov_cleanup_and_malformed_config_errors() {
         r#"import sys
 
 def test_cov_tool_not_leaked():
-    if hasattr(sys, "monitoring"):
-        assert sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID) is None
+    assert sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID) is None
 "#,
     )
     .unwrap();

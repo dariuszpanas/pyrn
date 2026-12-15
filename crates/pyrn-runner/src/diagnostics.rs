@@ -1577,6 +1577,55 @@ pub struct DoctorReport {
     pub daemon_workers: Option<usize>,
 }
 
+/// Returned before collection or cache access when the chosen runtime is unsupported.
+#[derive(Debug)]
+pub struct UnsupportedRuntime(String);
+
+impl std::fmt::Display for UnsupportedRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedRuntime {}
+
+fn supported(python: (u32, u32), pytest: (u32, u32)) -> bool {
+    python >= (3, 12) && pytest >= (8, 4)
+}
+
+fn check_versions(python: Option<&str>, pytest: Option<&str>) -> Result<(), UnsupportedRuntime> {
+    let py = python.and_then(crate::discovery::parse_major_minor_version_str);
+    let pt = pytest.and_then(crate::discovery::parse_major_minor_version_str);
+    if py.zip(pt).is_some_and(|(py, pt)| supported(py, pt)) {
+        return Ok(());
+    }
+    let advice = if py.is_none_or(|version| version < (3, 12)) {
+        "Activate a Python 3.12+ environment or select its interpreter with --python."
+    } else {
+        "Upgrade pytest in that environment with python -m pip install --upgrade \"pytest>=8.4\"."
+    };
+    Err(UnsupportedRuntime(format!(
+        "PyRN requires Python >= 3.12 and pytest >= 8.4. Found Python {} and pytest {}. {advice}",
+        python.unwrap_or("unavailable"),
+        pytest.unwrap_or("unavailable"),
+    )))
+}
+
+/// Avoid starting another Python process for ordinary project virtual environments.
+/// Confirm ambiguous or outdated metadata with the selected interpreter itself.
+pub async fn check_runtime(
+    project_root: &Path,
+    python_exe: &str,
+) -> Result<(), UnsupportedRuntime> {
+    if crate::env_fp::local_venv_versions(Path::new(python_exe))
+        .is_some_and(|(py, pt)| supported(py, pt))
+    {
+        return Ok(());
+    }
+    let (python, pytest, _, _) = probe_python_env(project_root, python_exe).await;
+    check_versions(python.as_deref(), pytest.as_deref())
+}
+
 /// Collect full environment, container resource budget, Python/pytest/sysmon, and daemon health diagnostics.
 pub async fn collect_doctor_report(
     project_root: &Path,
@@ -1588,12 +1637,12 @@ pub async fn collect_doctor_report(
         std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf()),
     );
     let cfg = PyrnConfig::try_load_from_dir(&root)?;
+    let (python_version, pytest_version, coverage_version, sys_monitoring_available) =
+        probe_python_env(&root, python_exe).await;
+    check_versions(python_version.as_deref(), pytest_version.as_deref())?;
     let budget = detect_worker_budget(Some(&root), None, None);
     let mig_hash = compute_migrations_hash(&root, python_exe);
     let cache = CacheLayout::prepare(cache_dir, role, &root, python_exe, &mig_hash)?;
-
-    let (python_version, pytest_version, coverage_version, sys_monitoring_available) =
-        probe_python_env(&root, python_exe).await;
 
     let (daemon_running, daemon_pid, daemon_workers) =
         match daemon_status(&root, python_exe, role, cache_dir).await {
@@ -1689,7 +1738,13 @@ async fn probe_python_env(
     if !output.status.success() {
         return (None, None, None, false);
     }
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+    let Some(val) = output
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .rev()
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .find(|val| val["py"].is_string())
+    else {
         return (None, None, None, false);
     };
     (
@@ -2127,6 +2182,20 @@ mod tests {
         MAX_RECEIPT_BYTES, ResourceLane,
     };
     use crate::supervisor::empty_report;
+
+    #[test]
+    fn runtime_floor_reports_the_dependency_that_needs_upgrading() {
+        for pytest in ["8.4.0", "9.2.0", "9.3.0"] {
+            check_versions(Some("3.12.0"), Some(pytest)).unwrap();
+        }
+        let old_python = check_versions(Some("3.11.9"), Some("9.2.0")).unwrap_err();
+        assert!(old_python.to_string().contains("--python"));
+        assert!(!old_python.to_string().contains("pip install"));
+        for pytest in [Some("8.3.5"), Some("unknown"), None] {
+            let old_pytest = check_versions(Some("3.12.0"), pytest).unwrap_err();
+            assert!(old_pytest.to_string().contains("pip install"));
+        }
+    }
 
     #[test]
     fn doctor_reports_only_nonempty_qualified_sqlite_snapshots() {

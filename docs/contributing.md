@@ -43,7 +43,7 @@ check every item once it is complete.
 ## Development prerequisites
 
 - **Rust toolchain:** stable Rust (edition 2024) with `rustfmt` and `clippy`.
-- **Python environment:** Python 3.11+ (3.12+ recommended) with `pytest` and `coverage` installed
+- Python 3.12+ with `pytest>=8.4` and `coverage` installed
   for the live `pyrn-runner` integration tests.
 - **`uv`:** used for building the zero-dependency wheel and running Zensical locally.
 
@@ -115,9 +115,11 @@ Review failures in the reference suite before interpreting the comparison.
 The smaller CI check in `crates/pyrn-runner/tests/test_consumer_coverage.py`
 includes negative controls for empty collection, configured coverage gates
 and a changed input after a passing run. It checks the native binary against
-Python 3.10–3.15 with compatible pytest 8 and 9 environments on Linux and
-Windows. On macOS it checks both pytest versions with Python 3.12.
-The Python launcher package still requires Python 3.11 or newer.
+Python 3.12–3.15 on Linux and Windows. All three platforms include pytest
+8.4 and 9.x on Python 3.12. Separate rejection tests use Python 3.11 and
+pytest 8.3 to check the upgrade message before collection. The workspace
+suite also installs current pytest, so changes to its private interfaces
+are tested independently of the pinned profiles.
 
 For more detail about individual tests, omit `--whole-project`.
 The [consumer check](https://github.com/dariuszpanas/pyrn/blob/main/scripts/check_consumers.py)
