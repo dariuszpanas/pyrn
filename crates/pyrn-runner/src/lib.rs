@@ -32,6 +32,7 @@ pub mod supervisor;
 pub mod terminal;
 #[cfg(test)]
 mod trace_refresh_tests;
+mod warnings;
 mod worker_groups;
 
 pub use daemon::{
@@ -75,7 +76,7 @@ pub use protocol::{
     DaemonStartupContract, DynamicTestTrace, DynamicTraceFile, EmptyCollectedFile, ExecVerdict,
     IgnoreFilterOptions, LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES,
     ResourceLane, RunMetrics, RunReport, ScheduleDiagnostics, SlotRole, StreamEvent, TestOutcome,
-    TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    TestRecord, WarningRecord, WorkerCommand, WorkerEvent, WorkerStats,
 };
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
@@ -6230,7 +6231,13 @@ fn account_cached_results(
 /// The complete rerun owns the roster. A parameter's repr can contain a process-specific
 /// address, so unioning successful node IDs across processes can invent extra cases.
 /// Carry forward failures and flaky results even if the exact ID never appears again.
-fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -> RunReport {
+fn merge_fallback_run_reports(
+    mut pass1: RunReport,
+    mut pass2: RunReport,
+    reruns: u32,
+) -> RunReport {
+    let mut warnings = warnings::WarningSummary::take(&mut pass1);
+    warnings.merge(warnings::WarningSummary::take(&mut pass2));
     let mut prior: BTreeMap<_, _> = pass1
         .results
         .into_iter()
@@ -6394,6 +6401,9 @@ fn merge_fallback_run_reports(pass1: RunReport, pass2: RunReport, reruns: u32) -
         coverage_reports: pass2.coverage_reports,
         coverage_threshold_error: pass2.coverage_threshold_error,
         collection_errors,
+        warnings: warnings.records,
+        warnings_dropped: warnings.dropped,
+        warnings_suppressed: warnings.suppressed,
         verdict,
         exit_code,
         worker_stats: pass2.worker_stats,

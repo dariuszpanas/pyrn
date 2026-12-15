@@ -382,6 +382,21 @@ An item qualifies **only** if every conservative check passes:
 
 Any item that fails any check runs through pytest's full `item.ihook.pytest_runtest_protocol(item=item, nextitem=nextitem)` hook chain with `_WorkerPlugin.pytest_runtest_logreport` collecting `TestReport` and pytest 9 `SubtestReport` instances—preserving `@pytest.mark.filterwarnings`, warning filter isolation, `_reprcompare` assertion diffs, rerun plugin compatibility (while preserving genuine non-rerun failures across multi-attempt runs), teardown error propagation on `skipped`/`xfailed`/`xpassed` items, and `unittest.TestCase.subTest()` / `subtests` failure reporting.
 
+## Pytest warnings
+
+During collection and execution, pytest decides which warnings to ignore, report
+or promote to errors. PyRN shows recorded warnings after the run. It groups
+identical messages by category and source location and shows repeat counts.
+Use `-v` to show more than ten groups. The report retains up to 256 distinct
+records, bounds individual fields and counts additional occurrences it drops.
+
+Use `pyrn run tests -- --disable-warnings` to show only the count in the terminal.
+The `warnings` array in `--json` and `--json-out` still includes the phase, node ID
+when available, location, category, message and count. A warning promoted by
+`filterwarnings = error` or `-W error` can still fail startup, collection or a test.
+Use a targeted pytest filter for a known warning if needed. Review warning
+messages before sharing a report, since they can include application data.
+
 ## Built-in `--cov-sysmon` coverage
 
 !!! note "Unreleased"

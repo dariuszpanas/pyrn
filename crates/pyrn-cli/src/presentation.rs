@@ -752,6 +752,7 @@ impl RichOutput {
 
         // Collection errors panel
         self.render_collection_errors_panel(&report.collection_errors, show_failures, verbose, tb);
+        self.render_pytest_warnings(report, verbose);
 
         // Slow diagnostics panel
         if top_slow > 0 && !report.results.is_empty() {
@@ -760,6 +761,69 @@ impl RichOutput {
 
         // Actionable bottleneck & refactoring hints (suppressed when empty)
         self.render_bottlenecks_panel(&report.bottlenecks);
+    }
+
+    /// Show warnings after failures. Repeated calls from different tests often
+    /// point at the same deprecated API, so group by the location of the warning.
+    fn render_pytest_warnings(&mut self, report: &RunReport, verbose: u8) {
+        let mut total = report.warnings_dropped;
+        let mut groups = BTreeMap::new();
+        for warning in &report.warnings {
+            total = total.saturating_add(warning.count);
+            let key = (
+                &warning.filename,
+                warning.lineno,
+                &warning.category,
+                &warning.message,
+            );
+            let (count, nodeid) = groups
+                .entry(key)
+                .or_insert((0usize, warning.nodeid.as_str()));
+            *count = count.saturating_add(warning.count);
+            if *nodeid != warning.nodeid {
+                *nodeid = "";
+            }
+        }
+        if total == 0 {
+            return;
+        }
+        let title = format!("Pytest warnings ({total})");
+        if report.warnings_suppressed {
+            self.buffer.push_str(&format!("{title}\n"));
+            return;
+        }
+        let mut body = Text::new();
+        let limit = if verbose == 0 { 10 } else { usize::MAX };
+        for ((filename, line, category, message), (count, nodeid)) in groups.iter().take(limit) {
+            body.push_styled(
+                format!("{}:{line}", safe_nodeid(filename)),
+                Style::new().bold(),
+            );
+            if *count > 1 {
+                body.push(format!(" ({count} times)"));
+            }
+            if verbose > 0 && !nodeid.is_empty() {
+                body.push_styled(format!(" · {}", safe_nodeid(nodeid)), Style::new().dim());
+            }
+            body.push(format!(
+                "\n  {}: {}\n",
+                safe_nodeid(category),
+                safe_nodeid(message)
+            ));
+        }
+        if groups.len() > limit {
+            body.push(format!(
+                "{} more warning groups. Use -v to see them.\n",
+                groups.len() - limit
+            ));
+        }
+        if report.warnings_dropped > 0 {
+            body.push(format!(
+                "{} additional warnings exceeded the report limit.\n",
+                report.warnings_dropped
+            ));
+        }
+        self.append(&self.panel(&title, body, Style::new().foreground(Color::Yellow)));
     }
 
     /// Render a compact `Optimization Hints` panel when one or more genuine bottlenecks fired.
@@ -1477,6 +1541,7 @@ impl RichOutput {
             verbose,
             tb_style,
         );
+        self.render_pytest_warnings(report, verbose);
     }
 
     /// Render `pyrn config show` output.

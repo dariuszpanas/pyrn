@@ -20,6 +20,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Preserve pytest-cov's `no_cover` marker and fixture when PyRN suppresses the
   installed plugin. Strict collection works and coverage excludes only the test
   call, keeping fixture setup and teardown measured (#498).
+- Report pytest warnings after collection and execution with source locations
+  and repeat counts. Respect pytest filters and summary suppression (#499).
 
 ## [0.7.0] - 2026-12-14
 

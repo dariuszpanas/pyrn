@@ -170,6 +170,22 @@ pub struct EmptyCollectedFile {
     pub clean_unexecuted_worker: bool,
 }
 
+/// A single pytest warning location and message, with its number of occurrences.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarningRecord {
+    pub when: String,
+    pub nodeid: String,
+    pub category: String,
+    pub message: String,
+    pub filename: String,
+    pub lineno: usize,
+    pub count: usize,
+}
+
+fn no_warnings_dropped(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Events streamed from Python worker -> Rust supervisor over loopback NDJSON.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -257,6 +273,11 @@ pub enum WorkerEvent {
     },
     SessionClosed {
         unverified_audit_callback: bool,
+    },
+    Warnings {
+        warnings: Vec<WarningRecord>,
+        dropped: usize,
+        suppressed: bool,
     },
     WorkerError {
         message: String,
@@ -434,6 +455,15 @@ pub struct RunReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_threshold_error: Option<String>,
     pub collection_errors: Vec<String>,
+    /// Warnings observed during collection, test execution and session hooks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<WarningRecord>,
+    /// Individual occurrences omitted by the worker or supervisor size bounds.
+    #[serde(default, skip_serializing_if = "no_warnings_dropped")]
+    pub warnings_dropped: usize,
+    /// Pytest's --disable-warnings hides details while retaining the count.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warnings_suppressed: bool,
     pub verdict: ExecVerdict,
     pub exit_code: i32,
     pub worker_stats: Vec<WorkerStats>,

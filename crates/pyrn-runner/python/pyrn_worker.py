@@ -10692,6 +10692,17 @@ def _assertion_compare_context(item: Any) -> Any:
             util._config = saved_config
 
 
+_RecordedWarning = namedtuple(
+    "_RecordedWarning", "when nodeid category message filename lineno"
+)
+_MAX_WARNING_GROUPS = 256
+
+
+def _warning_text(value: object, limit: int) -> str:
+    text = str(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 class _WorkerPlugin:
     """Lightweight pytest plugin to track deselected items, collected modules, reports, and errors."""
 
@@ -10715,6 +10726,84 @@ class _WorkerPlugin:
         self._allowed_collect_files: set[str] | None = None
         self._allowed_collect_dirs: set[str] | None = None
         self._allowed_collect_subtrees: tuple[tuple[str, str], ...] = ()
+        # Historic config warnings can arrive before the first reset_unit().
+        # Keep them until the first unit completes, including a collection error.
+        self._pending_warnings: dict[_RecordedWarning, int] = {}
+        self._dropped_warnings = 0
+
+    def pytest_warning_recorded(self, warning_message: Any, when: str, nodeid: str) -> None:
+        """Observe warnings after pytest applied command, config and item filters."""
+        try:
+            filename = str(warning_message.filename)
+            if os.path.isabs(filename):
+                rel = _normalize_repo_rel(filename, self._root_str, self._root_lower)
+                filename = rel or filename.replace("\\", "/").split("/site-packages/")[-1]
+                if os.path.isabs(filename):
+                    filename = os.path.basename(filename)
+            record = _RecordedWarning(
+                when if when in ("config", "collect", "runtest") else "config",
+                _warning_text(nodeid or "", 1024),
+                _warning_text(warning_message.category.__name__, 128),
+                _warning_text(warning_message.message, 2048),
+                _warning_text(filename, 1024),
+                min(max(int(warning_message.lineno), 0), 2**31 - 1),
+            )
+            count = self._pending_warnings.get(record, 0)
+            if count or len(self._pending_warnings) < _MAX_WARNING_GROUPS:
+                self._pending_warnings[record] = count + 1
+                return
+        except BaseException as exc:
+            # A custom warning's presentation must not turn a pass into a failure.
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+        self._dropped_warnings += 1
+
+    def flush_warnings(self, chan: _JsonChannel, config: Any) -> None:
+        if not self._pending_warnings and not self._dropped_warnings:
+            return
+        if config.pluginmanager.hasplugin("warnings"):
+            chan.send({
+                "event": "warnings",
+                "warnings": [
+                    dict(record._asdict(), count=count)
+                    for record, count in self._pending_warnings.items()
+                ],
+                "dropped": self._dropped_warnings,
+                "suppressed": bool(getattr(config.option, "disable_warnings", False)),
+            })
+        self._pending_warnings.clear()
+        self._dropped_warnings = 0
+
+    @contextlib.contextmanager
+    def startup_warnings(self, config: Any) -> Any:
+        """pytest applies filters but writes some startup warnings directly to stderr.
+
+        Observe those while the worker owns stderr. Leave filters, custom handlers
+        and nested recording contexts (including pytest.warns) in control.
+        """
+        import warnings
+
+        original = warnings.showwarning
+        if not config.pluginmanager.hasplugin("warnings") or original is not getattr(
+            warnings, "_showwarning_orig", original
+        ):
+            yield
+            return
+
+        def show(message: Any, category: Any, filename: str, lineno: int,
+                 file: Any = None, line: str | None = None) -> None:
+            if file is not None:
+                original(message, category, filename, lineno, file, line)
+                return
+            record = warnings.WarningMessage(message, category, filename, lineno, file, line)
+            self.pytest_warning_recorded(record, "config", "")
+
+        warnings.showwarning = show
+        try:
+            yield
+        finally:
+            if warnings.showwarning is show:
+                warnings.showwarning = original
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
@@ -14846,7 +14935,15 @@ def main() -> int:
             boot_plugins: list[Any] = [worker_plugin, fixture_trace_plugin]
             if input_plugin is not None:
                 boot_plugins.append(input_plugin)
-            py_config = _prepareconfig(pytest_args, plugins=boot_plugins)
+            try:
+                py_config = _prepareconfig(pytest_args, plugins=boot_plugins)
+            except Exception as exc:
+                # Pytest can wrap an import-time warning in PluginImportFailure.
+                # Keep the cause visible even in a bounded worker stderr tail.
+                if isinstance(exc.__cause__, Warning):
+                    cause = exc.__cause__
+                    raise RuntimeError(f"{type(cause).__name__}: {cause}") from exc
+                raise
             if _restore_suppressed_markers(
                 py_config, extra_pytest_args, orig_env_addopts, configured_plugins
             ):
@@ -14857,9 +14954,10 @@ def main() -> int:
                 worker_plugin.no_cover_plugin = _NoCoverHook()
             if worker_plugin.no_cover_plugin is not None:
                 py_config.pluginmanager.register(worker_plugin.no_cover_plugin, "pyrn-no-cover")
-            py_config._do_configure()
-            session = Session.from_config(py_config)
-            py_config.hook.pytest_sessionstart(session=session)
+            with worker_plugin.startup_warnings(py_config):
+                py_config._do_configure()
+                session = Session.from_config(py_config)
+                py_config.hook.pytest_sessionstart(session=session)
             for seed_path in seed_args:
                 if Path(seed_path).exists():
                     with contextlib.suppress(Exception):
@@ -15077,6 +15175,10 @@ def main() -> int:
             hello["boot_absent_assets"] = absent_assets
     chan.send(hello)
 
+    def send_completion(payload: dict[str, Any]) -> None:
+        worker_plugin.flush_warnings(chan, py_config)
+        chan.send(payload)
+
     exit_code = 0
     recycle_reason: str | None = None
     try:
@@ -15210,7 +15312,7 @@ def main() -> int:
                         "collect_ms": 0.0,
                     }
                 )
-                chan.send(
+                send_completion(
                     {
                         "event": "unit_done",
                         "unverified_audit_callback": _UNVERIFIED_AUDIT_CALLBACK,
@@ -15293,7 +15395,7 @@ def main() -> int:
                         cov_ctrl = None
                         cov_data_file = None
                         cov_running = False
-                        chan.send(
+                        send_completion(
                             {
                                 "event": "worker_error",
                                 "message": f"coverage initialization failed: {type(exc).__name__}: {exc}",
@@ -15318,7 +15420,7 @@ def main() -> int:
                     cov_running = True
                 except Exception as exc:
                     cov_running = False
-                    chan.send(
+                    send_completion(
                         {
                             "event": "worker_error",
                             "message": f"coverage start failed: {type(exc).__name__}: {exc}",
@@ -15505,7 +15607,7 @@ def main() -> int:
                 }
                 if _has_dynamic_plugin_registered():
                     err_payload["dynamic_plugin_registered"] = True
-                chan.send(err_payload)
+                send_completion(err_payload)
                 continue
 
             # Evaluate empty-collection eligibility on raw `collected` BEFORE exclude/explicit/shard filtering.
@@ -15748,7 +15850,7 @@ def main() -> int:
                 }
                 if _has_dynamic_plugin_registered():
                     done_co_payload["dynamic_plugin_registered"] = True
-                chan.send(done_co_payload)
+                send_completion(done_co_payload)
                 continue
 
             total_items = len(items)
@@ -15979,7 +16081,7 @@ def main() -> int:
                         done_payload["collection_reflection_paths"] = owners
             if dynamic_before_completion or _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
-            chan.send(done_payload)
+            send_completion(done_payload)
     finally:
         tracer.uninstall()
         teardown_errors: list[str] = []
@@ -15994,7 +16096,9 @@ def main() -> int:
                 cov_running = True
         try:
             try:
-                session._setupstate.teardown_exact(None)
+                # This teardown normally runs inside pytest's sessionfinish wrapper.
+                with _catch_warnings_context(py_config, py_config.hook, "config"):
+                    session._setupstate.teardown_exact(None)
             except BaseException as exc:
                 if isinstance(exc, KeyboardInterrupt):
                     raise
@@ -16057,6 +16161,9 @@ def main() -> int:
                     cov_ctrl.stop()
                     cov_ctrl.save()
                 cov_running = False
+        if worker_received_unit:
+            with contextlib.suppress(OSError):
+                worker_plugin.flush_warnings(chan, py_config)
         if teardown_errors:
             exit_code = 1
             for err_msg in teardown_errors:

@@ -1236,6 +1236,84 @@ fn cli_interspersed_flags_quiet_durations_warnings_override_ini_and_live_stdout(
 }
 
 #[test]
+fn cli_pytest_warnings_group_in_terminal_and_keep_each_case_in_json() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let report = cache.path().join("report.json");
+    fs::write(
+        repo.path().join("test_api.py"),
+        concat!(
+            "import pytest, warnings\n",
+            "@pytest.mark.parametrize('case', [1, 2])\n",
+            "@pytest.mark.filterwarnings('ignore::UserWarning')\n",
+            "def test_api(case):\n",
+            "    warnings.warn('old API', DeprecationWarning)\n",
+            "    warnings.warn('ignored message', UserWarning)\n",
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pyrn"))
+            .current_dir(repo.path())
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .env_remove("PYTEST_PLUGINS")
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("PYTHONWARNINGS")
+            .args([
+                "--plain",
+                "run",
+                "-w",
+                "1",
+                "--python",
+                &python,
+                "--cache-dir",
+            ])
+            .arg(cache.path())
+            .arg("--json-out")
+            .arg(&report)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let terminal = run(&[]);
+    for text in [
+        "Pytest warnings (2)",
+        "test_api.py:5 (2 times)",
+        "DeprecationWarning: old API",
+    ] {
+        assert!(terminal.contains(text), "{terminal}");
+    }
+    assert!(!terminal.contains("ignored message"), "{terminal}");
+
+    let json: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    let detailed: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(json["warnings"], detailed["warnings"]);
+    let rows = json["warnings"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{json}");
+    for (row, case) in rows.iter().zip([1, 2]) {
+        assert_eq!(row["when"], "runtest");
+        assert_eq!(row["nodeid"], format!("test_api.py::test_api[{case}]"));
+        assert_eq!(row["filename"], "test_api.py");
+        assert_eq!(row["lineno"], 5);
+        assert_eq!(row["category"], "DeprecationWarning");
+        assert_eq!(row["message"], "old API");
+        assert_eq!(row["count"], 1);
+    }
+
+    let hidden = run(&["--", "--disable-warnings"]);
+    assert!(hidden.contains("Pytest warnings (2)"), "{hidden}");
+    assert!(!hidden.contains("old API"), "{hidden}");
+    let detailed: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(detailed["warnings_suppressed"], true);
+}
+
+#[test]
 fn cli_plan_suggests_symbol_tracing_for_shared_dynamic_asset_reads() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

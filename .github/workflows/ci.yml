@@ -231,6 +231,11 @@ jobs:
         shell: bash
         run: cargo test --workspace --locked
 
+      - name: Check pytest warning events across worker sessions
+        if: runner.os == 'Linux'
+        shell: bash
+        run: '"$PYRN_TEST_PYTHON" -B -m pytest -q -p no:cacheprovider crates/pyrn-runner/tests/test_worker_warnings.py'
+
       - name: Verify Windows signature cache behavior for bound methods and parked threads
         if: runner.os == 'Windows'
         shell: bash

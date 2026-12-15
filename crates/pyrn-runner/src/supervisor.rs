@@ -37,6 +37,7 @@ use crate::scheduler::{
     WorkUnit, compute_unfiltered_whole_files, module_fixture_sharding_enabled, plan_worker_split,
     worker_compatible_with_paths,
 };
+use crate::warnings::WarningSummary;
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
 use pyrn_core::graph::DependencyGraph;
@@ -579,12 +580,16 @@ impl LiveWorker {
 
     /// Like [`Self::graceful_shutdown_collect_errors`], handing off ephemeral sandbox directory
     /// deletion to a non-blocking background thread once the child process has exited.
-    async fn graceful_shutdown_with_audit(self) -> (Vec<String>, bool) {
+    async fn graceful_shutdown_with_audit(self) -> (Vec<String>, bool, WarningSummary) {
         self.graceful_shutdown_inner(true).await
     }
 
-    async fn graceful_shutdown_inner(mut self, async_sandbox_cleanup: bool) -> (Vec<String>, bool) {
+    async fn graceful_shutdown_inner(
+        mut self,
+        async_sandbox_cleanup: bool,
+    ) -> (Vec<String>, bool, WarningSummary) {
         let mut errors = Vec::new();
+        let mut summary = WarningSummary::default();
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut session_closed = false;
 
@@ -594,6 +599,13 @@ impl LiveWorker {
                     break;
                 }
                 match tokio::time::timeout(remaining, self.read_event()).await {
+                    Ok(Ok(Some(WorkerEvent::Warnings {
+                        warnings,
+                        dropped,
+                        suppressed,
+                    }))) => {
+                        summary.record(warnings, dropped, suppressed);
+                    }
                     Ok(Ok(Some(WorkerEvent::WorkerError { message }))) => {
                         errors.push(message);
                     }
@@ -654,6 +666,7 @@ impl LiveWorker {
         (
             errors,
             !session_closed || self.unverified_audit_callback != Some(false),
+            summary,
         )
     }
 
@@ -2365,15 +2378,24 @@ pub(crate) async fn finalize_worker_sessions(
         ));
     }
     let mut teardown_errors = Vec::new();
+    let mut warnings = WarningSummary::take(report);
     for (wid, raw_wid, lane, h) in shut_handles {
-        let (errs, audit_opaque) = h
-            .await
-            .unwrap_or_else(|err| (vec![format!("session shutdown task failed: {err}")], true));
+        let (errs, audit_opaque, shutdown_warnings) = h.await.unwrap_or_else(|err| {
+            (
+                vec![format!("session shutdown task failed: {err}")],
+                true,
+                WarningSummary::default(),
+            )
+        });
+        warnings.merge(shutdown_warnings);
         report.unverified_audit_callback |= cfg.trace && audit_opaque;
         for (idx, msg) in errs.into_iter().enumerate() {
             teardown_errors.push((wid.clone(), raw_wid.clone(), lane, idx, msg));
         }
     }
+    report.warnings = warnings.records;
+    report.warnings_dropped = warnings.dropped;
+    report.warnings_suppressed = warnings.suppressed;
     if !teardown_errors.is_empty() {
         teardown_errors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
         for (wid, raw_wid, lane, idx, msg) in teardown_errors {
@@ -2440,6 +2462,7 @@ struct PoolExecState {
     shared_collected: Arc<Mutex<Vec<String>>>,
     shared_traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     shared_collect_errors: Arc<Mutex<Vec<String>>>,
+    shared_warnings: Arc<Mutex<WarningSummary>>,
     shared_empty_files: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     shared_zero_test_files: Arc<Mutex<BTreeSet<String>>>,
     shared_dynamic_plugin: Arc<AtomicBool>,
@@ -2544,6 +2567,7 @@ impl PoolExecState {
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
             shared_collect_errors: Arc::new(Mutex::new(Vec::new())),
+            shared_warnings: Arc::new(Mutex::new(WarningSummary::default())),
             shared_empty_files: Arc::new(Mutex::new(Vec::new())),
             shared_zero_test_files: Arc::new(Mutex::new(BTreeSet::new())),
             shared_dynamic_plugin: Arc::new(AtomicBool::new(false)),
@@ -2588,6 +2612,7 @@ impl PoolExecState {
         let collected_store = Arc::clone(&self.shared_collected);
         let trace_store = Arc::clone(&self.shared_traces);
         let col_errs = Arc::clone(&self.shared_collect_errors);
+        let warning_store = Arc::clone(&self.shared_warnings);
         let empty_files_store = Arc::clone(&self.shared_empty_files);
         let zero_test_files_store = Arc::clone(&self.shared_zero_test_files);
         let dyn_plugin_flag = Arc::clone(&self.shared_dynamic_plugin);
@@ -2633,6 +2658,7 @@ impl PoolExecState {
                 collected_store,
                 trace_store,
                 col_errs,
+                warning_store,
                 empty_files_store,
                 zero_test_files_store,
                 dyn_plugin_flag,
@@ -2948,8 +2974,9 @@ impl PoolExecState {
                                 };
                                 let prev_restarts = old_w.restarts;
                                 let next_gen = old_w.generation.saturating_add(1);
-                                let (shut_errs, audit_opaque) =
+                                let (shut_errs, audit_opaque, warnings) =
                                     old_w.graceful_shutdown_with_audit().await;
+                                self.shared_warnings.lock().await.merge(warnings);
                                 if cfg.trace && audit_opaque {
                                     self.shared_audit_callback.store(true, Ordering::Release);
                                 }
@@ -3089,6 +3116,7 @@ impl PoolExecState {
                             {
                                 self.shared_audit_callback.store(true, Ordering::Release);
                             }
+                            self.shared_warnings.lock().await.merge(rerun.warnings);
                             if rerun.dynamic_plugin_registered {
                                 self.shared_dynamic_plugin.store(true, Ordering::Release);
                                 w.tainted_dynamic_plugin = true;
@@ -3351,6 +3379,7 @@ impl PoolExecState {
             diag
         };
 
+        let warnings = std::mem::take(&mut *self.shared_warnings.lock().await);
         let report = RunReport {
             mode: mode.to_owned(),
             role: cfg.role,
@@ -3390,6 +3419,9 @@ impl PoolExecState {
             coverage_reports: Vec::new(),
             coverage_threshold_error: None,
             collection_errors: collect_errors,
+            warnings: warnings.records,
+            warnings_dropped: warnings.dropped,
+            warnings_suppressed: warnings.suppressed,
             verdict,
             exit_code,
             worker_stats,
@@ -4089,6 +4121,7 @@ async fn run_worker_loop(
     collected_store: Arc<Mutex<Vec<String>>>,
     traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     collect_errors: Arc<Mutex<Vec<String>>>,
+    warning_store: Arc<Mutex<WarningSummary>>,
     empty_files_store: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     zero_test_files_store: Arc<Mutex<BTreeSet<String>>>,
     dynamic_plugin_flag: Arc<AtomicBool>,
@@ -4228,6 +4261,7 @@ async fn run_worker_loop(
                     &queue,
                     &results,
                     &collect_errors,
+                    &warning_store,
                     &failure_count,
                     maxfail,
                     &maxfail_notify,
@@ -4393,6 +4427,16 @@ async fn run_worker_loop(
             }
             match read_res {
                 Ok(Ok(Some(ev))) => match ev {
+                    WorkerEvent::Warnings {
+                        warnings,
+                        dropped,
+                        suppressed,
+                    } => {
+                        warning_store
+                            .lock()
+                            .await
+                            .record(warnings, dropped, suppressed);
+                    }
                     WorkerEvent::UnitCollected {
                         unit_id,
                         nodeids,
@@ -4941,6 +4985,7 @@ async fn run_worker_loop(
                                 &queue,
                                 &results,
                                 &collect_errors,
+                                &warning_store,
                                 &failure_count,
                                 maxfail,
                                 &maxfail_notify,
@@ -4993,6 +5038,7 @@ async fn run_worker_loop(
                         {
                             audit_callback_flag.store(true, Ordering::Release);
                         }
+                        warning_store.lock().await.merge(rerun.warnings);
                         if rerun.dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
                             worker.tainted_dynamic_plugin = true;
@@ -5156,6 +5202,7 @@ async fn recycle_slot_worker(
     queue: &Arc<Mutex<AffinityWorkQueue>>,
     results: &Arc<Mutex<Vec<TestRecord>>>,
     collect_errors: &Arc<Mutex<Vec<String>>>,
+    warning_store: &Mutex<WarningSummary>,
     failure_count: &Arc<AtomicUsize>,
     maxfail: Option<usize>,
     maxfail_notify: &Arc<Notify>,
@@ -5174,7 +5221,8 @@ async fn recycle_slot_worker(
     };
     let prev_restarts = worker.restarts;
     let next_gen = worker.generation.saturating_add(1);
-    let (shut_errs, audit_opaque) = worker.graceful_shutdown_with_audit().await;
+    let (shut_errs, audit_opaque, warnings) = worker.graceful_shutdown_with_audit().await;
+    warning_store.lock().await.merge(warnings);
     if trace && audit_opaque {
         audit_callback_flag.store(true, Ordering::Release);
     }
@@ -5289,6 +5337,7 @@ async fn try_respawn(
 
 struct FlakeRerunResult {
     outcomes: Vec<(String, TestOutcome)>,
+    warnings: WarningSummary,
     traces: Vec<DynamicTestTrace>,
     worker_errors: Vec<String>,
     worker_faulted: bool,
@@ -5317,6 +5366,7 @@ async fn run_single_unit_for_flake(
 ) -> FlakeRerunResult {
     let mut res = FlakeRerunResult {
         outcomes: Vec::new(),
+        warnings: WarningSummary::default(),
         traces: Vec::new(),
         worker_errors: Vec::new(),
         worker_faulted: false,
@@ -5361,6 +5411,13 @@ async fn run_single_unit_for_flake(
     loop {
         match tokio::time::timeout(deadline, worker.read_event()).await {
             Ok(Ok(Some(ev))) => match ev {
+                WorkerEvent::Warnings {
+                    warnings,
+                    dropped,
+                    suppressed,
+                } => {
+                    res.warnings.record(warnings, dropped, suppressed);
+                }
                 WorkerEvent::UnitCollected {
                     dynamic_plugin_registered,
                     ..
@@ -5677,6 +5734,9 @@ pub fn empty_report(
         coverage_reports: Vec::new(),
         coverage_threshold_error: None,
         collection_errors: Vec::new(),
+        warnings: Vec::new(),
+        warnings_dropped: 0,
+        warnings_suppressed: false,
         verdict: ExecVerdict::Pass,
         exit_code: 0,
         worker_stats: Vec::new(),

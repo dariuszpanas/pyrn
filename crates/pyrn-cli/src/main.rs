@@ -1534,6 +1534,17 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             if !outcome.report.bottlenecks.is_empty() {
                 obj.insert("bottlenecks".to_owned(), json!(outcome.report.bottlenecks));
             }
+            if !outcome.report.warnings.is_empty() || outcome.report.warnings_dropped > 0 {
+                obj.insert("warnings".to_owned(), json!(outcome.report.warnings));
+                obj.insert(
+                    "warnings_dropped".to_owned(),
+                    json!(outcome.report.warnings_dropped),
+                );
+                obj.insert(
+                    "warnings_suppressed".to_owned(),
+                    json!(outcome.report.warnings_suppressed),
+                );
+            }
         }
         println!("{}", serde_json::to_string_pretty(&envelope)?);
     } else if !args.ndjson {
