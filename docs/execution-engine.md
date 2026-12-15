@@ -37,6 +37,16 @@ whose lifetime reaches the worker session. Pytest 9.2 binds the root conftest to
 additional tests that share a package fixture's setup and teardown. This also applies
 when a package's `conftest.py` imports code that might register fixtures dynamically.
 
+!!! note "Unreleased"
+    [Worker grouping](changelog.md#unreleased) recognizes a class-only module that
+    imports a single ordinary base from another local module. It also recognizes a
+    SQLAlchemy module that declares a `DeclarativeBase` and models using
+    `Mapped[int]` or other basic scalar types with `mapped_column()` and literal
+    boolean options. Independent files can run on separate workers in these cases.
+    A package fixture, an ambiguous import, a custom metaclass or an
+    `__init_subclass__` hook can still keep the package together. The import
+    remains a collection dependency when planning changes to the model.
+
 !!! note "Grouping files by shared imports in 0.6.0"
     The simple application patterns below and the [external import setting](configuration.md#external-imports-in-package-conftests)
     apply to worker grouping. For a broad `pyrn plan` selection, investigate

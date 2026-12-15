@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use walkdir::WalkDir;
 
+mod class_startup;
 mod scalar_bindings;
 
 /// Discovered Python test file with static affinity and weight heuristics.
@@ -13830,7 +13831,7 @@ struct ApplicationRegistration {
 
 /// A named import resolves the leaf directly, but Python executes its package initializers
 /// first. Only accept inert parents so they cannot replace a constructor or register plugins.
-fn inert_application_parents(root: &Path, file: &Path, ctx: &mut FixtureScanCtx<'_>) -> bool {
+fn inert_package_initializers(root: &Path, file: &Path, ctx: &mut FixtureScanCtx<'_>) -> bool {
     let Ok(relative) = file.strip_prefix(root) else {
         return false;
     };
@@ -16065,10 +16066,14 @@ fn scan_module_level_fixture_bindings(
     };
     let application = if depth > 0 && track_local_helpers && track_conftest_reg {
         application_registration(content, shadowed)
-            .filter(|_| inert_application_parents(root_canon, file_path, ctx))
+            .filter(|_| inert_package_initializers(root_canon, file_path, ctx))
     } else {
         None
     };
+    let verified_classes = track_local_helpers
+        && track_conftest_reg
+        && (depth > 0 || ctx.direct_package(depth).is_some())
+        && class_startup::verified(root_canon, file_path, content, pythonpath, ctx);
     let strict_exec_flags_saturated = |s: &ConftestFixtureSummary| {
         s.dynamic_module_scope
             && s.has_unresolved_wildcard_or_plugin
@@ -16860,7 +16865,9 @@ fn scan_module_level_fixture_bindings(
             let cls_fstr = split_executable_code_with_fstrings(code);
             let cls_scan = cls_fstr.as_ref().map_or(code, |s| s[0].as_str());
             let eff_future_ann = future_annotations && cls_fstr.is_none();
-            if strict_conftest_mode && !strict_exec_flags_saturated(summary) {
+            // Only class construction was verified. Keep scanning imports, bindings and
+            // deferred method bodies, including effects reachable from startup hooks.
+            if strict_conftest_mode && !verified_classes && !strict_exec_flags_saturated(summary) {
                 let mut cls_risk = active_decorators.iter().any(|d| {
                     contains_conftest_attr_access(d)
                         || expr_uses_ident_set(d, &module_level_mutator_aliases)

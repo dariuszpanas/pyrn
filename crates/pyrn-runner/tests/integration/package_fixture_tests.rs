@@ -5983,6 +5983,288 @@ fn pep701_whitespace_and_pep695_non_autouse_package_fixture_requests_detected() 
     }
 }
 
+const ORDINARY_MODEL: &str = "from parent import Base\nclass Item(Base): pass\n";
+const DECLARATIVE_MODELS: &str = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+class Base(DeclarativeBase): pass
+class Item(Base):
+    __tablename__ = "items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+"#;
+
+#[test]
+fn class_startup_distinguishes_declarations_from_possible_registration() {
+    use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
+
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    for package in ["domain", "tests", "tests/pkg"] {
+        write_repo_file(root, &format!("{package}/__init__.py"), "");
+    }
+    for name in ["one", "two"] {
+        write_repo_file(
+            root,
+            &format!("tests/pkg/test_{name}.py"),
+            "def test_ok(): pass\n",
+        );
+    }
+    let check = |parent: &str, models: &str, conftest: &str, expected: &[&str]| {
+        write_repo_file(root, "parent.py", parent);
+        write_repo_file(root, "domain/models.py", models);
+        write_repo_file(root, "tests/pkg/conftest.py", conftest);
+        for disable_shared_discovery_cache in [false, true] {
+            let files = discover_test_files_with_cache_report(
+                root,
+                &[],
+                None,
+                &pyrn_core::PyrnConfig::default(),
+                &DiscoveryOptions::default(),
+                &ExplicitDiscoveryEnv {
+                    disable_shared_discovery_cache,
+                    disable_plugin_autoload: true,
+                    disable_plugin_cache: true,
+                    ..ExplicitDiscoveryEnv::default()
+                },
+            )
+            .unwrap()
+            .files;
+            assert_eq!(files.len(), 2);
+            for file in files {
+                assert_eq!(
+                    file.package_fixture_roots, expected,
+                    "{parent}\n{models}\n{conftest}"
+                );
+            }
+        }
+    };
+    const BASE: &str = "class Base: pass\n";
+    const ITEM: &str = "from domain.models import Item\n";
+    const SCHEMA: &str = "from domain.models import Base\n";
+    let both = &["tests", "tests/pkg"];
+    check(BASE, ORDINARY_MODEL, ITEM, &[]);
+    check(BASE, "", ORDINARY_MODEL, &[]);
+    check(
+        "class Base:\n    def __init__(self, value): self.value = value\n",
+        "from parent import Base as Parent\nclass Item(Parent):\n    tag = 'item'\n",
+        ITEM,
+        &[],
+    );
+    check("", DECLARATIVE_MODELS, SCHEMA, &[]);
+    check(
+        "",
+        &format!(
+            "from __future__ import annotations\n{DECLARATIVE_MODELS}    label: Mapped[str] = mapped_column(nullable=False)\n"
+        ),
+        "import domain.models\n",
+        &[],
+    );
+    for parent in [
+        "class Base:\n    def __init_subclass__(cls):\n        import tests.pkg.conftest as cf\n        cf.resource = object()\n",
+        "class Base(metaclass=Meta): pass\n",
+        "@decorate\nclass Base: pass\n",
+        "class Base: pass\nBase = replacement\n",
+        "class Base:\n    def method(self, arg=install()): pass\n",
+        "from domain.models import Item\nclass Base: pass\n",
+        "class Other: pass\n",
+    ] {
+        check(parent, ORDINARY_MODEL, ITEM, both);
+    }
+    for module in [
+        ORDINARY_MODEL.replace("pass", "install()"),
+        ORDINARY_MODEL.replace("class Item", "@register\nclass Item"),
+        ORDINARY_MODEL.replace("Item(Base)", "Item(Base, metaclass=Meta)"),
+        ORDINARY_MODEL.replace("class Item", "Base = replacement\nclass Item"),
+        DECLARATIVE_MODELS.replace("primary_key=True", "default=install()"),
+        DECLARATIVE_MODELS.replace("primary_key=True", "**settings"),
+        DECLARATIVE_MODELS.replace("Mapped[int]", "Mapped[custom()]"),
+        DECLARATIVE_MODELS.replace("class Item", "mapped_column = replacement\nclass Item"),
+        DECLARATIVE_MODELS.replace("class Item", "int = replacement\nclass Item"),
+        format!("{DECLARATIVE_MODELS}pluginmanager.register(extra)\n"),
+    ] {
+        check(BASE, &module, ITEM, both);
+    }
+    let real_fixture =
+        "import pytest\n@pytest.fixture(scope='package', autouse=True)\ndef shared(): yield\n";
+    check(
+        "",
+        DECLARATIVE_MODELS,
+        &format!("{SCHEMA}{real_fixture}"),
+        &["tests/pkg"],
+    );
+    check(
+        BASE,
+        ORDINARY_MODEL,
+        &format!("{ITEM}pytest_plugins = ['unknown']\n"),
+        both,
+    );
+
+    write_repo_file(
+        root,
+        "domain/__init__.py",
+        "from extra import install\ninstall()\n",
+    );
+    check(BASE, ORDINARY_MODEL, ITEM, both);
+    check("", DECLARATIVE_MODELS, SCHEMA, both);
+    write_repo_file(root, "domain/__init__.py", "");
+    write_repo_file(root, "domain/parent.py", BASE);
+    check(BASE, ORDINARY_MODEL, ITEM, both);
+    check(
+        BASE,
+        &ORDINARY_MODEL.replace("from parent", "from .parent"),
+        ITEM,
+        &[],
+    );
+    write_repo_file(root, "sqlalchemy/__init__.py", "");
+    check("", DECLARATIVE_MODELS, SCHEMA, both);
+}
+
+#[tokio::test]
+async fn class_startup_keeps_impact_and_execution_on_the_changed_consumer() {
+    use pyrn_runner::{ConfidenceTier, UnifiedRunOptions, execute_unified_run};
+
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let events = cache.path().join("lifecycle.log");
+    write_repo_file(root, "tests/__init__.py", "");
+    write_repo_file(root, "tests/conftest.py", "from models import Item\n");
+    write_repo_file(root, "parent.py", "class Base: pass\n");
+    write_repo_file(root, "models.py", ORDINARY_MODEL);
+    write_repo_file(root, "utility.py", "def ok(): return True\n");
+    write_repo_file(
+        root,
+        "tests/test_one.py",
+        "import utility\ndef test_one(): assert utility.ok()\n",
+    );
+    write_repo_file(root, "tests/test_two.py", "def test_two(): pass\n");
+    for args in [["init", "-q"], ["add", "."]] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: root.to_owned(),
+            python_exe: python,
+            workers: Some(2),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(cache.path().to_owned()),
+            env_overrides: BTreeMap::from([(
+                "LIFECYCLE_LOG".to_owned(),
+                events.to_string_lossy().into_owned(),
+            )]),
+            ..RunConfig::default()
+        },
+        tia: true,
+        cache: true,
+        changed_files: vec!["utility.py".to_owned()],
+        ..UnifiedRunOptions::default()
+    };
+    let result = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(result.impact.as_ref().unwrap().impacted_test_files, 1);
+    assert_eq!(
+        result.report.verdict,
+        ExecVerdict::Pass,
+        "{:?}",
+        result.report
+    );
+    assert_eq!(result.report.passed, 1, "{:?}", result.report);
+    assert_eq!(
+        result.report.results[0].nodeid,
+        "tests/test_one.py::test_one"
+    );
+    let replay = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(replay.report.tests_cached, 1, "{:?}", replay.report);
+    assert_eq!(replay.report.results.len(), 1);
+
+    // A base that installs a package fixture during class construction must
+    // restore sibling expansion, even after an earlier independent cache hit.
+    write_repo_file(
+        root,
+        "parent.py",
+        r#"class Base:
+    def __init_subclass__(cls):
+        import os
+        import sys
+        import pytest
+        from pathlib import Path
+
+        @pytest.fixture(scope="package", autouse=True)
+        def shared():
+            with Path(os.environ["LIFECYCLE_LOG"]).open("a") as log:
+                log.write("setup\n")
+                yield
+                log.write("teardown\n")
+
+        sys.modules["tests.conftest"].shared = shared
+"#,
+    );
+    let grouped = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(grouped.report.passed, 2, "{:?}", grouped.report);
+    assert_eq!(grouped.report.tests_cached, 0);
+    assert_eq!(read_events(&events), ["setup", "teardown"]);
+}
+
+#[tokio::test]
+async fn class_startup_declarative_session_schema_is_independent_per_worker() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-B", "-c", "from sqlalchemy.orm import DeclarativeBase"])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return;
+    }
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write_repo_file(root, "tests/__init__.py", "");
+    write_repo_file(root, "models.py", DECLARATIVE_MODELS);
+    write_repo_file(
+        root,
+        "tests/conftest.py",
+        r#"import pytest
+from models import Base
+
+@pytest.fixture(scope="session")
+def schema():
+    from sqlalchemy import create_engine, inspect
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    yield inspect(engine).has_table("items")
+    engine.dispose()
+"#,
+    );
+    for i in 0..6 {
+        write_repo_file(
+            root,
+            &format!("tests/test_schema_{i}.py"),
+            "import time\ndef test_schema(schema):\n    assert schema\n    time.sleep(0.05)\n",
+        );
+    }
+    let report = execute_cold_run(&RunConfig {
+        project_root: root.to_owned(),
+        python_exe: python,
+        workers: Some(2),
+        ..RunConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.passed, 6, "{report:?}");
+    let workers: BTreeSet<_> = report.results.iter().map(|r| &r.worker_id).collect();
+    assert_eq!(workers.len(), 2, "{report:?}");
+}
+
 #[test]
 fn application_registration_preserves_independent_package_tests_only_for_plain_apps() {
     use pyrn_runner::discovery::{ExplicitDiscoveryEnv, discover_test_files_with_cache_report};
