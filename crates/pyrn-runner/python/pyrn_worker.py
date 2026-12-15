@@ -759,7 +759,8 @@ class _ChildLaunch:
         helper = run.f_back
         if (frame.f_code is not _CHILD_EXEC or frame.f_back.f_code is not _CHILD_INIT
                 or run.f_code is not _CHILD_RUN or helper.f_globals.get("__name__") != "pyrn.child"
-                or helper.f_code.co_name != "run_script" or args[2] is not None or args[3] is not None):
+                or helper.f_code.co_name != "run_script" or args[3] is not None
+                or args[2] != ("." if os.name == "posix" else None)):
             raise ValueError()
         argv = run.f_locals["popenargs"][0]
         if (type(argv) is not list or not 10 <= len(argv) <= 26 or not all(type(a) is str for a in argv)

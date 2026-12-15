@@ -206,6 +206,9 @@ def run_script(path: str, *args: str, check: bool = True) -> subprocess.Complete
     nonce = os.urandom(12).hex()
     proc = subprocess.run(
         [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", _BOOTSTRAP, nonce, path, *args],
+        # Keep CPython on the same fork/exec path whether or not this libc
+        # supports POSIX_SPAWN_CLOSEFROM. posix_spawn may iterate os.environ.
+        cwd="." if os.name == "posix" else None,
         input=b"", capture_output=True,
     )
     stderr, marker, _ = proc.stderr.rpartition(b"\x1epyrn:" + nonce.encode("ascii") + b":")
