@@ -455,7 +455,10 @@ tests outside declared members, and tests with evidence of cross-member imports,
 manifest reads or unresolved file access. A selected file reports
 `workspace:uv.lock` or `workspace:pyproject.toml`.
 
-Shared dependencies, root project dependencies, default or unassigned groups,
+Installing a member by its bare name from a default development group does
+not make the member's private dependency tree global when the manifest and
+lock both confirm the [workspace source](configuration.md#isolated-uv-workspaces).
+Shared dependencies, root project dependencies, changes to default or unassigned groups,
 pytest and plugin packages, and changes to build, source or test settings retain
 global invalidation. Marker-bearing requirements and their reachable packages
 are shared across environments. PyRN never drops a branch based on the host OS.

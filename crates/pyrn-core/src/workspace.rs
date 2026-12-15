@@ -517,6 +517,58 @@ fn take_groups(
     Some(records)
 }
 
+/// A root default group can install the workspace for development without
+/// making every member's dependency tree shared. Require matching workspace,
+/// manifest and lock evidence. The group itself stays in the shared partition.
+fn installs_member(
+    name: &str,
+    package: &Value,
+    policy: &WorkspaceConfig,
+    sources: &Records,
+    locked: &[Value],
+) -> bool {
+    let Some(path) = local_path(package) else {
+        return false;
+    };
+    if !policy.members.contains_key(path)
+        || !sources
+            .get(name)
+            .and_then(Value::as_table)
+            .is_some_and(|source| {
+                source.len() == 1 && source.get("workspace").and_then(Value::as_bool) == Some(true)
+            })
+    {
+        return false;
+    }
+    // A virtual root has just the manifest row. A root package also has a
+    // resolved dev-dependencies row containing only the member's name.
+    for (i, values) in locked.iter().enumerate() {
+        let Some(entries) = values.as_array() else {
+            return false;
+        };
+        let mut matching = entries
+            .iter()
+            .filter(|dep| package_name(dep).as_deref() == Some(name));
+        let Some(entry) = matching.next().and_then(Value::as_table) else {
+            return false;
+        };
+        if matching.next().is_some() {
+            return false;
+        }
+        if i + 1 == locked.len() {
+            let Some(source) = package.get("source").and_then(Value::as_table) else {
+                return false;
+            };
+            if entry.len() != 2 || !source.iter().all(|(k, v)| entry.get(k) == Some(v)) {
+                return false;
+            }
+        } else if entry.len() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
 fn resolve_groups(
     policy: &WorkspaceConfig,
     uv: &Table,
@@ -527,8 +579,10 @@ fn resolve_groups(
     let mut groups = Ownership::default();
     let mut requirements = BTreeMap::new();
     let mut shared = BTreeSet::new();
+    let mut direct_installs = BTreeMap::new();
     for (group, row) in records {
         let mut deps = BTreeSet::new();
+        let mut bare = BTreeSet::new();
         let mut includes = BTreeSet::new();
         for requirement in row.as_array()?.first()?.as_array()? {
             if let Some(text) = requirement.as_str() {
@@ -536,7 +590,14 @@ fn resolve_groups(
                     .trim()
                     .split([' ', '\t', '=', '<', '>', '!', '~', '[', ';', '('])
                     .next()?;
-                deps.insert(normalized(name)?);
+                let package = normalized(name)?;
+                if deps.insert(package.clone()) && text.trim() == name {
+                    bare.insert(package);
+                } else {
+                    // A version, extra, marker or second requirement is more
+                    // than simply installing the declared member.
+                    bare.remove(&package);
+                }
                 if text.contains(';') {
                     shared.insert(group.clone());
                 }
@@ -552,6 +613,7 @@ fn resolve_groups(
             shared.insert(group.clone());
         }
         requirements.insert(group.clone(), deps);
+        direct_installs.insert(group.clone(), bare);
         groups.edges.insert(group.clone(), includes);
     }
     expand_groups(&groups, &mut requirements)?;
@@ -560,29 +622,51 @@ fn resolve_groups(
             groups.assign(&normalized(name)?, member)?;
         }
     }
+    let mut defaults = BTreeSet::new();
     match uv.get("default-groups") {
         None if records.contains_key("dev") => {
-            shared.insert("dev".to_owned());
+            defaults.insert("dev".to_owned());
         }
         None => {}
-        Some(v) if v.as_str() == Some("all") => shared.extend(records.keys().cloned()),
+        Some(v) if v.as_str() == Some("all") => defaults.extend(records.keys().cloned()),
         Some(v) => {
             for group in v.as_array()? {
-                shared.insert(normalized(group.as_str()?)?);
+                defaults.insert(normalized(group.as_str()?)?);
             }
         }
     }
-    for group in shared {
-        groups.assign(&group, GLOBAL)?;
+    // Keep explicit private group assignments, ambiguous marker groups and
+    // groups included by another consumer under the ordinary ownership rules.
+    direct_installs.retain(|group, names| {
+        !names.is_empty()
+            && defaults.contains(group)
+            && !shared.contains(group)
+            && !groups.owners.contains_key(group)
+            && !groups.edges.values().any(|deps| deps.contains(group))
+    });
+    let sources = match uv.get("sources") {
+        Some(v) if !direct_installs.is_empty() => canonical_groups(v.as_table()?.clone())?,
+        _ => Records::new(),
+    };
+    for group in shared.union(&defaults) {
+        groups.assign(group, GLOBAL)?;
     }
     groups.finish()?;
     for (group, names) in &requirements {
-        for locked in records.get(group)?.as_array()?.iter().skip(1) {
+        let locked_rows = records.get(group)?.as_array()?.get(1..)?;
+        for locked in locked_rows {
             if &locked_dependencies(locked, packages)? != names {
                 return None;
             }
         }
         for name in names {
+            if direct_installs
+                .get(group)
+                .is_some_and(|bare| bare.contains(name))
+                && installs_member(name, packages.get(name)?, policy, &sources, locked_rows)
+            {
+                continue;
+            }
             package_owners.assign(name, groups.owners.get(group)?)?;
         }
     }

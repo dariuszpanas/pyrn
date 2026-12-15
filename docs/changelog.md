@@ -24,6 +24,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   and repeat counts. Respect pytest filters and summary suppression (#499).
 - Allow unrelated regular edits and additions alongside the deletion of a
   Python module and all its consumers when both trees support the decision (#503).
+- Preserve private dependency selection and cache keys when a uv workspace
+  installs its members from the root development group (#502).
 
 ## [0.7.0] - 2026-12-14
 

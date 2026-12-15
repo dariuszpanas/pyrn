@@ -138,6 +138,144 @@ fn global(base: &InMemoryTree, next: &InMemoryTree) {
     }
 }
 
+fn installed_members(root_project: bool) -> InMemoryTree {
+    let mut base = fixture();
+    replace(
+        &mut base,
+        "pyproject.toml",
+        "[dependency-groups]",
+        r#"[tool.uv.sources]
+a = {workspace = true}
+b = {workspace = true}
+[dependency-groups]
+dev = ["a", "b", "quality-tool"]"#,
+    );
+    replace(
+        &mut base,
+        "packages/a/pyproject.toml",
+        "version='1'",
+        "version='1'\ndependencies=['click']",
+    );
+    replace(
+        &mut base,
+        "uv.lock",
+        "source = {virtual = \"packages/a\"}",
+        r#"source = {editable = "packages/a"}
+dependencies = [{name = "click"}]
+[[package]]
+name = "quality-tool"
+version = "3"
+source = {registry = "https://pypi.org/simple"}"#,
+    );
+    replace(
+        &mut base,
+        "uv.lock",
+        "[manifest.dependency-groups]",
+        r#"[manifest.dependency-groups]
+dev = [{name="a", editable="packages/a"}, {name="b", virtual="packages/b"}, {name="quality-tool"}]"#,
+    );
+    if root_project {
+        replace(
+            &mut base,
+            "pyproject.toml",
+            "[tool.uv.workspace]",
+            "[project]\nname='root'\nversion='1'\n[tool.uv.workspace]",
+        );
+        replace(
+            &mut base,
+            "uv.lock",
+            "members = [\"a\", \"b\"]\n[manifest.dependency-groups]",
+            r#"members = ["a", "b", "root"]
+[[package]]
+name = "root"
+version = "1"
+source = {virtual = "."}
+[package.dev-dependencies]
+dev = [{name="a"}, {name="b"}, {name="quality-tool"}]
+cli = [{name="click"}]
+tools = [{name="click"}]
+[package.metadata.requires-dev]"#,
+        );
+    }
+    base
+}
+
+#[test]
+fn default_dev_installs_do_not_make_member_dependencies_global() {
+    for root_project in [false, true] {
+        let base = installed_members(root_project);
+        let mut next = base.clone();
+        replace(&mut next, "uv.lock", "0.4", "0.5");
+        isolated(&base, &next);
+        isolated(&next, &base);
+        let mut next = base.clone();
+        replace(&mut next, "pyproject.toml", ">=8", ">=8.1");
+        replace(&mut next, "uv.lock", ">=8", ">=8.1");
+        isolated(&base, &next);
+        let mut tool = base.clone();
+        replace(&mut tool, "uv.lock", "version = \"3\"", "version = \"4\"");
+        global(&base, &tool);
+    }
+}
+
+#[test]
+fn default_dev_install_requires_unambiguous_member_ownership() {
+    for (file, from, to) in [
+        ("pyproject.toml", "a = {workspace = true}", ""),
+        (
+            "pyproject.toml",
+            "a = {workspace = true}",
+            "a = {path = 'packages/a'}",
+        ),
+        ("pyproject.toml", "dev = [\"a\"", "dev = [\"a[extra]\""),
+        ("pyproject.toml", "dev = [\"a\"", "dev = [\"a>=1\""),
+        ("pyproject.toml", "dev = [\"a\"", "dev = [\"a\", \"a\""),
+        (
+            "pyproject.toml",
+            "dev = [\"a\"",
+            "dev = [\"a\", \"a; python_version > '3.12'\"",
+        ),
+        (
+            "uv.lock",
+            "editable=\"packages/a\"",
+            "editable=\"packages/b\"",
+        ),
+        (
+            "uv.lock",
+            "editable=\"packages/a\"",
+            "virtual=\"packages/a\"",
+        ),
+        ("uv.lock", "editable=\"packages/a\"", "unknown=true"),
+        (
+            "uv.lock",
+            "source = {virtual = \"packages/b\"}",
+            "source = {virtual = \"packages/b\"}\ndependencies = [{name='colorama'}]",
+        ),
+        (
+            "uv.lock",
+            "source = {virtual = \".\"}",
+            "source = {virtual = \".\"}\ndependencies = [{name='a'}]",
+        ),
+        ("uv.lock", "colorama", "pytest-extra"),
+        (
+            ".pyrn.toml",
+            "isolated = true",
+            "isolated = true\nshared_packages=['a']",
+        ),
+        (
+            ".pyrn.toml",
+            "\"packages/b\" = []",
+            "\"packages/b\" = ['dev']",
+        ),
+    ] {
+        let mut base = installed_members(true);
+        replace(&mut base, file, from, to);
+        let mut next = base.clone();
+        replace(&mut next, "uv.lock", "0.4", "0.5");
+        global(&base, &next);
+    }
+}
+
 #[test]
 fn private_transitive_package_and_nested_groups_use_the_same_partition() {
     let base = fixture();

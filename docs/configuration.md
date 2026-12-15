@@ -105,6 +105,23 @@ The API still owns its locked runtime dependencies. Both members depend on the s
 test hooks. Use `[tool.pyrn.workspace]` and `[tool.pyrn.workspace.members]` when
 placing the same settings in the root `pyproject.toml`.
 
+The root's default development group can also install workspace members.
+Declare each member by its bare distribution name and match it to the workspace
+source in the manifest and lock. For example, in the root `pyproject.toml` use
+
+```toml
+[dependency-groups]
+dev = ["pytest", "company-cli", "company-api"]
+
+[tool.uv.sources]
+company-cli = { workspace = true }
+company-api = { workspace = true }
+```
+
+This keeps pytest shared while allowing a private dependency of `company-cli`
+to change independently. The root group itself stays shared. An extra, marker,
+version constraint or uncertain lock entry keeps the broader selection.
+
 Only enable this when tests and fixtures cannot rely on another member's private
 packages, including through optional imports, environment inspection or startup
 hooks. Declare all globally visible packages in `shared_packages`, including any

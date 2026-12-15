@@ -11,9 +11,20 @@ fn dependencies(root: &Path, version: &str) {
     fs::write(
         root.join("pyproject.toml"),
         format!(
-            "[tool.pytest.ini_options]\nmarkers=['slow: slow tests']\n[tool.uv.workspace]\nmembers = ['packages/*']\n[dependency-groups]\ncli = ['click>={version}']\n"
+            r#"[tool.pytest.ini_options]
+markers=['slow: slow tests']
+[tool.uv.workspace]
+members = ['packages/*']
+[tool.uv.sources]
+a = {{ workspace = true }}
+b = {{ workspace = true }}
+[dependency-groups]
+dev = ['a', 'b']
+cli = ['click>={version}']
+"#
         ),
-    ).unwrap();
+    )
+    .unwrap();
     fs::write(
         root.join("uv.lock"),
         format!(
@@ -24,17 +35,19 @@ revision = 5
 members = ["a", "b"]
 
 [manifest.dependency-groups]
+dev = [{{ name = "a", editable = "packages/a" }}, {{ name = "b", editable = "packages/b" }}]
 cli = [{{ name = "click", specifier = ">={version}" }}]
 
 [[package]]
 name = "a"
 version = "1.0"
-source = {{ virtual = "packages/a" }}
+source = {{ editable = "packages/a" }}
+dependencies = [{{ name = "click" }}]
 
 [[package]]
 name = "b"
 version = "1.0"
-source = {{ virtual = "packages/b" }}
+source = {{ editable = "packages/b" }}
 
 [[package]]
 name = "click"
@@ -56,9 +69,10 @@ async fn isolated_workspace_change_preserves_unrelated_result_and_empty_collecti
     for member in ["a", "b"] {
         let pkg = root.join("packages").join(member);
         fs::create_dir_all(pkg.join("tests")).unwrap();
+        let deps = if member == "a" { "['click']" } else { "[]" };
         fs::write(
             pkg.join("pyproject.toml"),
-            format!("[project]\nname = '{member}'\nversion = '1.0'\n"),
+            format!("[project]\nname = '{member}'\nversion = '1.0'\ndependencies = {deps}\n"),
         )
         .unwrap();
         fs::write(
