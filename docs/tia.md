@@ -342,6 +342,16 @@ Exception for linter-only edits: when a modification to `pyproject.toml` touches
 
 ### Unknown-path policy and deletions
 
+!!! note "Unreleased"
+    [Strict impact analysis](changelog.md#unreleased) can skip a deleted Python
+    module when all its consumers were removed in the same change. With
+    `pyrn plan --base HEAD` or `pyrn run --base HEAD`, PyRN checks the earlier
+    import graph and the remaining files. This requires an isolated deletion of
+    regular Python files, including their tests, with no unaccounted collection
+    effects. Mixed edits, dynamic lookups or incomplete history retain the
+    conservative fallback. Listing removed paths with `--changed` alone gives
+    PyRN no evidence about their former consumers.
+
 If a semantically changed file reaches zero tests through dependency edges, directory watchers, or migration rules:
 
 - It is treated as non-impacting only if:

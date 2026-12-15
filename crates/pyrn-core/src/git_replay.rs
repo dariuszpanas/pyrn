@@ -20,7 +20,9 @@ use crate::graph::{
 };
 use crate::parser::{ChangedSymbols, diff_python_symbols, parse_python_file};
 use crate::receipt::ConfidenceTier;
-use crate::tree::{DOMAIN_RAW_BLOB, InMemoryTree, blake3_domain_hex, normalize_rel_path};
+use crate::tree::{
+    DOMAIN_RAW_BLOB, InMemoryTree, TreeSource, blake3_domain_hex, normalize_rel_path,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitReplayRow {
@@ -536,6 +538,63 @@ pub fn git_changed_specs_with_base_signals(
     base_ref: &str,
     config: &PyrnConfig,
 ) -> Result<GitChangedSpecsWithBase> {
+    changed_specs_and_deletions(repo_root, base_ref, config).map(|(diff, _)| diff)
+}
+
+/// Reconstruct a base for an exclusively deleted set of regular Python files
+/// without checking out or copying the unchanged candidate blobs.
+pub struct GitDeletionBase<'a> {
+    candidate: &'a dyn TreeSource,
+    removed: InMemoryTree,
+    paths: Vec<String>,
+}
+
+impl TreeSource for GitDeletionBase<'_> {
+    fn paths(&self) -> &[String] {
+        &self.paths
+    }
+    fn get(&self, path: &str) -> Option<&[u8]> {
+        self.candidate.get(path).or_else(|| self.removed.get(path))
+    }
+    fn contains(&self, path: &str) -> bool {
+        self.candidate.contains(path) || self.removed.contains(path)
+    }
+    fn raw_blob_hash(&self, path: &str) -> Option<String> {
+        self.candidate
+            .raw_blob_hash(path)
+            .or_else(|| self.removed.raw_blob_hash(path))
+    }
+}
+
+/// Return the normal diff and, only for a complete mixed test/source deletion,
+/// the previous tree recovered from the same Git object batch.
+pub fn git_changed_specs_with_deletion_base<'a>(
+    repo_root: &Path,
+    base_ref: &str,
+    config: &PyrnConfig,
+    candidate: &'a dyn TreeSource,
+) -> Result<(GitChangedSpecsWithBase, Option<GitDeletionBase<'a>>)> {
+    let (diff, removed) = changed_specs_and_deletions(repo_root, base_ref, config)?;
+    let base = removed
+        .filter(|tree| tree.paths().iter().all(|p| !candidate.contains(p)))
+        .map(|removed| {
+            let mut paths = candidate.paths().to_vec();
+            paths.extend_from_slice(removed.paths());
+            paths.sort_unstable();
+            GitDeletionBase {
+                candidate,
+                removed,
+                paths,
+            }
+        });
+    Ok((diff, base))
+}
+
+fn changed_specs_and_deletions(
+    repo_root: &Path,
+    base_ref: &str,
+    config: &PyrnConfig,
+) -> Result<(GitChangedSpecsWithBase, Option<InMemoryTree>)> {
     let resolved_base = resolve_git_base_ref(repo_root, base_ref)?;
 
     let git_prefix = git_repo_prefix(repo_root);
@@ -580,13 +639,21 @@ pub fn git_changed_specs_with_base_signals(
     let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
     let mut content_only_regular: BTreeSet<String> = BTreeSet::new();
     let mut submodule_base_indicated_django = false;
+    let mut only_regular_deletions = std::str::from_utf8(&diff_out.stdout).is_ok()
+        && untracked_out.status.success()
+        && std::str::from_utf8(&untracked_out.stdout).is_ok();
 
     for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
         let Some(entry) = parse_git_raw_diff_line(line) else {
+            only_regular_deletions = false;
             continue;
         };
         let status = entry.status.as_str();
         let norm1 = normalize_rel_path(&entry.path1);
+        only_regular_deletions &= status == "D"
+            && is_regular_file_git_mode(&entry.old_mode)
+            && norm1 == entry.path1
+            && norm1.ends_with(".py");
         if norm1.is_empty() {
             continue;
         }
@@ -769,17 +836,38 @@ pub fn git_changed_specs_with_base_signals(
         || diff_results.iter().any(|(_, is_dj)| *is_dj)
         || any_path_was_gitlink_at_base(repo_root, &resolved_base, &git_prefix, &deleted_only);
     if !base_indicated_django {
-        for (path, blob_opt) in extra_django_check_paths.iter().zip(extra_base_blobs) {
+        for (path, blob_opt) in extra_django_check_paths.iter().zip(&extra_base_blobs) {
             let Some(bytes) = blob_opt else {
                 continue;
             };
-            if blob_indicates_django(path, &bytes, config) {
+            if blob_indicates_django(path, bytes, config) {
                 base_indicated_django = true;
                 break;
             }
         }
     }
 
+    let removed = if only_regular_deletions
+        && !base_indicated_django
+        && direct_all.is_empty()
+        && diff_results.is_empty()
+        && deleted_only.len() >= 2
+        && deleted_only == extra_django_check_paths
+        && extra_base_blobs.len() == deleted_only.len()
+        && deleted_only.iter().any(|p| config.matches_test_filename(p))
+        && deleted_only
+            .iter()
+            .any(|p| !config.matches_test_filename(p))
+    {
+        extra_django_check_paths
+            .into_iter()
+            .zip(extra_base_blobs)
+            .map(|(path, bytes)| bytes.map(|bytes| (path, bytes)))
+            .collect::<Option<BTreeMap<_, _>>>()
+            .map(InMemoryTree::from_map)
+    } else {
+        None
+    };
     let mut specs = Vec::with_capacity(deleted_only.len() + diff_results.len() + direct_all.len());
     for path in deleted_only {
         specs.push(ChangedFileSpec::deleted(path));
@@ -797,10 +885,13 @@ pub fn git_changed_specs_with_base_signals(
         specs.push(ChangedFileSpec::all(path).with_content_only_regular_edit(is_cor));
     }
     specs.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(GitChangedSpecsWithBase {
-        specs,
-        base_indicated_django,
-    })
+    Ok((
+        GitChangedSpecsWithBase {
+            specs,
+            base_indicated_django,
+        },
+        removed,
+    ))
 }
 
 /// Replay the latest `limit` non-merge commits in `repo_root` against `graph` (read-only!),

@@ -256,7 +256,7 @@ pub fn plan_python_tests(
         if has_config_errors || (opts.explicit_changed.is_none() && base_tree.is_none()) {
             graph.compute_impact_with_symbols(&[], ConfidenceTier::FullVerified)
         } else {
-            graph.compute_impact_with_symbols(&changed_specs, opts.tier)
+            graph.compute_impact_with_base(&changed_specs, opts.tier, base_tree)
         };
     if has_config_errors {
         for err in &all_config_errors {

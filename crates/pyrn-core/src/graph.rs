@@ -28,6 +28,7 @@ use crate::tree::{
 
 mod fixture_scope;
 mod passive_provider;
+mod removed_consumers;
 
 /// Safety classification for content-addressed caching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8131,6 +8132,19 @@ impl DependencyGraph {
         changed_specs: &[ChangedFileSpec],
         requested_tier: ConfidenceTier,
     ) -> ImpactResult {
+        self.compute_impact_with_base(changed_specs, requested_tier, None)
+    }
+
+    /// A complete base snapshot can establish that an isolated group of static
+    /// imports disappeared together with all tests consuming it. A changed path
+    /// list alone never establishes the former consumers.
+    #[must_use]
+    pub fn compute_impact_with_base(
+        &self,
+        changed_specs: &[ChangedFileSpec],
+        requested_tier: ConfidenceTier,
+        base: Option<&dyn TreeSource>,
+    ) -> ImpactResult {
         let start = Instant::now();
         let use_symbol_tia =
             requested_tier == ConfidenceTier::StrictImpacted && self.config.symbol_level_tia;
@@ -8201,6 +8215,8 @@ impl DependencyGraph {
             &self.dynamic_mask_analysis
         };
         let mut triggered_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let removed_consumers =
+            base.and_then(|tree| self.removed_consumers(tree, changed_specs, requested_tier));
         let mut effective_helm_roots = self.helm_chart_roots.clone();
         if self.config.trusted_helm_chart_roots.is_none() {
             for (changed, changed_syms, _) in &semantic_specs {
@@ -8339,8 +8355,9 @@ impl DependencyGraph {
                 let is_deleted_py = changed.ends_with(".py") || changed.ends_with(".pyi");
 
                 let referencers = self.find_deleted_file_referencers(changed);
+                let surviving_lookup = !referencers.is_empty();
                 let mut del_matched_any = false;
-                if !referencers.is_empty() {
+                if surviving_lookup {
                     let mut seen_del: BTreeSet<String> = BTreeSet::new();
                     let mut q_del: VecDeque<String> = VecDeque::new();
                     for r in referencers {
@@ -8403,14 +8420,22 @@ impl DependencyGraph {
                         None,
                     );
                 }
-                if !del_matched_any {
+                // The base graph cannot see candidate-only lookups, including
+                // directory watchers and previously recorded dynamic reads.
+                if removed_consumers.is_some() && (surviving_lookup || del_matched_any) {
+                    effective_tier = ConfidenceTier::FullVerified;
+                    full_fallback_reasons.push(format!(
+                        "surviving consumer in mixed source and test deletion: {changed}"
+                    ));
+                } else if !del_matched_any {
                     let has_dyn_tests = is_deleted_py && dyn_mask_info.has_any(del_py_mask);
                     // Exempt unreferenced deleted TEST files (when all remaining Python files
                     // parsed cleanly and no unexempted test-reachable dynamic importers exist),
                     // unreferenced ignored files, and known unreferenced safe non-code/Helm files.
-                    let is_safe_deleted = (is_deleted_test_file
-                        && self.timings.py_parse_fallbacks == 0
-                        && !has_dyn_tests)
+                    let is_safe_deleted = removed_consumers == Some(true)
+                        || (is_deleted_test_file
+                            && self.timings.py_parse_fallbacks == 0
+                            && !has_dyn_tests)
                         || self.config.project.is_ignored(changed)
                         || is_known_unreferenced_safe_file(changed, &effective_helm_roots);
                     if !is_safe_deleted

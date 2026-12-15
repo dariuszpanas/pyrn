@@ -59,6 +59,52 @@ fn git_ok(repo: &Path, args: &[&str]) {
 }
 
 #[test]
+fn removed_consumers_plan_needs_an_exact_git_base() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    fs::write(root.join("feature.py"), "def enabled(): return True\n").unwrap();
+    fs::write(
+        root.join("test_feature.py"),
+        "import feature\ndef test_feature(): assert feature.enabled()\n",
+    )
+    .unwrap();
+    fs::write(root.join("test_keep.py"), "def test_keep(): pass\n").unwrap();
+    git_ok(root, &["init", "-q"]);
+    git_ok(root, &["config", "user.email", "ci@example.com"]);
+    git_ok(root, &["config", "user.name", "CI"]);
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "base"]);
+    git_ok(root, &["rm", "-q", "feature.py", "test_feature.py"]);
+    let plan = |args: &[&str]| {
+        let out = Command::new(pyrn_bin())
+            .current_dir(root)
+            .args(["plan", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let isolated = plan(&["--base", "HEAD"]);
+    assert_eq!(
+        isolated["impact"]["effective_tier"], "strict_impacted",
+        "{isolated}"
+    );
+    assert_eq!(isolated["selected_files"], serde_json::json!([]));
+    let explicit = plan(&["--changed", "feature.py", "--changed", "test_feature.py"]);
+    assert_eq!(explicit["impact"]["effective_tier"], "full_verified");
+    assert_eq!(
+        explicit["selected_files"],
+        serde_json::json!(["test_keep.py"])
+    );
+    fs::write(root.join("added.py"), "new = True\n").unwrap();
+    assert_eq!(
+        plan(&["--base", "HEAD"])["impact"]["effective_tier"],
+        "full_verified"
+    );
+}
+
+#[test]
 fn malformed_pyrn_toml_and_tool_pyrn_exit_2_across_all_cli_commands() {
     let Some(python) = find_test_python() else {
         eprintln!("skipping: no Python with pytest found");

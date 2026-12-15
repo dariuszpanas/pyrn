@@ -706,6 +706,155 @@ def test_pu():
 }
 
 #[test]
+fn removed_consumers_require_a_complete_isolated_base_closure() {
+    const OLD: &str = "from retired import value\ndef test_old(): assert value() == 1\n";
+    const HELPER: &str = "def value(): return 1\n";
+    let mut candidate = InMemoryTree::default();
+    candidate.insert("tests/test_keep.py", b"def test_keep(): pass\n".to_vec());
+    let before = |candidate: &InMemoryTree, helper: &str, test: &str| {
+        let mut base = candidate.clone();
+        base.insert("tests/test_old.py", test.as_bytes().to_vec());
+        base.insert("retired.py", helper.as_bytes().to_vec());
+        base
+    };
+    let plan = |b: &InMemoryTree, c: &InMemoryTree| {
+        plan_python_tests(Some(b), c, None, &PlanOptions::default())
+    };
+    let base = before(&candidate, HELPER, OLD);
+    let result = plan(&base, &candidate);
+    assert_eq!(
+        result.impact.effective_tier,
+        ConfidenceTier::StrictImpacted,
+        "{:?}",
+        result.impact
+    );
+    assert!(result.selected_files.is_empty());
+    assert_eq!(
+        result.impact.semantic_changed_files,
+        ["retired.py", "tests/test_old.py"]
+    );
+    let mut transitive = before(&candidate, "from leaf import value\n", OLD);
+    transitive.insert("leaf.py", HELPER.as_bytes().to_vec());
+    assert!(plan(&transitive, &candidate).selected_files.is_empty());
+    let mut package = candidate.clone();
+    package.insert("src/pkg/__init__.py", Vec::new());
+    let mut with_feature = package.clone();
+    with_feature.insert("src/pkg/feature.py", HELPER.as_bytes().to_vec());
+    with_feature.insert(
+        "tests/test_feature.py",
+        b"from pkg.feature import value\ndef test_feature(): assert value() == 1\n".to_vec(),
+    );
+    assert!(plan(&with_feature, &package).selected_files.is_empty());
+
+    let full = |b: &InMemoryTree, c: &InMemoryTree| {
+        let result = plan(b, c);
+        assert_eq!(
+            result.impact.effective_tier,
+            ConfidenceTier::FullVerified,
+            "{:?}",
+            result.impact
+        );
+        assert!(
+            result
+                .selected_files
+                .iter()
+                .any(|f| f == "tests/test_keep.py")
+        );
+    };
+    for (helper, test) in [
+        (HELPER, "def test_old(): pass\n"),
+        (HELPER, "import retired\n"),
+        ("install()\ndef value(): return 1\n", OLD),
+        ("def value(:\n", OLD),
+        ("def value(): return __import__(name)\n", OLD),
+        (HELPER, "import retired\nsetup()\ndef test_old(): pass\n"),
+        (
+            HELPER,
+            "import retired\npytest_plugins = ['extra']\ndef test_old(): pass\n",
+        ),
+        (
+            HELPER,
+            "import retired\nimport unknown_extension\ndef test_old(): pass\n",
+        ),
+    ] {
+        full(&before(&candidate, helper, test), &candidate);
+    }
+    for (path, text) in [
+        ("consumer.py", "import retired\n"),
+        (
+            "tests/test_survives.py",
+            "import retired\ndef test_still(): pass\n",
+        ),
+        (
+            "tests/test_dynamic.py",
+            "import importlib\ndef test_lazy(): importlib.import_module(name)\n",
+        ),
+        (
+            "tests/test_reader.py",
+            "def test_reader(): open('retired.py')\n",
+        ),
+        ("tests/test_incomplete.py", "def test_lost(:\n"),
+        ("tests/test_setup.py", "install()\ndef test_other(): pass\n"),
+        ("tests/conftest.py", "setup()\n"),
+        ("tests/__init__.py", "import external_plugin\n"),
+        (
+            "tests/conftest.py",
+            "def pytest_collection_modifyitems(items): items.clear()\n",
+        ),
+        ("retired/__init__.py", "def replacement(): pass\n"),
+    ] {
+        let mut current = candidate.clone();
+        current.insert(path, text.as_bytes().to_vec());
+        full(&before(&current, HELPER, OLD), &current);
+    }
+    let mut unrelated = base.clone();
+    unrelated.insert("unused.py", HELPER.as_bytes().to_vec());
+    full(&unrelated, &candidate);
+    let mut missing = base.clone();
+    missing.insert_streamed_hash("retired.py", "unavailable".to_owned());
+    full(&missing, &candidate);
+    let trace = DynamicTraceIndex::from_trace_file(DynamicTraceFile {
+        tests: vec![DynamicTestTrace {
+            nodeid: "tests/test_keep.py::test_keep".to_owned(),
+            file_path: "tests/test_keep.py".to_owned(),
+            executed_py_files: vec!["retired.py".to_owned()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let observed = plan_python_tests(
+        Some(&base),
+        &candidate,
+        Some(&trace),
+        &PlanOptions::default(),
+    );
+    assert_eq!(observed.impact.effective_tier, ConfidenceTier::FullVerified);
+    let mut mixed = candidate.clone();
+    mixed.insert("new.py", b"x = 1\n".to_vec());
+    full(&base, &mixed);
+    let opts = PlanOptions {
+        explicit_changed: Some(vec![
+            ChangedFileSpec::deleted("retired.py"),
+            ChangedFileSpec::deleted("tests/test_old.py"),
+        ]),
+        ..PlanOptions::default()
+    };
+    assert_eq!(
+        plan_python_tests(None, &candidate, None, &opts)
+            .impact
+            .effective_tier,
+        ConfidenceTier::FullVerified
+    );
+    // A supplied path list must not hide an additional surviving edit.
+    assert_eq!(
+        plan_python_tests(Some(&base), &mixed, None, &opts)
+            .impact
+            .effective_tier,
+        ConfidenceTier::FullVerified
+    );
+}
+
+#[test]
 fn deleted_unimported_test_and_renames_avoid_full_fallback_while_imported_deletions_are_caught() {
     let mut base = InMemoryTree::default();
     base.insert(

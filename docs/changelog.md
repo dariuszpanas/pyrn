@@ -23,6 +23,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   long parameter IDs. Explicit width settings still wrap results (#485).
 - Track individual files when an isolated test module reuses a directory helper
   only for fixed file reads. Unread siblings no longer invalidate those tests (#481).
+- Avoid a full run when a Git base or embedded snapshot shows that an isolated
+  Python module and all tests using it were deleted together (#483).
 - Select individual consumers of simple function-scoped fixture providers in strict
   plans and runs. Preserve unaffected results and traces in the same file (#480).
 
