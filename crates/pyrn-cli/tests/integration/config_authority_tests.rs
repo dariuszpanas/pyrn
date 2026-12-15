@@ -114,6 +114,49 @@ def test_child(n, parent_value, pytestconfig):
 }
 
 #[test]
+fn nested_run_resolves_addopts_ignores_from_the_callers_directory() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let tests = root.join("tests");
+    for dir in ["broken", "generated"] {
+        fs::create_dir_all(tests.join(dir)).unwrap();
+        fs::write(
+            tests.join(dir).join(format!("test_{dir}.py")),
+            "def test_sentinel(): assert False\n",
+        )
+        .unwrap();
+    }
+    fs::write(tests.join("test_pass.py"), "def test_ok(): pass\n").unwrap();
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --ignore tests/broken\n",
+    )
+    .unwrap();
+    let run = |cwd: &Path, args: &[&str], glob: &str, failures: u64| {
+        let out = Command::new(pyrn_bin())
+            .current_dir(cwd)
+            .env("PYTEST_ADDOPTS", format!("--ignore-glob={glob}"))
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .args(["--json", "-w", "1", "--python", &python, "--cache-dir"])
+            .arg(tmp.path().join("cache"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(i32::from(failures > 0)), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["receipt"]["tests_passed"], 1, "{report}");
+        assert_eq!(report["receipt"]["tests_failed"], failures, "{report}");
+    };
+    run(&root, &[], "tests/generated/*", 0);
+    run(&tests, &[], "tests/generated/*", 2);
+    run(&tests, &["--cache"], "tests/generated/*", 2);
+    run(&tests, &["-o", "addopts=--ignore=broken"], "generated/*", 0);
+}
+
+#[test]
 fn activated_python_precedes_local_environments_and_explicit_python_wins() {
     let Some(python) = find_test_python() else {
         return;

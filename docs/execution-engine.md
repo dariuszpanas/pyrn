@@ -102,13 +102,15 @@ cache hit encounters a worker that requires finalization, `pyrn` reruns the sele
 the cache exclusions. `RunReport.session_finalization_required` records this condition. The cache
 identity excludes entries produced before the session completion contract.
 
-With `--no-logfire`, the installed Logfire `pytest_sessionfinish` hook can retain CAS eligibility
-when its early return and pytest option lookup are verified and no session fixture teardown
-can change the option. Active or unrecognized Logfire completion hooks require finalization.
-On the verified CPython 3.12 and pytest 9.1.1 implementation, this also covers stock
-`tmp_path_factory` cleanup when its only pending work is worker trace cleanup, already-finished
-`tmp_path` callbacks, and pytest's built-in teardown display hook with display disabled. Custom
-post-finalizer hooks and unverified teardown still require finalization.
+Options such as `--no-logfire` can leave the plugin's `pytest_sessionfinish`
+hook installed. PyRN still finalizes those sessions and skips result reuse.
+
+Between daemon requests PyRN checks for imports under temporary environment
+changes and mutations of retained conftest objects. A worker with a detected
+change is replaced before the next request. These checks cover built-in
+containers and ordinary instances defined in the conftest. They cannot inspect
+arbitrary state inside imported libraries. Run without `--daemon` when a
+fresh process is required.
 
 ## Affinity lanes and worker pool sizing
 

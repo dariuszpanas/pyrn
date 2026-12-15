@@ -131,6 +131,7 @@ impl ReportOptions {
 pub(super) fn apply_configured_reports(
     args: &mut RunArgs,
     root: &Path,
+    report_dir: &Path,
     env_addopts: Option<&str>,
 ) -> Result<()> {
     let overrides: Vec<_> = args
@@ -148,7 +149,7 @@ pub(super) fn apply_configured_reports(
     let mut options = ReportOptions::default();
     options.read(&config)?;
     options.read(&env)?;
-    options.apply(args, root);
+    options.apply(args, report_dir);
     Ok(())
 }
 
@@ -192,6 +193,7 @@ mod tests {
         apply_configured_reports(
             &mut args,
             repo.path(),
+            repo.path(),
             Some("--cov-fail-under=92.5 --cov-report term"),
         )
         .unwrap();
@@ -201,11 +203,11 @@ mod tests {
         assert!(args.cov_branch);
         assert_eq!(args.junitxml, Some(PathBuf::from("report.xml")));
         let mut disabled = parse(&["--no-cov"]);
-        apply_configured_reports(&mut disabled, repo.path(), None).unwrap();
+        apply_configured_reports(&mut disabled, repo.path(), repo.path(), None).unwrap();
         assert!(disabled.no_cov && disabled.cov.is_empty());
         assert_eq!(disabled.junitxml, Some(repo.path().join("from-config.xml")));
         let mut reset = parse(&["-o", "addopts="]);
-        apply_configured_reports(&mut reset, repo.path(), None).unwrap();
+        apply_configured_reports(&mut reset, repo.path(), repo.path(), None).unwrap();
         assert!(reset.cov.is_empty() && reset.junitxml.is_none());
     }
 
@@ -218,10 +220,15 @@ mod tests {
         )
         .unwrap();
         let mut args = parse(&["--config-file", "local.ini"]);
-        apply_configured_reports(&mut args, repo.path(), None).unwrap();
+        apply_configured_reports(&mut args, repo.path(), repo.path(), None).unwrap();
         assert_eq!(args.junitxml, Some(repo.path().join("my report.xml")));
-        let error = apply_configured_reports(&mut args, repo.path(), Some("--cov-precision 2"))
-            .unwrap_err();
+        let error = apply_configured_reports(
+            &mut args,
+            repo.path(),
+            repo.path(),
+            Some("--cov-precision 2"),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("--cov-precision"));
     }
 }

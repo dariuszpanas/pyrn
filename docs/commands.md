@@ -141,6 +141,12 @@ Explicitly disable coverage with `--no-cov` or clear configured options with
 `-o addopts=`. Unsupported reporting options such as `--cov-context` produce
 an error. Use pytest directly if the project requires those features.
 
+When you start PyRN below a project root, it keeps your working directory
+for relative pytest ignore rules, coverage configuration, and report paths.
+For example, a run from `tests/` can inherit `--cov=src` from a parent
+`pytest.ini` and enforce a threshold in `tests/.coveragerc`. An explicit
+`--repo` sets the working directory for that run.
+
 ### Target and pass-through argument parsing
 
 Positional arguments before `--` are treated as target test files, directories, or pytest-style `file::nodeid` selectors (functions, classes, methods, and parametrized items), and may appear before or after `pyrn` flags just like `pytest`. Any explicitly supplied target path that does not exist on disk exits with code `2`. Additional pytest flags not handled directly by `pyrn` can be passed verbatim after `--`:

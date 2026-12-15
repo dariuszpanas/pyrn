@@ -179,9 +179,13 @@ async fn generated_indirect_scope_keeps_package_setup_once_after_worker_startup(
         r#"from pathlib import Path
 import pytest
 
+events = []
+
 @pytest.fixture
 def shared(request):
     assert request.scope == "package"
+    events.append(request.param)
+    assert events == [42]
     with (Path(__file__).resolve().parents[2] / "events").open("a") as log:
         print("setup", file=log)
     yield request.param
@@ -211,8 +215,9 @@ def pytest_generate_tests(metafunc):
     let cold = execute_cold_run(&cfg).await.unwrap();
     let handle = start_daemon(&repo, &cache, &python, 2).await;
     let warm = execute_via_daemon(&cfg).await.unwrap();
+    let repeat = execute_via_daemon(&cfg).await.unwrap();
     stop_daemon(&repo, &cache, &python, handle).await;
-    for report in [cold, warm] {
+    for report in [cold, warm, repeat] {
         assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
         let schedule = report.schedule_diagnostics.as_ref().unwrap();
         assert_eq!(schedule.package_grouped_files, 2, "{schedule:?}");
@@ -220,7 +225,9 @@ def pytest_generate_tests(metafunc):
     let log = fs::read_to_string(tmp.path().join("events")).unwrap();
     assert_eq!(
         log.lines().collect::<Vec<_>>(),
-        ["setup", "teardown", "setup", "teardown"]
+        [
+            "setup", "teardown", "setup", "teardown", "setup", "teardown"
+        ]
     );
 }
 
@@ -546,6 +553,150 @@ def test_read():
             "{:?}",
             report.traces
         );
+    }
+}
+
+#[tokio::test]
+async fn warm_daemon_discards_imports_from_patched_env_and_mutated_conftest_instances() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let pids = tmp.path().join("pids");
+    fs::create_dir(&pids).unwrap();
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os
+from pathlib import Path
+import pytest
+
+class Holder:
+    enabled = False
+STATE = Holder()
+
+class Slotted:
+    __slots__ = ("enabled",)
+SLOTTED = Slotted()
+NESTED = {"x": {"enabled": False}}
+NESTED["self"] = NESTED
+
+@pytest.fixture
+def config():
+    return STATE
+
+@pytest.fixture
+def slotted():
+    return SLOTTED
+
+@pytest.fixture
+def nested():
+    return NESTED
+
+@pytest.fixture(autouse=True)
+def record_worker():
+    (Path(__file__).parent.parent / "pids" / "pid").write_text(str(os.getpid()))
+"#,
+    );
+    for file in ["settings.py", "alt_settings.py"] {
+        write_rel(
+            &repo,
+            file,
+            "import os\nMODE = os.getenv('PYRN_TEST_TEMPORARY_MODE')\n",
+        );
+    }
+    write_rel(
+        &repo,
+        "test_mutate.py",
+        r#"def test_patch(monkeypatch):
+    monkeypatch.setenv("PYRN_TEST_TEMPORARY_MODE", "temporary")
+    import settings
+    assert settings.MODE == "temporary"
+
+def test_mutate(config):
+    config.enabled = True
+
+def test_replace(monkeypatch):
+    import os
+    temporary = dict(os.environ, PYRN_TEST_TEMPORARY_MODE="temporary")
+    monkeypatch.setattr(os, "environ", temporary)
+    import alt_settings
+    assert alt_settings.MODE == "temporary"
+
+def test_mutate_slot(slotted):
+    slotted.enabled = True
+
+def test_mutate_nested(nested):
+    nested["self"]["x"]["enabled"] = True
+
+def test_env():
+    import settings, os
+    assert "PYRN_TEST_TEMPORARY_MODE" not in os.environ
+    assert settings.MODE == "temporary"
+
+def test_object(config):
+    assert config.enabled
+
+def test_alt_env():
+    import alt_settings
+    assert alt_settings.MODE == "temporary"
+
+def test_slot(slotted):
+    assert getattr(slotted, "enabled", False)
+
+def test_nested(nested):
+    assert nested["x"]["enabled"]
+"#,
+    );
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        env_overrides: [
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+            (
+                "PYRN_TEST_TEMPORARY_MODE".into(),
+                pyrn_runner::ENV_REMOVE_SENTINEL.into(),
+            ),
+        ]
+        .into(),
+        ..RunConfig::default()
+    };
+    let mut checks = Vec::new();
+    for (mutate, read) in [
+        ("test_patch", "test_env"),
+        ("test_replace", "test_alt_env"),
+        ("test_mutate", "test_object"),
+        ("test_mutate_slot", "test_slot"),
+        ("test_mutate_nested", "test_nested"),
+    ] {
+        let read = format!("test_mutate.py::{read}");
+        // The second case sees the first case's change inside one invocation.
+        cfg.targets = vec![format!("test_mutate.py::{mutate}"), read.clone()];
+        let same = execute_via_daemon(&cfg).await.unwrap();
+        let dirty = read_pid_set(&pids);
+        cfg.targets = vec![read];
+        let next = execute_via_daemon(&cfg).await.unwrap();
+        let fresh = read_pid_set(&pids);
+        let repeat = execute_via_daemon(&cfg).await.unwrap();
+        let warm = read_pid_set(&pids);
+        checks.push((same, dirty, next, fresh, repeat, warm));
+    }
+    stop_daemon(&repo, &cache, &python, handle).await;
+    for (same, dirty, next, fresh, repeat, warm) in checks {
+        assert_eq!(same.passed, 2, "{same:?}");
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(fresh.len(), 1);
+        assert_ne!(fresh, dirty, "dirty worker was reused");
+        assert_eq!(warm, fresh, "unchanged request replaced a healthy worker");
+        for report in [next, repeat] {
+            assert_eq!((report.exit_code, report.failed), (1, 1), "{report:?}");
+        }
     }
 }
 

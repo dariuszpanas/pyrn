@@ -209,7 +209,7 @@ _TRACE._ORIG_ENVIRON_GETITEM = None
 _TRACE._ORIG_ENVIRON_ITER = None
 _TRACE._AUDIT_HOOK_INSTALLED = False
 _TRACE._UNVERIFIED_AUDIT_CALLBACK = False
-_TRACE._DIRECT_ENV_WRITE = False
+_TRACE._UNSAFE_ENV_WRITE = False
 
 
 # Only the pytest lifecycle and option parser are needed on every run.
@@ -820,6 +820,12 @@ def main() -> int:
     default_keyword: str = str(getattr(py_config.option, "keyword", "") or "")
 
     plugin_manager = py_config.pluginmanager
+    # Conftest modules survive requests. Include both the startup seed and
+    # conftests registered later during incremental collection.
+    conftest_state = {
+        plugin: _state._conftest_state(plugin)
+        for plugin in getattr(plugin_manager, "_conftest_plugins", ())
+    } if capture_boot_trace else {}
     baseline_plugins: set[int] = {id(p) for p in plugin_manager.get_plugins()}
     saw_dynamic_plugin_register = False
     orig_pm_register = plugin_manager.register
@@ -846,7 +852,10 @@ def main() -> int:
         )
         if not is_repo_conftest:
             saw_dynamic_plugin_register = True
-        return orig_pm_register(plugin, name=name)
+        result = orig_pm_register(plugin, name=name)
+        if is_repo_conftest and capture_boot_trace and plugin not in conftest_state:
+            conftest_state[plugin] = _state._conftest_state(plugin)
+        return result
 
     plugin_manager.register = _tracked_pm_register  # type: ignore[method-assign]
     plugin_manager.unregister = _tracked_pm_unregister  # type: ignore[method-assign]
@@ -888,7 +897,9 @@ def main() -> int:
     boot_environb = getattr(os, "environb", None)
     env_data = getattr(boot_environ, "_data", None)
     boot_env = env_data.copy() if type(env_data) is dict else None
-    _TRACE._DIRECT_ENV_WRITE = False
+    _TRACE._UNSAFE_ENV_WRITE = False
+    if capture_boot_trace and boot_env is not None:
+        _TRACE._BOOT_ENV = (boot_environ, boot_environb, env_data, boot_env)
 
     # Pytest restores sys.stdout/stderr between phases, but reuses the same
     # global capture files. Check those too, excluding short-lived capsys files.
@@ -995,7 +1006,7 @@ def main() -> int:
                 # Rebuild a dirty session instead of rewriting the environment
                 # underneath live fixtures or keeping imports derived from a leak.
                 if (
-                    _TRACE._DIRECT_ENV_WRITE
+                    _TRACE._UNSAFE_ENV_WRITE
                     or os.environ is not boot_environ
                     or getattr(os, "environb", None) is not boot_environb
                     or getattr(boot_environ, "_data", None) is not env_data
@@ -1003,6 +1014,12 @@ def main() -> int:
                     or env_data != boot_env
                 ):
                     recycle_reason = "worker restart required: process environment changed"
+                    break
+                if any(
+                    baseline is None or _state._conftest_state(plugin) != baseline
+                    for plugin, baseline in conftest_state.items()
+                ):
+                    recycle_reason = "worker restart required: retained conftest state changed"
                     break
                 executed_test_modules.clear()
                 session_exited = None

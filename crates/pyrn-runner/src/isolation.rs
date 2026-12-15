@@ -3131,7 +3131,12 @@ async fn invoke_coverage_batch(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let (spec_json, suppress_default_term) = serialize_cov_specs_json(project_root, specs)?;
+    // Coverage.py resolves its default configuration, sources and report
+    // destinations relative to the caller, just like the worker capturing
+    // the shards. A parent pytest.ini need not own the coverage threshold.
+    let report_dir = crate::env_fp::env_get(env_overrides, crate::env_fp::INVOCATION_DIR_KEY)
+        .map_or_else(|| project_root.to_owned(), |dir| project_root.join(dir));
+    let (spec_json, suppress_default_term) = serialize_cov_specs_json(&report_dir, specs)?;
 
     let pycache_prefix = prepare_pycache_prefix(python_exe, project_root).ok();
     let selective = pycache_prefix.is_some()
@@ -3158,11 +3163,11 @@ async fn invoke_coverage_batch(
     cmd.arg("-c")
         .arg(COVERAGE_BATCH_PY)
         .arg(req_payload.to_string())
-        .current_dir(project_root)
+        .current_dir(report_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     for (k, v) in env_overrides {
-        if v == crate::supervisor::ENV_REMOVE_SENTINEL {
+        if k == crate::env_fp::INVOCATION_DIR_KEY || v == crate::supervisor::ENV_REMOVE_SENTINEL {
             cmd.env_remove(k);
         } else {
             cmd.env(k, v);

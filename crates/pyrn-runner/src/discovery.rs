@@ -2118,6 +2118,7 @@ pub(crate) struct EffectiveDiscoveryEnv<'a> {
     pub(crate) addopts: Option<&'a str>,
     pub(crate) plugins: Option<&'a str>,
     pub(crate) pythonpath: Option<&'a str>,
+    pub(crate) invocation_dir: Option<&'a str>,
 }
 
 fn resolve_effective_discovery_config_with_env(
@@ -2278,6 +2279,19 @@ fn resolve_effective_discovery_config_with_env(
             &mut cfg.pytest_addopts_unresolved_roots,
             env_parsed.unresolved_roots,
         );
+    }
+    // pytest resolves --ignore and --ignore-glob against the caller's cwd,
+    // even when the governing config is in a parent directory. Only rebase
+    // the parsed addopts rules. The worker receives the original arguments,
+    // and explicit PyRN CLI ignores already use project-relative paths.
+    if let Some(dir) = env.invocation_dir {
+        for path in cfg
+            .pytest_ignore
+            .iter_mut()
+            .chain(&mut cfg.pytest_ignore_globs)
+        {
+            *path = format!("{dir}/{path}");
+        }
     }
     // Preserve any positional collection targets supplied via passthrough `extra_pytest_args` as
     // fail-safe ignore exemptions (leaving passthrough `--ignore*` filtering to pytest hooks).
@@ -2536,6 +2550,7 @@ pub(crate) fn resolve_effective_discovery_for_root(
             addopts: env_addopts,
             plugins: None,
             pythonpath: None,
+            invocation_dir: None,
         },
         addopts_overrides_pythonpath,
     )
@@ -2693,6 +2708,7 @@ pub fn apply_pytest_cli_overrides_with_env_addopts_and_pythonpath(
             addopts: env_addopts,
             plugins: None,
             pythonpath: env_pythonpath,
+            invocation_dir: None,
         },
         false,
     );
@@ -3053,6 +3069,7 @@ pub(crate) fn effective_worker_pytest_args_with_env(
             addopts: env_addopts,
             plugins: None,
             pythonpath: None,
+            invocation_dir: None,
         },
         false,
     );
@@ -24710,17 +24727,6 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                 continue;
             }
             let pytest_ignore_root = is_initial_collection_dir.then_some(target_rel.as_str());
-            let is_configured_testpath = is_configured_testpath_target
-                || effective.explicit_testpaths
-                    && !target_rel.is_empty()
-                    && cfg.testpaths.iter().any(|tp| {
-                        let norm_tp = pyrn_core::normalize_rel_path(tp);
-                        let norm_tp = norm_tp.trim_end_matches('/');
-                        !norm_tp.is_empty()
-                            && norm_tp != "."
-                            && (target_rel == norm_tp
-                                || target_rel.starts_with(&format!("{norm_tp}/")))
-                    });
             let mut initial_ancestors = Vec::<PathBuf>::new();
             initial_ancestors.push(root_canon.to_path_buf());
             if let Ok(rel_from_root) = lexical_path.strip_prefix(root_canon) {
@@ -24740,32 +24746,18 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
             } else if !initial_ancestors.contains(&deref_canon) {
                 initial_ancestors.push(deref_canon);
             }
-            let initial_root_abs = lexical_path.clone();
             let mut dir_queue: Vec<(PathBuf, String, Vec<PathBuf>)> =
                 vec![(lexical_path, target_rel.clone(), initial_ancestors)];
 
             while let Some((walk_root, rel_prefix, walk_ancestors)) = dir_queue.pop() {
-                let allow_collection_root = is_configured_testpath && walk_root == initial_root_abs;
                 for entry in WalkDir::new(&walk_root)
                     .follow_links(false)
                     .into_iter()
                     .filter_entry(|e| {
                         if e.depth() == 0 {
-                            if allow_collection_root {
-                                return e.file_name().to_str() != Some(".git");
-                            }
-                            return !should_skip_walk_dir(root_canon, e);
+                            return !rel_prefix.split('/').any(protected_collection_dir);
                         }
                         if e.file_type().is_dir() {
-                            let walk_base_depth = if rel_prefix.is_empty() || rel_prefix == "." {
-                                0
-                            } else {
-                                rel_prefix.split('/').filter(|s| !s.is_empty()).count()
-                            };
-                            if should_skip_walk_dir_with_base_depth(&walk_root, walk_base_depth, e)
-                            {
-                                return false;
-                            }
                             let name = e.file_name().to_str().unwrap_or("");
                             let sub = to_rel_posix(&walk_root, e.path());
                             let rel = if rel_prefix.is_empty() || rel_prefix == "." {
@@ -24775,7 +24767,8 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                             } else {
                                 format!("{rel_prefix}/{sub}")
                             };
-                            if cfg.is_ignored(&rel)
+                            if protected_collection_dir(name)
+                                || cfg.is_ignored(&rel)
                                 || cfg.is_pytest_dir_ignored_below(&rel, pytest_ignore_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
                                 || skip_environment(e.path())
@@ -24811,8 +24804,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                         };
                         if meta.is_dir() {
                             let name = entry.file_name().to_str().unwrap_or("");
-                            let sym_depth = rel.split('/').filter(|s| !s.is_empty()).count();
-                            if should_skip_pytest_dir(entry.path(), name, sym_depth.max(1))
+                            if protected_collection_dir(name)
                                 || cfg.is_ignored(&rel)
                                 || cfg.is_pytest_dir_ignored_below(&rel, pytest_ignore_root)
                                 || cfg.is_norecursedir(name, Some(&rel))
@@ -25269,6 +25261,9 @@ fn discover_test_files_inner(
             addopts: env.addopts,
             plugins: env.plugins,
             pythonpath: env.pythonpath,
+            invocation_dir: env
+                .env_map
+                .and_then(|map| crate::env_fp::env_get(map, crate::env_fp::INVOCATION_DIR_KEY)),
         },
         addopts_overrides_pythonpath,
     );
@@ -26240,41 +26235,19 @@ fn marker_excluded_by_expr(expr: &str, marker: &str) -> bool {
     }
 }
 
-// A root site/ is a valid pytest collection directory even when the generic
-// repository index treats it as generated documentation. Keep the daemon's
-// scan in sync so edits to those tests invalidate warm workers.
-fn should_skip_pytest_dir(path: &Path, name: &str, depth: usize) -> bool {
-    !(depth == 1 && name == "site") && pyrn_core::tree::should_skip_repo_dir(path, name, depth)
+// Repository indexing may prune build artifacts, but pytest can collect tests
+// under those names. Keep collection independent of the index's heuristics.
+fn protected_collection_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git") || name == "__pycache__"
 }
 
-fn should_skip_walk_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
-    should_skip_walk_dir_with_base_depth(root, 0, entry)
-}
-
-fn should_skip_walk_dir_with_base_depth(
-    root: &Path,
-    base_depth: usize,
-    entry: &walkdir::DirEntry,
-) -> bool {
-    if !entry.file_type().is_dir() {
-        return false;
-    }
-    let Ok(rel) = entry.path().strip_prefix(root) else {
-        return false;
-    };
-    let mut cur = root.to_path_buf();
-    let mut depth = base_depth;
-    for comp in rel.components() {
-        if let std::path::Component::Normal(seg) = comp {
-            cur.push(seg);
-            depth += 1;
-            let name = seg.to_str().unwrap_or("");
-            if should_skip_pytest_dir(&cur, name, depth) {
-                return true;
-            }
-        }
-    }
-    false
+// Fingerprint ordinary imports even outside the collection roots. Only keep
+// an index exclusion when pytest also skips it, so a formerly hidden test
+// cannot change under a warm worker without invalidating discovery.
+fn skip_fingerprint_dir(config: &PyrnConfig, path: &Path, name: &str, depth: usize) -> bool {
+    protected_collection_dir(name)
+        || (pyrn_core::tree::should_skip_repo_dir(path, name, depth)
+            && config.is_norecursedir(name, None))
 }
 
 const MAX_SINGLE_PARAMETRIZE_CASES: usize = 4096;
@@ -27106,6 +27079,7 @@ pub(crate) fn collect_configured_report_output_paths_with_env(
             addopts: env_addopts,
             plugins: None,
             pythonpath: None,
+            invocation_dir: None,
         },
         false,
     );
@@ -27360,7 +27334,7 @@ fn scan_repo_fingerprint_impl(
                 } else {
                     e.depth() + 1
                 };
-                if should_skip_pytest_dir(e.path(), name, depth_from_root) {
+                if skip_fingerprint_dir(config, e.path(), name, depth_from_root) {
                     return false;
                 }
                 if !excluded_rels.is_empty() {
@@ -27409,7 +27383,7 @@ fn scan_repo_fingerprint_impl(
                 };
                 if meta.is_dir() {
                     let name = entry.file_name().to_str().unwrap_or("");
-                    if should_skip_pytest_dir(path, name, entry.depth()) {
+                    if skip_fingerprint_dir(config, path, name, entry.depth()) {
                         continue;
                     }
                     let target_canon = clean_canonical_path(
@@ -29516,6 +29490,7 @@ mod tests {
                 addopts: None,
                 plugins: None,
                 pythonpath: Some(&abs_src),
+                invocation_dir: None,
             },
             false,
         );

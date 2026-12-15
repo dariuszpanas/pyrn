@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import weakref
 from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType, MethodType, GetSetDescriptorType
 
@@ -28,6 +29,44 @@ if _FOLLOW_PYTHON_CHILDREN:
     _CHILD_COMMAND_LINE = _child_process.list2cmdline
     _CHILD_SHA256 = _child_hashlib.sha256
     _CHILD_FRAME = sys._getframe
+
+# os.stat and related metadata probes have no Python audit event. Match the
+# real functions by identity, including C implementations of os.path on Windows.
+# Keep strong references so replacing an attribute cannot recycle a watched id.
+_METADATA_PROBES = tuple(
+    getattr(owner, name)
+    for owner, names in (
+        (os, ("stat", "lstat", "fstat", "access", "readlink", "statvfs", "fstatvfs")),
+        (os.path, (
+            "exists", "lexists", "isfile", "isdir", "islink", "ismount", "isjunction",
+            "getsize", "getmtime", "getatime", "getctime", "samefile",
+        )),
+        (Path, (
+            "exists", "is_file", "is_dir", "is_symlink", "is_mount", "is_junction",
+            "is_socket", "is_fifo", "is_block_device", "is_char_device", "stat",
+            "lstat", "readlink", "samefile", "owner", "group",
+        )),
+    )
+    for name in names
+    if hasattr(owner, name)
+)
+_METADATA_CALL_IDS = frozenset(map(id, _METADATA_PROBES))
+_METADATA_CODE_IDS = frozenset(
+    id(probe.__code__) for probe in _METADATA_PROBES if type(probe) is FunctionType
+)
+
+
+def _external_probe_caller(frame) -> bool:
+    if frame is None or id(frame.f_globals) in _WORKER_GLOBALS:
+        return False
+    name = frame.f_globals.get("__name__")
+    if type(name) is not str:
+        return True
+    package = name.partition(".")[0]
+    return package not in sys.stdlib_module_names and package not in {
+        "_pytest", "pytest", "iniconfig", "pluggy",
+    }
+
 
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
@@ -784,7 +823,9 @@ _ORIG_ENVIRON_ITER: Any = None
 _ORIG_ENVIRON_COPY: Any = None
 _ENV_SET_CODE = getattr(type(os.environ).__setitem__, "__code__", None)
 _ENV_DELETE_CODE = getattr(type(os.environ).__delitem__, "__code__", None)
-_DIRECT_ENV_WRITE = False
+_UNSAFE_ENV_WRITE = False
+_BOOT_ENV: tuple[Any, Any, dict[Any, Any], dict[Any, Any]] | None = None
+_ENV_WRITES: set[str | bytes] = set()
 
 
 def _unquote_file_uri(s: str) -> str:
@@ -1244,7 +1285,7 @@ _FIXTURE_SOURCE_LOADER = _fixture_source_loader()
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     global _AUDIT_HOOK_INSTALLED, _UNVERIFIED_AUDIT_CALLBACK
-    global _DIRECT_ENV_WRITE
+    global _UNSAFE_ENV_WRITE
     if (
         event == _AUDIT_HOOK_PROBE_EVENT and _AUDIT_HOOK_PROBE is not None
         and len(args) == 1 and args[0] is _AUDIT_HOOK_PROBE
@@ -1260,10 +1301,27 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         expected = _ENV_SET_CODE if event == "os.putenv" else _ENV_DELETE_CODE
         try:
             if sys._getframe(1).f_code is not expected:
-                _DIRECT_ENV_WRITE = True
+                _UNSAFE_ENV_WRITE = True
+            elif _BOOT_ENV is not None and args[0] not in (
+                "PYTEST_CURRENT_TEST", b"PYTEST_CURRENT_TEST"
+            ):
+                _ENV_WRITES.add(args[0])
         except Exception:
-            _DIRECT_ENV_WRITE = True
+            _UNSAFE_ENV_WRITE = True
         return
+    if event in ("import", "exec") and _BOOT_ENV is not None:
+        # Undoing a temporary patch cannot undo module-level settings captured
+        # by an import. Check only keys written since the last import and use
+        # the backing dict so this check adds no reads to the test trace.
+        environ, environb, current, baseline = _BOOT_ENV
+        if os.environ is not environ or getattr(os, "environb", None) is not environb:
+            # Replacing the mapping bypasses os.putenv entirely.
+            _UNSAFE_ENV_WRITE = True
+        if _ENV_WRITES:
+            pending = tuple(_ENV_WRITES)
+            _ENV_WRITES.difference_update(pending)
+            if any(current.get(key) != baseline.get(key) for key in pending):
+                _UNSAFE_ENV_WRITE = True
     if _EARLY_PYTEST_ASSET_OBSERVER is not None:
         if event == "open":
             _EARLY_PYTEST_ASSET_OBSERVER.record_open(args)
@@ -1873,6 +1931,10 @@ class _WorkerTracer:
         self.file_taint_accum: set[str] = set()
         self.tool_id: int | None = None
         self._profile_active = False
+        # A daemon must not pin dynamically generated dependency functions.
+        self._metadata_observers: weakref.WeakValueDictionary[int, CodeType] = (
+            weakref.WeakValueDictionary()
+        )
         self.backend = "none"
         self._filename_cache: dict[str, tuple[str | None, bool]] = {}
         self._worker_code_ids: set[int] | None = None
@@ -2024,6 +2086,7 @@ class _WorkerTracer:
                     continue
                 self.tool_id = slot
                 monitor.register_callback(slot, monitor.events.PY_START, self._on_start)
+                monitor.register_callback(slot, monitor.events.CALL, self._on_metadata_call)
                 monitor.set_events(slot, monitor.events.PY_START)
                 break
         elif sys.getprofile() is None:
@@ -2039,9 +2102,41 @@ class _WorkerTracer:
         if self.capture_symbols:
             self.backend += "+symbols"
 
+    def _observe_external_metadata(self) -> None:
+        if _ACTIVE_TRACER is not self or (self.active is None and self.collect_cap is None):
+            return
+        owner = _repo_caller_rel(
+            self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
+            self.raw_root_str, self.raw_root_lower, self._caller_filename_cache,
+            via_dependency=True,
+        )
+        if owner is None:
+            return
+        # A dependency can cache an absent file, or a timestamp independent of
+        # file bytes. Retained module state must not survive a daemon request.
+        if owner == _EXTERNAL_IMPORT:
+            self._retained_collection_cap.taint_reasons.add("dynamic:external_file_read")
+        _record_audit_external_taint(self, self.active, self.collect_cap)
+
+    def _on_metadata_call(self, code, offset, function, first_arg):
+        # Never inspect attributes on an application-defined callable.
+        if type(function) is MethodType:
+            function = function.__func__
+        if id(function) in _METADATA_CALL_IDS:
+            self._observe_external_metadata()
+
     def _profile(self, frame, event, arg):
+        if _ACTIVE_TRACER is not self:
+            return
         if event == "call":
+            if id(frame.f_code) in _METADATA_CODE_IDS:
+                caller = frame.f_back
+                if _external_probe_caller(caller) and self._repo_code_path(caller.f_code)[0] is None:
+                    self._observe_external_metadata()
             self._on_start(frame.f_code, 0, frame)
+        elif event == "c_call" and id(arg) in _METADATA_CALL_IDS:
+            if _external_probe_caller(frame) and self._repo_code_path(frame.f_code)[0] is None:
+                self._observe_external_metadata()
         elif event == "return" and _FOLLOW_PYTHON_CHILDREN and frame.f_code is _CHILD_RUN:
             cap = self.active
             if cap is not None and cap.child_launch is not None:
@@ -2087,6 +2182,13 @@ class _WorkerTracer:
                 return None
         rel, symlink = self._repo_code_path(code)
         if rel is None:
+            # Project metadata probes are handled by the source graph.
+            # Observe actual calls from dependency code, including aliases,
+            # without instrumenting every call in pytest or the interpreter.
+            if self.tool_id is not None and _external_probe_caller(sys._getframe(1)):
+                monitor = sys.monitoring
+                monitor.set_local_events(self.tool_id, code, monitor.events.CALL)
+                self._metadata_observers[id(code)] = code
             # Exclude non-project code once. Project calls stay enabled so
             # every test and every fixture records its own dependencies.
             return sys.monitoring.DISABLE if self.tool_id is not None else None
@@ -2138,6 +2240,10 @@ class _WorkerTracer:
             slot, self.tool_id = self.tool_id, None
             monitor.set_events(slot, 0)
             monitor.register_callback(slot, monitor.events.PY_START, None)
+            for code in self._metadata_observers.values():
+                monitor.set_local_events(slot, code, 0)
+            self._metadata_observers.clear()
+            monitor.register_callback(slot, monitor.events.CALL, None)
             if _FOLLOW_PYTHON_CHILDREN:
                 monitor.set_local_events(slot, _CHILD_RUN, 0)
                 monitor.register_callback(slot, monitor.events.PY_RETURN, None)

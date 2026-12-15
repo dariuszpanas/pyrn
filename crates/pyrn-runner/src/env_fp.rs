@@ -151,7 +151,9 @@ pub(crate) fn ambient_runtime_fingerprint(env_map: &BTreeMap<String, String>) ->
     // Case folding on Windows can change the ordering of the original map.
     entries.sort_unstable();
     let mut h = blake3::Hasher::new();
-    write_lp(&mut h, b"pyrn.ambient-runtime.v1");
+    // Reject traces and cached results recorded before import-time file
+    // metadata probes were observed.
+    write_lp(&mut h, b"pyrn.ambient-runtime.v2");
     for (key, value) in entries {
         write_lp(&mut h, key.as_bytes());
         write_lp(&mut h, value.as_bytes());

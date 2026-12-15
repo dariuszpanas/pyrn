@@ -1117,9 +1117,13 @@ fn load_file_durations_csv(path: &Path) -> Result<BTreeMap<String, f64>> {
 
 async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
     let (project_root, invocation_dir) = run_location::resolve(&mut args)?;
+    let report_dir = invocation_dir
+        .as_ref()
+        .map_or_else(|| project_root.clone(), |dir| project_root.join(dir));
     report_options::apply_configured_reports(
         &mut args,
         &project_root,
+        &report_dir,
         std::env::var("PYTEST_ADDOPTS").ok().as_deref(),
     )?;
     let role = SlotRole::parse(&args.role)?;
@@ -1246,14 +1250,17 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             || args.cov_config.is_some()
             || !cov_report.is_empty()
             || args.cov_fail_under.is_some();
-        let cov_out = args.cov_out.or_else(|| {
-            if !cov_sysmon {
-                return None;
-            }
-            std::env::var_os("COVERAGE_FILE")
-                .map(PathBuf::from)
-                .filter(|p| !p.to_string_lossy().trim().is_empty())
-        });
+        let cov_out = args
+            .cov_out
+            .or_else(|| {
+                if !cov_sysmon {
+                    return None;
+                }
+                std::env::var_os("COVERAGE_FILE")
+                    .map(PathBuf::from)
+                    .filter(|p| !p.to_string_lossy().trim().is_empty())
+            })
+            .map(|path| report_dir.join(path));
         (
             cov_sysmon,
             args.cov_branch,
@@ -1262,7 +1269,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             cov_source,
             cov_include,
             cov_omit,
-            args.cov_config,
+            args.cov_config.map(|path| report_dir.join(path)),
             cov_report,
             args.cov_fail_under,
         )

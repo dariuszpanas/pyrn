@@ -813,6 +813,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             addopts: env_addopts,
             plugins: None,
             pythonpath: env_pythonpath,
+            invocation_dir: env_fp::env_get(&env_map, env_fp::INVOCATION_DIR_KEY),
         },
         addopts_overrides_pythonpath,
     );

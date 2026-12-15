@@ -273,6 +273,115 @@ def test_settings():
 }
 
 #[tokio::test]
+async fn imported_metadata_defaults_cannot_survive_an_ignored_file_appearing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", "local.ini\n");
+    write(
+        tmp.path(),
+        "packages/vendor_options.py",
+        r#"from pathlib import Path
+config = Path("local.ini")
+VALUE = config.read_text() if config.is_file() else "default"
+"#,
+    );
+    write(
+        &root,
+        "test_settings.py",
+        "from vendor_options import VALUE\ndef test_default(): assert VALUE == 'default'\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    seed_and_check_reuse(&opts, 1, 0).await;
+    write(&root, "local.ini", "changed");
+    compare_failures(&opts, &["test_settings.py::test_default"], 1, 1).await;
+}
+
+#[tokio::test]
+async fn external_metadata_calls_preserve_reuse_for_unaffected_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", "flag\nfolder/\n");
+    write(tmp.path(), "external.txt", "one");
+    write(
+        tmp.path(),
+        "packages/vendor_options.py",
+        r#"from os import stat as lookup
+from os.path import exists as present, isfile
+from pathlib import Path
+
+def by_stat():
+    try:
+        lookup("flag")
+    except FileNotFoundError:
+        return False
+    return True
+
+def by_size():
+    return Path("../external.txt").stat().st_size
+
+def by_path():
+    return Path("flag").exists()
+
+def by_dir():
+    return Path("folder").is_dir()
+
+def by_os():
+    return present("flag")
+
+def by_file():
+    return isfile("flag")
+
+class Control:
+    def exists(self):
+        return False
+"#,
+    );
+    write(
+        &root,
+        "test_helpers.py",
+        r#"import vendor_options as options
+
+def test_size(): assert options.by_size() == 3
+def test_stat(): assert not options.by_stat()
+def test_path(): assert not options.by_path()
+def test_dir(): assert not options.by_dir()
+def test_os(): assert not options.by_os()
+def test_file(): assert not options.by_file()
+def test_control(): assert not options.Control().exists()
+"#,
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    seed_and_check_reuse(&opts, 7, 1).await;
+    write(tmp.path(), "external.txt", "changed");
+    write(&root, "flag", "");
+    write(&root, "folder/file", "");
+    compare_failures(
+        &opts,
+        &[
+            "test_helpers.py::test_dir",
+            "test_helpers.py::test_file",
+            "test_helpers.py::test_os",
+            "test_helpers.py::test_path",
+            "test_helpers.py::test_size",
+            "test_helpers.py::test_stat",
+        ],
+        7,
+        7,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn external_and_git_metadata_reads_are_not_hidden_by_a_clean_diff() {
     for input in ["../external.txt", ".git/probe.txt"] {
         let tmp = tempfile::tempdir().unwrap();

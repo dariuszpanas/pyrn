@@ -6,7 +6,75 @@ import contextlib
 import os
 import sys
 from pathlib import Path
+from types import GetSetDescriptorType, MemberDescriptorType, ModuleType
 from typing import Any
+
+
+def _conftest_state(plugin: Any) -> dict[str, Any] | None:
+    """Check retained conftest bindings without copying or calling user objects.
+
+    Follow exact built-in containers and ordinary conftest-local instances.
+    Keep opaque values by identity. Avoid user equality, iteration and copy
+    hooks, and recycle rather than walk arbitrary-sized graphs.
+    """
+    if type(plugin) is not ModuleType:
+        return None
+    namespace = vars(plugin)
+    owner = namespace.get("__name__")
+    if type(owner) is not str:
+        return None
+
+    def declared_here(cls: type) -> bool:
+        module = vars(cls).get("__module__")
+        return type(module) is str and module == owner
+
+    seen: set[int] = set()
+    remaining = 4096
+
+    def binding(value: Any, depth: int = 0) -> Any:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 16:
+            raise OverflowError("conftest state exceeds snapshot budget")
+        key = id(value)
+        if key in seen:
+            return key
+        seen.add(key)
+
+        cls = type(value)
+        if cls is str or cls is bytes or cls is int or cls is float:
+            return key, value
+        if cls is list or cls is tuple or cls is set or cls is frozenset:
+            return key, tuple(binding(item, depth + 1) for item in value)
+        if cls is dict:
+            return key, tuple(
+                (binding(k, depth + 1), binding(v, depth + 1)) for k, v in value.items()
+            )
+        if cls is type and declared_here(value):
+            return key, tuple((id(k), binding(v, depth + 1)) for k, v in vars(value).items())
+        if type(cls) is not type or not declared_here(cls):
+            return key
+        fields = []
+        for base in cls.__mro__:
+            if base is object:
+                break
+            descriptor = vars(base).get("__dict__")
+            if type(descriptor) is GetSetDescriptorType and descriptor.__objclass__ is base:
+                fields.append(binding(descriptor.__get__(value, cls), depth + 1))
+            for slot in vars(base).values():
+                if type(slot) is MemberDescriptorType and slot.__objclass__ is base:
+                    with contextlib.suppress(AttributeError):
+                        fields.append((id(slot), binding(slot.__get__(value, cls), depth + 1)))
+        return key, tuple(fields)
+
+    try:
+        return {
+            k: binding(v) for k, v in namespace.items()
+            if type(k) is str and not k.startswith("__")
+        }
+    except Exception:
+        # Concurrent changes or unusual modules cannot establish a clean state.
+        return None
 
 
 class _MonkeyPatchLeakGuard:

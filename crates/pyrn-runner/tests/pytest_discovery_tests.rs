@@ -205,16 +205,58 @@ fn pytest_environment_markers_still_limit_directory_discovery() {
     );
 }
 
+#[test]
+fn pytest_recursion_is_independent_of_index_exclusions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let regular = [
+        "artifacts/test_a.py",
+        "htmlcov/test_b.py",
+        "nested/htmlcov/test_c.py",
+        "target/test_d.py",
+        "tests/test_ok.py",
+        "tmp/test_e.py",
+    ];
+    let excluded = [
+        "build/test_f.py",
+        "dist/test_g.py",
+        "node_modules/test_h.py",
+    ];
+    for path in regular
+        .into_iter()
+        .chain(excluded)
+        .chain([".git/test_skip.py", "__pycache__/test_skip.py"])
+    {
+        write(root, path, "def test_case(): pass\n");
+    }
+    write(root, "pytest.ini", "[pytest]\n");
+    assert_eq!(discover(root), regular);
+    let fingerprint = scan_repo_fingerprint(root, &PyrnConfig::load_from_dir(root));
+    for path in regular {
+        assert!(fingerprint.test_files.contains_key(path), "{path}");
+    }
+    write(root, "pytest.ini", "[pytest]\nnorecursedirs = .git\n");
+    let mut all = regular.into_iter().chain(excluded).collect::<Vec<_>>();
+    all.sort_unstable();
+    assert_eq!(discover(root), all);
+    let fingerprint = scan_repo_fingerprint(root, &PyrnConfig::load_from_dir(root));
+    for path in excluded {
+        assert!(fingerprint.test_files.contains_key(path), "{path}");
+    }
+    write(root, "pytest.ini", "[pytest]\ntestpaths = htmlcov tests\n");
+    assert_eq!(discover(root), ["htmlcov/test_b.py", "tests/test_ok.py"]);
+}
+
 #[tokio::test]
 async fn partial_suites_match_pytest_under_collection_execution_and_cache() {
     let python = std::env::var("PYRN_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
-    for configured in [true, false] {
+    for mode in ["glob", "site", "artifacts"] {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("project");
         let passing = "def test_ok(): pass\n";
         let failing = "def test_fails(): assert False\n";
-        let failed_path = if configured {
+        let failed_path = if mode == "glob" {
             write(
                 &root,
                 "pytest.ini",
@@ -226,6 +268,11 @@ async fn partial_suites_match_pytest_under_collection_execution_and_cache() {
             write(&root, "packages/a/tests/unit/case_z.py", failing);
             write(&root, "unit/case_4.py", failing);
             "packages/b/tests/unit/case_2.py"
+        } else if mode == "artifacts" {
+            write(&root, "pytest.ini", "[pytest]\n");
+            write(&root, "tests/test_regular.py", passing);
+            write(&root, "artifacts/test_regression.py", failing);
+            "artifacts/test_regression.py"
         } else {
             write(
                 &root,

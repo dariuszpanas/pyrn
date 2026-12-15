@@ -59,17 +59,16 @@ cache exclusions removed.
     Impact analysis includes the other eligible files when it selects a package member.
     [Issue #334](https://github.com/dariuszpanas/pyrn/issues/334)
 
-!!! note "Explicitly disabling inline-snapshot in 0.6.0"
-    Verify on CPython 3.12 can reuse results with inline-snapshot 0.37.0 and an explicit
-    `--inline-snapshot=disable`. It checks the live reporting hook, inactive state,
-    pytest input capture, and pending session cleanup. The check covers stock assertion rewriting
-    and the verified idle waits in Trio and CPython's thread pool. When an AnyIO worker
-    is notifying the event loop or waiting on its queue, PyRN gives it one chance to finish
-    shutdown before checking the session. A live AnyIO worker blocks reuse. Started worker sessions
-    run the completion and cleanup hooks before returning, including in daemon mode.
+!!! note "Session completion hooks"
+    An installed plugin can require all selected tests to run even when its
+    reporting is disabled. For example, the development build runs the tests
+    with inline-snapshot 0.37.0 even with `--inline-snapshot=disable`. The
+    interpreter-specific shortcut from 0.6.0 has been removed.
 
-    Active reporting, implicit CI diagnostics, changed hooks, and unchecked cleanup can require
-    the full selection to execute. [Issue #271](https://github.com/dariuszpanas/pyrn/issues/271)
+An imported dependency can choose a default based on whether a file exists,
+without opening it. PyRN checks common Python metadata calls such as
+`Path.is_file()` and `os.stat()` in dependencies. If it cannot validate the
+observed metadata on a later request, the affected tests run again.
 
 !!! note "Restoring the pytest logging plugin in 0.6.0"
     A test can temporarily unregister and restore pytest's stock logging

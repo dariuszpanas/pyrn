@@ -37,6 +37,12 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Follow pytest recursion rules in output directories. Resolve configured
+  ignore rules, coverage thresholds and reports from a nested invocation
+  directory (#510, #511).
+- Recheck metadata read by dependencies at import time. Recycle warm
+  workers after a temporary environment change affects imports or a
+  retained conftest object changes (#513, #515, #516).
 - Preserve Django database setup, session working directories and package
   fixture lifetimes across work units. Support pytest cache access, stepwise
   runs and xdist identity fixtures (#512).

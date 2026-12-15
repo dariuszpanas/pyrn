@@ -168,6 +168,29 @@ def test_plain_run_inherits_parent_fixtures_and_limits_child_scope(tmp_path):
         assert "1 failed" in output and "1 passed" in output
 
 
+def test_plain_run_uses_nested_coverage_gate_and_report_directory(tmp_path):
+    for runner in ("pytest", "pyrn"):
+        repo = tmp_path / runner / "project"
+        child = repo / "tests"
+        (child / "src").mkdir(parents=True)
+        (repo / "pytest.ini").write_text(
+            "[pytest]\naddopts = --cov=src --cov-report=json:cov.json --junitxml=tests.xml\n"
+        )
+        (child / ".coveragerc").write_text("[report]\nfail_under = 100\n")
+        (child / "src/app.py").write_text(
+            "def work():\n    return 1\ndef untouched():\n    return 2\n"
+        )
+        (child / "test_pass.py").write_text(
+            "from src.app import work\ndef test_true(): assert work() == 1\n"
+        )
+        plain_run(child, runner, 1)
+        measured = json.loads((child / "cov.json").read_text())["files"]
+        assert measured[str(Path("src/app.py"))]["missing_lines"] == [4]
+        assert len(ET.parse(child / "tests.xml").findall(".//testcase")) == 1
+        assert (child / ".coverage").is_file()
+        assert not (repo / ".coverage").exists()
+
+
 def test_plain_run_cache_is_opt_in_and_respects_no_cache(tmp_path):
     repo = tmp_path / "project"
     repo.mkdir()

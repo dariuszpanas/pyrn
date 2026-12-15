@@ -1163,8 +1163,12 @@ impl PyrnConfig {
             let parent = root.join(prefix);
             let entry = |name: String| {
                 if std::path::Path::new(&name).file_name() != Some(std::ffi::OsStr::new(&name))
-                    || crate::tree::is_protected_repo_dir(&name)
-                    || (cfg!(windows) && crate::tree::is_protected_repo_dir(&name.to_lowercase()))
+                    || name.eq_ignore_ascii_case(".git")
+                    || name == "__pycache__"
+                    || ((crate::tree::is_protected_repo_dir(&name)
+                        || (cfg!(windows)
+                            && crate::tree::is_protected_repo_dir(&name.to_lowercase())))
+                        && self.is_norecursedir(&name, None))
                 {
                     return None;
                 }
