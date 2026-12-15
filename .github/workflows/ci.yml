@@ -299,6 +299,20 @@ jobs:
         shell: bash
         run: cargo build --release --locked -p pyrn-cli
 
+      - name: Check SQLAlchemy workers and Click coverage with real pytest plugins
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          uv venv .consumer-venv --python 3.12
+          export PYRN_TEST_PYTHON="$PWD/.consumer-venv/bin/python"
+          uv pip install --python "$PYRN_TEST_PYTHON" 'pytest==8.4.2' 'pytest-cov>=7,<8' \
+            'SQLAlchemy>=2,<2.1' 'click>=8,<9' 'rich>=14,<15'
+          PYRN_REQUIRE_SQLALCHEMY_TESTS=1 cargo test -p pyrn-runner --locked --test integration -- \
+            class_startup_declarative_session_schema_is_independent_per_worker \
+            global_plugin_fixture_with_package_scope_uses_its_session_owner
+          PYRN_TEST_BINARY="$PWD/target/release/pyrn" "$PYRN_TEST_PYTHON" -m pytest -q \
+            crates/pyrn-runner/tests/test_consumer_coverage.py
+
       - name: Verify Python 3.11 and 3.13 worker compatibility
         if: runner.os == 'Linux'
         shell: bash

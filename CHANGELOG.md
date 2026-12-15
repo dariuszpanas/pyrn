@@ -15,13 +15,16 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   path, line and reason for package grouping when known (#497, #501).
 - Use `pyrn run --disable-warnings` or add `--disable-warnings` to pytest's
   `addopts` to keep warning totals in logs and details in JSON (#499).
+- Compare downstream Django, FastAPI and Click projects with pytest using
+  `scripts/check_consumers.py` (#507).
 
 ### Fixed
 
 - Check uncertain conftest imports, classes and startup calls against the
   running pytest worker so independent files can run in parallel. Preserve
   shared package lifetimes and check for unexpected fixtures before setup
-  (#497, #504).
+  (#497, #504). Use the actual fixture owner when a plugin declares package
+  scope but pytest attaches the fixture to the session (#508).
 - Preserve pytest-cov's `no_cover` marker and fixture when PyRN suppresses the
   installed plugin. Strict collection works and coverage excludes only the test
   call, keeping fixture setup and teardown measured (#498).
@@ -31,6 +34,9 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   Python module and all its consumers when both trees support the decision (#503).
 - Preserve private dependency selection and cache keys when a uv workspace
   installs its members from the root development group (#502).
+- Recheck directory readers after workspace manifest changes and tests that
+  probe module availability after a deletion. Invalidate older cache entries
+  that could hide these changes (#505, #506).
 
 ## [0.7.0] - 2026-12-14
 

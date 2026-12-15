@@ -97,6 +97,42 @@ the full outcome inventory with fresh pytest-xdist results before and after
 the edit. Confirm that the reader ran again and unrelated hits survived.
 Record worker restarts and any pauses between invocations.
 
+### Downstream compatibility checks
+
+Before a release, exercise applications and libraries that use large frameworks.
+The [consumer check](https://github.com/dariuszpanas/pyrn/blob/main/scripts/check_consumers.py)
+runs selected upstream tests in an existing checkout. It compares the complete
+case IDs and outcomes, workers that returned passing results, warning messages
+and runtime warning counts. For Cookiecutter it also compares the lines measured
+by pytest-cov. These checks provide no timing or speedup claims.
+
+Use clean, disposable checkouts and a separate Python 3.12 environment for each.
+Install pytest 9.2.0 and coverage in each environment. Install pytest-xdist 3.9.0
+for the two multi-worker samples. Run each command from the PyRN repository
+using the corresponding interpreter. Set `PYRN` to an absolute binary path.
+
+| Sample and revision | Environment and scope |
+| --- | --- |
+| [Django Oscar 4.2.1](https://github.com/django-oscar/django-oscar/tree/d0a70850abf8e4229d4971aa7e8f4643326ec9f3) | Install the checkout's test extra with Django 5.2 and pytest-django. The check uses in-memory SQLite and selects basket, catalogue, checkout and dashboard tests. |
+| [FastAPI Users 15.0.5](https://github.com/fastapi-users/fastapi-users/tree/9ef8cd82619856772ac06a178b114eb47c79586c) | Install the project's runtime dependencies, FastAPI 0.168.1, pytest-asyncio, pytest-mock, pytest-cov, asgi-lifespan, httpx-oauth, httpx, redis and uvicorn. The check selects router and transport tests with stable case IDs. |
+| [Cookiecutter 2.6.0](https://pypi.org/project/cookiecutter/2.6.0/) | Unpack the source distribution with tests. Install Cookiecutter 2.6.0, Click 8.2.1, Rich 14.1.0 and pytest-cov 7.1.0. The single-worker check exercises the CLI and context generation. |
+
+```sh
+python scripts/check_consumers.py oscar --repo /path/to/django-oscar --pyrn "$PYRN"
+python scripts/check_consumers.py fastapi-users --repo /path/to/fastapi-users --pyrn "$PYRN"
+python scripts/check_consumers.py cookiecutter --repo /path/to/cookiecutter-2.6.0 --pyrn "$PYRN"
+```
+
+The check treats repeated startup messages as one because xdist can repeat
+them in each worker. It excludes `SyntaxWarning` from comparison because Python
+can reuse compiled bytecode. Inspect the original logs for those warnings.
+The two-worker checks require both workers to execute passing tests.
+Some FastAPI Users parameters contain per-process random values. The check
+omits those files because xdist itself rejects their differing collections.
+
+Routine Linux CI uses small SQLAlchemy and Click/Rich examples with installed
+plugins. Keep the larger upstream samples separate from the per-commit checks.
+
 ## Building and smoke-testing the Python wheel
 
 ```sh

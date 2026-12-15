@@ -6360,54 +6360,101 @@ async fn class_startup_keeps_impact_and_execution_on_the_changed_consumer() {
 
 #[tokio::test]
 async fn class_startup_declarative_session_schema_is_independent_per_worker() {
-    let Some(python) = find_test_python() else {
+    let Some(python) = find_test_python().filter(|python| {
+        Command::new(python)
+            .args([
+                "-B",
+                "-c",
+                "import pytest; from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column",
+            ])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }) else {
+        assert!(
+            std::env::var_os("PYRN_REQUIRE_SQLALCHEMY_TESTS").is_none(),
+            "required pytest and SQLAlchemy 2 test environment is unavailable"
+        );
         return;
     };
-    if !Command::new(&python)
-        .args(["-B", "-c", "from sqlalchemy.orm import DeclarativeBase"])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return;
-    }
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
+    let ready = root.join("ready");
+    fs::create_dir(&ready).unwrap();
     write_repo_file(root, "tests/__init__.py", "");
-    write_repo_file(root, "models.py", DECLARATIVE_MODELS);
+    write_repo_file(
+        root,
+        "models.py",
+        &format!("{DECLARATIVE_MODELS}    owner: Mapped[str] = mapped_column(nullable=False)\n"),
+    );
     write_repo_file(
         root,
         "tests/conftest.py",
-        r#"import pytest
-from models import Base
+        r#"import os
+import time
+from pathlib import Path
+import pytest
+from models import Base, Item
 
 @pytest.fixture(scope="session")
 def schema():
-    from sqlalchemy import create_engine, inspect
+    from sqlalchemy import create_engine
+    worker = os.environ["PYRN_WORKER_ID"]
     engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine)
-    yield inspect(engine).has_table("items")
-    engine.dispose()
+    try:
+        Base.metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(Item.__table__.insert(), {"owner": worker})
+        # Require both live sessions before either worker can drain the queue.
+        ready = Path(__file__).resolve().parents[1] / "ready"
+        (ready / worker).touch(exist_ok=False)
+        deadline = time.monotonic() + 10
+        while len(list(ready.iterdir())) < 2:
+            if time.monotonic() >= deadline:
+                pytest.fail(f"{worker} never saw a second schema owner")
+            time.sleep(0.01)
+        yield engine
+    finally:
+        engine.dispose()
 "#,
     );
     for i in 0..6 {
         write_repo_file(
             root,
             &format!("tests/test_schema_{i}.py"),
-            "import time\ndef test_schema(schema):\n    assert schema\n    time.sleep(0.05)\n",
+            r#"import os
+
+def test_schema(schema):
+    with schema.connect() as conn:
+        owner = conn.exec_driver_sql("SELECT owner FROM items").scalar_one()
+        assert owner == os.environ["PYRN_WORKER_ID"]
+"#,
         );
     }
     let report = execute_cold_run(&RunConfig {
         project_root: root.to_owned(),
         python_exe: python,
         workers: Some(2),
+        test_timeout_secs: 30,
         ..RunConfig::default()
     })
     .await
     .unwrap();
+    assert_eq!(report.exit_code, 0, "{report:?}");
     assert_eq!(report.passed, 6, "{report:?}");
+    assert_eq!(report.worker_restarts, 0, "{report:?}");
     let workers: BTreeSet<_> = report.results.iter().map(|r| &r.worker_id).collect();
+    let active: BTreeSet<_> = report
+        .worker_stats
+        .iter()
+        .filter(|worker| worker.tests_run > 0)
+        .map(|worker| &worker.worker_id)
+        .collect();
     assert_eq!(workers.len(), 2, "{report:?}");
+    assert_eq!(active, workers, "{report:?}");
+    for worker in workers {
+        assert!(ready.join(worker).is_file(), "{report:?}");
+    }
 }
 
 #[test]
