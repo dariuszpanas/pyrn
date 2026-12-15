@@ -21,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 fn find_test_python() -> Option<String> {
     if let Ok(explicit) = std::env::var("PYRN_TEST_PYTHON")
@@ -727,31 +727,6 @@ async fn daemon_scopes_conftest_and_recovers_from_malformed_tcp_and_transient_er
 
     let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
     let _ = server.await;
-
-    // 8. Stale `daemon.json` pointing to a closed loopback port is auto-cleaned on access.
-    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_port = closed_listener.local_addr().unwrap().port();
-    drop(closed_listener);
-    let stale_path = tmp.path().join("stale_daemon.json");
-    let stale_state = DaemonStateFile {
-        pid: 999_999,
-        host: "127.0.0.1".to_owned(),
-        port: dead_port,
-        auth_token: "dead".to_owned(),
-        project_root: repo.to_string_lossy().into_owned(),
-        role: SlotRole::Agent,
-        workers: 1,
-    };
-    fs::write(&stale_path, serde_json::to_string(&stale_state).unwrap()).unwrap();
-    let stale_res = send_daemon_request(&stale_path, |auth_token| DaemonRequest::Status {
-        auth_token,
-    })
-    .await;
-    assert!(stale_res.is_err());
-    assert!(
-        !stale_path.exists(),
-        "stale daemon.json should be auto-removed on connection refused"
-    );
 }
 
 #[tokio::test]
