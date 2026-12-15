@@ -2385,6 +2385,10 @@ fn literal_path_helper_reads_match_inline_selection_and_cache_keys() {
         return Path("docs")
     assert (root() / "guide.md").read_text() == "start"
     assert (root() / "logo.svg").read_bytes()"#,
+        r#"    def root() -> Path:
+        return Path("docs")
+    assert (root() / "guide.md").read_text(encoding="utf-8") == "start"
+    assert (root() / "logo.svg").read_bytes()"#,
     ] {
         let mut base = InMemoryTree::default();
         base.insert(
@@ -2456,7 +2460,7 @@ def test_docs():
         source.replace("def test_docs():", "Path = custom\n\ndef test_docs():"),
         format!("{source}\ndef listing():\n    return list(Path('docs').iterdir())\n"),
         source.replace("def test_docs():", "files = list(Path('docs').iterdir())\n\ndef test_docs():"),
-        "from pathlib import Path\ndef root():\n    return Path('docs')\ndef test_docs():\n    assert (root() / 'guide.md').read_text()\n".to_owned(),
+        "from pathlib import Path\ndef root():\n    return Path('docs')\ndef test_docs():\n    assert (root() / 'guide.md').read_text()\n    return root\n".to_owned(),
     ];
     for module in cases {
         let mut tree = InMemoryTree::default();
@@ -2481,6 +2485,188 @@ def test_docs():
             "{module}"
         );
     }
+}
+
+#[test]
+fn literal_path_helper_reuse_tracks_only_the_read_files_for_all_change_kinds() {
+    let test = "tests/test_assets.py";
+    let mut base = InMemoryTree::default();
+    base.insert(
+        test,
+        br#"from pathlib import Path
+
+def docs_dir() -> Path:
+    return Path("docs")
+
+def test_intro() -> None:
+    assert (docs_dir() / "intro.md").read_text(encoding="utf-8") == "Hello"
+    assert (docs_dir() / "docs" / "intro.md").read_bytes()
+
+def test_image():
+    assert (docs_dir() / "logo.svg").read_bytes()
+    assert (docs_dir() / "nested/graphic.svg").read_bytes()
+"#
+        .to_vec(),
+    );
+    let paths = [
+        ("docs/intro.md", true),
+        ("docs/docs/intro.md", true),
+        ("docs/logo.svg", true),
+        ("docs/nested/graphic.svg", true),
+        ("docs/nested/other.svg", false),
+        ("docs/other.md", false),
+        ("docs/docs/other.md", false),
+        ("archive/intro.md", false),
+    ];
+    for (path, _) in paths {
+        base.insert(path, b"Hello".to_vec());
+    }
+    let keys = |tree: &InMemoryTree| {
+        let graph = DependencyGraph::build(tree, None, GraphConfig::default());
+        assert_eq!(
+            graph.py_files[test].asset_path_refs,
+            [
+                "docs/docs/intro.md",
+                "docs/intro.md",
+                "docs/logo.svg",
+                "docs/nested/graphic.svg"
+            ]
+        );
+        let keys = graph.compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted);
+        assert_eq!(keys.len(), 2);
+        keys.into_iter()
+            .map(|row| (row.nodeid, row.cache_key))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = keys(&base);
+    for (path, affected) in paths {
+        let mut edited = base.clone();
+        edited.insert(path, b"updated".to_vec());
+        let mut missing = base.clone();
+        missing.remove(path);
+        for (from, to, change) in [
+            (&base, &edited, "edit"),
+            (&base, &missing, "delete"),
+            (&missing, &base, "add"),
+        ] {
+            let plan = plan_python_tests(Some(from), to, None, &PlanOptions::default());
+            assert_eq!(
+                plan.impact.effective_tier,
+                ConfidenceTier::StrictImpacted,
+                "{change} {path}"
+            );
+            assert_eq!(
+                plan.selected_files.iter().any(|p| p == test),
+                affected,
+                "{change} {path}"
+            );
+        }
+        assert_eq!(before != keys(&edited), affected, "edit {path}");
+        assert_eq!(before != keys(&missing), affected, "remove/restore {path}");
+    }
+}
+
+#[test]
+fn literal_path_helper_keeps_broad_plan_and_keys_when_the_directory_can_escape() {
+    let test = "tests/test_assets.py";
+    let source = r#"from pathlib import Path
+def docs_dir():
+    return Path("docs")
+def test_docs():
+    assert (docs_dir() / "guide.md").read_text()
+"#;
+    let check = |module: &str, other: Option<(&str, &str)>| {
+        let mut base = InMemoryTree::default();
+        base.insert(test, module.as_bytes().to_vec());
+        if let Some((file, body)) = other {
+            base.insert(file, body.as_bytes().to_vec());
+        }
+        base.insert("docs/guide.md", b"Hello".to_vec());
+        base.insert("docs/other.md", b"other".to_vec());
+        let key = |tree: &InMemoryTree| {
+            let graph = DependencyGraph::build(tree, None, GraphConfig::default());
+            assert!(
+                graph.py_files[test]
+                    .asset_path_refs
+                    .iter()
+                    .any(|s| s == "docs"),
+                "{module} {other:?}"
+            );
+            graph
+                .compute_all_cache_keys(&BTreeMap::new(), ConfidenceTier::StrictImpacted)
+                .into_iter()
+                .find(|row| row.file_path == test)
+                .unwrap()
+                .cache_key
+        };
+        let mut edited = base.clone();
+        edited.insert("docs/other.md", b"updated".to_vec());
+        assert_ne!(key(&base), key(&edited), "{module} {other:?}");
+        let plan = plan_python_tests(Some(&base), &edited, None, &PlanOptions::default());
+        assert!(
+            plan.selected_files.iter().any(|file| file == test),
+            "{module} {other:?}"
+        );
+    };
+    for extra in [
+        "    assert list(docs_dir().iterdir())",
+        "    assert list(docs_dir().glob('*.md'))",
+        "    (docs_dir() / 'other.md').write_text('value')",
+        "    assert (docs_dir() / name).read_text()",
+        "    assert (docs_dir() / '..' / 'other.md').read_text()",
+        "    assert (docs_dir() / 'nested/../other.md').read_text()",
+        "    assert list(Path('docs').iterdir())",
+        "    return docs_dir()",
+        "alias = docs_dir",
+        "docs_dir = lambda: Path('elsewhere')",
+    ] {
+        check(&format!("{source}{extra}\n"), None);
+    }
+    for other in [
+        (
+            "helper.py",
+            "from tests.test_assets import docs_dir as root\n",
+        ),
+        ("helper.py", "from tests import test_assets\n"),
+        (
+            "helper.py",
+            "import tests\nfiles = tests.test_assets.docs_dir().iterdir()\n",
+        ),
+        (
+            "tests/conftest.py",
+            "import pytest\n@pytest.fixture(autouse=True)\ndef files(request):\n    return list(request.module.docs_dir().iterdir())\n",
+        ),
+        ("tests/other.py", "import test_assets as suite\n"),
+        (
+            "tests/conftest.py",
+            "pytest_plugins = ['external_plugin']\n",
+        ),
+        (
+            "helper.py",
+            "import importlib\nimportlib.import_module(name)\n",
+        ),
+        ("helper.py", "def broken(: pass\n"),
+        ("pathlib.py", "class Path: pass\n"),
+    ] {
+        check(source, Some(other));
+    }
+    let mut tree = InMemoryTree::default();
+    tree.insert(test, source.as_bytes().to_vec());
+    tree.insert("docs/other.md", b"other".to_vec());
+    let mut traces = DynamicTraceIndex::default();
+    traces
+        .by_test_file
+        .entry("tests/test_observer.py".to_owned())
+        .or_default()
+        .executed_py_files
+        .insert(test.to_owned());
+    let graph = DependencyGraph::build(&tree, Some(&traces), GraphConfig::default());
+    assert!(
+        graph.py_files[test]
+            .asset_path_refs
+            .iter()
+            .any(|s| s == "docs")
+    );
 }
 
 #[test]

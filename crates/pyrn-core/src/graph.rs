@@ -1384,6 +1384,118 @@ fn retain_unexposed_type_registries(
     }
 }
 
+/// A directory returned by a module-level helper can escape through an import
+/// even when every local call is a literal read. Only narrow isolated tests.
+fn narrow_module_path_reads(
+    files: &mut BTreeMap<String, ParsedPyFile>,
+    paths: &[String],
+    project: &PyrnConfig,
+    dynamic: Option<&DynamicTraceIndex>,
+) {
+    let mut candidates = BTreeMap::new();
+    for (path, file) in files.iter_mut() {
+        if let Some(reads) = file.module_path_reads.take() {
+            candidates.insert(path.clone(), reads);
+        }
+    }
+    if candidates.is_empty()
+        || !project.package_dir_aliases.is_empty()
+        || paths.iter().any(|p| {
+            p.ends_with(".pyw")
+                || (p.ends_with(".py") && !files.contains_key(p))
+                || p.split('/').any(|part| {
+                    part.split('.')
+                        .next()
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case("pathlib"))
+                })
+        })
+    {
+        return;
+    }
+    // Check unresolved and filtered imports too, including fixture-local imports
+    // that may have no ordinary graph edge. A bare sibling import is sufficient.
+    let mut exposed = HashSet::new();
+    for file in files.values() {
+        if file.parse_fallback
+            || file.uses_unresolvable_dynamic_import
+            || file.uses_dynamic_file_exec
+            || file.uses_unresolved_namespace
+            || !file.pkgutil_package_refs.is_empty()
+            // Plugins, hooks and request objects can reach a collected module without an import.
+            || !file.pytest_plugins.is_empty()
+            || !file.hook_symbols.is_empty()
+            || file.fixtures.iter().any(|fixture| fixture.params.iter().any(|p| p == "request"))
+        {
+            return;
+        }
+        let mut expose = |name: &str| {
+            exposed.extend(name.split(['.', ':']).map(str::to_ascii_lowercase));
+        };
+        for import in file.imports.iter().chain(&file.type_checking_imports) {
+            if import.is_wildcard {
+                return;
+            }
+            for name in import.module.iter().chain(&import.names) {
+                expose(name);
+            }
+        }
+        for name in file
+            .string_module_refs
+            .iter()
+            .chain(file.explicit_module_refs.iter().map(|(name, _)| name))
+        {
+            expose(name);
+        }
+    }
+    if let Some(index) = dynamic {
+        for (test, deps) in &index.by_test_file {
+            for path in &deps.executed_py_files {
+                if path != test {
+                    candidates.remove(path);
+                }
+            }
+        }
+    }
+    for (path, reads) in candidates {
+        let Some(stem) = path
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".py"))
+        else {
+            continue;
+        };
+        // A reference to a parent package can expose the collected child module.
+        if !crate::parser::is_valid_py_ident(stem)
+            || matches!(stem, "__init__" | "conftest")
+            || exposed.contains(&stem.to_ascii_lowercase())
+            || parent_dir(&path)
+                .split('/')
+                .any(|part| exposed.contains(&part.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        let file = files.get_mut(&path).expect("parsed helper owner");
+        let mut assets = std::mem::take(&mut file.asset_path_refs)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assets.remove(&reads.directory);
+        let prefix = format!("{}/", reads.directory);
+        let mut owners = BTreeMap::new();
+        for leaf in &reads.leaves {
+            // Replace the suffix-only literal from the / expression as well.
+            if let Some(suffix) = leaf.strip_prefix(&prefix) {
+                assets.remove(suffix);
+                if let Some(owner) = file.asset_body_owners.remove(suffix) {
+                    owners.insert(leaf.clone(), owner);
+                }
+            }
+        }
+        assets.extend(reads.leaves);
+        file.asset_body_owners.extend(owners);
+        file.asset_path_refs = assets.into_iter().collect();
+    }
+}
+
 fn trace_verified_dataclass_fields(
     file: &ParsedPyFile,
     scope: &str,
@@ -2087,6 +2199,8 @@ impl DependencyGraph {
                 py_files.insert(rel, p);
             }
         }
+
+        narrow_module_path_reads(&mut py_files, all_paths, &config.project, dynamic);
 
         // 2. Discover Python source roots (`src/` layout via pyproject.toml + auto-detect)
         let source_roots = detect_source_roots(&config.project, &py_files);

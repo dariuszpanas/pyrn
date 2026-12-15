@@ -283,6 +283,9 @@ pub struct ParsedPyFile {
     pub pkgutil_package_refs: Vec<String>,
     pub django_call_commands: Vec<String>,
     pub asset_path_refs: Vec<String>,
+    /// Pending proof only. The graph can narrow these reads after checking for outside callers.
+    #[serde(skip)]
+    pub(crate) module_path_reads: Option<Box<ModulePathReads>>,
     /// Literal paths occurring exclusively inside a single lazy test or fixture body.
     /// Older parse records have no proof and keep the file-wide dependency.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1500,6 +1503,11 @@ pub(crate) fn parse_python_file_with_registry_scan(
         pkgutil_package_refs: ctx.pkgutil_package_refs.into_iter().collect(),
         django_call_commands: ctx.django_call_commands.into_iter().collect(),
         asset_path_refs: ctx.asset_path_refs.into_iter().collect(),
+        module_path_reads: if config.matches_test_filename(rel_path) {
+            module_path_reads(&suite, config, &provenance, &nested_rebindings).map(Box::new)
+        } else {
+            None
+        },
         asset_body_owners,
         env_vars_read: ctx.env_vars_read.into_iter().collect(),
         imports_django: ctx.imports_django,
@@ -6837,6 +6845,7 @@ fn fallback_parsed(
         pkgutil_package_refs: Vec::new(),
         django_call_commands: Vec::new(),
         asset_path_refs: Vec::new(),
+        module_path_reads: None,
         asset_body_owners: BTreeMap::new(),
         env_vars_read: Vec::new(),
         imports_django: source.contains("from django")
@@ -16760,25 +16769,31 @@ struct LocalPathReads {
     leaves: BTreeMap<ruff_text_size::TextSize, String>,
 }
 
-/// Prove the complete lifetime of a nested directory helper. A module-level helper can
-/// have callers in other files. Within the enclosing function, require a straight-line
-/// sequence of literal reads so aliases, rebinding, introspection and escapes fail closed.
-fn local_path_reads(
-    outer: &ast::StmtFunctionDef,
+fn plain_path_function(f: &ast::StmtFunctionDef) -> bool {
+    !f.is_async && f.decorator_list.is_empty() && f.type_params.is_none() && f.parameters.is_empty()
+}
+
+fn plain_path_reader(f: &ast::StmtFunctionDef) -> bool {
+    plain_path_function(f) && f.returns.as_deref().is_none_or(expr_is_none_literal)
+}
+
+fn literal_relative_path(expr: &Expr) -> Option<&str> {
+    let s = expr_as_str(expr)?;
+    (!s.contains(['\\', ':'])
+        && s.split('/')
+            .all(|part| part == part.trim() && is_valid_io_asset_path(part)))
+    .then_some(s)
+}
+
+fn directory_helper<'a>(
+    helper: &'a ast::StmtFunctionDef,
     provenance: &TopLevelProvenance,
     rebindings: &BTreeSet<String>,
-) -> Option<LocalPathReads> {
-    let [Stmt::FunctionDef(helper), uses @ ..] = outer.body.as_slice() else {
-        return None;
-    };
-    if uses.is_empty()
-        || [outer, helper].iter().any(|f| {
-            f.is_async
-                || !f.decorator_list.is_empty()
-                || f.type_params.is_some()
-                || !f.parameters.is_empty()
-                || f.returns.is_some()
-        })
+) -> Option<(&'a str, ruff_text_size::TextRange)> {
+    if !plain_path_function(helper)
+        || helper.returns.as_deref().is_some_and(
+            |annotation| !matches!(annotation, Expr::Name(n) if n.id.as_str() == "Path"),
+        )
         || helper.name.as_str() == "Path"
         || rebindings.contains("*")
         || rebindings.contains("Path")
@@ -16801,57 +16816,144 @@ fn local_path_reads(
     {
         return None;
     }
+    Some((literal_relative_path(arg)?, ctor.range()))
+}
 
-    fn component(expr: &Expr) -> Option<&str> {
-        let s = expr_as_str(expr)?;
-        (s == s.trim() && !s.contains(['/', '\\', ':']) && is_valid_io_asset_path(s)).then_some(s)
-    }
-    let directory = component(arg)?;
-    let mut leaves = BTreeMap::new();
-    for stmt in uses {
-        let value = match stmt {
-            Stmt::Assert(a) if a.msg.is_none() => a.test.as_ref(),
-            Stmt::Expr(e) => e.value.as_ref(),
-            Stmt::Return(r) => r.value.as_deref()?,
+/// Match only direct reads. In particular, do not treat a literal prefix before a
+/// computed component, a directory listing, or a call passing the path on as a read.
+fn literal_helper_read(
+    stmt: &Stmt,
+    helper: &str,
+    directory: &str,
+) -> Option<(ruff_text_size::TextSize, String)> {
+    let value = match stmt {
+        Stmt::Assert(a) if a.msg.is_none() => a.test.as_ref(),
+        Stmt::Expr(e) => e.value.as_ref(),
+        Stmt::Return(r) => r.value.as_deref()?,
+        _ => return None,
+    };
+    let read = match value {
+        Expr::Compare(c) => match c.operands.as_ref() {
+            [read, lit] if expr_is_any_literal(lit) => read,
+            [lit, read] if expr_is_any_literal(lit) => read,
             _ => return None,
-        };
-        let read = match value {
-            Expr::Compare(c) => match c.operands.as_ref() {
-                [read, lit] if expr_is_any_literal(lit) => read,
-                [lit, read] if expr_is_any_literal(lit) => read,
-                _ => return None,
-            },
-            other => other,
-        };
-        let Expr::Call(call) = read else { return None };
-        let Expr::Attribute(method) = call.func.as_ref() else {
+        },
+        other => other,
+    };
+    let Expr::Call(call) = read else { return None };
+    let Expr::Attribute(method) = call.func.as_ref() else {
+        return None;
+    };
+    match (method.attr.as_str(), call.arguments.keywords.as_slice()) {
+        ("read_bytes" | "read_text", []) => {}
+        ("read_text", [kw])
+            if kw.arg.as_deref() == Some("encoding") && expr_as_str(&kw.value) == Some("utf-8") => {
+        }
+        _ => return None,
+    }
+    if !call.arguments.args.is_empty() {
+        return None;
+    }
+    let mut path = method.value.as_ref();
+    let mut parts = Vec::new();
+    while let Expr::BinOp(op) = path {
+        if !matches!(op.op, Operator::Div) {
+            return None;
+        }
+        parts.push(literal_relative_path(&op.right)?);
+        path = &op.left;
+    }
+    let Expr::Call(base) = path else { return None };
+    if parts.is_empty()
+        || !matches!(base.func.as_ref(), Expr::Name(n) if n.id.as_str() == helper)
+        || !base.arguments.args.is_empty()
+        || !base.arguments.keywords.is_empty()
+    {
+        return None;
+    }
+    parts.push(directory);
+    parts.reverse();
+    let joined = parts.join("/");
+    is_valid_io_asset_path(&joined).then_some((method.value.range().start(), joined))
+}
+
+/// A nested helper cannot have outside callers when every statement in its
+/// enclosing function is a verified read.
+fn local_path_reads(
+    outer: &ast::StmtFunctionDef,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> Option<LocalPathReads> {
+    let [Stmt::FunctionDef(helper), uses @ ..] = outer.body.as_slice() else {
+        return None;
+    };
+    if uses.is_empty() || !plain_path_reader(outer) {
+        return None;
+    }
+    let (directory, constructor) = directory_helper(helper, provenance, rebindings)?;
+    let leaves = uses
+        .iter()
+        .map(|stmt| literal_helper_read(stmt, helper.name.as_str(), directory))
+        .collect::<Option<_>>()?;
+    Some(LocalPathReads {
+        constructor,
+        leaves,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ModulePathReads {
+    pub(crate) directory: String,
+    pub(crate) leaves: BTreeSet<String>,
+}
+
+/// Require a closed test module consisting of a single pathlib import, one
+/// directory helper and plain tests. The graph must still rule out other users.
+fn module_path_reads(
+    suite: &[Stmt],
+    config: &PyrnConfig,
+    provenance: &TopLevelProvenance,
+    rebindings: &BTreeSet<String>,
+) -> Option<ModulePathReads> {
+    let [
+        Stmt::ImportFrom(import),
+        Stmt::FunctionDef(helper),
+        callers @ ..,
+    ] = suite
+    else {
+        return None;
+    };
+    let name = helper.name.as_str();
+    if import.level != 0
+        || import.names.len() != 1
+        || callers.is_empty()
+        || name.starts_with("__")
+        || name.starts_with("pytest_")
+        || is_shared_module_hook_name(name)
+        || config.matches_test_function(name)
+        || provenance.binding_counts.get(name) != Some(&1)
+    {
+        return None;
+    }
+    let (directory, _) = directory_helper(helper, provenance, rebindings)?;
+    let mut leaves = BTreeSet::new();
+    for stmt in callers {
+        let Stmt::FunctionDef(f) = stmt else {
             return None;
         };
-        let Expr::BinOp(path) = method.value.as_ref() else {
-            return None;
-        };
-        let Expr::Call(base) = path.left.as_ref() else {
-            return None;
-        };
-        if !matches!(method.attr.as_str(), "read_text" | "read_bytes")
-            || !call.arguments.args.is_empty()
-            || !call.arguments.keywords.is_empty()
-            || !matches!(path.op, Operator::Div)
-            || !matches!(base.func.as_ref(), Expr::Name(n) if n.id.as_str() == helper.name.as_str())
-            || !base.arguments.args.is_empty()
-            || !base.arguments.keywords.is_empty()
+        if !config.matches_test_function(f.name.as_str())
+            || provenance.binding_counts.get(f.name.as_str()) != Some(&1)
+            || !plain_path_reader(f)
         {
             return None;
         }
-        let file = component(&path.right)?;
-        let joined = format!("{directory}/{file}");
-        if !is_valid_io_asset_path(&joined) {
-            return None;
+        for stmt in &f.body {
+            let (_, leaf) = literal_helper_read(stmt, name, directory)?;
+            leaves.insert(leaf);
         }
-        leaves.insert(path.range().start(), joined);
     }
-    Some(LocalPathReads {
-        constructor: ctor.range(),
+    Some(ModulePathReads {
+        directory: directory.to_owned(),
         leaves,
     })
 }

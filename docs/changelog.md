@@ -21,6 +21,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   with a local base or a supported SQLAlchemy declarative model (#479).
 - Keep each verbose test result on one line in CI and redirected output, including
   long parameter IDs. Explicit width settings still wrap results (#485).
+- Track individual files when an isolated test module reuses a directory helper
+  only for fixed file reads. Unread siblings no longer invalidate those tests (#481).
 
 ## [0.6.0] - 2026-12-12
 

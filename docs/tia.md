@@ -192,8 +192,28 @@ literal child with `read_text()` or `read_bytes()`. Listing the directory, passi
 helper to another function or building a filename dynamically keeps the directory
 dependency. Other reads of the same directory also keep their own dependencies.
 
-Module-level helpers may have callers in other files. To keep a shared helper precise,
-put the complete read inside it, for example `return (Path("docs") / "guide.md").read_text()`.
+!!! note "Unreleased"
+    [Literal file reads](changelog.md#unreleased) can also share a module-level
+    helper in an isolated test file. The example below tracks two named files.
+    Editing another file in `resources/` leaves the plan and cache keys unchanged.
+
+```python
+from pathlib import Path
+
+def resources() -> Path:
+    return Path("resources")
+
+def test_title():
+    assert (resources() / "title.txt").read_text(encoding="utf-8")
+
+def test_icon():
+    assert (resources() / "icons" / "small.png").read_bytes()
+```
+
+This narrower rule requires plain tests without arguments and only fixed reads.
+Imports of the test module, dynamic execution, hooks, or other possible callers
+can keep the directory dependency. For a helper shared across modules, put the
+complete read inside it, for example `return (Path("docs") / "guide.md").read_text()`.
 
 ## Dynamic tracing (PEP 669 + PEP 578 + `os.environ` proxy)
 
