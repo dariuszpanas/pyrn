@@ -1727,6 +1727,16 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         # Site packages in an in-checkout venv belong to the environment.
                         if _is_boot_site_asset(rel, is_symlink, tracer):
                             return
+                        # Pytest's own configuration is already fingerprinted.
+                        # Keep all other reads, including external plugins.
+                        if (
+                            col_cap is tracer._boot_collect_cap
+                            and rel == "pyproject.toml"
+                            and not is_symlink
+                            and tracer._workspace_config_read is not None
+                            and tracer._workspace_config_read()
+                        ):
+                            return
                         flags = args[2] if len(args) > 2 else None
                         if (
                             retained is tracer._retained_collection_cap
@@ -5912,6 +5922,7 @@ class _WorkerTracer:
         boot_site_dirs: tuple[str, ...] = (),
         trusted_pytest_dir: str = "",
         metadata_root_watch: bool = False,
+        workspace_config: bool = False,
     ) -> None:
         from _pytest.nodes import Node
         from pluggy import HookImpl, PluginManager
@@ -5924,6 +5935,10 @@ class _WorkerTracer:
         self._collection_dispatch_code = dispatch.__code__ if type(dispatch) is FunctionType else None
         self._collection_hook_impl = HookImpl
         self._trusted_pytest_dir = trusted_pytest_dir
+        self._workspace_config_read = (
+            _stock_workspace_config_read(trusted_pytest_dir, boot_site_dirs)
+            if workspace_config else None
+        )
         self._direct_param_guard = _stock_direct_param_guard(trusted_pytest_dir, boot_site_dirs)
         self._direct_param_trace: Any = None
         self.root = root.resolve()
@@ -11434,6 +11449,67 @@ def _inline_snapshot_completion_guard() -> Any:
     return check, yield_for_shutdown
 
 
+def _stock_workspace_config_read(trusted_pytest_dir: str, trusted_site_dirs: tuple[str, ...]) -> Any:
+    """Pin the direct pathlib read made by pytest's startup configuration loader."""
+    if not any(_is_under_dir(trusted_pytest_dir, directory) for directory in trusted_site_dirs):
+        return None
+    try:
+        from _pytest.config import findpaths
+
+        expected = os.path.normcase(os.path.join(trusted_pytest_dir, "config", "findpaths.py"))
+
+        def stock(name: str) -> CodeType:
+            fn = vars(findpaths)[name]
+            if (
+                type(fn) is not FunctionType or fn.__globals__ is not vars(findpaths)
+                or fn.__qualname__ != name
+                or os.path.normcase(os.path.realpath(fn.__code__.co_filename)) != expected
+            ):
+                raise ValueError(name)
+            return fn.__code__
+
+        locate = stock("locate_config")
+        determine = stock("determine_setup")
+        loaders = (
+            (stock("_parse_toml_file"), stock("_load_pyproject_toml"))
+            if "_load_pyproject_toml" in vars(findpaths)
+            else (stock("load_config_dict_from_file"),)
+        )
+        get_frame = sys._getframe
+        if type(get_frame) is not BuiltinFunctionType or get_frame.__self__ is not sys:
+            return None
+        path_open = Path.open.__code__
+        readers = tuple(
+            fn.__code__ for cls in Path.__mro__
+            if type(fn := vars(cls).get("read_text")) is FunctionType
+            and fn.__module__.split(".")[0] == "pathlib"
+        )
+    except Exception:
+        return None
+
+    def check() -> bool:
+        try:
+            frame = get_frame(2)  # check -> audit hook -> open
+            if frame.f_code is not path_open:
+                return False
+            frame = frame.f_back
+            if frame is None or not any(frame.f_code is code for code in readers):
+                return False
+            while frame is not None and any(frame.f_code is code for code in readers):
+                frame = frame.f_back
+            for code in loaders:
+                if frame is None or frame.f_code is not code:
+                    return False
+                frame = frame.f_back
+            if frame is not None and frame.f_code is locate:
+                frame = frame.f_back
+            return frame is not None and frame.f_code is determine
+        except Exception:
+            return False
+
+    return check
+
+
 def _stock_direct_param_guard(trusted_pytest_dir: str, trusted_site_dirs: tuple[str, ...]) -> Any:
     """Pin pytest's direct-param implementation before loading project plugins."""
     if not any(_is_under_dir(trusted_pytest_dir, directory) for directory in trusted_site_dirs):
@@ -14616,6 +14692,10 @@ def main() -> int:
         boot_site_dirs=_get_trusted_dirs()[1],
         trusted_pytest_dir=_get_trusted_dirs()[0],
         metadata_root_watch=cfg.get("metadata_root_watch") is True,
+        workspace_config=(
+            capture_boot_trace and boot_reflect_lines_loaded
+            and boot_reflect_lines.pop("\0workspace-config:v1", None) == []
+        ),
     )
     early_boot_requires_restart = early_assets is not None and early_assets.merge_into(tracer)
 

@@ -1727,6 +1727,7 @@ pub struct DependencyGraph {
     initializer_preamble_traces: BTreeMap<String, BTreeSet<String>>,
     /// Environment fingerprint (64-hex BLAKE3 of platform + python + lockfile + settings).
     pub env_fingerprint: String,
+    pub(crate) workspace: Option<crate::workspace::Workspace>,
     /// Project fingerprint (64-hex BLAKE3 of project identity + package roots).
     pub project_fingerprint: String,
     /// Files whose modification triggers conservative full-suite invalidation.
@@ -2063,6 +2064,9 @@ impl DependencyGraph {
         let tree_dsm = if !config.project_resolved {
             let detected_proj = PyrnConfig::from_tree(tree);
             config.project.follow_python_children |= detected_proj.follow_python_children;
+            if config.project.workspace.is_none() {
+                config.project.workspace = detected_proj.workspace;
+            }
             if config.project.source_roots.is_empty() {
                 config.project.source_roots = detected_proj.source_roots;
             }
@@ -4779,8 +4783,13 @@ impl DependencyGraph {
             global_trigger_files.insert(normalize_rel_path(extra));
         }
 
-        let env_fingerprint = compute_env_fingerprint(&config, &raw_hashes);
-        let project_fingerprint = compute_project_fingerprint(&source_roots, &raw_hashes);
+        let workspace = crate::workspace::Workspace::resolve(tree, &config.project);
+        let env_fingerprint = compute_env_fingerprint(&config, &raw_hashes, workspace.as_ref());
+        let project_fingerprint = compute_project_fingerprint(
+            &source_roots,
+            &raw_hashes,
+            crate::workspace::project_hash(tree, &config.project).as_ref(),
+        );
 
         let graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
         let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
@@ -5244,6 +5253,7 @@ impl DependencyGraph {
             passive_providers: BTreeMap::new(),
             test_reads_interpreter_prefix,
             initializer_preamble_traces,
+            workspace,
             env_fingerprint,
             project_fingerprint,
             global_trigger_files,
@@ -5783,6 +5793,10 @@ impl DependencyGraph {
             );
         }
         graph.index_fixture_inputs(dynamic, &per_test_active_fixtures);
+        if let Some(mut workspace) = graph.workspace.take() {
+            workspace.index_consumers(&graph);
+            graph.workspace = Some(workspace);
+        }
         graph.timings.graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
         graph.timings.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         graph
@@ -8259,6 +8273,18 @@ impl DependencyGraph {
         let mut triggered_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let removed_consumers =
             base.and_then(|tree| self.removed_consumers(tree, changed_specs, requested_tier));
+        let workspace_change = self.workspace.as_ref().and_then(|current| {
+            if requested_tier != ConfidenceTier::StrictImpacted
+                || !semantic_specs
+                    .iter()
+                    .any(|(path, _, _)| crate::workspace::is_manifest(path))
+            {
+                return None;
+            }
+            let mut old = current.previous(base?, &self.config.project)?;
+            old.index_consumers(self);
+            Some((current, old))
+        });
         let mut effective_helm_roots = self.helm_chart_roots.clone();
         if self.config.trusted_helm_chart_roots.is_none() {
             for (changed, changed_syms, _) in &semantic_specs {
@@ -8282,6 +8308,20 @@ impl DependencyGraph {
             if !matches!(changed_syms, ChangedSymbols::NonGlobalAssetOnly)
                 && self.is_global_trigger(changed)
             {
+                if crate::workspace::is_manifest(changed)
+                    && !matches!(changed_syms, ChangedSymbols::Deleted)
+                    && let Some((current, old)) = &workspace_change
+                {
+                    for file in self.tests_by_file.keys() {
+                        if current.fingerprint(file) != old.fingerprint(file) {
+                            impacted_map
+                                .entry(file.clone())
+                                .or_default()
+                                .insert(format!("workspace:{changed}"));
+                        }
+                    }
+                    continue;
+                }
                 effective_tier = ConfidenceTier::FullVerified;
                 full_fallback_reasons.push(format!("global trigger modified: {changed}"));
                 continue;
@@ -13743,7 +13783,11 @@ pub(crate) fn edge_is_only_repo_asset(detail: &EdgeDetail) -> bool {
         })
 }
 
-fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, String>) -> String {
+fn compute_env_fingerprint(
+    config: &GraphConfig,
+    raw_hashes: &BTreeMap<String, String>,
+    workspace: Option<&crate::workspace::Workspace>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_ENV_FP.as_bytes());
     hasher.update(b"\0");
@@ -13769,6 +13813,11 @@ fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, S
     ];
     for key_file in FIXED_ENV_FILES {
         if let Some(h) = raw_hashes.get(*key_file) {
+            let h = match (workspace, *key_file) {
+                (Some(w), "uv.lock") => &w.shared,
+                (Some(w), "pyproject.toml") => &w.project,
+                _ => h,
+            };
             hasher.update(key_file.as_bytes());
             hasher.update(b"=");
             hasher.update(h.as_bytes());
@@ -13789,6 +13838,7 @@ fn compute_env_fingerprint(config: &GraphConfig, raw_hashes: &BTreeMap<String, S
 fn compute_project_fingerprint(
     source_roots: &[String],
     raw_hashes: &BTreeMap<String, String>,
+    workspace_project: Option<&String>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_PROJECT_FP.as_bytes());
@@ -13807,6 +13857,10 @@ fn compute_project_fingerprint(
         "setup.cfg",
     ] {
         if let Some(h) = raw_hashes.get(cfg_file) {
+            let h = match (workspace_project, cfg_file) {
+                (Some(project), "pyproject.toml") => project,
+                _ => h,
+            };
             hasher.update(cfg_file.as_bytes());
             hasher.update(b"=");
             hasher.update(h.as_bytes());

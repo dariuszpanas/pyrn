@@ -443,6 +443,27 @@ Modifying, adding, or deleting any of these paths unconditionally escalates `eff
 
 Exception for linter-only edits: when a modification to `pyproject.toml` touches only pure linter/formatter `[tool.*]` tables (`ruff`, `black`, `isort`, `mypy`, `pyright`, `flake8`, `pylint`, `bandit`, `typos`, `codespell`, `pre-commit`, `pydocstyle`, `yapf`, `interrogate`) or an edit to an inactive `setup.cfg` touches only exact-case linter sections (comparing all other lines verbatim), `pyrn` classifies the diff as `ChangedSymbols::NonGlobalAssetOnly`—suppressing global `full_verified` fallback while still selecting any tests with explicit static or dynamic asset edges reading that config file.
 
+### Workspace dependency changes
+
+[Unreleased](changelog.md#unreleased). With [isolated uv workspaces](configuration.md#isolated-uv-workspaces)
+enabled, strict `pyrn plan --base`, `pyrn run --tia --base` and embedded plans
+with both trees resolve the root manifest and lock separately on each revision.
+PyRN follows group includes, runtime, development and optional dependency edges,
+including transitive dependencies. It compares the [same fingerprints](caching.md#workspace-dependency-keys)
+used for cache lookup. A private dependency change selects the owning member,
+tests outside declared members, and tests with evidence of cross-member imports,
+manifest reads or unresolved file access. A selected file reports
+`workspace:uv.lock` or `workspace:pyproject.toml`.
+
+Shared dependencies, root project dependencies, default or unassigned groups,
+pytest and plugin packages, and changes to build, source or test settings retain
+global invalidation. Marker-bearing requirements and their reachable packages
+are shared across environments. PyRN never drops a branch based on the host OS.
+The supported lock format is uv version 1, revisions 1 through 5, with a single
+locked record per normalized distribution name. Missing references, split
+resolutions, unsupported lock or workspace layouts, incomplete inputs,
+`extra_full_triggers`, and a path list without a base keep the full fallback.
+
 ### Unknown-path policy and deletions
 
 !!! note "Unreleased"

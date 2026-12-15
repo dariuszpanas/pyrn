@@ -39,6 +39,9 @@ pub enum UnknownPathPolicy {
 /// `pyproject.toml` (`[tool.pyrn]`, `[tool.hatch.build.targets.wheel]`), and `.pyrn.toml` / `pyrn.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PyrnConfig {
+    /// Explicit ownership contract for an isolated uv workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::workspace::WorkspaceConfig>,
     /// Test root directories (default: repository root `["."]`, matching pytest).
     pub testpaths: Vec<String>,
     /// Glob patterns matching test filenames (default: `["test_*.py", "*_test.py"]`).
@@ -179,6 +182,7 @@ pub const DEFAULT_NORECURSEDIRS: &[&str] = &[
 impl Default for PyrnConfig {
     fn default() -> Self {
         Self {
+            workspace: None,
             testpaths: vec![".".to_string()],
             python_files: vec!["test_*.py".to_string(), "*_test.py".to_string()],
             python_classes: vec!["Test*".to_string()],
@@ -225,6 +229,8 @@ impl Default for PyrnConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PyrnTomlFile {
+    #[serde(default)]
+    workspace: Option<crate::workspace::WorkspaceConfig>,
     #[serde(default)]
     testpaths: Option<Vec<String>>,
     #[serde(default)]
@@ -920,6 +926,9 @@ impl PyrnConfig {
     }
 
     fn merge_toml_struct(&mut self, parsed: PyrnTomlFile) {
+        if parsed.workspace.is_some() {
+            self.workspace = parsed.workspace;
+        }
         if let Some(v) = parsed.testpaths {
             self.testpaths = v;
         }

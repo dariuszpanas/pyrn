@@ -1100,8 +1100,11 @@ pub async fn execute_unified_run_with_env(
     // fingerprint so different virtualenvs/plugins/flags never collide. Fails closed (disables
     // CAS reads and seeding) when the interpreter environment or explicit config cannot be
     // fingerprinted soundly.
-    let auth_cfg_digest =
-        compute_authoritative_config_digest(base_config_tree_opt.as_ref().unwrap_or(&tree));
+    let workspace = (graph.has_isolated_workspace() && !use_daemon).then_some(&pyrn_cfg);
+    let auth_cfg_digest = compute_authoritative_config_digest(
+        base_config_tree_opt.as_ref().unwrap_or(&tree),
+        workspace,
+    );
     let auth_base_dir_for_fp = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
     let mut scoped_verify_outputs = BTreeSet::new();
     let runtime_fp_opt = if opts.cache
@@ -1133,6 +1136,7 @@ pub async fn execute_unified_run_with_env(
             &effective_interp_env,
             Some(&indexed_repo_files),
             &verified_outputs,
+            workspace,
         );
         if let Some((evidence, runtime_fp)) = computed {
             let interp_fp = evidence.interpreter;
@@ -1784,7 +1788,10 @@ pub async fn execute_unified_run_with_env(
             exec_cfg.reflect_symbol_lines = Some(graph.collect_reflect_symbol_lines());
         }
         if exec_cfg.trace {
-            let plan = graph.fixture_trace_plan();
+            let mut plan = graph.fixture_trace_plan();
+            if workspace.is_some() {
+                plan.insert("\0workspace-config:v1".to_owned(), Vec::new());
+            }
             if !plan.is_empty() {
                 exec_cfg
                     .reflect_symbol_lines
@@ -3193,6 +3200,7 @@ fn hash_explicit_pytest_configs(
         env_addopts_tokens,
         extra_pytest_args,
         indexed_repo_py_files,
+        None,
     )
 }
 
@@ -3203,6 +3211,7 @@ fn hash_explicit_pytest_configs_with_auth_base(
     env_addopts_tokens: &[String],
     extra_pytest_args: &[String],
     indexed_repo_py_files: Option<&BTreeSet<String>>,
+    workspace: Option<&PyrnConfig>,
 ) -> (bool, Option<String>) {
     let mut explicit_cfg_paths: Vec<PathBuf> = Vec::new();
     let mut override_pythonpaths: Vec<String> = Vec::new();
@@ -3316,6 +3325,16 @@ fn hash_explicit_pytest_configs_with_auth_base(
                 hasher.update(&(loc.len() as u64).to_le_bytes());
                 hasher.update(loc.as_bytes());
             }
+            // Private group rows are already covered by the member keys.
+            // Keep explicit configs and every pytest setting byte-sensitive
+            // outside the opt-in workspace contract.
+            let bytes = if let Some(config) = workspace
+                && auto_cfg == auto_detect_canon.join("pyproject.toml")
+            {
+                pyrn_core::workspace::pytest_config_projection(&bytes, config).unwrap_or(bytes)
+            } else {
+                bytes
+            };
             hasher.update(&(bytes.len() as u64).to_le_bytes());
             hasher.update(&bytes);
         }
@@ -3718,6 +3737,7 @@ pub(crate) fn compute_runtime_env_fingerprint(
         env_map,
         indexed_repo_py_files,
         &BTreeSet::new(),
+        None,
     )
 }
 
@@ -3747,6 +3767,7 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     env_map: &BTreeMap<String, String>,
     indexed_repo_py_files: Option<&BTreeSet<String>>,
     verified_outputs: &BTreeSet<String>,
+    workspace: Option<&PyrnConfig>,
 ) -> Option<(env_fp::InterpreterFingerprintEvidence, String)> {
     let env_addopts_tokens = sanitized_env_addopts_tokens(config_file, extra_pytest_args, env_map);
     let (config_file_fp_valid, config_file_hash) = hash_explicit_pytest_configs_with_auth_base(
@@ -3756,6 +3777,7 @@ fn compute_runtime_env_fingerprint_with_auth_base(
         &env_addopts_tokens,
         extra_pytest_args,
         indexed_repo_py_files,
+        workspace,
     );
     if !config_file_fp_valid {
         return None;
@@ -3832,7 +3854,10 @@ fn compute_runtime_env_fingerprint_with_auth_base(
     Some((evidence, rt_fp))
 }
 
-fn compute_authoritative_config_digest(cfg_tree: &InMemoryTree) -> String {
+fn compute_authoritative_config_digest(
+    cfg_tree: &InMemoryTree,
+    workspace: Option<&PyrnConfig>,
+) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"pyrn.auth-root-cfg.v1\0");
     for rel in pyrn_core::AUTHORITATIVE_CONFIG_PATHS {
@@ -3840,6 +3865,21 @@ fn compute_authoritative_config_digest(cfg_tree: &InMemoryTree) -> String {
         h.update(rel.as_bytes());
         match cfg_tree.get(rel) {
             Some(bytes) => {
+                // Git can store LF for a CRLF checkout. Normalize only PyRN's
+                // own parsed settings here. File dependency edges stay raw.
+                let projection = workspace.and_then(|config| match *rel {
+                    "pyproject.toml" => {
+                        pyrn_core::workspace::pytest_config_projection(bytes, config)
+                    }
+                    ".pyrn.toml" | "pyrn.toml" => Some(
+                        std::str::from_utf8(bytes)
+                            .ok()?
+                            .replace("\r\n", "\n")
+                            .into_bytes(),
+                    ),
+                    _ => None,
+                });
+                let bytes = projection.as_deref().unwrap_or(bytes);
                 h.update(&[1u8]);
                 h.update(&(bytes.len() as u64).to_le_bytes());
                 h.update(bytes);
@@ -5188,6 +5228,11 @@ fn compute_project_fp_prefix(tree: &InMemoryTree, project: &PyrnConfig) -> Strin
         "setup.cfg",
     ] {
         if let Some(h) = tree.raw_blob_hash(cfg_file) {
+            let h = if cfg_file == "pyproject.toml" {
+                pyrn_core::workspace::project_hash(tree, project).unwrap_or(h)
+            } else {
+                h
+            };
             hasher.update(cfg_file.as_bytes());
             hasher.update(b"=");
             hasher.update(h.as_bytes());

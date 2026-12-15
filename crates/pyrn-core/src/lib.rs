@@ -21,6 +21,7 @@ pub mod parser;
 pub mod policy;
 pub mod receipt;
 pub mod tree;
+pub mod workspace;
 
 #[cfg(feature = "cache")]
 pub mod cache;

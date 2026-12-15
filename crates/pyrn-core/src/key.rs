@@ -641,6 +641,10 @@ impl DependencyGraph {
             key_hasher.update(b"\0");
             key_hasher.update(self.env_fingerprint.as_bytes());
             key_hasher.update(b"\0");
+            if let Some(workspace) = &self.workspace {
+                key_hasher.update(workspace.fingerprint(&t.file_path).as_bytes());
+                key_hasher.update(b"\0");
+            }
             key_hasher.update(tier.as_str().as_bytes());
             key_hasher.update(b"\0");
             key_hasher.update(t.nodeid.as_bytes());
@@ -806,6 +810,10 @@ impl DependencyGraph {
         key_hasher.update(b"\0");
         key_hasher.update(self.env_fingerprint.as_bytes());
         key_hasher.update(b"\0");
+        if let Some(workspace) = &self.workspace {
+            key_hasher.update(workspace.fingerprint(tf).as_bytes());
+            key_hasher.update(b"\0");
+        }
         key_hasher.update(tier.as_str().as_bytes());
         key_hasher.update(b"\0");
         key_hasher.update(tf.as_bytes());

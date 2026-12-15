@@ -84,6 +84,42 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
     uses full content hashing or disables result caching when startup cannot be fingerprinted.
     While the setting is active for a run, pyrn collects empty files directly.
 
+### Isolated uv workspaces
+
+[Unreleased](changelog.md#unreleased). By default a root dependency change runs the
+whole suite. If a workspace enforces private dependency boundaries, declare every
+non-root member in `.pyrn.toml` and list the root dependency groups each member uses.
+
+```toml
+[workspace]
+isolated = true
+shared_packages = ["company-test-hooks"]
+
+[workspace.members]
+"packages/cli" = ["command-line"]
+"packages/api" = []
+```
+
+This example assigns the root `command-line` group and its included groups to the CLI.
+The API still owns its locked runtime dependencies. Both members depend on the shared
+test hooks. Use `[tool.pyrn.workspace]` and `[tool.pyrn.workspace.members]` when
+placing the same settings in the root `pyproject.toml`.
+
+Only enable this when tests and fixtures cannot rely on another member's private
+packages, including through optional imports, environment inspection or startup
+hooks. Declare all globally visible packages in `shared_packages`, including any
+plugins with distribution names unrelated to pytest. PyRN uses your declaration
+for selection and caching. It does not install packages or create separate virtual
+environments. A wrong declaration can skip affected tests.
+
+Use exact, non-overlapping, repository-relative paths. The root uv workspace must
+list matching directories or one-level globs such as `packages/*`. Each member
+needs a `pyproject.toml` with a static project name matching its locked editable or
+virtual path. Keep the lock current. Use a trusted base with the same declaration
+and disable pytest plugin autoload (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`) when no
+external hooks are needed. Without evidence that collection is isolated, the
+[workspace checks](tia.md#workspace-dependency-changes) keep the global fallback.
+
 ### Worker identity
 
 !!! note "Unreleased"

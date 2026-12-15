@@ -538,14 +538,14 @@ pub fn git_changed_specs_with_base_signals(
     base_ref: &str,
     config: &PyrnConfig,
 ) -> Result<GitChangedSpecsWithBase> {
-    changed_specs_and_deletions(repo_root, base_ref, config).map(|(diff, _)| diff)
+    changed_specs_and_preimages(repo_root, base_ref, config, None).map(|(diff, _)| diff)
 }
 
-/// Reconstruct a base for an exclusively deleted set of regular Python files
-/// without checking out or copying the unchanged candidate blobs.
+/// Overlay historical inputs needed by the deletion or workspace proof without
+/// checking out or copying the unchanged candidate blobs.
 pub struct GitDeletionBase<'a> {
     candidate: &'a dyn TreeSource,
-    removed: InMemoryTree,
+    previous: InMemoryTree,
     paths: Vec<String>,
 }
 
@@ -554,46 +554,88 @@ impl TreeSource for GitDeletionBase<'_> {
         &self.paths
     }
     fn get(&self, path: &str) -> Option<&[u8]> {
-        self.candidate.get(path).or_else(|| self.removed.get(path))
+        self.previous.get(path).or_else(|| self.candidate.get(path))
     }
     fn contains(&self, path: &str) -> bool {
-        self.candidate.contains(path) || self.removed.contains(path)
+        self.candidate.contains(path) || self.previous.contains(path)
     }
     fn raw_blob_hash(&self, path: &str) -> Option<String> {
-        self.candidate
+        self.previous
             .raw_blob_hash(path)
-            .or_else(|| self.removed.raw_blob_hash(path))
+            .or_else(|| self.candidate.raw_blob_hash(path))
     }
 }
 
-/// Return the normal diff and, only for a complete mixed test/source deletion,
-/// the previous tree recovered from the same Git object batch.
+/// Return the normal diff and the preimages needed to prove an isolated
+/// workspace edit or a complete mixed test/source deletion.
 pub fn git_changed_specs_with_deletion_base<'a>(
     repo_root: &Path,
     base_ref: &str,
     config: &PyrnConfig,
     candidate: &'a dyn TreeSource,
 ) -> Result<(GitChangedSpecsWithBase, Option<GitDeletionBase<'a>>)> {
-    let (diff, removed) = changed_specs_and_deletions(repo_root, base_ref, config)?;
-    let base = removed
-        .filter(|tree| tree.paths().iter().all(|p| !candidate.contains(p)))
-        .map(|removed| {
-            let mut paths = candidate.paths().to_vec();
-            paths.extend_from_slice(removed.paths());
-            paths.sort_unstable();
-            GitDeletionBase {
-                candidate,
-                removed,
-                paths,
-            }
-        });
+    let (diff, previous) =
+        changed_specs_and_preimages(repo_root, base_ref, config, Some(candidate))?;
+    let base = previous.map(|previous| {
+        let mut paths = candidate.paths().to_vec();
+        paths.extend_from_slice(previous.paths());
+        paths.sort_unstable();
+        paths.dedup();
+        GitDeletionBase {
+            candidate,
+            previous,
+            paths,
+        }
+    });
     Ok((diff, base))
 }
 
-fn changed_specs_and_deletions(
+fn workspace_preimages(
+    repo_root: &Path,
+    resolved_base: &str,
+    git_prefix: &str,
+    config: &PyrnConfig,
+    specs: &[ChangedFileSpec],
+) -> Option<InMemoryTree> {
+    let policy = config.workspace.as_ref()?;
+    if !policy.isolated
+        || !specs
+            .iter()
+            .any(|spec| crate::workspace::is_manifest(&spec.path))
+        || specs.iter().any(|spec| {
+            (crate::workspace::is_manifest(&spec.path) && !spec.is_content_only_regular_edit)
+                || matches!(spec.path.as_str(), "pyrn.toml" | ".pyrn.toml")
+                || spec.path.ends_with("/pyproject.toml")
+        })
+    {
+        return None;
+    }
+    let paths: Vec<_> = ["uv.lock", "pyproject.toml", ".pyrn.toml", "pyrn.toml"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(policy.members.keys().map(|p| format!("{p}/pyproject.toml")))
+        .collect();
+    let batch = paths
+        .iter()
+        .map(|p| format!("{resolved_base}:{git_prefix}{p}"))
+        .collect::<Vec<_>>();
+    let blobs = git_cat_file_batch_strict(repo_root, &batch).ok()?;
+    let mut tree = InMemoryTree::default();
+    for (path, blob) in paths.into_iter().zip(blobs) {
+        match blob {
+            Some(bytes) => tree.insert(path, bytes),
+            None if matches!(path.as_str(), ".pyrn.toml" | "pyrn.toml") => {}
+            None => return None,
+        }
+    }
+    (PyrnConfig::from_tree(&tree).workspace.as_ref() == Some(policy)).then_some(tree)
+}
+
+fn changed_specs_and_preimages(
     repo_root: &Path,
     base_ref: &str,
     config: &PyrnConfig,
+    candidate: Option<&dyn TreeSource>,
 ) -> Result<(GitChangedSpecsWithBase, Option<InMemoryTree>)> {
     let resolved_base = resolve_git_base_ref(repo_root, base_ref)?;
 
@@ -885,12 +927,17 @@ fn changed_specs_and_deletions(
         specs.push(ChangedFileSpec::all(path).with_content_only_regular_edit(is_cor));
     }
     specs.sort_by(|a, b| a.path.cmp(&b.path));
+    let previous = candidate.and_then(|candidate| {
+        removed
+            .filter(|tree| tree.paths().iter().all(|p| !candidate.contains(p)))
+            .or_else(|| workspace_preimages(repo_root, &resolved_base, &git_prefix, config, &specs))
+    });
     Ok((
         GitChangedSpecsWithBase {
             specs,
             base_indicated_django,
         },
-        removed,
+        previous,
     ))
 }
 

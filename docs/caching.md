@@ -260,6 +260,23 @@ readable; old entries can be pruned normally and are never reused as v3 evidence
 - **CLI / runner storage partition (`test_cache.env_fingerprint` -> `pyrn.cas-env.v5`)**: computed by `pyrn-runner` when querying or seeding `CasTestCache`, combining `pyrn.env-fp.v1` with `pyrn.runtime-env.v2` (resolved Python binary, stdlib, `site-packages` modules/extensions/metadata/package data, `[pytest11]` entry points, `.pth`/editable targets, `PYTHONPATH`, runtime Python/pytest/coverage env vars, explicit or authoritative `--base` pytest config files, sanitized `PYTEST_ADDOPTS`, and `--` extra pytest args), authoritative `--base` configuration digests (`pyrn.auth-root-cfg.v1`), plus `-m <markers>` and `-k <keyword>`.
 - **Outside the cache key (rely on taint rules or explicit configuration)**: live external databases or network services (unless caught by static `network:*` calls, PEP 578 `socket.connect` / `subprocess.Popen` taints, or `[tia].tainted_markers` / `tainted_fixtures`), wall-clock time and unseeded randomness, OS shared libraries outside Python `site-packages` (unless tracked via `uv.lock`/container image), and native C-extension `getenv()` calls that bypass Python's `os.environ` mapping (declare custom prefixes in `[tia].env_allowlist_prefixes`).
 
+### Workspace dependency keys
+
+[Unreleased](changelog.md#unreleased). For a verified
+[isolated uv workspace](configuration.md#isolated-uv-workspaces), PyRN hashes the
+root configuration separately from dependency groups. The environment key
+covers the shared groups, shared package records and lock settings. Each test
+result and empty collection key adds its member manifest, private groups and
+complete private package records, including artifacts. This preserves unrelated
+entries after a private constraint or transitive package change. Raw reads of
+the manifests remain file dependencies. The worker distinguishes pytest's own
+configuration read from reads by tests and plugins.
+
+The runner still fingerprints the installed interpreter, site packages and
+active pytest settings. Updating a shared installation can invalidate all
+entries even when the [source change](tia.md#workspace-dependency-changes)
+selects a single member. Unsupported inputs use the ordinary global file hashes.
+
 ### Mathematical duality with symbol-level TIA
 
 Under `StrictImpacted` with `symbol_level_tia = true`, dependency hashing and impact analysis use
