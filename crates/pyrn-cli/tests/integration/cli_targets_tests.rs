@@ -41,6 +41,48 @@ fn find_test_python() -> Option<String> {
 }
 
 #[test]
+fn cli_plan_exposes_only_proven_fixture_consumers_when_plugins_are_disabled() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    fs::write(root.join("provider.py"), "VALUE = 1\n").unwrap();
+    fs::write(root.join("conftest.py"),
+        "import pytest\n@pytest.fixture\ndef client():\n    from provider import VALUE\n    return VALUE\n").unwrap();
+    fs::write(
+        root.join("test_mixed.py"),
+        "def test_client(client):\n    assert client\n\ndef test_other():\n    assert True\n",
+    )
+    .unwrap();
+    let plan = |disabled: bool, json: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyrn"));
+        cmd.current_dir(root)
+            .args(["--plain", "plan", "--changed", "provider.py"])
+            .env_remove("PYTEST_PLUGINS")
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("PYTEST_DISABLE_PLUGIN_AUTOLOAD");
+        if disabled {
+            cmd.env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1");
+        }
+        if json {
+            cmd.arg("--json");
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let json: serde_json::Value = serde_json::from_str(&plan(true, true)).unwrap();
+    assert_eq!(json["selected_nodeids_count"], 1);
+    assert_eq!(
+        json["impact"]["selected_nodeids_by_file"]["test_mixed.py"],
+        serde_json::json!(["test_mixed.py::test_client"])
+    );
+    let text = plan(true, false);
+    assert!(text.contains("test_mixed.py::test_client"), "{text}");
+    let broad: serde_json::Value = serde_json::from_str(&plan(false, true)).unwrap();
+    assert_eq!(broad["selected_nodeids_count"], 2);
+    assert!(broad["impact"].get("selected_nodeids_by_file").is_none());
+}
+
+#[test]
 fn cli_exits_with_code_2_on_nonexistent_target_and_malformed_nodeid() {
     let repo = tempfile::tempdir().expect("temp repo");
     fs::create_dir_all(repo.path().join("tests")).unwrap();

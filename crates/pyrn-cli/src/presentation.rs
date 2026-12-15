@@ -1100,7 +1100,11 @@ impl RichOutput {
                 if idx > 0 {
                     file_text.push("\n");
                 }
-                file_text.push(f.clone());
+                match imp.selected_nodeids_by_file.get(f) {
+                    Some(ids) if all_files || ids.len() == 1 => file_text.push(ids.join("\n")),
+                    Some(ids) => file_text.push(format!("{f}  ({} tests selected)", ids.len())),
+                    None => file_text.push(f.clone()),
+                }
                 if let Some(reasons) = reasons_by_file.get(f.as_str())
                     && !reasons.is_empty()
                 {

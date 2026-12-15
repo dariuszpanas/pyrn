@@ -137,6 +137,10 @@ pub struct PyrnConfig {
     /// Exact external imports that cannot supply a package fixture in a package conftest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub non_fixture_imports: Vec<String>,
+    /// Runner-only hint. Active external plugins or options may request fixtures
+    /// outside the project sources. Never read this from project configuration.
+    #[serde(skip)]
+    pub implicit_fixture_requests: bool,
     /// Expose the worker slot as `PYTEST_XDIST_WORKER=gw<N>` without loading pytest-xdist.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub xdist_worker_id: bool,
@@ -201,6 +205,7 @@ impl Default for PyrnConfig {
             tia_exclude: Vec::new(),
             exempt_dynamic_imports: Vec::new(),
             non_fixture_imports: Vec::new(),
+            implicit_fixture_requests: false,
             xdist_worker_id: false,
             max_workers: None,
             worker_mem_mb: None,

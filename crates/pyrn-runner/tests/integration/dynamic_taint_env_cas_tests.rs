@@ -63,6 +63,104 @@ fn clean_env() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
+async fn fixture_provider_keeps_partial_execution_cache_and_exported_traces_consistent() {
+    let Some(python) = test_python() else { return };
+    if !Command::new(&python)
+        .args(["-c", "import sys; sys.exit(sys.version_info < (3, 12))"])
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return;
+    }
+    const CLIENT: &str = "tests/test_mixed.py::test_client";
+    const PLAIN: &str = "tests/test_mixed.py::test_plain";
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let trace = temp.path().join("trace.json");
+    let mut env = clean_env();
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into());
+    env.insert("PYTEST_PLUGINS".into(), ENV_REMOVE_SENTINEL.into());
+    write_text(&repo.join("pytest.ini"), "[pytest]\npythonpath = .\n");
+    write_text(
+        &repo.join("tests/conftest.py"),
+        "import pytest\n@pytest.fixture\ndef client():\n    from provider import number\n    return number()\n",
+    );
+    write_text(
+        &repo.join("tests/test_mixed.py"),
+        "def test_client(client):\n    assert client >= 40\n\ndef test_plain():\n    assert True\n",
+    );
+    let source = repo.join("provider.py");
+    write_text(&source, "def number():\n    return 42\n");
+    let opts = |tia: bool, cache: bool| UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(temp.path().join("cache")),
+            env_overrides: env.clone(),
+            trace_granularity: "symbol".into(),
+            ..RunConfig::default()
+        },
+        tia,
+        cache,
+        changed_files: vec!["provider.py".into()],
+        trace_out: cache.then(|| trace.clone()),
+        ..UnifiedRunOptions::default()
+    };
+    let seed = execute_unified_run(&opts(false, true)).await.unwrap();
+    assert_eq!(seed.report.passed, 2, "{seed:?}");
+    assert_eq!(seed.cache_seeded, 2, "{seed:?}");
+
+    write_text(&source, "def number():\n    return 411\n");
+    for cache in [false, true] {
+        let run = execute_unified_run(&opts(true, cache)).await.unwrap();
+        assert_eq!(run.report.results.len(), 1, "cache={cache}: {run:?}");
+        assert_eq!(run.report.results[0].nodeid, CLIENT);
+        assert_eq!(run.report.passed, 1);
+    }
+    let saved: DynamicTraceFile = serde_json::from_slice(&fs::read(&trace).unwrap()).unwrap();
+    let index = DynamicTraceIndex::from_trace_file(saved);
+    assert!(index.by_nodeid.contains_key(PLAIN));
+    assert!(index.by_nodeid.contains_key(CLIENT));
+    let repeat = execute_unified_run(&opts(false, true)).await.unwrap();
+    assert_eq!(repeat.report.tests_cached, 2, "{repeat:?}");
+
+    let mut autoload = opts(true, false);
+    autoload.run.env_overrides.insert(
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(),
+        ENV_REMOVE_SENTINEL.into(),
+    );
+    let broad = execute_unified_run(&autoload).await.unwrap();
+    assert_eq!(broad.report.results.len(), 2, "{broad:?}");
+    let mut filtered = opts(true, false);
+    filtered.run.targets = vec![PLAIN.into()];
+    let unrelated = execute_unified_run(&filtered).await.unwrap();
+    assert!(unrelated.report.results.is_empty(), "{unrelated:?}");
+
+    write_text(&source, "def number():\n    return 1\n");
+    let impacted = execute_unified_run(&opts(true, true)).await.unwrap();
+    assert_eq!(impacted.report.failed, 1, "{impacted:?}");
+    assert_eq!(impacted.report.results.len(), 1);
+    assert_eq!(impacted.report.results[0].nodeid, CLIENT);
+    let full = Command::new(python)
+        .current_dir(&repo)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .env_remove("PYTEST_ADDOPTS")
+        .env_remove("PYTEST_PLUGINS")
+        .args(["-m", "pytest", "-q"])
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&full.stdout);
+    assert_eq!(full.status.code(), Some(1), "{output}");
+    assert!(
+        output.contains(CLIENT) && output.contains("1 failed, 1 passed"),
+        "{output}"
+    );
+}
+
+#[tokio::test]
 async fn external_pytest_collection_hook_reads_invalidate_cached_results() {
     let Some(python) = test_python() else {
         return;

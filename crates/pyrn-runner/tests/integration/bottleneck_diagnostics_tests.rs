@@ -76,6 +76,7 @@ fn mk_impact(
         tainted_test_nodes: 0,
         reduction_pct: reduction,
         impacted: impacted_files,
+        selected_nodeids_by_file: Default::default(),
         eval_ms: 1.0,
     }
 }

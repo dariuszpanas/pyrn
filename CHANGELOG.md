@@ -24,6 +24,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
   long parameter IDs. Explicit width settings still wrap results (#485).
 - Track individual files when an isolated test module reuses a directory helper
   only for fixed file reads. Unread siblings no longer invalidate those tests (#481).
+- Select individual consumers of simple function-scoped fixture providers in strict
+  plans and runs. Preserve unaffected results and traces in the same file (#480).
 
 ## [0.6.0] - 2026-12-12
 

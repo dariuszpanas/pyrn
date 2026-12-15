@@ -26,6 +26,7 @@ use crate::tree::{
     normalize_rel_path,
 };
 
+mod fixture_scope;
 mod passive_provider;
 
 /// Safety classification for content-addressed caching.
@@ -915,6 +916,10 @@ pub struct ChangedFileSpec {
     /// symlinked, or mode-changed). Defaults to `false` (fail-closed).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_content_only_regular_edit: bool,
+    /// In-memory comparison of two passive providers with the same exports.
+    /// Unknown bases and serialized change lists keep eager imports shared.
+    #[serde(skip)]
+    pub same_fixture_exports: bool,
 }
 
 impl ChangedFileSpec {
@@ -924,6 +929,7 @@ impl ChangedFileSpec {
             path: normalize_rel_path(&path.into()),
             symbols: ChangedSymbols::All,
             is_content_only_regular_edit: false,
+            same_fixture_exports: false,
         }
     }
 
@@ -933,6 +939,7 @@ impl ChangedFileSpec {
             path: normalize_rel_path(&path.into()),
             symbols,
             is_content_only_regular_edit: false,
+            same_fixture_exports: false,
         }
     }
 
@@ -942,6 +949,7 @@ impl ChangedFileSpec {
             path: normalize_rel_path(&path.into()),
             symbols: ChangedSymbols::Deleted,
             is_content_only_regular_edit: false,
+            same_fixture_exports: false,
         }
     }
 
@@ -1706,8 +1714,8 @@ pub struct DependencyGraph {
     pub test_safety: Vec<CacheSafety>,
     test_deferred_fixture_teardown: Vec<bool>,
     pub(crate) test_boot_absent_assets: BTreeMap<String, Vec<String>>,
-    /// Strict cache only. File -> leaf asset -> indices of verified non-readers.
-    pub(crate) case_asset_exclusions: BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>,
+    /// File -> isolated fixture provider or leaf asset -> indices of proven non-consumers.
+    pub(crate) case_leaf_exclusions: BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>,
     passive_providers: BTreeMap<String, passive_provider::Proof>,
     pub(crate) test_reads_interpreter_prefix: Vec<bool>,
     /// Initializers observed only entering module code in each verified test file.
@@ -1940,6 +1948,9 @@ pub struct ImpactResult {
     pub tainted_test_nodes: usize,
     pub reduction_pct: f64,
     pub impacted: Vec<ImpactedTestFile>,
+    /// Base nodeids for partial files. An absent entry selects the entire file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub selected_nodeids_by_file: BTreeMap<String, Vec<String>>,
     pub eval_ms: f64,
 }
 
@@ -2202,6 +2213,20 @@ impl DependencyGraph {
 
         narrow_module_path_reads(&mut py_files, all_paths, &config.project, dynamic);
 
+        // An ini-level usefixtures applies without a test parameter. Keep
+        // fixture-local imports shared until these requests can be resolved.
+        if let Some(path) = config.project.pytest_config_source.as_deref() {
+            if let Some(raw) = tree.get(path) {
+                let options = String::from_utf8_lossy(raw).to_ascii_lowercase();
+                if options.contains("usefixtures") {
+                    config.conftest_policy = ConftestPolicy::StrictAllImports;
+                }
+                config.project.implicit_fixture_requests |= options.contains("addopts");
+            } else {
+                config.project.implicit_fixture_requests = true;
+            }
+        }
+
         // 2. Discover Python source roots (`src/` layout via pyproject.toml + auto-detect)
         let source_roots = detect_source_roots(&config.project, &py_files);
 
@@ -2323,6 +2348,7 @@ impl DependencyGraph {
                     .extend(parsed.symbols.keys().cloned());
                 parsed.has_pure_static_collection_surface = false;
                 parsed.has_pure_static_import_surface = false;
+                parsed.fixture_surface = None;
                 for imp in &mut parsed.imports {
                     imp.in_fixture_scope_filtered = false;
                 }
@@ -5171,7 +5197,7 @@ impl DependencyGraph {
             test_safety,
             test_deferred_fixture_teardown: per_test_deferred_non_fn_teardown.clone(),
             test_boot_absent_assets,
-            case_asset_exclusions: BTreeMap::new(),
+            case_leaf_exclusions: BTreeMap::new(),
             passive_providers: BTreeMap::new(),
             test_reads_interpreter_prefix,
             initializer_preamble_traces,
@@ -5713,6 +5739,7 @@ impl DependencyGraph {
                 &test_has_untraced_non_fn_fixture,
             );
         }
+        graph.index_fixture_inputs(dynamic, &per_test_active_fixtures);
         graph.timings.graph_build_ms = graph_start.elapsed().as_secs_f64() * 1000.0;
         graph.timings.total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         graph
@@ -5847,7 +5874,7 @@ impl DependencyGraph {
                 }
             }
             if !candidates.is_empty() {
-                self.case_asset_exclusions.insert(file.clone(), candidates);
+                self.case_leaf_exclusions.insert(file.clone(), candidates);
             }
         }
     }
@@ -9036,12 +9063,53 @@ impl DependencyGraph {
         let mut impacted_test_nodes = 0usize;
         let mut tainted_test_nodes = 0usize;
 
+        let can_filter_fixtures = effective_tier == ConfidenceTier::StrictImpacted
+            && use_symbol_tia
+            && !semantic_changed.is_empty()
+            && comment_or_format_only.is_empty()
+            && !self.case_leaf_exclusions.is_empty()
+            && changed_specs
+                .iter()
+                .all(|spec| self.fixture_edit_is_isolated(spec));
+        let mut selected_nodeids_by_file = BTreeMap::new();
         for (tf, reasons) in impacted_map {
-            let idxs = self
+            let mut idxs = self
                 .tests_by_file
                 .get(&tf)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let selected;
+            // Every changed input must be isolated for the same case. A
+            // concurrent guard, hook, unknown or shared edit keeps the file.
+            if can_filter_fixtures
+                && let Some(providers) = self.case_leaf_exclusions.get(&tf)
+                && semantic_changed
+                    .iter()
+                    .all(|p| self.py_files.contains_key(p) && providers.contains_key(p))
+            {
+                selected = idxs
+                    .iter()
+                    .copied()
+                    .filter(|idx| {
+                        semantic_changed
+                            .iter()
+                            .any(|path| !providers[path].contains(idx))
+                    })
+                    .collect::<Vec<_>>();
+                if selected.is_empty() {
+                    continue;
+                }
+                if selected.len() < idxs.len() {
+                    selected_nodeids_by_file.insert(
+                        tf.clone(),
+                        selected
+                            .iter()
+                            .map(|&idx| self.tests[idx].nodeid.clone())
+                            .collect(),
+                    );
+                    idxs = &selected;
+                }
+            }
             let has_tainted = idxs.iter().any(|&i| self.test_safety[i].is_tainted());
             tainted_test_nodes += idxs
                 .iter()
@@ -9105,6 +9173,7 @@ impl DependencyGraph {
             tainted_test_nodes,
             reduction_pct,
             impacted,
+            selected_nodeids_by_file,
             eval_ms: start.elapsed().as_secs_f64() * 1000.0,
         }
     }

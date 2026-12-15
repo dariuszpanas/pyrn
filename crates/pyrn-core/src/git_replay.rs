@@ -749,8 +749,7 @@ pub fn git_changed_specs_with_base_signals(
                         base_django = true;
                     }
                     let pa = parse_python_file(&path, &after, &raw_a, config);
-                    let syms = diff_python_symbols(&pb, &pa);
-                    return (ChangedFileSpec::with_symbols(path, syms), base_django);
+                    return (ChangedFileSpec::python_edit(&path, &pb, &pa), base_django);
                 }
                 if (path == "pyproject.toml" || path == "setup.cfg")
                     && is_non_test_config_edit(&path, &before, &after, config)

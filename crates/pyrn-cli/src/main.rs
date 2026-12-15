@@ -1663,6 +1663,12 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         None
     };
 
+    // Static planning cannot inspect the worker's installed pytest11 hooks.
+    if std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(|v| v.is_empty()) {
+        authoritative_config
+            .get_or_insert(cand_cfg)
+            .implicit_fixture_requests = true;
+    }
     let mut opts = PlanOptions {
         tier,
         role,

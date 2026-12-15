@@ -17,7 +17,7 @@ use crate::dynamic::DynamicTraceIndex;
 use crate::graph::{CacheSafety, ChangedFileSpec, DependencyGraph, GraphConfig, ImpactResult};
 pub use crate::graph::{is_django_synthetic_deleted_path, is_django_synthetic_path_for_tree};
 use crate::key::TestCacheKeyRecord;
-use crate::parser::{ParsedPyFile, diff_python_symbols, parse_python_file};
+use crate::parser::{ParsedPyFile, parse_python_file};
 use crate::receipt::{CompactReceipt, ConfidenceTier, ExecVerdict, RunMetrics, SlotRole};
 use crate::tree::{DOMAIN_RAW_BLOB, TreeSource, blake3_domain_hex};
 
@@ -123,14 +123,16 @@ fn diff_trees_with_symbols_cached(
                 (Some(b), Some(c)) if path.ends_with(".py") => {
                     let raw_b = blake3_domain_hex(DOMAIN_RAW_BLOB, b);
                     let parsed_b = parse_python_file(path, b, &raw_b, config);
-                    let syms = if let Some(cached_c) = candidate_parsed.and_then(|m| m.get(path)) {
-                        diff_python_symbols(&parsed_b, cached_c)
-                    } else {
-                        let raw_c = blake3_domain_hex(DOMAIN_RAW_BLOB, c);
-                        let parsed_c = parse_python_file(path, c, &raw_c, config);
-                        diff_python_symbols(&parsed_b, &parsed_c)
-                    };
-                    Some(ChangedFileSpec::with_symbols(path, syms))
+                    let parsed_c;
+                    let candidate =
+                        if let Some(cached_c) = candidate_parsed.and_then(|m| m.get(path)) {
+                            cached_c
+                        } else {
+                            let raw_c = blake3_domain_hex(DOMAIN_RAW_BLOB, c);
+                            parsed_c = parse_python_file(path, c, &raw_c, config);
+                            &parsed_c
+                        };
+                    Some(ChangedFileSpec::python_edit(path, &parsed_b, candidate))
                 }
                 (Some(b), Some(c)) if is_non_test_config_edit(path, b, c, config) => {
                     Some(ChangedFileSpec::with_symbols(
@@ -186,7 +188,18 @@ pub fn plan_python_tests(
     auth_project.extend_ignores(&opts.extra_ignore, &opts.extra_ignore_globs);
     auth_project.extend_tia_exclusions(&opts.extra_tia_exclude, &opts.extra_exempt_dynamic_imports);
 
+    auth_project.implicit_fixture_requests |= opts.env_values.iter().any(|(key, value)| {
+        !value.is_empty()
+            && (key.eq_ignore_ascii_case("PYTEST_ADDOPTS")
+                || key.eq_ignore_ascii_case("PYTEST_PLUGINS"))
+    });
     let mut base_graph_cfg = GraphConfig::from_project(auth_project.clone());
+    if opts.env_values.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("PYTEST_ADDOPTS")
+            && value.to_ascii_lowercase().contains("usefixtures")
+    }) {
+        base_graph_cfg.conftest_policy = crate::ConftestPolicy::StrictAllImports;
+    }
     base_graph_cfg.platform_tag = opts.platform_tag.clone();
     base_graph_cfg.python_version = opts.python_version.clone();
     if let Some(dsm) = effective_plan_django_settings_module(opts, &auth_project) {
@@ -269,7 +282,13 @@ pub fn plan_python_tests(
     let selected_nodeids: Vec<String> = graph
         .tests
         .iter()
-        .filter(|t| selected_set.contains(t.file_path.as_str()))
+        .filter(|t| {
+            selected_set.contains(t.file_path.as_str())
+                && impact
+                    .selected_nodeids_by_file
+                    .get(&t.file_path)
+                    .is_none_or(|ids| ids.contains(&t.nodeid))
+        })
         .map(|t| t.nodeid.clone())
         .collect();
 

@@ -338,7 +338,7 @@ impl DependencyGraph {
                 || self.module_to_all_paths.get(module)?.len() != 1
                 || self.node_meta[node].raw_hash.is_none()
                 || self
-                    .case_asset_exclusions
+                    .case_leaf_exclusions
                     .get(file)
                     .is_some_and(|assets| assets.contains_key(path))
                 || observed.read_assets.contains(path)
@@ -419,8 +419,8 @@ impl DependencyGraph {
 
                 let mut missing_dep: Option<String> = None;
                 let mut projection = None;
-                let scoped_assets = symbol_aware
-                    .then(|| self.case_asset_exclusions.get(tf))
+                let scoped_leaves = symbol_aware
+                    .then(|| self.case_leaf_exclusions.get(tf))
                     .flatten();
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(b"pyrn.closure.v1\0");
@@ -475,7 +475,7 @@ impl DependencyGraph {
                         let dep = &self.node_names[i];
                         hasher.update(dep.as_bytes());
                         hasher.update(b"=");
-                        if scoped_assets.is_some_and(|assets| assets.contains_key(dep)) {
+                        if scoped_leaves.is_some_and(|assets| assets.contains_key(dep)) {
                             // Bind these bytes per case below. The path remains part of
                             // the shared digest, including when it is added or removed.
                             hasher.update(b"case-asset\n");
@@ -649,7 +649,7 @@ impl DependencyGraph {
             key_hasher.update(b"\0");
             key_hasher.update(closure_digest.as_bytes());
             key_hasher.update(b"\0");
-            if symbol_aware && let Some(assets) = self.case_asset_exclusions.get(&t.file_path) {
+            if symbol_aware && let Some(assets) = self.case_leaf_exclusions.get(&t.file_path) {
                 key_hasher.update(b"pyrn.case-assets.v1\0");
                 for (asset, excluded) in assets {
                     key_hasher.update(&(asset.len() as u64).to_le_bytes());

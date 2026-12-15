@@ -12,6 +12,7 @@ use ruff_text_size::Ranged;
 use serde::{Deserialize, Serialize};
 
 mod canonical;
+pub(crate) mod fixture_scope;
 mod method_return;
 
 impl ParsedPyFile {
@@ -482,6 +483,8 @@ pub struct ParsedPyFile {
     /// In-memory proof only. A missing proof always keeps normal cache dependencies.
     #[serde(skip)]
     pub(crate) passive_surface: Option<Box<passive_provider::Surface>>,
+    #[serde(skip)]
+    pub(crate) fixture_surface: Option<fixture_scope::Surface>,
     /// Raw source projections for individual terminal returns. Never sufficient for cache admission.
     #[serde(skip)]
     pub(crate) method_returns: BTreeMap<String, String>,
@@ -1493,6 +1496,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         parse_fallback: false,
         imports: ctx.imports,
         pytest_plugins: ctx.pytest_plugins,
+        fixture_surface: fixture_scope::analyze(&suite, &ctx.tests, &ctx.fixtures),
         fixtures: ctx.fixtures,
         hook_symbols: ctx.hook_symbols.into_iter().collect(),
         has_shared_module_hook: ctx.has_shared_module_hook,
@@ -6914,6 +6918,7 @@ fn fallback_parsed(
         passive_type_registries: BTreeMap::new(),
         type_registry_exposures: TypeRegistryExposures::default(),
         passive_surface: None,
+        fixture_surface: None,
         method_returns: BTreeMap::new(),
         item_input_candidates: BTreeSet::new(),
         module_uses_checkout_location: true,

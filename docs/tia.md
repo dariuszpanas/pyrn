@@ -113,6 +113,52 @@ For indirect dependencies *through* `conftest.py`, `conftest_policy` controls ho
 | `smart_fixture_scoped` (default under `strict`) | Top-level imports (`conftest_top_import`) and `pytest_plugins` (`conftest_plugin`, including annotated assignments and sibling helpers) apply to all subtree tests. Fixture providers (proven `@pytest.fixture`, `@pytest_asyncio.fixture`, and `@pytest_trio.fixture` decorators, including module/member import aliases) are indexed across all parsed Python files and scoped per test file by walking ancestor `conftest.py` files plus transitive `pytest_plugins` and static/`conftest.py` re-export imports (honoring `@pytest.mark.usefixtures` and aliased `from pytest import mark; @mark.*`, renamed fixtures, submodule re-exports, dynamically traced `fixtures`/`markers`, and fixed-point transitive fixture expansion alongside DB-conditional `autouse=True` seeding). Non-literal `autouse=...` expressions, `*args`, and `**kwargs` in `@pytest.fixture(...)` fail closed (`autouse = true`). Local imports inside non-autouse fixtures apply only to tests requesting that fixture (`fixture_dep`). Local imports inside DB-conditional autouse fixtures (detected by a proven negative/absence `django_db`/`transactional_db` guard on `request` with a pure early `return` and zero preceding imports or side effects, or listed in `pure_autouse_guards`) and pure attribute-reset cache clearers (`try: import mod; mod._x = None except ...: pass`) do not fan out globally. |
 | `strict_all_imports` (forced under `transitive` and `full`) | Every import anywhere in `conftest.py`—including local imports inside fixtures—fans out to every test in its subtree. |
 
+### Selecting individual fixture consumers
+
+!!! note "Unreleased"
+    [Strict selection](changelog.md#unreleased) can now run just the tests that
+    request a changed fixture provider, even when they share a file with other tests.
+    The CLI requires `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` for this optimization.
+    Keep your suite's usual plugins enabled if it relies on them. In that case,
+    PyRN can still narrow by file.
+
+For example, a fixture in `tests/conftest.py` can import a function that returns
+a scalar value.
+
+```python
+import pytest
+
+@pytest.fixture
+def limit():
+    from settings_values import default_limit
+    return default_limit()
+```
+
+If `settings_values.py` only defines `def default_limit(): return 10`, changing
+`10` to `20` can select `test_limit` alone in this file.
+
+```python
+def test_limit(limit):
+    assert limit == 10
+
+def test_plain():
+    assert True
+```
+
+Look for `impact.selected_nodeids_by_file` in `pyrn plan --base HEAD --json`.
+Only partially selected files appear in this map. PyRN follows fixture requests
+through other fixtures and includes autouse fixtures for every applicable test.
+The runner keeps the cache entries and traces of unaffected siblings. For
+more precise evidence, use `--trace-granularity symbol` on the baseline run.
+File-level traces and observed startup reads can keep the entire file selected.
+
+This applies to simple, function-scoped fixtures and plain tests. A top-level
+named import also requires evidence from both revisions that the provider has
+the same exports and only defines scalar constants or simple functions returning
+literals. Imports with startup effects, dynamic fixture requests, overrides,
+parametrization, shared lifetimes, explicit plugins and `addopts` can still
+select whole files.
+
 ### When a shared import selects most of the suite
 
 A package `conftest.py` may import an application that registers routes or CLI commands.

@@ -481,7 +481,7 @@ pub async fn execute_unified_run_with_env(
         0
     };
     let cand_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
-    let resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
+    let mut resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
     let resource_budget = detect_worker_budget(Some(&project_root), run_cfg.workers, None);
 
     // Fast direct path when neither TIA nor CAS caching is enabled.
@@ -751,6 +751,19 @@ pub async fn execute_unified_run_with_env(
     }
 
     let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
+    // Runtime additions can request fixtures outside the source-level closure.
+    if env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)
+        || env_addopts.is_some_and(|v| !v.is_empty())
+        || !effective_discovery.usefixtures.is_empty()
+        || !effective_discovery.active_plugins.is_empty()
+        || effective_discovery.doctest_modules
+        || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty())
+    {
+        base_graph_cfg.project.implicit_fixture_requests = true;
+    }
+    if !effective_discovery.usefixtures.is_empty() {
+        base_graph_cfg.conftest_policy = pyrn_core::ConftestPolicy::StrictAllImports;
+    }
     if let Some(dsm) = env_map
         .get("DJANGO_SETTINGS_MODULE")
         .filter(|s| !s.is_empty())
@@ -1007,6 +1020,33 @@ pub async fn execute_unified_run_with_env(
         }
         files.retain(|file| file_selected(file));
         fixture_lifecycles.include_siblings(&mut files);
+        // Feed the same selectors to collection, cache lookup, fallback runs
+        // and trace merging. A partial file cannot replace sibling traces.
+        for (file, impacted) in &imp.selected_nodeids_by_file {
+            if !files.contains(file) || fixture_lifecycles.root(file).is_some() {
+                continue;
+            }
+            let mut selectors = impacted.clone();
+            for previous in [
+                resolved_targets.explicit_nodeids_by_file.get(file),
+                run_cfg
+                    .explicit_nodeids_by_file
+                    .as_ref()
+                    .and_then(|map| map.get(file)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                selectors = intersect_nodeid_selectors(previous, &selectors);
+            }
+            if selectors.is_empty() {
+                files.remove(file);
+            } else {
+                resolved_targets
+                    .explicit_nodeids_by_file
+                    .insert(file.clone(), selectors);
+            }
+        }
         (Some(imp), files)
     } else {
         discovered_paths.retain(|file| file_selected(file));
