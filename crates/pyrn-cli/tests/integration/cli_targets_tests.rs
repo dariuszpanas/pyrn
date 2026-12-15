@@ -1306,11 +1306,28 @@ fn cli_pytest_warnings_group_in_terminal_and_keep_each_case_in_json() {
         assert_eq!(row["count"], 1);
     }
 
-    let hidden = run(&["--", "--disable-warnings"]);
+    let hidden = run(&["--disable-warnings"]);
     assert!(hidden.contains("Pytest warnings (2)"), "{hidden}");
     assert!(!hidden.contains("old API"), "{hidden}");
-    let detailed: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    let detailed: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
     assert_eq!(detailed["warnings_suppressed"], true);
+    assert_eq!(detailed["warnings"], json["warnings"]);
+    let filtered: serde_json::Value =
+        serde_json::from_str(&run(&["--disable-warnings", "--json", "-W", "ignore"])).unwrap();
+    let filtered_file: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    for value in [filtered, filtered_file] {
+        assert!(value.get("warnings").is_none(), "{value}");
+        assert!(value.get("warnings_suppressed").is_none(), "{value}");
+    }
+    fs::write(
+        repo.path().join("pytest.ini"),
+        "[pytest]\naddopts = --disable-warnings\n",
+    )
+    .unwrap();
+    let configured = run(&[]);
+    assert!(configured.contains("Pytest warnings (2)"), "{configured}");
+    assert!(!configured.contains("old API"), "{configured}");
 }
 
 #[test]

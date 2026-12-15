@@ -405,6 +405,10 @@ struct RunArgs {
     #[arg(short = 'W', long = "pythonwarnings")]
     pythonwarnings: Vec<String>,
 
+    /// Show only the pytest warning count. Preserve filters, errors and JSON details.
+    #[arg(long, alias = "disable-pytest-warnings")]
+    disable_warnings: bool,
+
     /// Target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`).
     targets: Vec<String>,
 
@@ -1453,6 +1457,10 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
     };
 
     let mut outcome = Box::pin(execute_unified_run(&opts)).await?;
+    // A presentation preference need not restart a warm worker or change its filters.
+    if !outcome.report.warnings.is_empty() || outcome.report.warnings_dropped > 0 {
+        outcome.report.warnings_suppressed |= args.disable_warnings;
+    }
     let is_last_failed_none_skip = had_no_prior_failures
         || (args.last_failed
             && args.lfnf == LfnfArg::None

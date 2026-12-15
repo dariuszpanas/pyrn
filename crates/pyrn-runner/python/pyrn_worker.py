@@ -10758,14 +10758,15 @@ class _WorkerPlugin:
                 raise
         self._dropped_warnings += 1
 
-    def flush_warnings(self, chan: _JsonChannel, config: Any) -> None:
+    def flush_warnings(self, chan: _JsonChannel, config: Any, *, session_end: bool = False) -> None:
         if not self._pending_warnings and not self._dropped_warnings:
             return
         if config.pluginmanager.hasplugin("warnings"):
             chan.send({
                 "event": "warnings",
                 "warnings": [
-                    dict(record._asdict(), count=count)
+                    dict(record._asdict(), count=count,
+                         when="sessionfinish" if session_end and record.when == "config" else record.when)
                     for record, count in self._pending_warnings.items()
                 ],
                 "dropped": self._dropped_warnings,
@@ -11613,8 +11614,12 @@ def _stock_direct_param_guard(trusted_pytest_dir: str, trusted_site_dirs: tuple[
 
         from _pytest import fixtures, python
         from _pytest.fixtures import FuncFixtureInfo, SubRequest, TopRequest
-        from _pytest.python import CallSpec2, DirectParamFixtureDef, Function
+        from _pytest.python import DirectParamFixtureDef, Function
         from _pytest.scope import Scope
+
+        # pytest 9.2 deprecated the CallSpec2 alias. Avoid triggering its
+        # module-level deprecation warning before project filters are installed.
+        call_spec_type = vars(python).get("CallSpec") or vars(python).get("CallSpec2")
 
         def stock(module: Any, name: str, source: str) -> Any:
             fn = vars(module)[name]
@@ -11646,7 +11651,7 @@ def _stock_direct_param_guard(trusted_pytest_dir: str, trusted_site_dirs: tuple[
         return None
 
     def begin(item: Any) -> Any:
-        if type(item) is not Function or type(spec := attr(item, "callspec", None)) is not CallSpec2:
+        if type(item) is not Function or type(spec := attr(item, "callspec", None)) is not call_spec_type:
             return None
         info = attr(item, "_fixtureinfo")
         if type(info) is not FuncFixtureInfo:
@@ -14948,8 +14953,11 @@ def main() -> int:
                 py_config, extra_pytest_args, orig_env_addopts, configured_plugins
             ):
                 worker_plugin.no_cover_plugin = _NoCoverPlugin()
-            elif py_config.pluginmanager.hasplugin("pytest_cov.plugin"):
-                # An explicit -p pytest_cov.plugin provides the fixture and marker,
+            elif any(
+                getattr(py_config.pluginmanager.getplugin(name), "__name__", None) == "pytest_cov.plugin"
+                for name in ("pytest_cov", "pytest_cov.plugin", "cov")
+            ):
+                # An explicit pytest-cov plugin provides the fixture and marker,
                 # but only PyRN controls the worker's coverage.py instance.
                 worker_plugin.no_cover_plugin = _NoCoverHook()
             if worker_plugin.no_cover_plugin is not None:
@@ -16163,7 +16171,7 @@ def main() -> int:
                 cov_running = False
         if worker_received_unit:
             with contextlib.suppress(OSError):
-                worker_plugin.flush_warnings(chan, py_config)
+                worker_plugin.flush_warnings(chan, py_config, session_end=True)
         if teardown_errors:
             exit_code = 1
             for err_msg in teardown_errors:

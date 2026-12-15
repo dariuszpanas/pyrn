@@ -206,6 +206,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--capture <METHOD>` | — | — | pytest default (`fd`) | Pytest capture method (`fd`, `sys`, `no`, or `tee-sys`). `--capture=no` streams live worker stdout in human mode. Supported in both cold and `--daemon` runs. |
 | `--override-ini <KEY=VAL>` | `-o` | — | empty | Override a pytest ini option (repeatable; honored by Rust test discovery—including empty `-o testpaths=` / `-o norecursedirs=`—and forwarded to cold and `--daemon` workers as `-o KEY=VAL`). |
 | `--pythonwarnings <SPEC>` | `-W` | — | empty | Forward a Python warning filter to cold and `--daemon` workers (repeatable; e.g., `-W error`). |
+| `--disable-warnings` | — | — | off | Keep the [pytest warning count](execution-engine.md#pytest-warnings) in the terminal and details in JSON. Does not change which warnings are errors. |
 
 ### Following a run
 

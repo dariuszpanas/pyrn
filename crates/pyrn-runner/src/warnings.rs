@@ -17,7 +17,8 @@ fn key(w: &WarningRecord) -> (u8, &str, usize, &str, &str, &str) {
     let phase = match w.when.as_str() {
         "config" => 0,
         "collect" => 1,
-        _ => 2,
+        "runtest" => 2,
+        _ => 3,
     };
     (
         phase,
@@ -50,8 +51,10 @@ impl WarningSummary {
                 continue;
             }
             // Mirror the worker's character bounds before retaining a record.
-            if !matches!(warning.when.as_str(), "config" | "collect" | "runtest")
-                || warning.nodeid.chars().count() > 1024
+            if !matches!(
+                warning.when.as_str(),
+                "config" | "collect" | "runtest" | "sessionfinish"
+            ) || warning.nodeid.chars().count() > 1024
                 || warning.filename.chars().count() > 1024
                 || warning.category.chars().count() > 128
                 || warning.message.chars().count() > 2048
@@ -139,14 +142,22 @@ mod tests {
         let mut summary = WarningSummary::default();
         for count in [1, 2, 1] {
             summary.record(
-                vec![warning("config", 5, count), warning("runtest", 7, count)],
+                vec![
+                    warning("config", 5, count),
+                    warning("runtest", 7, count),
+                    warning("sessionfinish", 7, count),
+                ],
                 0,
                 false,
             );
         }
         assert_eq!(
             summary.records,
-            [warning("config", 5, 2), warning("runtest", 7, 4)]
+            [
+                warning("config", 5, 2),
+                warning("runtest", 7, 4),
+                warning("sessionfinish", 7, 4),
+            ]
         );
     }
 

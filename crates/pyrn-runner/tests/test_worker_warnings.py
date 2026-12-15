@@ -86,7 +86,7 @@ def test_ignored():
         ("config", "startup"), ("config", "configuration"),
         ("config", "direct warning"), ("config", "session start"),
         ("collect", "collection"), ("runtest", "repeat"),
-        ("collect", "before failure"), ("config", "teardown"), ("config", "finish"),
+        ("collect", "before failure"), ("sessionfinish", "teardown"), ("sessionfinish", "finish"),
     ]
     assert records[5] == dict(
         when="runtest", nodeid="test_run.py::test_repeat", category="RuntimeWarning",
