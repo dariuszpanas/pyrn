@@ -14622,7 +14622,20 @@ def _independent_conftests(session: Any, initial_plugins: set[int], root: str,
             definitions = manager._get_all_fixture_defs()
         else:
             definitions = (fd for entries in manager._arg2fixturedefs.values() for fd in entries)
-        if any(fixture.scope == "package" for fixture in definitions):
+        for fixture in definitions:
+            if fixture.scope != "package":
+                continue
+            # pytest's get_scope_package falls back to Session for global
+            # plugins. A package declaration alone cannot tell us the owner.
+            if getattr(fixture, "node", None) is session:
+                continue
+            # Before pytest exposed the collector, a plugin fixture had
+            # no location and an empty baseid. Rule out a root Package
+            # whose nodeid could match that empty string.
+            if (not hasattr(fixture, "node") and fixture.baseid == ""
+                    and not fixture.has_location
+                    and not (session.config.rootpath / "__init__.py").exists()):
+                continue
             return None
         # Recent pytest versions defer parsing a conftest until its directory
         # is collected. Inspect only concrete marker objects. Never evaluate

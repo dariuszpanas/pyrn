@@ -153,8 +153,10 @@ separate probe. A warm daemon checks the evidence from its existing workers.
 The check also covers local models, classes with third-party bases and helpers
 that parse worker IDs. No list of their names is required.
 
-PyRN can split a tentative group when the relevant conftests loaded, no package
-fixture appeared and no additional application plugin registered during startup.
+PyRN can split a tentative group when the relevant conftests loaded, no fixture
+belongs to a shared package and no additional application plugin registered
+during startup. A plugin can declare package scope while pytest attaches its
+fixture to the session. That fixture can run independently in each worker.
 It keeps groups when evidence is missing, including for conftests outside the
 worker's startup path. Explicit worker groups, package setup hooks and
 parametrization that can promote a fixture to package scope still take priority.

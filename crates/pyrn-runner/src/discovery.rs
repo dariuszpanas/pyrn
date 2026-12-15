@@ -25801,8 +25801,9 @@ fn discover_test_files_inner(
     // uncertain conftest imports, but never a lifetime established by test
     // code, a package initializer, a scope override or a real fixture.
     let confirmed = std::sync::Mutex::new(BTreeSet::new());
-    let keep_static = cli_plugin_summary.has_conftest_plugin_registration
-        || (!cfg.xdist_worker_id && grouping.may_read_xdist_worker);
+    // Unknown plugin code, like unknown conftest code, needs a startup
+    // check. Only the worker can say what actually got registered.
+    let keep_static = !cfg.xdist_worker_id && grouping.may_read_xdist_worker;
     for scope in conftest_effective_cache.values() {
         grouping
             .confirmed_roots

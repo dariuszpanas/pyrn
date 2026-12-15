@@ -5984,6 +5984,63 @@ fn pep701_whitespace_and_pep695_non_autouse_package_fixture_requests_detected() 
 }
 
 #[tokio::test]
+async fn global_plugin_fixture_with_package_scope_uses_its_session_owner() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write_repo_file(
+        root,
+        "pytest.ini",
+        "[pytest]\npythonpath = .\naddopts = -p sample_plugin\n",
+    );
+    write_repo_file(root, "tests/__init__.py", "");
+    write_repo_file(
+        root,
+        "tests/conftest.py",
+        "def build(): return 3\nVALUE = build()\n",
+    );
+    write_repo_file(
+        root,
+        "sample_plugin.py",
+        r#"import pytest
+from collections import UserDict
+
+class Config(UserDict):
+    pass
+
+@pytest.fixture(scope="package")
+def plugin_resource(request):
+    return request.node is request.session
+"#,
+    );
+    for name in ["a", "b"] {
+        write_repo_file(
+            root,
+            &format!("tests/test_{name}.py"),
+            "def test_case(plugin_resource): assert plugin_resource\n",
+        );
+    }
+    let report = execute_cold_run(&RunConfig {
+        project_root: root.to_owned(),
+        python_exe: python,
+        workers: Some(2),
+        cache_dir: Some(cache.path().to_owned()),
+        ..RunConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.passed, 2, "{report:?}");
+    assert_eq!(report.workers_requested, 2, "{report:?}");
+    assert_eq!(
+        report.schedule_diagnostics.unwrap().package_grouped_files,
+        0
+    );
+}
+
+#[tokio::test]
 async fn startup_uses_registered_scope_instead_of_guessing_the_type_of_a_binding() {
     let Some(python) = find_test_python() else {
         return;
