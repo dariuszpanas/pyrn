@@ -229,7 +229,7 @@ closure, use `--tia --base origin/main --tier transitive --role verify` on PRs a
 Preserve the deterministic exit-code contract in every CI script: `0` passes (`pass` or `flaky`), `1`
 blocks on test failures, timeouts, crashes, or `--cov-fail-under` threshold failures, `2` alerts on
 collection, configuration, or operational errors, `4` flags pytest filter/target usage errors, and
-`5` (or custom `--no-tests-exit-code`) flags empty non-TIA runs when `--fail-on-empty` is enabled.
+`5` flags an unexpected empty collection by default. Set `--allow-empty` only for jobs that may select no tests.
 
 ## Related references
 

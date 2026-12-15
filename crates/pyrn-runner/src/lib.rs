@@ -233,13 +233,24 @@ pub fn open_cas_cache_recovering(path: &Path) -> Result<CasTestCache> {
 // A warm daemon may already have loaded its pytest configuration.
 fn extend_trace_plan(config: &mut RunConfig, graph: &DependencyGraph, daemon: bool) {
     let mut plan = graph.fixture_trace_plan();
+    // Carry the names of functions containing unresolved reflection. A call
+    // can conservatively block reuse without decoding a single instruction.
+    if config.trace_symbols {
+        for (file, parsed) in &graph.py_files {
+            for (symbol, spans) in &parsed.symbol_reflect_lines {
+                if !spans.is_empty() {
+                    plan.insert(format!("{file}::{symbol}"), Vec::new());
+                }
+            }
+        }
+    }
     if !daemon && graph.has_isolated_workspace() {
         plan.insert("\0workspace-config:v1".to_owned(), Vec::new());
     }
     if !plan.is_empty() {
         config
             .reflect_symbol_lines
-            .get_or_insert_with(|| graph.collect_reflect_symbol_lines())
+            .get_or_insert_with(BTreeMap::new)
             .extend(plan);
     }
 }
@@ -348,6 +359,43 @@ pub(crate) fn merge_daemon_and_client_extra_args(
 pub async fn execute_unified_run_with_env(
     opts: &UnifiedRunOptions,
     env_override: Option<&BTreeMap<String, String>>,
+) -> Result<UnifiedRunOutcome> {
+    execute_unified_run_with_empty_exit_code(opts, env_override, 0).await
+}
+
+/// A plan can intentionally skip all tests only if it has an indexed suite.
+#[must_use]
+pub fn is_zero_impact(impact: Option<&ImpactResult>) -> bool {
+    impact.is_some_and(|i| {
+        i.impacted.is_empty()
+            && i.effective_tier != ConfidenceTier::FullVerified
+            && i.total_test_files > 0
+    })
+}
+
+/// An empty collection is intentional for last-failed skips and zero-impact plans.
+#[must_use]
+pub fn unexpected_empty_selection(report: &RunReport, impact: Option<&ImpactResult>) -> bool {
+    report.total_collected == 0
+        && report.tests_cached == 0
+        && report.collection_errors.is_empty()
+        && report.worker_limit_reason != "last_failed_none"
+        && !is_zero_impact(impact)
+}
+
+fn apply_empty_exit_code(report: &mut RunReport, impact: Option<&ImpactResult>, code: u8) {
+    if code != 0 && report.exit_code == 0 && unexpected_empty_selection(report, impact) {
+        report.exit_code = i32::from(code);
+        report.verdict = ExecVerdict::Failed;
+    }
+}
+
+/// Finalize the CLI empty-selection verdict before emitting the last NDJSON event.
+/// Earlier events can still stream while tests execute.
+pub async fn execute_unified_run_with_empty_exit_code(
+    opts: &UnifiedRunOptions,
+    env_override: Option<&BTreeMap<String, String>>,
+    empty_exit_code: u8,
 ) -> Result<UnifiedRunOutcome> {
     let t_total = Instant::now();
     let project_root =
@@ -501,20 +549,64 @@ pub async fn execute_unified_run_with_env(
     let mut resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
     let resource_budget = detect_worker_budget(Some(&project_root), run_cfg.workers, None);
 
-    // Fast direct path when neither TIA nor CAS caching is enabled.
-    // Pass empty migrations_hash here (cold/daemon execution computes migrations_hash once) to avoid
-    // a duplicate repository WalkDir on every run (`OPT-14`).
-    if !opts.tia && !opts.cache {
-        let layout = CacheLayout::prepare(
-            run_cfg.cache_dir.as_deref(),
-            run_cfg.role,
-            &project_root,
-            &run_cfg.python_exe,
-            "",
-        )?;
+    let mut combined_overrides = run_cfg.env_overrides.clone();
+    if let Some(custom) = env_override {
+        for (k, v) in custom {
+            #[cfg(windows)]
+            {
+                combined_overrides.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+            }
+            combined_overrides.insert(k.clone(), v.clone());
+        }
+    }
+
+    // `project_dir`, `last_failed_path`, and `cas_db_path` depend only on `(role, project_root, python_exe)`,
+    // so avoid walking the repository for `migrations_hash` here (cold/daemon execution computes it once).
+    let layout = CacheLayout::prepare(
+        run_cfg.cache_dir.as_deref(),
+        run_cfg.role,
+        &project_root,
+        &run_cfg.python_exe,
+        "",
+    )?;
+
+    // Stepwise needs pytest's full collection to validate its resume point.
+    // Use the same authoritative configuration as normal impact selection.
+    let ambient_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    let env_addopts = env_fp::env_get(&combined_overrides, "PYTEST_ADDOPTS")
+        .or(ambient_addopts.as_deref())
+        .filter(|v| *v != supervisor::ENV_REMOVE_SENTINEL);
+    let ephemeral_base_dir = if let Some(ref bt) = base_config_tree_opt
+        && !has_explicit_pytest_config_arg(
+            run_cfg.config_file.as_deref(),
+            &run_cfg.extra_pytest_args,
+            env_addopts,
+        ) {
+        Some(EphemeralConfigDir::from_tree(&layout.runtime_dir, bt)?)
+    } else {
+        None
+    };
+    let discovery_cfg_root = ephemeral_base_dir
+        .as_ref()
+        .map_or(project_root.as_path(), EphemeralConfigDir::path);
+
+    let stepwise = (opts.tia || opts.cache) && {
+        let (config_args, env_args) = discovery::configured_pytest_args(
+            discovery_cfg_root,
+            run_cfg.config_file.as_deref(),
+            &run_cfg.extra_pytest_args,
+            env_addopts,
+        );
+        [&config_args, &env_args, &run_cfg.extra_pytest_args]
+            .into_iter()
+            .any(|args| discovery::wants_stepwise(args))
+    };
+
+    if (!opts.tia && !opts.cache) || stepwise {
         let emit_ndjson = run_cfg.ndjson;
         let mut exec_cfg = run_cfg.clone();
-        exec_cfg.ndjson = emit_ndjson && !opts.daemon;
+        exec_cfg.env_overrides = combined_overrides;
+        exec_cfg.ndjson = emit_ndjson && !use_daemon;
         // Standalone trace exports are also consumed by `plan --trace-in`.
         // Without this evidence the worker retains ordinary file-wide reads.
         if opts.trace_out.is_some()
@@ -522,9 +614,13 @@ pub async fn execute_unified_run_with_env(
         {
             let graph =
                 DependencyGraph::build(&tree, None, GraphConfig::from_project(cand_pyrn_cfg));
-            extend_trace_plan(&mut exec_cfg, &graph, opts.daemon);
+            extend_trace_plan(&mut exec_cfg, &graph, use_daemon);
         }
-        let (mut report, streamed_live) = if opts.daemon {
+        let (mut report, streamed_live) = if use_daemon {
+            // The daemon applies its startup defaults itself.
+            exec_cfg.markers = orig_client_markers;
+            exec_cfg.config_file = orig_client_config_file;
+            exec_cfg.extra_pytest_args = orig_client_extra_args;
             let rep = execute_via_daemon(&exec_cfg).await?;
             if !exec_cfg.trace {
                 mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
@@ -532,7 +628,11 @@ pub async fn execute_unified_run_with_env(
             (rep, false)
         } else {
             supervisor::execute_cold_run_with_exclusions_defer_finish(
-                &exec_cfg, None, None, None, None,
+                &exec_cfg,
+                None,
+                preloaded_auth_pyrn_cfg.as_ref(),
+                ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path),
+                None,
             )
             .await?
         };
@@ -545,7 +645,7 @@ pub async fn execute_unified_run_with_env(
                 impact: None,
                 cache_enabled: false,
                 collect_only: run_cfg.collect_only,
-                available_workers: if opts.daemon {
+                available_workers: if use_daemon {
                     None
                 } else {
                     Some(resource_budget.selected_workers)
@@ -557,6 +657,7 @@ pub async fn execute_unified_run_with_env(
                 extra_pytest_args: &run_cfg.extra_pytest_args,
             },
         );
+        apply_empty_exit_code(&mut report, None, empty_exit_code);
         if emit_ndjson {
             if streamed_live {
                 emit_ndjson_run_finished(&report);
@@ -583,30 +684,31 @@ pub async fn execute_unified_run_with_env(
                 report.wall_ms as f64,
                 &py_ver,
                 backend,
-                false,
+                TraceDestination::Export,
             )?;
         }
 
+        // Diagnostics above need the available capacity. For the result,
+        // report the actual cold pool after scheduling and auto-sizing.
+        let mut resource_budget = resource_budget;
+        if !use_daemon && let Some(schedule) = &report.schedule_diagnostics {
+            resource_budget.scheduled_units = Some(schedule.scheduled_units);
+            resource_budget.selected_workers = report.workers_requested;
+            resource_budget
+                .limiting_factor
+                .clone_from(&report.worker_limit_reason);
+        }
         return Ok(UnifiedRunOutcome {
             report,
             impact: None,
             env_fingerprint: layout.env_fingerprint,
             cache_seeded: 0,
             resource_budget,
-            cas_reads_bypassed: false,
+            cas_reads_bypassed: stepwise && opts.cache && !run_cfg.collect_only,
         });
     }
 
     // --- Unified TIA + CAS Cache Pipeline ---
-    // `project_dir`, `last_failed_path`, and `cas_db_path` depend only on `(role, project_root, python_exe)`,
-    // so avoid walking the repository for `migrations_hash` here (cold/daemon execution computes it once).
-    let layout = CacheLayout::prepare(
-        run_cfg.cache_dir.as_deref(),
-        run_cfg.role,
-        &project_root,
-        &run_cfg.python_exe,
-        "",
-    )?;
     if run_cfg.last_failed {
         let lf_store = LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
         if lf_store.is_empty() {
@@ -626,6 +728,9 @@ pub async fn execute_unified_run_with_env(
                     wall_ms,
                     0,
                 );
+                if run_cfg.ndjson {
+                    emit_ndjson_from_report(&rep, &project_root);
+                }
                 if let Some(ref trace_out) = opts.trace_out {
                     let empty_full = BTreeSet::new();
                     let merged = merge_traces_for_export(
@@ -638,7 +743,14 @@ pub async fn execute_unified_run_with_env(
                     let py_ver =
                         resolve_python_version_for_trace(&project_root, &run_cfg.python_exe, None);
                     let backend = merged_traces_backend(loaded_trace_in.as_ref(), &merged, None);
-                    write_trace_file(trace_out, &merged, wall_ms as f64, &py_ver, backend, false)?;
+                    write_trace_file(
+                        trace_out,
+                        &merged,
+                        wall_ms as f64,
+                        &py_ver,
+                        backend,
+                        TraceDestination::Export,
+                    )?;
                 }
                 return Ok(UnifiedRunOutcome {
                     report: rep,
@@ -675,16 +787,6 @@ pub async fn execute_unified_run_with_env(
 
     let persisted_trace_path = layout.project_dir.join("dynamic_traces.json");
 
-    let mut combined_overrides = run_cfg.env_overrides.clone();
-    if let Some(custom) = env_override {
-        for (k, v) in custom {
-            #[cfg(windows)]
-            {
-                combined_overrides.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
-            }
-            combined_overrides.insert(k.clone(), v.clone());
-        }
-    }
     let env_map = if combined_overrides.is_empty() {
         collect_normalized_env()
     } else {
@@ -693,20 +795,6 @@ pub async fn execute_unified_run_with_env(
     let effective_interp_env = env_map.clone();
 
     let env_addopts = env_fp::env_get(&env_map, "PYTEST_ADDOPTS");
-    let ephemeral_base_dir = if let Some(ref bt) = base_config_tree_opt
-        && !has_explicit_pytest_config_arg(
-            run_cfg.config_file.as_deref(),
-            &run_cfg.extra_pytest_args,
-            env_addopts,
-        ) {
-        Some(EphemeralConfigDir::from_tree(&layout.runtime_dir, bt)?)
-    } else {
-        None
-    };
-    let discovery_cfg_root = ephemeral_base_dir
-        .as_ref()
-        .map_or(project_root.as_path(), EphemeralConfigDir::path);
-
     let env_pythonpath = env_fp::env_get(&env_map, "PYTHONPATH");
     let addopts_overrides_pythonpath =
         discovery::detect_pytest_supports_addopts_pythonpath_override(
@@ -731,6 +819,7 @@ pub async fn execute_unified_run_with_env(
     pyrn_cfg = effective_discovery.config.clone();
 
     let mut graph_pyrn_cfg = pyrn_cfg.clone();
+    graph_pyrn_cfg.doctest_globs = effective_discovery.doctest_globs.clone();
     // Keep `DependencyGraph::build` aligned with effective discovery roots:
     // - When effective discovery falls back to `.` (no `tests/` dir, `-o testpaths=`, or
     //   `--doctest-modules` without explicit `testpaths`), clear `testpaths` so root/package
@@ -861,6 +950,19 @@ pub async fn execute_unified_run_with_env(
         } else {
             let base = opts.base_ref.as_deref().unwrap_or("HEAD");
             match git_changed_specs_with_deletion_base(&project_root, base, &pyrn_cfg, &tree) {
+                Ok(_)
+                    if pyrn_core::git_replay::git_sibling_imports_changed(
+                        &project_root,
+                        base,
+                        env_pythonpath,
+                        &effective_discovery.extra_pythonpath,
+                    )
+                    .unwrap_or(true) =>
+                {
+                    Some(Err(
+                        "sibling Python import root changed or could not be verified".to_owned(),
+                    ))
+                }
                 Ok((diff, base)) => {
                     deletion_base = base;
                     if diff.base_indicated_django {
@@ -883,10 +985,22 @@ pub async fn execute_unified_run_with_env(
         .cas_db_path
         .with_file_name(format!("dynamic_traces_{project_fp_prefix}.json"));
     let t_trace_load = Instant::now();
+    let local_trace = read_trace_text(&persisted_trace_path);
+    let ambient = env_fp::ambient_runtime_fingerprint(&env_map);
+    // Native libraries and the interpreter can consume e.g. TZ and LC_* before
+    // Python can observe a read. Git cannot attribute a change to specific tests.
+    let ambient_changed = local_trace.as_deref().is_some_and(|raw| {
+        #[derive(serde::Deserialize)]
+        struct Stamp<'a> {
+            ambient_runtime: &'a str,
+        }
+        !serde_json::from_str::<Stamp<'_>>(raw).is_ok_and(|s| s.ambient_runtime == ambient)
+    });
     let mut dynamic_idx = if let Some(ref loaded) = loaded_trace_in {
+        drop(local_trace);
         loaded.clone()
     } else {
-        load_worktree_trace_index(&persisted_trace_path, &shared_trace_path)
+        load_worktree_trace_index(local_trace, &shared_trace_path)
     };
     let trace_load_ms = trace_in_load_ms.saturating_add(t_trace_load.elapsed().as_millis() as u64);
 
@@ -965,10 +1079,17 @@ pub async fn execute_unified_run_with_env(
         lifecycles
     };
     let (impact_opt, selected_files) = if opts.tia {
+        let precomputed_tia_diff = if ambient_changed {
+            Some(Err(
+                "ambient runtime environment changed or could not be verified".to_owned(),
+            ))
+        } else {
+            precomputed_tia_diff
+        };
         let (changed_specs, imp): (Vec<ChangedFileSpec>, ImpactResult) = match precomputed_tia_diff
         {
             Some(Ok(specs)) => {
-                let impact = graph.compute_impact_with_base(
+                let impact = graph.compute_run_impact(
                     &specs,
                     run_cfg.tier,
                     deletion_base.as_ref().map(|b| b as &dyn TreeSource),
@@ -1044,7 +1165,13 @@ pub async fn execute_unified_run_with_env(
                     .collect();
                 let reachable = reverse_reachable_from_changes(&graph, &active_changed_specs);
                 for rel in zero_static {
-                    if reachable.contains(&rel) {
+                    // Direct text targets can bypass the configured doctest glob.
+                    // Their examples can still import a changed Python helper.
+                    if reachable.contains(&rel)
+                        || (!rel.ends_with(".py")
+                            && !discovered_speculative_custom.contains(&rel)
+                            && !active_changed_specs.is_empty())
+                    {
                         files.insert(rel);
                     }
                 }
@@ -1151,29 +1278,7 @@ pub async fn execute_unified_run_with_env(
         );
         if let Some((evidence, runtime_fp)) = computed {
             let interp_fp = evidence.interpreter;
-            let py_lt_312 = match interp_fp.python_version {
-                Some((maj, min)) => (maj, min) < (3, 12),
-                None => !isolation::python_supports_sys_monitoring(
-                    &project_root,
-                    &interp_fp.resolved_python_exe.to_string_lossy(),
-                ),
-            };
-            if py_lt_312 {
-                let ver_label = interp_fp
-                    .python_version
-                    .map(|(maj, min)| format!("{maj}.{min}"))
-                    .unwrap_or_else(|| {
-                        env_fp::resolve_python_version_fast(
-                            &project_root,
-                            &run_cfg.python_exe,
-                            Some(&interp_fp),
-                        )
-                    });
-                eprintln!(
-                    "pyrn warning: --cache disabled (fail-closed) because Python {ver_label} does not provide PEP 669 `sys.monitoring` (Python >= 3.12 required for verified dynamic dependency tracing)."
-                );
-                None
-            } else if use_daemon && evidence.opaque_startup {
+            if use_daemon && evidence.opaque_startup {
                 eprintln!(
                     "pyrn warning: --cache disabled for this warm daemon because Python startup code can retain unobserved state across runs."
                 );
@@ -1783,20 +1888,11 @@ pub async fn execute_unified_run_with_env(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         });
-        // Automatically enable PEP 669 + PEP 578 + os.environ + symbol + targeted reflect-line
-        // tracing when caching is active so dynamic taints (subprocess.Popen/socket.connect),
-        // executed-symbol/line reflective-call refinement, non-static nodeids, & env reads guard
-        // cache seeding without false-tainting unexecuted helpers!
+        // The worker observes function calls. It never needs an offset table.
         if cas_opt.is_some() {
             exec_cfg.trace = true;
             exec_cfg.trace_symbols = true;
-            let mut reflect_lines = graph.collect_reflect_symbol_lines();
-            if let Some(prefix) = &interpreter_prefix {
-                reflect_lines.insert(format!("\0prefix-value:{prefix}"), Vec::new());
-            }
-            exec_cfg.reflect_symbol_lines = Some(reflect_lines);
-        } else if exec_cfg.trace && exec_cfg.trace_symbols {
-            exec_cfg.reflect_symbol_lines = Some(graph.collect_reflect_symbol_lines());
+            exec_cfg.reflect_symbol_lines = Some(BTreeMap::new());
         }
         if exec_cfg.trace {
             extend_trace_plan(&mut exec_cfg, &graph, use_daemon);
@@ -2135,6 +2231,7 @@ pub async fn execute_unified_run_with_env(
         &effective_opt_cfg,
         opts.tia,
     );
+    apply_empty_exit_code(&mut report, impact_opt.as_ref(), empty_exit_code);
     if emit_ndjson_after {
         if streamed_live_ndjson {
             emit_ndjson_run_finished(&report);
@@ -2184,7 +2281,7 @@ pub async fn execute_unified_run_with_env(
     });
     if cas_opt.is_some() && sysmon_unavailable_in_worker {
         eprintln!(
-            "pyrn warning: skipping CAS seeding (fail-closed) because PEP 669 `sys.monitoring` was unavailable in the Python worker runtime (Python >= 3.12 with a free monitoring tool ID is required)."
+            "pyrn warning: skipping cache storage because call tracking was unavailable or another profiler was active."
         );
     }
     let daemon_env_matches = if use_daemon {
@@ -2265,6 +2362,19 @@ pub async fn execute_unified_run_with_env(
             );
             let local_backend =
                 merged_traces_backend(Some(&dynamic_idx), &merged_list, Some(&report));
+            // A failing or filtered run must not certify untouched cases
+            // under a different environment. Require a complete refresh.
+            let stamp = if ambient_changed
+                && (report.exit_code != 0
+                    || !resolved_targets.is_empty()
+                    || !merged_list
+                        .iter()
+                        .all(|trace| executed_full_files.contains(&trace.file_path)))
+            {
+                "unverified"
+            } else {
+                &ambient
+            };
             traces_changed_graph_inputs =
                 trace_graph_inputs_changed(&dynamic_idx, &report, merged_list.len(), local_backend);
             // Release the superseded index before serializing the snapshots and
@@ -2276,7 +2386,7 @@ pub async fn execute_unified_run_with_env(
                 report.wall_ms as f64,
                 &persisted_py_ver,
                 local_backend,
-                true,
+                TraceDestination::Worktree(stamp),
             );
             let mut seed_trace = DynamicTraceFile {
                 schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
@@ -2300,7 +2410,7 @@ pub async fn execute_unified_run_with_env(
                     report.wall_ms as f64,
                     &seed_trace.python_version,
                     shared_backend,
-                    true,
+                    TraceDestination::Shared,
                 );
                 // Default lookup also sees cases known only to the shared cache.
                 // Use the same overlay for seeding without changing either file.
@@ -2842,7 +2952,7 @@ pub async fn execute_unified_run_with_env(
             report.wall_ms as f64,
             &py_ver,
             backend,
-            false,
+            TraceDestination::Export,
         )?;
     }
 
@@ -3684,14 +3794,12 @@ async fn probe_interpreter_prefix(
     env_map: &BTreeMap<String, String>,
 ) -> Option<String> {
     let python = resolve_python_exe_for_project(python_exe, project_root, env_map)?;
-    // Prefix-sensitive keys are available for the same stock runtime the worker
-    // can attest. Startup customizations can make the probe and worker disagree.
+    // The prefix itself is a key input. Startup customizations can make
+    // a separate probe and worker disagree, regardless of Python version.
     const PROBE: &str = r"
 import sys
 if (
-    sys.implementation.name != 'cpython'
-    or sys.version_info[:2] != (3, 12)
-    or type(sys.prefix) is not str
+    type(sys.prefix) is not str
     or 'sitecustomize' in sys.modules
     or 'usercustomize' in sys.modules
 ):
@@ -3700,7 +3808,7 @@ print(sys.prefix.encode('utf-8').hex())
 ";
     let mut child = tokio::process::Command::new(python);
     child
-        .args(["-B", "-P", "-c", PROBE])
+        .args(["-B", "-c", PROBE])
         .current_dir(project_root)
         .env_clear()
         .envs(env_map)
@@ -5567,11 +5675,8 @@ fn verify_boot_absence(root: &Path, traces: &DynamicTraceIndex) -> BTreeSet<Stri
         .collect()
 }
 
-fn load_worktree_trace_index(local_path: &Path, shared_path: &Path) -> DynamicTraceIndex {
-    let local = read_trace_text(local_path);
-    let shared = (local_path != shared_path)
-        .then(|| read_trace_text(shared_path))
-        .flatten();
+fn load_worktree_trace_index(local: Option<String>, shared_path: &Path) -> DynamicTraceIndex {
+    let shared = read_trace_text(shared_path);
     let parse = |raw: String| serde_json::from_str::<DynamicTraceFile>(&raw).ok();
     let retained = match (local, shared) {
         (Some(local), Some(shared)) if local == shared => parse(local),
@@ -5645,13 +5750,19 @@ fn common_trace_backend(first: &str, second: &str) -> &'static str {
     }
 }
 
+enum TraceDestination<'a> {
+    Export,
+    Shared,
+    Worktree(&'a str),
+}
+
 fn write_trace_file(
     path: &Path,
     traces: &[DynamicTestTrace],
     total_wall_ms: f64,
     python_version: &str,
     monitoring_backend: &str,
-    compact: bool,
+    destination: TraceDestination<'_>,
 ) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -5664,10 +5775,23 @@ fn write_trace_file(
         python_version.to_owned(),
         monitoring_backend.to_owned(),
     );
-    let bytes = if compact {
-        serde_json::to_vec(&payload)?
-    } else {
-        serde_json::to_vec_pretty(&payload)?
+    let bytes = match destination {
+        TraceDestination::Export => serde_json::to_vec_pretty(&payload)?,
+        TraceDestination::Shared => serde_json::to_vec(&payload)?,
+        // Bind the stamp to the atomic snapshot without exporting host
+        // fingerprints or adding them to portable cross-checkout traces.
+        TraceDestination::Worktree(ambient_runtime) => {
+            #[derive(serde::Serialize)]
+            struct Snapshot<'a> {
+                ambient_runtime: &'a str,
+                #[serde(flatten)]
+                trace: &'a DynamicTraceFile,
+            }
+            serde_json::to_vec(&Snapshot {
+                ambient_runtime,
+                trace: &payload,
+            })?
+        }
     };
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     fs::write(&tmp, bytes)?;

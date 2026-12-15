@@ -2,6 +2,14 @@
 
 `pyrn` auto-detects existing pytest configuration files following pytest's documented precedence (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest]` / `[tool.pytest.ini_options]`, `tox.ini` `[pytest]`, and `setup.cfg` `[tool:pytest]`), reads `pyproject.toml` (`[tool.hatch.build.targets.wheel]`, `[tool.setuptools]`, `[tool.poetry]`, and `[tool.pyrn]`), and supports optional repository overrides in `.pyrn.toml` or `pyrn.toml`. Configuration loading operates purely over repository bytes (`PyrnConfig::from_tree`), so local CLI runs and embedded zero-checkout planners evaluate identical rules.
 
+## Project root and Python interpreter
+
+When you omit `--repo`, `pyrn run` searches upward for pytest or PyRN configuration, stopping at the Git or Mercurial checkout boundary. A nearby `pyproject.toml` without pytest options or a `setup.py` can supply the root if no configuration matches. With `-c` / `--config-file`, an ancestor configuration directory becomes the root. Use `--repo .` to keep the current directory as the root.
+
+Running from `tests/unit/` loads the project's configuration and ancestor `conftest.py` files while selecting only that subtree by default. Relative targets such as `test_cart.py::test_total` still start in `tests/unit/`. Run from the project root to use its configured `testpaths`.
+
+Choose an interpreter with `--python` or `PYRN_PYTHON`. Otherwise PyRN checks `VIRTUAL_ENV`, `UV_PROJECT_ENVIRONMENT`, and `CONDA_PREFIX` in that order, followed by `.venv/`, `venv/`, and `env/` under the project root. It skips environments where it cannot find pytest, including empty pre-commit environments. It then searches `PATH`, ignoring Windows Store aliases.
+
 ## Precedence order
 
 Settings merge from lowest to highest precedence:
@@ -146,6 +154,11 @@ recycles its workers when this setting changes. Under `--base`, the base configu
 controls the setting. Test a new configuration with a full run before enabling it in CI.
 The setting has no effect on actual package fixture lifetimes or xdist group markers.
 
+When pytest-xdist is installed and enabled, the `worker_id` fixture returns
+`gw<slot>` with `xdist_worker_id = true` and `master` by default. The
+`testrun_uid` fixture has the same value across workers in one request.
+The next request receives a new identifier, including in daemon mode.
+
 ### External imports in package conftests
 
 An unresolved import in a package's `conftest.py` can be a package-scoped autouse fixture.
@@ -225,8 +238,9 @@ worker_mem_mb = 300
 
 | Variable | Read by | Default / Fallback | Effect |
 | --- | --- | --- | --- |
-| `PYRN_PYTHON` | `run`, `daemon *`, `cache *`, `doctor` | Auto-detect `.venv` / `venv` / `VIRTUAL_ENV` / `python(3)` | Default value for `--python`. Overridden by explicit `--python`. |
+| `PYRN_PYTHON` | `run`, `daemon *`, `doctor` | [Interpreter discovery](#project-root-and-python-interpreter) | Default value for `--python`. Cache maintenance commands share one database across interpreter versions and do not require Python. |
 | `PYRN_CACHE_DIR` | `run`, `daemon *`, `cache *`, `doctor` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Default value for `--cache-dir` storing CAS SQLite DB, `daemon.json`, `timings.json`, and SQLite templates. |
+| `PYRN_DAEMON_RUN_TIMEOUT_SECS` | `run --daemon` | `21600` (6 hours) | Positive integer deadline in seconds for the client to receive the full run report. This limit covers the whole request, including time in the queue. A client timeout does not cancel a running test. |
 | `PYRN_ENV_FP_CACHE_DIR` | `pyrn-runner` (`env_fp.rs`) | `<default cache dir>/env-fp-v1` | Directory storing the Unix-only persistent `env_fp` binary stat cache (`PYRNFP02`) and cached isolated interpreter layout probe results (used for WindowsApps / missing-stdlib virtualenvs). |
 | `PYRN_MAX_WORKERS` | `pyrn-runner` (`resources.rs`) | unset | Positive integer cap applied during `-w auto` resolution (`limiting_factor = "env_PYRN_MAX_WORKERS"`). Ignored when explicit `-w N` is passed on the CLI. |
 | `PYRN_ALLOW_SMT` | `pyrn-runner` (`resources.rs`) | unset (`false`) | Set to `1`, `true`, `yes`, or `on` to opt into I/O-heavy SMT headroom under `-w auto` (`limiting_factor = "logical_cpus_io"`, up to `min(logical_cpus, 2 * physical_cpus)` within all cgroup/memory/env/config caps). |
@@ -234,7 +248,9 @@ worker_mem_mb = 300
 | `PYRN_WORKER_MEM_MB` | `pyrn-runner` (`resources.rs`) | config `worker_mem_mb`, else `300` | Positive integer MiB per worker for container memory OOM budgeting. Overrides `worker_mem_mb` in `.pyrn.toml` / `pyproject.toml`. |
 | `PYRN_METRICS_PREFIX` | `run`, `plan` | `PYRN_METRIC` | Default value for `--metrics-prefix`. Empty or whitespace-only values fall back to `PYRN_METRIC`. |
 | `DJANGO_SETTINGS_MODULE` | `run`, `plan` | `"default"` in `GraphConfig` | Included in `env_fingerprint` (`pyrn.env-fp.v1`) and allowlisted via `DJANGO_` prefix in `pyrn.test-key.v3` cache keys. |
-| `VIRTUAL_ENV` | `pyrn-cli` interpreter resolution | unset | Checked after project `.venv`/`venv` when `--python` / `PYRN_PYTHON` is omitted. |
+| `VIRTUAL_ENV` | Interpreter discovery | unset | First environment checked, including virtual environments activated by `uv run`. |
+| `UV_PROJECT_ENVIRONMENT` | Interpreter discovery | unset | Custom uv environment directory, resolved relative to the project root when given as a relative path. |
+| `CONDA_PREFIX` | Interpreter discovery | unset | Active Conda environment, including a root-level `python.exe` on Windows. |
 | `PYTEST_ADDOPTS` | `pyrn-runner` discovery, CAS & workers | unset | Sanitized and forwarded once (preserving `-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, quoted empty arguments, and Windows backslashes while stripping conflicting `xdist` 2.x/3.x, `pytest-cov`, worker-owned `--basetemp`, and disabled-plugin `-p` flags); hashed into `pyrn.runtime-env.v2` (`cas_env_fp` and `collection_env_fp`), suppressed during worker pytest config boot so options never double-apply, restored for tests, and overridden by explicit CLI flags. |
 | `COVERAGE_FILE` | `pyrn run` (only when coverage is enabled via CLI flags) | `<cache>/.../coverage/.coverage` | Default destination for `--cov-out` when coverage is enabled via CLI flags and `--cov-out` is omitted. Ignored when no coverage flag is active. |
 | `COVERAGE_CORE` | `pyrn-runner` workers (when coverage is active) | `sysmon` on Python 3.12+ (line mode) or `coverage.py` default (Python 3.11 / branch mode) | Explicit coverage measurement core forwarded into workers when coverage is enabled (`sysmon`, `ctrace`, or `pytrace`). |

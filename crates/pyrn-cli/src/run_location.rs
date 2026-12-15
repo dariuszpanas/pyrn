@@ -1,0 +1,110 @@
+//! Keep the caller's selection when a nested invocation inherits a project root.
+
+use super::{RunArgs, resolve_repo_root};
+use anyhow::{Context, Result};
+use pyrn_core::PyrnConfig;
+use std::path::{Path, PathBuf};
+
+fn project_root(cwd: &Path) -> &Path {
+    let mut fallback = None;
+    for dir in cwd.ancestors() {
+        if dir.join(".pyrn.toml").is_file()
+            || dir.join("pyrn.toml").is_file()
+            || PyrnConfig::detect_pytest_config_in_dir(dir).is_some()
+        {
+            return dir;
+        }
+        // A pyproject without pytest options is a fallback when no pytest
+        // configuration applies. Never inherit one from outside this checkout.
+        if dir.join("pyproject.toml").is_file() || dir.join("setup.py").is_file() {
+            fallback.get_or_insert(dir);
+        }
+        if dir.join(".git").exists() || dir.join(".hg").exists() {
+            return fallback.unwrap_or(dir);
+        }
+    }
+    fallback.unwrap_or(cwd)
+}
+
+pub(super) fn resolve(args: &mut RunArgs) -> Result<PathBuf> {
+    if let Some(repo) = &args.repo {
+        return resolve_repo_root(repo);
+    }
+    let cwd = resolve_repo_root(Path::new("."))?;
+    let root = if let Some(file) = &args.config_file {
+        resolve_repo_root(
+            cwd.join(file)
+                .parent()
+                .context("missing config directory")?,
+        )?
+    } else {
+        project_root(&cwd).to_owned()
+    };
+    // An external config file must not move collection outside the project.
+    let Ok(relative) = cwd.strip_prefix(&root) else {
+        return Ok(cwd);
+    };
+    if relative.as_os_str().is_empty() {
+        return Ok(cwd);
+    }
+
+    // Explicit paths were supplied from the caller's directory. A bare Python
+    // command still follows PATH, just as when no ancestor was found.
+    if let Some(file) = &mut args.config_file {
+        *file = cwd.join(&*file);
+    }
+    if let Some(py) = &mut args.python
+        && py.contains(['/', '\\'])
+        && Path::new(py).is_relative()
+    {
+        *py = cwd.join(py.trim()).to_string_lossy().into_owned();
+    }
+
+    // Pytest only uses configured testpaths when invoked from the root.
+    let prefix = relative
+        .to_str()
+        .context("non-UTF-8 test directory")?
+        .replace('\\', "/");
+    if args.targets.is_empty() {
+        args.targets.push(prefix.clone());
+    } else {
+        for target in &mut args.targets {
+            let path = target
+                .split_once("::")
+                .map_or(target.as_str(), |(path, _)| path);
+            if !path.trim().is_empty() && Path::new(path).is_relative() {
+                *target = format!("{prefix}/{target}");
+            }
+        }
+    }
+    for ignore in args.ignore.iter_mut().chain(&mut args.ignore_glob) {
+        if Path::new(ignore).is_relative() {
+            *ignore = format!("{prefix}/{ignore}");
+        }
+    }
+    Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_root;
+    use std::fs;
+
+    #[test]
+    fn nearest_configuration_wins_and_search_stops_at_nested_checkouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path();
+        let project = outer.join("project");
+        let tests = project.join("pkg/tests");
+        fs::create_dir_all(&tests).unwrap();
+        fs::write(outer.join("pytest.ini"), "[pytest]\n").unwrap();
+        fs::write(project.join(".git"), "gitdir: ../worktrees/project\n").unwrap();
+        assert_eq!(project_root(&tests), project);
+        fs::write(project.join("pkg/pyproject.toml"), "[project]\n").unwrap();
+        assert_eq!(project_root(&tests), project.join("pkg"));
+        fs::write(project.join("pytest.toml"), "[pytest]\n").unwrap();
+        assert_eq!(project_root(&tests), project);
+        fs::write(tests.join("setup.cfg"), "[tool:pytest]\n").unwrap();
+        assert_eq!(project_root(&tests), tests);
+    }
+}

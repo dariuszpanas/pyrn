@@ -77,7 +77,7 @@ fn assert_failure(out: &pyrn_runner::UnifiedRunOutcome, expected_errors: usize) 
 }
 
 #[tokio::test]
-async fn stock_logging_restore_allows_cache_hits_until_a_dependency_changes() {
+async fn restoring_the_logging_plugin_still_counts_as_dynamic_registration() {
     let Some(python) = test_python() else {
         return;
     };
@@ -124,8 +124,8 @@ def test_logging_is_suspended(pytestconfig):
     let opts = options(&repo, &cache, &python, false);
     let cold = execute_unified_run(&opts).await.unwrap();
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
-    assert!(!cold.report.dynamic_plugin_registered);
-    assert_eq!(cold.cache_seeded, 1);
+    assert!(cold.report.dynamic_plugin_registered);
+    assert_eq!(cold.cache_seeded, 0);
 
     let outcome = |out: &pyrn_runner::UnifiedRunOutcome, suffix: &str| {
         out.report
@@ -136,11 +136,11 @@ def test_logging_is_suspended(pytestconfig):
             .outcome
     };
     let warm = execute_unified_run(&opts).await.unwrap();
-    assert!(!warm.report.dynamic_plugin_registered);
-    assert_eq!(warm.report.tests_cached, 1);
+    assert!(warm.report.dynamic_plugin_registered);
+    assert_eq!(warm.report.tests_cached, 0);
     assert_eq!(
         outcome(&warm, "::test_dependency"),
-        pyrn_core::TestOutcome::Cached
+        pyrn_core::TestOutcome::Passed
     );
     assert_eq!(
         outcome(&warm, "::test_logging_is_suspended"),
@@ -181,7 +181,7 @@ def pytest_plugin_registered(plugin_name):
 }
 
 #[tokio::test]
-async fn disabled_logfire_allows_cache_hits_until_a_dependency_changes() {
+async fn disabled_logfire_still_requires_session_completion() {
     disabled_logfire_cache_round_trip(false).await;
 }
 
@@ -236,16 +236,18 @@ async fn explicitly_disabled_inline_snapshot_reruns_after_a_dependency_changes()
 
     let cold = execute_unified_run(&opts).await.expect("cold Verify run");
     assert_eq!(cold.report.passed, 2);
-    assert_eq!(cold.report.session_finalization_required, Some(false));
+    assert_eq!(cold.report.session_finalization_required, Some(true));
+    assert_eq!(cold.cache_seeded, 0);
     let warm = execute_unified_run(&opts).await.expect("warm Verify run");
-    assert_eq!(warm.report.tests_cached, 2);
+    assert_eq!(warm.report.tests_cached, 0);
+    assert_eq!(warm.report.passed, 2);
 
     fs::write(&dependency, "VALUE = 2\n").expect("change dependency");
     let edited = execute_unified_run(&opts)
         .await
         .expect("run after dependency edit");
     assert_eq!(edited.report.failed, 1);
-    assert_eq!(edited.report.tests_cached, 1);
+    assert_eq!(edited.report.tests_cached, 0);
     assert!(edited.report.results.iter().any(|row| {
         row.nodeid == "tests/test_completion.py::test_dependency"
             && row.outcome == pyrn_core::TestOutcome::Failed
@@ -335,7 +337,6 @@ assert version("anyio") == "4.16.0"
     let Some(python) = python else { return };
     let temp = tempfile::tempdir().expect("test directory");
     let setup = r#"import asyncio
-import sys
 import time
 from collections import deque
 from anyio._backends._asyncio import WorkerThread
@@ -353,10 +354,8 @@ async def parked_worker():
     raise AssertionError("AnyIO worker never entered Queue.get")
 "#;
 
-    // The first session scan runs after collection, before the test body. Notify
-    // the real worker at the next scan. Only the test waits for a slow scheduler,
-    // and only once the production handoff has actually yielded.
-    let stop_at_check = r#"
+    // Even with a stopped AnyIO worker, a plugin can still change its report.
+    let stop_before_completion = r#"
 def test_shutdown():
     from inline_snapshot._core._snapshot_session import SnapshotSession
     original = SnapshotSession.show_report
@@ -364,23 +363,11 @@ def test_shutdown():
         return original(self, *args, **kwargs)
 
     worker = asyncio.run(parked_worker())
-    interval = sys.getswitchinterval()
-    def observe(frame, event, arg):
-        if frame.f_code.co_name == "_record_session_finalization_requirement":
-            if event == "call":
-                sys.setswitchinterval(1.0)
-                worker.stop()
-            elif event == "return":
-                sys.setprofile(None)
-                sys.setswitchinterval(interval)
-        elif event == "c_return" and arg is time.sleep and worker.stopping:
-            sys.setprofile(None)
-            sys.setswitchinterval(interval)
-            worker.join(5)
-            assert not worker.is_alive()
-            if CHANGE_REPORT:
-                SnapshotSession.show_report = replacement
-    sys.setprofile(observe)
+    worker.stop()
+    worker.join(5)
+    assert not worker.is_alive()
+    if CHANGE_REPORT:
+        SnapshotSession.show_report = replacement
 "#;
 
     let repo = temp.path().join("repo");
@@ -414,21 +401,16 @@ def test_shutdown():
     opts.run.extra_pytest_args = vec!["--inline-snapshot=disable".to_owned()];
     fs::write(
         &worker_test,
-        format!("{setup}\nCHANGE_REPORT = False\n{stop_at_check}"),
+        format!("{setup}\nCHANGE_REPORT = False\n{stop_before_completion}"),
     )
     .unwrap();
     let cold = execute_unified_run(&opts).await.expect("stop notified");
     assert_eq!(cold.report.passed, 3, "{cold:?}");
-    assert_eq!(cold.report.session_finalization_required, Some(false));
+    assert_eq!(cold.report.session_finalization_required, Some(true));
+    assert_eq!(cold.cache_seeded, 0);
     let warm = execute_unified_run(&opts).await.expect("warm run");
-    for case in ["test_dependency", "test_independent"] {
-        assert!(
-            warm.report.results.iter().any(|r| {
-                r.nodeid.ends_with(case) && r.outcome == pyrn_core::TestOutcome::Cached
-            }),
-            "{warm:?}"
-        );
-    }
+    assert_eq!(warm.report.tests_cached, 0, "{warm:?}");
+    assert_eq!(warm.report.passed, 3, "{warm:?}");
     fs::write(&dependency, "VALUE = 2\n").unwrap();
     let edited = execute_unified_run(&opts).await.expect("edited dependency");
     assert!(
@@ -439,12 +421,12 @@ def test_shutdown():
     );
     assert!(
         edited.report.results.iter().any(|r| {
-            r.nodeid.ends_with("::test_independent") && r.outcome == pyrn_core::TestOutcome::Cached
+            r.nodeid.ends_with("::test_independent") && r.outcome == pyrn_core::TestOutcome::Passed
         }),
         "{edited:?}"
     );
 
-    // Both a changed hook after the yield and a live AnyIO worker still
+    // Both a changed hook after shutdown and a live AnyIO worker still
     // require the complete session, including the independent cases.
     fs::write(&dependency, "VALUE = 1\n").unwrap();
     let persistent = r#"
@@ -456,7 +438,7 @@ def test_persistent():
     for (label, source) in [
         (
             "changed-report",
-            format!("{setup}\nCHANGE_REPORT = True\n{stop_at_check}"),
+            format!("{setup}\nCHANGE_REPORT = True\n{stop_before_completion}"),
         ),
         ("persistent", format!("{setup}\n{persistent}")),
     ] {
@@ -480,7 +462,7 @@ def test_persistent():
 }
 
 #[tokio::test]
-async fn stock_tmp_path_teardown_allows_cache_hits_until_a_dependency_changes() {
+async fn tmp_path_teardown_cannot_skip_plugin_completion() {
     disabled_logfire_cache_round_trip(true).await;
 }
 
@@ -488,19 +470,6 @@ async fn disabled_logfire_cache_round_trip(use_tmp_path: bool) {
     let Some(python) = test_python() else {
         return;
     };
-    let requirements = if use_tmp_path {
-        "import sys, pytest; raise SystemExit(not (sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12) and pytest.__version__ == '9.1.1'))"
-    } else {
-        "import sys; raise SystemExit(not hasattr(sys, 'monitoring'))"
-    };
-    if !Command::new(&python)
-        .args(["-c", requirements])
-        .status()
-        .unwrap()
-        .success()
-    {
-        return;
-    }
 
     let temp = tempfile::tempdir().unwrap();
     let user_base = temp.path().join("userbase");
@@ -580,21 +549,22 @@ def test_dependency({test_args}):
     let cold = execute_unified_run(&opts).await.unwrap();
     assert_eq!(
         cold.report.session_finalization_required,
-        Some(false),
+        Some(true),
         "{cold:?}"
     );
     assert_eq!(
         (cold.report.exit_code, cold.cache_seeded),
-        (0, 2),
+        (0, 0),
         "{cold:?}"
     );
     let warm = execute_unified_run(&opts).await.unwrap();
-    assert_eq!(warm.report.tests_cached, 2, "{warm:?}");
+    assert_eq!(warm.report.tests_cached, 0, "{warm:?}");
+    assert_eq!(warm.report.passed, 2, "{warm:?}");
 
     fs::write(&dep, "def value():\n    return 22\n").unwrap();
     let changed = execute_unified_run(&opts).await.unwrap();
     assert_eq!(changed.report.exit_code, 1, "{changed:?}");
-    assert_eq!(changed.report.tests_cached, 1, "{changed:?}");
+    assert_eq!(changed.report.tests_cached, 0, "{changed:?}");
     assert!(
         changed.report.results.iter().any(|r| {
             r.nodeid.ends_with("::test_dependency") && r.outcome == pyrn_runner::TestOutcome::Failed
@@ -604,7 +574,7 @@ def test_dependency({test_args}):
     assert!(
         changed.report.results.iter().any(|r| {
             r.nodeid.ends_with("::test_independent")
-                && r.outcome == pyrn_runner::TestOutcome::Cached
+                && r.outcome == pyrn_runner::TestOutcome::Passed
         }),
         "{changed:?}"
     );
@@ -1121,56 +1091,56 @@ all_benign = make_cfg(
     ts_fns=(pytest_examples.pytest_terminal_summary, rp.pytest_terminal_summary, bm.pytest_terminal_summary),
     bs=bs,
 )
-assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is False
+assert pw._session._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is False
 
 # Active pytest-examples summary -> must finalize
 pytest_examples.summary = "updated 1 example"
-assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+assert pw._session._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
 pytest_examples.summary = None
 
 # Active pytest-codspeed -> must finalize
 cs._state.is_codspeed_enabled = True
-assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+assert pw._session._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
 cs._state.is_codspeed_enabled = False
 
 # Active pytest-run-parallel (>1 worker) -> must finalize
 rp.workers = 4
-assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+assert pw._session._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
 rp.workers = 1
 
 # pytest-benchmark enabled without save/benchmarks -> benign
 bs.disabled = False
-assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is False
+assert pw._session._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is False
 # pytest-benchmark enabled with save option -> must finalize
 bs.save = "baseline"
-assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+assert pw._session._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
 bs.save = None
 # pytest-benchmark with executed benchmark -> must finalize
 bs.benchmarks.append(object())
-assert pw._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
+assert pw._session._requires_session_finalization(all_benign, t_pytest, t_site, root_s, root_l) is True
 bs.benchmarks.clear()
 # pytest-benchmark subclass spoof -> must finalize
 class CustomBS(BenchmarkSession):
     pass
 spoof_bs = make_cfg(sf_fns=(bm.pytest_sessionfinish,), bs=CustomBS())
-assert pw._requires_session_finalization(spoof_bs, t_pytest, t_site, root_s, root_l) is True
+assert pw._session._requires_session_finalization(spoof_bs, t_pytest, t_site, root_s, root_l) is True
 
 # Wrapped hook -> must finalize
 @functools.wraps(pytest_pretty.pytest_sessionfinish)
 def wrapped(session, exitstatus):
     return pytest_pretty.pytest_sessionfinish(session, exitstatus)
 wrapped.__module__ = "pytest_pretty"
-assert pw._requires_session_finalization(make_cfg(sf_fns=(wrapped,)), t_pytest, t_site, root_s, root_l) is True
+assert pw._session._requires_session_finalization(make_cfg(sf_fns=(wrapped,)), t_pytest, t_site, root_s, root_l) is True
 
 # Unknown site-packages plugin -> must finalize
-assert pw._requires_session_finalization(make_cfg(sf_fns=(unknown_plug.pytest_sessionfinish,)), t_pytest, t_site, root_s, root_l) is True
+assert pw._session._requires_session_finalization(make_cfg(sf_fns=(unknown_plug.pytest_sessionfinish,)), t_pytest, t_site, root_s, root_l) is True
 
 # Repo-local spoof with matching module name -> must finalize (even if site_dir == repo_dir)
 spoof_spec = importlib.util.spec_from_file_location("pytest_pretty", os.path.join(repo_dir, "pytest_pretty.py"))
 spoof_mod = importlib.util.module_from_spec(spoof_spec)
 spoof_spec.loader.exec_module(spoof_mod)
-assert pw._requires_session_finalization(make_cfg(sf_fns=(spoof_mod.pytest_sessionfinish,)), t_pytest, t_site, root_s, root_l) is True
-assert pw._requires_session_finalization(make_cfg(sf_fns=(spoof_mod.pytest_sessionfinish,)), t_pytest, (os.path.realpath(repo_dir),), root_s, root_l) is True
+assert pw._session._requires_session_finalization(make_cfg(sf_fns=(spoof_mod.pytest_sessionfinish,)), t_pytest, t_site, root_s, root_l) is True
+assert pw._session._requires_session_finalization(make_cfg(sf_fns=(spoof_mod.pytest_sessionfinish,)), t_pytest, (os.path.realpath(repo_dir),), root_s, root_l) is True
 print("PROBE_OK")
 "#;
     let out = Command::new(&python)

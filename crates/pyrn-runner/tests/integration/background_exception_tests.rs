@@ -245,7 +245,7 @@ async fn each_background_plugin_requires_full_protocol_when_enabled_alone() {
 }
 
 #[tokio::test]
-async fn explicitly_disabled_background_plugins_leave_direct_execution_available() {
+async fn disabling_background_plugins_still_runs_the_pytest_protocol() {
     let Some(python) = test_python() else {
         return;
     };
@@ -254,6 +254,28 @@ async fn explicitly_disabled_background_plugins_leave_direct_execution_available
     fs::write(
         repo.path().join("test_pure.py"),
         "def test_pure():\n    assert True\n",
+    )
+    .unwrap();
+    // The legacy opt-in must never suppress a real autouse fixture, including
+    // when neither of pytest's background exception plugins is enabled.
+    fs::write(
+        repo.path().join(".pyrn.toml"),
+        "pure_autouse_guards = [\"prepare\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_guard.py"),
+        r#"import pytest
+
+prepared = False
+
+@pytest.fixture(autouse=True)
+def prepare(request):
+    request.module.prepared = True
+
+def test_guard():
+    assert prepared
+"#,
     )
     .unwrap();
     let report = execute_cold_run(&RunConfig {
@@ -274,5 +296,7 @@ async fn explicitly_disabled_background_plugins_leave_direct_execution_available
     .await
     .expect("explicit plugin opt-out");
     assert_eq!(report.exit_code, 0);
-    assert_eq!(report.fast_path_tests, 1, "{report:?}");
+    assert_eq!(report.passed, 2, "{report:?}");
+    assert_eq!(report.fast_path_tests, 0, "{report:?}");
+    assert!(report.results.iter().all(|result| !result.fast_path));
 }

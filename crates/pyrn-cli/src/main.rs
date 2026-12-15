@@ -7,9 +7,12 @@
 //! - `0`: All tests passed (or passed on rerun as `flaky`), or informational command succeeded.
 //! - `1`: Deterministic test failure, timeout, or crash (`failed` / `timed_out`).
 //! - `2`: Configuration, CLI argument, or operational/runtime error.
+//! - `5`: Unexpected empty selection (overridable with `--no-tests-exit-code`).
 
 mod pre_push;
 mod presentation;
+mod report_options;
+mod run_location;
 mod self_manage;
 
 use anyhow::{Context, Result, bail};
@@ -30,13 +33,14 @@ use pyrn_runner::{
     CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, RunReport,
     TimingHistory, UnifiedRunOptions, UnifiedRunOutcome, analyze_plan_bottlenecks,
     build_compact_receipt, clean_canonical_path, collect_doctor_report, daemon_status, daemon_stop,
-    detect_live_progress_enabled, emit_metrics_kv, execute_unified_run, format_metrics_kv,
-    normalize_ignore_entries, open_cas_cache_recovering, remove_cas_db_files,
+    detect_live_progress_enabled, emit_metrics_kv, execute_unified_run_with_empty_exit_code,
+    format_metrics_kv, normalize_ignore_entries, open_cas_cache_recovering, remove_cas_db_files,
     resolve_python_exe_for_project, serve_daemon, write_junit_xml,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -51,6 +55,7 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "pyrn",
     version,
+    override_usage = "pyrn [run] [OPTIONS] [TARGETS]... [-- <PYTEST_ARGS>...]\n       pyrn [--plain] <COMMAND>",
     about = "Rust-powered Python/pytest TIA, CAS test cache, and isolated warm execution engine"
 )]
 struct Cli {
@@ -113,11 +118,11 @@ impl From<LfnfArg> for LastFailedNoFailures {
 
 #[derive(Args, Debug)]
 struct RunArgs {
-    /// Target repository root directory.
-    #[arg(long, aliases = ["project", "rootdir"], default_value = ".")]
-    repo: PathBuf,
+    /// Project root. By default, search upward while selecting tests from the current directory.
+    #[arg(long, aliases = ["project", "rootdir"])]
+    repo: Option<PathBuf>,
 
-    /// Python interpreter executable (auto-detects `.venv` when omitted).
+    /// Python interpreter executable. Defaults to an active or project environment with pytest.
     #[arg(long, env = "PYRN_PYTHON")]
     python: Option<String>,
 
@@ -178,7 +183,7 @@ struct RunArgs {
     #[arg(long)]
     cov_out: Option<PathBuf>,
 
-    /// Enable coverage (bare `--cov` or `--cov=PKG[,PKG2]`, repeatable; requires `=` when passing a target so positional test paths are never swallowed). Implies `--cov-sysmon`.
+    /// Enable coverage (bare `--cov`, `--cov PKG` or `--cov=PKG[,PKG2]`, repeatable). Use `=` for ambiguous source paths.
     #[arg(
         long = "cov",
         num_args = 0..=1,
@@ -308,11 +313,15 @@ struct RunArgs {
     #[arg(long = "collect-only", alias = "co")]
     collect_only: bool,
 
-    /// Fail with pytest exit code `5` (or `--no-tests-exit-code`) when a non-TIA run collects 0 tests and serves 0 cache hits.
+    /// Fail on unexpected empty selection (the default, retained for compatibility).
     #[arg(long = "fail-on-empty")]
     fail_on_empty: bool,
 
-    /// Exit code returned when a non-TIA run collects 0 tests and serves 0 cache hits (`5` for pytest parity; `0` disables).
+    /// Accept a run that collected no tests (same as --no-tests-exit-code 0).
+    #[arg(long, conflicts_with_all = ["fail_on_empty", "no_tests_exit_code"])]
+    allow_empty: bool,
+
+    /// Exit code for unexpected empty selection (default: 5, use 0 to allow it).
     #[arg(long = "no-tests-exit-code")]
     no_tests_exit_code: Option<u8>,
 
@@ -353,7 +362,7 @@ struct RunArgs {
     #[arg(long)]
     commit_sha: Option<String>,
 
-    /// Disable direct fast-path execution (route every test through full pytest protocol).
+    /// Compatibility flag. Every executed item uses the full pytest protocol.
     #[arg(long)]
     no_fast_path: bool,
 
@@ -365,9 +374,13 @@ struct RunArgs {
     #[arg(long)]
     no_sqlite_template: bool,
 
-    /// Number of slowest tests/files to show in human diagnostics (`0` disables; alias `--durations`; defaults to `5`, or `0` under `-q`).
-    #[arg(long = "top-slow", alias = "durations")]
+    /// Show the slowest tests and files. Defaults to 5, or 0 under `-q`. Use 0 to disable.
+    #[arg(long = "top-slow")]
     top_slow: Option<usize>,
+
+    /// Show the slowest tests and files. Use 0 to show all durations.
+    #[arg(long, overrides_with = "top_slow")]
+    durations: Option<usize>,
 
     /// Maximum failures/flakes to display in human diagnostics.
     #[arg(long, default_value_t = 20)]
@@ -745,58 +758,11 @@ fn path_is_inside_or_equal(candidate: &Path, ancestor: &Path) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn dir_contains_pytest_module(dir: &Path) -> bool {
-    dir.join("pytest").is_dir() || dir.join("_pytest").is_dir() || dir.join("pytest.py").is_file()
+fn site_packages_dir_has_pytest(dir: &Path) -> bool {
+    dir.join("pytest").join("__init__.py").is_file() || dir.join("pytest.py").is_file()
 }
 
-fn site_packages_dir_has_pytest(sp: &Path) -> bool {
-    if dir_contains_pytest_module(sp) {
-        return true;
-    }
-    let Ok(entries) = fs::read_dir(sp) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let Some(name_str) = fname.to_str() else {
-            continue;
-        };
-        let lower = name_str.to_ascii_lowercase();
-        if (lower.starts_with("pytest-") && lower.ends_with(".dist-info"))
-            || lower == "pytest.egg-link"
-        {
-            return true;
-        }
-        if lower.ends_with(".pth")
-            && let Ok(content) = fs::read_to_string(entry.path())
-        {
-            for raw_line in content.lines() {
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                if trimmed.starts_with("import ") || trimmed.starts_with("import\t") {
-                    if trimmed.to_ascii_lowercase().contains("pytest") {
-                        return true;
-                    }
-                    continue;
-                }
-                let pth_path = Path::new(trimmed);
-                let resolved_pth = if pth_path.is_absolute() {
-                    pth_path.to_path_buf()
-                } else {
-                    sp.join(pth_path)
-                };
-                if dir_contains_pytest_module(&resolved_pth) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn venv_has_pytest(venv_root: &Path, venv_python: Option<&Path>) -> bool {
+fn venv_has_pytest(venv_root: &Path, venv_python: &Path) -> bool {
     let win_sp = venv_root.join("Lib").join("site-packages");
     if win_sp.is_dir() && site_packages_dir_has_pytest(&win_sp) {
         return true;
@@ -822,77 +788,42 @@ fn venv_has_pytest(venv_root: &Path, venv_python: Option<&Path>) -> bool {
             }
         }
     }
-    // Authoritative fallback for inherited `include-system-site-packages = true`, executable
-    // `import ...` `.pth` hooks, or custom site layouts before discarding an active tool venv.
-    if let Some(py_bin) = venv_python {
-        let probe_ok = std::process::Command::new(py_bin)
-            .args([
-                "-c",
-                "import importlib.util, os, sys; \
-                 cwd = os.path.abspath(os.getcwd()); \
-                 sys.path[:] = [p for p in sys.path if p and os.path.abspath(p) != cwd]; \
-                 sys.exit(0 if importlib.util.find_spec('pytest') is not None else 1)",
-            ])
-            .env("PYTHONSAFEPATH", "1")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if probe_ok {
-            return true;
-        }
-    }
-    false
+    // An active uv overlay or inherited site-packages can expose pytest through a
+    // .pth hook. Probe only the ambiguous case and exclude the caller's directory.
+    python_can_find_pytest(venv_python)
 }
 
-fn venv_is_isolated_tool_or_hook(venv_root: &Path, project_root: &Path) -> bool {
-    // Never skip a virtualenv located inside the target repository itself.
-    if path_is_inside_or_equal(venv_root, project_root) {
-        return false;
-    }
-    if let Some(pc_home) = std::env::var_os("PRE_COMMIT_HOME").filter(|v| !v.is_empty())
-        && path_is_inside_or_equal(venv_root, Path::new(&pc_home))
-    {
-        return true;
-    }
-    if venv_root.join("uv-receipt.toml").is_file() || venv_root.join("pipx_metadata.json").is_file()
-    {
-        return true;
-    }
-    let norm = normalize_fs_compare_path(venv_root);
-    if norm.contains("/pre-commit/")
-        || norm.contains("/pre_commit/")
-        || norm.contains("/uv/tools/")
-        || norm.contains("/pipx/venvs/")
-        || norm.contains("/uv/cache/")
-        || norm.contains("/uv-cache/")
-    {
-        return true;
-    }
-    if let Some(launcher_prefix) =
-        std::env::var_os("PYRN_LAUNCHER_PREFIX").filter(|v| !v.is_empty())
-        && normalize_fs_compare_path(Path::new(&launcher_prefix)) == norm
-        && let Some(leaf) = venv_root.file_name().and_then(|s| s.to_str())
-        && leaf.to_ascii_lowercase().starts_with("py_env-")
-    {
-        return true;
-    }
-    false
+fn python_can_find_pytest(venv_python: &Path) -> bool {
+    std::process::Command::new(venv_python)
+        .args([
+            "-c",
+            "import importlib.util, os, sys; \
+             cwd = os.path.abspath(os.getcwd()); \
+             sys.path[:] = [p for p in sys.path if p and os.path.abspath(p) != cwd]; \
+             spec = importlib.util.find_spec('pytest'); \
+             sys.exit(0 if spec is not None and spec.loader is not None else 1)",
+        ])
+        .env("PYTHONSAFEPATH", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn find_venv_python_binary(venv_root: &Path) -> Option<PathBuf> {
-    for rel in [
-        Path::new("Scripts").join("python.exe"),
-        Path::new("bin").join("python"),
-        Path::new("bin").join("python3"),
-    ] {
+    let candidates = if cfg!(windows) {
+        ["Scripts/python.exe", "python.exe"] // Conda uses the environment root.
+    } else {
+        ["bin/python", "bin/python3"]
+    };
+    candidates.into_iter().find_map(|rel| {
         let cand = venv_root.join(rel);
-        if cand.is_file() {
-            return Some(cand);
+        if !cand.is_file() || is_windows_store_app_exec_alias(&cand) {
+            return None;
         }
-    }
-    None
+        resolve_python_exe_for_project(cand.to_str()?, venv_root, &BTreeMap::new())
+    })
 }
 
 fn is_windows_store_app_exec_alias(path: &Path) -> bool {
@@ -909,28 +840,53 @@ fn is_windows_store_app_exec_alias(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.len() == 0)
 }
 
-fn find_python_on_path_skipping_venv(skip_venv: &Path) -> Option<PathBuf> {
-    let path_os = std::env::var_os("PATH")?;
-    let names: &[&str] = if cfg!(windows) {
-        &["python.exe", "python3.exe", "python", "python3"]
+fn find_python_on_path(project_root: &Path, skipped: &[PathBuf]) -> Result<String> {
+    let names = if cfg!(windows) {
+        ["python.exe", "python3.exe"]
     } else {
-        &["python3", "python"]
+        ["python3", "python"]
     };
-    for dir in std::env::split_paths(&path_os) {
-        if dir.as_os_str().is_empty() || path_is_inside_or_equal(&dir, skip_venv) {
+    let mut store_alias = false;
+    let mut checked = std::collections::HashSet::new();
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let dir = project_root.join(dir);
+        if skipped
+            .iter()
+            .any(|base| path_is_inside_or_equal(&dir, base))
+        {
             continue;
         }
         for name in names {
             let cand = dir.join(name);
-            if cand.is_file() && !is_windows_store_app_exec_alias(&cand) {
-                return Some(cand);
+            if is_windows_store_app_exec_alias(&cand) {
+                store_alias = true;
+            } else if cand.is_file()
+                && checked.insert(cand.clone())
+                && let Some(py) = resolve_python_exe_for_project(
+                    &cand.to_string_lossy(),
+                    project_root,
+                    &BTreeMap::new(),
+                )
+                && python_can_find_pytest(&py)
+            {
+                return Ok(py.to_string_lossy().into_owned());
             }
         }
     }
-    None
+    if store_alias {
+        bail!(
+            "only Windows Store Python aliases were found. Use --python with an interpreter that has pytest installed"
+        );
+    }
+    bail!(
+        "no Python interpreter with pytest found. Activate the project environment or use --python with an interpreter that has pytest installed"
+    )
 }
 
-fn resolve_python_exe(project_root: &Path, explicit: Option<&str>) -> String {
+fn resolve_python_exe(project_root: &Path, explicit: Option<&str>) -> Result<String> {
     if let Some(py) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         // Resolve explicit relative `--python` paths (containing a path separator) into an
         // absolute path upfront so Windows `CreateProcessW` (which resolves relative paths
@@ -941,60 +897,35 @@ fn resolve_python_exe(project_root: &Path, explicit: Option<&str>) -> String {
         if !raw.is_absolute() && has_sep {
             let env_map = collect_env_map();
             if let Some(resolved) = resolve_python_exe_for_project(py, project_root, &env_map) {
-                return resolved.to_string_lossy().into_owned();
+                return Ok(resolved.to_string_lossy().into_owned());
             }
             if let Ok(cwd) = std::env::current_dir()
                 && let Some(resolved) = resolve_python_exe_for_project(py, &cwd, &env_map)
             {
-                return resolved.to_string_lossy().into_owned();
+                return Ok(resolved.to_string_lossy().into_owned());
             }
         }
-        return py.to_owned();
+        return Ok(py.to_owned());
     }
-    let venv_candidates = [
-        project_root
-            .join(".venv")
-            .join("Scripts")
-            .join("python.exe"),
-        project_root.join(".venv").join("bin").join("python"),
-        project_root.join("venv").join("Scripts").join("python.exe"),
-        project_root.join("venv").join("bin").join("python"),
-    ];
-    for cand in venv_candidates {
-        if cand.is_file() {
-            return cand.to_string_lossy().into_owned();
+    let configured = ["VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "CONDA_PREFIX"]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).filter(|v| !v.is_empty()))
+        .map(|path| project_root.join(path));
+    let local = [".venv", "venv", "env"].map(|name| project_root.join(name));
+    let mut skipped = Vec::new();
+    for root in configured.chain(local) {
+        if skipped.contains(&root) {
+            continue;
         }
-    }
-    if let Some(uv_proj_env) = std::env::var_os("UV_PROJECT_ENVIRONMENT").filter(|v| !v.is_empty())
-    {
-        let raw_uv = PathBuf::from(uv_proj_env);
-        let resolved_uv = if raw_uv.is_absolute() {
-            raw_uv
-        } else {
-            project_root.join(raw_uv)
-        };
-        if let Some(cand) = find_venv_python_binary(&resolved_uv) {
-            return cand.to_string_lossy().into_owned();
-        }
-    }
-    if let Some(venv) = std::env::var_os("VIRTUAL_ENV").filter(|v| !v.is_empty()) {
-        let base = PathBuf::from(venv);
-        let venv_py = find_venv_python_binary(&base);
-        if venv_is_isolated_tool_or_hook(&base, project_root)
-            && !venv_has_pytest(&base, venv_py.as_deref())
-        {
-            if let Some(found) = find_python_on_path_skipping_venv(&base) {
-                return found.to_string_lossy().into_owned();
+        if let Some(python) = find_venv_python_binary(&root) {
+            if venv_has_pytest(&root, &python) {
+                return Ok(python.to_string_lossy().into_owned());
             }
-        } else if let Some(cand) = venv_py {
-            return cand.to_string_lossy().into_owned();
+            // A sterile environment (including pre-commit hooks) can also lead PATH.
+            skipped.push(root);
         }
     }
-    if cfg!(windows) {
-        "python".to_owned()
-    } else {
-        "python3".to_owned()
-    }
+    find_python_on_path(project_root, &skipped)
 }
 
 fn parse_workers(raw: &str) -> Result<Option<usize>> {
@@ -1184,9 +1115,13 @@ fn load_file_durations_csv(path: &Path) -> Result<BTreeMap<String, f64>> {
     Ok(map)
 }
 
-async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
-    let project_root = resolve_repo_root(&args.repo)?;
-    let python_exe = resolve_python_exe(&project_root, args.python.as_deref());
+async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
+    let project_root = run_location::resolve(&mut args)?;
+    report_options::apply_configured_reports(
+        &mut args,
+        &project_root,
+        std::env::var("PYTEST_ADDOPTS").ok().as_deref(),
+    )?;
     let role = SlotRole::parse(&args.role)?;
     let tier = ConfidenceTier::parse(&args.tier)?;
     let workers = parse_workers(&args.workers)?;
@@ -1236,6 +1171,12 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
     if args.no_capture {
         extra_pytest_args.push("-s".to_owned());
     }
+    // Forward the count so pytest plugins and assertion explanations see the
+    // same verbosity as the CLI, including on a warm worker.
+    extra_pytest_args.extend(std::iter::repeat_n(
+        "-v".to_owned(),
+        usize::from(args.verbose),
+    ));
     extra_pytest_args.extend(args.extra_pytest_args);
     let capture_disabled = args.no_capture
         || capture_method.as_deref() == Some("no")
@@ -1355,13 +1296,11 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         }
     }
 
-    let empty_exit_code = args
-        .no_tests_exit_code
-        .map(i32::from)
-        .or_else(|| args.fail_on_empty.then_some(5))
-        .filter(|&c| c != 0);
-    let defer_ndjson = args.ndjson
-        && (empty_exit_code.is_some() || (args.last_failed && args.lfnf == LfnfArg::None));
+    let empty_exit_code = if args.allow_empty {
+        0
+    } else {
+        args.no_tests_exit_code.unwrap_or(5)
+    };
     let human_progress = !args.quiet && !args.json && !args.ndjson && !passthrough_stdout;
     let log_progress = (human_progress
         && match args.progress {
@@ -1371,6 +1310,15 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         })
     .then(|| pyrn_runner::LogProgress::for_cli(args.verbose > 0, plain));
 
+    let python_exe = match resolve_python_exe(&project_root, args.python.as_deref()) {
+        Ok(python) => python,
+        Err(error) => {
+            // Prefer a malformed or missing target over an interpreter error.
+            // The runner already resolves these on the normal execution path.
+            pyrn_runner::resolve_targets(&project_root, &targets)?;
+            return Err(error);
+        }
+    };
     let opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: project_root.clone(),
@@ -1395,7 +1343,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             fast_path: !args.no_fast_path,
             shard_heavy: !args.no_shard_heavy,
             sqlite_template: !args.no_sqlite_template,
-            ndjson: args.ndjson && !defer_ndjson,
+            ndjson: args.ndjson,
             live_progress: human_progress
                 && args.progress == ProgressArg::Auto
                 && detect_live_progress_enabled(plain, args.json, args.ndjson),
@@ -1439,53 +1387,19 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
         exempt_dynamic_imports: args.exempt_dynamic_import,
     };
 
-    let had_no_prior_failures = if args.last_failed && args.lfnf == LfnfArg::None {
-        CacheLayout::prepare(
-            opts.run.cache_dir.as_deref(),
-            role,
-            &project_root,
-            &opts.run.python_exe,
-            "",
-        )
-        .map(|layout| {
-            pyrn_runner::LastFailedStore::load_existing(&layout.last_failed_path, &project_root)
-                .is_empty()
-        })
-        .unwrap_or(false)
-    } else {
-        false
-    };
-
-    let mut outcome = Box::pin(execute_unified_run(&opts)).await?;
+    let mut outcome = Box::pin(execute_unified_run_with_empty_exit_code(
+        &opts,
+        None,
+        empty_exit_code,
+    ))
+    .await?;
     // A presentation preference need not restart a warm worker or change its filters.
     if !outcome.report.warnings.is_empty() || outcome.report.warnings_dropped > 0 {
         outcome.report.warnings_suppressed |= args.disable_warnings;
     }
-    let is_last_failed_none_skip = had_no_prior_failures
-        || (args.last_failed
-            && args.lfnf == LfnfArg::None
-            && outcome.report.worker_limit_reason == "last_failed_none");
-    let is_tia_zero_impact = tia_enabled
-        && outcome.impact.as_ref().is_some_and(|i| {
-            i.impacted.is_empty()
-                && i.effective_tier != ConfidenceTier::FullVerified
-                && i.total_test_files > 0
-        });
-    let is_empty_selection = outcome.report.exit_code == 0
-        && outcome.report.total_collected == 0
-        && outcome.report.tests_cached == 0
-        && outcome.report.collection_errors.is_empty()
-        && !is_last_failed_none_skip;
-    if let Some(code) = empty_exit_code
-        && is_empty_selection
-        && !is_tia_zero_impact
-    {
-        outcome.report.exit_code = code;
-        outcome.report.verdict = ExecVerdict::Failed;
-    }
-    if defer_ndjson {
-        pyrn_runner::emit_ndjson_from_report(&outcome.report, &project_root);
-    }
+    let is_tia_zero_impact = pyrn_runner::is_zero_impact(outcome.impact.as_ref());
+    let is_empty_selection = outcome.report.exit_code == i32::from(empty_exit_code)
+        && pyrn_runner::unexpected_empty_selection(&outcome.report, outcome.impact.as_ref());
 
     let (receipt, receipt_bytes) = build_compact_receipt(&outcome.report, &outcome.env_fingerprint);
 
@@ -1506,7 +1420,7 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
             "command": "run",
             "ok": outcome.report.exit_code == 0,
             "exit_code": outcome.report.exit_code,
-            "empty_selection": is_empty_selection && !is_tia_zero_impact,
+            "empty_selection": is_empty_selection,
             "receipt": receipt,
             "receipt_bytes": receipt_bytes.len(),
             "cache_seeded": outcome.cache_seeded,
@@ -1568,7 +1482,11 @@ async fn cmd_run(args: RunArgs, plain: bool) -> Result<i32> {
                 args.tb,
             );
         } else {
-            let effective_top_slow = args.top_slow.unwrap_or(if args.quiet { 0 } else { 5 });
+            let effective_top_slow = match args.durations {
+                Some(0) => usize::MAX,
+                Some(count) => count,
+                None => args.top_slow.unwrap_or(if args.quiet { 0 } else { 5 }),
+            };
             out.render_run_report(
                 &outcome.report,
                 outcome.cache_seeded,
@@ -1682,9 +1600,21 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
         };
         let (diff, base) =
             git_changed_specs_with_deletion_base(&project_root, base_ref, &eff_cfg, &tree)?;
-        deletion_base = base;
         trusted_is_django_project = diff.base_indicated_django;
-        Some(diff.specs)
+        if pyrn_core::git_replay::git_sibling_imports_changed(
+            &project_root,
+            base_ref,
+            std::env::var("PYTHONPATH").ok().as_deref(),
+            &eff_cfg.source_roots,
+        )
+        .unwrap_or(true)
+        {
+            // No project-relative change set describes this dependency.
+            None
+        } else {
+            deletion_base = base;
+            Some(diff.specs)
+        }
     } else {
         None
     };
@@ -1793,7 +1723,7 @@ async fn cmd_daemon(args: DaemonArgs) -> Result<i32> {
         } => {
             let project_root = resolve_repo_root(&repo)?;
             let _ = PyrnConfig::try_load_from_dir(&project_root)?;
-            let python_exe = resolve_python_exe(&project_root, python.as_deref());
+            let python_exe = resolve_python_exe(&project_root, python.as_deref())?;
             let role = SlotRole::parse(&role)?;
             let workers = parse_workers(&workers)?;
             serve_daemon(DaemonServeConfig {
@@ -1818,7 +1748,7 @@ async fn cmd_daemon(args: DaemonArgs) -> Result<i32> {
             json: as_json,
         } => {
             let project_root = resolve_repo_root(&repo)?;
-            let python_exe = resolve_python_exe(&project_root, python.as_deref());
+            let python_exe = resolve_python_exe(&project_root, python.as_deref())?;
             let role = SlotRole::parse(&role)?;
             match daemon_status(&project_root, &python_exe, role, cache_dir.as_deref()).await {
                 Ok(resp) => {
@@ -1883,7 +1813,7 @@ async fn cmd_daemon(args: DaemonArgs) -> Result<i32> {
             json: as_json,
         } => {
             let project_root = resolve_repo_root(&repo)?;
-            let python_exe = resolve_python_exe(&project_root, python.as_deref());
+            let python_exe = resolve_python_exe(&project_root, python.as_deref())?;
             let role = SlotRole::parse(&role)?;
             let resp = daemon_stop(&project_root, &python_exe, role, cache_dir.as_deref()).await?;
             if as_json {
@@ -1908,21 +1838,18 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
     match args.action {
         CacheAction::Status {
             repo,
-            python,
+            python: _,
             role,
             cache_dir,
             json: as_json,
         } => {
             let project_root = resolve_repo_root(&repo)?;
-            let python_exe = resolve_python_exe(&project_root, python.as_deref());
             let role = SlotRole::parse(&role)?;
-            let layout =
-                CacheLayout::prepare(cache_dir.as_deref(), role, &project_root, &python_exe, "")?;
-            let cas = open_cas_cache_recovering(&layout.cas_db_path)?;
+            let cas_db_path =
+                CacheLayout::prepare_cas_db_path(cache_dir.as_deref(), role, &project_root)?;
+            let cas = open_cas_cache_recovering(&cas_db_path)?;
             let stats = cas.stats()?;
-            let db_bytes = fs::metadata(&layout.cas_db_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let db_bytes = fs::metadata(&cas_db_path).map(|m| m.len()).unwrap_or(0);
             if as_json {
                 println!(
                     "{}",
@@ -1930,7 +1857,7 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
                         "schema_version": "pyrn.v1",
                         "command": "cache.status",
                         "ok": true,
-                        "cas_db_path": layout.cas_db_path,
+                        "cas_db_path": cas_db_path,
                         "db_size_bytes": db_bytes,
                         "role": role,
                         "stats": stats,
@@ -1938,14 +1865,14 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
                 );
             } else {
                 let mut out = RichOutput::new(false, plain);
-                out.render_cache_status(role, &layout.cas_db_path, db_bytes, &stats);
+                out.render_cache_status(role, &cas_db_path, db_bytes, &stats);
                 print!("{}", out.finish());
             }
             Ok(0)
         }
         CacheAction::Prune {
             repo,
-            python,
+            python: _,
             role,
             cache_dir,
             max_age_days,
@@ -1953,11 +1880,10 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
             json: as_json,
         } => {
             let project_root = resolve_repo_root(&repo)?;
-            let python_exe = resolve_python_exe(&project_root, python.as_deref());
             let role = SlotRole::parse(&role)?;
-            let layout =
-                CacheLayout::prepare(cache_dir.as_deref(), role, &project_root, &python_exe, "")?;
-            let mut cas = open_cas_cache_recovering(&layout.cas_db_path)?;
+            let cas_db_path =
+                CacheLayout::prepare_cas_db_path(cache_dir.as_deref(), role, &project_root)?;
+            let mut cas = open_cas_cache_recovering(&cas_db_path)?;
             let role_filter = only_role.then_some(role);
             let removed = cas.prune_older_than_days(max_age_days, role_filter)?;
             let stats = cas.stats()?;
@@ -1968,7 +1894,7 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
                         "schema_version": "pyrn.v1",
                         "command": "cache.prune",
                         "ok": true,
-                        "cas_db_path": layout.cas_db_path,
+                        "cas_db_path": cas_db_path,
                         "max_age_days": max_age_days,
                         "role_filter": role_filter,
                         "removed": removed,
@@ -1986,17 +1912,16 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
         }
         CacheAction::Clear {
             repo,
-            python,
+            python: _,
             role,
             cache_dir,
             json: as_json,
         } => {
             let project_root = resolve_repo_root(&repo)?;
-            let python_exe = resolve_python_exe(&project_root, python.as_deref());
             let role = SlotRole::parse(&role)?;
-            let layout =
-                CacheLayout::prepare(cache_dir.as_deref(), role, &project_root, &python_exe, "")?;
-            let cleared = remove_cas_db_files(&layout.cas_db_path)?;
+            let cas_db_path =
+                CacheLayout::prepare_cas_db_path(cache_dir.as_deref(), role, &project_root)?;
+            let cleared = remove_cas_db_files(&cas_db_path)?;
             if as_json {
                 println!(
                     "{}",
@@ -2004,19 +1929,16 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
                         "schema_version": "pyrn.v1",
                         "command": "cache.clear",
                         "ok": true,
-                        "cas_db_path": layout.cas_db_path,
+                        "cas_db_path": cas_db_path,
                         "cleared": cleared,
                     }))?
                 );
             } else if cleared {
-                println!(
-                    "Cleared CAS cache database at {}",
-                    layout.cas_db_path.display()
-                );
+                println!("Cleared CAS cache database at {}", cas_db_path.display());
             } else {
                 println!(
                     "CAS cache database already absent at {}",
-                    layout.cas_db_path.display()
+                    cas_db_path.display()
                 );
             }
             Ok(0)
@@ -2208,7 +2130,7 @@ fn cmd_completion(args: CompletionArgs) -> Result<i32> {
 
 async fn cmd_doctor(args: DoctorArgs, plain: bool) -> Result<i32> {
     let project_root = resolve_repo_root(&args.repo)?;
-    let python_exe = resolve_python_exe(&project_root, args.python.as_deref());
+    let python_exe = resolve_python_exe(&project_root, args.python.as_deref())?;
     let role = SlotRole::parse(&args.role)?;
 
     let report =
@@ -2308,8 +2230,31 @@ async fn run_cli(cli: Cli) -> Result<i32> {
     }
 }
 
-fn raw_args_want_plain() -> bool {
-    for arg in std::env::args().skip(1) {
+/// Route a bare invocation, test targets and run flags through the same parser
+/// as an explicit `run`. Only inspect the first token after global options:
+/// a later command name may be a test path, keyword expression or plugin value.
+fn normalize_run_args(mut args: Vec<OsString>) -> Vec<OsString> {
+    let index = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, arg)| *arg != "--plain")
+        .map_or(args.len(), |(index, _)| index);
+    let explicit = args
+        .get(index)
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| {
+            matches!(arg, "help" | "-h" | "--help" | "-V" | "--version")
+                || Commands::has_subcommand(arg)
+        });
+    if !explicit {
+        args.insert(index, "run".into());
+    }
+    args
+}
+
+fn raw_args_want_plain(args: &[OsString]) -> bool {
+    for arg in args.iter().skip(1) {
         if arg == "--" {
             break;
         }
@@ -2320,19 +2265,16 @@ fn raw_args_want_plain() -> bool {
     false
 }
 
-fn find_help_target(root: &clap::Command, raw_args: &[String]) -> clap::Command {
+fn find_help_target(root: &clap::Command, raw_args: &[OsString]) -> clap::Command {
     let mut current = root.clone();
     for token in raw_args {
         if token == "--" {
             break;
         }
-        if token.starts_with('-') || token == "help" {
+        if token.as_encoded_bytes().starts_with(b"-") || token == "help" {
             continue;
         }
-        let next = current
-            .get_subcommands()
-            .find(|s| s.get_name() == token)
-            .cloned();
+        let next = current.find_subcommand(token).cloned();
         if let Some(sub) = next {
             current = sub;
         } else {
@@ -2345,8 +2287,10 @@ fn find_help_target(root: &clap::Command, raw_args: &[String]) -> clap::Command 
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let raw_plain = raw_args_want_plain();
-    let cli = match Cli::try_parse() {
+    let mut args = normalize_run_args(std::env::args_os().collect());
+    report_options::normalize_coverage_args(&mut args);
+    let raw_plain = raw_args_want_plain(&args);
+    let cli = match Cli::try_parse_from(&args) {
         Ok(c) => c,
         Err(err) => {
             if err.kind() == ErrorKind::DisplayVersion {
@@ -2357,10 +2301,9 @@ async fn main() -> ExitCode {
                 err.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
             ) {
-                let raw: Vec<String> = std::env::args().skip(1).collect();
                 let mut root = Cli::command();
                 root.build();
-                let target = find_help_target(&root, &raw);
+                let target = find_help_target(&root, &args[1..]);
                 let is_stderr = err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
                 let mut out = RichOutput::new(is_stderr, raw_plain);
                 out.render_help(&target);
@@ -2398,6 +2341,38 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_run_preserves_commands_global_flags_aliases_and_passthrough() {
+        let normalize =
+            |args: &[&str]| normalize_run_args(args.iter().map(OsString::from).collect());
+        assert_eq!(normalize(&["pyrn"]), ["pyrn", "run"]);
+        assert_eq!(normalize(&["pyrn", "--plain"]), ["pyrn", "--plain", "run"]);
+        assert_eq!(
+            normalize(&["pyrn", "--plain", "-k", "plan", "--", "--tb=short"]),
+            ["pyrn", "--plain", "run", "-k", "plan", "--", "--tb=short"]
+        );
+        assert_eq!(normalize(&["pyrn", "./plan"]), ["pyrn", "run", "./plan"]);
+        for name in ["help", "-h", "--help", "-V", "--version"] {
+            let args = ["pyrn", "--plain", name];
+            assert_eq!(normalize(&args), args);
+        }
+        let mut command = Cli::command();
+        command.build();
+        for sub in command.get_subcommands() {
+            let args = ["pyrn", "--plain", sub.get_name(), "--help"];
+            assert_eq!(normalize(&args), args);
+        }
+        let alias = normalize(&["pyrn", "--plain", "cache", "stats", "--help"]);
+        assert_eq!(find_help_target(&command, &alias[1..]).get_name(), "status");
+        let target = normalize(&["pyrn", "tests/case.py", "--help"]);
+        assert_eq!(find_help_target(&command, &target[1..]).get_name(), "run");
+        let pre_push = normalize(&["pyrn", "pre-push", "--git-hook", "origin", "project"]);
+        assert!(matches!(
+            Cli::try_parse_from(pre_push).unwrap().command,
+            Commands::PrePush(_)
+        ));
+    }
 
     #[test]
     fn redact_trace_env_always_omits_daemon_startup_values_from_json_out() {
@@ -2603,7 +2578,8 @@ mod tests {
                 assert_eq!(r.cov, vec!["pkg"]);
                 assert!(r.cov_source.is_empty());
                 assert_eq!(r.cov_report, vec!["term"]);
-                assert_eq!(r.top_slow, Some(20));
+                assert_eq!(r.durations, Some(20));
+                assert_eq!(r.top_slow, None);
                 assert_eq!(r.verbose, 2);
                 assert!(r.quiet);
                 assert!(r.no_capture);

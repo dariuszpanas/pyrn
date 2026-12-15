@@ -255,8 +255,12 @@ pub fn plan_python_tests(
     let mut impact =
         if has_config_errors || (opts.explicit_changed.is_none() && base_tree.is_none()) {
             graph.compute_impact_with_symbols(&[], ConfidenceTier::FullVerified)
-        } else {
+        } else if opts.explicit_changed.is_none() {
+            // A comparison of two complete in-memory snapshots measures the
+            // changes between those snapshots, with no live checkout to verify.
             graph.compute_impact_with_base(&changed_specs, opts.tier, base_tree)
+        } else {
+            graph.compute_run_impact(&changed_specs, opts.tier, base_tree)
         };
     if has_config_errors {
         for err in &all_config_errors {

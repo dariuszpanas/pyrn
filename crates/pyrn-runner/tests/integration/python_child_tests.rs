@@ -274,7 +274,7 @@ async fn python_child_script_receipt_requires_the_entire_observation() {
     fs::write(root.join("tools/lookup.py"), "print('other')\n").unwrap();
     assert!(!fresh(&opts));
     let changed = run().await.unwrap();
-    assert_eq!(changed.report.tests_cached, 1);
+    assert_eq!(changed.report.tests_cached, 1, "{changed:?}");
     assert_eq!(changed.report.failed, 1);
 }
 

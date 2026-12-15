@@ -2030,7 +2030,7 @@ spec = importlib.util.spec_from_file_location("pyrn_worker_mp_probe", sys.argv[1
 pw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pw)
 
-tracker = pw._MonkeyPatchLeakTracker()
+tracker = pw._state._MonkeyPatchLeakTracker()
 tracker.install()
 assert tracker._installed is True, "tracker must install on active pytest version"
 
@@ -2487,7 +2487,7 @@ spec = importlib.util.spec_from_file_location("pyrn_worker_notset_probe", sys.ar
 pw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pw)
 
-tracker = pw._MonkeyPatchLeakTracker()
+tracker = pw._state._MonkeyPatchLeakTracker()
 tracker.install()
 assert tracker._installed is True, "tracker must accept lowercase _pytest.monkeypatch.notset"
 assert tracker._notset is mock_notset
@@ -2550,7 +2550,14 @@ from _pytest.monkeypatch import MonkeyPatch
 worker_path, repo_dir, test_a_path, test_prot_path, test_nomodel_path = sys.argv[1:6]
 spec = importlib.util.spec_from_file_location("pyrn_worker_dj_probe", worker_path)
 pw = importlib.util.module_from_spec(spec)
+before_django = {name for name in sys.modules if name == "django" or name.startswith("django.")}
 spec.loader.exec_module(pw)
+assert pw._DJANGO_SUPPORT is None
+assert not pw._django_is_configured()
+support = pw._django_support()
+assert support is pw._django_support()
+assert support._reset_django_runtime_state.__globals__ is vars(support)
+assert {name for name in sys.modules if name == "django" or name.startswith("django.")} == before_django
 
 events = []
 
@@ -2803,7 +2810,7 @@ standalone_custom_sig.sender_receivers_cache[_KeepModel] = ([_alpha_handler, _re
 dj_cache.cache = _LazyTrap()
 
 # Verify interleaved local mp1 + class-stored cls.mp2 unwind in strict global LIFO once evicted.
-tracker = pw._MonkeyPatchLeakTracker()
+tracker = pw._state._MonkeyPatchLeakTracker()
 tracker.install()
 assert tracker._installed is True
 shared_box = SimpleNamespace(val="orig")
@@ -2874,7 +2881,7 @@ sess = SimpleNamespace(
 root_s = os.path.realpath(repo_dir)
 if not root_s.endswith(os.sep):
     root_s += os.sep
-evicted_1 = pw._reset_django_runtime_state(
+evicted_1 = support._reset_django_runtime_state(
     {"tests.test_alpha", "tests.test_protected"},
     frozenset(),
     sess,
@@ -2931,7 +2938,7 @@ assert "trans_deactivate_all" not in events, "must call deactivate(), not deacti
 # and FORCE_SCRIPT_NAME is preserved instead of hardcoded "/".
 events.clear()
 dj_conf.settings.FORCE_SCRIPT_NAME = "/subapp"
-evicted_2 = pw._reset_django_runtime_state(
+evicted_2 = support._reset_django_runtime_state(
     {"tests.test_nomodel"},
     frozenset(),
     sess,
@@ -2946,7 +2953,7 @@ assert dj_apps.apps._pending_operations == {("other", "missing"): [op_keep]}
 # Empty-string FORCE_SCRIPT_NAME matches django.setup() (`"/" if None else FORCE_SCRIPT_NAME`).
 events.clear()
 dj_conf.settings.FORCE_SCRIPT_NAME = ""
-assert pw._reset_django_runtime_state(
+assert support._reset_django_runtime_state(
     {"tests.test_protected"},
     frozenset(),
     sess,
@@ -2964,7 +2971,7 @@ class _UnconfiguredSettings:
 
 events.clear()
 dj_conf.settings = _UnconfiguredSettings()
-pw._clear_django_in_memory_state()
+support._clear_django_in_memory_state()
 assert "set_script_prefix:/" in events, f"expected '/' fallback for unconfigured settings: {events}"
 print("DJ_PROBE_OK")
 "#;
@@ -3125,8 +3132,10 @@ sys.modules["django.conf"] = dj_conf
 spec = importlib.util.spec_from_file_location("pyrn_worker_fm_probe", worker_path)
 pw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pw)
+assert pw._django_is_configured() and pw._DJANGO_SUPPORT is None
+support = pw._django_support()
 
-tracker = pw._MonkeyPatchLeakTracker()
+tracker = pw._state._MonkeyPatchLeakTracker()
 tracker.install()
 assert tracker._installed is True
 
@@ -3139,7 +3148,7 @@ cfg._do_configure()
 sess = _pytest.main.Session.from_config(cfg)
 cfg.hook.pytest_sessionstart(session=sess)
 saved_sfdefs = {}
-pw._install_session_fixture_preserver(sess, saved_sfdefs)
+pw._session._install_session_fixture_preserver(sess, saved_sfdefs)
 sentinel = type("_Keep", (), {"listchain": lambda self: [sess]})()
 items = sess.perform_collect(args=[test_file, sess_file, sib_file, unused_file], genitems=True)
 for idx, it in enumerate(items):
@@ -3164,7 +3173,7 @@ assert shared_after_run1 == 4, f"expected 4 distinct FixtureDefs, got {shared_af
 root_s = os.path.realpath(repo_dir)
 if not root_s.endswith(os.sep):
     root_s += os.sep
-evicted = pw._reset_django_runtime_state(
+evicted = support._reset_django_runtime_state(
     {"tests.test_fm_holder", "tests.test_session_fx", "tests.test_session_fx_sibling", "tests.test_unused_sess_fx"},
     frozenset(),
     sess,
@@ -3192,13 +3201,13 @@ dir_key_shared = os.path.normcase(os.path.realpath(os.path.join(repo_dir, "tests
 fake_dir_fd = SimpleNamespace(baseid="tests", cached_result=None, _finalizers=[])
 fake_mod_fd = SimpleNamespace(baseid="tests/test_session_fx.py", cached_result=("ok", 0, None), _finalizers=[])
 merge_probe = {}
-pw._merge_saved_session_fdefs(merge_probe, dir_key_shared, "override_fx", "tests/test_session_fx.py", [fake_mod_fd], replace_inactive_same_node=False)
-pw._merge_saved_session_fdefs(merge_probe, dir_key_shared, "override_fx", "tests", [fake_dir_fd], replace_inactive_same_node=True)
+pw._session._merge_saved_session_fdefs(merge_probe, dir_key_shared, "override_fx", "tests/test_session_fx.py", [fake_mod_fd], replace_inactive_same_node=False)
+pw._session._merge_saved_session_fdefs(merge_probe, dir_key_shared, "override_fx", "tests", [fake_dir_fd], replace_inactive_same_node=True)
 assert fake_mod_fd in merge_probe[(dir_key_shared, "override_fx")], "Dir save must not wipe Module override"
 assert fake_dir_fd in merge_probe[(dir_key_shared, "override_fx")]
 
 # Re-collecting sibling first, then test_session_fx, must preserve distinct FixtureDefs & override!
-pw._prepare_fixturemanager_for_unit(sess, cfg, saved_sfdefs)
+pw._session._prepare_fixturemanager_for_unit(sess, cfg, saved_sfdefs)
 items2 = sess.perform_collect(args=[sib_file, sess_file], genitems=True)
 for idx, it in enumerate(items2):
     nxt = items2[idx + 1] if idx + 1 < len(items2) else sentinel

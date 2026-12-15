@@ -1,0 +1,546 @@
+//! Inputs missing from a project-relative Python import graph or Git diff.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use pyrn_core::{
+    ChangedFileSpec, ConfidenceTier, DynamicTraceIndex, InMemoryTree, PlanOptions,
+    plan_python_tests,
+};
+use pyrn_runner::{RunConfig, TestOutcome, UnifiedRunOptions, execute_unified_run};
+
+fn write(root: &Path, relative: &str, content: &str) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn commit_baseline(root: &Path) {
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-qm",
+            "baseline",
+        ],
+    ] {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+fn options(tmp: &Path, root: &Path) -> UnifiedRunOptions {
+    UnifiedRunOptions {
+        run: RunConfig {
+            project_root: root.to_owned(),
+            python_exe: std::env::var("PYRN_TEST_PYTHON")
+                .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into()),
+            cache_dir: Some(tmp.join("cache")),
+            workers: Some(1),
+            env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+            ..RunConfig::default()
+        },
+        ..UnifiedRunOptions::default()
+    }
+}
+
+async fn seed_and_check_reuse(opts: &UnifiedRunOptions, total: usize, hits: usize) {
+    let mut opts = opts.clone();
+    opts.cache = true;
+    for expected in [0, hits] {
+        let out = execute_unified_run(&opts).await.unwrap();
+        opts.trace_out = None;
+        let report = &out.report;
+        assert_eq!(report.exit_code, 0, "{:?}", report.results);
+        assert_eq!(report.tests_selected, total);
+        assert_eq!(
+            report.tests_cached, expected,
+            "{:?} {:?}",
+            report.results, report.traces
+        );
+    }
+}
+
+// Exercise impact-only and combined against the original seed before a
+// cache-only run can update the stored traces with the changed inputs.
+async fn compare_failures(
+    opts: &UnifiedRunOptions,
+    expected: &[&str],
+    total: usize,
+    impacted: usize,
+) {
+    for (tia, cache) in [(false, false), (true, false), (true, true), (false, true)] {
+        let mut opts = opts.clone();
+        opts.tia = tia;
+        opts.cache = cache;
+        let out = execute_unified_run(&opts).await.unwrap();
+        let report = &out.report;
+        let mut failures: Vec<_> = report
+            .results
+            .iter()
+            .filter(|r| r.outcome == TestOutcome::Failed)
+            .map(|r| r.nodeid.as_str())
+            .collect();
+        failures.sort_unstable();
+        let label = format!("tia={tia}, cache={cache}");
+        assert_eq!(report.exit_code, 1, "{label}: {:?}", report.results);
+        assert_eq!(
+            report.failed,
+            expected.len(),
+            "{label}: {:?}",
+            report.results
+        );
+        assert_eq!(failures, expected, "{label}: {:?}", report.results);
+        if cache && !tia && impacted < total {
+            assert!(
+                report.tests_cached >= total - impacted,
+                "{label}: expected reuse of independent controls: {:?}",
+                report.results
+            );
+        }
+        assert_eq!(
+            report.tests_selected,
+            if tia { impacted } else { total },
+            "{label}: {:?}",
+            report.results
+        );
+    }
+}
+
+#[tokio::test]
+async fn text_doctest_edits_fail_in_all_modes_and_match_the_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        &root,
+        "pytest.ini",
+        "[pytest]\naddopts = --doctest-glob=*.rst\n",
+    );
+    write(&root, "guide.rst", ">>> 1 + 1\n2\n");
+    write(&root, "test_other.py", "def test_ok(): pass\n");
+    commit_baseline(&root);
+    let opts = options(tmp.path(), &root);
+    seed_and_check_reuse(&opts, 2, 1).await;
+    write(&root, "guide.rst", ">>> 1 + 1\n3\n");
+    let tree = InMemoryTree::load_from_fs(&root).unwrap();
+    let plan = plan_python_tests(
+        None,
+        &tree,
+        None,
+        &PlanOptions {
+            explicit_changed: Some(vec![ChangedFileSpec::all("guide.rst")]),
+            ..PlanOptions::default()
+        },
+    );
+    assert_eq!(plan.selected_nodeids, ["guide.rst::guide.rst"]);
+    compare_failures(&opts, &["guide.rst::guide.rst"], 2, 1).await;
+}
+
+#[tokio::test]
+async fn missing_git_history_runs_changed_tests_in_every_mode() {
+    for unborn in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        write(&root, "test_case.py", "def test_value(): assert True\n");
+        write(&root, "test_other.py", "def test_ok(): pass\n");
+        if unborn {
+            assert!(
+                Command::new("git")
+                    .current_dir(&root)
+                    .args(["init", "-q"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let opts = options(tmp.path(), &root);
+        seed_and_check_reuse(&opts, 2, 2).await;
+        write(&root, "test_case.py", "def test_value(): assert False\n");
+        compare_failures(&opts, &["test_case.py::test_value"], 2, 2).await;
+    }
+}
+
+#[tokio::test]
+async fn interpreter_startup_inputs_are_checked_even_without_python_environment_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        &root,
+        "test_flags.py",
+        "import time\ndef test_flags(): assert time.timezone == 0\n",
+    );
+    write(&root, "test_other.py", "def test_ok(): pass\n");
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert("TZ".into(), "UTC0".into());
+    opts.trace_out = Some(tmp.path().join("baseline.json"));
+    seed_and_check_reuse(&opts, 2, 2).await;
+    let exported = fs::read_to_string(opts.trace_out.take().unwrap()).unwrap();
+    assert!(!exported.contains("ambient_runtime"));
+    assert!(!exported.contains("UTC0"));
+    opts.run
+        .env_overrides
+        .insert("UNRELATED_CHANGE".into(), "1".into());
+    opts.cache = true;
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(warm.report.tests_cached, 2);
+    opts.tia = true;
+    let clean = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(clean.report.tests_selected, 0);
+    opts.run.env_overrides.insert("TZ".into(), "EST5".into());
+    // A passing filtered run must not certify the omitted timezone reader.
+    let mut partial = opts.clone();
+    partial.run.targets.push("test_other.py".into());
+    let filtered = execute_unified_run(&partial).await.unwrap();
+    assert_eq!((filtered.report.exit_code, filtered.report.passed), (0, 1));
+    assert!(filtered.cas_reads_bypassed);
+    compare_failures(&opts, &["test_flags.py::test_flags"], 2, 2).await;
+    let still_failed = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(still_failed.report.exit_code, 1);
+    assert!(still_failed.cas_reads_bypassed);
+    opts.run.env_overrides.insert("TZ".into(), "UTC0".into());
+    let fresh = execute_unified_run(&opts).await.unwrap();
+    assert_eq!((fresh.report.exit_code, fresh.report.passed), (0, 2));
+    let clean = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(clean.report.tests_selected, 0);
+}
+
+#[tokio::test]
+async fn third_party_settings_and_lazy_imports_recheck_each_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, "stream.txt", "good");
+    write(&root, "settings.txt", "good");
+    write(
+        tmp.path(),
+        "packages/third_party.py",
+        r#"import os
+from pathlib import Path
+MODE = os.getenv("DEMO_SETTING")
+TEXT = Path("settings.txt").read_text()
+STREAM = open("stream.txt", encoding="utf-8")
+"#,
+    );
+    write(
+        &root,
+        "test_settings.py",
+        r#"from third_party import MODE, TEXT, STREAM
+def test_settings():
+    STREAM.seek(0)
+    assert MODE == TEXT == STREAM.read() == "good"
+"#,
+    );
+    write(&root, "local.py", "VALUE = 1\n");
+    write(
+        &root,
+        "test_other.py",
+        "def test_ok():\n    from local import VALUE\n    assert VALUE == 1\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    opts.run
+        .env_overrides
+        .insert("DEMO_SETTING".into(), "good".into());
+    seed_and_check_reuse(&opts, 2, 2).await;
+    for input in ["DEMO_SETTING", "stream.txt", "settings.txt"] {
+        let mut changed = opts.clone();
+        if input == "DEMO_SETTING" {
+            changed.run.env_overrides.insert(input.into(), "bad".into());
+        } else {
+            write(&root, input, "bad");
+        }
+        compare_failures(&changed, &["test_settings.py::test_settings"], 2, 1).await;
+        if input != "DEMO_SETTING" {
+            write(&root, input, "good");
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_and_git_metadata_reads_are_not_hidden_by_a_clean_diff() {
+    for input in ["../external.txt", ".git/probe.txt"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        write(
+            &root,
+            "test_data.py",
+            &format!(
+                "from pathlib import Path\ndef test_data(): assert Path('{input}').read_text() == 'good'\n"
+            ),
+        );
+        write(&root, "test_other.py", "def test_ok(): pass\n");
+        commit_baseline(&root);
+        write(&root, input, "good");
+        let opts = options(tmp.path(), &root);
+        seed_and_check_reuse(&opts, 2, 1).await;
+        write(&root, input, "bad");
+        compare_failures(&opts, &["test_data.py::test_data"], 2, 1).await;
+    }
+}
+
+#[test]
+fn text_doctests_are_visible_in_plans_and_never_reused_as_static_cases() {
+    for (config, file) in [
+        ("[pytest]\n", "test_doc.txt"),
+        ("[pytest]\naddopts = --doctest-glob=*.rst\n", "guide.rst"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, "pytest.ini", config);
+        write(root, file, ">>> 1 + 1\n3\n");
+        write(root, "test_other.py", "def test_ok(): pass\n");
+        let tree = InMemoryTree::load_from_fs(root).unwrap();
+        let plan = plan_python_tests(
+            None,
+            &tree,
+            None,
+            &PlanOptions {
+                explicit_changed: Some(vec![ChangedFileSpec::all(file)]),
+                ..PlanOptions::default()
+            },
+        );
+        assert_eq!(plan.selected_files, [file]);
+        assert_eq!(plan.selected_nodeids, [format!("{file}::{file}")]);
+        assert_eq!(plan.impact.tainted_test_nodes, 1);
+        assert!(plan.impact.selected_nodeids_by_file.is_empty());
+        assert!(
+            plan.cache_keys
+                .iter()
+                .any(|k| k.file_path == file && k.safety.is_tainted())
+        );
+        let clean = plan_python_tests(
+            None,
+            &tree,
+            None,
+            &PlanOptions {
+                explicit_changed: Some(vec![]),
+                ..PlanOptions::default()
+            },
+        );
+        assert!(clean.selected_files.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn changed_helper_selects_doctest_with_or_without_a_trace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, "helper.py", "def value(): return 1\n");
+    write(
+        &root,
+        "test_doc.txt",
+        ">>> from helper import value\n>>> value()\n1\n",
+    );
+    write(
+        &root,
+        "test_positive.py",
+        "from helper import value\ndef test_positive(): assert value() > 0\n",
+    );
+    write(&root, "test_unrelated.py", "def test_ok(): pass\n");
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.cache = true;
+    opts.trace_out = Some(tmp.path().join("baseline.json"));
+    seed_and_check_reuse(&opts, 3, 2).await;
+    write(&root, "helper.py", "def value(): return 200\n");
+    let trace = opts.trace_out.take();
+    let tree = InMemoryTree::load_from_fs(&root).unwrap();
+    let plan = plan_python_tests(
+        None,
+        &tree,
+        None,
+        &PlanOptions {
+            explicit_changed: Some(vec![ChangedFileSpec::all("helper.py")]),
+            ..PlanOptions::default()
+        },
+    );
+    assert_eq!(plan.selected_files, ["test_doc.txt", "test_positive.py"]);
+    compare_failures(&opts, &["test_doc.txt::test_doc.txt"], 3, 2).await;
+    opts.tia = true;
+    for cached in [false, true] {
+        opts.cache = cached;
+        opts.trace_in = if cached { trace.clone() } else { None };
+        opts.run.cache_dir = Some(tmp.path().join(if cached { "cache" } else { "cold" }));
+        let out = execute_unified_run(&opts).await.unwrap();
+        assert_eq!((out.report.exit_code, out.report.failed), (1, 1), "{out:?}");
+        assert_eq!(out.report.tests_selected, 2, "{out:?}");
+        assert!(
+            out.report
+                .results
+                .iter()
+                .any(|r| r.nodeid == "test_doc.txt::test_doc.txt")
+        );
+    }
+}
+
+#[tokio::test]
+async fn clean_diff_rechecks_traced_environment_and_ignored_assets_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", ".env\n");
+    write(&root, ".env", "good");
+    write(
+        &root,
+        "test_env.py",
+        "import os\ndef test_env(): assert os.getenv('DEMO_SETTING') == 'good'\n",
+    );
+    write(
+        &root,
+        "test_asset.py",
+        "from pathlib import Path\ndef test_asset(): assert Path('.env').read_text() == 'good'\n",
+    );
+    write(&root, "test_other.py", "def test_ok(): pass\n");
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run
+        .env_overrides
+        .insert("DEMO_SETTING".into(), "good".into());
+    opts.cache = true;
+    opts.trace_out = Some(tmp.path().join("baseline.json"));
+    seed_and_check_reuse(&opts, 3, 2).await;
+    let trace = opts.trace_out.take().unwrap();
+    let dynamic = DynamicTraceIndex::load_json(&trace).unwrap();
+    let tree = InMemoryTree::load_from_fs(&root).unwrap();
+    let plan = plan_python_tests(
+        None,
+        &tree,
+        Some(&dynamic),
+        &PlanOptions {
+            explicit_changed: Some(Vec::new()),
+            ..PlanOptions::default()
+        },
+    );
+    assert_eq!(plan.selected_files, ["test_asset.py", "test_env.py"]);
+    write(&root, ".env", "changed");
+    compare_failures(&opts, &["test_asset.py::test_asset"], 3, 2).await;
+    write(&root, ".env", "good");
+    opts.tia = true;
+    opts.run
+        .env_overrides
+        .insert("DEMO_SETTING".into(), "changed".into());
+    compare_failures(&opts, &["test_env.py::test_env"], 3, 2).await;
+    write(&root, ".env", "changed");
+    for cached in [false, true] {
+        opts.cache = cached;
+        opts.trace_in = cached.then(|| trace.clone());
+        let out = execute_unified_run(&opts).await.unwrap();
+        assert_eq!((out.report.exit_code, out.report.failed), (1, 2), "{out:?}");
+        assert_eq!(out.report.tests_selected, 2, "{out:?}");
+        assert_eq!(out.report.tests_cached, 0);
+    }
+}
+
+#[tokio::test]
+async fn ignored_existence_checks_and_listings_cannot_replay_absence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", "flag.txt\nlisted/extra\n");
+    write(&root, "listed/keep", "tracked");
+    write(
+        &root,
+        "probe.py",
+        "from pathlib import Path\ndef enabled(): return Path('flag.txt').exists()\n",
+    );
+    write(
+        &root,
+        "test_flag.py",
+        "from probe import enabled\ndef test_flag(): assert not enabled()\n",
+    );
+    write(
+        &root,
+        "test_path.py",
+        "import os\ndef test_flag(): assert not os.path.exists('flag.txt')\n",
+    );
+    write(
+        &root,
+        "test_listing.py",
+        "import os\ndef test_listing(): assert os.listdir('listed') == ['keep']\n",
+    );
+    write(
+        &root,
+        "test_indexed.py",
+        "from pathlib import Path\ndef test_file(): assert Path('listed/keep').is_file()\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.cache = true;
+    seed_and_check_reuse(&opts, 4, 2).await;
+    write(&root, "flag.txt", "ignored");
+    compare_failures(
+        &opts,
+        &["test_flag.py::test_flag", "test_path.py::test_flag"],
+        4,
+        3,
+    )
+    .await;
+    fs::remove_file(root.join("flag.txt")).unwrap();
+    write(&root, "listed/extra", "ignored");
+    compare_failures(&opts, &["test_listing.py::test_listing"], 4, 3).await;
+    write(&root, "flag.txt", "ignored");
+    for tia in [true, false] {
+        opts.tia = tia;
+        let out = execute_unified_run(&opts).await.unwrap();
+        assert_eq!((out.report.exit_code, out.report.failed), (1, 3), "{out:?}");
+        assert_eq!(
+            out.report.tests_selected,
+            if tia { 3 } else { 4 },
+            "{out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn git_diff_considers_only_importable_sibling_roots() {
+    for from_pytest_config in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let root = repo.join("apps/service");
+        write(
+            &root,
+            "test_value.py",
+            "from examplelib import VALUE\ndef test_value(): assert VALUE == 1\n",
+        );
+        write(&repo, "libs/examplelib.py", "VALUE = 1\n");
+        write(&repo, "other/tool.py", "ok = True\n");
+        let mut opts = options(tmp.path(), &root);
+        if from_pytest_config {
+            write(&root, "pytest.ini", "[pytest]\npythonpath = ../../libs\n");
+        } else {
+            opts.run
+                .env_overrides
+                .insert("PYTHONPATH".into(), "../../libs".into());
+        }
+        commit_baseline(&repo);
+        opts.cache = true;
+        seed_and_check_reuse(&opts, 1, 1).await;
+        opts.tia = true;
+        write(&repo, "other/tool.py", "ok = False\n");
+        let clean = execute_unified_run(&opts).await.unwrap();
+        assert_eq!(clean.report.tests_selected, 0, "{clean:?}");
+        write(&repo, "libs/examplelib.py", "VALUE = 200\n");
+        compare_failures(&opts, &["test_value.py::test_value"], 1, 1).await;
+        let out = execute_unified_run(&opts).await.unwrap();
+        assert_eq!((out.report.exit_code, out.report.failed), (1, 1), "{out:?}");
+        assert_eq!(
+            out.impact.unwrap().effective_tier,
+            ConfidenceTier::FullVerified
+        );
+        assert!(out.cas_reads_bypassed);
+    }
+}

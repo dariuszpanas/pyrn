@@ -7,6 +7,7 @@ tested revisions and setup. This script does not download or patch projects.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -103,6 +104,53 @@ def covered_lines(path):
         name.replace("\\", "/"): sorted(f["executed_lines"])
         for name, f in files.items()
     }
+
+
+def compare_whole_project(repo, binary):
+    """Keep normal project defaults. Do not inject the sampled lane's flags."""
+    scripts = Path(sys.executable).parent
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("PYRN_", "PYTEST_", "PYTHON", "COVERAGE_", "COV_CORE_"))
+    }
+    env.update(
+        VIRTUAL_ENV=sys.prefix, PATH=os.pathsep.join((str(scripts), env["PATH"]))
+    )
+    pytest = scripts / ("pytest.exe" if os.name == "nt" else "pytest")
+    counts = {}
+    for label, command in (("pytest", [pytest]), ("pyrn", [binary, "run"])):
+        start = time.monotonic()
+        result = subprocess.run(
+            command,
+            cwd=repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=600,
+            check=False,
+        )
+        elapsed = time.monotonic() - start
+        output = re.sub(rb"\x1b\[[0-9;]*m", b"", result.stdout)
+        outcomes = {}
+        for number, kind in re.findall(
+            rb"(\d+) (passed|failed|skipped|xfailed|xpassed|errors?)\b", output
+        ):
+            outcomes[
+                kind.decode().rstrip("s")
+                if kind.startswith(b"error")
+                else kind.decode()
+            ] = int(number)
+        print(
+            f"{label} exit={result.returncode} seconds={elapsed:.2f} outcomes={outcomes}",
+            flush=True,
+        )
+        if result.returncode != 0 or not outcomes.get("passed"):
+            sys.stderr.buffer.write(result.stdout[-8000:])
+            raise SystemExit(f"{label} did not complete a passing baseline")
+        counts[label] = {k: v for k, v in outcomes.items() if v}
+    if counts["pytest"] != counts["pyrn"]:
+        raise SystemExit("Whole-project outcome counts differ")
 
 
 def compare(project, repo, binary, tmp):
@@ -209,7 +257,17 @@ if __name__ == "__main__":
     parser.add_argument("project", choices=SAMPLES)
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--pyrn", type=Path, required=True)
+    parser.add_argument(
+        "--whole-project",
+        action="store_true",
+        help="Compare plain pytest and pyrn run in a configured disposable checkout",
+    )
     args = parser.parse_args()
+    if args.whole_project:
+        compare_whole_project(
+            args.repo.resolve(strict=True), args.pyrn.resolve(strict=True)
+        )
+        sys.exit(0)
     scratch = TemporaryDirectory(prefix="pyrn-consumer-")
     try:
         compare(

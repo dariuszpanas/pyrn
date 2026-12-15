@@ -46,6 +46,9 @@ pub struct PyrnConfig {
     pub testpaths: Vec<String>,
     /// Glob patterns matching test filenames (default: `["test_*.py", "*_test.py"]`).
     pub python_files: Vec<String>,
+    /// Pytest text doctest globs. An empty list disables the collector.
+    #[serde(default = "default_doctest_globs")]
+    pub doctest_globs: Vec<String>,
     /// Glob patterns matching test class names (default: `["Test*"]`).
     pub python_classes: Vec<String>,
     /// Glob patterns matching test function/method names (default: `["test_*"]`).
@@ -185,6 +188,7 @@ impl Default for PyrnConfig {
             workspace: None,
             testpaths: vec![".".to_string()],
             python_files: vec!["test_*.py".to_string(), "*_test.py".to_string()],
+            doctest_globs: default_doctest_globs(),
             python_classes: vec!["Test*".to_string()],
             python_functions: vec!["test_*".to_string()],
             norecursedirs: DEFAULT_NORECURSEDIRS
@@ -353,9 +357,10 @@ impl PyrnConfig {
     #[must_use]
     pub fn from_tree(tree: &dyn TreeSource) -> Self {
         Self::load_with_reader(|rel| {
-            tree.get(rel)
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .map(ToOwned::to_owned)
+            let bytes = tree.get(rel).ok_or(std::io::ErrorKind::NotFound)?;
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
         })
     }
 
@@ -363,7 +368,7 @@ impl PyrnConfig {
     #[cfg(feature = "fs")]
     #[must_use]
     pub fn load_from_dir(root: &std::path::Path) -> Self {
-        let mut cfg = Self::load_with_reader(|rel| std::fs::read_to_string(root.join(rel)).ok());
+        let mut cfg = Self::load_with_reader(|rel| std::fs::read_to_string(root.join(rel)));
         cfg.resolve_pytest_addopts_roots_in_dir(root);
         cfg
     }
@@ -452,13 +457,14 @@ impl PyrnConfig {
         None
     }
 
-    fn load_with_reader<F>(mut read: F) -> Self
+    fn load_with_reader<F>(mut read_file: F) -> Self
     where
-        F: FnMut(&str) -> Option<String>,
+        F: FnMut(&str) -> std::io::Result<String>,
     {
         let mut cfg = Self::default();
         let mut pytest_meta = PytestConfigMeta::default();
 
+        let mut read = |name: &str| read_file(name).ok();
         let pytest_toml = read("pytest.toml");
         let dot_pytest_toml = read(".pytest.toml");
         let pytest_ini = read("pytest.ini");
@@ -508,8 +514,14 @@ impl PyrnConfig {
         // 3. Parse `pyrn.toml` then `.pyrn.toml` so `.pyrn.toml` deterministically takes
         //    precedence over `pyrn.toml` (matching `discovery.rs`), overriding pytest/pyproject.
         for candidate in ["pyrn.toml", ".pyrn.toml"] {
-            if let Some(text) = read(candidate) {
-                match toml::from_str::<PyrnTomlFile>(&text) {
+            match read_file(candidate) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    cfg.config_errors
+                        .push(format!("{candidate}: expected UTF-8 encoded TOML"));
+                }
+                Err(err) => cfg.config_errors.push(format!("{candidate}: {err}")),
+                Ok(text) => match toml::from_str::<PyrnTomlFile>(&text) {
                     Ok(parsed) => {
                         if parsed.testpaths.is_some() {
                             explicit_testpaths = true;
@@ -521,7 +533,7 @@ impl PyrnConfig {
                         eprintln!("pyrn warning: failed to parse {msg}");
                         cfg.config_errors.push(msg);
                     }
-                }
+                },
             }
         }
 
@@ -659,6 +671,9 @@ impl PyrnConfig {
         if let Some(raw) = entries.get("python_files") {
             self.python_files = split_ini_list(raw);
         }
+        if let Some(raw) = entries.get("doctest_glob") {
+            self.doctest_globs = split_ini_list(raw);
+        }
         if let Some(raw) = entries.get("python_classes") {
             self.python_classes = split_ini_list(raw);
         }
@@ -696,6 +711,31 @@ impl PyrnConfig {
     }
 
     fn apply_addopts_args(&mut self, args: &[String]) -> (bool, Vec<String>) {
+        let mut globs = Vec::new();
+        let mut args_iter = args.iter().map(String::as_str);
+        while let Some(arg) = args_iter.next() {
+            let glob = match arg {
+                "--" => break,
+                "-p" if args_iter.next() == Some("no:doctest") => {
+                    self.doctest_globs.clear();
+                    globs.clear();
+                    break;
+                }
+                "-pno:doctest" => {
+                    self.doctest_globs.clear();
+                    globs.clear();
+                    break;
+                }
+                "--doctest-glob" => args_iter.next(),
+                arg => arg.strip_prefix("--doctest-glob="),
+            };
+            if let Some(pat) = glob.filter(|s| !s.is_empty()) {
+                globs.push(pat.to_owned());
+            }
+        }
+        if !globs.is_empty() {
+            self.doctest_globs = globs;
+        }
         if let Some(dsm) = extract_django_settings_from_args(args) {
             self.django_settings_module = Some(dsm);
         }
@@ -722,6 +762,9 @@ impl PyrnConfig {
         }
         if let Some(v) = extract_str_list_allow_empty(tbl.get("python_files")) {
             self.python_files = v;
+        }
+        if let Some(v) = extract_str_list(tbl.get("doctest_glob")) {
+            self.doctest_globs = v;
         }
         if let Some(v) = extract_str_list_allow_empty(tbl.get("python_classes")) {
             self.python_classes = v;
@@ -1099,21 +1142,117 @@ impl PyrnConfig {
         }
     }
 
+    /// Resolve pytest's configured initial paths without walking unrelated subtrees.
+    /// Literal components use one lookup. Pattern components list only their parent.
+    #[cfg(feature = "fs")]
+    #[must_use]
+    pub fn testpaths_in_dir(&self, root: &std::path::Path) -> Vec<String> {
+        use std::fs;
+        let paths = self.testpaths.iter().map(|raw| {
+            match std::path::Path::new(raw)
+                .strip_prefix(root)
+                .ok()
+                .and_then(|p| p.to_str())
+            {
+                Some("") => ".",
+                Some(rel) => rel,
+                None => raw.as_str(),
+            }
+        });
+        expand_testpaths(paths, |prefix, literal, glob| {
+            let parent = root.join(prefix);
+            let entry = |name: String| {
+                if std::path::Path::new(&name).file_name() != Some(std::ffi::OsStr::new(&name))
+                    || crate::tree::is_protected_repo_dir(&name)
+                    || (cfg!(windows) && crate::tree::is_protected_repo_dir(&name.to_lowercase()))
+                {
+                    return None;
+                }
+                let path = parent.join(&name);
+                // Do not recurse into links or junctions while expanding wildcards.
+                // Ordinary, literal symlink targets retain the runner's alias handling.
+                let metadata = if glob {
+                    let metadata = fs::symlink_metadata(&path).ok()?;
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                            return None;
+                        }
+                    }
+                    metadata
+                } else {
+                    fs::metadata(&path).ok()?
+                };
+                if metadata.is_dir() || metadata.is_file() {
+                    Some((name, metadata.is_dir()))
+                } else {
+                    None
+                }
+            };
+            if let Some(name) = literal {
+                return entry(name.to_owned()).into_iter().collect();
+            }
+            fs::read_dir(&parent)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| entry(e.file_name().into_string().ok()?))
+                .collect()
+        })
+    }
+
+    /// Resolve the same roots against a sorted archive for source-only impact plans.
+    pub(crate) fn testpaths_in_tree(&self, paths: &[String]) -> Vec<String> {
+        expand_testpaths(
+            self.testpaths.iter().map(String::as_str),
+            |prefix, literal, _| {
+                let start = format!("{prefix}{}", literal.unwrap_or(""));
+                let offset = paths.partition_point(|p| p < &start);
+                let mut result = Vec::new();
+                for path in paths[offset..].iter().take_while(|p| p.starts_with(&start)) {
+                    let child = &path[prefix.len()..];
+                    let (name, dir) = child
+                        .split_once('/')
+                        .map_or((child, false), |(n, _)| (n, true));
+                    if literal.is_some_and(|l| l != name) {
+                        continue;
+                    }
+                    if result.last().is_none_or(|(previous, _)| previous != name) {
+                        result.push((name.to_owned(), dir));
+                    }
+                    if literal.is_some() {
+                        break;
+                    }
+                }
+                result
+            },
+        )
+    }
+
     /// Check whether a repository-relative path matches `python_files` (e.g. `test_*.py`, `*_test.py`).
     #[must_use]
     pub fn matches_test_filename(&self, rel_path: &str) -> bool {
         let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);
         self.python_files
             .iter()
-            .any(|pat| simple_glob_match(pat, fname))
+            .any(|pat| matches_pytest_path(pat, fname, Some(rel_path)))
+    }
+
+    pub(crate) fn matches_doctest_filename(&self, rel_path: &str) -> bool {
+        let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        self.doctest_globs
+            .iter()
+            .any(|pat| matches_pytest_path(pat, fname, Some(rel_path)))
     }
 
     /// Check whether a class name matches `python_classes` (pytest prefix or glob match, default `Test*`).
     #[must_use]
     pub fn matches_test_class(&self, class_name: &str) -> bool {
-        self.python_classes
-            .iter()
-            .any(|pat| class_name.starts_with(pat) || simple_glob_match(pat, class_name))
+        self.python_classes.iter().any(|pat| {
+            class_name.starts_with(pat) || pytest_fnmatch(pat, class_name, cfg!(windows))
+        })
     }
 
     /// Check whether a function/method name matches `python_functions` (pytest prefix or glob match, default `test_*`).
@@ -1121,7 +1260,7 @@ impl PyrnConfig {
     pub fn matches_test_function(&self, fn_name: &str) -> bool {
         self.python_functions
             .iter()
-            .any(|pat| fn_name.starts_with(pat) || simple_glob_match(pat, fn_name))
+            .any(|pat| fn_name.starts_with(pat) || pytest_fnmatch(pat, fn_name, cfg!(windows)))
     }
 
     /// Append CLI or caller-supplied ignore paths and glob patterns without duplicates.
@@ -1858,13 +1997,7 @@ impl PyrnConfig {
             if pat.is_empty() {
                 continue;
             }
-            if pat.contains('/') {
-                if let Some(ref rel) = norm_rel
-                    && simple_glob_match(&pat, rel)
-                {
-                    return true;
-                }
-            } else if simple_glob_match(&pat, dir_name) {
+            if matches_pytest_path(&pat, dir_name, norm_rel.as_deref()) {
                 return true;
             }
         }
@@ -2117,7 +2250,8 @@ fn extract_non_linter_setup_cfg(text: &str) -> Option<(bool, Vec<String>)> {
 /// - Matches `[section]` headers (exact trimmed name).
 /// - Supports `key = value` and `key: value` delimiters (including indented option lines).
 /// - Supports indented multiline continuations and `#` / `;` comments.
-fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String, String>> {
+#[must_use]
+pub fn parse_ini_section(text: &str, target_section: &str) -> Option<BTreeMap<String, String>> {
     let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut found_section = false;
     let mut in_target = false;
@@ -2439,6 +2573,88 @@ fn classify_pytest_rel_path(raw: &str, windows_paths: bool) -> NormalizedPytestP
     } else {
         NormalizedPytestPath::Relative(parts.join("/"))
     }
+}
+
+// Config._decide_args expands each testpaths entry with glob.iglob(recursive=True).
+// Unlike fnmatch_ex, '*' cannot span components and only '**' can recurse. The
+// directory prefix passed to children is empty or ends with '/'.
+fn expand_testpaths<'a>(
+    patterns: impl Iterator<Item = &'a str>,
+    mut children: impl FnMut(&str, Option<&str>, bool) -> Vec<(String, bool)>,
+) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut roots = BTreeSet::new();
+    for pattern in patterns {
+        let path = match classify_pytest_rel_path(pattern, cfg!(windows)) {
+            NormalizedPytestPath::RepoRoot => {
+                roots.insert(".".to_owned());
+                continue;
+            }
+            NormalizedPytestPath::Relative(path) => path,
+            NormalizedPytestPath::OutsideOrInvalid => continue,
+        };
+        let dirs_only = pattern.ends_with('/') || (cfg!(windows) && pattern.ends_with('\\'));
+        let glob = path.contains(['*', '?', '[']);
+        let parts: Vec<_> = path.split('/').collect();
+        let mut pending = vec![(String::new(), 0)];
+        let mut visited = BTreeSet::new();
+        while let Some((prefix, index)) = pending.pop() {
+            if !visited.insert((prefix.clone(), index)) {
+                continue;
+            }
+            let part = parts[index];
+            let last = index + 1 == parts.len();
+            let recursive = part == "**";
+            if recursive {
+                if !last {
+                    pending.push((prefix.clone(), index + 1));
+                } else if !prefix.is_empty() {
+                    roots.insert(prefix.trim_end_matches('/').to_owned());
+                }
+            }
+            let literal = (!part.contains(['*', '?', '['])).then_some(part);
+            for (name, dir) in children(&prefix, literal, glob) {
+                if literal.is_none()
+                    && ((name.starts_with('.') && !part.starts_with('.'))
+                        || !pytest_fnmatch(part, &name, cfg!(windows)))
+                {
+                    continue;
+                }
+                let matched = format!("{prefix}{name}");
+                if last && (dir || !dirs_only) {
+                    roots.insert(matched.clone());
+                }
+                if dir && (recursive || !last) {
+                    pending.push((
+                        format!("{matched}/"),
+                        if recursive { index } else { index + 1 },
+                    ));
+                }
+            }
+        }
+    }
+    // pytest falls back only if *all* patterns were unmatched, not for an empty
+    // directory or a matched root containing no test files.
+    if roots.is_empty() {
+        roots.insert(".".to_owned());
+    }
+    roots.into_iter().collect()
+}
+
+fn default_doctest_globs() -> Vec<String> {
+    vec!["test*.txt".into()]
+}
+
+// pytest's fnmatch_ex matches a basename unless the pattern contains a separator.
+// Relative path patterns match at any directory boundary, and '*' may span '/'.
+fn matches_pytest_path(pattern: &str, name: &str, path: Option<&str>) -> bool {
+    if !pattern.contains('/') && !(cfg!(windows) && pattern.contains('\\')) {
+        return pytest_fnmatch(pattern, name, cfg!(windows));
+    }
+    path.is_some_and(|path| {
+        pytest_fnmatch(pattern, path, cfg!(windows))
+            || pytest_fnmatch(&format!("*/{pattern}"), path, cfg!(windows))
+    })
 }
 
 fn parse_fnmatch_char_class(pat: &[char], open_idx: usize) -> Option<(usize, bool, usize)> {
@@ -3525,7 +3741,7 @@ fn extract_str_list(val: Option<&toml::Value>) -> Option<Vec<String>> {
     }
 }
 
-/// Simple wildcard (`*` and `?`) matcher for pytest `python_files`/`python_classes`/`python_functions`.
+/// Simple wildcard (`*` and `?`) matcher for PyRN exclusion patterns.
 #[must_use]
 pub fn simple_glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();

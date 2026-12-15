@@ -280,7 +280,6 @@ def _build_benign_external_prefixes(root: Path) -> tuple[str, ...]:
         os.path.dirname(os.__file__),
         str(Path(__file__).resolve().parent),
         str(root / ".venv"),
-        str(root / ".git"),
         str(root / ".pytest_cache"),
     ]
     with contextlib.suppress(Exception):
@@ -359,6 +358,9 @@ def _is_benign_external_path(
     norm = os.path.normcase(os.path.normpath(abs_path))
     if norm == os.path.normcase(os.path.normpath(os.devnull)):
         return True
+    # Git metadata is outside the indexed tree even inside the checkout.
+    if f"{os.sep}.git{os.sep}" in norm:
+        return False
     base = os.path.basename(norm)
     if (
         base in ("pyvenv.cfg", "localtime", "hosts", "resolv.conf", "nsswitch.conf")
@@ -383,6 +385,8 @@ def _is_benign_external_path(
         real = os.path.realpath(abs_path)
         norm_real = os.path.normcase(os.path.normpath(real))
         if norm_real != norm:
+            if f"{os.sep}.git{os.sep}" in norm_real:
+                return False
             for nb_pref in non_benign_prefixes:
                 if norm_real.startswith(nb_pref) or norm_real == nb_pref.rstrip(os.sep):
                     return False
@@ -457,6 +461,9 @@ def _looks_like_test_rel(rel_path: str) -> bool:
     return base.startswith("test_") or base.endswith("_test.py")
 
 
+_EXTERNAL_IMPORT = "<external import>"
+
+
 def _repo_caller_rel(
     root_str: str,
     root_lower: str,
@@ -465,20 +472,23 @@ def _repo_caller_rel(
     raw_root_str: str = "",
     raw_root_lower: str = "",
 ) -> str | None:
-    """Return the repo-relative path of the innermost repo frame, or None for pytest/importlib internals."""
+    """Find the checkout caller or shared import that owns a trace event."""
     try:
         frame = sys._getframe(2)
     except ValueError:
         return None
     rr_str = real_root_str or root_str
     rr_lower = real_root_lower or root_lower
-    depth = 0
-    while frame is not None and depth < 32:
+    external_body = False
+    while frame is not None:
         fname = frame.f_code.co_filename
         if fname:
             if fname.startswith("<frozen importlib") or fname.startswith("<frozen zipimport"):
-                return None
-            if not fname.startswith("<"):
+                # Keep loader I/O out of application traces. Once an imported
+                # module itself ran, follow its loader back to the importer.
+                if not external_body:
+                    return None
+            elif not fname.startswith("<"):
                 norm_f = os.path.normcase(os.path.normpath(fname))
                 if norm_f != _PLUGIN_SELF_FILE:
                     rel, _ = _normalize_trace_repo_rel(
@@ -491,9 +501,13 @@ def _repo_caller_rel(
                         raw_root_lower,
                     )
                     if rel is not None:
-                        return rel
+                        # Subsequent imports can reuse this module via sys.modules
+                        # without repeating the observed read. Keep the input in
+                        # the shared module capture, even for a test-file importer.
+                        return _EXTERNAL_IMPORT if external_body else rel
                     mod_name = frame.f_globals.get("__name__", "") if frame.f_globals else ""
-                    if isinstance(mod_name, str) and (
+                    # pytest.importorskip can itself be the import boundary.
+                    if not external_body and isinstance(mod_name, str) and (
                         mod_name == "_pytest"
                         or mod_name.startswith("_pytest.")
                         or mod_name == "pluggy"
@@ -502,8 +516,9 @@ def _repo_caller_rel(
                         or mod_name.startswith("iniconfig.")
                     ):
                         return None
+                    if frame.f_code.co_name == "<module>":
+                        external_body = True
         frame = frame.f_back
-        depth += 1
     return None
 
 
@@ -1337,8 +1352,18 @@ class _PyrnTracer:
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
         self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
 
+    def _inside_external_import(self) -> bool:
+        # Imports can be deferred to a test or fixture. A later test can reuse
+        # their initialized state without another open or environ lookup.
+        return _repo_caller_rel(
+            self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
+            self.raw_root_str, self.raw_root_lower,
+        ) == _EXTERNAL_IMPORT
+
     def _add_cap_asset(self, cap: _ActiveTestCapture, rel: str) -> None:
         cap.read_assets.add(rel)
+        if self._inside_external_import():
+            self.record_import_asset(_EXTERNAL_IMPORT, rel)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["assets"].add(rel)
@@ -1351,12 +1376,18 @@ class _PyrnTracer:
 
     def _add_cap_env(self, cap: _ActiveTestCapture, key: str) -> None:
         cap.env_vars_read.add(key)
+        if self._inside_external_import():
+            self.record_import_env(_EXTERNAL_IMPORT, key)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["env"].add(key)
 
     def _add_cap_taint(self, cap: _ActiveTestCapture, reason: str) -> None:
         cap.taint_reasons.add(reason)
+        if reason in (
+            "dynamic:external_file_read", "dynamic:symlink_read", "dynamic:environ_iter"
+        ) and self._inside_external_import():
+            self.record_import_taint(_EXTERNAL_IMPORT, reason)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["taint"].add(reason)

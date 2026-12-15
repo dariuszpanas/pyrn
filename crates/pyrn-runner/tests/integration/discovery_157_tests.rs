@@ -651,7 +651,10 @@ async fn cycle_safe_symlinks_and_explicit_gitignored_dir_targets() {
 
         let implicit = discover_test_files(root, &[], None, &cfg).unwrap();
         let implicit_rels: Vec<&str> = implicit.iter().map(|f| f.rel_path.as_str()).collect();
-        assert_eq!(implicit_rels, vec!["tests/test_tracked.py"]);
+        assert_eq!(
+            implicit_rels,
+            vec!["generated_tests/test_gen.py", "tests/test_tracked.py"]
+        );
 
         let rep = execute_cold_run(&RunConfig {
             project_root: root.to_path_buf(),

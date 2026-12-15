@@ -1,0 +1,880 @@
+"""Restore monkeypatch state and invalidate retained imports across worker requests."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+
+class _MonkeyPatchLeakGuard:
+    """In-object PEP 442 finalizer attached directly to a dirty `MonkeyPatch`.
+
+    Storing the guard inside `mp.__dict__` (instead of passing `ops` through
+    `weakref.finalize`'s global registry) avoids rooting reference cycles when a
+    patch targets the object that owns the `MonkeyPatch` (for example,
+    `self.mp.setattr(self, "flag", value)`).
+    """
+
+    __slots__ = ("tracker", "ops", "_wref", "_is_finalizing", "__weakref__")
+
+    def __init__(
+        self,
+        tracker: "_MonkeyPatchLeakTracker",
+        ops: list[tuple[int, str, Any]],
+    ) -> None:
+        self.tracker: "_MonkeyPatchLeakTracker | None" = tracker
+        self.ops: list[tuple[int, str, Any]] | None = ops
+        self._wref: Any = None
+        self._is_finalizing = sys.is_finalizing
+
+    def disarm(self) -> bool:
+        tracker = self.tracker
+        wref = self._wref
+        self.tracker = None
+        self.ops = None
+        self._wref = None
+        if tracker is None:
+            return False
+        if wref is not None:
+            tracker._live_guards.discard(wref)
+        return True
+
+    def __del__(self) -> None:
+        tracker = self.tracker
+        ops = self.ops
+        wref = self._wref
+        self.tracker = None
+        self.ops = None
+        self._wref = None
+        if tracker is None or self._is_finalizing():
+            return
+        if wref is not None:
+            tracker._live_guards.discard(wref)
+        tracker._unundone_count = max(0, tracker._unundone_count - 1)
+        if ops:
+            tracker.orphaned_ops.extend(ops)
+
+
+class _MonkeyPatchLeakTracker:
+    """Track mutated `_pytest.monkeypatch.MonkeyPatch` instances orphaned without `.undo()`.
+
+    Live instances (e.g. active `scope="session"` fixtures suspended at `yield`) remain strongly
+    referenced and are NEVER touched. Normal `monkeypatch` fixtures call `.undo()` during test
+    teardown and disarm their guard immediately with zero retained references. Only instances
+    garbage-collected with pending mutations are queued and unwound deterministically in reverse
+    mutation order during between-run `invalidate`.
+    """
+
+    def __init__(self) -> None:
+        self.orphaned_ops: list[tuple[int, str, Any]] = []
+        self._live_guards: set[Any] = set()
+        self._unundone_count: int = 0
+        self._next_seq: int = 0
+        self._undo_intervals: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
+        self._installed: bool = False
+        self._notset: Any = None
+
+    @staticmethod
+    def _slot_key(kind: str, payload: Any) -> tuple[Any, ...] | None:
+        if kind == "sa":
+            obj, name, _value = payload
+            return ("sa", id(obj), name)
+        if kind == "si":
+            dictionary, key, _value = payload
+            if dictionary is os.environ and os.name == "nt" and isinstance(key, str):
+                key = key.upper()
+            try:
+                hash(key)
+            except TypeError:
+                return None
+            return ("si", id(dictionary), key)
+        if kind in ("sp", "cd"):
+            return (kind,)
+        return None
+
+    def _record_undo_interval(self, skey: tuple[Any, ...], min_seq: int, undo_seq: int) -> None:
+        # Open interval `(min_seq, undo_seq)` has no integer members unless `undo_seq > min_seq + 1`.
+        if undo_seq <= min_seq + 1:
+            return
+        # Because the target was strongly retained throughout `[min_seq, undo_seq]`, no
+        # freed-and-reallocated object can share `id(target)` at any seq in `(min_seq, undo_seq)`.
+        # Merge only strictly overlapping intervals (`a < new_b` and `new_a < b`): both preserve
+        # open-interval exactness and share a live seq proving continuous target lifetime.
+        existing = self._undo_intervals.get(skey)
+        if not existing:
+            self._undo_intervals[skey] = [(min_seq, undo_seq)]
+            return
+        merged: list[tuple[int, int]] = []
+        new_a, new_b = min_seq, undo_seq
+        inserted = False
+        for a, b in existing:
+            if b <= new_a:
+                merged.append((a, b))
+            elif new_b <= a:
+                if not inserted:
+                    merged.append((new_a, new_b))
+                    inserted = True
+                merged.append((a, b))
+            else:
+                if a < new_a:
+                    new_a = a
+                if b > new_b:
+                    new_b = b
+        if not inserted:
+            merged.append((new_a, new_b))
+        self._undo_intervals[skey] = merged
+
+    def _prune_undo_intervals(self, candidate_slots: Any = None) -> None:
+        """Drop per-slot undo intervals that no longer cover any live or orphaned op."""
+        if not self._undo_intervals:
+            return
+        if self._unundone_count == 0 and not self.orphaned_ops:
+            self._undo_intervals.clear()
+            return
+        if candidate_slots is None:
+            target_slots: set[tuple[Any, ...]] = set(self._undo_intervals.keys())
+        else:
+            target_slots = {s for s in candidate_slots if s in self._undo_intervals}
+            if not target_slots:
+                return
+        active_seqs_by_slot: dict[tuple[Any, ...], list[int]] = {}
+        seen_live = 0
+        for wref in list(self._live_guards):
+            guard = wref()
+            if guard is None:
+                self._live_guards.discard(wref)
+                continue
+            if guard.tracker is not self:
+                continue
+            seen_live += 1
+            g_ops = guard.ops
+            if not g_ops:
+                continue
+            for op_seq, kind, payload in g_ops:
+                skey = self._slot_key(kind, payload)
+                if skey is not None and skey in target_slots:
+                    active_seqs_by_slot.setdefault(skey, []).append(op_seq)
+        # During cyclic GC, CPython clears weakrefs before PEP 442 `__del__` queues `guard.ops`
+        # into `self.orphaned_ops`. Bail out safely whenever any armed guard is mid-finalization.
+        if seen_live < self._unundone_count:
+            return
+        for op_seq, kind, payload in self.orphaned_ops:
+            skey = self._slot_key(kind, payload)
+            if skey is not None and skey in target_slots:
+                active_seqs_by_slot.setdefault(skey, []).append(op_seq)
+        for skey in target_slots:
+            ivs = self._undo_intervals.get(skey)
+            if not ivs:
+                self._undo_intervals.pop(skey, None)
+                continue
+            seqs = active_seqs_by_slot.get(skey)
+            if not seqs:
+                self._undo_intervals.pop(skey, None)
+                continue
+            seqs.sort()
+            kept: list[tuple[int, int]] = []
+            idx = 0
+            n_seqs = len(seqs)
+            for a, b in ivs:
+                while idx < n_seqs and seqs[idx] <= a:
+                    idx += 1
+                if idx < n_seqs and seqs[idx] < b:
+                    kept.append((a, b))
+            if kept:
+                self._undo_intervals[skey] = kept
+            else:
+                self._undo_intervals.pop(skey, None)
+
+    def _record_explicit_undo(self, ops: list[tuple[int, str, Any]]) -> bool:
+        if self._unundone_count == 0 and not self.orphaned_ops:
+            self._undo_intervals.clear()
+            return True
+        # Fast path: if no other MonkeyPatch performed any mutation during this instance's
+        # lifetime, no external op can fall inside `(min_op_seq, undo_seq)`.
+        min_mp_seq = ops[0][0]
+        if self._next_seq - min_mp_seq + 1 == len(ops):
+            return False
+        self._next_seq += 1
+        undo_seq = self._next_seq
+        min_by_slot: dict[tuple[Any, ...], int] = {}
+        for op_seq, kind, payload in ops:
+            skey = self._slot_key(kind, payload)
+            if skey is None:
+                continue
+            prev = min_by_slot.get(skey)
+            if prev is None or op_seq < prev:
+                min_by_slot[skey] = op_seq
+        for skey, min_seq in min_by_slot.items():
+            self._record_undo_interval(skey, min_seq, undo_seq)
+        if min_by_slot:
+            self._prune_undo_intervals(min_by_slot.keys())
+        return True
+
+    def _is_superseded_by_undo(self, op_seq: int, kind: str, payload: Any) -> bool:
+        if not self._undo_intervals:
+            return False
+        skey = self._slot_key(kind, payload)
+        if skey is None:
+            return False
+        intervals = self._undo_intervals.get(skey)
+        if not intervals:
+            return False
+        import bisect
+
+        idx = bisect.bisect_left(intervals, (op_seq, op_seq))
+        if idx > 0:
+            min_seq, undo_seq = intervals[idx - 1]
+            return min_seq < op_seq < undo_seq
+        return False
+
+    def install(self) -> None:
+        if self._installed:
+            return
+        try:
+            import _pytest.monkeypatch as _mp_mod
+            from _pytest.monkeypatch import MonkeyPatch
+        except Exception:
+            return
+        if getattr(MonkeyPatch, "_pyrn_leak_tracked", False):
+            return
+        notset_sentinel = getattr(_mp_mod, "NOTSET", None)
+        if notset_sentinel is None:
+            notset_sentinel = getattr(_mp_mod, "notset", None)
+        if notset_sentinel is None:
+            try:
+                from _pytest.compat import NOTSET as _compat_notset
+            except Exception:
+                return
+            notset_sentinel = _compat_notset
+        self._notset = notset_sentinel
+        tracker = self
+
+        import weakref
+
+        def _ensure_ops(mp: Any) -> list[tuple[int, str, Any]]:
+            ops = mp.__dict__.get("_pyrn_mp_ops")
+            if ops is None:
+                ops = []
+                mp.__dict__["_pyrn_mp_ops"] = ops
+            if not mp.__dict__.get("_pyrn_mp_dirty"):
+                mp.__dict__["_pyrn_mp_dirty"] = True
+                tracker._unundone_count += 1
+                guard = _MonkeyPatchLeakGuard(tracker, ops)
+                wref = weakref.ref(guard, tracker._live_guards.discard)
+                guard._wref = wref
+                tracker._live_guards.add(wref)
+                mp.__dict__["_pyrn_mp_guard"] = guard
+            return ops
+
+        def _record_op(mp: Any, kind: str, payload: Any) -> None:
+            tracker._next_seq += 1
+            _ensure_ops(mp).append((tracker._next_seq, kind, payload))
+
+        def _wrap_list_mutator(orig: Any, attr_name: str, kind: str) -> Any:
+            def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+                buf = getattr(self, attr_name)
+                prev_len = len(buf)
+                res = orig(self, *args, **kwargs)
+                if len(buf) > prev_len:
+                    for entry in buf[prev_len:]:
+                        _record_op(self, kind, entry)
+                return res
+
+            _wrapped.__name__ = getattr(orig, "__name__", "_wrapped")
+            return _wrapped
+
+        for method_name, attr_name, kind in (
+            ("setattr", "_setattr", "sa"),
+            ("delattr", "_setattr", "sa"),
+            ("setitem", "_setitem", "si"),
+            ("delitem", "_setitem", "si"),
+        ):
+            orig_fn = getattr(MonkeyPatch, method_name, None)
+            if callable(orig_fn):
+                setattr(MonkeyPatch, method_name, _wrap_list_mutator(orig_fn, attr_name, kind))
+
+        orig_syspath = getattr(MonkeyPatch, "syspath_prepend", None)
+        if callable(orig_syspath):
+
+            def _wrapped_syspath_prepend(self: Any, *args: Any, **kwargs: Any) -> Any:
+                prev_path = sys.path[:]
+                res = orig_syspath(self, *args, **kwargs)
+                if sys.path != prev_path:
+                    _record_op(self, "sp", prev_path)
+                return res
+
+            _wrapped_syspath_prepend.__name__ = getattr(
+                orig_syspath, "__name__", "syspath_prepend"
+            )
+            MonkeyPatch.syspath_prepend = _wrapped_syspath_prepend  # type: ignore[method-assign]
+
+        orig_chdir = getattr(MonkeyPatch, "chdir", None)
+        if callable(orig_chdir):
+
+            def _wrapped_chdir(self: Any, *args: Any, **kwargs: Any) -> Any:
+                try:
+                    prev_cwd: str | None = os.getcwd()
+                except OSError:
+                    prev_cwd = None
+                res = orig_chdir(self, *args, **kwargs)
+                if prev_cwd is not None:
+                    _record_op(self, "cd", prev_cwd)
+                return res
+
+            _wrapped_chdir.__name__ = getattr(orig_chdir, "__name__", "chdir")
+            MonkeyPatch.chdir = _wrapped_chdir  # type: ignore[method-assign]
+
+        orig_undo = MonkeyPatch.undo
+
+        def _wrapped_undo(self: Any) -> None:
+            undo_ok = False
+            try:
+                orig_undo(self)
+                undo_ok = True
+            finally:
+                guard = self.__dict__.pop("_pyrn_mp_guard", None)
+                disarmed_guard = guard.disarm() if guard is not None else False
+                ops = self.__dict__.pop("_pyrn_mp_ops", None)
+                was_dirty = self.__dict__.pop("_pyrn_mp_dirty", False)
+                if was_dirty and (guard is None or disarmed_guard):
+                    tracker._unundone_count = max(0, tracker._unundone_count - 1)
+                pruned_slots = False
+                if undo_ok and isinstance(ops, list) and ops:
+                    if guard is not None and not disarmed_guard and tracker.orphaned_ops:
+                        own_seqs = {entry[0] for entry in ops}
+                        tracker.orphaned_ops[:] = [
+                            e for e in tracker.orphaned_ops if e[0] not in own_seqs
+                        ]
+                    pruned_slots = tracker._record_explicit_undo(ops)
+                if not pruned_slots and tracker._undo_intervals and isinstance(ops, list) and ops:
+                    touched = {
+                        skey
+                        for _seq, kind, payload in ops
+                        if (skey := tracker._slot_key(kind, payload)) is not None
+                        and skey in tracker._undo_intervals
+                    }
+                    if touched:
+                        tracker._prune_undo_intervals(touched)
+                if isinstance(ops, list):
+                    ops.clear()
+
+        _wrapped_undo.__name__ = "undo"
+        MonkeyPatch.undo = _wrapped_undo  # type: ignore[method-assign]
+        MonkeyPatch._pyrn_leak_tracked = True  # type: ignore[attr-defined]
+        self._installed = True
+
+    def undo_orphaned(self) -> None:
+        if not self._installed:
+            return
+        import gc
+
+        notset = self._notset
+        for _ in range(16):
+            if self._unundone_count > 0:
+                gc.collect()
+            if not self.orphaned_ops:
+                break
+            pending = sorted(self.orphaned_ops, key=lambda entry: entry[0], reverse=True)
+            self.orphaned_ops.clear()
+            pass_restored_min: dict[tuple[Any, ...], int] = {}
+            for op_seq, kind, payload in pending:
+                if self._is_superseded_by_undo(op_seq, kind, payload):
+                    continue
+                skey = self._slot_key(kind, payload)
+                if skey is not None:
+                    pass_prev = pass_restored_min.get(skey)
+                    if pass_prev is not None and op_seq > pass_prev:
+                        continue
+                restored = False
+                if kind == "sa":
+                    obj, name, value = payload
+                    with contextlib.suppress(Exception):
+                        if value is not notset:
+                            setattr(obj, name, value)
+                        else:
+                            delattr(obj, name)
+                        restored = True
+                elif kind == "si":
+                    dictionary, key, value = payload
+                    with contextlib.suppress(Exception):
+                        if value is notset:
+                            del dictionary[key]
+                        else:
+                            dictionary[key] = value
+                        restored = True
+                elif kind == "sp":
+                    with contextlib.suppress(Exception):
+                        sys.path[:] = payload
+                        restored = True
+                elif kind == "cd":
+                    with contextlib.suppress(OSError):
+                        if os.path.isdir(payload):
+                            os.chdir(payload)
+                            restored = True
+                if restored and skey is not None:
+                    pass_prev = pass_restored_min.get(skey)
+                    if pass_prev is None or op_seq < pass_prev:
+                        pass_restored_min[skey] = op_seq
+            # Snapshot `pass_unwind_seq` and record intervals BEFORE dropping `pending` and
+            # calling `gc.collect()` so every restored target remained strongly held across
+            # `[min_seq, pass_unwind_seq]`, handling disjoint multi-pass intervals without
+            # `id()` reuse aliasing even if a custom `__del__` mutates a new object.
+            if pass_restored_min:
+                self._next_seq += 1
+                pass_unwind_seq = self._next_seq
+                for skey, min_seq in pass_restored_min.items():
+                    self._record_undo_interval(skey, min_seq, pass_unwind_seq)
+            # Release local refs to restored payloads (including self-referential targets
+            # temporarily resurrected by `_MonkeyPatchLeakGuard.__del__`) and reclaim now-finalized
+            # cycles immediately.
+            pending = []
+            pass_restored_min.clear()
+            skey = None
+            payload = None
+            obj = None
+            key = None
+            value = None
+            dictionary = None
+            # Prune obsolete intervals before `gc.collect()` so evicted/cyclic dict keys in
+            # `skey` are unpinned and reclaimed during this pass (including on Py 3.15 GC).
+            self._prune_undo_intervals()
+            gc.collect()
+            if not self.orphaned_ops:
+                break
+        self._prune_undo_intervals()
+
+
+_IMPORT_TOKENS_CACHE: dict[int, frozenset[str]] = {}
+_CONFTEST_IMPORTS_CACHE: dict[int, tuple[frozenset[str], frozenset[str]] | None] = {}
+
+
+def _safe_getattr(obj: Any, attr: str) -> Any:
+    try:
+        return getattr(obj, attr, None)
+    except Exception:
+        return None
+
+
+def _extract_import_line_tokens(mod: Any, mod_file: str) -> frozenset[str]:
+    """Return cached identifier tokens appearing on `import` statements of a repo module."""
+    mid = id(mod)
+    cached = _IMPORT_TOKENS_CACHE.get(mid)
+    if cached is not None:
+        return cached
+    tokens: set[str] = set()
+    try:
+        import re
+
+        src = Path(mod_file).read_text(encoding="utf-8", errors="ignore")
+        for line in src.splitlines():
+            if "import" in line:
+                tokens.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", line))
+    except OSError:
+        pass
+    frozen = frozenset(tokens)
+    _IMPORT_TOKENS_CACHE[mid] = frozen
+    return frozen
+
+
+def _extract_conftest_imports(
+    mod: Any, mod_file: str
+) -> tuple[frozenset[str], frozenset[str]] | None:
+    """Return cached `(imported_modules, imported_stems)` parsed from a conftest AST, or None."""
+    mid = id(mod)
+    if mid in _CONFTEST_IMPORTS_CACHE:
+        return _CONFTEST_IMPORTS_CACHE[mid]
+    try:
+        import ast
+
+        src = Path(mod_file).read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(src, filename=mod_file)
+    except (OSError, SyntaxError, ValueError):
+        _CONFTEST_IMPORTS_CACHE[mid] = None
+        return None
+
+    modules: set[str] = set()
+    stems: set[str] = set()
+
+    def _add_dotted(dotted: str) -> None:
+        parts = [p for p in dotted.split(".") if p]
+        for i in range(1, len(parts) + 1):
+            modules.add(".".join(parts[:i]))
+        if parts:
+            stems.add(parts[0])
+            stems.add(parts[-1])
+
+    raw_pkg = _safe_getattr(mod, "__package__")
+    pkg_parts = (
+        [p for p in raw_pkg.split(".") if p] if isinstance(raw_pkg, str) and raw_pkg else []
+    )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name:
+                    _add_dotted(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base_pkg = ""
+            if node.level > 0 and pkg_parts:
+                keep = len(pkg_parts) - (node.level - 1)
+                if keep > 0:
+                    base_pkg = ".".join(pkg_parts[:keep])
+            mod_part = node.module or ""
+            if mod_part:
+                _add_dotted(mod_part)
+                if base_pkg:
+                    _add_dotted(f"{base_pkg}.{mod_part}")
+                for alias in node.names:
+                    if alias.name and alias.name != "*":
+                        _add_dotted(f"{mod_part}.{alias.name}")
+                        if base_pkg:
+                            _add_dotted(f"{base_pkg}.{mod_part}.{alias.name}")
+                        stems.add(alias.name)
+            else:
+                if base_pkg:
+                    _add_dotted(base_pkg)
+                for alias in node.names:
+                    if alias.name and alias.name != "*":
+                        if base_pkg:
+                            _add_dotted(f"{base_pkg}.{alias.name}")
+                        stems.add(alias.name)
+
+    res = (frozenset(modules), frozenset(stems))
+    _CONFTEST_IMPORTS_CACHE[mid] = res
+    return res
+
+
+def _obj_references_deleted(
+    val: Any,
+    deleted_ids: set[int],
+    to_delete: set[str],
+    depth: int = 0,
+) -> bool:
+    """Return True if a runtime object (or wrapped fixture/closure/container) references `to_delete`."""
+    if val is None or type(val) in (bool, int, float, str, bytes):
+        return False
+    if id(val) in deleted_ids:
+        return True
+    if getattr(type(val), "__module__", None) in to_delete:
+        return True
+    if _safe_getattr(val, "__module__") in to_delete:
+        return True
+    if depth >= 2:
+        return False
+    for attr in ("_fixture_function", "__wrapped__", "__func__", "func"):
+        inner = _safe_getattr(val, attr)
+        if inner is not None and inner is not val:
+            if _obj_references_deleted(inner, deleted_ids, to_delete, depth + 1):
+                return True
+    closure = _safe_getattr(val, "__closure__")
+    if isinstance(closure, tuple):
+        for cell in closure:
+            with contextlib.suppress(ValueError):
+                if _obj_references_deleted(cell.cell_contents, deleted_ids, to_delete, depth + 1):
+                    return True
+    defaults = _safe_getattr(val, "__defaults__")
+    if isinstance(defaults, tuple):
+        for dv in defaults:
+            if _obj_references_deleted(dv, deleted_ids, to_delete, depth + 1):
+                return True
+    kwdefaults = _safe_getattr(val, "__kwdefaults__")
+    if type(kwdefaults) is dict:
+        for dv in kwdefaults.values():
+            if _obj_references_deleted(dv, deleted_ids, to_delete, depth + 1):
+                return True
+    if depth == 0:
+        if type(val) in (tuple, list, set, frozenset):
+            for elem in val:
+                if _obj_references_deleted(elem, deleted_ids, to_delete, depth + 1):
+                    return True
+        elif type(val) is dict:
+            for k, v in val.items():
+                if _obj_references_deleted(
+                    k, deleted_ids, to_delete, depth + 1
+                ) or _obj_references_deleted(v, deleted_ids, to_delete, depth + 1):
+                    return True
+    return False
+
+
+def _conftest_or_plugin_affected(
+    session: Any,
+    repo_mods: dict[str, tuple[Any, str]],
+    direct_deleted: set[str],
+    to_delete: set[str],
+    normalized_targets: set[str],
+) -> bool:
+    """Return True if any retained conftest or registered repo plugin depends on invalidated modules."""
+    pm = getattr(getattr(session, "config", None), "pluginmanager", None)
+    conftest_mods: dict[int, Any] = {}
+    if pm is not None:
+        for cf_mod in getattr(pm, "_conftest_plugins", None) or ():
+            conftest_mods[id(cf_mod)] = cf_mod
+    for _, (cand_mod, cand_file) in repo_mods.items():
+        if os.path.basename(cand_file).lower() == "conftest.py":
+            conftest_mods[id(cand_mod)] = cand_mod
+
+    deleted_ids = {
+        id(mod_obj)
+        for m in to_delete
+        if (mod_obj := (repo_mods[m][0] if m in repo_mods else sys.modules.get(m))) is not None
+    }
+    deleted_prefixes = tuple(f"{m}." for m in to_delete)
+    deleted_stems = {m.rsplit(".", 1)[-1] for m in to_delete}
+
+    if pm is not None and to_delete:
+        for plugin in pm.get_plugins():
+            if id(plugin) in conftest_mods:
+                continue
+            if (
+                id(plugin) in deleted_ids
+                or _safe_getattr(plugin, "__name__") in to_delete
+                or getattr(type(plugin), "__module__", None) in to_delete
+            ):
+                return True
+
+    for cf_mod in conftest_mods.values():
+        cf_name = _safe_getattr(cf_mod, "__name__")
+        cf_file = _safe_getattr(cf_mod, "__file__")
+        if isinstance(cf_name, str) and cf_name in direct_deleted:
+            return True
+        if isinstance(cf_file, str) and cf_file:
+            norm_cf = os.path.normcase(os.path.normpath(os.path.abspath(cf_file)))
+            if norm_cf in normalized_targets:
+                return True
+            with contextlib.suppress(OSError):
+                if (
+                    os.path.normcase(os.path.normpath(os.path.realpath(cf_file)))
+                    in normalized_targets
+                ):
+                    return True
+
+        if not to_delete:
+            continue
+
+        if isinstance(cf_name, str) and cf_name and cf_name.startswith(deleted_prefixes):
+            return True
+
+        raw_plugins = _safe_getattr(cf_mod, "pytest_plugins")
+        if isinstance(raw_plugins, str):
+            if raw_plugins in to_delete or raw_plugins.startswith(deleted_prefixes):
+                return True
+        elif isinstance(raw_plugins, (list, tuple)):
+            for p_name in raw_plugins:
+                if isinstance(p_name, str) and (
+                    p_name in to_delete or p_name.startswith(deleted_prefixes)
+                ):
+                    return True
+
+        mod_dict = _safe_getattr(cf_mod, "__dict__")
+        if isinstance(mod_dict, dict):
+            for k, val in mod_dict.items():
+                if k == "__builtins__" or val is mod_dict or val is cf_mod:
+                    continue
+                if _obj_references_deleted(val, deleted_ids, to_delete):
+                    return True
+
+        if isinstance(cf_file, str) and cf_file:
+            ast_imports = _extract_conftest_imports(cf_mod, cf_file)
+            if ast_imports is not None:
+                imported_mods, _ = ast_imports
+                if imported_mods & to_delete:
+                    return True
+            elif deleted_stems & _extract_import_line_tokens(cf_mod, cf_file):
+                return True
+
+    return False
+
+
+def _unlink_cached_pyc_files(pyc_source_paths: set[str]) -> None:
+    """Remove cached CPython and pytest assertion-rewritten `.pyc` files for changed `.py` paths."""
+    import importlib.util
+
+    pyc_dir_entries: dict[Path, list[str]] = {}
+    for src_str in pyc_source_paths:
+        if not src_str.lower().endswith(".py"):
+            continue
+        with contextlib.suppress(Exception):
+            pyc_path = Path(importlib.util.cache_from_source(src_str))
+            with contextlib.suppress(OSError):
+                pyc_path.unlink()
+            pyc_dir = pyc_path.parent
+            if pyc_dir.is_dir():
+                entries = pyc_dir_entries.get(pyc_dir)
+                if entries is None:
+                    try:
+                        entries = os.listdir(pyc_dir)
+                    except OSError:
+                        entries = []
+                    pyc_dir_entries[pyc_dir] = entries
+                rw_prefix = f"{pyc_path.stem}-pytest-"
+                for entry in entries:
+                    if entry.startswith(rw_prefix) and entry.endswith(".pyc"):
+                        with contextlib.suppress(OSError):
+                            (pyc_dir / entry).unlink()
+
+
+def _invalidate_changed_modules(changed_paths: list[str], project_root: Path, session: Any) -> bool:
+    """Purge modified/deleted repo modules, transitive importers, and stale parent package attrs.
+
+    Returns True when a retained registered `conftest.py` (or repo plugin) is modified or depends
+    on evicted modules, signalling that the worker must recycle instead of continuing with stale
+    conftest object/class references.
+    """
+    if not changed_paths:
+        return False
+    import importlib
+
+    root_abs = os.path.normcase(os.path.normpath(os.path.abspath(str(project_root))))
+    root_real = os.path.normcase(os.path.normpath(os.path.realpath(str(project_root))))
+    root_prefixes = {
+        root_abs if root_abs.endswith(os.sep) else root_abs + os.sep,
+        root_real if root_real.endswith(os.sep) else root_real + os.sep,
+    }
+    sys_skip_prefixes = tuple(
+        {
+            os.path.normcase(os.path.normpath(p)).rstrip(os.sep) + os.sep
+            for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
+            if p
+        }
+    )
+
+    normalized_targets: set[str] = set()
+    pyc_source_paths: set[str] = set()
+    for p in changed_paths:
+        full = Path(p) if os.path.isabs(p) else (project_root / p)
+        abs_p = os.path.abspath(str(full))
+        pyc_source_paths.add(abs_p)
+        normalized_targets.add(os.path.normcase(os.path.normpath(abs_p)))
+        with contextlib.suppress(OSError):
+            real_p = os.path.realpath(str(full))
+            pyc_source_paths.add(real_p)
+            normalized_targets.add(os.path.normcase(os.path.normpath(real_p)))
+
+    # Single O(N) scan filtering to in-repo modules without calling Path.resolve() on stdlib/site-packages.
+    repo_mods: dict[str, tuple[Any, str]] = {}
+    direct_deleted: set[str] = set()
+    for mod_name, mod in list(sys.modules.items()):
+        mod_file = getattr(mod, "__file__", None)
+        if not isinstance(mod_file, str) or not mod_file:
+            continue
+        norm_f = os.path.normcase(os.path.normpath(mod_file))
+        in_repo = any(norm_f.startswith(rp) for rp in root_prefixes)
+        if not in_repo:
+            if any(norm_f.startswith(sp) for sp in sys_skip_prefixes):
+                continue
+            try:
+                norm_real = os.path.normcase(os.path.normpath(os.path.realpath(mod_file)))
+            except OSError:
+                continue
+            if not any(norm_real.startswith(rp) for rp in root_prefixes):
+                continue
+            norm_f = norm_real
+        if f"{os.sep}.venv{os.sep}" in norm_f:
+            continue
+        repo_mods[mod_name] = (mod, mod_file)
+        if norm_f in normalized_targets:
+            direct_deleted.add(mod_name)
+        else:
+            with contextlib.suppress(OSError):
+                if os.path.normcase(os.path.normpath(os.path.realpath(mod_file))) in normalized_targets:
+                    direct_deleted.add(mod_name)
+
+    for mod_name in direct_deleted:
+        entry = repo_mods.get(mod_name)
+        if entry is not None and entry[1]:
+            pyc_source_paths.add(entry[1])
+
+    # Expand package deletions (both direct and transitive) to child submodules and find
+    # transitive in-repo importers until fixed point so no retained child is orphaned from
+    # a reloaded parent package.
+    to_delete: set[str] = set(direct_deleted)
+    expanded_prefixes: set[str] = set()
+
+    def _expand_package_descendants() -> None:
+        for mod_name in list(to_delete):
+            prefix = f"{mod_name}."
+            if prefix in expanded_prefixes:
+                continue
+            expanded_prefixes.add(prefix)
+            for cand_name in list(sys.modules):
+                if cand_name in to_delete or not cand_name.startswith(prefix):
+                    continue
+                cand_mod = sys.modules.get(cand_name)
+                cand_file = getattr(cand_mod, "__file__", None)
+                if isinstance(cand_file, str) and os.path.basename(cand_file).lower() == "conftest.py":
+                    continue
+                to_delete.add(cand_name)
+
+    _expand_package_descendants()
+
+    changed = True
+    while changed and to_delete:
+        changed = False
+        deleted_ids = {
+            id(mod_obj)
+            for m in to_delete
+            if (mod_obj := (repo_mods[m][0] if m in repo_mods else sys.modules.get(m))) is not None
+        }
+        deleted_stems = {m.rsplit(".", 1)[-1] for m in to_delete}
+        for cand_name, (cand_mod, cand_file) in repo_mods.items():
+            if cand_name in to_delete:
+                continue
+            # Preserve unchanged conftest plugins registered with pytest's pluginmanager.
+            if os.path.basename(cand_file).lower() == "conftest.py":
+                continue
+            mod_dict = getattr(cand_mod, "__dict__", None)
+            referenced = False
+            if isinstance(mod_dict, dict):
+                for val in mod_dict.values():
+                    if (
+                        id(val) in deleted_ids
+                        or _safe_getattr(val, "__module__") in to_delete
+                        or getattr(type(val), "__module__", None) in to_delete
+                    ):
+                        referenced = True
+                        break
+            if not referenced:
+                imp_tokens = _extract_import_line_tokens(cand_mod, cand_file)
+                if deleted_stems & imp_tokens:
+                    referenced = True
+            if referenced:
+                to_delete.add(cand_name)
+                changed = True
+        if changed:
+            _expand_package_descendants()
+
+    # If any retained conftest.py or registered repo plugin was directly changed or depends on
+    # an evicted module (including package descendants), request a clean worker restart instead
+    # of leaving stale class/object references bound inside conftest fixtures/hooks.
+    if _conftest_or_plugin_affected(
+        session, repo_mods, direct_deleted, to_delete, normalized_targets
+    ):
+        _unlink_cached_pyc_files(pyc_source_paths)
+        importlib.invalidate_caches()
+        return True
+
+    for mod_name in to_delete:
+        mod_obj = sys.modules.pop(mod_name, None)
+        if mod_obj is not None:
+            _IMPORT_TOKENS_CACHE.pop(id(mod_obj), None)
+        if "." in mod_name:
+            parent_name, child_attr = mod_name.rsplit(".", 1)
+            parent_mod = sys.modules.get(parent_name)
+            if parent_mod is not None and (
+                mod_obj is None or getattr(parent_mod, child_attr, None) is mod_obj
+            ):
+                with contextlib.suppress(AttributeError):
+                    delattr(parent_mod, child_attr)
+
+    # Remove cached CPython and pytest assertion-rewritten `.pyc` files for changed
+    # `.py` paths so same-second, same-size edits never reload stale bytecode even when
+    # a worker is invalidated directly without external PYTHONPYCACHEPREFIX pruning.
+    _unlink_cached_pyc_files(pyc_source_paths)
+
+    importlib.invalidate_caches()
+    if hasattr(session, "_collection_cache"):
+        session._collection_cache.clear()
+    return False

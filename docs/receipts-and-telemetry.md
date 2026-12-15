@@ -38,7 +38,7 @@
 | `tests_errors` | `usize` | Executed tests with outcome `error` (`#[serde(default)]`). |
 | `tests_flaky` | `usize` | Tests that initially failed and passed on `--reruns`. |
 | `worker_restarts` | `u32` | Total worker respawns caused by crashes or watchdog timeouts. |
-| `fast_path_tests` | `usize` | Executed tests served by the hybrid direct fast-path (`0` on standard pytest 8+ runs unless `-p no:threadexception -p no:unraisableexception` is passed). |
+| `fast_path_tests` | `usize` | Compatibility field. All executions use pytest, so this count is zero. |
 | `crash_capsule` | `CrashCapsule` (omitted when `null`) | Bounded first-failure witness when a test failure or collection error occurred. |
 | `summary` | `string` | One-line human summary (`verdict mode=... tier=... workers=... wall=...ms`). |
 
@@ -68,7 +68,7 @@
   "tests_errors": 0,
   "tests_flaky": 0,
   "worker_restarts": 0,
-  "fast_path_tests": 24,
+  "fast_path_tests": 0,
   "crash_capsule": {
     "witness_digest": "3a7e1f4d9c0b2e6a8d5f1c3b7a9e0d2f4c6b8a1e3d5f7c9a0b2e4d6f8a1c3e5b",
     "gate_name": "pyrn",
@@ -103,7 +103,7 @@ When a run encounters at least one failing test (`TestOutcome::is_failure()`), c
 | Precedence | `ExecVerdict` | Condition | CLI exit code |
 | --- | --- | --- | --- |
 | 1 | `timed_out` | `timed_out > 0` | `1` |
-| 2 | `failed` | `failed > 0 \|\| errors > 0 \|\| crashed > 0` (or coverage `fail_under` threshold failure, or `--fail-on-empty` with 0 tests) | `1` (or `5` / `--no-tests-exit-code` on `--fail-on-empty`) |
+| 2 | `failed` | `failed > 0 \|\| errors > 0 \|\| crashed > 0` (or coverage `fail_under` threshold failure, or unexpected empty collection) | `1` (or `5` / `--no-tests-exit-code` on `--fail-on-empty`) |
 | 3 | `flaky` | `flaky > 0` (all failures recovered on `--reruns`) | `0` |
 | 4 | `pass` | No failures, timeouts, collection errors, or flakes | `0` |
 | — | `config_error` | Collection error (`2`), invalid CLI / config / operational error (`2`), or pytest usage error (`-m`/`-k` syntax error or missing explicit `file::nodeid`, `4`) | `2` or `4` |
@@ -152,7 +152,7 @@ Each line emitted to `stdout` under `pyrn run --ndjson` is a JSON object tagged 
   "outcome": "passed",
   "duration_ms": 1.42,
   "worker_id": "w0-hermetic",
-  "fast_path": true
+  "fast_path": false
 }
 ```
 
@@ -203,7 +203,7 @@ Emitted as `RunFinishedDetailed` (backwards-compatible with `StreamEvent::RunFin
 `--metrics-kv` prints a single space-delimited line of 22 signed 64-bit integers (`i64`) prefixed by `--metrics-prefix` (or `PYRN_METRICS_PREFIX`, defaulting to `PYRN_METRIC`):
 
 ```text
-PYRN_METRIC tests_total=120 tests_selected=120 tests_cached=84 tests_tainted=2 tests_passed=36 tests_failed=0 tests_skipped=0 tests_xfailed=0 tests_xpassed=0 tests_flaky=0 tests_timed_out=0 tests_crashed=0 fast_path_tests=24 workers_selected=4 worker_restarts=0 db_template_hits=3 cache_hit_pct=70 tia_parse_ms=112 tia_graph_ms=19 wall_ms=640 discovery_ms=8 pool_ready_ms=195
+PYRN_METRIC tests_total=120 tests_selected=120 tests_cached=84 tests_tainted=2 tests_passed=36 tests_failed=0 tests_skipped=0 tests_xfailed=0 tests_xpassed=0 tests_flaky=0 tests_timed_out=0 tests_crashed=0 fast_path_tests=0 workers_selected=4 worker_restarts=0 db_template_hits=3 cache_hit_pct=70 tia_parse_ms=112 tia_graph_ms=19 wall_ms=640 discovery_ms=8 pool_ready_ms=195
 ```
 
 Every key in exact emission order:
@@ -222,7 +222,7 @@ Every key in exact emission order:
 | `tests_flaky` | `i64` | Tests reclassified as `flaky` after `--reruns` | `0` |
 | `tests_timed_out` | `i64` | Tests killed by `--test-timeout` watchdog | `0` |
 | `tests_crashed` | `i64` | Tests whose worker crashed unexpectedly | `0` |
-| `fast_path_tests` | `i64` | Tests executed via hybrid direct fast-path | `0` |
+| `fast_path_tests` | `i64` | Compatibility counter | `0` |
 | `workers_selected` | `i64` | Effective workers allocated (`0` on 100% CAS hit) | `0` |
 | `worker_restarts` | `i64` | Total worker respawns across slots | `0` |
 | `db_template_hits` | `i64` | SQLite `:memory:` + file-backed template clones | `0` |

@@ -726,7 +726,7 @@ def test_2_skipped_by_maxfail(exploding_mod):
         role: SlotRole::Agent,
         cache_dir: Some(cache_dir.path().to_path_buf()),
         fast_path: true,
-        // Exercise the direct path only after explicitly disabling background-exception hooks.
+        // Even with background exception plugins disabled, pytest must run every item.
         extra_pytest_args: vec![
             "-p".to_owned(),
             "no:threadexception".to_owned(),
@@ -740,7 +740,7 @@ def test_2_skipped_by_maxfail(exploding_mod):
     .expect("scope preserve run");
     assert_eq!(
         rep.exit_code, 0,
-        "fast-path must not tear down enclosing module/class fixtures: {:?}",
+        "running an item must preserve enclosing module/class fixtures: {:?}",
         rep.results
     );
     assert_eq!(rep.passed, 6);
@@ -748,8 +748,8 @@ def test_2_skipped_by_maxfail(exploding_mod):
         rep.results
             .iter()
             .find(|r| r.nodeid.ends_with("test_2_zero_fixtures_fast_path"))
-            .is_some_and(|r| r.fast_path),
-        "test_2_zero_fixtures_fast_path must execute on fast path: {:?}",
+            .is_some_and(|r| !r.fast_path),
+        "test_2_zero_fixtures_fast_path must execute through pytest: {:?}",
         rep.results
     );
 
@@ -1338,7 +1338,7 @@ def pytest_exception_interact(node, call, report):
         "pytest_exception_interact was bypassed by fast-path: {logged}"
     );
 
-    // Part B: standalone repo with NO custom hooks (so direct fast-path runs) returning non-None
+    // Part B: in a standalone repo with no custom hooks, returning non-None
     // under filterwarnings=["error"] MUST fail with PytestReturnNotNoneWarning!
     let tmp_ret = tempfile::tempdir().expect("temp ret repo");
     let repo_ret = tmp_ret.path().to_path_buf();
@@ -1361,7 +1361,7 @@ def pytest_exception_interact(node, call, report):
         role: SlotRole::Agent,
         cache_dir: Some(cache_dir.path().to_path_buf()),
         fast_path: true,
-        // Exercise the direct path only after explicitly disabling background-exception hooks.
+        // Even with background exception plugins disabled, pytest must run every item.
         extra_pytest_args: vec![
             "-p".to_owned(),
             "no:threadexception".to_owned(),
@@ -1375,13 +1375,13 @@ def pytest_exception_interact(node, call, report):
     .expect("return non-none run");
     assert_ne!(
         rep_ret.exit_code, 0,
-        "non-None return under filterwarnings=error must fail in fast-path: {:?}",
+        "non-None return under filterwarnings=error must fail: {:?}",
         rep_ret.results
     );
     let r = &rep_ret.results[0];
     assert!(
-        r.fast_path,
-        "test_returns_value must execute on fast path: {r:?}"
+        !r.fast_path,
+        "test_returns_value must execute through pytest: {r:?}"
     );
     assert_eq!(r.outcome, TestOutcome::Failed);
     assert!(

@@ -731,6 +731,40 @@ pub(crate) fn is_sandbox_managed_env_key_for_platform(key: &str, is_windows: boo
     is_windows && crate::parser::is_sandbox_managed_env_key(&key.to_ascii_uppercase())
 }
 
+// Trace exports record environment names, never the old values. A source
+// diff alone cannot establish equality for these reads or for assets outside
+// the indexed tree. Keep their consumers subject to the ordinary CAS gates.
+fn needs_runtime_check(
+    deps: &AggregatedDynamicDeps,
+    raw_hashes: &BTreeMap<String, String>,
+    verified_boot_absence: &BTreeSet<String>,
+    windows: bool,
+) -> bool {
+    deps.env_vars_read
+        .iter()
+        .any(|key| !is_sandbox_managed_env_key_for_platform(key, windows))
+        || deps
+            .read_assets
+            .iter()
+            .chain(&deps.executed_py_files)
+            .any(|path| !raw_hashes.contains_key(path))
+        || !deps.boot_absent_assets.is_subset(verified_boot_absence)
+        || deps.listed_dirs.iter().any(|dir| {
+            !deps.finder_dirs.contains(dir) && !deps.metadata_inventory_dirs.contains(dir)
+        })
+        || deps.taint_reasons.iter().any(|reason| {
+            reason.starts_with("dynamic:ctypes.")
+                || matches!(
+                    reason.as_str(),
+                    "dynamic:external_file_read"
+                        | "dynamic:symlink_read"
+                        | "dynamic:environ_iter"
+                        | "dynamic:environ_bytes"
+                        | "dynamic:redacted_env_v1"
+                )
+        })
+}
+
 pub(crate) struct IndexedClosure {
     pub visited: Vec<Option<(bool, bool, SymbolFilter)>>,
     pub raw_source_flags: Vec<bool>,
@@ -1742,6 +1776,8 @@ pub struct DependencyGraph {
     pub(crate) dynamic_file_refs: BTreeMap<String, BTreeSet<String>>,
     /// Test files observed launching children whose repository reads cannot be traced.
     subprocess_test_files: BTreeSet<String>,
+    /// Traced inputs with no corresponding entry in a source-only diff.
+    unversioned_input_files: BTreeSet<String>,
     /// Effective Python source roots detected/configured for this graph.
     pub(crate) source_roots: Vec<String>,
     /// Python modules imported strictly inside `if TYPE_CHECKING:` blocks with zero runtime edges.
@@ -2137,6 +2173,9 @@ impl DependencyGraph {
             if config.project.python_files == default_proj.python_files {
                 config.project.python_files = detected_proj.python_files;
             }
+            if config.project.doctest_globs == default_proj.doctest_globs {
+                config.project.doctest_globs = detected_proj.doctest_globs;
+            }
             if config.project.python_classes == default_proj.python_classes {
                 config.project.python_classes = detected_proj.python_classes;
             }
@@ -2173,6 +2212,8 @@ impl DependencyGraph {
         {
             config.django_settings_module = dsm.to_owned();
         }
+
+        config.project.testpaths = config.project.testpaths_in_tree(all_paths);
 
         // 1. Parallel raw hashing + Python 3.12 AST parsing + per-symbol AST table
         let parse_start = Instant::now();
@@ -3044,22 +3085,23 @@ impl DependencyGraph {
         let mut in_scope_epoch: Vec<u32> = vec![0u32; s6_rels.len()];
         let mut cur_scope_epoch: u32 = 0;
 
-        for (rel, parsed) in &py_files {
+        let within_collection = |rel: &str| {
             let in_testpaths = config.project.testpaths.is_empty()
                 || config.project.testpaths.iter().any(|tp| {
                     let norm_tp = crate::normalize_rel_path(tp);
                     let p = norm_tp.trim_end_matches('/');
                     p.is_empty() || p == "." || rel == p || rel.starts_with(&format!("{p}/"))
                 });
-            let is_test_file = in_testpaths
+            in_testpaths
                 && !config
                     .project
                     .is_collection_ignored_below(rel, &config.project.testpaths)
                 && !config
                     .project
                     .has_norecursedir_ancestor_below(rel, &config.project.testpaths)
-                && config.project.matches_test_filename(rel);
-            if !is_test_file {
+        };
+        for (rel, parsed) in &py_files {
+            if !within_collection(rel) || !config.project.matches_test_filename(rel) {
                 continue;
             }
             // Register test files even with 0 static `def test_*` items (e.g., inherited
@@ -3957,6 +3999,49 @@ impl DependencyGraph {
             }
         }
 
+        // Pytest collects one DoctestItem per text file containing examples. Keep
+        // the file even when it has no visible prompts (e.g. a streamed asset).
+        // Pytest still does the collection and execution. Never use an estimate
+        // of the examples to serve a cache hit or narrow the file to a selector.
+        for rel in all_paths {
+            if rel.ends_with(".py")
+                || !config.project.matches_doctest_filename(rel)
+                || !within_collection(rel)
+            {
+                continue;
+            }
+            let indices = tests_by_file.entry(rel.clone()).or_default();
+            if !tree.get(rel).is_some_and(|bytes| {
+                bytes
+                    .split(|&b| b == b'\n')
+                    .any(|line| line.trim_ascii_start().starts_with(b">>>"))
+            }) {
+                continue;
+            }
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            indices.push(tests.len());
+            tests.push(TestNode {
+                nodeid: format!("{rel}::{name}"),
+                file_path: rel.clone(),
+                symbol_name: name.to_owned(),
+                class_name: None,
+                markers: vec![],
+                fixture_params: vec![],
+                is_unittest_subclass: false,
+                uses_django_db: false,
+                uses_django_client_or_url: false,
+                uses_django_admin: false,
+                ast_hash: raw_hashes[rel].clone(),
+                taint_reasons: vec!["doctest:unparsed_examples".to_owned()],
+                uses_checkout_location: false,
+            });
+            per_test_active_fixtures.push(BTreeSet::new());
+            only_direct_parameter_bindings.push(false);
+            per_test_deferred_non_fn_teardown.push(false);
+            per_test_provider_files.push(BTreeSet::new());
+            per_test_fixture_targets.push(Vec::new());
+        }
+
         // Materialize `O(T + M)` virtual Django category hubs (replacing `O(T * M)` Cartesian edges).
         if is_django_project {
             let mut wire_hub =
@@ -4046,6 +4131,8 @@ impl DependencyGraph {
             .cloned()
             .collect();
         let mut initializer_preamble_traces = BTreeMap::new();
+        let mut unversioned_input_files = BTreeSet::new();
+        let is_windows_env = is_windows_platform_tag(&config.platform_tag);
         if let Some(dyn_idx) = dynamic
             && !dyn_idx.is_empty()
         {
@@ -4056,8 +4143,20 @@ impl DependencyGraph {
             let inputs: Vec<_> = dyn_idx
                 .by_test_file
                 .iter()
-                .filter(|(test_file, _)| py_files.contains_key(*test_file))
+                .filter(|(test_file, _)| {
+                    py_files.contains_key(*test_file) || tests_by_file.contains_key(*test_file)
+                })
                 .map(|(test_file, agg)| {
+                    if tests_by_file.contains_key(test_file)
+                        && needs_runtime_check(
+                            agg,
+                            &raw_hashes,
+                            verified_boot_absence,
+                            is_windows_env,
+                        )
+                    {
+                        unversioned_input_files.insert(test_file.clone());
+                    }
                     if agg.taint_reasons.contains("dynamic:subprocess.Popen")
                         && tests_by_file.contains_key(test_file)
                         && !verified_children.contains(test_file)
@@ -4450,6 +4549,35 @@ impl DependencyGraph {
             .map(|name| tests_by_file.contains_key(name))
             .collect();
 
+        // An unindexed path can be absent or ignored. Neither Git nor an open
+        // trace observes a successful existence check. Follow only executable
+        // edges from those probes and prevent hits from the opposite state.
+        let mut unindexed_probes = BTreeSet::new();
+        let mut probes: Vec<_> = py_files
+            .iter()
+            .filter(|(_, py)| {
+                py.existence_probes
+                    .iter()
+                    .any(|p| !raw_hashes.contains_key(p) && !all_dirs.contains(p))
+            })
+            .map(|(path, _)| node_index[path] as usize)
+            .collect();
+        let mut visited = HashSet::new();
+        while let Some(id) = probes.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if is_test_node[id] {
+                unindexed_probes.insert(node_names[id].clone());
+            }
+            for &(caller, asset_only) in &rev_exec_adj[id] {
+                if !asset_only {
+                    probes.push(caller as usize);
+                }
+            }
+        }
+        unversioned_input_files.extend(unindexed_probes.iter().cloned());
+
         // Precompute `potential_source_introspection_test_files` via multi-source reverse BFS,
         // retaining `seen_si` for narrowing symbol-aware namespace/fallback closure proofs below.
         let mut potential_source_introspection_test_files: BTreeSet<String> = BTreeSet::new();
@@ -4558,7 +4686,6 @@ impl DependencyGraph {
             .map(|(k, s)| (k, s.into_iter().collect()))
             .collect();
 
-        let is_windows_env = is_windows_platform_tag(&config.platform_tag);
         type VerifiedTraceFlags = (bool, bool, bool, bool, bool);
         let (test_safety, verified_trace_flags): (Vec<CacheSafety>, Vec<VerifiedTraceFlags>) =
             tests
@@ -4585,6 +4712,14 @@ impl DependencyGraph {
                         has_verified_getattr_ctx,
                         has_verified_cwd_abspath,
                     );
+                    if unindexed_probes.contains(&t.file_path) {
+                        return (
+                            CacheSafety::TaintedAlwaysRun {
+                                reasons: vec!["unindexed_existence_probe".to_owned()],
+                            },
+                            trace_flags,
+                        );
+                    }
                     let dyn_entry = dynamic.and_then(|dyn_idx| {
                         dyn_idx
                             .by_base_nodeid
@@ -5266,6 +5401,7 @@ impl DependencyGraph {
             file_durations_ms,
             dynamic_file_refs,
             subprocess_test_files,
+            unversioned_input_files,
             source_roots,
             type_checking_only_files,
             is_django_project,
@@ -8206,6 +8342,28 @@ impl DependencyGraph {
         requested_tier: ConfidenceTier,
         base: Option<&dyn TreeSource>,
     ) -> ImpactResult {
+        self.compute_impact_impl(changed_specs, requested_tier, base, false)
+    }
+
+    /// Include traced inputs outside the source diff when planning an actual run.
+    /// File-only queries and history replay still measure the given changes alone.
+    #[must_use]
+    pub fn compute_run_impact(
+        &self,
+        changed_specs: &[ChangedFileSpec],
+        requested_tier: ConfidenceTier,
+        base: Option<&dyn TreeSource>,
+    ) -> ImpactResult {
+        self.compute_impact_impl(changed_specs, requested_tier, base, true)
+    }
+
+    fn compute_impact_impl(
+        &self,
+        changed_specs: &[ChangedFileSpec],
+        requested_tier: ConfidenceTier,
+        base: Option<&dyn TreeSource>,
+        include_runtime: bool,
+    ) -> ImpactResult {
         let start = Instant::now();
         let use_symbol_tia =
             requested_tier == ConfidenceTier::StrictImpacted && self.config.symbol_level_tia;
@@ -8259,10 +8417,26 @@ impl DependencyGraph {
         }
 
         let mut impacted_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if include_runtime {
+            for file in &self.unversioned_input_files {
+                impacted_map
+                    .entry(file.clone())
+                    .or_default()
+                    .insert("dynamic:unversioned_input".to_owned());
+            }
+        }
         // A plugin or indirect call can start a process with no statically visible
         // executor. Its arguments do not establish which files the child read.
         // Even a comment-only change can affect a child reading source as data.
         if !semantic_specs.is_empty() || !comment_or_format_only.is_empty() {
+            // Examples can import helpers, request fixtures and read data. A
+            // previous execution cannot establish the full set of dependencies.
+            for file in self.tests_by_file.keys().filter(|p| !p.ends_with(".py")) {
+                impacted_map
+                    .entry(file.clone())
+                    .or_default()
+                    .insert("doctest:unparsed_examples".to_owned());
+            }
             for file in &self.subprocess_test_files {
                 impacted_map
                     .entry(file.clone())
@@ -9194,6 +9368,7 @@ impl DependencyGraph {
             // Every changed input must be isolated for the same case. A
             // concurrent guard, hook, unknown or shared edit keeps the file.
             if can_filter_fixtures
+                && !(include_runtime && self.unversioned_input_files.contains(&tf))
                 && let Some(providers) = self.case_leaf_exclusions.get(&tf)
                 && semantic_changed
                     .iter()

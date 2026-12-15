@@ -745,18 +745,6 @@ async fn passive_reflective_reexport_preserves_independent_cache_reuse() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12))",
-        ])
-        .status()
-        .expect("check CPython 3.12 support")
-        .success()
-    {
-        return;
-    }
-
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
     let dependency = repo.join("values.py");
@@ -797,7 +785,7 @@ def test_lookup():
     let mut env = clean_env();
     env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
     env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
-    let opts = UnifiedRunOptions {
+    let mut opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo,
             python_exe: python,
@@ -811,36 +799,42 @@ def test_lookup():
         cache: true,
         ..UnifiedRunOptions::default()
     };
+    let assert_outcome = |report: &pyrn_runner::RunReport, nodeid: &str, expected| {
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|row| row.nodeid == nodeid && row.outcome == expected),
+            "{nodeid} expected {expected:?}: {:?}",
+            report.results
+        );
+    };
+    let dependent = "test_dependent.py::test_value";
+    let independent = "test_independent.py::test_independent";
+    let invocation = "test_invocation.py::test_lookup";
+
+    // The startup imports expose both the reflective callable and the module
+    // registry to every test. No per-instruction witness exempts a consumer.
     let cold = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("cold run");
     assert_eq!(cold.report.passed, 3);
-    assert_eq!(cold.cache_seeded, 2);
-    assert!(
-        cold.report
-            .traces
-            .iter()
-            .all(|trace| !trace.verified_reexport_bindings.is_empty())
-    );
-
+    assert_eq!(cold.report.tests_tainted, 3);
+    assert_eq!(cold.cache_seeded, 0);
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
-    assert_eq!(warm.report.tests_cached, 2);
-    assert!(warm.report.results.iter().any(|row| {
-        row.nodeid == "test_invocation.py::test_lookup" && row.outcome == TestOutcome::Passed
-    }));
-
+    assert_eq!(warm.report.tests_cached, 0);
+    for nodeid in [dependent, independent, invocation] {
+        assert_outcome(&warm.report, nodeid, TestOutcome::Passed);
+    }
     write_text(&dependency, "VALUE = 99\n");
     let changed = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("run after editing the dependency");
-    assert!(changed.report.results.iter().any(|row| {
-        row.nodeid == "test_dependent.py::test_value" && row.outcome == TestOutcome::Failed
-    }));
-    assert!(changed.report.results.iter().any(|row| {
-        row.nodeid == "test_independent.py::test_independent" && row.outcome == TestOutcome::Cached
-    }));
+    assert_outcome(&changed.report, dependent, TestOutcome::Failed);
+    assert_outcome(&changed.report, independent, TestOutcome::Passed);
+    assert_outcome(&changed.report, invocation, TestOutcome::Passed);
 
     let repo = &opts.run.project_root;
     write_text(&dependency, "VALUE = 7\n");
@@ -858,13 +852,31 @@ def test_lookup():
     assert_eq!(rebound.report.passed, 3);
     assert_eq!(rebound.report.tests_cached, 0);
     assert_eq!(rebound.cache_seeded, 0);
-    assert!(
-        rebound
-            .report
-            .traces
-            .iter()
-            .all(|trace| trace.verified_reexport_bindings.is_empty())
-    );
+    assert_eq!(rebound.report.tests_tainted, 3);
+
+    // Positive control with the same three consumers. A passive re-export
+    // alone at startup keeps the dynamic lookup local to its actual caller.
+    write_text(&repo.join("conftest.py"), "import facade\n");
+    opts.run.cache_dir = Some(tmp.path().join("facade-cache"));
+    let passive = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("seed with just the passive re-export at startup");
+    assert_eq!(passive.report.passed, 3);
+    assert_eq!(passive.cache_seeded, 2);
+    let reused = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("reuse the independent tests");
+    assert_eq!(reused.report.tests_cached, 2);
+    assert_outcome(&reused.report, dependent, TestOutcome::Cached);
+    assert_outcome(&reused.report, independent, TestOutcome::Cached);
+    assert_outcome(&reused.report, invocation, TestOutcome::Passed);
+    write_text(&dependency, "VALUE = 99\n");
+    let edited = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .expect("edit with the passive re-export at startup");
+    assert_outcome(&edited.report, dependent, TestOutcome::Failed);
+    assert_outcome(&edited.report, independent, TestOutcome::Cached);
+    assert_outcome(&edited.report, invocation, TestOutcome::Passed);
 }
 
 #[tokio::test]
@@ -1190,18 +1202,6 @@ async fn boot_time_dataclass_field_reads_invalidate_changed_limits() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12))",
-        ])
-        .status()
-        .expect("check CPython 3.12 support")
-        .success()
-    {
-        return;
-    }
-
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
     let dependency = repo.join("defaults.py");
@@ -1280,21 +1280,16 @@ def test_intercepted():
         .await
         .expect("cold run");
     assert_eq!(cold.report.passed, 2);
-    assert_eq!(cold.cache_seeded, 1);
-    assert!(cold.report.traces.iter().any(|trace| {
-        trace.nodeid == "test_default.py::test_default"
-            && trace.verified_dataclass_field_reads.len() == 1
-    }));
-    assert!(cold.report.traces.iter().any(|trace| {
-        trace.nodeid == "test_custom.py::test_intercepted"
-            && trace.verified_dataclass_field_reads.is_empty()
-    }));
-
+    // The reflective loop executes while constructing CURRENT at startup.
+    // Its whole function applies to both consumers, including the subclass.
+    assert_eq!(cold.report.tests_tainted, 2);
+    assert_eq!(cold.cache_seeded, 0);
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
+    assert_eq!(warm.report.tests_cached, 0);
     assert!(warm.report.results.iter().any(|row| {
-        row.nodeid == "test_default.py::test_default" && row.outcome == TestOutcome::Cached
+        row.nodeid == "test_default.py::test_default" && row.outcome == TestOutcome::Passed
     }));
     assert!(warm.report.results.iter().any(|row| {
         row.nodeid == "test_custom.py::test_intercepted" && row.outcome == TestOutcome::Passed
@@ -1306,6 +1301,10 @@ def test_intercepted():
         .expect("run after editing the imported default");
     assert!(changed.report.results.iter().any(|row| {
         row.nodeid == "test_default.py::test_default" && row.outcome == TestOutcome::Failed
+    }));
+
+    assert!(changed.report.results.iter().any(|row| {
+        row.nodeid == "test_custom.py::test_intercepted" && row.outcome == TestOutcome::Passed
     }));
 
     write_text(&dependency, "VALUE = 7\n");
@@ -1322,13 +1321,7 @@ def test_intercepted():
     assert_eq!(intercepted.report.passed, 2);
     assert_eq!(intercepted.report.tests_cached, 0);
     assert_eq!(intercepted.cache_seeded, 0);
-    assert!(
-        intercepted
-            .report
-            .traces
-            .iter()
-            .all(|trace| { trace.verified_dataclass_field_reads.is_empty() })
-    );
+    assert_eq!(intercepted.report.tests_tainted, 2);
 
     write_text(&opts.run.project_root.join("limits.py"), limits_source);
     for (profile, rebind) in [("registered", ""), ("rebound", "gc.callbacks = []")] {
@@ -1359,14 +1352,7 @@ import registry
             .await
             .expect("cold run with a registered callback");
         assert_eq!(callback_run.report.passed, 2);
-        assert!(
-            callback_run.report.traces.iter().any(|trace| {
-                trace.nodeid == "test_default.py::test_default"
-                    && trace.verified_dataclass_field_reads.is_empty()
-            }),
-            "{profile}: {:?}",
-            callback_run.report.traces
-        );
+        assert_eq!(callback_run.report.tests_tainted, 2, "{profile}");
         assert_eq!(callback_run.cache_seeded, 0, "{profile}");
         let repeat = execute_unified_run_with_env(&opts, Some(&env))
             .await
@@ -1822,7 +1808,7 @@ RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
         trace
             .taint_reasons
             .iter()
-            .any(|tag| tag == "dynamic:reflect_line:schema.py::evaluate")
+            .any(|tag| tag == "dynamic:reflect_symbol:schema.py::evaluate")
     };
     assert!(
         cold.report.traces.iter().all(reflected),
@@ -1871,7 +1857,7 @@ async fn collection_reflection_owners_keep_whole_batch_for_unowned_event() {
 }
 
 async fn verify_collection_owners(unowned_event: bool) {
-    let Some((python, _)) = typing_eval_python() else {
+    let Some(python) = test_python() else {
         return;
     };
     let temp = tempfile::tempdir().expect("temporary project");
@@ -1951,7 +1937,7 @@ RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
     assert_eq!(cold.report.traces.len(), CLEAN + 1);
     for trace in &cold.report.traces {
         for module in ["schema", "extra_schema"] {
-            let reason = format!("dynamic:reflect_line:{module}.py::evaluate");
+            let reason = format!("dynamic:reflect_symbol:{module}.py::evaluate");
             assert_eq!(
                 trace.taint_reasons.contains(&reason),
                 module == "schema" || unowned_event,
@@ -2006,7 +1992,7 @@ def evaluate(value, globalns):
 RESOLVED = evaluate(typing.ForwardRef("VALUE_TYPE"), globals())
 "#,
         "from schema import RESOLVED\ndef test_schema():\n    assert RESOLVED is str\n",
-        "dynamic:reflect_line:schema.py::evaluate",
+        "dynamic:reflect_symbol:schema.py::evaluate",
     )
     .await;
 }
@@ -2041,7 +2027,7 @@ def endpoint(value=inject(provider)):
 def test_schema():
     assert endpoint is str
 "#,
-        "dynamic:reflect_line:schema.py::register",
+        "dynamic:reflect_symbol:schema.py::register",
     )
     .await;
 }
@@ -2069,7 +2055,7 @@ class Schema(BaseModel):
 def test_schema():
     assert Schema.resolved == list[str]
 "#,
-        "dynamic:reflect_line:models.py::evaluate",
+        "dynamic:reflect_symbol:models.py::evaluate",
     )
     .await;
 }
@@ -2164,36 +2150,9 @@ async fn verify_collection_batches(module: &str, schema: &str, consumer: &str, r
     );
 }
 
-fn typing_eval_python() -> Option<(String, TestOutcome)> {
-    let python = test_python()?;
-    let capability = Command::new(&python)
-        .args([
-            "-c",
-            r#"import sys
-if sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12):
-    import typing
-    code = typing._eval_type.__code__
-    has_type_params = (code.co_argcount == 4 and code.co_kwonlyargcount == 1
-                       and code.co_varnames[3:5] == ('type_params', 'recursive_guard'))
-    print('resolved' if has_type_params else 'legacy')
-"#,
-        ])
-        .output()
-        .expect("inspect the CPython evaluator");
-    assert!(capability.status.success());
-    // Earlier CPython 3.12 builds have no type_params argument and keep the ordinary taint.
-    let resolved_warm = match String::from_utf8_lossy(&capability.stdout).trim() {
-        "resolved" => TestOutcome::Cached,
-        "legacy" => TestOutcome::Passed,
-        "" => return None,
-        output => panic!("unexpected evaluator capability: {output}"),
-    };
-    Some((python, resolved_warm))
-}
-
 #[tokio::test]
 async fn resolved_typing_eval_reruns_when_the_imported_type_changes() {
-    let Some((python, resolved_warm)) = typing_eval_python() else {
+    let Some(python) = test_python() else {
         return;
     };
 
@@ -2341,15 +2300,15 @@ def test_rebound(monkeypatch):
     };
     assert_eq!(
         outcome(&warm.report, "test_resolved.py::test_resolved"),
-        resolved_warm
+        TestOutcome::Passed
     );
     assert_eq!(
         outcome(&warm.report, "test_forwarding.py::test_forwarding"),
-        resolved_warm
+        TestOutcome::Passed
     );
     assert_eq!(
         outcome(&warm.report, "test_metaclass.py::test_native_lookup"),
-        resolved_warm
+        TestOutcome::Passed
     );
     assert_eq!(
         outcome(&warm.report, "test_custom_lookup.py::test_custom_lookup"),
@@ -2358,7 +2317,7 @@ def test_rebound(monkeypatch):
     assert!(warm.report.traces.iter().any(|trace| {
         trace.nodeid == "test_custom_lookup.py::test_custom_lookup"
             && trace.taint_reasons.iter().any(|reason| {
-                reason == "dynamic:reflect_line:test_custom_lookup.py::test_custom_lookup"
+                reason == "dynamic:reflect_symbol:test_custom_lookup.py::test_custom_lookup"
             })
     }));
     assert_eq!(
@@ -2370,7 +2329,7 @@ def test_rebound(monkeypatch):
             && trace
                 .taint_reasons
                 .iter()
-                .any(|reason| reason == "dynamic:reflect_line:test_forward.py::evaluate")
+                .any(|reason| reason == "dynamic:reflect_symbol:test_forward.py::evaluate")
     }));
     assert_eq!(
         outcome(&warm.report, "test_rebound.py::test_rebound"),
@@ -2381,7 +2340,7 @@ def test_rebound(monkeypatch):
             && trace
                 .taint_reasons
                 .iter()
-                .any(|reason| reason == "dynamic:reflect_line:test_rebound.py::test_rebound")
+                .any(|reason| reason == "dynamic:reflect_symbol:test_rebound.py::test_rebound")
     }));
 
     write_text(
@@ -2422,7 +2381,7 @@ def test_rebound(monkeypatch):
 
 #[tokio::test]
 async fn imported_typing_eval_checks_live_bindings_and_annotation_edits() {
-    let Some((python, resolved_warm)) = typing_eval_python() else {
+    let Some(python) = test_python() else {
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -2527,7 +2486,12 @@ def test_mixed():
     let reader = "test_reader.py::test_reader";
     let independent = "test_independent.py::test_independent";
     let cached = outcomes(&warm.report);
-    assert_eq!(cached[reader], resolved_warm, "{:?}", warm.report.traces);
+    assert_eq!(
+        cached[reader],
+        TestOutcome::Passed,
+        "{:?}",
+        warm.report.traces
+    );
     assert_eq!(cached[independent], TestOutcome::Cached);
     for name in [
         "test_changed_binding[import]",
@@ -2543,7 +2507,7 @@ def test_mixed():
                 report.traces.iter().any(|t| {
                     t.nodeid == nodeid
                         && t.taint_reasons.iter().any(|reason| {
-                            reason == "dynamic:reflect_line:evaluation.py::resolve_annotations"
+                            reason == "dynamic:reflect_symbol:evaluation.py::resolve_annotations"
                         })
                 }),
                 "missing imported evaluator fallback for {nodeid}: {:?}",
@@ -2559,8 +2523,8 @@ def test_mixed():
 }
 
 #[tokio::test]
-async fn typing_eval_distinguishes_a_skipped_alias_from_a_called_wrapper() {
-    let Some((python, TestOutcome::Cached)) = typing_eval_python() else {
+async fn opaque_typing_eval_reruns_even_when_an_alias_is_skipped() {
+    let Some(python) = test_python() else {
         return;
     };
     let source = r#"import sys
@@ -2598,7 +2562,10 @@ def resolve_annotations(fields, module_name):
     // Keep the import evidence for each collection path on a separate worker.
     for (case, module) in [
         ("skipped", source.to_owned()),
-        ("executed", source.replace("(3, 9)", "(3, 13)")),
+        (
+            "executed",
+            source.replace("sys.version_info < (3, 9)", "True"),
+        ),
         ("mixed", format!("{source}\nOTHER = get_type_hints\n")),
         (
             "eager",
@@ -2664,23 +2631,18 @@ def test_called():
         let reader = "test_reader.py::test_reader";
         let called = "test_reader.py::test_called";
         assert_eq!(outcome(&warm.report, called), TestOutcome::Passed, "{case}");
+        // The observer tracks whole functions rather than selected branches.
+        assert_eq!(outcome(&warm.report, reader), TestOutcome::Passed, "{case}");
         if case != "skipped" {
-            assert_eq!(outcome(&warm.report, reader), TestOutcome::Passed, "{case}");
             continue;
         }
-        assert_eq!(
-            outcome(&warm.report, reader),
-            TestOutcome::Cached,
-            "{:?}",
-            warm.report.traces
-        );
         for report in [&cold.report, &warm.report] {
             assert!(
                 report.traces.iter().any(|t| {
                     t.nodeid == called
-                        && t.taint_reasons
-                            .iter()
-                            .any(|r| r == "dynamic:reflect_line:evaluation.py::get_all_type_hints")
+                        && t.taint_reasons.iter().any(|r| {
+                            r == "dynamic:reflect_symbol:evaluation.py::get_all_type_hints"
+                        })
                 }),
                 "missing wrapper warning: {:?}",
                 report.traces
@@ -2804,18 +2766,6 @@ async fn passive_type_registries_rerun_when_an_imported_type_changes() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; raise SystemExit(not (sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)))",
-        ])
-        .status()
-        .expect("check CPython version")
-        .success()
-    {
-        return;
-    }
-
     let temp = tempfile::tempdir().expect("temporary project");
     let repo = temp.path().join("repo");
     let dependency = repo.join("dependency.py");
@@ -2895,8 +2845,10 @@ def test_constructor():
         .await
         .expect("cold run");
     assert_eq!(cold.report.passed, 4);
-    assert!(cold.report.trace_symbols_verified);
-    assert!(cold.report.trace_reflect_lines_verified);
+    // Resolving a dynamic function type is opaque even when the apparent
+    // use is membership testing. Keep the independent file reusable.
+    assert_eq!(cold.report.tests_tainted, 3);
+    assert_eq!(cold.cache_seeded, 1);
 
     let set = "test_registry_set.py::test_set";
     let tuple = "test_registry_tuple.py::test_tuple";
@@ -2912,45 +2864,31 @@ def test_constructor():
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
-    for nodeid in [set, tuple, independent] {
-        assert_eq!(
-            outcome(&warm.report, nodeid),
-            TestOutcome::Cached,
-            "{nodeid}"
-        );
-    }
-    assert_eq!(
-        outcome(
-            &warm.report,
-            "test_indirect_constructor.py::test_constructor"
-        ),
-        TestOutcome::Passed
-    );
+    let indirect = "test_indirect_constructor.py::test_constructor";
+    let check_reuse = |report: &pyrn_runner::RunReport, expected| {
+        assert_eq!(report.tests_cached, 1, "{:?}", report.results);
+        assert_eq!(outcome(report, independent), TestOutcome::Cached);
+        assert_eq!(outcome(report, indirect), TestOutcome::Passed);
+        for nodeid in [set, tuple] {
+            assert_eq!(outcome(report, nodeid), expected, "{nodeid}");
+        }
+    };
+    check_reuse(&warm.report, TestOutcome::Passed);
     write_text(&dependency, "EXTRA_TYPE = bytes\n");
     let edited = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("edited dependency");
-    for nodeid in [set, tuple] {
-        assert_eq!(
-            outcome(&edited.report, nodeid),
-            TestOutcome::Failed,
-            "{nodeid}"
-        );
-    }
-    assert_eq!(outcome(&edited.report, independent), TestOutcome::Cached);
+    check_reuse(&edited.report, TestOutcome::Failed);
 
     write_text(&dependency, "EXTRA_TYPE = str\n");
     let restored = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("restore the original dependency");
-    assert!(matches!(
-        outcome(&restored.report, tuple),
-        TestOutcome::Passed | TestOutcome::Cached
-    ));
+    check_reuse(&restored.report, TestOutcome::Passed);
     let rewarmed = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm the restored registry");
-    assert_eq!(outcome(&rewarmed.report, tuple), TestOutcome::Cached);
+    check_reuse(&rewarmed.report, TestOutcome::Passed);
 
     // A newly added consumer can expose a registry even when its defining source is unchanged.
     write_text(
@@ -2967,7 +2905,7 @@ def test_constructor():
         let escaped = execute_unified_run_with_env(&opts, Some(&env))
             .await
             .expect("run with an exposed registry");
-        assert_eq!(outcome(&escaped.report, tuple), TestOutcome::Passed);
+        check_reuse(&escaped.report, TestOutcome::Passed);
         assert_eq!(
             outcome(&escaped.report, "test_constructor.py::test_constructor"),
             TestOutcome::Passed
@@ -3466,29 +3404,6 @@ async fn loaded_module_root_reruns_after_a_config_asset_changes() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            r#"import os, sys
-
-native = __import__(os.name)
-supported = (
-    sys.implementation.name == 'cpython'
-    and sys.version_info[:2] == (3, 12)
-    and os.path.__spec__.origin == 'frozen'
-    and os.path.normpath is getattr(native, '_path_normpath', None)
-    and (os.name != 'nt' or os.path._getfullpathname is native._getfullpathname)
-)
-raise SystemExit(not supported)
-"#,
-        ])
-        .status()
-        .expect("check the reviewed CPython path implementation")
-        .success()
-    {
-        return;
-    }
-
     let tmp = tempfile::tempdir().expect("temporary project");
     #[cfg(windows)]
     let repo = tmp.path().join("repo");
@@ -3578,17 +3493,9 @@ def test_config():
         cold.report.traces
     );
     let warm = execute().await.expect("warm config reads");
-    assert_eq!(
-        outcome(&warm.report, primary),
-        TestOutcome::Cached,
-        "cold partition: {}; warm partition: {}; seeded: {}; cold traces: {:?}; warm traces: {:?}",
-        cold.env_fingerprint,
-        warm.env_fingerprint,
-        cold.cache_seeded,
-        cold.report.traces,
-        warm.report.traces
-    );
-
+    // A computed lookup in sys.modules requires a fresh execution.
+    assert_eq!(outcome(&warm.report, primary), TestOutcome::Passed);
+    assert!(!warm.report.trace_reflect_lines_verified);
     write_text(&repo.join(asset), "edited");
     let changed = execute().await.expect("run after editing a config asset");
     assert_eq!(outcome(&changed.report, primary), TestOutcome::Failed);
@@ -3625,7 +3532,7 @@ def test_replaced_file(monkeypatch):
             run.report.traces.iter().any(|trace| {
                 trace.nodeid == negative
                     && trace.taint_reasons.iter().any(|reason| {
-                        reason == "dynamic:reflect_line:app/root_path.py::get_root_path"
+                        reason == "dynamic:reflect_symbol:app/root_path.py::get_root_path"
                     })
             }),
             "missing reflection fallback: {:?}",
@@ -3635,43 +3542,10 @@ def test_replaced_file(monkeypatch):
 }
 
 #[tokio::test]
-async fn guarded_cwd_abspath_caches_and_reruns_after_asset_change() {
+async fn cwd_abspath_reruns_after_asset_change_and_preserves_independent_hit() {
     let Some(python) = test_python() else {
         return;
     };
-    let capability = Command::new(&python)
-        .args([
-            "-c",
-            r#"import os, sys
-
-if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
-    print('skip')
-elif os.name in ('nt', 'posix'):
-    native = __import__(os.name)
-    guarded = (
-        os.path.__spec__.origin == 'frozen'
-        and os.path.normpath is getattr(native, '_path_normpath', None)
-        and (os.name != 'nt' or os.path._getfullpathname is native._getfullpathname)
-    )
-    print('guarded' if guarded else 'fallback')
-else:
-    print('fallback')
-"#,
-        ])
-        .output()
-        .expect("check CPython path implementation");
-    assert!(
-        capability.status.success(),
-        "{}",
-        String::from_utf8_lossy(&capability.stderr)
-    );
-    let supports_guard = match String::from_utf8_lossy(&capability.stdout).trim() {
-        "skip" => return,
-        "guarded" => true,
-        "fallback" => false,
-        other => panic!("unexpected path implementation: {other}"),
-    };
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     write_text(
@@ -3722,10 +3596,7 @@ def test_version():
         .await
         .expect("cold run");
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
-    if supports_guard {
-        assert!(cold.report.trace_cwd_abspath_verified);
-        assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
-    }
+    assert!(!cold.report.trace_cwd_abspath_verified);
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
@@ -3735,12 +3606,8 @@ def test_version():
         .iter()
         .find(|test| test.nodeid == "tests/test_version.py::test_version")
         .expect("version test outcome");
-    if supports_guard {
-        assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
-        assert_eq!(version.outcome, TestOutcome::Cached);
-    } else {
-        assert_eq!(version.outcome, TestOutcome::Passed);
-    }
+    assert_eq!(version.outcome, TestOutcome::Passed);
+    assert_eq!(warm.report.tests_cached, 1, "{:?}", warm.report.results);
 
     write_text(&repo.join("VERSION"), "second\n");
     let changed = execute_unified_run_with_env(&opts, Some(&env))
@@ -3756,17 +3623,14 @@ def test_version():
         outcomes["tests/test_version.py::test_version"],
         TestOutcome::Failed
     );
-    if supports_guard {
-        assert_eq!(
-            outcomes["tests/test_independent.py::test_independent"],
-            TestOutcome::Cached
-        );
-    }
+    assert_eq!(
+        outcomes["tests/test_independent.py::test_independent"],
+        TestOutcome::Cached
+    );
 
     #[cfg(windows)]
-    if supports_guard {
-        // Rebind a native dependency only while the exact assignment runs.
-        // The replacement returns the same path, so only the proof changes.
+    {
+        // Even with a temporary path implementation, retain the input file.
         write_text(&repo.join("VERSION"), "first\n");
         write_text(
             &repo.join("app/__init__.py"),
@@ -3791,12 +3655,10 @@ finally:
             .find(|trace| trace.nodeid == "tests/test_version.py::test_version")
             .expect("trace for the path-dependent test");
         assert!(
-            version_trace
-                .taint_reasons
-                .iter()
-                .any(|reason| reason == "dynamic:reflect_line:app/__init__.py::<module>"),
+            version_trace.read_assets.iter().any(|p| p == "VERSION"),
             "{version_trace:?}"
         );
+        assert!(!rebound.report.trace_cwd_abspath_verified);
         let rebound_warm = execute_unified_run_with_env(&opts, Some(&env))
             .await
             .expect("repeat with rebound Windows path function");
@@ -3813,19 +3675,10 @@ finally:
 }
 
 #[tokio::test]
-async fn verified_direct_params_require_pytest_function_scoped_values() {
+async fn direct_and_indirect_parameter_changes_invalidate_results() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert hasattr(sys, 'monitoring'); from _pytest.python import DirectParamFixtureDef"])
-        .output()
-        .expect("check pytest direct parameter support")
-        .status
-        .success()
-    {
-        return;
-    }
     let tmp = tempfile::tempdir().expect("temporary project");
     let repo = tmp.path().join("repo");
     write_text(&repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n");
@@ -3872,19 +3725,29 @@ def test_shared(shared):
         .await
         .expect("collect direct and indirect fixtures");
     assert_eq!(cold.report.passed, 4, "{:?}", cold.report.results);
-    assert!(cold.report.trace_symbols_verified);
     assert_eq!(cold.report.traces.len(), 4);
+    // No inference about private pytest fixture classes or per-item bytecode.
     for trace in &cold.report.traces {
-        if trace.nodeid.contains("::test_direct[") {
-            assert_eq!(
-                trace.verified_direct_params,
-                std::collections::BTreeSet::from(["bump".to_owned(), "current_version".to_owned()]),
-                "{trace:?}"
-            );
-        } else {
-            assert!(trace.verified_direct_params.is_empty(), "{trace:?}");
-        }
+        assert!(trace.verified_direct_params.is_empty(), "{trace:?}");
     }
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    // The cache counts one base nodeid for both direct parameter variants.
+    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+    assert_eq!(warm.report.passed, 0);
+    let path = opts.run.project_root.join("tests/test_params.py");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let changed = source
+        .replace("(2, 3)", "(2, 4)")
+        .replace("[3], indirect", "[33], indirect")
+        .replace("[4], scope", "[44], scope");
+    write_text(&path, &changed);
+    let edited = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(edited.report.failed, 3, "{:?}", edited.report.results);
+    assert_eq!(edited.report.exit_code, 1);
 }
 
 #[tokio::test]
@@ -4043,6 +3906,254 @@ async fn check_leaf_imports_after_edits(batched: bool) {
                 .any(|row| row.nodeid == OTHER && row.outcome == TestOutcome::Cached)
         );
     }
+}
+
+fn external_import_run(tmp: &Path) -> Option<(UnifiedRunOptions, BTreeMap<String, String>)> {
+    let python = test_python()?;
+    let mut env = clean_env();
+    env.insert(
+        "PYTHONPATH".into(),
+        tmp.join("packages").to_string_lossy().into_owned(),
+    );
+    env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into());
+    env.insert("PYTEST_PLUGINS".into(), ENV_REMOVE_SENTINEL.into());
+    env.insert("APP_PROBE_MODE".into(), "ready".into());
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: tmp.join("repo"),
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(tmp.join("cache")),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    Some((opts, env))
+}
+
+#[tokio::test]
+async fn cache_inputs_external_module_body_tracks_env_files_and_retained_handles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((opts, env)) = external_import_run(tmp.path()) else {
+        return;
+    };
+    let repo = &opts.run.project_root;
+    let packages = tmp.path().join("packages");
+    write_text(&repo.join("mode.txt"), "ready");
+    write_text(&repo.join("stream.txt"), "ready");
+    write_text(
+        &packages.join("remote_settings.py"),
+        r#"import os
+from pathlib import Path
+MODE = os.getenv("APP_PROBE_MODE")
+TEXT = Path("mode.txt").read_text()
+STREAM = open("stream.txt", encoding="utf-8")
+"#,
+    );
+    // The second unit gets the same module from sys.modules, without a second open.
+    for package in ["first", "second"] {
+        let dir = repo.join("tests").join(package);
+        write_text(&dir.join("__init__.py"), "");
+        write_text(
+            &dir.join("conftest.py"),
+            "import pytest\n@pytest.fixture(scope='package')\ndef expected():\n    return 'ready'\n",
+        );
+        write_text(
+            &dir.join("test_mode.py"),
+            r#"from remote_settings import MODE, TEXT, STREAM
+
+def test_mode(expected):
+    STREAM.seek(0)
+    assert MODE == TEXT == STREAM.read() == expected
+"#,
+        );
+    }
+    let cold = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    assert!(
+        cold.report
+            .worker_stats
+            .iter()
+            .any(|w| w.units_run == 2 && w.restarts == 0)
+    );
+    for trace in &cold.report.traces {
+        assert!(
+            trace.env_vars_read.iter().any(|k| k == "APP_PROBE_MODE"),
+            "{trace:?}"
+        );
+        for file in ["mode.txt", "stream.txt"] {
+            assert!(trace.read_assets.iter().any(|p| p == file), "{trace:?}");
+        }
+    }
+    let warm = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+    for input in ["APP_PROBE_MODE", "mode.txt", "stream.txt"] {
+        let mut changed = env.clone();
+        if input == "APP_PROBE_MODE" {
+            changed.insert(input.into(), "changed".into());
+        } else {
+            write_text(&repo.join(input), "changed");
+        }
+        let run = execute_unified_run_with_env(&opts, Some(&changed))
+            .await
+            .unwrap();
+        assert_eq!(run.report.failed, 2, "{input} {:?}", run.report.results);
+        if input != "APP_PROBE_MODE" {
+            write_text(&repo.join(input), "ready");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cache_inputs_deferred_external_handle_blocks_reuse_across_consumers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((opts, env)) = external_import_run(tmp.path()) else {
+        return;
+    };
+    let repo = &opts.run.project_root;
+    let external = tmp.path().join("external.txt");
+    write_text(&external, "ready");
+    write_text(&repo.join("mode.txt"), "ready");
+    write_text(
+        &tmp.path().join("packages/remote_stream.py"),
+        r#"import os
+MODE = os.environ["APP_PROBE_MODE"]
+with open("mode.txt") as handle:
+    TEXT = handle.read()
+STREAM = open("../external.txt", encoding="utf-8")
+"#,
+    );
+    write_text(
+        &repo.join("test_stream.py"),
+        r#"import pytest
+
+def test_stream():
+    settings = pytest.importorskip("remote_stream")
+    settings.STREAM.seek(0)
+    assert settings.MODE == settings.TEXT == settings.STREAM.read()
+
+def test_reuse():
+    test_stream()
+"#,
+    );
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.unwrap();
+    assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+    assert_eq!(cold.cache_seeded, 0, "{:?}", cold.report.traces);
+    for trace in &cold.report.traces {
+        assert!(
+            trace
+                .taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:external_file_read"),
+            "{trace:?}"
+        );
+        assert!(
+            trace.env_vars_read.iter().any(|k| k == "APP_PROBE_MODE"),
+            "{trace:?}"
+        );
+        assert!(
+            trace.read_assets.iter().any(|p| p == "mode.txt"),
+            "{trace:?}"
+        );
+    }
+
+    let standalone = tmp.path().join("trace.json");
+    // Match the worker's isolated temporary directory. The external file
+    // represents persistent user data, outside pytest's scratch tree.
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let path = std::env::join_paths([
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("python"),
+        tmp.path().join("packages"),
+    ])
+    .unwrap();
+    let output = Command::new(&opts.run.python_exe)
+        .current_dir(repo)
+        .envs(&env)
+        .env("PYTHONPATH", path)
+        .env("TMPDIR", &scratch)
+        .env("TEMP", &scratch)
+        .env("TMP", &scratch)
+        .env_remove("PYTEST_ADDOPTS")
+        .env_remove("PYTEST_PLUGINS")
+        .args([
+            "-m",
+            "pytest",
+            "--rootdir=.",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-trace-out",
+        ])
+        .arg(&standalone)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let index = DynamicTraceIndex::load_json(&standalone).unwrap();
+    assert_eq!(index.by_base_nodeid.len(), 2);
+    for trace in index.by_base_nodeid.values() {
+        assert!(trace.taint_reasons.contains("dynamic:external_file_read"));
+        assert!(trace.env_vars_read.contains("APP_PROBE_MODE"));
+        assert!(trace.read_assets.contains("mode.txt"));
+    }
+    write_text(&external, "changed");
+    let changed = run().await.unwrap();
+    assert_eq!(changed.report.failed, 2, "{:?}", changed.report.results);
+}
+
+#[tokio::test]
+async fn cache_inputs_git_metadata_blocks_reuse_but_ordinary_imports_stay_cacheable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((opts, env)) = external_import_run(tmp.path()) else {
+        return;
+    };
+    let repo = &opts.run.project_root;
+    let packages = tmp.path().join("packages");
+    write_text(&repo.join(".git/HEAD"), "ref: refs/heads/blue");
+    write_text(&repo.join("mode.txt"), "blue");
+    write_text(&packages.join("plain_module.py"), "COLOR = 'blue'\n");
+    write_text(
+        &repo.join("test_plain.py"),
+        "from plain_module import COLOR\ndef test_plain():\n    assert open('mode.txt').read() == COLOR\n",
+    );
+    write_text(
+        &repo.join("test_head.py"),
+        "from pathlib import Path\ndef test_head():\n    assert Path('.git/HEAD').read_text().endswith('blue')\n",
+    );
+    write_text(
+        &repo.join("test_head_import.py"),
+        "with open('.git/HEAD') as f:\n    HEAD = f.read()\ndef test_import():\n    assert HEAD.endswith('blue')\n",
+    );
+    let run = || execute_unified_run_with_env(&opts, Some(&env));
+    let cold = run().await.unwrap();
+    assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
+    assert_eq!(cold.cache_seeded, 1, "{:?}", cold.report.traces);
+    for trace in &cold.report.traces {
+        assert_eq!(
+            trace
+                .taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:external_file_read"),
+            trace.nodeid.starts_with("test_head"),
+            "{trace:?}"
+        );
+    }
+    write_text(&repo.join(".git/HEAD"), "ref: refs/heads/pink");
+    let changed = run().await.unwrap();
+    assert_eq!(changed.report.failed, 2, "{:?}", changed.report.results);
+    assert_eq!(
+        changed.report.tests_cached, 1,
+        "{:?}",
+        changed.report.results
+    );
 }
 
 #[tokio::test]
@@ -4359,8 +4470,8 @@ async fn environ_iter_copy_and_environb_block_stale_cas_while_mock_patch_dict_st
         .find(|r| r.nodeid == "tests/test_patch_dict.py::test_hermetic_patch_dict")
         .expect("patch_dict run 1 result");
     assert!(
-        patch_res1.fast_path,
-        "test_hermetic_patch_dict must exercise direct fast_path"
+        !patch_res1.fast_path,
+        "test_hermetic_patch_dict must use the full pytest protocol"
     );
     let patch_tr = out1
         .report
@@ -4378,7 +4489,7 @@ async fn environ_iter_copy_and_environb_block_stale_cas_while_mock_patch_dict_st
             .env_vars_read
             .iter()
             .any(|k| k.eq_ignore_ascii_case("PYRN_HERMETIC_KEY")),
-        "fast_path os.environ lookup must still record PYRN_HERMETIC_KEY: {:?}",
+        "pytest execution must still record PYRN_HERMETIC_KEY: {:?}",
         patch_tr.env_vars_read
     );
 
@@ -4757,22 +4868,9 @@ if __name__ == "fork_guard":
     _register_fork_hooks()
 "#;
 
-fn fork_audit_python() -> Option<String> {
-    let python = test_python()?;
-    Command::new(&python)
-        .args([
-            "-c",
-            "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)",
-        ])
-        .status()
-        .expect("check the fork callback interpreter")
-        .success()
-        .then_some(python)
-}
-
 #[tokio::test]
-async fn fork_audit_filter_preserves_independent_hits_and_reruns_fork_and_edited_reader() {
-    let Some(python) = fork_audit_python() else {
+async fn fork_audit_filter_blocks_reuse_and_reruns_fork_and_edited_reader() {
+    let Some(python) = test_python() else {
         return;
     };
     let tmp = tempfile::tempdir().expect("temporary project");
@@ -4820,10 +4918,8 @@ async fn fork_audit_filter_preserves_independent_hits_and_reruns_fork_and_edited
     let run = || execute_unified_run_with_env(&options, Some(&env));
     let cold = run().await.expect("cold run with a fork filter");
     assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
-    assert!(!cold.report.unverified_audit_callback);
-    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
     let warm = run().await.expect("warm run with a fork filter");
-    assert_eq!(warm.report.tests_cached, 2, "{:?}", warm.report.results);
+    assert_eq!(warm.report.passed, 3, "{:?}", warm.report.results);
     assert!(warm.report.traces.iter().any(|trace| {
         trace.nodeid == "tests/test_fork.py::test_fork"
             && trace
@@ -4845,23 +4941,38 @@ async fn fork_audit_filter_preserves_independent_hits_and_reruns_fork_and_edited
     );
     assert_eq!(
         outcomes["tests/test_independent.py::test_independent"],
-        TestOutcome::Cached
+        TestOutcome::Passed
     );
     assert_eq!(
         outcomes["tests/test_fork.py::test_fork"],
         TestOutcome::Passed
     );
+    // The process-wide callback can observe every unit, including the
+    // otherwise independent test and those that never emit a fork event.
+    for (phase, output) in [("cold", cold), ("warm", warm), ("edited", edited)] {
+        assert!(output.report.unverified_audit_callback, "{phase}");
+        assert_eq!(output.cache_seeded, 0, "{phase}");
+        assert_eq!(output.report.tests_cached, 0, "{phase}");
+        assert_eq!(output.report.traces.len(), 3, "{phase}");
+        for trace in &output.report.traces {
+            assert!(
+                trace
+                    .taint_reasons
+                    .iter()
+                    .any(|reason| reason == "dynamic:unverified_audit_callback"),
+                "{phase}: {trace:?}"
+            );
+        }
+    }
 }
 
 #[test]
 fn fork_audit_filter_rejects_unknown_or_transiently_modified_callbacks() {
-    let Some(python) = fork_audit_python() else {
+    let Some(python) = test_python() else {
         return;
     };
     let tmp = tempfile::tempdir().expect("temporary project");
-    let worker = tmp.path().join("worker.py");
     let fixture = tmp.path().join("filter.py");
-    write_text(&worker, pyrn_runner::EMBEDDED_WORKER_PY);
     write_text(&fixture, FORK_AUDIT_FIXTURE);
     for mode in ["wrong", "code", "defaults", "attributes", "late", "idle"] {
         let output = Command::new(&python)
@@ -4870,22 +4981,21 @@ fn fork_audit_filter_rejects_unknown_or_transiently_modified_callbacks() {
                 "-c",
                 r#"import runpy, sys
 from pathlib import Path
-worker = runpy.run_path(sys.argv[1])
-fixture = runpy.run_path(sys.argv[2])
-mode = sys.argv[3]
+import pyrn_worker
+trace = pyrn_worker._trace_support()
+fixture = runpy.run_path(sys.argv[1])
+mode = sys.argv[2]
 register = fixture["_add_audit_hook"]
 fn = fixture["_audit_fork_safety"]
 attrs = fn.__kwdefaults__
-flags = worker["_audit_hook"].__globals__
-tracer = worker["_WorkerTracer"](root=Path.cwd(), granularity="symbol", reflect_symbol_lines={})
+tracer = trace._WorkerTracer(root=Path(sys.argv[1]).parent, granularity="symbol")
 tracer.begin_boot_capture()
 def other(event, args):
     pass
 try:
+    assert not trace._UNVERIFIED_AUDIT_CALLBACK
     register(other if mode == "wrong" else fn)
-    if mode != "wrong":
-        assert not flags["_UNVERIFIED_AUDIT_CALLBACK"]
-        assert flags["_FORK_AUDIT_GUARD"] is not None
+    assert trace._UNVERIFIED_AUDIT_CALLBACK, mode
     if mode == "code":
         old = fn.__code__
         fn.__code__ = other.__code__
@@ -4903,15 +5013,17 @@ try:
         register(other)
     elif mode == "idle":
         sys.audit("_posixsubprocess.fork_exec")
-    assert flags["_UNVERIFIED_AUDIT_CALLBACK"], mode
+    tracer.end_boot_capture()
+    tracer.active = trace._ActiveTestCapture("test.py::test_item", "test.py", [], [], set(), 0)
+    result = tracer.end_test("passed")
+    assert "dynamic:unverified_audit_callback" in result["taint_reasons"], (mode, result)
 finally:
     tracer.uninstall()
 "#,
             ])
-            .arg(&worker)
             .arg(&fixture)
             .arg(mode)
-            .current_dir(tmp.path())
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("python"))
             .output()
             .expect("probe the fork callback guard");
         assert!(
@@ -5671,7 +5783,7 @@ async fn computed_getattr_os_system_and_spawn_emit_audit_taints_and_stay_uncache
         trace_of("::test_benign_computed_getattr_stays_uncached")
             .taint_reasons
             .iter()
-            .any(|r| r == "dynamic:reflect_line:pkg/dispatch.py::invoke"),
+            .any(|r| r == "dynamic:reflect_symbol:pkg/dispatch.py::invoke"),
         "executing computed getattr helper must emit dynamic:reflect_line taint, got {:?}",
         trace_of("::test_benign_computed_getattr_stays_uncached").taint_reasons
     );
@@ -5869,7 +5981,7 @@ async fn reflected_os_stat_on_parameter_receiver_never_serves_stale_cas_on_asset
 }
 
 #[tokio::test]
-async fn b2_targeted_reflect_lines_import_time_and_session_fixture_cas_soundness() {
+async fn reflective_calls_block_reuse_through_imports_and_session_fixtures() {
     let Some(python) = test_python() else {
         return;
     };
@@ -5970,30 +6082,30 @@ async fn b2_targeted_reflect_lines_import_time_and_session_fixture_cas_soundness
             .unwrap_or_else(|| panic!("missing result for {suffix}"))
     };
 
-    // Run 1: all 9 pass; ONLY the 2 untaken-line/safe-method tests are seeded into CAS.
+    // Whole-function tracking makes no assumptions about untaken branches.
     let out1 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
         .await
         .expect("run1");
     assert_eq!(out1.report.exit_code, 0, "{:?}", out1.report.results);
     assert_eq!(out1.report.passed, 9);
     assert_eq!(
-        out1.cache_seeded, 2,
-        "only untaken branch and safe class method should seed CAS, got {}",
+        out1.cache_seeded, 0,
+        "opaque reflective helpers should not seed CAS, got {}",
         out1.cache_seeded
     );
 
-    // Run 2 (unchanged VERSION): untaken branch & safe method HIT CAS; all 7 reflective tests re-run.
+    // All callers must execute with the conservative function-level policy.
     let out2 = execute_unified_run_with_env(&make_opts(), Some(&clean_env()))
         .await
         .expect("run2");
     assert_eq!(out2.report.exit_code, 0, "{:?}", out2.report.results);
     assert_eq!(
         outcome(&out2, "::test_branch_untaken_caches"),
-        TestOutcome::Cached
+        TestOutcome::Passed
     );
     assert_eq!(
         outcome(&out2, "::test_class_safe_method_caches"),
-        TestOutcome::Cached
+        TestOutcome::Passed
     );
     for uncached in [
         "::test_probe_computed_stat",
@@ -6034,11 +6146,11 @@ async fn b2_targeted_reflect_lines_import_time_and_session_fixture_cas_soundness
     }
     assert_eq!(
         outcome(&out3, "::test_branch_untaken_caches"),
-        TestOutcome::Cached
+        TestOutcome::Passed
     );
     assert_eq!(
         outcome(&out3, "::test_class_safe_method_caches"),
-        TestOutcome::Cached
+        TestOutcome::Passed
     );
 
     // Boot/import-time reflective call in a shared non-test module persists across worker units
@@ -6372,19 +6484,6 @@ async fn memoized_endpoint_context_invalidates_each_source_reader() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)",
-        ])
-        .output()
-        .expect("check the endpoint tracing interpreter")
-        .status
-        .success()
-    {
-        return;
-    }
-
     let temp = tempfile::tempdir().expect("temporary project");
     let repo = temp.path().join("repo");
     let site_packages = repo.join(".venv/site-packages");
@@ -6490,36 +6589,23 @@ def test_memo():
     assert_eq!(cold.report.worker_restarts, 0);
 
     let memo = "tests/test_02_memo.py::test_memo";
-    let mismatch = "dynamic:endpoint_context_memo_mismatch".to_owned();
-    assert!(
-        cold.report.traces.iter().any(|trace| {
-            trace.nodeid == memo
-                && trace
-                    .taint_reasons
-                    .iter()
-                    .any(|reason| reason == "dynamic:unverified_endpoint_context_memo")
-                && !trace.taint_reasons.contains(&mismatch)
-        }),
-        "{:?}",
-        cold.report.traces
-    );
-    let warm = run().await.expect("run the memo reader independently");
-    assert_eq!(
-        warm.report.tests_cached, 2,
-        "seeded {} passes; cold traces: {:?}; warm traces: {:?}",
-        cold.cache_seeded, cold.report.traces, warm.report.traces
-    );
-    assert!(warm.report.traces.iter().any(|trace| {
-        trace.nodeid == memo
-            && trace
-                .read_assets
-                .iter()
-                .any(|path| path == "endpoint_fixture.py")
-            && trace.taint_reasons.is_empty()
-    }));
+    for nodeid in ["tests/test_01_prime.py::test_prime", memo] {
+        assert!(
+            cold.report.traces.iter().any(|trace| {
+                trace.nodeid == nodeid
+                    && trace
+                        .read_assets
+                        .iter()
+                        .any(|asset| asset == "endpoint_fixture.py")
+            }),
+            "source byte input missing for {nodeid}: {:?}",
+            cold.report.traces
+        );
+    }
+    assert_eq!(cold.cache_seeded, 3);
     let steady = run()
         .await
-        .expect("reuse three independently observed passes");
+        .expect("reuse passes with the shared source dependency");
     assert_eq!(steady.report.tests_cached, 3, "{:?}", steady.report.results);
 
     write_text(
@@ -6528,9 +6614,9 @@ def test_memo():
     );
     let changed = run().await.expect("run after the endpoint line moved");
     assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
-    assert_eq!(changed.report.passed, 1, "{:?}", changed.report.results);
+    assert_eq!(changed.report.passed, 2, "{:?}", changed.report.results);
     assert_eq!(
-        changed.report.tests_cached, 1,
+        changed.report.tests_cached, 0,
         "{:?}",
         changed.report.results
     );
@@ -6549,13 +6635,13 @@ def test_memo():
     );
     assert!(changed.report.results.iter().any(|row| {
         row.nodeid == "tests/test_03_ordinary.py::test_ordinary"
-            && row.outcome == TestOutcome::Cached
+            && row.outcome == TestOutcome::Passed
     }));
 
     // Simulate stale entries for a reused id without relying on CPython's allocator.
     // The endpoint is now on line 2. Each complete entry conflicts in just one field.
     let target = "tests/test_04_mismatch.py";
-    let unverified = "dynamic:unverified_endpoint_context".to_owned();
+
     let mut options = options;
     options.run.targets = vec![target.to_owned()];
     write_text(
@@ -6583,14 +6669,20 @@ def test_malformed():
     assert read_memo(line=True, function="prior_endpoint")["line"] is True
 "#,
     );
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let result = execute_unified_run_with_env(&options, Some(&env))
             .await
             .expect("observe conflicting endpoint contexts");
         let report = &result.report;
-        assert_eq!(result.cache_seeded, 0);
-        assert_eq!(report.tests_cached, 0);
-        assert_eq!(report.passed, 3, "{:?}", report.results);
+        // User-controlled Python dictionaries are not a trace backend.
+        // The known mismatch must still fail, including on the second run.
+        assert_eq!(report.tests_cached, if attempt == 0 { 0 } else { 3 });
+        assert_eq!(
+            report.passed,
+            if attempt == 0 { 3 } else { 0 },
+            "{:?}",
+            report.results
+        );
         assert_eq!(report.failed, 1, "{:?}", report.results);
         assert!(report.results.iter().any(|row| {
             row.nodeid == format!("{target}::test_line")
@@ -6600,21 +6692,6 @@ def test_malformed():
                     .as_deref()
                     .is_some_and(|failure| failure.contains("assert 1 == 2"))
         }));
-        for case in ["file", "name", "line", "malformed"] {
-            let nodeid = format!("{target}::test_{case}");
-            let trace = report
-                .traces
-                .iter()
-                .find(|trace| trace.nodeid == nodeid)
-                .expect("memo reader trace");
-            let reasons = &trace.taint_reasons;
-            assert!(reasons.contains(&unverified), "{trace:?}");
-            assert_eq!(
-                reasons.contains(&mismatch),
-                case != "malformed",
-                "{trace:?}"
-            );
-        }
     }
 }
 
@@ -6623,18 +6700,6 @@ async fn memoized_metadata_lookups_invalidate_each_cached_consumer() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args([
-            "-c",
-            "import sys; assert sys.implementation.name == 'cpython' and sys.version_info >= (3, 12)",
-        ])
-        .output()
-        .expect("check the reviewed metadata interpreter")
-        .status
-        .success()
-    {
-        return;
-    }
 
     let temp = tempfile::tempdir().expect("temporary project");
     let repo = temp.path().join("repo");
@@ -6729,19 +6794,10 @@ def test_distribution_absent():
 }
 
 #[tokio::test]
-async fn metadata_inventory_separates_memoized_lookups_from_content_reads() {
+async fn metadata_lookups_keep_directory_inputs_across_memoized_calls() {
     let Some(python) = test_python() else {
         return;
     };
-    if !Command::new(&python)
-        .args(["-c", "import sys; assert sys.implementation.name == 'cpython' and sys.version_info[:3] == (3, 12, 15)"])
-        .output()
-        .expect("check reviewed metadata interpreter")
-        .status
-        .success()
-    {
-        return;
-    }
     verify_metadata_inventory(python, "metadata_root", None).await;
 }
 
@@ -6893,14 +6949,9 @@ def test_inventory():
             "{trace:?}"
         );
         assert!(trace.taint_reasons.is_empty(), "{trace:?}");
-        assert_eq!(
-            trace
-                .metadata_inventory_dirs
-                .iter()
-                .any(|dir| dir == directory),
-            custom.is_none() && consumer != mixed,
-            "{trace:?}"
-        );
+        // The opt-in observer records ordinary directory dependencies, not
+        // interpreter-specific claims that the contents were never consulted.
+        assert!(trace.metadata_inventory_dirs.is_empty(), "{trace:?}");
     }
     let seeded = run().await.expect("establish live directory snapshots");
     assert_eq!(seeded.report.exit_code, 0, "{:?}", seeded.report.results);
@@ -6914,11 +6965,7 @@ def test_inventory():
     for consumer in consumers {
         assert_eq!(
             outcome(&edited.report, consumer),
-            if custom.is_some() {
-                TestOutcome::Passed
-            } else {
-                TestOutcome::Cached
-            },
+            TestOutcome::Passed,
             "{:?}",
             edited.report.results
         );
@@ -7015,7 +7062,7 @@ def test_reflect():
         if t.nodeid.ends_with("::test_reflect") {
             assert_eq!(
                 t.taint_reasons,
-                [format!("dynamic:reflect_line:{}::resolve", t.file_path)]
+                [format!("dynamic:reflect_symbol:{}::resolve", t.file_path)]
             );
         } else {
             assert!(t.taint_reasons.is_empty(), "{t:?}");
@@ -7051,7 +7098,6 @@ def test_reflect():
     assert_eq!(changed.report.failed, 4, "{:?}", changed.report.results);
 }
 
-#[cfg(target_os = "linux")]
 fn runpy_project(temp: &Path, python: String) -> (UnifiedRunOptions, BTreeMap<String, String>) {
     let repo = temp.join("repo");
     write_text(
@@ -7083,7 +7129,7 @@ fn runpy_project(temp: &Path, python: String) -> (UnifiedRunOptions, BTreeMap<St
 }
 
 #[test]
-fn verify_method_edit_checks_inherited_taint_before_skipping() {
+fn verify_inherited_taint_is_present_in_final_test_trace() {
     let Some(python) = test_python() else {
         return;
     };
@@ -7093,22 +7139,18 @@ fn verify_method_edit_checks_inherited_taint_before_skipping() {
             "-c",
             r#"
 from pathlib import Path
-import pyrn_worker as pw
+import pyrn_worker
 
+pw = pyrn_worker._trace_support()
 tracer = pw._WorkerTracer(Path('.'), granularity='test', capture_symbols=True)
 tracer.tool_id = 5
 pw._AUDIT_HOOK_INSTALLED = True
-item = tracer._active_item = object()
+tracer._active_item = object()
 node = 'test_value.py::test_value'
 cap = tracer.active = pw._ActiveTestCapture(node, 'test_value.py', [], [], set(), 0)
-assert tracer.can_reuse_assertion(item)
-assert not tracer.can_reuse_assertion(object())
 cap.executed_symbols.add(node)
-assert not tracer.can_reuse_assertion(item)
-cap.executed_symbols.clear()
-reason = 'dynamic:reflect_line:provider.py:4'
+reason = 'dynamic:reflect_symbol:provider.py:4'
 tracer._import_captures.record('provider.py', 'taint_reasons', reason)
-assert not tracer.can_reuse_assertion(item)
 assert not cap.taint_reasons
 assert reason in tracer.end_test('passed')['taint_reasons']
 "#,
@@ -7123,12 +7165,20 @@ assert reason in tracer.end_test('passed')['taint_reasons']
     );
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn verify_method_edit_checks_live_assertion_inputs_after_setup() {
-    let Some(python) = stock_directory_python() else {
+    let Some(python) = test_python() else {
         return;
     };
+    if !Command::new(&python)
+        .args(["-c", "from inspect import markcoroutinefunction"])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let (options, env) = runpy_project(temp.path(), python);
     let repo = &options.run.project_root;
@@ -7146,8 +7196,8 @@ class Lookup:
         return value
 "#;
     write_text(&provider, original);
-    // The unused source reader forces raw keys, without reading the provider
-    // at runtime. Ordinary symbol caching cannot explain a hit after the edit.
+    // The unused source reader forces raw keys. On a miss, pytest must still
+    // call the test even if the assertion looks independent of the edit.
     write_text(
         &repo.join("tests/test_independent.py"),
         r#"import inspect
@@ -7274,13 +7324,13 @@ def test_finalize():
         ),
     );
     let edited = run().await.unwrap();
-    assert_eq!(edited.report.tests_cached, 2);
-    assert_eq!(edited.report.total_collected, 6);
+    assert_eq!(edited.report.tests_cached, 0);
+    assert_eq!(edited.report.total_collected, 8);
     assert_eq!(edited.report.tests_selected, 8);
-    assert_eq!(edited.report.traces.len(), 6);
+    assert_eq!(edited.report.traces.len(), 8);
     assert!(edited.report.traces.iter().all(|t| t.outcome != "cached"));
     for node in independent {
-        check(&edited.report, node, TestOutcome::Cached);
+        check(&edited.report, node, TestOutcome::Passed);
     }
     for node in [
         "test_reader.py::test_reader",
@@ -7415,7 +7465,7 @@ def test_changed():
             assert!(
                 trace
                     .taint_reasons
-                    .contains(&format!("dynamic:reflect_line:{}", trace.nodeid)),
+                    .contains(&format!("dynamic:reflect_symbol:{}", trace.nodeid)),
                 "{trace:?}"
             );
         }
@@ -7505,7 +7555,7 @@ def test_mixed():
         mixed
             .taint_reasons
             .iter()
-            .any(|r| r == "dynamic:reflect_line:tests/test_mixed.py::test_mixed"),
+            .any(|r| r == "dynamic:reflect_symbol:tests/test_mixed.py::test_mixed"),
         "{mixed:?}"
     );
     let warm = run().await.unwrap().report;
@@ -8090,11 +8140,23 @@ def test_2_second_only(fx2):
         "import os\nfrom helpers import get_reader\nfrom cond_cls import Helper\n\ndef test_cross_reflect():\n    fn = get_reader(os, 'stat')\n    assert fn('VERSION').st_size == 3\n\ndef test_cond_cls_unsafe():\n    assert Helper().unsafe(os, 'stat') == 3\n\ndef test_cond_cls_safe():\n    assert Helper().safe() == 1\n",
     );
 
-    let run_cas = |trace_out: Option<PathBuf>| {
+    // Importing the conditional class enters a reflective class body during
+    // collection. Run its checks separately so that process-wide import state
+    // cannot mask the independent SQLite and fixture cache controls.
+    let run_cas = |cross: bool| {
         let opts = UnifiedRunOptions {
             run: RunConfig {
                 project_root: repo.clone(),
                 python_exe: python.clone(),
+                targets: if cross {
+                    vec!["tests/test_cross.py".to_owned()]
+                } else {
+                    vec![
+                        "tests/test_shared_fx.py".to_owned(),
+                        "tests/test_uri_mem.py".to_owned(),
+                        "tests/test_uri.py".to_owned(),
+                    ]
+                },
                 workers: Some(1),
                 role: SlotRole::Verify,
                 tier: ConfidenceTier::StrictImpacted,
@@ -8105,7 +8167,6 @@ def test_2_second_only(fx2):
                 ..RunConfig::default()
             },
             cache: true,
-            trace_out,
             ..UnifiedRunOptions::default()
         };
         async move {
@@ -8123,10 +8184,26 @@ def test_2_second_only(fx2):
             .outcome
     };
 
-    let out1 = run_cas(None).await;
+    let cross1 = run_cas(true).await;
+    assert_eq!(cross1.report.exit_code, 0, "{:?}", cross1.report.results);
+    assert_eq!(cross1.cache_seeded, 0);
+    assert!(
+        cross1.report.traces.iter().any(|tr| {
+            tr.nodeid.ends_with("::test_cond_cls_safe")
+                && tr
+                    .taint_reasons
+                    .iter()
+                    .any(|reason| reason == "dynamic:reflect_symbol:cond_cls.py::Helper")
+        }),
+        "{:?}",
+        cross1.report.traces
+    );
+    let out1 = run_cas(false).await;
     assert_eq!(out1.report.exit_code, 0);
     assert!(out1.report.trace_symbols_verified);
-    assert!(out1.report.trace_reflect_lines_verified);
+    assert!(!out1.report.trace_reflect_lines_verified);
+    assert!(!out1.report.trace_getattr_ctx_verified);
+    assert!(!out1.report.trace_cwd_abspath_verified);
     for suffix in [
         "::test_multi_mode_ro",
         "::test_multi_mode_rwc",
@@ -8182,7 +8259,7 @@ def test_2_second_only(fx2):
     );
 
     // Run 2 (warm): pure/in-memory/tracked tests cache; file-backed sqlite & reflective ones re-run.
-    let out2 = run_cas(None).await;
+    let out2 = run_cas(false).await;
     assert_eq!(out2.report.exit_code, 0);
     assert_eq!(outcome(&out2, "::test_multi_mode_ro"), TestOutcome::Passed);
     assert_eq!(
@@ -8190,18 +8267,25 @@ def test_2_second_only(fx2):
         TestOutcome::Cached
     );
     assert_eq!(outcome(&out2, "::test_2_second_only"), TestOutcome::Cached);
-    assert_eq!(outcome(&out2, "::test_cond_cls_safe"), TestOutcome::Cached);
-    assert_eq!(outcome(&out2, "::test_cross_reflect"), TestOutcome::Passed);
+    let cross2 = run_cas(true).await;
     assert_eq!(
-        outcome(&out2, "::test_cond_cls_unsafe"),
+        outcome(&cross2, "::test_cond_cls_safe"),
+        TestOutcome::Passed
+    );
+    assert_eq!(
+        outcome(&cross2, "::test_cross_reflect"),
+        TestOutcome::Passed
+    );
+    assert_eq!(
+        outcome(&cross2, "::test_cond_cls_unsafe"),
         TestOutcome::Passed
     );
 
-    // Run 3: mutate uri.sqlite and VERSION -> every URI reader, fx2, cross_reflect, and unsafe FAIL;
-    // mode=ro&mode=memory and cond_cls_safe stay CACHED.
+    // Run 3 changes both inputs. File-backed readers fail. The in-memory
+    // database still hits the cache and the safe method executes successfully.
     init_db(&repo_db, "beta");
     write_text(&repo.join("VERSION"), "v222\n");
-    let out3 = run_cas(None).await;
+    let out3 = run_cas(false).await;
     for suffix in [
         "::test_multi_mode_ro",
         "::test_multi_mode_rwc",
@@ -8212,9 +8296,8 @@ def test_2_second_only(fx2):
         "::test_mixed_mode_key",
         "::test_ro_then_upper_mode_key",
         "::test_pct_upper_mode_key",
+        "::test_1_both",
         "::test_2_second_only",
-        "::test_cross_reflect",
-        "::test_cond_cls_unsafe",
     ] {
         assert_eq!(
             outcome(&out3, suffix),
@@ -8226,7 +8309,19 @@ def test_2_second_only(fx2):
         outcome(&out3, "::test_last_mode_memory_caches"),
         TestOutcome::Cached
     );
-    assert_eq!(outcome(&out3, "::test_cond_cls_safe"), TestOutcome::Cached);
+    let cross3 = run_cas(true).await;
+    assert_eq!(
+        outcome(&cross3, "::test_cond_cls_safe"),
+        TestOutcome::Passed
+    );
+    assert_eq!(
+        outcome(&cross3, "::test_cross_reflect"),
+        TestOutcome::Failed
+    );
+    assert_eq!(
+        outcome(&cross3, "::test_cond_cls_unsafe"),
+        TestOutcome::Failed
+    );
 
     // 4. Standalone pytest_pyrn_trace.py parity on SQLite URI bypasses & shared session fixtures.
     init_db(&repo_db, "alpha");
@@ -8373,7 +8468,7 @@ def test_2_second_only(fx2):
 
     // 7. Literal reflected metadata readers (`PRRT_kwDOV9gUg87AiyAK`): touching VERSION (mtime-only,
     //    identical bytes) must NOT serve stale passing CAS hits, while unexecuted helpers and pure
-    //    byte-content readers stay cached under `+symbols+reflect_lines`.
+    //    byte-content readers stay cached under call observation.
     let meta_repo = tmp.path().join("meta_repo");
     let meta_cache = tmp.path().join("meta_cas");
     fs::create_dir_all(meta_repo.join("tests")).expect("mkdir meta tests");
@@ -9327,10 +9422,9 @@ def test_2_second_only(fx2):
         "preloaded plugin trace must stay TaintedAlwaysRun"
     );
 
-    // 12. Direct `eval(...)` executing an unaudited metadata read (`os.stat('VERSION').st_mtime`)
-    //     must emit a targeted `dynamic:reflect_line` taint and re-run & fail when `VERSION`'s
-    //     mtime is bumped without changing its byte content (PRRT_kwDOV9gUg87Ap3K6), while an
-    //     unexecuted `if False: eval(...)` branch stays cached.
+    // 12. The AST marks each function containing eval. Entering either one
+    //     prevents reuse even if a branch did not execute. A separate test
+    //     remains cacheable when only the input's mtime changes.
     let ev_repo = tmp.path().join("eval_repo");
     let ev_cache = tmp.path().join("eval_cas");
     fs::create_dir_all(ev_repo.join("tests")).expect("mkdir eval tests");
@@ -9352,10 +9446,12 @@ def test_2_second_only(fx2):
         concat!(
             "def test_eval_mtime():\n",
             "    assert int(eval(\"__import__('os').stat('VERSION').st_mtime\")) == 1700000000\n",
-            "def test_unexecuted_eval_caches():\n",
+            "def test_unexecuted_eval_branch():\n",
             "    if False:\n",
             "        eval(\"__import__('os').stat('VERSION').st_mtime\")\n",
             "    assert True\n",
+            "def test_independent_control():\n",
+            "    assert 2 + 2 == 4\n",
         ),
     );
     let run_ev = || {
@@ -9383,10 +9479,20 @@ def test_2_second_only(fx2):
     };
     let e1 = run_ev().await;
     assert_eq!(e1.report.exit_code, 0, "{:?}", e1.report.results);
-    assert_eq!(
-        e1.cache_seeded, 1,
-        "only unexecuted eval branch may seed CAS"
-    );
+    assert_eq!(e1.cache_seeded, 1, "only the independent test may seed CAS");
+    for name in ["test_eval_mtime", "test_unexecuted_eval_branch"] {
+        let symbol = format!("tests/test_eval_stat.py::{name}");
+        assert!(
+            e1.report.traces.iter().any(|trace| {
+                trace.nodeid == symbol
+                    && trace
+                        .taint_reasons
+                        .contains(&format!("dynamic:reflect_symbol:{symbol}"))
+            }),
+            "missing function-level taint for {name}: {:?}",
+            e1.report.traces
+        );
+    }
     let bump_mtime_st = Command::new(&python)
         .args([
             "-c",
@@ -9404,7 +9510,11 @@ def test_2_second_only(fx2):
     );
     assert_eq!(outcome(&e2, "::test_eval_mtime"), TestOutcome::Failed);
     assert_eq!(
-        outcome(&e2, "::test_unexecuted_eval_caches"),
+        outcome(&e2, "::test_unexecuted_eval_branch"),
+        TestOutcome::Passed
+    );
+    assert_eq!(
+        outcome(&e2, "::test_independent_control"),
         TestOutcome::Cached
     );
 }
@@ -9512,11 +9622,11 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
             "    def __getattr__(self, name):\n",
             "        return self._inner.request\n",
             "\n",
-            "# --- Positive control (unexecuted ctx method must seed & hit CAS) ---\n",
-            "def test_unexecuted_ctx_caches():\n",
+            "# The class remains a dependency even when context is never called.\n",
+            "def test_unexecuted_ctx_reference():\n",
             "    assert APIView is not None\n",
             "\n",
-            "# --- Executed controls (unconditional PY_START fail-closed taint) ---\n",
+            "# Exercise the context methods with each supported receiver shape.\n",
             "def test_none_request_tainted():\n",
             "    v = ImmutableCtxView()\n",
             "    ctx = v.context()\n",
@@ -10080,6 +10190,10 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
         ),
     );
 
+    write_text(
+        &repo.join("tests/test_ctx_control.py"),
+        "def test_ctx_independent(): assert 1 + 1 == 2\n",
+    );
     let run_once = || {
         let opts = UnifiedRunOptions {
             run: RunConfig {
@@ -10114,12 +10228,14 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
 
     let r1 = run_once().await;
     assert_eq!(r1.report.exit_code, 0, "{:?}", r1.report.results);
-    assert!(r1.report.trace_reflect_lines_verified);
-    assert!(r1.report.trace_getattr_ctx_verified);
+    assert!(r1.report.trace_symbols_verified);
+    assert!(!r1.report.trace_reflect_lines_verified);
+    assert!(!r1.report.trace_getattr_ctx_verified);
+    assert!(!r1.report.trace_cwd_abspath_verified);
     assert_eq!(
         r1.cache_seeded,
         1,
-        "only the unexecuted control may seed CAS; traces={:?}",
+        "only the independent control may seed CAS, traces={:?}",
         r1.report
             .traces
             .iter()
@@ -10131,11 +10247,11 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
     assert_eq!(r2.report.exit_code, 0, "{:?}", r2.report.results);
     assert_eq!(r2.report.tests_cached, 1);
     assert_eq!(
-        outcome_of(&r2, "::test_unexecuted_ctx_caches"),
-        TestOutcome::Cached,
-        "::test_unexecuted_ctx_caches must hit CAS on run 2"
+        outcome_of(&r2, "::test_ctx_independent"),
+        TestOutcome::Cached
     );
     for bad_suffix in [
+        "::test_unexecuted_ctx_reference",
         "::test_none_request_tainted",
         "::test_immutable_tuple_frozenset_request_tainted",
         "::test_p1_returned_dict_mutated_request_tainted",
@@ -10257,8 +10373,8 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
         .expect("col r2");
     assert_eq!(col_r2.report.tests_cached, 0);
 
-    // Unix live test with `|` in the filename (`PRRT_kwDOV9gUg87BBKUk`).
-    #[cfg(unix)]
+    // Exercise the same class in a single module, including a pipe in
+    // the filename on platforms where it is a legal path component.
     {
         let tmp_pipe = tempfile::tempdir().expect("tempdir pipe");
         let repo_pipe = tmp_pipe.path().join("repo");
@@ -10266,12 +10382,16 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
         fs::create_dir_all(repo_pipe.join("tests")).expect("mkdir tests pipe");
         write_text(&repo_pipe.join(".pyrn.toml"), "testpaths = [\"tests\"]\n");
         write_text(
-            &repo_pipe.join("tests/test_|ctx.py"),
+            &repo_pipe.join(if cfg!(unix) {
+                "tests/test_|ctx.py"
+            } else {
+                "tests/test_ctx.py"
+            }),
             concat!(
                 "class PipeView:\n",
                 "    def context(self):\n",
                 "        return {'request': getattr(self, 'request', None)}\n",
-                "def test_pipe_unexecuted_caches():\n",
+                "def test_pipe_unexecuted_reference():\n",
                 "    assert PipeView is not None\n",
                 "def test_pipe_executed_tainted():\n",
                 "    assert PipeView().context()['request'] is None\n",
@@ -10297,15 +10417,16 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
             .await
             .expect("pipe r1");
         assert_eq!(pr1.report.exit_code, 0);
-        assert!(pr1.report.trace_getattr_ctx_verified);
-        assert_eq!(pr1.cache_seeded, 1);
+        assert!(!pr1.report.trace_getattr_ctx_verified);
+        assert!(!pr1.report.trace_reflect_lines_verified);
+        assert_eq!(pr1.cache_seeded, 0);
         let pr2 = execute_unified_run_with_env(&pipe_opts, Some(&clean_env()))
             .await
             .expect("pipe r2");
-        assert_eq!(pr2.report.tests_cached, 1);
+        assert_eq!(pr2.report.tests_cached, 0);
         assert_eq!(
-            outcome_of(&pr2, "::test_pipe_unexecuted_caches"),
-            TestOutcome::Cached
+            outcome_of(&pr2, "::test_pipe_unexecuted_reference"),
+            TestOutcome::Passed
         );
         assert_eq!(
             outcome_of(&pr2, "::test_pipe_executed_tainted"),
@@ -10313,45 +10434,60 @@ async fn getattr_request_ctx_pep669_verification_caches_benign_and_blocks_all_in
         );
     }
 
-    // Cross-platform worker parser test: `|`/`::` filenames parse via `rsplit("::", 1)`,
-    // and any malformed `\0gctx:` entry permanently drops `+getattr_ctx` (fail closed).
+    // Call observation keeps qualified symbol names intact, including unusual
+    // paths. Legacy offset tables must never authorize a more precise backend.
     let worker_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("python");
     let spec_check = Command::new(&python)
         .args([
             "-B",
             "-c",
-            concat!(
-                "import pathlib, sys\n",
-                "sys.path.insert(0, sys.argv[1])\n",
-                "import pyrn_worker as pw\n",
-                "m, g, cwd, _, _ = pw._expand_reflect_symbol_lines({\n",
-                "    '\\x00gctx:test_|ctx.py::V': [[3, 5]],\n",
-                "    '\\x00gctx:dir::sub/test_|ctx.py::W': [[7, 7]],\n",
-                "    '\\x00cwd:a.py::<module>': [[9, 9]],\n",
-                "})\n",
-                "assert g == {'test_|ctx.py::V': frozenset({3, 4, 5}), 'dir::sub/test_|ctx.py::W': frozenset({7})}, g\n",
-                "assert cwd == {'a.py::<module>': frozenset({9})}, cwd\n",
-                "for bad in (\n",
-                "    {'\\x00gctx:no_sep': [[1, 2]]},\n",
-                "    {'\\x00gctx:::V': [[1, 2]]},\n",
-                "    {'\\x00gctx:a.py::': [[1, 2]]},\n",
-                "    {'\\x00gctx:a.py::V|request': [[1, 2]]},\n",
-                "    {'\\x00gctx:a.py::V': []},\n",
-                "    {'\\x00gctx:a.py::V': 'bad'},\n",
-                "    {'\\x00gctx:a.py::V': [[0, 2]]},\n",
-                "    {'\\x00gctx:a.py::V': [[True, 2]]},\n",
-                "    {123: [[1, 2]]},\n",
-                "):\n",
-                "    _, bg, bc, _, _ = pw._expand_reflect_symbol_lines(bad)\n",
-                "    assert bg is None and bc is None, f'expected fail-closed for {bad!r}, got {bg!r}, {bc!r}'\n",
-                "tr = pw._WorkerTracer(pathlib.Path('.'), capture_symbols=True, reflect_symbol_lines={'\\x00gctx:a.py::V': [[2, 3]]})\n",
-                "tr.tool_id, tr.repo_tool_id = 5, 4\n",
-                "assert '+getattr_ctx' in tr._format_backend()\n",
-                "tr.update_reflect_symbol_lines({'\\x00gctx:a.py::V|legacy': [[2, 3]]})\n",
-                "assert '+getattr_ctx' not in tr.backend and '+reflect_lines' in tr.backend, tr.backend\n",
-                "tr.update_reflect_symbol_lines({'\\x00gctx:a.py::V': [[2, 3]]})\n",
-                "assert '+getattr_ctx' not in tr.backend, 'failure must stay sticky'\n",
-            ),
+            r#"import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import pyrn_worker
+pw = pyrn_worker._trace_support()
+
+class V:
+    def context(self):
+        return {"request": getattr(self, "request", None)}
+
+paths = ("test_|ctx.py", "dir::sub/test_|ctx.py")
+symbols = {f"{path}::V.context": [] for path in paths}
+legacy = {
+    "\x00gctx:test_|ctx.py::V": [[3, 5]],
+    "\x00gctx:dir::sub/test_|ctx.py::W": [[7, 7]],
+    "\x00cwd:a.py::<module>": [[9, 9]],
+}
+tr = pw._WorkerTracer(pathlib.Path.cwd(), granularity="test", capture_symbols=True,
+                      reflect_symbol_lines={**symbols, **legacy})
+try:
+    tr.install()
+    for plan in (
+        legacy,
+        {"\x00gctx:no_sep": [[1, 2]]},
+        {"\x00gctx:::V": [[1, 2]]},
+        {"\x00gctx:a.py::": [[1, 2]]},
+        {"\x00gctx:a.py::V|request": [[1, 2]]},
+        {"\x00gctx:a.py::V": []},
+        {"\x00gctx:a.py::V": "bad"},
+        {"\x00gctx:a.py::V": [[0, 2]]},
+        {"\x00gctx:a.py::V": [[True, 2]]},
+        {123: [[1, 2]]},
+        {"\x00gctx:a.py::V": [[2, 3]]},
+    ):
+        tr.resume("test", True, {**symbols, **plan})
+        assert "+symbols" in tr.backend, tr.backend
+        assert all(flag not in tr.backend for flag in ("+getattr_ctx", "+reflect_lines", "+cwd_abspath"))
+        assert tr._reflective == set(symbols), tr._reflective
+        for path in paths:
+            name = f"{path}::V.context"
+            cap = pw._ActiveTestCapture(name, path, [], [], set(), 0)
+            tr._record_repo_hit(cap, path, V.context.__code__)
+            assert cap.executed_symbols == {name}, cap.executed_symbols
+            assert cap.taint_reasons == {"dynamic:reflect_symbol:" + name}, cap.taint_reasons
+        tr.pause()
+finally:
+    tr.uninstall()
+"#,
             worker_dir.to_str().expect("utf8 path"),
         ])
         .output()
@@ -10418,7 +10554,8 @@ class ExtPropCallable:
         return 1
 "#,
     );
-    // Clean file: unshadowed `__file__` anchor and unexecuted reflective lines cache cleanly.
+    // The literal __file__ anchor is supported. Unsupported operations
+    // anywhere in a called test function keep that test out of the cache.
     write_text(
         &repo.join("tests/test_unexecuted_clean.py"),
         r#"import inspect, os, typing
@@ -10431,14 +10568,14 @@ def _f(x: "int"):
 def test_abspath_file_anchor_caches():
     assert bool(_SELF) and os.path.abspath(__file__) == _SELF
 
-def test_unexecuted_abspath_caches():
+def test_unexecuted_abspath_branch():
     part = "sub/" + "file.txt"
     if False:
         os.path.abspath("sub/file.txt")
         os.path.abspath(part)
     assert part.endswith("file.txt")
 
-def test_unexecuted_annotation_eval_caches():
+def test_unexecuted_annotation_eval_branch():
     if False:
         typing.get_type_hints(_f)
         inspect.get_annotations(_f, eval_str=True)
@@ -10497,13 +10634,14 @@ def test_escaped_function_type_tainted():
     assert fn() == 42
 "#,
     );
-    // File-granularity reflective-line taint stays conservative (sticky across sibling tests).
+    // A file-level symbol trace can include earlier calls. Only the
+    // function containing eval should lose reuse in this pair.
     write_text(
         &repo.join("tests/test_file_taint_sticky.py"),
         r#"def test_1_eval_tainted():
     assert eval("1 + 1") == 2
 
-def test_2_sibling_inherits_file_taint():
+def test_2_independent_sibling():
     assert 1 + 1 == 2
 "#,
     );
@@ -10548,17 +10686,24 @@ def test_2_sibling_inherits_file_taint():
     let r1 = run_repo().await;
     assert_eq!(r1.report.exit_code, 0, "{:?}", r1.report.results);
     assert!(r1.report.trace_symbols_verified);
-    assert!(r1.report.trace_reflect_lines_verified);
+    assert!(!r1.report.trace_reflect_lines_verified);
+    assert!(!r1.report.trace_getattr_ctx_verified);
+    assert!(!r1.report.trace_cwd_abspath_verified);
     assert!(!r1.report.dynamic_plugin_registered);
 
     set_mtime(1_700_000_123);
     let r2 = run_repo().await;
+    assert_eq!(
+        (r2.report.exit_code, r2.report.failed),
+        (1, 2),
+        "{:?}",
+        r2.report.results
+    );
     for cached in [
         "::test_abspath_file_anchor_caches",
-        "::test_unexecuted_abspath_caches",
-        "::test_unexecuted_annotation_eval_caches",
         "::test_clean_sibling_not_hypothesis",
         "::test_false_marker_caches",
+        "::test_2_independent_sibling",
     ] {
         assert_eq!(
             outcome(&r2, cached),
@@ -10567,13 +10712,14 @@ def test_2_sibling_inherits_file_taint():
         );
     }
     for rerun in [
+        "::test_unexecuted_abspath_branch",
+        "::test_unexecuted_annotation_eval_branch",
         "::test_abspath_bytes_tainted",
         "::test_hypothesis_never_cached",
         "::test_hypothesis_method_never_cached",
         "::test_ambiguous_marker_never_cached",
         "::test_escaped_function_type_tainted",
         "::test_1_eval_tainted",
-        "::test_2_sibling_inherits_file_taint",
     ] {
         assert_eq!(
             outcome(&r2, rerun),
@@ -10692,15 +10838,7 @@ fn trio_signature_python() -> Option<String> {
         Command::new(python)
             .args([
                 "-c",
-                r#"import hashlib, inspect, sys
-from importlib.metadata import version
-from pathlib import Path
-
-assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12)
-assert version("trio") == "0.32.0"
-source = Path(inspect.__file__).read_bytes().replace(b"\r\n", b"\n")
-assert hashlib.sha256(source).hexdigest() == "5c54ebf0bfdc25397750e5d0f63800751650ee50e65325ff3ea4069c9bfa5f75"
-"#,
+                "from trio._core._thread_cache import ThreadCache; assert callable(ThreadCache.start_thread_soon)",
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -10709,13 +10847,13 @@ assert hashlib.sha256(source).hexdigest() == "5c54ebf0bfdc25397750e5d0f638007516
     });
     assert!(
         !required || python.is_some(),
-        "Trio signature regressions require the reviewed CPython 3.12 and Trio 0.32.0"
+        "Trio signature regressions require Trio with ThreadCache.start_thread_soon"
     );
     python
 }
 
 #[tokio::test]
-async fn trio_signature_reuses_collection_and_invalidates_edited_dependency() {
+async fn trio_signature_observes_edited_dependency_and_keeps_independent_hits() {
     let Some(python) = trio_signature_python() else {
         return;
     };
@@ -10738,14 +10876,11 @@ async fn trio_signature_reuses_collection_and_invalidates_edited_dependency() {
     );
     write_text(
         &repo.join("tests/test_signature.py"),
-        r#"import gc
-import inspect
-import sys
+        r#"import inspect
 import threading
-import time
 from functools import partial
 
-from trio._core._thread_cache import ThreadCache, WorkerThread
+from trio._core._thread_cache import ThreadCache
 from app.endpoint import handle
 from app.partial_endpoint import handle as handle_bound
 
@@ -10756,25 +10891,12 @@ for event in finished:
     pool.start_thread_soon(released.wait, lambda result, event=event: event.set())
 released.set()
 assert all(event.wait(5) for event in finished)
-wait_code = WorkerThread._work.__code__
-deadline = time.monotonic() + 5
-while sum(frame.f_code is wait_code and frame.f_lasti == 58
-          for frame in sys._current_frames().values()) != 2:
-    assert time.monotonic() < deadline
-    time.sleep(0.005)
 
 def read_signature(target):
     return inspect.signature(target, eval_str=True)
 
-# Keep the dependency check independent of the automatic GC threshold.
-gc_was_enabled = gc.isenabled()
-gc.disable()
-try:
-    signature = read_signature(handle)
-    partial_signature = read_signature(partial(handle_bound, "bound"))
-finally:
-    if gc_was_enabled:
-        gc.enable()
+signature = read_signature(handle)
+partial_signature = read_signature(partial(handle_bound, "bound"))
 
 def test_resolved_annotation():
     assert signature.parameters["value"].annotation is int
@@ -10810,31 +10932,53 @@ def test_partial_annotation():
         .await
         .expect("cold run");
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
-    assert_eq!(cold.cache_seeded, 3, "{:?}", cold.report.traces);
     let dependents = [
         (
             "tests/test_signature.py::test_resolved_annotation",
-            "app/endpoint.py",
+            "app/endpoint.py::<module>",
         ),
         (
             "tests/test_signature.py::test_partial_annotation",
-            "app/partial_endpoint.py",
+            "app/partial_endpoint.py::<module>",
         ),
     ];
-    for (nodeid, source_path) in dependents {
-        assert!(
-            cold.report.traces.iter().any(|trace| {
-                trace.nodeid == nodeid && trace.read_assets.iter().any(|path| path == source_path)
-            }),
-            "missing signature source for {nodeid}: {:?}",
-            cold.report.traces
+    for (nodeid, source) in dependents {
+        let trace = cold
+            .report
+            .traces
+            .iter()
+            .find(|trace| trace.nodeid == nodeid)
+            .unwrap();
+        for symbol in [source, "app/annotation.py::<module>"] {
+            assert!(
+                trace.executed_symbols.iter().any(|s| s == symbol),
+                "{trace:?}"
+            );
+        }
+        assert_reflection_executed(
+            &cold.report,
+            nodeid,
+            "tests/test_signature.py::read_signature",
         );
     }
+    assert_eq!(cold.cache_seeded, 1, "{:?}", cold.report.traces);
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
-    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+    assert_eq!(warm.report.exit_code, 0, "{:?}", warm.report.results);
+    assert_eq!(warm.report.tests_cached, 1, "{:?}", warm.report.results);
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_independent.py::test_independent"
+            && row.outcome == TestOutcome::Cached
+    }));
 
+    for (nodeid, _) in dependents {
+        assert_reflection_executed(
+            &warm.report,
+            nodeid,
+            "tests/test_signature.py::read_signature",
+        );
+    }
     write_text(&annotation, "ExpectedType = str\n");
     let edited = execute_unified_run_with_env(&opts, Some(&env))
         .await
@@ -10855,31 +10999,44 @@ def test_partial_annotation():
 }
 
 #[test]
-fn trio_signature_wait_observation_does_not_survive_a_job_or_callback_change() {
+fn trio_signature_tracks_edited_partial_inputs_across_jobs_and_callback_registration() {
     let Some(python) = trio_signature_python() else {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
-    let worker = tmp.path().join("pyrn_worker.py");
-    write_text(&worker, pyrn_runner::EMBEDDED_WORKER_PY);
+    write_text(
+        &tmp.path().join("endpoint.py"),
+        r#"from __future__ import annotations
+import sys
+from pathlib import Path
+
+def current_type():
+    value = Path(__file__).with_name("annotation.txt").read_text()
+    sys.audit("example.annotation", value)
+    return {"int": int, "str": str}[value]
+
+def handle(bound, value: current_type()):
+    pass
+"#,
+    );
     let output = Command::new(python)
         .args([
+            "-B",
             "-c",
-            r#"import builtins
-import gc
-import hashlib
-import marshal
-import runpy
+            r#"import gc
+import inspect
 import signal
 import sys
 import threading
-import time
+from functools import partial
+from pathlib import Path
 
-from trio._core._thread_cache import ThreadCache, WorkerThread
+from trio._core._thread_cache import ThreadCache
+import pyrn_worker
 
-worker = runpy.run_path(sys.argv[1])
-checkpoint_partial = worker["_native_reentry_guard"]()
-assert checkpoint_partial is not None
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from endpoint import handle
 
 class CustomHandler:
     def __call__(self, *_):
@@ -10888,89 +11045,58 @@ class CustomHandler:
     def __eq__(self, _):
         raise AssertionError("signal handler should not be compared")
 
+trace = pyrn_worker._trace_support()
+tracer = trace._WorkerTracer(root=root, granularity="symbol")
+pool = ThreadCache()
+bound = partial(handle, 0)
+observations = []
 
-integer_type = builtins.int
-gc.disable()
-try:
-    no_reentry = checkpoint_partial()
-    assert no_reentry is not None and no_reentry()
-    gc.collect()
-    assert not no_reentry()
-    builtins.int = CustomHandler
-    assert checkpoint_partial() is not None
-finally:
-    builtins.int = integer_type
-    gc.enable()
+def observe(event, args):
+    if event == "example.annotation":
+        observations.append(args[0])
 
-previous_handler = signal.signal(signal.SIGINT, CustomHandler())
-try:
-    assert checkpoint_partial() is None
-    builtins.int = CustomHandler
-    assert checkpoint_partial() is None
-finally:
-    builtins.int = integer_type
-    signal.signal(signal.SIGINT, previous_handler)
-
-arm, checkpoint, disarm = worker["_signature_trio_guard"](hashlib.sha256, marshal.dumps)
-sys.addaudithook(worker["_audit_hook"])
-mon = sys.monitoring
-target = WorkerThread._work.__code__
-
-def discover(code, _offset):
-    if code is target:
-        arm(code, 4, lambda: True)
-    return mon.DISABLE
-
-def parked():
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        still_parked = checkpoint()
-        if still_parked is not None:
-            return still_parked
-        time.sleep(0.005)
-    raise AssertionError("Trio did not reach an observed lock wait")
-
-mon.use_tool_id(4, "pyrn-worker-tia-repo")
-mon.use_tool_id(5, "signature-discovery")
-mon.register_callback(5, mon.events.PY_START, discover)
-mon.set_events(5, mon.events.PY_START)
-cache = ThreadCache()
-done = threading.Event()
-
-def finish_job():
-    done.clear()
-    cache.start_thread_soon(lambda: 5, lambda outcome: done.set())
+def job(value, expected, callback):
+    (root / "annotation.txt").write_text(value)
+    done = threading.Event()
+    results = []
+    def finish(result):
+        results.append(result)
+        done.set()
+    tracer.active = trace._ActiveTestCapture("test.py::test_item", "test.py", [], [], set(), 0)
+    pool.start_thread_soon(lambda: inspect.signature(bound, eval_str=True), finish)
     assert done.wait(5)
+    signature = results[0].unwrap()
+    assert signature.parameters["value"].annotation is expected
+    record = tracer.end_test("passed")
+    assert "annotation.txt" in record["read_assets"], record
+    assert ("dynamic:unverified_audit_callback" in record.get("taint_reasons", [])) == callback, record
 
+previous = signal.signal(signal.SIGINT, CustomHandler())
+release = threading.Event()
+other = threading.Thread(target=release.wait)
 try:
-    finish_job()
-    first = parked()
-    assert first()
-    finish_job()
-    second = parked()
-    assert second() and not first()
-    unobserved = threading.Event()
-    thread = threading.Thread(target=unobserved.wait)
-    thread.start()
-    try:
-        assert checkpoint() is None and not second()
-    finally:
-        unobserved.set()
-        thread.join(5)
-        assert not thread.is_alive()
-    mon.register_callback(4, mon.events.C_RETURN, None)
-    assert checkpoint() is None and not second()
+    tracer.install()
+    job("int", int, False)
+    gc.collect()
+    job("str", str, False)
+    other.start()
+    sys.addaudithook(observe)
+    job("int", int, True)
+    release.set()
+    other.join(5)
+    assert not other.is_alive()
+    job("str", str, True)
+    assert observations == ["int", "str"], observations
 finally:
-    disarm()
-    mon.set_events(5, 0)
-    mon.register_callback(5, mon.events.PY_START, None)
-    mon.free_tool_id(5)
-    mon.free_tool_id(4)
+    release.set()
+    tracer.uninstall()
+    signal.signal(signal.SIGINT, previous)
 "#,
         ])
-        .arg(worker)
+        .arg(tmp.path())
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("python"))
         .output()
-        .expect("probe real Trio lock acquisitions");
+        .expect("probe partial signature reads in real Trio jobs");
     assert!(
         output.status.success(),
         "{}",
@@ -10988,43 +11114,30 @@ async fn parked_pytest_timeout_preserves_signature_dependency_invalidation() {
     resolved_signature_round_trip(true).await;
 }
 
-fn reviewed_signature_python(require_timer: bool) -> Option<String> {
-    let Some(python) = test_python() else {
-        assert!(
-            !require_timer,
-            "pytest-timeout regression requires Python and pytest"
-        );
-        return None;
-    };
-    let capability = Command::new(&python)
-        .args([
-            "-c",
-            r#"import hashlib, inspect, pathlib, sys
-if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
-    print('unsupported')
-else:
-    source = pathlib.Path(inspect.__file__).read_bytes().replace(b'\r\n', b'\n')
-    print(hashlib.sha256(source).hexdigest())
-"#,
-        ])
-        .output()
-        .expect("probe CPython inspect implementation");
-    assert!(capability.status.success());
-    if String::from_utf8_lossy(&capability.stdout).trim()
-        != "5c54ebf0bfdc25397750e5d0f63800751650ee50e65325ff3ea4069c9bfa5f75"
-    {
-        assert!(
-            !require_timer,
-            "expected the reviewed CPython 3.12 inspect implementation"
-        );
-        return None;
-    }
-    Some(python)
+fn assert_reflection_executed(
+    report: &pyrn_runner::protocol::RunReport,
+    nodeid: &str,
+    symbol: &str,
+) {
+    let reason = format!("dynamic:reflect_symbol:{symbol}");
+    assert!(
+        report
+            .results
+            .iter()
+            .any(|row| row.nodeid == nodeid && row.outcome == TestOutcome::Passed),
+        "expected execution of {nodeid}: {:?}",
+        report.results
+    );
+    let trace = report.traces.iter().find(|t| t.nodeid == nodeid).unwrap();
+    assert!(
+        trace.executed_symbols.iter().any(|s| s == symbol) && trace.taint_reasons.contains(&reason),
+        "missing {reason}: {trace:?}"
+    );
 }
 
 #[tokio::test]
 async fn positional_partial_signature_invalidates_an_edited_annotation() {
-    let Some(python) = reviewed_signature_python(false) else {
+    let Some(python) = test_python() else {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -11036,6 +11149,12 @@ async fn positional_partial_signature_invalidates_an_edited_annotation() {
     write_text(
         &repo.join("signature_reader.py"),
         "import inspect\n\ndef read_signature(target):\n    return inspect.signature(target, eval_str=True)\n",
+    );
+    // Keep controls on both sides of the shared import. A later test on
+    // this worker inherits its opaque collection-time observations.
+    write_text(
+        &repo.join("tests/control/test_control.py"),
+        "def test_control():\n    assert True\n",
     );
     let dependency = repo.join("annotation_dependency.py");
     write_text(&dependency, "annotation_type = int\ndefault_value = 7\n");
@@ -11227,7 +11346,7 @@ def test_injected_destructor(monkeypatch):
     let run = || execute_unified_run_with_env(&opts, Some(&env));
     let cold = run().await.expect("collect signature dependencies");
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
-    assert_eq!(cold.report.passed, 17, "{:?}", cold.report.results);
+    assert_eq!(cold.report.passed, 18, "{:?}", cold.report.results);
     let expect_outcome = |out: &pyrn_runner::UnifiedRunOutcome, nodeid: &str, outcome| {
         assert!(
             out.report
@@ -11240,12 +11359,38 @@ def test_injected_destructor(monkeypatch):
     };
     let partial = "tests/unit_0/test_partial.py::test_partial";
     let resolved = "tests/unit_1/test_resolved.py::test_resolved";
-    let independent = "tests/unit_9/test_independent.py::test_independent";
+    let independent = "tests/control/test_control.py::test_control";
+    let downstream = "tests/unit_9/test_independent.py::test_independent";
     let warm = run().await.expect("warm signature results");
-    for test in [partial, resolved, independent] {
-        expect_outcome(&warm, test, TestOutcome::Cached);
+    for test in [partial, resolved] {
+        for report in [&cold.report, &warm.report] {
+            assert_reflection_executed(report, test, "signature_reader.py::read_signature");
+        }
     }
-    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+    expect_outcome(&warm, independent, TestOutcome::Cached);
+    assert_eq!(warm.report.tests_cached, 1, "{:?}", warm.report.results);
+    assert_reflection_executed(
+        &cold.report,
+        downstream,
+        "signature_reader.py::read_signature",
+    );
+    // Verified collection history lets the scheduler run this control
+    // before the producer on the next pass. Only then can it seed a hit.
+    expect_outcome(&warm, downstream, TestOutcome::Passed);
+    if cold.report.trace_symbols_verified {
+        assert_eq!(warm.cache_seeded, 1, "{:?}", warm.report.traces);
+        let repeat = run().await.expect("reuse the isolated downstream result");
+        expect_outcome(&repeat, downstream, TestOutcome::Cached);
+        expect_outcome(&repeat, independent, TestOutcome::Cached);
+        assert_eq!(repeat.report.tests_cached, 2, "{:?}", repeat.report.results);
+    } else {
+        assert_eq!(warm.cache_seeded, 0, "{:?}", warm.report.traces);
+        assert_reflection_executed(
+            &warm.report,
+            downstream,
+            "signature_reader.py::read_signature",
+        );
+    }
     for test in [
         "test_unsupported[subclass]",
         "test_unsupported[mutable-argument]",
@@ -11264,15 +11409,10 @@ def test_injected_destructor(monkeypatch):
     ] {
         let nodeid = format!("tests/unit_2/test_unsupported.py::{test}");
         let symbol = test.split('[').next().expect("test symbol");
-        let line_taint = format!("dynamic:reflect_line:tests/unit_2/test_unsupported.py::{symbol}");
-        expect_outcome(&warm, nodeid.as_str(), TestOutcome::Passed);
-        assert!(
-            warm.report.traces.iter().any(|trace| {
-                trace.nodeid == nodeid && trace.taint_reasons.contains(&line_taint)
-            }),
-            "expected a signature fallback for {nodeid}: {:?}",
-            warm.report.traces
-        );
+        let symbol = format!("tests/unit_2/test_unsupported.py::{symbol}");
+        for report in [&cold.report, &warm.report] {
+            assert_reflection_executed(report, &nodeid, &symbol);
+        }
     }
     write_text(&dependency, "annotation_type = str\ndefault_value = 9\n");
     let edited = run().await.expect("run after imported annotation edit");
@@ -11287,7 +11427,7 @@ def test_injected_destructor(monkeypatch):
 
 #[tokio::test]
 async fn bound_method_signature_invalidates_an_edited_annotation() {
-    let Some(python) = reviewed_signature_python(false) else {
+    let Some(python) = test_python() else {
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -11443,8 +11583,8 @@ def test_nonfunction():
     let run = || execute_unified_run_with_env(&opts, Some(&env));
     let cold = run().await.expect("collect bound signatures");
     assert_eq!(cold.report.passed, 9, "{:?}", cold.report.results);
-    let warm = run().await.expect("reuse resolved bound signatures");
-    assert_eq!(warm.report.tests_cached, 4, "{:?}", warm.report.results);
+    let warm = run().await.expect("repeat resolved bound signatures");
+    assert_eq!(warm.report.tests_cached, 1, "{:?}", warm.report.results);
     let outcomes = |report: &pyrn_runner::protocol::RunReport| {
         report
             .results
@@ -11460,17 +11600,11 @@ def test_nonfunction():
         "tests/test_routes.py::test_partial_method",
     ];
     for reader in readers {
-        assert!(
-            cold.report.traces.iter().any(|trace| {
-                trace.nodeid == reader && trace.read_assets.iter().any(|path| path == "routes.py")
-            }),
-            "missing signature source for {reader}: {:?}",
-            cold.report.traces
-        );
+        for report in [&cold.report, &warm.report] {
+            assert_reflection_executed(report, reader, "routes.py::describe");
+        }
     }
-    for reader in readers.into_iter().chain([independent]) {
-        assert_eq!(cached[reader], TestOutcome::Cached, "{reader}");
-    }
+    assert_eq!(cached[independent], TestOutcome::Cached);
     for name in [
         "test_invalid_method",
         "test_dropped_receiver",
@@ -11479,17 +11613,8 @@ def test_nonfunction():
         "test_nonfunction",
     ] {
         let nodeid = format!("tests/test_fallback.py::{name}");
-        let reason = format!("dynamic:reflect_line:{nodeid}");
-        assert_eq!(cached[&nodeid], TestOutcome::Passed, "{nodeid}");
         for report in [&cold.report, &warm.report] {
-            assert!(
-                report
-                    .traces
-                    .iter()
-                    .any(|t| t.nodeid == nodeid && t.taint_reasons.contains(&reason)),
-                "missing {reason}: {:?}",
-                report.traces
-            );
+            assert_reflection_executed(report, &nodeid, &nodeid);
         }
     }
     write_text(&dependency, "VALUE_TYPE = bytes\n");
@@ -11503,19 +11628,9 @@ def test_nonfunction():
 
 #[tokio::test]
 async fn reflective_cache_guards_fall_back_with_gc_callbacks() {
-    let Some(python) = reviewed_signature_python(false) else {
+    let Some(python) = test_python() else {
         return;
     };
-    let typing_support = Command::new(&python)
-        .args([
-            "-c",
-            "import typing; code = typing._eval_type.__code__; raise SystemExit(code.co_argcount != 4 or code.co_kwonlyargcount != 1)",
-        ])
-        .status()
-        .expect("check the reviewed typing evaluator shape");
-    if !typing_support.success() {
-        return;
-    }
     let temp = tempfile::tempdir().expect("temporary project");
     let repo = temp.path().join("repo");
     let dependency = repo.join("dependency.py");
@@ -11530,7 +11645,6 @@ async fn reflective_cache_guards_fall_back_with_gc_callbacks() {
         r#"import inspect
 import typing
 
-from dependency import VALUE_TYPE
 from endpoint import endpoint
 
 
@@ -11540,8 +11654,7 @@ def test_signature():
 
 
 def test_typing():
-    result = typing._eval_type(VALUE_TYPE, {}, {})
-    assert result is int
+    assert typing.get_type_hints(endpoint)["value"] is int
 "#,
     );
     write_text(
@@ -11551,9 +11664,6 @@ import inspect
 import typing
 
 import pytest
-
-
-VALUE_TYPE = int
 
 
 def endpoint(value: int):
@@ -11588,8 +11698,7 @@ def test_signature_with_callback(registered_callback):
 
 
 def test_typing_with_callback(registered_callback):
-    result = typing._eval_type(VALUE_TYPE, {}, {})
-    assert result is int
+    assert typing.get_type_hints(endpoint)["value"] is int
 "#,
     );
     write_text(
@@ -11616,20 +11725,14 @@ def test_typing_with_callback(registered_callback):
     let run = || execute_unified_run_with_env(&opts, Some(&env));
     let cold = run().await.expect("cold reflection run");
     assert_eq!(cold.report.passed, 7, "{:?}", cold.report.results);
-    assert!(cold.report.trace_symbols_verified);
+    assert_eq!(cold.cache_seeded, 1, "{:?}", cold.report.traces);
     let warm = run().await.expect("warm reflection run");
     for name in ["test_signature_with_callback", "test_typing_with_callback"] {
-        let reason = format!("dynamic:reflect_line:test_with_callbacks.py::{name}");
+        let symbol = format!("test_with_callbacks.py::{name}");
         for mode in ["registered", "rebound"] {
-            let nodeid = format!("test_with_callbacks.py::{name}[{mode}]");
+            let nodeid = format!("{symbol}[{mode}]");
             for report in [&cold.report, &warm.report] {
-                assert!(
-                    report.traces.iter().any(|trace| {
-                        trace.nodeid == nodeid && trace.taint_reasons.contains(&reason)
-                    }),
-                    "missing {reason} for {nodeid}: {:?}",
-                    report.traces
-                );
+                assert_reflection_executed(report, &nodeid, &symbol);
             }
         }
     }
@@ -11641,15 +11744,20 @@ def test_typing_with_callback(registered_callback):
             .collect::<BTreeMap<_, _>>()
     };
     let warm_outcomes = outcomes(&warm.report);
-    assert_eq!(warm.report.passed, 4, "{:?}", warm.report.results);
-    assert_eq!(warm.report.tests_cached, 3, "{:?}", warm.report.results);
+    assert_eq!(warm.report.passed, 6, "{:?}", warm.report.results);
+    assert_eq!(warm.report.tests_cached, 1, "{:?}", warm.report.results);
     for nodeid in [
         "test_ordinary.py::test_signature",
         "test_ordinary.py::test_typing",
-        "test_independent.py::test_independent",
     ] {
-        assert_eq!(warm_outcomes[nodeid], TestOutcome::Cached, "{nodeid}");
+        for report in [&cold.report, &warm.report] {
+            assert_reflection_executed(report, nodeid, nodeid);
+        }
     }
+    assert_eq!(
+        warm_outcomes["test_independent.py::test_independent"],
+        TestOutcome::Cached
+    );
     write_text(&dependency, "VALUE_TYPE = bytes\n");
     let edited = run().await.expect("run after the annotation edit");
     let edited_outcomes = outcomes(&edited.report);
@@ -11670,30 +11778,23 @@ def test_typing_with_callback(registered_callback):
 async fn resolved_signature_round_trip(with_timeout: bool) {
     let require_timer =
         with_timeout && std::env::var_os("PYRN_REQUIRE_PYTEST_TIMEOUT_TESTS").is_some();
-    let Some(python) = reviewed_signature_python(require_timer) else {
+    let Some(python) = test_python() else {
+        assert!(
+            !require_timer,
+            "pytest-timeout regression requires Python and pytest"
+        );
         return;
     };
     if with_timeout {
-        let timer_support = Command::new(&python)
-            .args([
-                "-c",
-                r#"import hashlib, pathlib, threading
-from importlib.metadata import version
-source = pathlib.Path(threading.__file__).read_bytes().replace(b'\r\n', b'\n')
-raise SystemExit(not (
-    version('pytest-timeout') == '2.4.0'
-    and hashlib.sha256(source).hexdigest() == '846f450ae794e4aab823a163f8c71d27751148af33e91dd3de886686a4e8ebfb'
-))
-"#,
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("probe pytest-timeout timer");
-        if !timer_support.success() {
+        let available = Command::new(&python)
+            .args(["-c", "import pytest_timeout"])
+            .output()
+            .expect("probe pytest-timeout plugin");
+        if !available.status.success() {
             assert!(
                 !require_timer,
-                "expected pytest-timeout 2.4.0 and stock thread waits"
+                "pytest-timeout is required: {}",
+                String::from_utf8_lossy(&available.stderr)
             );
             return;
         }
@@ -11886,7 +11987,7 @@ def test_custom_timer():
         .await
         .expect("cold run");
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
-    assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
+    assert_eq!(cold.cache_seeded, 1, "{:?}", cold.report.traces);
     let warm = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .expect("warm run");
@@ -11897,59 +11998,26 @@ def test_custom_timer():
         .map(|test| (test.nodeid.as_str(), test.outcome))
         .collect();
     assert_eq!(
-        outcomes["tests/test_annotation.py::test_resolved"],
+        outcomes["tests/test_independent.py::test_independent"],
         TestOutcome::Cached
     );
+    assert_eq!(warm.report.tests_cached, 1, "{:?}", warm.report.results);
     for nodeid in [
+        "tests/test_annotation.py::test_resolved",
         "tests/test_string.py::test_requires_evaluation",
         "tests/test_function_dict.py::test_namespace[custom]",
         "tests/test_function_dict.py::test_namespace[hook]",
         "tests/test_function_dict.py::test_namespace[both]",
-    ] {
-        assert_eq!(outcomes[nodeid], TestOutcome::Passed);
+        "tests/test_custom_lookup.py::test_custom_lookup[descriptor_target]",
+        "tests/test_custom_lookup.py::test_custom_lookup[attribute_target]",
+    ]
+    .into_iter()
+    .chain(with_timeout.then_some("tests/test_custom_timer.py::test_custom_timer"))
+    {
         let symbol = nodeid.split('[').next().unwrap();
-        let reason = format!("dynamic:reflect_line:{symbol}");
         for report in [&cold.report, &warm.report] {
-            assert!(
-                report
-                    .traces
-                    .iter()
-                    .any(|t| t.nodeid == nodeid && t.taint_reasons.contains(&reason)),
-                "missing signature fallback for {nodeid}: {:?}",
-                report.traces
-            );
+            assert_reflection_executed(report, nodeid, symbol);
         }
-    }
-    let custom_lookups: Vec<_> = warm
-        .report
-        .traces
-        .iter()
-        .filter(|trace| trace.file_path == "tests/test_custom_lookup.py")
-        .collect();
-    assert_eq!(custom_lookups.len(), 2, "{:?}", warm.report.results);
-    for trace in custom_lookups {
-        assert_eq!(outcomes[trace.nodeid.as_str()], TestOutcome::Passed);
-        assert!(
-            trace
-                .taint_reasons
-                .iter()
-                .any(|reason| reason.starts_with("dynamic:reflect_line:")),
-            "{:?}",
-            trace.taint_reasons
-        );
-    }
-    if with_timeout {
-        assert_eq!(
-            outcomes["tests/test_custom_timer.py::test_custom_timer"],
-            TestOutcome::Passed
-        );
-        assert!(warm.report.traces.iter().any(|trace| {
-            trace.nodeid == "tests/test_custom_timer.py::test_custom_timer"
-                && trace
-                    .taint_reasons
-                    .iter()
-                    .any(|reason| reason.starts_with("dynamic:reflect_line:"))
-        }));
     }
 
     write_text(

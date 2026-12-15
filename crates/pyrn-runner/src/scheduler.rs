@@ -1120,11 +1120,22 @@ impl AffinityWorkQueue {
             .map(|u| u.paths.len())
             .max()
             .unwrap_or(0);
+        let scheduled_units = hermetic_units.len() + sqlite_units.len() + serial_units.len();
+        // Apply the tiny-suite limit only after sharding. A single heavy file
+        // can still supply a full pool, while two ordinary files shouldn't pay
+        // for a second cold interpreter just because they contain an I/O call.
+        let auto_workers = is_auto.then_some(
+            if files.len() <= 2 && scheduled_units <= 2 && serial_units.is_empty() {
+                1
+            } else {
+                planning_workers
+            },
+        );
         let schedule_diagnostics = ScheduleDiagnostics {
             worker_budget: workers.max(1),
-            auto_recommended_workers: is_auto.then_some(planning_workers),
+            auto_recommended_workers: auto_workers,
             files_scheduled: files.len(),
-            scheduled_units: hermetic_units.len() + sqlite_units.len() + serial_units.len(),
+            scheduled_units,
             package_grouped_files,
             package_fixture_roots,
             package_grouping_causes: Vec::new(),
@@ -1164,8 +1175,8 @@ impl AffinityWorkQueue {
         let total_hermetic = hermetic_units.len();
         let total_sqlite = sqlite_units.len();
 
-        if is_auto {
-            crate::discovery::record_project_auto_plan_for_files(files, planning_workers);
+        if let Some(count) = auto_workers {
+            crate::discovery::record_project_auto_plan_for_files(files, count);
         }
 
         let has_non_isolated_conftests = file_conftest_scopes

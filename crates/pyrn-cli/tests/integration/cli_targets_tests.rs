@@ -584,6 +584,99 @@ fn cli_cov_branch_reports_fail_under_and_cache_guard_exit_codes() {
 }
 
 #[test]
+fn implicit_run_keeps_root_help_and_displays_run_help_after_a_target() {
+    for (args, expected) in [
+        (vec!["--plain", "--help"], "pyrn [run]"),
+        (
+            vec!["--plain", "help", "cache", "stats"],
+            "pyrn cache status",
+        ),
+        (vec!["--plain", "tests/sample.py", "--help"], "--durations"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pyrn"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains(expected), "{help}");
+    }
+}
+
+#[test]
+fn implicit_run_forwards_verbosity_targets_keywords_and_durations() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pyrn"))
+            .current_dir(repo.path())
+            .env("PYRN_PYTHON", &python)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("PYTEST_PLUGINS")
+            .env("TERMINAL_WIDTH", "140")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::write(
+        repo.path().join("test_default.py"),
+        r#"from pathlib import Path
+import pytest
+
+@pytest.mark.parametrize("value", range(7))
+def test_duration(value):
+    Path(f"executed-{value}").touch()
+"#,
+    )
+    .unwrap();
+    invoke(&[]);
+    assert!(
+        repo.path().join("executed-0").is_file(),
+        "bare pyrn must execute tests"
+    );
+    let all = invoke(&["--plain", "-q", "--durations=0", "--progress", "off"]);
+    assert!(all.contains("Slowest tests"), "{all}");
+    for value in 0..7 {
+        assert!(all.contains(&format!("test_duration[{value}]")), "{all}");
+    }
+    let off = invoke(&["--plain", "--top-slow", "0", "--progress", "off"]);
+    assert!(!off.contains("Diagnostics"), "{off}");
+
+    fs::write(
+        repo.path().join("test_verbose.py"),
+        r#"def test_selected(pytestconfig):
+    assert pytestconfig.option.verbose == 2
+
+def test_single(pytestconfig):
+    assert pytestconfig.option.verbose == 1
+
+def test_other():
+    assert False
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("test_unwanted.py"),
+        "def test_selected_elsewhere(): assert False\n",
+    )
+    .unwrap();
+    for args in [
+        ["test_verbose.py", "-k", "selected", "-vv", "--json"],
+        ["-k", "single", "test_verbose.py", "-v", "--json"],
+    ] {
+        let json: serde_json::Value = serde_json::from_str(&invoke(&args)).unwrap();
+        assert_eq!(json["receipt"]["tests_total"], 1, "{json}");
+        assert_eq!(json["resource_budget"]["selected_workers"], 1, "{json}");
+        assert_eq!(json["resource_budget"]["scheduled_units"], 1, "{json}");
+    }
+}
+
+#[test]
 fn run_help_explains_how_to_stream_each_test_in_a_terminal() {
     let output = Command::new(env!("CARGO_BIN_EXE_pyrn"))
         .args(["--plain", "run", "--help"])

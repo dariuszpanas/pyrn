@@ -73,7 +73,7 @@ async fn discovers_custom_suffix_and_preserves_indirect_and_fast_path_parity() {
         cache_dir: Some(cache_dir.path().to_path_buf()),
         test_timeout_secs: 20,
         fast_path: true,
-        // Exercise the direct path only after explicitly disabling background-exception hooks.
+        // Even with background exception plugins disabled, pytest must run every item.
         extra_pytest_args: vec![
             "-p".to_owned(),
             "no:threadexception".to_owned(),
@@ -116,7 +116,7 @@ async fn discovers_custom_suffix_and_preserves_indirect_and_fast_path_parity() {
         );
     }
 
-    // 3. Pure direct parametrize tests used fast_path and passed!
+    // Direct parameters also use the full pytest protocol.
     let pure_recs: Vec<_> = rep
         .results
         .iter()
@@ -125,7 +125,7 @@ async fn discovers_custom_suffix_and_preserves_indirect_and_fast_path_parity() {
     assert_eq!(pure_recs.len(), 3);
     for r in pure_recs {
         assert_eq!(r.outcome, TestOutcome::Passed);
-        assert!(r.fast_path, "pure parametrized test should use fast-path");
+        assert!(!r.fast_path, "direct parameters must use pytest");
     }
 
     // 4. `os.environ` read proxy captured BOTH present/defaulted and absent env vars!
@@ -194,7 +194,7 @@ async fn unified_tia_and_cas_cache_seeds_serves_hits_and_isolates_roles() {
     )
     .unwrap();
 
-    // Run 1 (Agent role): cold + cache -> executes both tests (fast-path unlocked by opt-in pure_autouse_guards!) and seeds CAS!
+    // A cold Agent run executes both tests through pytest and seeds CAS.
     let opts_agent = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo.path().to_path_buf(),
@@ -205,7 +205,7 @@ async fn unified_tia_and_cas_cache_seeds_serves_hits_and_isolates_roles() {
             cache_dir: Some(cache_dir.path().to_path_buf()),
             test_timeout_secs: 20,
             fast_path: true,
-            // Exercise the direct path only after explicitly disabling background-exception hooks.
+            // Even with background exception plugins disabled, pytest must run every item.
             extra_pytest_args: vec![
                 "-p".to_owned(),
                 "no:threadexception".to_owned(),
@@ -224,8 +224,8 @@ async fn unified_tia_and_cas_cache_seeds_serves_hits_and_isolates_roles() {
     assert_eq!(out1.report.passed, 2);
     assert_eq!(out1.report.tests_cached, 0);
     assert_eq!(
-        out1.report.fast_path_tests, 2,
-        "opt-in pure_autouse_guards should unlock fast-path"
+        out1.report.fast_path_tests, 0,
+        "legacy pure_autouse_guards must preserve pytest execution"
     );
     assert_eq!(out1.cache_seeded, 2);
 
@@ -3996,6 +3996,143 @@ def test_case_{case}():
 }
 
 #[tokio::test]
+async fn pep660_checkout_finder_keeps_cache_across_unrelated_readme_edits() {
+    let Some(base_python) = find_test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src/widget")).unwrap();
+    let repo = pyrn_runner::isolation::clean_canonical_path(fs::canonicalize(repo).unwrap());
+    let package = repo.join("src/widget");
+    let (python, site) = create_offline_child_venv(&base_python, &temp.path().join("venv"));
+    let info = site.join("sample-0.1.dist-info");
+    fs::create_dir(&info).unwrap();
+    let url = format!(
+        "file:///{}",
+        repo.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    fs::write(
+        info.join("direct_url.json"),
+        serde_json::json!({
+            "url": url, "dir_info": {"editable": true}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        info.join("WHEEL"),
+        "Wheel-Version: 1.0\nGenerator: setuptools (84.2.1)\n",
+    )
+    .unwrap();
+    fs::write(
+        site.join("__editable__.sample-0.1.pth"),
+        "import __editable___sample_0_1_finder; __editable___sample_0_1_finder.install()\n",
+    )
+    .unwrap();
+    let finder = site.join("__editable___sample_0_1_finder.py");
+    let source = format!(
+        r#"from __future__ import annotations
+import sys
+from importlib.util import spec_from_file_location
+from pathlib import Path
+
+MAPPING: dict[str, str] = {{'widget': {package:?}}}
+NAMESPACES: dict[str, list[str]] = {{}}
+
+class _EditableFinder:
+    @classmethod
+    def find_spec(cls, fullname, path=None, target=None):
+        if fullname in MAPPING:
+            init = Path(MAPPING[fullname]) / "__init__.py"
+            return spec_from_file_location(fullname, init)
+
+def install():
+    if not any(finder == _EditableFinder for finder in sys.meta_path):
+        sys.meta_path.append(_EditableFinder)
+"#
+    );
+    fs::write(&finder, &source).unwrap();
+    let readme = repo.join("README.md");
+    let module = package.join("__init__.py");
+    fs::write(&readme, "# original").unwrap();
+    fs::write(&module, "VALUE = 42\n").unwrap();
+    fs::write(
+        repo.join("test_widget.py"),
+        "import widget\ndef test_widget():\n    assert widget.VALUE == 42\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_docs.py"),
+        "from pathlib import Path\ndef test_docs():\n    assert Path('README.md').read_text().startswith('#')\n",
+    )
+    .unwrap();
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(temp.path().join("cache")),
+            env_overrides: BTreeMap::from([
+                ("PYTHONPATH".into(), ENV_REMOVE_SENTINEL.into()),
+                ("PYTEST_PLUGINS".into(), ENV_REMOVE_SENTINEL.into()),
+                ("PYTEST_ADDOPTS".into(), ENV_REMOVE_SENTINEL.into()),
+                ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+            ]),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let run = || execute_unified_run(&opts);
+    let cold = run().await.unwrap();
+    assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+    assert_eq!(cold.cache_seeded, 2, "{cold:?}");
+    assert_eq!(run().await.unwrap().report.tests_cached, 2);
+    fs::write(&readme, "# edited").unwrap();
+    let docs = run().await.unwrap();
+    assert_eq!(docs.env_fingerprint, cold.env_fingerprint);
+    assert_eq!(docs.report.tests_cached, 1, "{:?}", docs.report.results);
+    assert_eq!(docs.report.passed, 1, "{:?}", docs.report.results);
+    assert!(docs.report.results.iter().any(|row| {
+        row.nodeid == "test_widget.py::test_widget" && row.outcome == TestOutcome::Cached
+    }));
+    assert_eq!(run().await.unwrap().report.tests_cached, 2);
+    fs::write(&module, "VALUE = 100\n").unwrap();
+    let changed = run().await.unwrap();
+    assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+    assert_eq!(
+        changed.report.tests_cached, 1,
+        "{:?}",
+        changed.report.results
+    );
+
+    // A finder with extra startup effects must keep the broad key even if its
+    // distribution, module name and checkout mapping all look ordinary.
+    fs::write(&module, "VALUE = 42\n").unwrap();
+    fs::write(
+        &finder,
+        format!("{source}    sys.from_readme = Path('README.md').read_text()\n"),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_widget.py"),
+        "import sys\ndef test_startup():\n    assert sys.from_readme == '# edited'\n",
+    )
+    .unwrap();
+    let startup = run().await.unwrap();
+    assert_eq!(startup.report.exit_code, 0, "{:?}", startup.report.results);
+    fs::write(&readme, "# changed again").unwrap();
+    let changed = run().await.unwrap();
+    assert_ne!(startup.env_fingerprint, changed.env_fingerprint);
+    assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+}
+
+#[tokio::test]
 async fn verify_result_cache_scopes_declared_ignored_output_bytes() {
     let Some(base_python) = find_test_python() else {
         return;
@@ -4152,46 +4289,41 @@ fn memoized_root_metadata_requires_stock_lookup_and_preserves_ordinary_reads() {
             r#"
 import importlib.metadata as md, os, runpy, sys
 from pathlib import Path
-if sys.implementation.name != "cpython" or sys.version_info[:3] != (3, 12, 15):
-    sys.exit(0)
-w = runpy.run_path(sys.argv[1])
+w = runpy.run_path(sys.argv[1])["_trace_support"]()
 root = Path.cwd().resolve()
-tracer = w["_WorkerTracer"](root, granularity="symbol", metadata_root_watch=True)
+tracer = w._WorkerTracer(root, granularity="symbol")
 def lookup(name):
     context = md.DistributionFinder.Context(name=name, path=[str(root)])
     assert not list(md.MetadataPathFinder.find_distributions(context))
-def sample(name, broad=False, mixed=False):
-    tracer.active = w["_ActiveTestCapture"]("test_a.py::test_a", "test_a.py", [], [], set(), 0)
+def sample(name, mixed=False):
+    tracer.active = w._ActiveTestCapture("test_a.py::test_a", "test_a.py", [], [], set(), 0)
     lookup(name)
     if mixed:
         os.listdir(root)
     trace = tracer.end_test("passed")
-    assert bool(trace.get("metadata_root_absent")) == (not broad), trace
-    assert ("." in trace.get("listed_dirs", [])) == broad, trace
+    assert not trace.get("metadata_root_absent"), trace
+    assert "." in trace.get("listed_dirs", []), trace
 tracer.install()
 try:
-    assert tracer._metadata_root_guard is not None, "missing root metadata guard"
     lookup(None)
-    assert tracer._metadata_root_receipt is not None, (root, tracer.root, tracer.tool_id, tracer.repo_tool_id)
     sample("missing")
     sample(None)
-    sample("missing", broad=True, mixed=True)
+    sample("missing", mixed=True)
     md.FreezableDefaultDict.__getitem__ = lambda self, key: []
     try:
-        sample("missing", broad=True)
+        sample("missing")
     finally:
         del md.FreezableDefaultDict.__getitem__
     tracer.begin_collect()
     exec(compile("lookup('missing')", str(root / "test_a.py"), "exec"))
     tracer.end_collect()
-    assert tracer._unit_collect_cap.metadata_root_absent
+    assert "." in tracer._unit_collect_cap.listed_dirs
     tracer.begin_collect()
     tracer.end_collect()
-    tracer.active = w["_ActiveTestCapture"]("test_a.py::test_a", "test_a.py", [], [], set(), 0)
-    assert tracer.end_test("passed")["metadata_root_absent"]
+    tracer.active = w._ActiveTestCapture("test_a.py::test_a", "test_a.py", [], [], set(), 0)
+    assert "." in tracer.end_test("passed")["listed_dirs"]
 
-    # A plugin can keep the lookup result across units. Only the verified
-    # metadata call may reuse the root receipt. A real scan still wins.
+    # Both a plugin lookup and a direct scan need a root dependency.
     import pluggy
     hooks = pluggy.PluginManager("probe")
     class External:
@@ -4211,8 +4343,7 @@ try:
         hooks.hook.pytest_configure()
         tracer.end_collect()
         retained = tracer._retained_collection_cap
-        assert retained.metadata_root_absent
-        assert ("." in retained.listed_dirs) == scan, retained.listed_dirs
+        assert "." in retained.listed_dirs, retained.listed_dirs
 finally:
     tracer.uninstall()
 "#,
@@ -4243,38 +4374,6 @@ async fn verify_memoized_root_metadata_reruns_when_distribution_appears() {
     // the worker's exact resolved checkout spelling for the editable import.
     let repo = pyrn_runner::isolation::clean_canonical_path(fs::canonicalize(repo).unwrap());
     fs::write(repo.join("log.txt"), "original\n").unwrap();
-    let supported = Command::new(&base_python)
-        .args(["-I", "-S", "-c", "import sys; sys.exit(sys.implementation.name != 'cpython' or sys.version_info[:3] != (3, 12, 15))"])
-        .status().unwrap().success();
-    if !supported {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        use std::io::Write;
-        use std::process::Stdio;
-        let mut probe = Command::new(&base_python)
-            .args([
-                "-I",
-                "-S",
-                "-c",
-                include_str!("../../python/pyrn_windows_metadata_watch.py"),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let request = serde_json::json!({"root": repo, "outputs": ["log.txt"]});
-        let _ = write!(probe.stdin.take().unwrap(), "{request}\nfinish\n");
-        let support = probe.wait_with_output().unwrap();
-        assert!(support.status.success(), "metadata observer failed");
-        if support.stdout != b"ready\nverified\n" {
-            assert!(support.stdout.ends_with(b"rejected\n"), "{support:?}");
-            eprintln!("No NTFS journal coverage on this checkout");
-            return;
-        }
-    }
-
     let (python, site) = create_offline_child_venv(&base_python, &tmp.path().join("venv"));
     fs::write(site.join("editable.pth"), format!("{}\n", repo.display())).unwrap();
     fs::write(repo.join(".gitignore"), "/log.txt\n/*.dist-info/\n").unwrap();
@@ -4355,7 +4454,7 @@ def test_replace_output():
         cold.report
             .traces
             .iter()
-            .any(|trace| trace.metadata_root_absent),
+            .any(|trace| trace.listed_dirs.iter().any(|d| d == ".")),
         "{:?}",
         cold.report.traces
     );
@@ -4366,7 +4465,7 @@ def test_replace_output():
         "original\n!!!"
     );
     for (id, outcome) in [
-        ("test_metadata.py::test_absent", TestOutcome::Cached),
+        ("test_metadata.py::test_absent", TestOutcome::Passed),
         ("test_writer.py::test_replace_output", TestOutcome::Passed),
     ] {
         assert!(
@@ -5654,8 +5753,7 @@ def test_dict_assertion_diff():
     )
     .unwrap();
 
-    // First verify WITHOUT custom conftest hook so pure unmarked tests exercise BOTH fast_path=true
-    // (actual direct fast-path) and fast_path=false (full pytest_runtest_protocol).
+    // Verify both values of the legacy option on pure tests without any custom hooks.
     let repo_no_hook = tmp.path().join("no_hook");
     fs::create_dir_all(repo_no_hook.join("tests")).unwrap();
     fs::copy(
@@ -5675,7 +5773,7 @@ def test_dict_assertion_diff():
             cache_dir: Some(cache_dir.path().to_path_buf()),
             test_timeout_secs: 20,
             fast_path,
-            // Exercise the direct path only after explicitly disabling background-exception hooks.
+            // Even with background exception plugins disabled, pytest must run every item.
             extra_pytest_args: vec![
                 "-p".to_owned(),
                 "no:threadexception".to_owned(),
@@ -5718,18 +5816,13 @@ def test_dict_assertion_diff():
             "fast_path={fast_path}: warning filter leaked from test_a into test_b: {:?}",
             tb
         );
-        if fast_path {
-            assert!(ta.fast_path, "test_a should execute on fast path");
-            assert!(tb.fast_path, "test_b should execute on fast path");
-        } else {
-            assert!(!ta.fast_path, "test_a should execute on full path");
-            assert!(!tb.fast_path, "test_b should execute on full path");
-        }
+        assert!(!ta.fast_path);
+        assert!(!tb.fast_path);
 
-        // 3. Failing assertions show pytest's assertion diff explanation on both paths
+        // 3. Failing assertions show pytest's assertion diff under either legacy setting.
         let list_diff = by_name("test_list_assertion_diff");
         assert_eq!(list_diff.outcome, TestOutcome::Failed);
-        assert_eq!(list_diff.fast_path, fast_path);
+        assert!(!list_diff.fast_path);
         let list_lr = list_diff.longrepr.as_deref().unwrap_or("");
         assert!(
             list_lr.contains("Left contains one more item: 2"),
@@ -5738,7 +5831,7 @@ def test_dict_assertion_diff():
 
         let dict_diff = by_name("test_dict_assertion_diff");
         assert_eq!(dict_diff.outcome, TestOutcome::Failed);
-        assert_eq!(dict_diff.fast_path, fast_path);
+        assert!(!dict_diff.fast_path);
         let dict_lr = dict_diff.longrepr.as_deref().unwrap_or("");
         assert!(
             dict_lr.contains("Left contains 1 more item") && dict_lr.contains("'b': 2"),
@@ -5747,7 +5840,7 @@ def test_dict_assertion_diff():
     }
 
     // 4. With custom conftest.py pytest_runtest_protocol hookwrapper, hook runs for every item
-    //    even when fast_path=true (fast-path automatically yields to custom runtest hooks).
+    //    under both legacy option values.
     for fast_path in [true, false] {
         let log_path = repo.join("protocol_hooks.log");
         let _ = fs::remove_file(&log_path);

@@ -40,7 +40,7 @@ Every edge in `forward_deps` carries one or more typed `EdgeKind` tags and a `Sy
 | `django_management_command` | `call_command("<cmd>")` -> `*/management/commands/<cmd>.py` | `All` |
 | `repo_asset_literal` | Literal repo-relative file path or `Path / "a" / "b"` chain | `All` |
 | `repo_asset_dir_prefix` | Watched non-code-root directory literal (also registers `dir_watchers` for newly added files) | `All` |
-| `dynamic_trace_py` | Runtime-executed `.py` file from PEP 669 `sys.monitoring` trace (`Named(top_syms + non_function_syms)` when `--trace-symbols` captured qualnames—retaining `Constant`, `Class`, and re-export bindings invisible to `PY_START`—else `All`) | `Named(syms)` or `All` |
+| `dynamic_trace_py` | Python file observed during execution. Symbol traces can narrow calls to named functions. Constants, classes and re-exports remain dependencies because reading a binding need not call a function. | `Named(syms)` or `All` |
 | `dynamic_trace_asset` | Runtime-opened asset (`open`) or listed directory (`os.listdir`/`os.scandir`) from PEP 578 audit hook | `All` |
 
 ## Symbol-level diffs and preamble fail-closed guards
@@ -189,7 +189,7 @@ If a handler reads a path supplied at runtime, the static plan may include every
 can reach the handler. Check `impact.dynamic_import_sources` in `pyrn plan --json` and the
 `dynamic_asset_exec_suspect` reasons to see which modules account for the selection.
 
-Run all tests on the baseline using Python 3.12 or later. Keep the trace outside the
+Run all tests on the baseline with the project's interpreter. Keep the trace outside the
 checkout. After editing a file, supply that trace to the plan.
 
 ```sh
@@ -239,6 +239,73 @@ Many Python repositories read non-Python files at the repository root or in pack
 
 1. **Static asset and path references (`repo_asset_literal` / `repo_asset_dir_prefix`)**: `InMemoryTree` hashes all non-ignored and Git-tracked (`git add -f`) repository files (`pyrn.blob.raw.v1`), including root-level data files, flat package assets, non-ignored `.tmp` fixtures, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., via 64 KiB streaming BLAKE3 without holding raw bytes in RAM), while excluding `.git` directories as well as Git worktree and submodule `.git` gitlink files (`should_index_file`). `pyrn-core` links files referenced in `open(...)`, `Path(...)`, `Path / "file"`, extensionless `importlib.resources.files(...) / "TAG"` and `pkgutil.get_data(...)`, `ctypes`/`cffi` loaders (`CDLL`, `LoadLibrary`, `dlopen`), Flask/Jinja2 `template_folder` + top-level `templates/`/`static/` + `{% extends %}`/`{% include %}`/`{% import %}`/`{% from %}` template chains, config/template loaders (normalizing `..` segments, preserving filename punctuation in explicit IO calls, and retaining all plausible root/ancestor/suffix matches), and watched directory literals directly to the modules and tests that read them.
 2. **Dynamic PEP 578 runtime reads (`dynamic_trace_asset`)**. With `--trace`, `--trace-out` or `--cache`, the worker records observed repository files opened for reading (`read_assets`), compiled templates in `executed_py_files` and directory listings (`listed_dirs`, including `.` for the repository root). Supplying these traces via `--trace-in` or the cache lets Pyrn select readers of changed or deleted data files. Shared imports, collection reads and incomplete evidence can expand the selection to entire test files or the full suite.
+
+### When a clean Git diff still selects tests
+
+Git can report a clean checkout after you change an environment variable or
+edit an ignored file. To record which tests depend on these inputs, run the
+suite once before making the change.
+
+```sh
+pyrn run --cache --trace-out ../baseline.json
+pyrn plan --base HEAD --trace-in ../baseline.json --json
+pyrn run --tia --base HEAD --cache
+```
+
+Look for `dynamic:unversioned_input` in `impact.impacted[].reasons`. PyRN
+selects the whole test file when its trace records an input that Git cannot
+verify. Other test files can still have zero impact.
+
+- **Environment variables.** Traces store names such as `DJANGO_SETTINGS_MODULE`
+  without the previous values. Even an unchanged reader can be selected.
+  With `--cache`, a matching key for the current values can still save a test
+  execution. A redacted environment read prevents reuse.
+- **Interpreter startup.** A local trace also stores a digest of settings
+  such as the timezone and locale. Changing these settings triggers a full
+  run without cache hits until a complete passing run refreshes the baseline.
+  Shared and exported traces omit this digest. Without a local baseline
+  PyRN cannot compare startup settings across runs.
+- **Files and directories.** Examples include a read of a Git-ignored `.env`,
+  an external file read and an ordinary directory listing that could contain
+  ignored entries. A literal check such as `Path("flag.txt").exists()` can
+  bypass file-open tracing. When the path is absent from the index, PyRN
+  follows the check through imported helpers and reruns its consumers
+  without reusing cached passes.
+
+`pyrn plan` needs `--trace-in` for recorded reads. `pyrn run --tia` can also
+use a saved cache trace. An initial run can miss a dependency that requires
+runtime observations, and a trace covers only paths exercised in that run.
+For inputs PyRN cannot observe, use a full `pyrn run` without TIA or caching.
+Comparing two in-memory source snapshots still measures only their differences.
+
+### Importing a sibling package
+
+If you run from `apps/service` with `PYTHONPATH=../../libs`, Git's
+project-relative diff omits edits in `libs`. When computing changes against
+a Git base, PyRN also checks sibling import roots in the same checkout,
+including roots configured through pytest's `pythonpath`. A tracked edit,
+deletion or new untracked source file there can affect the whole subproject.
+PyRN falls back to `full_verified` and bypasses cache reads when a root changes
+or the check fails. An edit in an unrelated sibling alone leaves the selection
+unchanged.
+
+This check depends on Git-visible changes and the configured search path.
+It cannot establish what changed in a separate checkout or in directories
+added to `sys.path` by application code. Explicit `--changed` paths replace
+the Git comparison.
+
+### Text doctests
+
+PyRN includes pytest's default `test*.txt` files and configured doctest globs
+such as `--doctest-glob=*.rst`. A file containing examples appears in a plan
+as one item, for example `test_doc.txt::test_doc.txt`. Pytest collects and
+executes the file. PyRN does not reuse a cached pass for that item.
+
+Examples can import helpers, request fixtures or read data. Changing a helper
+can break the examples even if the text itself is unchanged. PyRN therefore
+keeps discovered text doctests for any change that survives `tia_exclude`,
+including comment-only changes. A trace of one execution cannot establish
+every dependency of an example.
 
 ### Reading one file with a local path helper
 
@@ -294,22 +361,26 @@ tests. An incremental run can retain prior entries for unchanged tests. If proje
 change during execution, the runner can skip the write or stop the run. Generate the
 baseline again with stable inputs before relying on the exported file.
 
-The embedded worker (`pyrn_worker.py`) and standalone pytest plugin
-(`pytest_pyrn_trace.py`) use the following tracing mechanisms.
+The embedded worker enables input tracking for tracing and result caching.
+An ordinary run with neither option leaves it off.
 
-1. **Repo-scoped PEP 669 `sys.monitoring` (`PY_START` + `LOCAL` + `DISABLE`)**:
-   - Uses two-tool-id repo-scoped `PY_START` / local code-object events so only repository code objects re-arm between files or tests (eliminating global `sys.monitoring.restart_events()` overhead on stdlib and third-party libraries) while recording repo-relative `.py` files (keeping pure repo-root aliases where `raw_lex_rel == real_rel` untainted, while preserving lexical paths and emitting fail-closed `dynamic:symlink_code` taints for all repo-interior and out-of-repo symlinks including `__editable__.*` symlinks) and `rel_path::qualname` when `--trace-symbols` or `--trace-granularity symbol` is set.
-   - Selects tool IDs from `(OPTIMIZER_ID=5, 4, 3, 2)`—explicitly avoiding `COVERAGE_ID=1` so `--trace` and `--cov-sysmon` never collide.
-   - Re-arms repo code objects once per test file (`--trace-granularity file`, default) or once per test item (`--trace-granularity test` / `--trace-granularity symbol`).
+1. **Python calls.** The worker observes entries into project code through
+   `sys.monitoring` (`PY_START`) on Python 3.12 and later. It uses one available
+   tool ID from 5 through 2, leaving ID 1 available for coverage. On older
+   Python versions it uses `sys.setprofile` if the application has no active
+   profiler. If neither hook is available, affected tests cannot reuse results.
+   - The default `--trace-granularity file` accumulates executed files across
+     tests in a file. Use `test` for per-item observations or `symbol` to also
+     record qualified names in `executed_symbols`.
+   - The worker does not inspect interpreter bytecode or verify individual
+     source lines. A call alone cannot establish which branch ran or which
+     attributes it read. PyRN can retain broader dependencies in those cases.
 2. **PEP 578 `sys.addaudithook`** (captured across test execution, boot/collection, and imported non-test modules cached in `sys.modules` in both `pyrn_worker.py` and `pytest_pyrn_trace.py`):
    - Observes `open` (read modes only, ignoring `.pyc`) -> `read_assets` (emitting `dynamic:symlink_read` for repo-interior and out-of-repo symlinks and `dynamic:external_file_read` for non-benign external paths including `<venv>/src/`).
    - Observes `os.listdir` and `os.scandir` -> `listed_dirs` (also subscribes `dir_watchers`, including `"."`, for newly created files).
-     In 0.6.0, the embedded worker can mark a subset of `listed_dirs` as
-     `finder_dirs` when a collection hook or a standalone `runpy.run_module` call
-     listed them only through verified import lookups. `verified_run_module`
-     records the checkout-relative path of the script that ran. Only result
-     cache lookups use that evidence to narrow dependencies. Directory entries
-     and indexed file contents still affect test selection and cache keys.
+     Older traces can contain `finder_dirs` and `verified_run_module` for
+     import-only lookups. The current worker records ordinary directory
+     listings conservatively.
    - Records `dynamic:subprocess.Popen` when a test or its collection code launches a child.
      Since 0.6.0, the tracer omits command arguments, including inline scripts. Files opened by the
      traced Python process still appear in `read_assets`. By default child reads are unknown, so

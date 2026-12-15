@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 /// Embedded unified Python worker source (keeps the Rust library/binary 100% self-contained).
-pub const EMBEDDED_WORKER_PY: &str = include_str!("../python/pyrn_worker.py");
+pub const EMBEDDED_WORKER_PY: &str = include_str!(concat!(env!("OUT_DIR"), "/pyrn_worker.py"));
 
 /// Embedded standalone pytest dynamic trace plugin source.
 pub const EMBEDDED_TRACE_PLUGIN_PY: &str = include_str!("../python/pytest_pyrn_trace.py");
@@ -2140,14 +2140,15 @@ fn allocate_port_block() -> (u16, u16) {
     (port_start, port_start.saturating_add(PORT_BLOCK_SIZE - 1))
 }
 
-impl CacheLayout {
-    pub fn prepare(
-        cache_base: Option<&Path>,
-        role: SlotRole,
-        project_root: &Path,
-        python_exe: &str,
-        migrations_hash: &str,
-    ) -> Result<Self> {
+struct ProjectCache {
+    project_canon: PathBuf,
+    project_fp: String,
+    project_dir: PathBuf,
+    cas_db_path: PathBuf,
+}
+
+impl ProjectCache {
+    fn prepare(cache_base: Option<&Path>, role: SlotRole, project_root: &Path) -> Result<Self> {
         let (base, is_default_base) = match cache_base {
             // Workers run from the checkout, which may differ from the caller's cwd.
             Some(p) => (
@@ -2165,6 +2166,92 @@ impl CacheLayout {
             .to_hex()
             .as_str()[..16]
             .to_owned();
+
+        let role_dir = base.join(role.as_str());
+        let project_dir = role_dir.join(&project_fp);
+        #[cfg(unix)]
+        {
+            if is_default_base {
+                if let Some(parent) = base.parent() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("create default cache parent {}", parent.display())
+                    })?;
+                }
+                ensure_private_user_dir(&base)?;
+            } else {
+                create_private_dir_recursive(&base)?;
+            }
+            ensure_private_user_dir(&role_dir)?;
+            ensure_private_user_dir(&project_dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&project_dir)
+                .with_context(|| format!("create isolated cache dir {}", project_dir.display()))?;
+        }
+
+        let cas_db_path = if !is_default_base {
+            role_dir.join("cas_cache.sqlite3")
+        } else if let Some((common_dir, repo_prefix)) =
+            pyrn_core::git_shared_repo_identity(&project_canon)
+        {
+            let mut cas_h = blake3::Hasher::new();
+            cas_h.update(b"pyrn.shared-cas.v1\0");
+            cas_h.update(common_dir.to_string_lossy().as_bytes());
+            cas_h.update(b"\0");
+            cas_h.update(repo_prefix.as_bytes());
+            let shared_cas_fp = cas_h.finalize().to_hex().as_str()[..16].to_owned();
+            let shared_cas_root = role_dir.join("shared-cas");
+            let shared_cas_dir = shared_cas_root.join(&shared_cas_fp);
+            #[cfg(unix)]
+            {
+                ensure_private_user_dir(&shared_cas_root)?;
+                ensure_private_user_dir(&shared_cas_dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(&shared_cas_dir).with_context(|| {
+                    format!("create shared CAS cache dir {}", shared_cas_dir.display())
+                })?;
+            }
+            shared_cas_dir.join("cas_cache.sqlite3")
+        } else {
+            project_dir.join("cas_cache.sqlite3")
+        };
+
+        Ok(Self {
+            project_canon,
+            project_fp,
+            project_dir,
+            cas_db_path,
+        })
+    }
+}
+
+impl CacheLayout {
+    /// A CAS database is shared across interpreters. Cache maintenance does not
+    /// require a Python environment or a published worker script.
+    pub fn prepare_cas_db_path(
+        cache_base: Option<&Path>,
+        role: SlotRole,
+        project_root: &Path,
+    ) -> Result<PathBuf> {
+        Ok(ProjectCache::prepare(cache_base, role, project_root)?.cas_db_path)
+    }
+
+    pub fn prepare(
+        cache_base: Option<&Path>,
+        role: SlotRole,
+        project_root: &Path,
+        python_exe: &str,
+        migrations_hash: &str,
+    ) -> Result<Self> {
+        let ProjectCache {
+            project_canon,
+            project_fp,
+            project_dir,
+            cas_db_path,
+        } = ProjectCache::prepare(cache_base, role, project_root)?;
 
         // Runtime fingerprint (OS + ARCH + parent-canonicalized python_exe preserving leaf) is
         // stable across code/conftest/migration edits AND separator/casing spellings while keeping
@@ -2188,31 +2275,12 @@ impl CacheLayout {
         env_h.update(migrations_hash.as_bytes());
         let env_fingerprint = env_h.finalize().to_hex().to_string();
 
-        let role_dir = base.join(role.as_str());
-        let project_dir = role_dir.join(&project_fp);
         let runtime_dir = project_dir.join(runtime_short);
         #[cfg(unix)]
-        {
-            if is_default_base {
-                if let Some(parent) = base.parent() {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("create default cache parent {}", parent.display())
-                    })?;
-                }
-                ensure_private_user_dir(&base)?;
-            } else {
-                create_private_dir_recursive(&base)?;
-            }
-            ensure_private_user_dir(&role_dir)?;
-            ensure_private_user_dir(&project_dir)?;
-            ensure_private_user_dir(&runtime_dir)?;
-        }
+        ensure_private_user_dir(&runtime_dir)?;
         #[cfg(not(unix))]
-        {
-            let _ = is_default_base;
-            fs::create_dir_all(&runtime_dir)
-                .with_context(|| format!("create isolated cache dir {}", runtime_dir.display()))?;
-        }
+        fs::create_dir_all(&runtime_dir)
+            .with_context(|| format!("create isolated cache dir {}", runtime_dir.display()))?;
 
         // Materialize and integrity-verify versioned embedded worker script outside target repo.
         let worker_digest = blake3::hash(EMBEDDED_WORKER_PY.as_bytes());
@@ -2259,34 +2327,6 @@ impl CacheLayout {
         let timings_path = project_dir.join("timings.json");
         let last_failed_path = project_dir.join("last_failed.json");
         let daemon_state_path = runtime_dir.join("daemon.json");
-        let cas_db_path = if !is_default_base {
-            role_dir.join("cas_cache.sqlite3")
-        } else if let Some((common_dir, repo_prefix)) =
-            pyrn_core::git_shared_repo_identity(&project_canon)
-        {
-            let mut cas_h = blake3::Hasher::new();
-            cas_h.update(b"pyrn.shared-cas.v1\0");
-            cas_h.update(common_dir.to_string_lossy().as_bytes());
-            cas_h.update(b"\0");
-            cas_h.update(repo_prefix.as_bytes());
-            let shared_cas_fp = cas_h.finalize().to_hex().as_str()[..16].to_owned();
-            let shared_cas_root = role_dir.join("shared-cas");
-            let shared_cas_dir = shared_cas_root.join(&shared_cas_fp);
-            #[cfg(unix)]
-            {
-                ensure_private_user_dir(&shared_cas_root)?;
-                ensure_private_user_dir(&shared_cas_dir)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir_all(&shared_cas_dir).with_context(|| {
-                    format!("create shared CAS cache dir {}", shared_cas_dir.display())
-                })?;
-            }
-            shared_cas_dir.join("cas_cache.sqlite3")
-        } else {
-            project_dir.join("cas_cache.sqlite3")
-        };
         let default_cov_out_path = runtime_dir.join("coverage").join(".coverage");
 
         Ok(Self {
@@ -2465,8 +2505,12 @@ impl WorkerSandbox {
         cov_sysmon: bool,
         cov_branch: bool,
     ) {
+        let mut utf8_configured = std::env::var_os("PYTHONUTF8").is_some();
         let mut cmd_cov_override: Option<Option<String>> = None;
         for (k, v) in cmd.as_std().get_envs() {
+            if k.to_string_lossy().eq_ignore_ascii_case("PYTHONUTF8") {
+                utf8_configured = v.is_some();
+            }
             if k.to_string_lossy().eq_ignore_ascii_case("COVERAGE_CORE") {
                 cmd_cov_override = Some(
                     v.map(|os_v| os_v.to_string_lossy().trim().to_owned())
@@ -2503,7 +2547,9 @@ impl WorkerSandbox {
         }
         cmd.env("PYTHONFAULTHANDLER", "1");
         cmd.env("PYTHONUNBUFFERED", "1");
-        cmd.env("PYTHONUTF8", "1");
+        if !utf8_configured {
+            cmd.env("PYTHONUTF8", "1");
+        }
         cmd.env("PYRN_WORKER_ID", &self.worker_id);
         cmd.env("PYRN_PORT_START", self.port_start.to_string());
         cmd.env("PYRN_PORT_END", self.port_end.to_string());

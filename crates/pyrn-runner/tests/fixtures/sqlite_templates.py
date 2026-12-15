@@ -24,8 +24,9 @@ from django.db import connections, router
 from django.db.models.signals import post_migrate
 
 spec = importlib.util.spec_from_file_location("template_worker", worker_path)
-worker = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(worker)
+core = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(core)
+worker = core._django_support()
 stats = {"db_setup_ms": 0.0, "db_template_hit": False, "db_template_hits": 0}
 worker._install_sqlite_template_hook(str(base), stats)
 conn = connections["default"]
@@ -297,8 +298,9 @@ elif scenario == "trace":
     sentinel_key = "PYRN_TEMPLATE_SENTINEL_SECRET"
     os.environ[sentinel_key] = "not-a-real-secret"
     capture = SimpleNamespace(env_vars_read=set())
-    worker._install_environ_read_proxy()
-    worker._ACTIVE_TRACER = SimpleNamespace(active=capture, collect_cap=None)
+    trace = core._trace_support()
+    trace._install_environ_read_proxy()
+    trace._ACTIVE_TRACER = SimpleNamespace(active=capture, collect_cap=None)
     initial = worker._qualified_sqlite_template(str(base), conn)
     assert initial is not None
     assert capture.env_vars_read == set()
@@ -308,7 +310,7 @@ elif scenario == "trace":
     # Explicit application reads still reach the existing tracer unchanged.
     assert os.environ[sentinel_key] == "changed-not-a-real-secret"
     assert capture.env_vars_read == {sentinel_key}
-    worker._ACTIVE_TRACER = None
+    trace._ACTIVE_TRACER = None
 elif scenario == "migrate":
     from django.core.management import call_command
     # The runtime file hook also uses the qualified identity and its migration options.

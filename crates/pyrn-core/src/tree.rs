@@ -246,7 +246,7 @@ impl InMemoryTree {
             }
         }
 
-        // Preserve parity with Git and discovery (`GitIgnoreMatcher`): tracked files matched by
+        // Preserve parity with Git: tracked files matched by
         // `.gitignore` (e.g. `git add -f generated/gen_mod.py` or `git add -f tests/gen/test_x.py`)
         // MUST still be indexed so TIA and CAS never miss edits to tracked files.
         for tracked_rel in load_git_tracked_rel_paths(&canonical_root) {
@@ -414,7 +414,23 @@ pub fn should_skip_repo_dir(
     if depth_from_repo_root == 0 {
         return false;
     }
-    if matches!(
+    if is_protected_repo_dir(name) {
+        return true;
+    }
+    if depth_from_repo_root == 1
+        && matches!(
+            name,
+            "site" | "dist" | "build" | "target" | "tmp" | "artifacts"
+        )
+    {
+        return !path.join("__init__.py").is_file();
+    }
+    false
+}
+
+#[cfg(feature = "fs")]
+pub(crate) fn is_protected_repo_dir(name: &str) -> bool {
+    matches!(
         name,
         ".git"
             | ".venv"
@@ -432,18 +448,7 @@ pub fn should_skip_repo_dir(
             | ".vault"
             | ".idea"
             | ".vscode"
-    ) {
-        return true;
-    }
-    if depth_from_repo_root == 1
-        && matches!(
-            name,
-            "site" | "dist" | "build" | "target" | "tmp" | "artifacts"
-        )
-    {
-        return !path.join("__init__.py").is_file();
-    }
-    false
+    )
 }
 
 #[cfg(feature = "fs")]

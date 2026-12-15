@@ -16,7 +16,7 @@ import pytest
 WORKER = Path(__file__).resolve().parents[1] / "python" / "pyrn_worker.py"
 
 
-def run_units(root, *files, args=(), collect_only=False):
+def run_units(root, *files, args=(), collect_only=False, capture_boot_trace=True):
     env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONWARNINGS"):
         env.pop(key, None)
@@ -26,6 +26,7 @@ def run_units(root, *files, args=(), collect_only=False):
         config = dict(
             host=host, port=port, auth_token="test", worker_id="w0", lane="hermetic",
             project_root=str(root), conftest_seed_dir=str(root), extra_pytest_args=args,
+            capture_boot_trace=capture_boot_trace,
         )
         command = [sys.executable, "-B", str(WORKER), json.dumps(config)]
         with subprocess.Popen(command, cwd=root, env=env) as process:
@@ -44,6 +45,18 @@ def run_units(root, *files, args=(), collect_only=False):
             finally:
                 if process.poll() is None:
                     process.kill()
+
+
+def test_cold_worker_skips_unrequested_observers(tmp_path):
+    (tmp_path / "test_plain.py").write_text("""import sys
+
+def test_lazy_worker():
+    modules = vars(sys.modules["__main__"])["_WORKER_MODULES"]
+    assert "trace" not in modules
+    assert "django" not in modules
+""")
+    events = run_units(tmp_path, "test_plain.py", capture_boot_trace=False)
+    assert [e["outcome"] for e in events if e["event"] == "test_result"] == ["passed"], events
 
 
 def test_warning_lifetimes_and_filtering(tmp_path):
@@ -131,8 +144,8 @@ def test_warning_limits_and_broken_formatting(tmp_path):
             raise ValueError("cannot render")
 
     worker = runpy.run_path(str(WORKER))
-    plugin = worker["_WorkerPlugin"](str(tmp_path), str(tmp_path).lower(), object)
-    limit = worker["_MAX_WARNING_GROUPS"]
+    plugin = worker["_session"]._WorkerPlugin(str(tmp_path), str(tmp_path).lower(), object)
+    limit = worker["_session"]._MAX_WARNING_GROUPS
     for number in range(limit + 1):
         message = warnings.WarningMessage("x" * 4096, UserWarning, "source.py", number + 1)
         plugin.pytest_warning_recorded(message, "collect", "")

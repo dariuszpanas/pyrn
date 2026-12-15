@@ -85,6 +85,53 @@ fn plain_member(stmt: &Stmt) -> bool {
     }
 }
 
+/// A newly declared class with object construction and no executable
+/// members cannot return a fixture or register a plugin when instantiated.
+/// Limit this to the next statement. Even a plain class can be rebound or
+/// acquire a custom constructor before a later call. Index occurrences, not
+/// names, so a later factory assignment is checked independently.
+pub(super) fn ordinary_instances(content: &str) -> HashSet<usize> {
+    let mut lines = HashSet::new();
+    if !content.contains("class ") || !content.contains('(') {
+        return lines;
+    }
+    let Ok(module) = ruff_python_parser::parse_module(content) else {
+        return lines;
+    };
+    let mut offset = 0;
+    let mut line = 1;
+    for pair in module.syntax().body.windows(2) {
+        let (Some(class), Stmt::Assign(assign)) = (class_decl(&pair[0]), &pair[1]) else {
+            continue;
+        };
+        let ([Expr::Name(target)], Expr::Call(call)) =
+            (assign.targets.as_slice(), assign.value.as_ref())
+        else {
+            continue;
+        };
+        if !class.bases().is_empty()
+            || !plain_name(target.id.as_str())
+            || !matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == class.name.as_str())
+            || !call.arguments.args.is_empty()
+            || !call.arguments.keywords.is_empty()
+            || !without_docstring(&class.body).iter().all(|stmt| {
+                plain_member(stmt)
+                    && !matches!(stmt, Stmt::FunctionDef(f) if f.name.as_str() == "__init__")
+            })
+        {
+            continue;
+        }
+        let start = assign.range.start().to_usize();
+        line += content[offset..start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        offset = start;
+        lines.insert(line);
+    }
+    lines
+}
+
 fn ordinary<'a>(body: &'a [Stmt], imported: Option<&'a str>) -> Option<HashSet<&'a str>> {
     let mut bases = HashSet::from(["object"]);
     if let Some(name) = imported {

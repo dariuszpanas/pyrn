@@ -107,6 +107,14 @@ impl CasTestCache {
     fn open_and_init(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open SQLite cache {}", path.display()))?;
+        // SQLite may silently fall back to a read-only handle. Let the
+        // runner opt out before tests execute and try to persist results.
+        anyhow::ensure!(!conn.is_readonly("main")?, "SQLite CAS cache is read-only");
+        // CREATE TABLE IF NOT EXISTS silently accepts an incompatible table.
+        // Refuse it before even changing the journal mode: the runner can
+        // bypass an unavailable cache, but cannot undo a bad hit or a run
+        // aborted by a failed insert after tests have already executed.
+        validate_existing_tables(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
@@ -528,6 +536,55 @@ impl CasTestCache {
     }
 }
 
+fn validate_existing_tables(conn: &Connection) -> Result<()> {
+    let mut columns = conn.prepare(
+        r#"SELECT name, type, "notnull", pk, hidden FROM pragma_table_xinfo(?1) ORDER BY cid"#,
+    )?;
+    for (table, schema) in [
+        (
+            "test_cache",
+            "role project_fp env_fingerprint cache_key nodeid outcome duration_ms \
+             commit_sha witness_128b confidence_tier created_at_epoch_s hit_count",
+        ),
+        (
+            "collection_empty_cache",
+            "role project_fp collection_env_fp cache_key file_path deselected_count \
+             commit_sha confidence_tier created_at_epoch_s hit_count",
+        ),
+    ] {
+        let mut rows = columns.query([table])?;
+        let mut expected = schema.split_ascii_whitespace();
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            let ty = match name.as_str() {
+                "duration_ms" => "REAL",
+                "created_at_epoch_s" | "hit_count" | "deselected_count" => "INTEGER",
+                _ => "TEXT",
+            };
+            // Both tables use their first four columns, in order, as the
+            // composite key for partitioned reads and ON CONFLICT writes.
+            let pk = if count < 4 { count + 1 } else { 0 };
+            anyhow::ensure!(
+                expected.next() == Some(name.as_str())
+                    && row.get::<_, String>(1)?.eq_ignore_ascii_case(ty)
+                    && row.get::<_, bool>(2)?
+                    && row.get::<_, i32>(3)? == pk
+                    && row.get::<_, i32>(4)? == 0,
+                "incompatible SQLite CAS schema for {table}"
+            );
+            count += 1;
+        }
+        // A new cache, or one predating empty-collection caching, is
+        // initialized additively by init_schema.
+        anyhow::ensure!(
+            count == 0 || expected.next().is_none(),
+            "incomplete SQLite CAS schema for {table}"
+        );
+    }
+    Ok(())
+}
+
 fn row_to_empty_collection_entry(
     r: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<CachedEmptyCollectionEntry> {
@@ -641,6 +698,97 @@ mod tests {
             created_at_epoch_s: id,
             hit_count: 0,
         }
+    }
+
+    #[test]
+    fn readonly_cache_is_unavailable_before_any_results_are_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cas_cache.sqlite3");
+        drop(CasTestCache::open(&path).unwrap());
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        // A privileged test process may still be able to write this file.
+        let writable = std::fs::OpenOptions::new().write(true).open(&path).is_ok();
+        let result = CasTestCache::open(&path);
+        std::fs::set_permissions(&path, original).unwrap();
+        if !writable {
+            assert!(
+                result.is_err(),
+                "a read-only cache cannot accept new results"
+            );
+        }
+        assert!(CasTestCache::open(&path).is_ok());
+    }
+
+    #[test]
+    fn incompatible_cache_tables_are_rejected_without_modifying_the_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cas_cache.sqlite3");
+        // Enough columns to create both indexes, but not enough for a lookup.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE test_cache(role TEXT NOT NULL, project_fp TEXT NOT NULL,
+                    nodeid TEXT NOT NULL, created_at_epoch_s INTEGER NOT NULL);
+                 INSERT INTO test_cache VALUES ('agent', 'project', 'preserve', 1);",
+            )
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let error = CasTestCache::open(&path).err().unwrap();
+        assert!(
+            error.to_string().contains("schema for test_cache"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn missing_empty_cache_is_created_but_wrong_partition_key_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cas_cache.sqlite3");
+        let mut cache = CasTestCache::open(&path).unwrap();
+        cache.put_passing_batch(&[candidate(1)]).unwrap();
+        cache
+            .conn
+            .execute_batch("DROP TABLE collection_empty_cache")
+            .unwrap();
+        drop(cache);
+
+        let cache = CasTestCache::open(&path).unwrap();
+        let stats = cache.stats().unwrap();
+        assert_eq!(stats.total_entries, 1);
+        assert_eq!(stats.empty_collection_entries, 0);
+        let ddl: String = cache
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='collection_empty_cache'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        cache
+            .conn
+            .execute_batch("DROP TABLE collection_empty_cache")
+            .unwrap();
+        cache
+            .conn
+            .execute_batch(&ddl.replace(
+                "PRIMARY KEY (role, project_fp,",
+                "PRIMARY KEY (project_fp, role,",
+            ))
+            .unwrap();
+        drop(cache);
+        let before = std::fs::read(&path).unwrap();
+        let error = CasTestCache::open(&path).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("schema for collection_empty_cache"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

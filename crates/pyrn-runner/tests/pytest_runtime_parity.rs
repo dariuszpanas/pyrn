@@ -1,0 +1,256 @@
+//! Native pytest session features, including inputs that cannot be result-cached.
+use std::fs;
+use std::process::Command;
+
+use pyrn_runner::{RunConfig, UnifiedRunOptions, execute_cold_run, execute_unified_run};
+
+fn project() -> Option<(tempfile::TempDir, RunConfig)> {
+    let python = std::env::var("PYRN_TEST_PYTHON").unwrap_or_else(|_| "python".to_owned());
+    if !Command::new(&python)
+        .args(["-c", "import pytest"])
+        .output()
+        .is_ok_and(|p| p.status.success())
+    {
+        assert!(
+            std::env::var_os("PYRN_TEST_PYTHON").is_none(),
+            "pytest unavailable in {python}"
+        );
+        return None;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    let run = RunConfig {
+        project_root: root,
+        cache_dir: Some(tmp.path().join("cache")),
+        python_exe: python,
+        workers: Some(2),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned())].into(),
+        ..RunConfig::default()
+    };
+    Some((tmp, run))
+}
+
+#[tokio::test]
+async fn pytest_cache_is_persistent_and_mutable_even_with_result_cache() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = run.project_root.clone();
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ncache_dir = custom-cache\n",
+    )
+    .unwrap();
+    let file = root.join("tests/test_cache.py");
+    fs::write(
+        &file,
+        r#"def test_fixture(cache, pytestconfig):
+    assert cache is pytestconfig.cache
+    assert cache.mkdir("plugin").is_dir()
+    assert cache.get("example/fixture", None) is None
+    cache.set("example/fixture", 1)
+
+def test_indirect(request):
+    cache = request.config.cache
+    assert cache.get("example/direct", None) is None
+    cache.set("example/direct", 1)
+"#,
+    )
+    .unwrap();
+    let opts = UnifiedRunOptions {
+        run: run.clone(),
+        cache: true,
+        ..Default::default()
+    };
+    let first = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(first.passed, 2, "{first:?}");
+    assert!(root.join("custom-cache/v/example/fixture").is_file());
+    assert!(!root.join("custom-cache/v/cache/nodeids").exists());
+    let second = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((second.tests_cached, second.failed), (0, 2), "{second:?}");
+
+    run.extra_pytest_args.push("--cache-clear".into());
+    let refused = execute_cold_run(&run).await;
+    assert!(!refused.is_ok_and(|report| report.exit_code == 0));
+    assert!(root.join("custom-cache/v/example/fixture").is_file());
+    run.extra_pytest_args.clear();
+
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = -p no:cacheprovider\n",
+    )
+    .unwrap();
+    fs::write(
+        &file,
+        r#"def test_disabled(request):
+    assert getattr(request.config, 'cache', None) is None
+    assert not request.config.pluginmanager.hasplugin('cacheprovider')
+"#,
+    )
+    .unwrap();
+    run.workers = Some(1);
+    let disabled = execute_cold_run(&run).await.unwrap();
+    assert_eq!(disabled.passed, 1, "{disabled:?}");
+}
+
+#[tokio::test]
+async fn stepwise_uses_one_collection_and_resumes_from_the_last_failure() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = run.project_root.clone();
+    fs::write(root.join("pytest.ini"), "[pytest]\naddopts = --sw\n").unwrap();
+    for (letter, assertion) in [
+        ("a", "True"),
+        ("b", "Path('fixed').exists()"),
+        ("c", "True"),
+    ] {
+        fs::write(
+            root.join(format!("tests/test_{letter}.py")),
+            format!(
+                r#"from pathlib import Path
+def test_{letter}():
+    with Path('order').open('a') as f:
+        f.write('{letter}')
+    assert {assertion}
+"#,
+            ),
+        )
+        .unwrap();
+    }
+    let first = execute_unified_run(&UnifiedRunOptions {
+        run: run.clone(),
+        cache: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(first.cas_reads_bypassed);
+    let first = first.report;
+    assert_eq!((first.passed, first.failed), (1, 1), "{first:?}");
+    assert_eq!(fs::read_to_string(root.join("order")).unwrap(), "ab");
+    fs::write(root.join("fixed"), "").unwrap();
+    fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    run.extra_pytest_args = vec!["--stepwise".into()];
+    let retry = execute_unified_run(&UnifiedRunOptions {
+        run,
+        cache: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(
+        (retry.passed, retry.failed, retry.tests_cached),
+        (2, 0, 0),
+        "{retry:?}"
+    );
+    assert_eq!(fs::read_to_string(root.join("order")).unwrap(), "abbc");
+}
+
+#[tokio::test]
+async fn explicit_encoding_and_importlib_preserve_the_callers_search_path() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = run.project_root.clone();
+    run.env_overrides.insert("PYTHONUTF8".into(), "0".into());
+    run.env_overrides
+        .insert("PYTHONPATH".into(), pyrn_runner::ENV_REMOVE_SENTINEL.into());
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\naddopts = --import-mode=importlib\n",
+    )
+    .unwrap();
+    fs::write(root.join("private_helper.py"), "x = 1\n").unwrap();
+    fs::write(
+        root.join("tests/test_path.py"),
+        r#"import sys
+from importlib.util import find_spec
+
+def test_path(pytestconfig):
+    assert sys.flags.utf8_mode == 0
+    assert (find_spec("private_helper") is None) == (pytestconfig.getoption("importmode") == "importlib")
+"#,
+    )
+    .unwrap();
+    for args in [vec![], vec!["--import-mode".into(), "prepend".into()]] {
+        run.extra_pytest_args = args;
+        let rep = execute_cold_run(&run).await.unwrap();
+        assert_eq!(rep.passed, 1, "{rep:?}");
+    }
+}
+
+#[tokio::test]
+async fn xdist_identities_are_session_scoped_only_for_an_enabled_distribution() {
+    let Some((tmp, mut run)) = project() else {
+        return;
+    };
+    let root = run.project_root.clone();
+    let site = tmp.path().join("plugins");
+    let dist = site.join("pytest_xdist-0.0.dist-info");
+    fs::create_dir_all(&dist).unwrap();
+    fs::create_dir_all(site.join("xdist")).unwrap();
+    fs::write(dist.join("METADATA"), "Name: pytest-xdist\nVersion: 0.0\n").unwrap();
+    fs::write(
+        dist.join("entry_points.txt"),
+        "[pytest11]\nxdist = xdist.plugin\n",
+    )
+    .unwrap();
+    fs::write(
+        site.join("xdist/__init__.py"),
+        "raise AssertionError('unexpected xdist import')\n",
+    )
+    .unwrap();
+    run.env_overrides
+        .insert("PYTHONPATH".into(), site.to_string_lossy().into_owned());
+    run.env_overrides.insert(
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(),
+        pyrn_runner::ENV_REMOVE_SENTINEL.into(),
+    );
+    fs::write(
+        root.join(".pyrn.toml"),
+        "[runner]\nxdist_worker_id = true\n",
+    )
+    .unwrap();
+    for letter in ["a", "b"] {
+        fs::write(
+            root.join(format!("tests/test_{letter}.py")),
+            r#"import os
+from pathlib import Path
+import uuid
+
+def test_ids(worker_id, testrun_uid):
+    assert worker_id == os.environ["PYTEST_XDIST_WORKER"]
+    assert worker_id.startswith("gw")
+    assert uuid.UUID(testrun_uid).hex == testrun_uid
+    Path(Path(__file__).stem).write_text(testrun_uid)
+"#,
+        )
+        .unwrap();
+    }
+    let mut previous = String::new();
+    for _ in 0..2 {
+        let report = execute_unified_run(&UnifiedRunOptions {
+            run: run.clone(),
+            cache: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .report;
+        assert_eq!((report.passed, report.tests_cached), (2, 0), "{report:?}");
+        let uid = fs::read_to_string(root.join("test_a")).unwrap();
+        assert_eq!(uid, fs::read_to_string(root.join("test_b")).unwrap());
+        assert_ne!(uid, previous);
+        previous = uid;
+    }
+    run.extra_pytest_args = vec!["-p".into(), "no:xdist".into()];
+    let disabled = execute_cold_run(&run).await.unwrap();
+    assert_ne!(disabled.exit_code, 0, "{disabled:?}");
+    assert!(
+        format!("{:?}", disabled.results).contains("fixture 'worker_id' not found"),
+        "{disabled:?}"
+    );
+}

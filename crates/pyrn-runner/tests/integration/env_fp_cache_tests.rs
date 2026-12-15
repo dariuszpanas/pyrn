@@ -618,7 +618,7 @@ async fn interpreter_path_change_reruns_dependent_tests_and_preserves_portable_h
     let check = std::process::Command::new(&python)
         .args([
             "-c",
-            "import sys; raise SystemExit(not (hasattr(sys, 'monitoring') and sys.prefix != sys.base_prefix))",
+            "import sys; raise SystemExit(sys.prefix == sys.base_prefix)",
         ])
         .status()
         .expect("check test interpreter");
@@ -632,16 +632,9 @@ async fn interpreter_path_change_reruns_dependent_tests_and_preserves_portable_h
     let copy = std::process::Command::new(&python)
         .args([
             "-c",
-            r#"import json, os, shutil, sys
+            r#"import json, shutil, sys
 shutil.copytree(sys.prefix, sys.argv[1], symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
-guarded = (
-    sys.implementation.name == 'cpython'
-    and sys.version_info[:2] == (3, 12)
-    and os.path.abspath(sys.prefix) == sys.prefix
-    and 'sitecustomize' not in sys.modules
-    and 'usercustomize' not in sys.modules
-)
-print(json.dumps([sys.prefix, guarded]))"#,
+print(json.dumps(sys.prefix))"#,
         ])
         .arg(&second_env)
         .output()
@@ -651,8 +644,7 @@ print(json.dumps([sys.prefix, guarded]))"#,
         "copy active virtual environment: {}",
         String::from_utf8_lossy(&copy.stderr),
     );
-    let (original_prefix, can_verify_normalization): (String, bool) =
-        serde_json::from_slice(&copy.stdout).expect("original prefix and guard support");
+    let original_prefix: String = serde_json::from_slice(&copy.stdout).expect("original prefix");
     let prefix_literal = serde_json::to_string(&original_prefix).unwrap();
     let other_python = second_env.join(if cfg!(windows) {
         "Scripts/python.exe"
@@ -713,33 +705,34 @@ print(json.dumps([sys.prefix, guarded]))"#,
     let warm = execute_unified_run_with_env(&original, Some(&env))
         .await
         .unwrap();
-    assert_eq!(
-        warm.report.tests_cached,
-        1 + usize::from(can_verify_normalization),
-        "{:?}",
-        warm.report.results,
-    );
-    let normalized_outcome = if can_verify_normalization {
-        TestOutcome::Cached
-    } else {
-        TestOutcome::Passed
+    // Both direct and normalized sys.prefix reads are interpreter-specific.
+    // Only the result that depends on neither may travel to another venv.
+    let assert_portable_hit = |report: &pyrn_runner::protocol::RunReport, dependent| {
+        assert_eq!(report.tests_cached, 1, "{:?}", report.results);
+        assert_eq!(report.results.len(), 3);
+        for (nodeid, outcome) in [
+            ("test_prefix.py::test_prefix", dependent),
+            ("test_normalized_prefix.py::test_normalized", dependent),
+            ("test_portable.py::test_portable", TestOutcome::Cached),
+        ] {
+            assert!(
+                report
+                    .results
+                    .iter()
+                    .any(|r| r.nodeid == nodeid && r.outcome == outcome),
+                "{nodeid}: {:?}",
+                report.results
+            );
+        }
     };
-    assert!(warm.report.results.iter().any(|row| {
-        row.nodeid == "test_normalized_prefix.py::test_normalized"
-            && row.outcome == normalized_outcome
-    }));
+    assert_portable_hit(&warm.report, TestOutcome::Passed);
 
     let relocated = make_opts(other_python.to_string_lossy().into_owned());
     let changed = execute_unified_run_with_env(&relocated, Some(&env))
         .await
         .unwrap();
     assert_eq!(changed.report.failed, 2, "{:?}", changed.report.results);
-    assert_eq!(changed.report.results.len(), 3);
-    assert_eq!(
-        changed.report.tests_cached, 1,
-        "{:?}",
-        changed.report.results
-    );
+    assert_portable_hit(&changed.report, TestOutcome::Failed);
     let changed_again = execute_unified_run_with_env(&relocated, Some(&env))
         .await
         .unwrap();
@@ -748,11 +741,7 @@ print(json.dumps([sys.prefix, guarded]))"#,
         "{:?}",
         changed_again.report.results
     );
-    assert_eq!(
-        changed_again.report.tests_cached, 1,
-        "{:?}",
-        changed_again.report.results
-    );
+    assert_portable_hit(&changed_again.report, TestOutcome::Failed);
 
     let returned = execute_unified_run_with_env(&original, Some(&env))
         .await
@@ -761,11 +750,7 @@ print(json.dumps([sys.prefix, guarded]))"#,
     let rewarmed = execute_unified_run_with_env(&original, Some(&env))
         .await
         .unwrap();
-    assert_eq!(
-        rewarmed.report.tests_cached, warm.report.tests_cached,
-        "{:?}",
-        rewarmed.report.results
-    );
+    assert_portable_hit(&rewarmed.report, TestOutcome::Passed);
 
     write_file(&prefix_dependency, b"EXPECTED = 'a different prefix'\n");
     let prefix_edited = execute_unified_run_with_env(&original, Some(&env))

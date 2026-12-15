@@ -889,7 +889,7 @@ fn action_yml_execute_step_runs_end_to_end_with_trace_quoting_targets_and_crlf()
 }
 
 #[test]
-fn cli_cache_run_respects_gitignore_for_directory_discovery_and_runs_explicit_target() {
+fn cli_cache_run_includes_gitignored_tests_in_directory_and_explicit_targets() {
     let Some(python) = find_test_python() else {
         return;
     };
@@ -897,9 +897,7 @@ fn cli_cache_run_respects_gitignore_for_directory_discovery_and_runs_explicit_ta
     let cache_dir = tempfile::tempdir().expect("temp cache");
     init_sample_git_repo(repo.path());
 
-    // Ignore generated test file in `.gitignore`: directory discovery under `--cache` must
-    // exclude it consistently with uncached runs, while explicitly targeting the file must still
-    // execute it.
+    // Pytest collects this generated file under both directory and explicit targets.
     fs::write(
         repo.path().join(".gitignore"),
         "__pycache__/\n*.pyc\n.pytest_cache/\ntests/test_generated.py\n",
@@ -939,8 +937,8 @@ fn cli_cache_run_respects_gitignore_for_directory_discovery_and_runs_explicit_ta
     let dir_parsed: serde_json::Value = serde_json::from_slice(&dir_out.stdout).unwrap();
     assert_eq!(
         dir_parsed["receipt"]["tests_passed"].as_u64(),
-        Some(2),
-        "expected only tracked test_a + test_b to execute during directory discovery, got: {dir_parsed}"
+        Some(3),
+        "expected both tracked tests and the generated test, got: {dir_parsed}"
     );
 
     let explicit_out = Command::new(bin)

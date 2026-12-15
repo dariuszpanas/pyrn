@@ -75,7 +75,17 @@ irm https://dariuszpanas.github.io/pyrn/install.ps1 | iex
 
 ### Everyday CLI Usage
 
-From your project's root, start with the same environment you use for pytest.
+> The examples below describe the unreleased 0.8.0 changes. With version
+> 0.7.0, use an explicit `run` and `--fail-on-empty` to reject an empty suite.
+
+Activate the environment you use for pytest. You can omit `run`, as in
+`pyrn tests/test_cli.py -vv`. In a subdirectory, PyRN looks upward for project
+configuration and limits default discovery to the current subtree.
+
+PyRN honors configured coverage thresholds and JUnit reports. A selection
+that unexpectedly collects no tests exits 5. Result caching is opt-in.
+Use `@pytest.mark.no_cache` for a test that depends on external state.
+For a fresh verification run, omit both `--cache` and `--tia`.
 
 ```sh
 pyrn doctor
@@ -164,7 +174,7 @@ Downstream Rust tools can depend on `pyrn-core` with `default-features = false` 
 | `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), stopped daemon status, or unhealthy `pyrn doctor` |
 | `2` | Collection error, invalid CLI usage, configuration error, or operational/runtime error |
 | `4` | Pytest usage error (invalid `-m` / `-k` filter expression or missing explicit `file::nodeid` target) |
-| `5` | Non-TIA `pyrn run` collected 0 tests and served 0 cache hits with `--fail-on-empty` (or `--no-tests-exit-code 5`) |
+| `5` | Unexpected empty collection, including a filter matching nothing. Use `--allow-empty` or `--no-tests-exit-code 0` to allow it. A verified zero-impact plan and actual cache hits still succeed. |
 
 ## Project Status
 

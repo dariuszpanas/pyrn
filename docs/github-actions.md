@@ -14,6 +14,10 @@ PyRN detects a project `.venv`. You can also set the `python` input.
 
 ## Selecting the pyrn version
 
+!!! note "Unreleased"
+    The development Action defaults to failing empty test selections. For a
+    workflow pinned to 0.7.0, set `fail-on-empty: true` explicitly.
+
 Use `dariuszpanas/pyrn@v0.7.0` to install the 0.7.0 CLI. When you omit `version`,
 the Action reads the package version from its own checkout. Even `@main` downloads
 a published binary. Set `version` explicitly to select a different release.
@@ -193,8 +197,8 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `ignore` | `""` | Newline-separated test paths or directories to ignore (`--ignore`) for `run` and `plan`. |
 | `ignore-glob` | `""` | Newline-separated glob patterns to ignore (`--ignore-glob`) for `run` and `plan`. |
 | `collect-only` | `"false"` | Collect matching tests inside workers without executing test bodies (`--collect-only`). |
-| `fail-on-empty` | `"false"` | Fail with exit code `5` (or `no-tests-exit-code`) when a non-TIA run collects 0 tests (`--fail-on-empty`). |
-| `no-tests-exit-code` | `""` | Custom exit code when a non-TIA run collects 0 tests (`--no-tests-exit-code`). |
+| `fail-on-empty` | `"true"` | Fail on unexpected empty selection. Set to `false` to allow an empty suite. |
+| `no-tests-exit-code` | `""` | Override the empty selection exit code, including when `fail-on-empty` is false. |
 | `targets` | `""` | Space- or newline-separated test files, directories, or parametrized nodeids for `run` (preserves spaces inside `[...]` brackets and quotes). |
 | `cov-sysmon` | `"false"` | Enable built-in Python 3.12+ `COVERAGE_CORE=sysmon` capture and shard merge. |
 | `cov-branch` | `"false"` | Enable branch coverage measurement (`--cov-branch`; implies `--cov-sysmon`). |
@@ -245,7 +249,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `pythonwarnings` | `""` | Newline-separated Python warning filters forwarded as `-W SPEC`. |
 | `top-slow` | `""` | Number of slowest tests/files shown in diagnostics (`--top-slow` / `--durations`; `0` disables). |
 | `show-failures` | `""` | Maximum failures/flakes displayed in human diagnostics (`--show-failures`). |
-| `no-fast-path` | `"false"` | Disable direct fast-path execution (`--no-fast-path`; note pytest 8+'s built-in `threadexception` and `unraisableexception` plugins already use full protocol unless disabled via `extra-args`). |
+| `no-fast-path` | `"false"` | Compatibility input. Every executed item uses pytest. |
 | `no-shard-heavy` | `"false"` | Disable heavy-file sharding in the affinity LPT scheduler (`--no-shard-heavy`). |
 | `no-sqlite-template` | `"false"` | Disable SQLite migration template cloning (`--no-sqlite-template`). |
 | `all-files` | `"false"` | List every selected file in `plan` output (`--all-files`). |
@@ -257,14 +261,14 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 
 | Output | Description |
 | --- | --- |
-| `exit-code` | Exit code (`0` pass/flaky, `1` test failure/timeout, `2` collection/config/operational error, `4` pytest usage error, `5` no tests collected when `fail-on-empty` / `no-tests-exit-code` is enabled). |
+| `exit-code` | Exit code (`0` pass/flaky, `1` test failure/timeout, `2` collection/config/operational error, `4` pytest usage error, `5` unexpected empty selection by default). |
 | `verdict` | Receipt verdict (`pass`, `flaky`, `failed`, `timed_out`, `config_error`). |
 | `passed` | Number of passed tests. |
 | `failed` | Number of failed, errored, crashed, or timed-out tests. |
 | `cached` | Number of tests served from CAS cache. |
 | `skipped` | Number of skipped tests. |
 | `wall-ms` | End-to-end wall-clock runtime in milliseconds. |
-| `fast-path-pct` | Percentage of executed tests handled by the direct fast-path (`0.0` on standard pytest 8+ runs unless `-p no:threadexception -p no:unraisableexception` is passed in `extra-args`). |
+| `fast-path-pct` | Compatibility output, zero for runs using the full pytest protocol. |
 | `receipt-path` | Persisted `CompactReceipt` path when `receipt-out` is set and written by the current invocation. |
 | `coverage-path` | Merged coverage path when `command: run`, `cov-out` (or `COVERAGE_FILE` with coverage enabled) is set, and written by the current invocation. |
 | `junitxml-path` | Written JUnit XML report path when `command: run`, `junitxml` is set, and written by the current invocation. |

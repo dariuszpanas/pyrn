@@ -44,6 +44,218 @@ fn pyrn_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pyrn")
 }
 
+#[test]
+fn nested_run_inherits_parent_fixtures_without_selecting_siblings() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let tests = root.join("tests");
+    fs::create_dir_all(&tests).unwrap();
+    fs::create_dir(root.join("other")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = ['other']\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        "import pytest\n@pytest.fixture\ndef parent_value(): return 42\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("other/test_sibling.py"),
+        "def test_sibling(): assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        tests.join("test_child.py"),
+        r#"import pytest
+from pathlib import Path
+
+@pytest.mark.parametrize("n", [1, 2], ids=["one::a", "two"])
+def test_child(n, parent_value, pytestconfig):
+    assert parent_value == 42
+    assert pytestconfig.rootpath == Path(__file__).resolve().parents[1]
+"#,
+    )
+    .unwrap();
+    fs::write(tests.join("local.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        tests.join("local.py"),
+        "def test_local(pytestconfig): assert pytestconfig.rootpath.name == 'tests'\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], expected: u64| {
+        let out = Command::new(pyrn_bin())
+            .current_dir(&tests)
+            .args([
+                "run",
+                "--json",
+                "-w",
+                "1",
+                "--python",
+                &python,
+                "--cache-dir",
+            ])
+            .arg(tmp.path().join("cache"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["receipt"]["tests_passed"], expected, "{report}");
+    };
+    run(&[], 2);
+    run(&["test_child.py::test_child[one::a]"], 1);
+    run(&["--repo", ".", "local.py"], 1);
+    run(&["--config-file", "local.ini", "local.py"], 1);
+}
+
+#[test]
+fn activated_python_precedes_local_environments_and_explicit_python_wins() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        root.join("tests/test_python.py"),
+        "import os, sys\nfrom pathlib import Path\ndef test_python(): assert Path(sys.prefix).name == os.environ['EXPECTED_ENV']\n",
+    )
+    .unwrap();
+    // Use the provisioned pytest offline. Leave .venv sterile for the first run.
+    let setup = Command::new(&python)
+        .current_dir(&root)
+        .args([
+            "-c",
+            r#"import pathlib, pytest, subprocess, sys, venv
+for name in ('.venv', 'env'):
+    venv.create(name, with_pip=False)
+    if name == 'env':
+        exe = pathlib.Path(name) / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
+        site = subprocess.check_output([str(exe), '-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'], text=True).strip()
+        link = pathlib.Path(site) / 'shared.pth'
+        link.write_text(str(pathlib.Path(pytest.__file__).resolve().parents[1]) + '\n')
+        print(link.relative_to(pathlib.Path(name).resolve()))
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    let run = |active: Option<&str>, explicit: bool, expected: &str| {
+        let mut cmd = Command::new(pyrn_bin());
+        cmd.current_dir(root.join("tests"))
+            .args(["run", "--json", "-w", "1", "--cache-dir"])
+            .arg(tmp.path().join("cache"))
+            .env_remove("PYRN_PYTHON")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("UV_PROJECT_ENVIRONMENT")
+            .env_remove("CONDA_PREFIX")
+            .env_remove("PYTHONPATH")
+            .env("EXPECTED_ENV", expected);
+        if let Some(key) = active {
+            cmd.env(key, root.join("env"));
+        }
+        if explicit {
+            cmd.arg("--python").arg(if cfg!(windows) {
+                "../.venv/Scripts/python.exe"
+            } else {
+                "../.venv/bin/python"
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{active:?} {explicit}: {out:?}");
+    };
+    run(Some("VIRTUAL_ENV"), false, "env");
+    run(None, false, "env");
+    // Outside the project, PATH can contain a tool's isolated Python before
+    // the user's working environment, even without VIRTUAL_ENV.
+    let bin = if cfg!(windows) { "Scripts" } else { "bin" };
+    let isolated = tmp.path().join("isolated");
+    fs::create_dir(&isolated).unwrap();
+    fs::write(isolated.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::copy(
+        root.join("tests/test_python.py"),
+        isolated.join("test_python.py"),
+    )
+    .unwrap();
+    let from_path = |entries: &[&str]| {
+        let path =
+            std::env::join_paths(entries.iter().map(|name| root.join(name).join(bin))).unwrap();
+        Command::new(pyrn_bin())
+            .current_dir(&isolated)
+            .args(["run", "--json"])
+            .env_remove("PYRN_PYTHON")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("UV_PROJECT_ENVIRONMENT")
+            .env_remove("CONDA_PREFIX")
+            .env_remove("PYTHONPATH")
+            .env("PATH", path)
+            .env("EXPECTED_ENV", "env")
+            .output()
+            .unwrap()
+    };
+    let missing = from_path(&[".venv"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--python"));
+    let valid = from_path(&[".venv", "env"]);
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let link = String::from_utf8(setup.stdout).unwrap();
+    fs::copy(
+        root.join("env").join(link.trim()),
+        root.join(".venv").join(link.trim()),
+    )
+    .unwrap();
+    for key in ["VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "CONDA_PREFIX"] {
+        run(Some(key), false, "env");
+    }
+    run(Some("VIRTUAL_ENV"), true, ".venv");
+}
+
+#[cfg(windows)]
+#[test]
+fn automatic_python_does_not_launch_a_windows_store_alias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let aliases = tmp.path().join("Microsoft/WindowsApps");
+    fs::create_dir_all(&aliases).unwrap();
+    fs::write(aliases.join("python.exe"), "").unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(pyrn_bin())
+            .current_dir(tmp.path())
+            .args(args)
+            .env_remove("PYRN_PYTHON")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("UV_PROJECT_ENVIRONMENT")
+            .env_remove("CONDA_PREFIX")
+            .env("PATH", &aliases)
+            .output()
+            .unwrap()
+    };
+    let out = invoke(&["run", "--repo", "."]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Windows Store Python aliases"),
+        "{out:?}"
+    );
+    let missing = invoke(&["run", "--repo", ".", "missing.py"]);
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("does not exist"),
+        "{missing:?}"
+    );
+    let cache = invoke(&["cache", "status", "--cache-dir", "cache", "--json"]);
+    assert!(cache.status.success(), "{cache:?}");
+    assert!(tmp.path().join("cache/agent/cas_cache.sqlite3").is_file());
+}
+
 pub(super) fn git_ok(repo: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -105,6 +317,38 @@ fn removed_consumers_plan_needs_an_exact_git_base() {
         plan(&["--base", "HEAD"])["impact"]["effective_tier"],
         "full_verified"
     );
+}
+
+#[test]
+fn utf16_pyrn_toml_is_rejected_on_disk_and_in_the_plan_tree() {
+    // Windows PowerShell 5.1 redirects text to UTF-16 LE with a BOM by default.
+    let config = "\u{feff}ignore = ['tests']\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    for name in [".pyrn.toml", "pyrn.toml"] {
+        let repo = tempfile::tempdir().unwrap();
+        fs::write(repo.path().join(name), &config).unwrap();
+        for args in [
+            &["config", "show", "--json"][..],
+            &["plan", "--changed", "test_ok.py", "--json"],
+        ] {
+            let out = Command::new(pyrn_bin())
+                .current_dir(repo.path())
+                .args(args)
+                .args(["--repo", "."])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!(
+                    "invalid pyrn configuration: {name}: expected UTF-8"
+                )),
+                "{args:?}: {stderr}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -788,7 +1032,8 @@ fn base_ref_authority_isolates_cas_across_different_base_configs_and_hits_same_b
         ])
         .output()
         .unwrap();
-    assert_eq!(seed_empty_coll.status.code(), Some(0));
+    // An empty collection remains an empty pytest run even when it can be memoized.
+    assert_eq!(seed_empty_coll.status.code(), Some(5));
 
     let hit_empty_coll = Command::new(pyrn_bin())
         .args([
@@ -811,7 +1056,7 @@ fn base_ref_authority_isolates_cas_across_different_base_configs_and_hits_same_b
         ])
         .output()
         .unwrap();
-    assert_eq!(hit_empty_coll.status.code(), Some(0));
+    assert_eq!(hit_empty_coll.status.code(), Some(5));
     let seed_empty_json: serde_json::Value =
         serde_json::from_slice(&seed_empty_coll.stdout).unwrap();
     let seed_summary = seed_empty_json["receipt"]["summary"].as_str().unwrap_or("");

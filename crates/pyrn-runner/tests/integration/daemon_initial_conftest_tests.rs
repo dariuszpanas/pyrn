@@ -13,7 +13,7 @@ use pyrn_runner::daemon::{
     DaemonServeConfig, daemon_status, daemon_stop, execute_via_daemon, serve_daemon,
 };
 use pyrn_runner::protocol::{DaemonResponse, SlotRole};
-use pyrn_runner::supervisor::RunConfig;
+use pyrn_runner::supervisor::{RunConfig, execute_cold_run};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -103,6 +103,450 @@ fn read_pid_set(dir: &Path) -> BTreeSet<String> {
         let _ = fs::remove_file(entry.path());
     }
     out
+}
+
+#[tokio::test]
+async fn cold_and_warm_requests_seed_only_initial_conftest_hooks() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(
+        &repo,
+        "tests/conftest.py",
+        "def pytest_addoption(parser): parser.addoption('--fruit', default='pear')\n",
+    );
+    write_rel(
+        &repo,
+        "tests_other/conftest.py",
+        "def pytest_sessionstart(session): session.started = True\n",
+    );
+    let checks = "def test_startup(request):\n    assert request.session.started\n    assert request.config.getoption('fruit') == 'apple'\n";
+    for file in ["test_root.py", "tests/test_a.py", "tests_other/test_b.py"] {
+        write_rel(&repo, file, checks);
+    }
+    write_rel(
+        &repo,
+        "other.py",
+        "def test_unrelated(request):\n    assert not hasattr(request.session, 'started')\n    assert request.config.getoption('fruit', None) is None\n",
+    );
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.clone()),
+        extra_pytest_args: vec!["--fruit=apple".into()],
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let cold = execute_cold_run(&cfg).await.unwrap();
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let warm = execute_via_daemon(&cfg).await.unwrap();
+    // Cache hits can narrow an originally untargeted run to one file.
+    cfg.explicit_init_paths = Some(BTreeSet::new());
+    cfg.targets = vec!["test_root.py".into()];
+    let filtered_warm = execute_via_daemon(&cfg).await.unwrap();
+    let filtered_cold = execute_cold_run(&cfg).await.unwrap();
+    cfg.explicit_init_paths = None;
+    cfg.targets = vec!["other.py".into()];
+    cfg.extra_pytest_args.clear();
+    let isolated = execute_via_daemon(&cfg).await.unwrap();
+    stop_daemon(&repo, &cache, &python, handle).await;
+    let targeted = execute_cold_run(&cfg).await.unwrap();
+    for report in [cold, warm] {
+        assert_eq!((report.exit_code, report.passed), (0, 3), "{report:?}");
+        assert_eq!(report.worker_restarts, 0, "{report:?}");
+    }
+    for report in [filtered_cold, filtered_warm, isolated, targeted] {
+        assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+    }
+}
+
+#[tokio::test]
+async fn generated_indirect_scope_keeps_package_setup_once_after_worker_startup() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(&repo, "tests/__init__.py", "");
+    write_rel(
+        &repo,
+        "tests/conftest.py",
+        r#"from pathlib import Path
+import pytest
+
+@pytest.fixture
+def shared(request):
+    assert request.scope == "package"
+    with (Path(__file__).resolve().parents[2] / "events").open("a") as log:
+        print("setup", file=log)
+    yield request.param
+    with (Path(__file__).resolve().parents[2] / "events").open("a") as log:
+        print("teardown", file=log)
+
+def pytest_generate_tests(metafunc):
+    if "shared" in metafunc.fixturenames:
+        metafunc.parametrize("shared", [42], indirect=True, scope="package")
+"#,
+    );
+    for file in ["tests/test_a.py", "tests/test_b.py"] {
+        write_rel(
+            &repo,
+            file,
+            "def test_shared(shared): assert shared == 42\n",
+        );
+    }
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(2),
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let cold = execute_cold_run(&cfg).await.unwrap();
+    let handle = start_daemon(&repo, &cache, &python, 2).await;
+    let warm = execute_via_daemon(&cfg).await.unwrap();
+    stop_daemon(&repo, &cache, &python, handle).await;
+    for report in [cold, warm] {
+        assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
+        let schedule = report.schedule_diagnostics.as_ref().unwrap();
+        assert_eq!(schedule.package_grouped_files, 2, "{schedule:?}");
+    }
+    let log = fs::read_to_string(tmp.path().join("events")).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["setup", "teardown", "setup", "teardown"]
+    );
+}
+
+#[tokio::test]
+async fn generated_scopes_reuse_only_instances_that_survive_session_teardown_boundaries() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    // No __init__.py. Pytest makes the session the owner of both promotions.
+    write_rel(
+        &repo,
+        "tests/conftest.py",
+        r#"from pathlib import Path
+import pytest
+
+def resource(request):
+    with (Path(__file__).resolve().parents[2] / "events").open("a") as log:
+        print(request.scope, file=log)
+    return request.param
+
+per_session = pytest.fixture(resource)
+per_package = pytest.fixture(resource)
+per_function = pytest.fixture(resource)
+
+def pytest_generate_tests(metafunc):
+    for scope in ("session", "package", "function"):
+        metafunc.parametrize("per_" + scope, [42], indirect=True, scope=scope)
+"#,
+    );
+    for file in ["tests/test_a.py", "tests/test_b.py"] {
+        write_rel(
+            &repo,
+            file,
+            "def test_read(per_session, per_package, per_function):\n    assert per_session == per_package == per_function == 42\n",
+        );
+    }
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let cold = execute_cold_run(&cfg).await.unwrap();
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let warm = execute_via_daemon(&cfg).await.unwrap();
+    stop_daemon(&repo, &cache, &python, handle).await;
+    for report in [cold, warm] {
+        assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
+        assert_eq!(report.schedule_diagnostics.unwrap().scheduled_units, 2);
+    }
+    let log = fs::read_to_string(tmp.path().join("events")).unwrap();
+    for (scope, expected) in [("session", 2), ("package", 2), ("function", 4)] {
+        assert_eq!(
+            log.lines().filter(|s| *s == scope).count(),
+            expected,
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_fixture_cwd_survives_units_but_test_local_chdir_does_not() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(&repo, "work/input", "session");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os
+from pathlib import Path
+import pytest
+
+@pytest.fixture(scope="session", autouse=True)
+def live_cwd():
+    original = Path.cwd()
+    assert original == Path(__file__).resolve().parent
+    os.chdir("work")
+    try:
+        yield
+        assert Path.cwd() == original / "work"
+    finally:
+        os.chdir(original)
+"#,
+    );
+    for file in ["test_a.py", "test_b.py"] {
+        write_rel(
+            &repo,
+            file,
+            r#"import os
+from pathlib import Path
+
+# Pytest normally collects both modules before running any fixture.
+assert Path.cwd() == Path(__file__).resolve().parent
+
+def test_read(tmp_path):
+    assert Path("input").read_text() == "session"
+    os.chdir(tmp_path)
+"#,
+        );
+    }
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let cold = execute_cold_run(&cfg).await.unwrap();
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let warm = execute_via_daemon(&cfg).await.unwrap();
+    stop_daemon(&repo, &cache, &python, handle).await;
+    for report in [cold, warm] {
+        assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
+    }
+}
+
+#[tokio::test]
+async fn daemon_replaces_damaged_output_streams_and_reuses_healthy_workers() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let pids = tmp.path().join("pids");
+    fs::create_dir(&pids).unwrap();
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os
+from pathlib import Path
+import pytest
+
+@pytest.fixture(autouse=True)
+def record_worker():
+    (Path(__file__).parent.parent / "pids" / "pid").write_text(str(os.getpid()))
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_close.py",
+        "import sys\n\ndef test_stdout(): sys.stdout.close()\ndef test_stderr(): sys.stderr.close()\n",
+    );
+    write_rel(
+        &repo,
+        "test_clean.py",
+        "import sys\n\ndef test_clean():\n    print('ok')\n    print('ok', file=sys.stderr)\n",
+    );
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    for (capture, stream) in [("sys", "stdout"), ("fd", "stdout"), ("no", "stderr")] {
+        cfg.extra_pytest_args = vec![format!("--capture={capture}")];
+        cfg.targets = vec![format!("test_close.py::test_{stream}")];
+        let damaged = execute_via_daemon(&cfg).await.unwrap();
+        let old_pid = read_pid_set(&pids);
+        cfg.targets = vec!["test_clean.py".into()];
+        let clean = execute_via_daemon(&cfg).await.unwrap();
+        let new_pid = read_pid_set(&pids);
+        let repeat = execute_via_daemon(&cfg).await.unwrap();
+        let repeat_pid = read_pid_set(&pids);
+        assert_eq!(damaged.exit_code, 1, "{capture}: {damaged:?}");
+        assert_eq!(damaged.passed, 0, "{capture}: {damaged:?}");
+        assert_eq!(damaged.errors + damaged.failed, 1, "{capture}: {damaged:?}");
+        for report in [clean, repeat] {
+            assert_eq!(
+                (report.exit_code, report.passed),
+                (0, 1),
+                "{capture}: {report:?}"
+            );
+        }
+        assert_eq!(old_pid.len(), 1);
+        assert_eq!(new_pid.len(), 1);
+        assert_ne!(old_pid, new_pid, "{capture} retained damaged worker");
+        assert_eq!(new_pid, repeat_pid, "{capture} replaced healthy worker");
+    }
+    stop_daemon(&repo, &cache, &python, handle).await;
+}
+
+#[tokio::test]
+async fn warm_daemon_does_not_inherit_environment_writes_from_another_request() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let pids = tmp.path().join("pids");
+    fs::create_dir(&pids).unwrap();
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os
+import pytest
+from pathlib import Path
+
+os.environ["BOOT_DEFAULT"] = "configured"
+
+@pytest.fixture(scope="session")
+def worker():
+    return os.getpid()
+
+@pytest.fixture(autouse=True)
+def record_worker(worker):
+    (Path(__file__).parent.parent / "pids" / "pid").write_text(str(worker))
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_write.py",
+        r#"import os
+
+def test_write():
+    os.environ["REQUEST_CREATED"] = "leaked"
+    os.environ["REQUEST_DEFAULT"] = "changed"
+    del os.environ["BOOT_DEFAULT"]
+
+def test_same_request():
+    assert os.environ["REQUEST_CREATED"] == "leaked"
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_read.py",
+        r#"import os
+
+def test_must_fail():
+    assert os.getenv("REQUEST_CREATED") == "leaked"
+
+def test_defaults(monkeypatch):
+    assert os.environ["REQUEST_DEFAULT"] == "original"
+    assert os.environ["BOOT_DEFAULT"] == "configured"
+    monkeypatch.setenv("REQUEST_DEFAULT", "temporary")
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_native.py",
+        r#"import os, subprocess, sys
+
+def test_write():
+    os.putenv("REQUEST_CREATED", "native-only")
+    os.unsetenv("REQUEST_DEFAULT")
+
+def test_read():
+    subprocess.check_call([sys.executable, "-c",
+        "import os; assert 'REQUEST_CREATED' not in os.environ and os.environ['REQUEST_DEFAULT'] == 'original'"])
+"#,
+    );
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec!["test_write.py".into()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        env_overrides: [
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+            (
+                "REQUEST_CREATED".into(),
+                pyrn_runner::ENV_REMOVE_SENTINEL.into(),
+            ),
+            ("REQUEST_DEFAULT".into(), "original".into()),
+        ]
+        .into(),
+        ..RunConfig::default()
+    };
+    let write = execute_via_daemon(&cfg).await.unwrap();
+    cfg.targets = vec!["test_read.py".into()];
+    cfg.trace = true;
+    let read = execute_via_daemon(&cfg).await.unwrap();
+    let read_pids = read_pid_set(&pids);
+    let again = execute_via_daemon(&cfg).await.unwrap();
+    let again_pids = read_pid_set(&pids);
+    cfg.targets = vec!["test_native.py::test_write".into()];
+    let native_write = execute_via_daemon(&cfg).await.unwrap();
+    cfg.targets = vec!["test_native.py::test_read".into()];
+    let native_read = execute_via_daemon(&cfg).await.unwrap();
+    stop_daemon(&repo, &cache, &python, handle).await;
+    assert_eq!(write.passed, 2, "{write:?}");
+    assert_eq!(read_pids.len(), 1);
+    assert_eq!(again_pids, read_pids, "restored patches stay warm");
+    assert_eq!(native_write.passed, 1, "{native_write:?}");
+    assert_eq!(native_read.passed, 1, "{native_read:?}");
+    for report in [read, again] {
+        assert_eq!(report.exit_code, 1, "{report:?}");
+        assert_eq!(report.passed, 1, "{report:?}");
+        assert_eq!(report.failed, 1, "{report:?}");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.nodeid.ends_with("::test_must_fail")
+                    && r.outcome == pyrn_runner::TestOutcome::Failed),
+            "{report:?}"
+        );
+        let startup = report.daemon_startup_env.as_ref().unwrap();
+        assert_eq!(startup["REQUEST_CREATED"], None);
+        assert_eq!(startup["REQUEST_DEFAULT"].as_deref(), Some("original"));
+        assert!(
+            report.traces.iter().all(|t| {
+                !t.taint_reasons
+                    .iter()
+                    .any(|reason| reason == "dynamic:environ_iter")
+            }),
+            "{:?}",
+            report.traces
+        );
+    }
 }
 
 #[tokio::test]

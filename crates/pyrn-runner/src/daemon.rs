@@ -55,12 +55,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify};
 
 /// Hard cap on a single RPC request line (16 MiB) to guard against malformed/runaway clients.
 const MAX_DAEMON_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+// A run report can include captured output and tracing for the entire suite.
+const MAX_DAEMON_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonStateFile {
@@ -271,6 +273,7 @@ struct DaemonRuntime {
 
 const INITIAL_BOOT_CONFTEST_HOOKS: &[&str] = &[
     "pytest_addoption",
+    "pytest_sessionstart",
     "pytest_load_initial_conftests",
     "pytest_cmdline_parse",
     "pytest_cmdline_main",
@@ -419,6 +422,7 @@ struct InitialConftestQuery<'a> {
     project_root: &'a Path,
     canon_root: &'a Path,
     raw_targets: &'a [String],
+    explicit_init_paths: Option<&'a BTreeSet<String>>,
     effective_pyrn_cfg: &'a PyrnConfig,
     effective_config_file: Option<&'a Path>,
     effective_raw_extra_args: &'a [String],
@@ -445,8 +449,23 @@ fn collect_required_initial_conftests(query: &InitialConftestQuery<'_>) -> Vec<P
     };
     let mut anchors: Vec<PathBuf> = Vec::new();
 
-    if !query.raw_targets.is_empty() {
-        for raw in query.raw_targets {
+    // TIA and cache filtering can rewrite targets to individual files. Only
+    // original user selections qualify as explicit pytest startup anchors.
+    let original = query.explicit_init_paths.map(|paths| {
+        paths
+            .iter()
+            .map(|p| {
+                if p.is_empty() {
+                    ".".to_owned()
+                } else {
+                    p.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    let targets = original.as_deref().unwrap_or(query.raw_targets);
+    if !targets.is_empty() {
+        for raw in targets {
             let path_part = raw.split_once("::").map_or(raw.as_str(), |(p, _)| p);
             if path_part.is_empty() {
                 continue;
@@ -591,6 +610,67 @@ fn collect_required_initial_conftests(query: &InitialConftestQuery<'_>) -> Vec<P
         .collect()
 }
 
+// These conftests already live in every worker. Recycling workers between
+// sibling branches cannot isolate hooks that are active at boot.
+fn exclude_seeded_conftests(
+    canon_root: &Path,
+    initial: &[PathBuf],
+    file_conftest_scopes: &mut HashMap<String, crate::discovery::FileConftestScope>,
+) {
+    if !initial.is_empty() {
+        let mut seeded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for seed_cf in initial {
+            let mut cur = seed_cf.parent();
+            while let Some(dir) = cur {
+                if dir == canon_root || !path_is_within(dir, canon_root) {
+                    break;
+                }
+                if !seeded_dirs.insert(dir.to_path_buf()) {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+        if !seeded_dirs.is_empty() {
+            for scope in file_conftest_scopes.values_mut() {
+                scope
+                    .non_isolated_conftests
+                    .retain(|d| !seeded_dirs.contains(d));
+            }
+        }
+    }
+}
+
+pub(crate) fn cold_initial_conftests(
+    cfg: &RunConfig,
+    pyrn_cfg: &PyrnConfig,
+    env_addopts: Option<&str>,
+    worker_args: &[String],
+    norm_ignores: &[String],
+    files: &[DiscoveredFile],
+    file_conftest_scopes: &mut HashMap<String, crate::discovery::FileConftestScope>,
+) -> Vec<PathBuf> {
+    let canon_root = clean_canonical_path(
+        fs::canonicalize(&cfg.project_root).unwrap_or_else(|_| cfg.project_root.clone()),
+    );
+    let initial = collect_required_initial_conftests(&InitialConftestQuery {
+        project_root: &cfg.project_root,
+        canon_root: &canon_root,
+        raw_targets: &cfg.targets,
+        explicit_init_paths: cfg.explicit_init_paths.as_ref(),
+        effective_pyrn_cfg: pyrn_cfg,
+        effective_config_file: cfg.config_file.as_deref(),
+        effective_raw_extra_args: &cfg.extra_pytest_args,
+        effective_env_addopts: env_addopts,
+        effective_worker_args: worker_args,
+        norm_ignores,
+        ignore_globs: &cfg.ignore_globs,
+        discovered_files: files,
+    });
+    exclude_seeded_conftests(&canon_root, &initial, file_conftest_scopes);
+    initial
+}
+
 /// Compute default initial subdirectory `conftest.py` anchors for `daemon start` so the first
 /// default or in-tree warm run does not recycle a freshly booted pool when `testpaths` contains a
 /// `conftest.py` declaring `pytest_plugins` or pre-collection startup hooks (`pytest_addoption`).
@@ -630,6 +710,7 @@ fn collect_default_boot_initial_conftests(
         project_root,
         canon_root,
         raw_targets: &[],
+        explicit_init_paths: None,
         effective_pyrn_cfg: pyrn_cfg,
         effective_config_file: config_file,
         effective_raw_extra_args: extra_pytest_args,
@@ -940,9 +1021,11 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
                     cache.daemon_state_path.display()
                 );
             }
-            _ => {
-                let _ = fs::remove_file(&cache.daemon_state_path);
-            }
+            // Only definitive connection failures and corrupt state remove the
+            // file. A slow daemon may still own a live pool.
+            Err(_) if !cache.daemon_state_path.try_exists()? => {}
+            Err(err) => return Err(err.context("could not verify existing daemon state")),
+            Ok(_) => bail!("unexpected response from existing daemon during startup"),
         }
     }
 
@@ -1915,7 +1998,7 @@ async fn execute_daemon_run_locked(
                     rt.cfg.role,
                     ConfidenceTier::StrictImpacted,
                     rt.pool.len(),
-                    &rt.budget.limiting_factor,
+                    "last_failed_none",
                     t_run.elapsed().as_millis() as u64,
                     t_disc.elapsed().as_millis() as u64,
                 );
@@ -2053,6 +2136,7 @@ async fn execute_daemon_run_locked(
             project_root: &rt.cfg.project_root,
             canon_root: &rt.canon_root,
             raw_targets: &params.paths,
+            explicit_init_paths: params.explicit_init_paths.as_ref(),
             effective_pyrn_cfg: &effective_pyrn_cfg,
             effective_config_file: effective_config_file.as_deref(),
             effective_raw_extra_args: &effective_raw_extra_args,
@@ -2204,34 +2288,18 @@ async fn execute_daemon_run_locked(
         }
     }
 
-    // Subdirectory `conftest.py` files already seeded at boot live in every worker spawned from
-    // `rt.spawn_spec` (and trigger a full-pool recycle via `active_initial_conftests` when a later
-    // run drops them), so exclude their ancestor dirs from per-worker mid-run isolation scopes.
-    if !rt.active_initial_conftests.is_empty() {
-        let mut seeded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        for seed_cf in &rt.active_initial_conftests {
-            let mut cur = seed_cf.parent();
-            while let Some(dir) = cur {
-                if dir == rt.canon_root || !path_is_within(dir, &rt.canon_root) {
-                    break;
-                }
-                if !seeded_dirs.insert(dir.to_path_buf()) {
-                    break;
-                }
-                cur = dir.parent();
-            }
-        }
-        if !seeded_dirs.is_empty() {
-            for scope in file_conftest_scopes.values_mut() {
-                scope
-                    .non_isolated_conftests
-                    .retain(|d| !seeded_dirs.contains(d));
-            }
-        }
-    }
+    exclude_seeded_conftests(
+        &rt.canon_root,
+        &rt.active_initial_conftests,
+        &mut file_conftest_scopes,
+    );
 
-    let worker_groups =
-        crate::worker_groups::collect_worker_groups(&rt.canon_root, &files, &conftest_pythonpath);
+    let worker_groups = crate::supervisor::worker_groups_for_run(
+        &rt.canon_root,
+        &files,
+        &conftest_pythonpath,
+        &rt.spawn_spec.extra_pytest_args,
+    );
     grouping.verify(&mut files, &rt.pool);
     let (mut queue, _, _) = AffinityWorkQueue::build_with_worker_groups(
         &files,
@@ -2793,20 +2861,78 @@ async fn send_daemon_request_with_timeout(
         TcpStream::connect((state.host.as_str(), state.port)),
     )
     .await;
-    let mut stream = resolve_daemon_connection(state_path, &state, connection)?;
-    let _ = stream.set_nodelay(true);
+    let stream = resolve_daemon_connection(state_path, &state, connection)?;
+    let req = make_req(state.auth_token.clone());
+    let response_timeout = match &req {
+        DaemonRequest::Run { .. } => Duration::from_secs(
+            std::env::var("PYRN_DAEMON_RUN_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(6 * 60 * 60),
+        ),
+        DaemonRequest::Stop { .. } => Duration::from_secs(30),
+        _ => connect_timeout,
+    };
+    let exchange = exchange_daemon_frame(stream, &req, MAX_DAEMON_RESPONSE_BYTES);
+    let response = async {
+        if !matches!(req, DaemonRequest::Run { .. }) {
+            return exchange.await;
+        }
+        // Runs send only a final report. Check for a reused port once, off the
+        // fast path, via the daemon's independent, nonblocking status handler.
+        // Keep reading the original frame throughout and never retry the run.
+        tokio::pin!(exchange);
+        let probe = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::timeout(connect_timeout, async {
+                let probe = TcpStream::connect((state.host.as_str(), state.port)).await?;
+                let status = DaemonRequest::Status {
+                    auth_token: state.auth_token,
+                };
+                match exchange_daemon_frame(probe, &status, MAX_DAEMON_RESPONSE_BYTES).await? {
+                    DaemonResponse::Status { pid, .. } if pid == state.pid => Ok(()),
+                    _ => bail!("unexpected daemon status during run"),
+                }
+            })
+            .await
+            .context("timed out checking daemon status during run")?
+        };
+        tokio::select! {
+            result = &mut exchange => result,
+            status = probe => {
+                status.context("cannot verify the warm daemon, tests may still be running")?;
+                exchange.await
+            }
+        }
+    };
+    tokio::time::timeout(response_timeout, response)
+        .await
+        .with_context(|| format!("timed out waiting for a warm daemon response after {response_timeout:?}, check `pyrn daemon status` before retrying"))?
+}
 
-    let req = make_req(state.auth_token);
-    let mut line = serde_json::to_string(&req)?;
+async fn exchange_daemon_frame(
+    mut stream: TcpStream,
+    req: &DaemonRequest,
+    max_bytes: u64,
+) -> Result<DaemonResponse> {
+    let _ = stream.set_nodelay(true);
+    let mut line = serde_json::to_string(req)?;
     line.push('\n');
     stream.write_all(line.as_bytes()).await?;
     stream.flush().await?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(max_bytes + 1));
     let mut resp_line = String::new();
     let n = reader.read_line(&mut resp_line).await?;
     if n == 0 {
         bail!("warm daemon closed connection unexpectedly");
+    }
+    if n as u64 > max_bytes {
+        bail!("warm daemon response exceeds {max_bytes} bytes");
+    }
+    if !resp_line.ends_with('\n') {
+        bail!("warm daemon closed connection before completing its response");
     }
     let resp: DaemonResponse = serde_json::from_str(resp_line.trim_end())
         .map_err(|e| anyhow!("decode daemon response: {e}"))?;
@@ -3063,6 +3189,60 @@ async fn write_daemon_resp(
 mod tests {
     use super::*;
     use crate::discovery::scan_repo_fingerprint_excluding;
+
+    #[tokio::test]
+    async fn daemon_response_timeout_preserves_state_on_a_silent_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("daemon.json");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = DaemonStateFile {
+            pid: std::process::id(),
+            host: "127.0.0.1".to_owned(),
+            port: listener.local_addr().unwrap().port(),
+            auth_token: "test".to_owned(),
+            project_root: tmp.path().to_string_lossy().into_owned(),
+            role: SlotRole::Agent,
+            workers: 1,
+        };
+        let contents = serde_json::to_vec(&state).unwrap();
+        fs::write(&path, &contents).unwrap();
+        // The listener accepts connections but never replies, as can happen
+        // when another application has reused the daemon's loopback port.
+        let request =
+            send_daemon_request_with_timeout(&path, Duration::from_millis(250), |auth_token| {
+                DaemonRequest::Status { auth_token }
+            });
+        let err = tokio::time::timeout(Duration::from_secs(3), request)
+            .await
+            .expect("silent daemon must not hang the client")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("waiting for a warm daemon response"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), contents);
+    }
+
+    #[tokio::test]
+    async fn daemon_response_requires_a_bounded_complete_line() {
+        for (reply, expected) in [("0123456789", "exceeds"), ("{}", "before completing")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(reply.as_bytes()).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let request = DaemonRequest::Status {
+                auth_token: "test".into(),
+            };
+            let err = exchange_daemon_frame(client, &request, 8)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
+        }
+    }
 
     #[tokio::test]
     async fn daemon_cleans_up_only_definitive_connection_failures() {

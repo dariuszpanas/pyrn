@@ -696,7 +696,7 @@ fn d2_plugin_summary_cache_corrupt_tampered_symlink_and_readonly_resilience() {
 }
 
 #[test]
-fn d3_lazy_gitignore_explicit_file_and_directory_target_parity() {
+fn d3_gitignored_explicit_file_and_directory_target_parity() {
     let tmp = tempfile::tempdir().expect("tempdir d3");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join("tests")).unwrap();
@@ -766,14 +766,17 @@ fn d3_lazy_gitignore_explicit_file_and_directory_target_parity() {
         names
     };
 
-    // Directory target initializes GitIgnoreMatcher: keeps tracked, skips untracked ignored_dir
-    // and skips `.pyrn.toml` ignored dir.
+    // Both Git-ignored tests are collected. The PyRN exclusion still applies.
     assert_eq!(
         discover(&[]),
-        vec!["ignored_dir/test_tracked.py", "tests/test_ok.py"]
+        vec![
+            "ignored_dir/test_tracked.py",
+            "ignored_dir/test_untracked.py",
+            "tests/test_ok.py",
+        ]
     );
 
-    // Explicit file target inside a gitignored directory is accepted without initializing gitignore.
+    // Explicit file target inside a gitignored directory is accepted.
     assert_eq!(
         discover(&["ignored_dir/test_untracked.py"]),
         vec!["ignored_dir/test_untracked.py"]

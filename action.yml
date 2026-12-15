@@ -56,11 +56,11 @@ inputs:
     required: false
     default: "false"
   fail-on-empty:
-    description: Fail with exit code 5 (or no-tests-exit-code) when a non-TIA run collects 0 tests (--fail-on-empty)
+    description: Fail on unexpected empty collection (pytest exit code 5). Set false to allow an empty suite.
     required: false
-    default: "false"
+    default: "true"
   no-tests-exit-code:
-    description: Custom exit code when a non-TIA run collects 0 tests (--no-tests-exit-code; 5 for pytest parity)
+    description: Override the exit code for unexpected empty collection. Takes precedence over fail-on-empty.
     required: false
     default: ""
   targets:
@@ -264,7 +264,7 @@ inputs:
     required: false
     default: ""
   no-fast-path:
-    description: Disable direct fast-path execution (--no-fast-path; true/false)
+    description: Compatibility input. Every executed item uses pytest.
     required: false
     default: "false"
   no-shard-heavy:
@@ -315,7 +315,7 @@ outputs:
     description: End-to-end wall-clock runtime in milliseconds
     value: ${{ steps.execute.outputs.wall-ms }}
   fast-path-pct:
-    description: Percentage of executed tests handled by the direct fast-path
+    description: Compatibility output. Zero for runs using the full pytest protocol.
     value: ${{ steps.execute.outputs.fast-path-pct }}
   receipt-path:
     description: Path to the written CompactReceipt JSON file (when applicable)
@@ -715,7 +715,7 @@ runs:
         PYRN_INPUT_SHOW_FAILURES="$(strip_cr "${PYRN_INPUT_SHOW_FAILURES:-}")"
         : "${PYRN_INPUT_MARKERS:=}" "${PYRN_INPUT_KEYWORD:=}" "${PYRN_INPUT_DESELECT:=}"
         : "${PYRN_INPUT_IGNORE:=}" "${PYRN_INPUT_IGNORE_GLOB:=}" "${PYRN_INPUT_COLLECT_ONLY:=false}"
-        : "${PYRN_INPUT_FAIL_ON_EMPTY:=false}" "${PYRN_INPUT_NO_TESTS_EXIT_CODE:=}" "${PYRN_INPUT_TARGETS:=}"
+        : "${PYRN_INPUT_FAIL_ON_EMPTY:=true}" "${PYRN_INPUT_NO_TESTS_EXIT_CODE:=}" "${PYRN_INPUT_TARGETS:=}"
         : "${PYRN_INPUT_COV_SYSMON:=false}" "${PYRN_INPUT_COV_BRANCH:=false}" "${PYRN_INPUT_COV_APPEND:=false}"
         : "${PYRN_INPUT_COV_SOURCE:=}" "${PYRN_INPUT_COV_INCLUDE:=}" "${PYRN_INPUT_COV_OMIT:=}"
         : "${PYRN_INPUT_COV_REPORT:=}" "${PYRN_INPUT_COV_FAIL_UNDER:=}" "${PYRN_INPUT_ALLOW_PARTIAL_COV:=false}"
@@ -971,8 +971,13 @@ runs:
               done <<< "$PYRN_INPUT_IGNORE_GLOB"
             fi
             if [[ "$PYRN_INPUT_COLLECT_ONLY" == "true" ]]; then CMD+=(--collect-only); fi
-            if [[ "$PYRN_INPUT_FAIL_ON_EMPTY" == "true" ]]; then CMD+=(--fail-on-empty); fi
-            if [[ -n "$PYRN_INPUT_NO_TESTS_EXIT_CODE" ]]; then CMD+=(--no-tests-exit-code "$(strip_cr "$PYRN_INPUT_NO_TESTS_EXIT_CODE")"); fi
+            if [[ -n "$PYRN_INPUT_NO_TESTS_EXIT_CODE" ]]; then
+              CMD+=(--no-tests-exit-code "$(strip_cr "$PYRN_INPUT_NO_TESTS_EXIT_CODE")")
+            elif [[ "$PYRN_INPUT_FAIL_ON_EMPTY" == "false" ]]; then
+              CMD+=(--no-tests-exit-code 0)
+            else
+              CMD+=(--fail-on-empty)
+            fi
             if [[ "$PYRN_INPUT_NO_COV" == "true" ]]; then CMD+=(--no-cov); fi
             if [[ "$PYRN_INPUT_COV_SYSMON" == "true" ]]; then CMD+=(--cov-sysmon); fi
             if [[ "$PYRN_INPUT_COV_BRANCH" == "true" ]]; then CMD+=(--cov-branch); fi

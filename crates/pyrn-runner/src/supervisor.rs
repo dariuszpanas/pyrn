@@ -1727,6 +1727,23 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
     Ok((report, streamed_live))
 }
 
+pub(crate) fn worker_groups_for_run(
+    project_root: &Path,
+    files: &[DiscoveredFile],
+    pythonpath: &[String],
+    args: &[String],
+) -> crate::worker_groups::WorkerGroups {
+    if crate::discovery::wants_stepwise(args) {
+        // Pytest's stepwise plugin needs a single ordered collection, one stop
+        // decision and a single writer for the resume point.
+        return files
+            .iter()
+            .map(|f| (f.rel_path.clone(), BTreeSet::from(["stepwise".to_owned()])))
+            .collect();
+    }
+    crate::worker_groups::collect_worker_groups(project_root, files, pythonpath)
+}
+
 pub(crate) fn discover_run_files(
     cfg: &RunConfig,
     pyrn_cfg: &PyrnConfig,
@@ -1845,7 +1862,7 @@ async fn execute_cold_run_inner(
                     cfg.role,
                     cfg.tier,
                     initial_budget.selected_workers,
-                    &initial_budget.limiting_factor,
+                    "last_failed_none",
                     t_start.elapsed().as_millis() as u64,
                     t_disc.elapsed().as_millis() as u64,
                 ));
@@ -1925,17 +1942,38 @@ async fn execute_cold_run_inner(
         env_pythonpath.as_deref(),
         Some(&merged_env),
     );
-    let file_conftest_scopes = collect_file_conftest_scopes(
+    let mut file_conftest_scopes = collect_file_conftest_scopes(
         &cfg.project_root,
         &files,
         pytest_supports_isolated_conftests,
         &conftest_pythonpath,
     );
 
-    let worker_groups = crate::worker_groups::collect_worker_groups(
+    let mut worker_extra_args = crate::discovery::effective_worker_pytest_args_with_env(
+        auth_base_cfg_dir.unwrap_or(&cfg.project_root),
+        &pyrn_cfg,
+        cfg.config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        env_addopts.as_deref(),
+    );
+    let initial = crate::daemon::cold_initial_conftests(
+        cfg,
+        &pyrn_cfg,
+        env_addopts.as_deref(),
+        &worker_extra_args,
+        &norm_ignores,
+        &files,
+        &mut file_conftest_scopes,
+    );
+    let mut seeds = initial.into_iter();
+    let conftest_seed_dir = seeds
+        .next()
+        .or_else(|| find_conftest_seed_dir(&cfg.project_root, &files));
+    let worker_groups = worker_groups_for_run(
         &cfg.project_root,
         &files,
         &conftest_pythonpath,
+        &worker_extra_args,
     );
     let learn_collection_reflection = cfg.role == SlotRole::Verify
         && cfg.tier == ConfidenceTier::StrictImpacted
@@ -2018,7 +2056,6 @@ async fn execute_cold_run_inner(
 
     let auth_token = generate_auth_token();
 
-    let conftest_seed_dir = find_conftest_seed_dir(&cfg.project_root, &files);
     let config_file = cfg
         .config_file
         .clone()
@@ -2067,7 +2104,7 @@ async fn execute_cold_run_inner(
         worker_script: cache.worker_script.clone(),
         config_file,
         conftest_seed_dir,
-        extra_conftest_seeds: Vec::new(),
+        extra_conftest_seeds: seeds.collect(),
         markers: cfg.markers.clone(),
         sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
@@ -2088,13 +2125,6 @@ async fn execute_cold_run_inner(
         tainted_markers: pyrn_cfg.tainted_markers.clone(),
         tainted_fixtures: pyrn_cfg.tainted_fixtures.clone(),
         extra_pytest_args: {
-            let mut worker_extra_args = crate::discovery::effective_worker_pytest_args_with_env(
-                auth_base_cfg_dir.unwrap_or(&cfg.project_root),
-                &pyrn_cfg,
-                cfg.config_file.as_deref(),
-                &cfg.extra_pytest_args,
-                env_addopts.as_deref(),
-            );
             if spawn_config_is_trusted_base && let Some(base_dir) = auth_base_cfg_dir {
                 let quote_ini_items = |items: &[String]| -> String {
                     items
@@ -2194,8 +2224,7 @@ async fn execute_cold_run_inner(
     let effective_parallel_workers = if parallel_units == 0 {
         0
     } else {
-        detect_worker_budget(Some(&cfg.project_root), cfg.workers, Some(parallel_units))
-            .selected_workers
+        budget.selected_workers
     };
 
     let (herm_w, sqlite_w) = plan_worker_split(
@@ -2365,7 +2394,7 @@ async fn execute_cold_run_inner(
             &report.collection_errors,
             total_failures_and_errors,
         );
-        if learn_collection_reflection && report.trace_reflect_lines_verified {
+        if learn_collection_reflection && report.trace_symbols_verified {
             // Leave unexecuted and partially observed files alone. These hints
             // live with the timings and are never part of a replayable trace.
             history
@@ -2503,6 +2532,7 @@ impl SessionFinalization {
 }
 
 struct PoolExecState {
+    testrun_uid: String,
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
     item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
@@ -2608,6 +2638,7 @@ impl PoolExecState {
             cov_append: cfg.cov_append,
         };
         Self {
+            testrun_uid: generate_auth_token(),
             shared_queue: Arc::new(Mutex::new(queue)),
             item_checks: None,
             shared_results: Arc::new(Mutex::new(Vec::new())),
@@ -2697,8 +2728,10 @@ impl PoolExecState {
             .as_ref()
             .map(|s| Arc::new(s.iter().cloned().collect()));
 
+        let testrun_uid = self.testrun_uid.clone();
         tokio::spawn(async move {
             run_worker_loop(
+                testrun_uid,
                 worker,
                 q,
                 res_store,
@@ -3116,6 +3149,7 @@ impl PoolExecState {
                             let rerun = if let Some(ref mut watcher) = interrupt {
                                 tokio::select! {
                                     res = run_single_unit_for_flake(
+                                        &self.testrun_uid,
                                         &mut w,
                                         &unit,
                                         check_package_scope,
@@ -3145,6 +3179,7 @@ impl PoolExecState {
                                 }
                             } else {
                                 run_single_unit_for_flake(
+                                    &self.testrun_uid,
                                     &mut w,
                                     &unit,
                                     check_package_scope,
@@ -4198,6 +4233,7 @@ fn valid_worker_hit(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_loop(
+    testrun_uid: String,
     mut worker: LiveWorker,
     queue: Arc<Mutex<AffinityWorkQueue>>,
     results: Arc<Mutex<Vec<TestRecord>>>,
@@ -4427,6 +4463,7 @@ async fn run_worker_loop(
             _ => BTreeMap::new(),
         };
         let wire = CheckedRunUnit {
+            testrun_uid: &testrun_uid,
             command: &cmd,
             item_checks: &checks,
             check_package_scope,
@@ -5101,6 +5138,7 @@ async fn run_worker_loop(
                         let rerun_cov_file =
                             resolve_worker_unit_cov_file(&worker, run_cov_shard_dir.as_deref());
                         let rerun = run_single_unit_for_flake(
+                            &testrun_uid,
                             &mut worker,
                             &rerun_unit,
                             check_package_scope,
@@ -5434,6 +5472,7 @@ struct FlakeRerunResult {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_single_unit_for_flake(
+    testrun_uid: &str,
     worker: &mut LiveWorker,
     unit: &WorkUnit,
     check_package_scope: Option<Vec<String>>,
@@ -5487,6 +5526,7 @@ async fn run_single_unit_for_flake(
             .map(Box::new),
     };
     let wire = CheckedRunUnit {
+        testrun_uid,
         command: &cmd,
         item_checks: &BTreeMap::new(),
         check_package_scope,

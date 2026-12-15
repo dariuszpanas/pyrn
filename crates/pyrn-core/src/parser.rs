@@ -287,6 +287,9 @@ pub struct ParsedPyFile {
     pub pkgutil_package_refs: Vec<String>,
     pub django_call_commands: Vec<String>,
     pub asset_path_refs: Vec<String>,
+    /// Literal presence and file-kind probes do not emit a Python open event.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) existence_probes: BTreeSet<String>,
     /// Only an explicit directory scan can turn a broad source root into a watcher.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) scanned_code_roots: BTreeSet<String>,
@@ -998,6 +1001,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         in_class_body: false,
         django_call_commands: BTreeSet::new(),
         asset_path_refs: BTreeSet::new(),
+        existence_probes: BTreeSet::new(),
         scanned_code_roots: BTreeSet::new(),
         local_path_reads: None,
         body_asset_refs: BTreeMap::new(),
@@ -1516,6 +1520,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         pkgutil_package_refs: ctx.pkgutil_package_refs.into_iter().collect(),
         django_call_commands: ctx.django_call_commands.into_iter().collect(),
         asset_path_refs: ctx.asset_path_refs.into_iter().collect(),
+        existence_probes: ctx.existence_probes,
         scanned_code_roots: ctx.scanned_code_roots,
         module_path_reads: if config.matches_test_filename(rel_path) {
             module_path_reads(&suite, config, &provenance, &nested_rebindings).map(Box::new)
@@ -6860,6 +6865,7 @@ fn fallback_parsed(
         pkgutil_package_refs: Vec::new(),
         django_call_commands: Vec::new(),
         asset_path_refs: Vec::new(),
+        existence_probes: BTreeSet::new(),
         scanned_code_roots: BTreeSet::new(),
         module_path_reads: None,
         asset_body_owners: BTreeMap::new(),
@@ -7286,6 +7292,7 @@ struct ExtractCtx<'a> {
     in_class_body: bool,
     django_call_commands: BTreeSet<String>,
     asset_path_refs: BTreeSet<String>,
+    existence_probes: BTreeSet<String>,
     scanned_code_roots: BTreeSet<String>,
     local_path_reads: Option<LocalPathReads>,
     body_asset_refs: BTreeMap<String, BTreeSet<String>>,
@@ -12351,8 +12358,13 @@ impl ExtractCtx<'_> {
                 {
                     continue;
                 }
+                let mut paths = BTreeSet::new();
                 let (matched, all_lit) =
-                    extract_io_call_asset_paths_status(cand, call, None, &mut self.asset_path_refs);
+                    extract_io_call_asset_paths_status(cand, call, None, &mut paths);
+                if matches!(attr, "exists" | "lexists" | "isfile" | "isdir" | "islink") {
+                    self.existence_probes.extend(paths.iter().cloned());
+                }
+                self.asset_path_refs.extend(paths);
                 if !matched || !all_lit {
                     if is_lexical_only_fs_callee(cand) {
                         self.uses_unresolvable_lexical_asset_io = true;
@@ -12543,6 +12555,9 @@ impl ExtractCtx<'_> {
             {
                 let mut probe = BTreeSet::new();
                 if self.extract_literal_path_receiver(&attr_expr.value, &mut probe) {
+                    if matches!(attr, "exists" | "is_file" | "is_dir" | "is_symlink") {
+                        self.existence_probes.extend(probe.iter().cloned());
+                    }
                     self.asset_path_refs.extend(probe);
                     resolved = true;
                 }

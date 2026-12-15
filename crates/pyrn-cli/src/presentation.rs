@@ -693,7 +693,7 @@ impl RichOutput {
             .iter()
             .filter(|r| r.outcome.is_failure() || r.outcome == TestOutcome::Flaky)
             .collect();
-        if !failures.is_empty() && show_failures > 0 {
+        if !failures.is_empty() {
             let mut body = Text::new();
             for (idx, rec) in failures.iter().take(show_failures).enumerate() {
                 if idx > 0 {
@@ -745,6 +745,16 @@ impl RichOutput {
                         }
                     }
                 }
+            }
+            if failures.len() > show_failures {
+                let omitted = failures.len() - show_failures;
+                body.push_styled(
+                    format!(
+                        "... ({omitted} more omitted). Use --show-failures {} to show all.\n",
+                        failures.len()
+                    ),
+                    Style::new().dim(),
+                );
             }
             let ftitle = format!("Failures / Faults / Flakes ({})", failures.len());
             self.append(&self.panel(&ftitle, body, Style::new().foreground(Color::Red).bold()));
@@ -1798,6 +1808,21 @@ mod width_tests {
         out.verbose_width = Some(width);
         out.render_run_report(&report, 0, 0, 3, verbose, tb, false);
         out.finish()
+    }
+
+    #[test]
+    fn failure_panel_reports_the_count_beyond_the_limit() {
+        let failures = |count| {
+            (0..count)
+                .map(|index| record(format!("test_f.py::test_{index}"), TestOutcome::Failed))
+                .collect()
+        };
+        let limited = render(failures(5), 120, 0, TracebackStyle::Auto);
+        assert!(limited.contains("2 more omitted"), "{limited}");
+        assert!(limited.contains("--show-failures 5"), "{limited}");
+        assert!(!limited.contains("test_f.py::test_3"), "{limited}");
+        let complete = render(failures(3), 120, 0, TracebackStyle::Auto);
+        assert!(!complete.contains("more omitted"), "{complete}");
     }
 
     #[test]

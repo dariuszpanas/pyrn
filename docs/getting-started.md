@@ -106,7 +106,7 @@ pyrn doctor --repo .
 - **Worker budget:** the worker count `-w auto` will select and the exact limiting factor
   (physical cores, scheduler affinity, Linux cgroup v2/v1 CPU quota, cpuset, memory OOM guard,
   `PYRN_MAX_WORKERS`, or `.pyrn.toml` `max_workers`).
-- **Python environment:** auto-detected interpreter (`.venv` / `venv` / `VIRTUAL_ENV` or explicit
+- **Python environment:** auto-detected interpreter (active environment, then `.venv`, `venv` or `env`, or explicit
   `--python` / `PYRN_PYTHON`), Python version, `pytest` version, `coverage` version, and whether
   `sys.monitoring` is available.
 - **Discovery and cache layout:** active pytest config source, effective `testpaths`,
@@ -181,7 +181,7 @@ run differs from pytest or uses fewer workers than expected, check which plugins
 | `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), stopped daemon status, or unhealthy `pyrn doctor` |
 | `2` | Collection error, invalid CLI usage, configuration error, or operational/runtime error |
 | `4` | Pytest usage error (invalid `-m` / `-k` filter expression or missing explicit `file::nodeid` target) |
-| `5` | Non-TIA `pyrn run` collected 0 tests and served 0 cache hits when `--fail-on-empty` (or `--no-tests-exit-code 5`) is enabled |
+| `5` | Unexpected empty collection, including a filter matching nothing. Use `--allow-empty` or `--no-tests-exit-code 0` to allow it. A verified zero-impact plan and actual cache hits still succeed. |
 
 ## 4. Enable the persistent warm-daemon TDD loop
 

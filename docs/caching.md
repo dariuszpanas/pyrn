@@ -4,6 +4,36 @@
 (`CasTestCache`). Entries use domain-separated BLAKE3 closure digests (`pyrn.test-key.v3`).
 Tests that observe checkout location include a digest of the checkout path in their keys.
 
+## When to enable caching
+
+!!! note "Unreleased"
+    The call-based observer and `no_cache` marker are in the development build.
+
+A normal `pyrn run` executes the selected tests. Enable result reuse with
+`pyrn run --cache` for repeated runs in a controlled environment. PyRN combines
+a static dependency graph with observations of Python calls, imports, file and
+directory reads, and environment keys. The worker uses `sys.monitoring` when
+available and can use a free profile hook on older Python versions. Previously
+stored results are isolated from the new observer by a runtime fingerprint change.
+
+Use this marker for live databases, external services, time-dependent behavior,
+native code with hidden inputs, or other tests whose inputs cannot be recorded.
+
+```python
+import pytest
+
+
+@pytest.mark.no_cache
+def test_remote_status(client):
+    assert client.status() == "ready"
+```
+
+PyRN registers the marker even with strict marker checking. If you also run
+pytest directly with strict markers, declare `no_cache` in your pytest
+configuration. The marker controls result reuse for selected tests. It does
+not force impact selection. For an independent check of the whole suite,
+run without `--cache` or `--tia` in a clean process.
+
 ## What a cache hit verifies
 
 A hit reuses an earlier passing result for the same static test family in the same cache role,
@@ -87,137 +117,10 @@ selected tests execute without result reuse.
     traverses a symlink or the runner cannot read the directory. With a warm daemon, tests with
     directory listing dependencies execute on each run.
 
-    On CPython with symbol tracing, stock `importlib.metadata` lookups retain their
-    repository directory dependencies when a worker reuses a lookup across tests.
-    By default, adding or removing a directory entry invalidates each recorded consumer.
-    [Metadata lookup dependencies](https://github.com/dariuszpanas/pyrn/issues/403)
-
-    In one-shot strict Verify runs with symbol tracing on CPython 3.12.15, an empty
-    distribution lookup in a subdirectory can depend on just its inventory. Editing an
-    existing file can preserve that hit. Changing membership, including adding an ignored
-    file, invalidates it. This applies to the stock lookup through an absolute path when
-    the runner verifies the directory contents before and after the run. Ordinary listings,
-    possible distribution metadata and incomplete traces retain broader dependencies.
-    Direct file reads and static dependencies still count.
-    [Directory inventory and file contents](https://github.com/dariuszpanas/pyrn/issues/401)
-
-    On Linux with CPython 3.12.15 and pytest 9.1.1, the importer and pytest can also
-    scan that directory during collection. Verify checks that the standard Python
-    file finder and pytest directory collector completed their scans of the same path.
-    For example, editing a JSON file under `tests/static/` can preserve a result that
-    depends only on an empty distribution lookup in `tests/`. A test that reads the
-    JSON file still runs. Project listings, replacement collectors, unverified hooks
-    and interrupted scans keep the broader dependency. A scan alone never establishes
-    an empty distribution lookup.
-
-    On Linux with CPython 3.12.15 and pytest 9.1.1 or 9.2.0, a plugin can import a
-    package during `pytest_configure`. When symbol tracing verifies that only the standard
-    Python file finder listed a directory, Verify still tracks its entries and the indexed
-    files under it. A network call in an unused function no longer blocks reuse solely
-    because the finder listed its module. Code executed during collection still counts.
-    A separate plugin scan, an interrupted lookup or incomplete evidence keeps the broader
-    checks. [Collection during Django setup](https://github.com/dariuszpanas/pyrn/issues/406)
-
-    The same Linux versions support a standalone call such as
-    `runpy.run_module("examples.hello", run_name="__main__")`. The final name
-    can also come from a direct pytest parameter, as in `f"examples.{name}"`.
-    With symbol tracing, Verify checks which source ran for every variant.
-    It also tracks paths where a new package would take precedence over that
-    source. Changing the script or adding such a package makes the test run again.
-    Scripts that check `__name__` at module level still run because they can
-    take a different path when executed as a program.
-
-    Suppose the Python importer also saw `examples/other.py` while looking up
-    `hello`. Verify still tracks the listing and file contents. Editing a library
-    imported only by `other.py` can preserve the hit. An explicit directory scan,
-    a replacement loader or an incomplete trace keeps the broader checks.
-
-    In the [FastAPI comparison](https://github.com/dariuszpanas/pyrn/issues/314),
-    changing the decimal encoder reran the failing conversion test. Independent
-    tutorials and all 16 release CLI cases stayed cached. Changing the release
-    helper itself reran all 16 CLI cases and exposed both expected failures.
-
-    Suppose two tests in a module both look for a distribution under the same
-    directory. One test also evaluates a forward reference. If the worker records
-    a reflection warning at that evaluation, the test always runs. The other test
-    can still hit after a content edit. Verify requires a matching inventory on
-    each warned case, the executed symbol and its evaluation site in the current
-    source. A parameter variant cannot supply missing evidence for another variant.
-    Ordinary listings, file reads, static dependencies and unresolved fixture
-    cleanup still affect the shared cache key.
-
-    A worker can reuse an empty distribution lookup while another test replaces a declared
-    root-level output such as `log.txt`. This applies to one-shot Verify runs with symbol
-    tracing on CPython 3.12.15. The worker must observe the standard library build and reuse
-    the same empty lookup. The runner checks for distribution metadata before and after
-    execution and watches for transient changes on supported local Linux filesystems or
-    Windows NTFS volumes with readable change journals. Adding a `.dist-info` or `.egg-info`
-    entry invalidates the proof, even for Git-ignored paths. A directory listing still
-    requires the full inventory, and reading the output itself retains its content dependency.
-    A missing or interrupted watch prevents reuse based on metadata absence.
-    [Root metadata dependencies](https://github.com/dariuszpanas/pyrn/issues/407)
-
-    A direct pytest parameter can share a name with a function in a helper
-    module. For example, a CLI test may import `bump_version` and pass
-    `current_version` as a parameter. The helper can also define a command
-    called `current_version` that the test never imports.
-
-    For the root metadata check, Verify can distinguish those names when
-    every variant passes and its symbol trace confirms that pytest supplied
-    a direct, function-scoped value. The optional `verified_direct_params`
-    field records names only. Indirect parameters, wider scopes and missing
-    evidence keep the conservative checks. The worker must recognize pytest's
-    own direct parameter implementation. The live metadata check, fixture
-    grouping and dependencies on the helper still apply.
-    [Direct parameter example](https://github.com/dariuszpanas/pyrn/issues/452)
-
-    With strict symbol tracing, two tests in one module can reuse results independently
-    when each reads a different data file. The cache checks the literal's owning function,
-    the observed reader and the execution of the other test. It keeps shared collection
-    and fixture reads, directory listings, other reachable paths and all Python sources
-    in the dependency check. Incomplete evidence keeps the file-wide dependency.
-    This affects result reuse only. Test impact analysis still selects the test file.
-    [Case-level asset dependencies](https://github.com/dariuszpanas/pyrn/issues/399)
-
-    FastAPI's stock endpoint context helper can reuse a file and line number within a worker.
-    Verify can cache a result after observing the source lookup for that test. A test that
-    receives a memoized context runs again until Verify observes its own lookup. Moving the
-    endpoint to another line invalidates the existing source-dependent result.
-    [Endpoint source dependencies](https://github.com/dariuszpanas/pyrn/issues/405)
-
-    If a trace includes `dynamic:endpoint_context_memo_mismatch`, FastAPI returned a
-    cached file, line number or function name that disagrees with the current endpoint.
-    This can happen when Python reuses a function's object ID. PyRN leaves the returned
-    context unchanged and keeps the test result out of the cache.
-
-    To check whether a previous test left stale state, run the affected test alone in
-    a fresh process, for example `pyrn run --role verify tests/test_api.py::test_route`.
-    Compare it with `python -m pytest tests/test_api.py::test_route`. Use a separate
-    command per test because even a cold run with `-w 1` shares a worker across tests.
-    [FastAPI memo diagnostics](https://github.com/dariuszpanas/pyrn/issues/434)
-
-    Verify confirms audit event delivery before persisting a worker's passing results.
-    If a startup hook prevents registration, the worker still runs the tests and
-    reports the missing audit evidence. [Audit hook registration](https://github.com/dariuszpanas/pyrn/issues/385)
-
-    Python can run audit callbacks with tracing suspended. If a worker observes an unverified
-    registration, Verify runs any tests it initially skipped and keeps the run's results
-    uncached. The daemon checks live workers before accepting cached results.
-    [Audit callback dependencies](https://github.com/dariuszpanas/pyrn/issues/387)
-
-    With symbol tracing on CPython 3.12, the worker can verify one `filelock` fork
-    callback at its registration site. It checks the actual callback code, fork events
-    and bound defaults. Ordinary events bypass the callback's lock-state reads. A test
-    that forks still runs every time. Additional callbacks, changes to the registered
-    function or an unverified fork state disable reuse for the run.
-    [Fork callback handling](https://github.com/dariuszpanas/pyrn/issues/406)
-
-    Python startup customization, such as a reachable `sitecustomize.py`, can
-    register a callback before tracing starts. The daemon runs without result
-    reuse when it detects opaque startup code because the retained worker can
-    carry callback state across requests. Run without `--daemon` to use
-    result caching in these environments.
-    [Startup callback state](https://github.com/dariuszpanas/pyrn/issues/389)
+Import machinery and libraries can memoize directory lookups and other
+    state across test functions. The observer cannot reconstruct a read that
+    took place outside the captured lifetime. Mark affected consumers
+    `no_cache` or verify them in a fresh process.
 
 Use [tainted markers or fixtures](configuration.md) for tests that depend on live external services
 or other untracked state. The [benchmark guide](benchmarks.md)
@@ -359,232 +262,15 @@ normal precision, while reflective/namespace names (`__dict__`, `__globals__`, `
 source readers (`inspect.getsource`, `__doc__`), checkout-location attributes (`__file__`, etc.),
 and dynamic-import loader modules remain flagged identically to attribute access.
 
-Computed or escaped namespaces, dynamic `getattr`, foreign `__dict__`/`__globals__`/`__builtins__`
-access, and other unproven reflection fail closed without a verified runtime trace. This includes
-non-literal or shadowed `getattr`, `eval`, and `exec`, indirect attribute access through
-`__getattribute__`, `operator.attrgetter` or `operator.methodcaller`, frame namespace access, and
-annotation inspectors such as `typing.get_type_hints`. Tests with such an execution-reachable
-dependency use full `SymbolFilter::All` AST dependency closures (`key.rs`) and disable symbol-level
-TIA pruning for any change inside their unpruned file-level executable closure (including imported
-and dynamically traced modules, and constant-key `sys.modules["pkg.mod"]` / `.get("pkg.mod")`
-lookups resolved directly to that module), without triggering global fan-out on unrelated `.py` or
-documentation edits outside their closure. Computed or escaped `sys.modules` lookups (such as
-`sys.modules[name]`, `sys.modules.get(name)`, `sys.modules.values()`, `from sys import modules`, or
-`sys.__dict__`) and annotation evaluators (`get_type_hints`, `get_annotations`, etc.) additionally
-retain conservative off-closure `uses_unresolvable_dynamic_import` TIA fan-out by default, while
-reflected file/asset readers extract literal path arguments (e.g. `getattr(io, "open")("VERSION")`)
-and retain conservative off-closure asset invalidation (`uses_unresolvable_asset_io`) whenever the
-reader or path cannot be resolved statically (opt-out via `--exempt-dynamic-import` /
-`[tia].exempt_dynamic_imports`). Without an exact
-per-test (`by_base_nodeid`) verified PEP 669 (`sys.monitoring`) + PEP 578 (`sys.addaudithook`) +
-`os.environ` proxy trace—or an explicit `--exempt-dynamic-import` / `[tia].exempt_dynamic_imports`
-exemption on the reflective module—those tests receive `unresolved_namespace:<path>` safety reasons
-and are neither served from nor seeded into the passing-result cache. Once `pyrn --cache` executes
-a test under verified PEP 669 + PEP 578 tracing with zero runtime taints (and no
-`dynamic:sys_monitoring_unavailable` / `dynamic:daemon_untraced_imports` gap), `unresolved_namespace:<path>`
-and PEP-578-audited static `call:*` taints (`subprocess.*`, `Popen`, `os.popen`,
-`create_subprocess_*`) are cleared before seeding so cold run #1 populates CAS and run #2 hits
-immediately. Under strict caching, a package reached only through its initializer can retain a
-scoped dependency closure when every unresolved namespace access belongs to a deferred body.
-Every test family in the file must have a verified symbol trace with observed fixtures, and the
-trace must record the initializer's module entry without entering any of its other code objects.
-The scoped initializer closure retains eager header dependencies and hashes the whole initializer.
-For undecorated, non-generic functions, calls inside the body stay associated with that function.
-Callable entries in the initializer, reachable namespace access, source inspection, and incomplete
-traces retain conservative hashing.
+Dynamic imports, computed attribute names and annotation evaluators can
+depend on code that never appears as a function call. The static graph retains
+broad dependencies for unresolved namespaces. The worker records function
+entries and observed inputs. It no longer compares interpreter bytecode
+against a table of known instruction sequences. As a result, a reflective
+helper can cause additional tests to run even on an unchanged checkout.
 
-Verify hashes raw source dependencies for readers of source line information. A comment-only edit
-can shift the observed lines or columns. Source readers include code objects' `co_linetable` and
-`co_lnotab` attributes and the standard-library APIs `dis.findlinestarts`, `dis.get_instructions`,
-and `dis.Bytecode`. The same check covers formatted output from `dis.dis`, `dis.disassemble`,
-`dis.disco`, and `dis.distb`. Imports of these readers under aliases retain source dependencies.
-
-Unaudited process-spawning calls
-(`os.system`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `os.fork*`, `os.startfile`, `pty.spawn`,
-`_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`), computed/namespace
-reflection and first-class value escapes of process/FFI/network/meta (`builtins`, `importlib`,
-`sys`) modules or callables (`call:reflect.*`, `network:reflect.*`, including parameter defaults
-and class/module attribute aliases; benign `os`/`requests`/`importlib.import_module` DI relies on
-PEP 578 audit events while computed reflection and direct callable escapes remain tainted
-statically),
-static `network:*` calls (including DNS/resolver and protocol clients),
-configured `marker:*` / `fixture:*` taints, `parse_fallback`, `unindexed_*`, and unverified runtime
-`dynamic:*` taints (including PEP 578 `subprocess.Popen`, `os.system`, `os.exec`, `os.spawn`,
-`os.posix_spawn`, `os.fork`, `os.forkpty`, `os.kill`, `os.killpg`, `os.startfile`, `pty.spawn`,
-`_winapi.CreateProcess`, `_posixsubprocess.fork_exec`, `webbrowser.open`, `socket.connect`,
-`socket.bind`, `socket.sendto`, `socket.sendmsg`, `socket.getaddrinfo`, `socket.getnameinfo`,
-`socket.gethostbyname`, `socket.gethostbyaddr`, `socket.getservbyname`, `socket.getservbyport`,
-`socket.sethostname`, `urllib.Request`, `http.client.connect`, `http.client.send`,
-`ftplib.*`/`smtplib.*`/`imaplib.*`/`poplib.*`/`nntplib.*`/`telnetlib.open`, `syslog.*`,
-`fcntl.ioctl`, `ctypes.dlopen`/`dlsym`/`dlsym/handle`/`call_function` outside stdlib
-`ctypes/__init__.py` initialization, and `winreg.*` key/value events) always remain
-`tainted_always_run`.
-
-The [0.7.0](changelog.md#070-2026-12-14) `[runner].follow_python_children`
-option allows one [isolated Python child](tia.md#isolated-python-children)
-to supply a complete input receipt. Only the matching launch events can be
-cleared. The command source and all its observed files participate in the
-cache key. A new launch is required if their contents change.
-
-With verified symbol tracing, a direct `inspect.signature(function, eval_str=True)` call can
-reuse a passing result when a reviewed CPython 3.12 implementation reads already resolved
-annotations from a plain Python function in the checkout. The trace records the inspected
-function's source as a raw dependency, including edits that only change annotations.
-String annotations, wrapped callables, and other unverified calls use ordinary reflective
-tracing.
-
-!!! note "Resolved annotations in 0.6.0"
-    The resolved annotation check covers classes with native metaclass lookup and the
-    standard `__class__` descriptor, plus exact `types.GenericAlias` and `types.UnionType`
-    objects. Overridden attribute lookups retain the reflection taint.
-    [Issue #301](https://github.com/dariuszpanas/pyrn/issues/301)
-
-!!! note "pytest-timeout timers in 0.6.0"
-    The stock pytest-timeout 2.4.0 timer can stay active during a checked signature read.
-    The worker verifies that the timer is the only background Python thread and that it
-    stays in the same native lock wait from before the call through its return.
-    Custom timer callbacks and unobserved returns retain the reflection taint.
-    [Issue #297](https://github.com/dariuszpanas/pyrn/issues/297)
-
-!!! note "Trio workers in 0.6.0"
-    Collection can reuse the same resolved signature read with verified Trio 0.32.0 workers
-    parked on native locks. The worker observes each lock invocation before it blocks and
-    requires the same invocations through signature return. A worker that wakes and parks
-    again, an unobserved thread, or a changed monitoring callback retains the reflection
-    taint. [Issue #317](https://github.com/dariuszpanas/pyrn/issues/317)
-
-    On the reviewed CPython 3.12 build, a dependency such as `method = service.read`
-    can also qualify when a framework calls `inspect.signature(method, eval_str=True)`.
-    Verify checks the underlying Python function without looking up the method a second
-    time on the instance. It also handles bound class methods and an exact
-    `functools.partial` that supplies one immutable positional argument to a function
-    or bound method. Annotations must already be resolved, even on the receiver and
-    any argument omitted from the returned signature.
-
-    The trace retains the underlying function's source. Verify checks a method's binding
-    through signature return in a single-threaded worker or during collection with
-    observed Trio waits. A changed helper, garbage collection during the method check,
-    or a custom signal handler keeps the call reflective.
-
-    Signatures with a custom tuple subclass for positional defaults or a `dict` subclass
-    for the function's `__dict__` retain the reflection taint. The worker avoids calling
-    a custom `items()` method while checking for signature overrides.
-
-    Checked signatures, type evaluation calls, and boot-time dataclass field reads retain the
-    reflection taint when the garbage collection callback list captured at worker startup
-    contains a callback. [Signature and typing callbacks](https://github.com/dariuszpanas/pyrn/issues/375)
-    · [Dataclass callbacks](https://github.com/dariuszpanas/pyrn/issues/383)
-
-!!! note "Type evaluation in 0.6.0"
-    Verify symbol tracing can accept a direct call to CPython 3.12's `typing._eval_type`
-    or a verified forwarding call when the evaluator returns the original, already resolved
-    class. The worker checks the call instructions and live bindings, including each traced
-    line of a multiline call. Imported code and any other observed inputs remain cache
-    dependencies. Forward references, aliases that require evaluation, and calls with
-    missing evidence keep the ordinary reflection taint.
-    [Issue #292](https://github.com/dariuszpanas/pyrn/issues/292)
-
-    This includes the three-argument form used by Pydantic v1 after
-    `from typing import _eval_type`. For `value = _eval_type(value, base_globals, None)`,
-    both the imported name and `typing._eval_type` must still refer to the reviewed
-    evaluator with its original defaults. A forward reference in the same loop still
-    requires execution. [Issue #312](https://github.com/dariuszpanas/pyrn/issues/312)
-
-    Some compatibility modules assign `get_type_hints` to another name on older
-    Python versions and define a wrapper under that name on newer versions. A
-    single-threaded CPython 3.12 worker can verify a simple `sys.version_info`
-    branch by observing the definition and checking the bound function when the
-    module finishes importing. All cases must have matching evidence for the
-    current source. Executing the assignment, calling the wrapper, reloading
-    the module or losing coverage keeps the affected test out of the cache.
-
-    The resolved class can use a metaclass with native lookup and the standard
-    `__class__` descriptor. Custom lookup keeps the reflection taint.
-    [Issue #302](https://github.com/dariuszpanas/pyrn/issues/302)
-
-!!! note "Type membership checks in 0.6.0"
-    Verify with symbol tracing can reuse passing results when CPython 3.12 confirms that a
-    module-level set containing `types.CodeType` or `types.FunctionType` is read only for
-    type membership, or that a tuple containing either constructor type is passed to native
-    `isinstance`. The worker checks the live initializer, type identities, and consumer
-    instructions. Imports used to build the registry remain ordinary cache dependencies.
-
-    Registry exports, namespace escapes, detected repository exit hooks, and incomplete
-    verification retain conservative cache behavior. Once a worker verifies a registry,
-    observed direct code and function construction adds a runtime taint. Each reflective
-    expression uses its own verification rules.
-    [Issue #276](https://github.com/dariuszpanas/pyrn/issues/276)
-
-Tests carrying the collected pytest `hypothesis` marker or the callable attribute
-`is_hypothesis_test = True` emit `dynamic:hypothesis` and always run. The tracers inspect the
-already collected callable without resolving properties or evaluating marker truthiness.
-Non-boolean marker values and unrecognized collected callables also stay uncached, with
-`dynamic:hypothesis_marker_unverified`. An unset marker or explicit `False` leaves ordinary
-test functions eligible for caching.
-
-On POSIX CPython 3.12, a module assignment of `os.path.abspath(os.getcwd())` can become
-cacheable after the worker verifies the frozen standard-library functions, their live
-bindings, and the working directory at the assignment. These results are keyed to the
-checkout location.
-
-!!! note "Flask root paths in 0.6.0"
-    Verify can reuse results from the loaded-module branch in Flask's `get_root_path` in
-    single-threaded workers on the reviewed CPython 3.12 path. The module's absolute
-    `__file__` must match a live caller's indexed source. The worker verifies the stock path
-    functions through return, records the source dependency, and scopes the result to the
-    checkout location. Loader
-    discovery and changed module paths retain the reflection taint.
-    [Issue #398](https://github.com/dariuszpanas/pyrn/issues/398)
-
-!!! note "Local path aliases in 0.6.0"
-    The parser tracks inferred path-object aliases within the assigning function. A local name
-    reused in a sibling function can qualify for Verify cache reuse. Assignments through
-    `global` and `nonlocal` declarations retain conservative filesystem escape tracking.
-
-    On native Windows CPython 3.12, the same module assignment can qualify when the
-    working directory matches the checkout's drive-qualified path. The worker verifies the
-    frozen standard-library code, live native function bindings, and that both Windows
-    path operations preserve the checkout path. Other path shapes and rebound functions
-    carry a reflective taint.
-    [Windows path normalization](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew)
-
-!!! note "Imported function aliases in 0.6.0"
-    On CPython 3.12, Verify tracing can distinguish a module assignment such as
-    `alias = imported_module.helper` from a call to a reflective helper. Reuse requires a
-    verified binding to the original Python function and a complete symbol trace with no call
-    to that function. Missing evidence or a replacement callable keeps the conservative
-    reflection checks. [Issue #282](https://github.com/dariuszpanas/pyrn/issues/282)
-
-!!! note "Dataclass field lookups in 0.6.0"
-    CPython 3.12 workers can verify boot-time `getattr(receiver, field.name)` assignments
-    inside a dataclass's `__post_init__`. The guard checks the built-in lookup, an ordinary
-    instance dictionary, and an existing integer field on a class defined in the same module.
-    Custom lookup, missing evidence, and cases that call the method during the test retain
-    the conservative reflection checks. [Issue #279](https://github.com/dariuszpanas/pyrn/issues/279)
-
-Namespace access inside a Python file read solely as data—or inside a verified unexecuted
-`if ... and __name__ == "__main__":` body (while any preceding guard operand is still analyzed at
-import time)—does not activate this policy.
-Importing a namespace container or inspector under an alias has the same effect as reading its
-attribute, including relative imports and re-exports. Module lookup through `sys.modules` (with
-module or member aliases) and `inspect.getmodule` also uses this conservative policy. Ordinary
-module attributes, such as `sys.version`, keep normal symbol-level precision.
-The `modules` attribute and imported member name are conservatively treated as possible namespace
-registries without relying on receiver spelling. This also disables passing-result caching for
-application APIs such as a model's `.modules()` method; proving those receivers safe is outside the
-current analysis. This tradeoff keeps renamed or re-exported module registries from escaping detection.
-
-Generic function, class, and type-alias bounds, constraints, and PEP 696 defaults (`default`)—as
-well as PEP 750 template string (`t"..."`) interpolations and format specs—participate in symbol
-references. Environment and repository asset reads inside those expressions also enter dependency
-analysis, including when a bound or default is evaluated later through `__bound__` or `__default__`.
-The input visitors also traverse class keyword values (including `metaclass`), function headers,
-match-pattern expressions, exception types, and assignment targets in loops and context managers.
-Namespace, environment, and asset observations in these positions receive the same treatment as
-ordinary expression statements. Bindings that can shadow a namespace builtin disable the constant
-lookup proof, including wildcard imports, type parameters, and pattern or exception bindings.
-
-Non-Python repository files read by tests or imported modules—including root-level files such as `VERSION`, `config.ini`, `schema.sql`, `README.md`, templates (including compiled Jinja2/Mako `.html` templates recorded in `executed_py_files`), non-ignored `.tmp` fixtures, `git add -f` force-tracked files, and oversized (`> 4 MiB`) or native/binary/archive assets (`.so`, `.so.*`, `.dll`, `.dylib`, `.pyd`, `.exe`, `.wasm`, `.whl`, `.jar`, etc., fingerprinted via 64 KiB streaming BLAKE3 without holding raw bytes in RAM)—enter component 6 (`pyrn.closure.v1`) via their raw BLAKE3 blob digests (`pyrn.blob.raw.v1`) whenever they are linked either statically (`RepoAssetLiteral` / `RepoAssetDirPrefix`) or dynamically through PEP 578 `sys.addaudithook` (`DynamicTraceAsset` in `read_assets` / `listed_dirs`). Editing any such file immediately invalidates the cache key of every test that reads it. When a test executes an unindexed Python file (`unindexed_executed_py_file:<path>`, such as gitignored generated code), executes or reads through a repo-interior or out-of-repo symlink (preserving lexical paths and emitting `dynamic:symlink_code` / `dynamic:symlink_read`, including `__editable__.*` symlinks, while pure repo-root aliases where `raw_lex_rel == real_rel` stay untainted), references an unindexed repository asset (`unindexed_closure_dep:<path>`), or reads a non-benign external file outside the repository (including `<venv>/src/` editable VCS checkouts, `dynamic:external_file_read`), `pyrn` taints the test and fails closed rather than serving a stale passing cache entry.
+Check the affected tests and cache counts after editing a dependency. When
+behavior depends on unobservable state, use `no_cache` or run without caching.
 
 ### Workspace edits during execution
 
@@ -625,8 +311,12 @@ When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and 
 - **Python startup imports** can read project inputs before tracing starts. When the
   interpreter can load `sitecustomize` or `usercustomize`, pyrn includes all indexed project
   files in the runtime fingerprint. Changing one of those files invalidates cached results
-  even if the tests never read it directly. Search-path archives and executable editable
-  finders are treated conservatively because they can also expose a startup customization.
+  even if the tests never read it directly. Search-path archives and unknown editable
+  finders can also expose a startup customization. For a setuptools editable install
+  with a verified mapping to regular packages in the checkout, changing unrelated
+  documentation can preserve cache hits. Changes to an imported package, distribution
+  metadata or the finder itself still invalidate dependent entries. Namespace packages
+  and unrecognized hooks retain broader invalidation.
   The same fingerprint includes indexed files when an explicit Python search path
   can provide pytest before tracing.
   An audit hook records checkout data files opened during the initial pytest imports.
@@ -643,11 +333,8 @@ When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and 
   `pytestconfig`. Editing that file can invalidate the result even if the directory
   still contains the same names. An ambiguous scan such as `tests/../data` prevents
   reuse. A warm daemon retires workers that retain these scans before the next request.
-  On CPython 3.12.15, pyrn distinguishes Pluggy's standard entry point discovery from
-  a hook's own scan of the checkout root. The environment fingerprint includes root
-  distribution names and their `entry_points.txt` files, including Git-ignored metadata.
-  The first run after upgrading rebuilds cache entries that could lack this evidence.
-  [Plugin directory reads](https://github.com/dariuszpanas/pyrn/issues/442)
+Custom startup code and import hooks can require broader invalidation.
+
 - **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection (and Python version metadata is resolved without spawning a subprocess via `pyvenv.cfg` + cached probes). When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.
 - **Stat-cached parallel directory walks**: On Unix, `env_fp` uses an atomic, BLAKE3-verified binary stat cache (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`, with an in-process mirror, 2-second `mtime`/`ctime` recency guards, and `size`, `mtime_ns`, `ctime_ns`, `dev`, `ino` verification). On Windows, `env_fp` uses parallel reusable-buffer BLAKE3 content hashing. The metadata available to Rust exposes file creation time, so the fingerprint reads file contents to detect in-place edits.
 - **Fail-closed diagnostics**: Unresolvable environments fail closed by emitting a diagnostic warning on `stderr` and disabling CAS reads and seeding.
@@ -723,7 +410,7 @@ A test is marked `tainted_always_run` if **any** of the following apply:
 - **Bulk or non-UTF-8 `os.environ` access (`dynamic:environ_iter`, `dynamic:environ_bytes`)**: iterating or snapshotting `os.environ` / `os.environb` (`for k in os.environ`, `os.environ.keys()`, `os.environ.items()`, `dict(os.environ)`, `os.environ.copy()`, while exempting `unittest.mock.patch.dict` save/restore bookkeeping) or looking up non-UTF-8 byte keys on `os.environb`.
 - **Repo-interior and out-of-repo symlinks (`dynamic:symlink_code`, `dynamic:symlink_read`)**: executing code or reading files through any repo-interior or out-of-repo symlink (including `__editable__.*` symlinks) preserves lexical paths and taints the test fail-closed so symlink retargeting never serves stale CAS hits; only pure repo-root aliases (`raw_lex_rel == real_rel`) stay untainted.
 - **Unindexed closure or executed files (`unindexed_closure_dep:<path>`, `unindexed_executed_py_file:<path>`)**: a test's closure or runtime execution touches a path absent from both `py_files` and `raw_hashes` (such as gitignored generated Python code).
-- **Untraced daemon history or missing `sys.monitoring` (`dynamic:daemon_untraced_imports`, `dynamic:sys_monitoring_unavailable`)**: a warm `--daemon` worker previously executed an untraced (`trace=False`) unit before a `--cache` run, or PEP 669 `sys.monitoring` was unavailable in the Python runtime (Python `< 3.12` or no free monitoring tool ID), blocking CAS seeding fail-closed with a warning.
+- **Unavailable call tracking** (`dynamic:daemon_untraced_imports`, `dynamic:sys_monitoring_unavailable`). The worker cannot reconstruct prior imports or reserve a call observer. These results cannot seed the cache.
 
 ## Sound seeding rules
 
@@ -754,38 +441,9 @@ trace file, refresh it before using it again.
 
 ### Reuse after pytest setup
 
-In 0.6.0, a change to a dataclass method's final return expression can leave
-an independent assertion eligible for reuse. This applies to one-shot
-`pyrn run --role verify --tier strict --cache --trace-granularity symbol` on
-CPython 3.12 with pytest 9.1.1. It requires an earlier passing run with complete
-symbol and reflection traces in the same checkout. The optimization is disabled
-for coverage, daemon runs, `--tia`, reruns and NDJSON streaming.
-
-For example, a test that checks whether a module's version is a string can stay
-cached when an unrelated lookup method starts uppercasing its return value.
-The worker still runs collection and fixture setup. Immediately before pytest
-would call the test, it checks the rewritten assertion, its bindings and the
-current values against the saved pass. Only two forms qualify, both in plain
-zero-argument tests. One checks that a module attribute is a string. The other
-calls a helper that compares two string globals for equality.
-
-A method call, a read of its source, a change elsewhere in the provider, or
-missing evidence prevents this reuse. A fixture that changes the assertion's
-inputs makes the body run. Pytest still runs teardown and reports any failure.
-A reused assertion counts once as `cached` and may have nonzero setup, hook
-and teardown times. Its partial trace cannot replace the earlier full trace.
-
-On a parallel run, Verify can start one eligible group of tests early, before
-imports from other groups affect what the worker can verify. If setup,
-collection or an earlier import makes the evidence incomplete, pytest runs
-the assertion. A problem discovered after a skip can still force a full rerun.
-
-When Verify discards cached results and reruns the selection, the second
-collection determines which passing cases appear in the report. A parameter
-whose display name includes a memory address can change names between
-processes. It counts once. Earlier failures and flaky results remain visible.
-Worker statistics describe the final schedule. Elapsed time and restart counts
-include both attempts.
+All executed items use the full pytest protocol. The call observer cannot verify
+individual expression offsets. Expect fewer partial hits after edits inside a
+test body. Inspect the actual counts in the run receipt.
 
 ## Negative skip-list guarantee and zero-worker cache hits
 
@@ -809,7 +467,7 @@ If a file contains inherited mixins or dynamic test generators, `pyrn` still col
 
 1. **Fail-closed `full_verified` TIA fallback (`bypass_cas_reads`)**: Whenever `pyrn run --tia --cache` escalates `effective_tier` to `full_verified` with one or more `full_fallback_reasons`—for example, an edit to an unmapped non-Python file under `unknown_path_policy = "full"`, a global trigger (`pyproject.toml`, `uv.lock`, `tests/conftest.py`, or `extra_full_triggers`), or a `git diff` failure on a shallow clone—`pyrn` sets `bypass_cas_reads = true`. Every selected test runs fresh so stale hits from before an untracked external change cannot mask regressions; verified passing results from the fresh run are still seeded back into CAS afterward.
 2. **First run on changed files under `--tia --cache`**: By design, `--tia` narrows execution to only the tests whose dependency closure was touched by the current diff. Because those impacted tests now have new AST or closure digests, the **first** run on that revision is expected to show `0` (or very low) cache hits—even when the cache database is warm from `main`. Cache hits appear on repeat runs of unchanged impacted tests, subsequent commits touching disjoint modules, or worktree/branch switches whose closure digests already exist in CAS.
-3. **Unfingerprinted or pre-3.12 runtime environment (fail-closed)**: If `compute_runtime_env_fingerprint` returns `None` (for example, `PYTHONHOME` is set, an executable `.pth` file is present, or the interpreter's stdlib/`site-packages` cannot be resolved) or the target interpreter is Python `< 3.12` (lacking PEP 669 `sys.monitoring`), `pyrn` prints a warning to `stderr` and disables both CAS reads and seeding for that run.
+3. **Unknown runtime environment**. Without a runtime fingerprint or usable call tracking, PyRN executes the test instead of publishing an unverified pass.
 4. **Tainted tests or mismatched `SlotRole` / `--tier`**: Tests marked `tainted_always_run` never query or write CAS; `agent` entries never satisfy `--role verify` lookups; and weaker-tier entries (`strict`) never satisfy stronger-tier lookups (`transitive` or `full`).
 
 ### Inspecting why a fallback skipped cache reads

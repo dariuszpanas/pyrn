@@ -282,7 +282,7 @@ impl DependencyGraph {
         let mut plan = BTreeMap::new();
         if self.allow_fixture_scope() {
             for file in self.tests_by_file.keys() {
-                if self.py_files[file].fixture_surface == Some(Surface::Tests)
+                if self.py_files.get(file).and_then(|py| py.fixture_surface) == Some(Surface::Tests)
                     && let Some(inputs) = self.fixture_owners(file)
                 {
                     for provider in inputs.owners.keys() {
@@ -304,7 +304,7 @@ impl DependencyGraph {
         }
         for (file, indices) in &self.tests_by_file {
             if indices.is_empty()
-                || self.py_files[file].fixture_surface != Some(Surface::Tests)
+                || self.py_files.get(file).and_then(|py| py.fixture_surface) != Some(Surface::Tests)
                 || indices.iter().any(|&idx| {
                     self.test_safety[idx].is_tainted() || self.test_deferred_fixture_teardown[idx]
                 })

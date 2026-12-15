@@ -1992,7 +1992,7 @@ async fn boot_listener_isolates_stalled_invalid_and_oversized_pre_auth_probes() 
 }
 
 #[tokio::test]
-async fn python_311_guards_default_coverage_core_and_fails_closed_without_sys_monitoring() {
+async fn python_311_guards_default_and_explicit_coverage_core() {
     let Some(python) = test_python() else {
         return;
     };
@@ -2072,96 +2072,7 @@ async fn python_311_guards_default_coverage_core_and_fails_closed_without_sys_mo
         "cov_branch=true must leave COVERAGE_CORE unset"
     );
 
-    // 2. End-to-end worker fail-closed guard when `sys.monitoring` is unavailable at runtime
-    //    (simulated via `sitecustomize.py` deleting `sys.monitoring` via `PYTHONPATH`)!
-    let repo = temp.path().join("repo_nosysmon");
-    let cache = temp.path().join("cache_nosysmon");
-    let shim_dir = temp.path().join("shim_site");
-    fs::create_dir_all(repo.join("tests")).unwrap();
-    fs::create_dir_all(&shim_dir).unwrap();
-    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
-    fs::write(
-        shim_dir.join("sitecustomize.py"),
-        "import sys\nif hasattr(sys, 'monitoring'):\n    delattr(sys, 'monitoring')\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("tests/test_nosysmon.py"),
-        "import sys\n\ndef test_runs_without_sys_monitoring():\n    assert not hasattr(sys, 'monitoring')\n",
-    )
-    .unwrap();
-
-    let mut env_overrides = BTreeMap::new();
-    let merged_pypath = match std::env::var("PYTHONPATH") {
-        Ok(existing) if !existing.is_empty() => {
-            let sep = if cfg!(windows) { ";" } else { ":" };
-            format!("{}{sep}{existing}", shim_dir.display())
-        }
-        _ => shim_dir.to_string_lossy().into_owned(),
-    };
-    env_overrides.insert("PYTHONPATH".to_owned(), merged_pypath);
-
-    let run_opts = UnifiedRunOptions {
-        run: RunConfig {
-            project_root: repo.clone(),
-            python_exe: python.clone(),
-            workers: Some(1),
-            role: SlotRole::Verify,
-            tier: ConfidenceTier::StrictImpacted,
-            cache_dir: Some(cache.clone()),
-            test_timeout_secs: 20,
-            env_overrides: env_overrides.clone(),
-            ..RunConfig::default()
-        },
-        daemon: false,
-        cache: true,
-        ..UnifiedRunOptions::default()
-    };
-
-    let out1 = execute_unified_run_with_env(&run_opts, Some(&env_overrides))
-        .await
-        .unwrap();
-    assert_eq!(out1.report.exit_code, 0, "{out1:?}");
-    assert_eq!(out1.report.passed, 1);
-    assert_eq!(
-        out1.cache_seeded, 0,
-        "CAS seeding must fail closed when sys.monitoring is unavailable: {out1:?}"
-    );
-    let base_has_sysmon = std::process::Command::new(&python)
-        .args([
-            "-I",
-            "-c",
-            "import sys; raise SystemExit(0 if hasattr(sys, 'monitoring') else 1)",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if base_has_sysmon {
-        assert!(
-            out1.report.traces.iter().any(|tr| tr
-                .taint_reasons
-                .iter()
-                .any(|r| r == "dynamic:sys_monitoring_unavailable")),
-            "expected `dynamic:sys_monitoring_unavailable` taint in worker trace: {:?}",
-            out1.report.traces
-        );
-    } else {
-        assert!(
-            out1.cas_reads_bypassed && out1.report.traces.is_empty(),
-            "Python < 3.12 host preflight must bypass CAS reads/tracing fail-closed: {out1:?}"
-        );
-    }
-
-    let out2 = execute_unified_run_with_env(&run_opts, Some(&env_overrides))
-        .await
-        .unwrap();
-    assert_eq!(out2.report.exit_code, 0);
-    assert_eq!(
-        out2.report.tests_cached, 0,
-        "Run 2 without sys.monitoring must have 0 CAS hits: {out2:?}"
-    );
-
-    // 3. Warm daemon preserves explicit per-run `COVERAGE_CORE=pytrace` override even when
-    //    `sys.monitoring` is absent (`PRRT_kwDOV9gUg87AR0WB`)!
+    // A warm daemon still honors an explicit per-run core without sys.monitoring.
     if python_has_coverage(&python) {
         let cov_core_repo = temp.path().join("repo_daemon_cov_core");
         let cov_core_cache = temp.path().join("cache_daemon_cov_core");
@@ -2190,7 +2101,7 @@ async fn python_311_guards_default_coverage_core_and_fails_closed_without_sys_mo
         })
         .await;
 
-        let mut cov_env = env_overrides.clone();
+        let mut cov_env = without_monitoring(temp.path(), "");
         cov_env.insert("COVERAGE_CORE".to_owned(), "pytrace".to_owned());
         let daemon_cov_out = execute_unified_run_with_env(
             &UnifiedRunOptions {
@@ -2223,5 +2134,122 @@ async fn python_311_guards_default_coverage_core_and_fails_closed_without_sys_mo
             d_handle,
         )
         .await;
+    }
+}
+
+// Use the same profile backend on 3.11 and on newer Pythons without sys.monitoring.
+fn without_monitoring(temp: &Path, profiler: &str) -> BTreeMap<String, String> {
+    let shim = temp.join("shim_site");
+    fs::create_dir_all(&shim).unwrap();
+    fs::write(
+        shim.join("sitecustomize.py"),
+        format!("import sys\nif hasattr(sys, 'monitoring'):\n    del sys.monitoring\n{profiler}"),
+    )
+    .unwrap();
+    BTreeMap::from([
+        ("PYTHONPATH".into(), shim.to_string_lossy().into_owned()),
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+        ("PYTEST_PLUGINS".into(), ENV_REMOVE_SENTINEL.into()),
+        ("PYTEST_ADDOPTS".into(), ENV_REMOVE_SENTINEL.into()),
+    ])
+}
+
+fn profile_run(temp: &Path, python: String, profiler: &str, test: &str) -> UnifiedRunOptions {
+    let repo = temp.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\npythonpath = .\n").unwrap();
+    fs::write(repo.join("test_profile.py"), test).unwrap();
+    UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            role: SlotRole::Verify,
+            tier: ConfidenceTier::StrictImpacted,
+            cache_dir: Some(temp.join("cache")),
+            trace_granularity: "symbol".into(),
+            env_overrides: without_monitoring(temp, profiler),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn python_311_profile_fallback_captures_calls_and_invalidates_changed_inputs() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let opts = profile_run(
+        temp.path(),
+        python,
+        "",
+        r#"import sys
+from helper import answer
+
+def test_profile():
+    assert not hasattr(sys, "monitoring")
+    assert sys.getprofile() is not None
+    assert answer() == 42
+"#,
+    );
+    let helper = opts.run.project_root.join("helper.py");
+    fs::write(&helper, "def answer():\n    return 42\n").unwrap();
+    let cold = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(cold.report.passed, 1, "{:?}", cold.report.results);
+    assert!(!cold.cas_reads_bypassed, "{cold:?}");
+    let trace = &cold.report.traces[0];
+    assert!(
+        trace.executed_py_files.iter().any(|p| p == "helper.py"),
+        "{trace:?}"
+    );
+    assert!(
+        trace
+            .executed_symbols
+            .iter()
+            .any(|s| s == "helper.py::answer"),
+        "{trace:?}"
+    );
+    assert_eq!(cold.cache_seeded, 1, "{trace:?}");
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(warm.report.tests_cached, 1, "{warm:?}");
+    fs::write(&helper, "def answer():\n    return 999\n").unwrap();
+    let changed = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
+    assert_eq!(changed.report.tests_cached, 0);
+}
+
+#[tokio::test]
+async fn python_311_profile_fallback_respects_existing_profiler_and_does_not_cache() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let opts = profile_run(
+        temp.path(),
+        python,
+        "def app_profiler(frame, event, arg):\n    pass\nsys.setprofile(app_profiler)\n",
+        r#"import sys
+import sitecustomize
+
+def test_profiler_owner():
+    assert not hasattr(sys, "monitoring")
+    assert sys.getprofile() is sitecustomize.app_profiler
+"#,
+    );
+    for _ in 0..2 {
+        let run = execute_unified_run(&opts).await.unwrap();
+        assert_eq!(run.report.passed, 1, "{:?}", run.report.results);
+        assert_eq!((run.cache_seeded, run.report.tests_cached), (0, 0));
+        let trace = &run.report.traces[0];
+        assert!(
+            trace
+                .taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:sys_monitoring_unavailable"),
+            "{trace:?}"
+        );
     }
 }

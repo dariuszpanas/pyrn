@@ -100,6 +100,26 @@ Record worker restarts and any pauses between invocations.
 ### Downstream compatibility checks
 
 Before a release, exercise applications and libraries that use large frameworks.
+Start with the project's own installed package and test requirements in a
+disposable checkout. Use the same virtual environment for both commands.
+
+```sh
+python scripts/check_consumers.py fastapi-users --whole-project --repo /path/to/fastapi-users --pyrn "$PYRN"
+```
+
+This mode runs plain `pytest` and `pyrn run`. It checks exit status and
+nonempty outcome totals, without adding targets, import paths, coverage
+options, an interpreter flag or worker counts. Elapsed times are diagnostic.
+Review failures in the reference suite before interpreting the comparison.
+
+The smaller CI check in `crates/pyrn-runner/tests/test_consumer_coverage.py`
+includes negative controls for empty collection, configured coverage gates
+and a changed input after a passing run. It checks the native binary against
+Python 3.10–3.15 with compatible pytest 8 and 9 environments on Linux and
+Windows. On macOS it checks both pytest versions with Python 3.12.
+The Python launcher package still requires Python 3.11 or newer.
+
+For more detail about individual tests, omit `--whole-project`.
 The [consumer check](https://github.com/dariuszpanas/pyrn/blob/main/scripts/check_consumers.py)
 runs selected upstream tests in an existing checkout. It compares the complete
 case IDs and outcomes, workers that returned passing results, warning messages

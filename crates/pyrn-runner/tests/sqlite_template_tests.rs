@@ -328,18 +328,12 @@ fn compute_migrations_hash_covers_models_packages_sql_root_settings_and_pytest_t
     }
 }
 
-#[tokio::test]
-async fn django_setup_and_user_model_in_package_conftest_keep_sqlite_workers_parallel() {
-    let Some(python) = django_python() else {
-        return;
-    };
-    let repo = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let tests = repo.path().join("tests");
+fn write_memory_auth_project(root: &Path) -> PathBuf {
+    let tests = root.join("tests");
     fs::create_dir(&tests).unwrap();
     fs::write(tests.join("__init__.py"), "").unwrap();
     fs::write(
-        repo.path().join("pytest.ini"),
+        root.join("pytest.ini"),
         "[pytest]\nDJANGO_SETTINGS_MODULE = tests.settings\n",
     )
     .unwrap();
@@ -351,6 +345,98 @@ DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memor
 "#,
     )
     .unwrap();
+    tests
+}
+
+#[tokio::test]
+async fn session_seed_survives_sqlite_units_but_test_writes_do_not() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let tests = write_memory_auth_project(repo.path());
+    fs::write(
+        tests.join("conftest.py"),
+        r#"import pytest
+from django.contrib.auth import get_user_model
+
+@pytest.fixture(scope="session")
+def django_db_setup(django_db_setup, django_db_blocker):
+    users = get_user_model().objects
+    with django_db_blocker.unblock():
+        assert not users.exists()  # No previous worker's seed in the shared template.
+        users.create(username="session")
+    expected = ["session"]
+    yield expected
+    with django_db_blocker.unblock():
+        assert list(users.values_list("username", flat=True)) == expected
+"#,
+    )
+    .unwrap();
+    let rollback = r#"import pytest
+
+@pytest.mark.django_db
+def test_seed_and_rollback(django_user_model):
+    users = django_user_model.objects
+    assert users.get().username == "session"
+    users.create(username="test-only")
+
+@pytest.mark.django_db
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="the session seed is present")
+def test_empty_db_must_not_pass(django_user_model):
+    assert not django_user_model.objects.exists()
+"#;
+    let flush = r#"import pytest
+
+@pytest.mark.django_db(transaction=True)
+def test_flush(django_db_setup, django_user_model):
+    users = django_user_model.objects
+    assert list(users.values_list("username", flat=True)) == django_db_setup
+    users.create(username="test-only")
+    django_db_setup.clear()  # TransactionTestCase flushes even session rows.
+"#;
+    let config = RunConfig {
+        project_root: repo.path().to_path_buf(),
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.path().to_path_buf()),
+        sqlite_template: true,
+        test_timeout_secs: 30,
+        ..RunConfig::default()
+    };
+    // A fresh worker must clone only migrations, never the previous worker's seed.
+    for (source, expected_hits, expected_xfails) in
+        [(rollback, 0, 2), (rollback, 1, 2), (flush, 1, 0)]
+    {
+        for idx in 0..2 {
+            fs::write(tests.join(format!("test_users_{idx}.py")), source).unwrap();
+        }
+        let pytest = Command::new(&config.python_exe)
+            .args(["-m", "pytest", "-q"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(pytest.status.success(), "plain pytest: {pytest:?}");
+        let report = execute_cold_run(&config).await.unwrap();
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        assert_eq!(report.passed, 2, "{report:?}");
+        assert_eq!(report.xfailed, expected_xfails, "{report:?}");
+        assert_eq!(report.worker_stats[0].units_run, 2, "{report:?}");
+        assert_eq!(report.worker_restarts, 0, "{report:?}");
+        assert_eq!(report.db_template_hits, expected_hits, "{report:?}");
+    }
+}
+
+#[tokio::test]
+async fn django_setup_and_user_model_in_package_conftest_keep_sqlite_workers_parallel() {
+    let Some(python) = django_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let tests = write_memory_auth_project(repo.path());
     fs::write(
         tests.join("conftest.py"),
         r#"import django

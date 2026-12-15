@@ -306,7 +306,8 @@ async fn warm_daemon_tracks_hook_bearing_conftests_per_worker_without_cross_tree
 
     // `tests/api/conftest.py` and `tests/cli/conftest.py` register global `pytest_runtest_setup`
     // hooks that mutate process-global env; if both ever loaded into the same worker session,
-    // one hook would overwrite/contaminate the other!
+    // one hook would overwrite/contaminate the other. Balance the environment
+    // changes after each item. A dirty process must be retired between requests.
     fs::write(
         repo.join("tests/api/conftest.py"),
         r#"import os
@@ -315,6 +316,9 @@ def pytest_runtest_setup(item):
     prev = os.environ.get("HOOK_ACTIVE_TREE")
     assert prev in (None, "api"), f"cli hook leaked into api worker: {prev}"
     os.environ["HOOK_ACTIVE_TREE"] = "api"
+
+def pytest_runtest_teardown(item):
+    assert os.environ.pop("HOOK_ACTIVE_TREE") == "api"
 "#,
     )
     .unwrap();
@@ -326,6 +330,9 @@ def pytest_runtest_setup(item):
     prev = os.environ.get("HOOK_ACTIVE_TREE")
     assert prev in (None, "cli"), f"api hook leaked into cli worker: {prev}"
     os.environ["HOOK_ACTIVE_TREE"] = "cli"
+
+def pytest_runtest_teardown(item):
+    assert os.environ.pop("HOOK_ACTIVE_TREE") == "cli"
 "#,
     )
     .unwrap();

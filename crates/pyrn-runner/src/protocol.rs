@@ -147,6 +147,8 @@ pub enum WorkerCommand {
 pub(crate) struct CheckedRunUnit<'a> {
     #[serde(flatten)]
     pub command: &'a WorkerCommand,
+    /// Shared across all workers and retries of this run, independent of IPC authentication.
+    pub testrun_uid: &'a str,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub item_checks: &'a BTreeMap<String, String>,
     /// An empty list requires session fallback for every package fixture.
@@ -652,12 +654,14 @@ mod tests {
         let encode = |item_checks: &BTreeMap<String, String>, check_package_scope| {
             serde_json::to_value(CheckedRunUnit {
                 command: &command,
+                testrun_uid: "run-id",
                 item_checks,
                 check_package_scope,
             })
             .unwrap()
         };
         let mut expected = serde_json::to_value(&command).unwrap();
+        expected["testrun_uid"] = serde_json::json!("run-id");
         assert_eq!(encode(&BTreeMap::new(), None), expected);
         let checks = BTreeMap::from([("a.py::test_new".to_owned(), "capture".to_owned())]);
         expected["item_checks"] = serde_json::to_value(&checks).unwrap();

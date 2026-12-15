@@ -776,6 +776,80 @@ fn adaptive_batching_removes_workers_times_6_cliff_and_balances_cold_8w() {
     );
 }
 
+#[tokio::test]
+async fn tiny_cold_suite_uses_one_worker_without_overriding_explicit_requests() {
+    let python = test_python();
+    for (workers, expected) in [(None, 1), (Some(2), 2)] {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            // A blocking I/O hint previously caused both interpreters to start.
+            fs::write(
+                repo.path().join(format!("test_{name}.py")),
+                format!("import time\ndef test_{name}(): time.sleep(0.001)\n"),
+            )
+            .unwrap();
+        }
+        let outcome = execute_unified_run(&UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.path().to_owned(),
+                python_exe: python.clone(),
+                cache_dir: Some(cache.path().to_owned()),
+                workers,
+                env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())]
+                    .into_iter()
+                    .collect(),
+                ..RunConfig::default()
+            },
+            ..UnifiedRunOptions::default()
+        })
+        .await
+        .unwrap();
+        let report = outcome.report;
+        assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
+        assert_eq!(report.workers_requested, expected, "{report:?}");
+        assert_eq!(outcome.resource_budget.selected_workers, expected);
+        assert_eq!(
+            outcome.resource_budget.limiting_factor,
+            report.worker_limit_reason
+        );
+        let schedule = report.schedule_diagnostics.unwrap();
+        assert_eq!(schedule.files_scheduled, 2);
+        assert_eq!(
+            schedule.auto_recommended_workers,
+            workers.is_none().then_some(1)
+        );
+        assert_eq!(
+            outcome.resource_budget.scheduled_units,
+            Some(schedule.scheduled_units)
+        );
+        if workers.is_some() {
+            assert_eq!(schedule.scheduled_units, 2);
+            assert_eq!(report.worker_limit_reason, "explicit_cli");
+        }
+    }
+}
+
+#[test]
+fn tiny_cold_suite_limit_preserves_large_single_file_sharding() {
+    let repo = tempfile::tempdir().unwrap();
+    let tests = (0..96)
+        .map(|i| format!("def test_{i}(): pass\n"))
+        .collect::<String>();
+    fs::write(repo.path().join("test_heavy.py"), tests).unwrap();
+    let files = discover_test_files(repo.path(), &[], None, &PyrnConfig::default()).unwrap();
+    let _host = pyrn_runner::detect_worker_budget(Some(repo.path()), None, None);
+    let (queue, _, _) =
+        AffinityWorkQueue::build(&files, &TimingHistory::default(), 8, true, None, None);
+    let schedule = queue.schedule_diagnostics();
+    assert_eq!(schedule.files_scheduled, 1);
+    assert!(schedule.scheduled_units > 2, "{schedule:?}");
+    assert!(
+        schedule.auto_recommended_workers.is_some_and(|n| n > 2),
+        "{schedule:?}"
+    );
+}
+
 #[test]
 fn small_suite_worker_sizing_and_anti_smt_workload_profiles() {
     let base = HostConstraints {
@@ -908,7 +982,7 @@ fn discovery_fallbacks_for_missing_tests_dir_doctest_modules_and_cli_overrides()
     let root_rels: Vec<&str> = root_files.iter().map(|f| f.rel_path.as_str()).collect();
     assert_eq!(root_rels, vec!["mypkg/test_inside_pkg.py", "test_root.py"]);
 
-    // Explicit non-existent testpaths in pytest.ini must NOT spuriously fall back to root.
+    // pytest falls back to the invocation root when no configured testpaths exist.
     let dir_explicit_missing = tempfile::tempdir().expect("tempdir");
     fs::write(
         dir_explicit_missing.path().join("pytest.ini"),
@@ -923,10 +997,8 @@ fn discovery_fallbacks_for_missing_tests_dir_doctest_modules_and_cli_overrides()
     let cfg_expl = PyrnConfig::load_from_dir(dir_explicit_missing.path());
     let expl_files =
         discover_test_files(dir_explicit_missing.path(), &[], None, &cfg_expl).unwrap();
-    assert!(
-        expl_files.is_empty(),
-        "explicit missing testpaths must not scan repo root"
-    );
+    assert_eq!(expl_files.len(), 1);
+    assert_eq!(expl_files[0].rel_path, "test_root.py");
 
     // 2. `--doctest-modules` in `pyproject.toml` addopts AND via explicit CLI extra args.
     let dir_doc = tempfile::tempdir().expect("tempdir");
@@ -1160,11 +1232,11 @@ async fn end_to_end_latin1_test_and_unittest_setup_module_single_execution() {
 }
 
 #[test]
-fn discovery_respects_gitignore_and_info_exclude_consistently_with_in_memory_tree() {
+fn discovery_includes_gitignored_tests_without_widening_repository_index() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
 
-    // Initialize a real git repository so `GitIgnoreMatcher` and `InMemoryTree` both see git state.
+    // A real git repository activates index exclusions, including .git/info/exclude.
     init_git_repo(root);
     fs::create_dir_all(root.join(".git/info")).unwrap();
     fs::write(root.join(".git/info/exclude"), "tests/excluded_by_info/\n").unwrap();
@@ -1230,13 +1302,18 @@ fn discovery_respects_gitignore_and_info_exclude_consistently_with_in_memory_tre
     assert_eq!(
         disc_rels,
         vec![
+            "tests/deep/auto_gen/test_gen.py",
+            "tests/excluded_by_info/test_excl.py",
+            "tests/glob_dir/test_drop.py",
             "tests/glob_dir/test_kept.py",
+            "tests/ignored_scratch/test_junk.py",
+            "tests/sub/local_tmp/test_local_drop.py",
             "tests/sub/test_nested_ok.py",
             "tests/test_real.py",
         ]
     );
 
-    // Verify exact parity with `pyrn_core::tree::InMemoryTree::load_from_fs`.
+    // Repository indexing retains its existing Git exclusion policy.
     let tree = InMemoryTree::load_from_fs(root).expect("load_from_fs");
     let mut tree_tests: Vec<&str> = tree
         .paths()
@@ -1246,8 +1323,12 @@ fn discovery_respects_gitignore_and_info_exclude_consistently_with_in_memory_tre
         .collect();
     tree_tests.sort_unstable();
     assert_eq!(
-        disc_rels, tree_tests,
-        "discovery.rs and InMemoryTree::load_from_fs must agree on gitignored files"
+        tree_tests,
+        vec![
+            "tests/glob_dir/test_kept.py",
+            "tests/sub/test_nested_ok.py",
+            "tests/test_real.py",
+        ]
     );
 
     // Explicit file targeting still discovers gitignored test files, and `scan_repo_fingerprint`
@@ -1330,7 +1411,7 @@ fn parse_pyrn_run_cli_discovery_args_extracts_c_o_and_passthrough_safely() {
 }
 
 #[test]
-fn daemon_fingerprint_tracks_gitignored_runtime_modules_while_discovery_excludes_ignored_tests() {
+fn daemon_fingerprint_tracks_gitignored_runtime_modules_and_discovered_tests() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
 
@@ -1359,7 +1440,10 @@ fn daemon_fingerprint_tracks_gitignored_runtime_modules_while_discovery_excludes
     let cfg = PyrnConfig::default();
     let discovered = discover_test_files(root, &[], None, &cfg).expect("discover");
     let disc_rels: Vec<&str> = discovered.iter().map(|f| f.rel_path.as_str()).collect();
-    assert_eq!(disc_rels, vec!["tests/test_app.py"]);
+    assert_eq!(
+        disc_rels,
+        vec!["tests/ignored_scratch/test_junk.py", "tests/test_app.py"]
+    );
 
     let fp1 = scan_repo_fingerprint(root, &cfg);
     assert!(fp1.test_files.contains_key("tests/test_app.py"));
@@ -2279,7 +2363,7 @@ async fn doctest_modules_discovers_and_executes_conftest_doctests_uncached_and_c
 }
 
 #[tokio::test]
-async fn cached_unified_run_respects_gitignore_directory_exclusions_and_allows_explicit_targets() {
+async fn cached_unified_run_executes_gitignored_tests_in_directories_and_explicitly() {
     let py = test_python();
     let dir = tempfile::tempdir().expect("tempdir");
     let cache_dir = tempfile::tempdir().expect("cache_dir");
@@ -2297,16 +2381,16 @@ async fn cached_unified_run_respects_gitignore_directory_exclusions_and_allows_e
         "def test_tracked():\n    assert True\n",
     )
     .unwrap();
-    // These gitignored files fail if executed; directory discovery must skip them in both
+    // These gitignored files fail if executed; directory discovery must run them in both
     // uncached and `--cache` runs.
     fs::write(
         root.join("tests/test_ignored_fail.py"),
-        "def test_should_not_run():\n    assert False\n",
+        "def test_ignored_file():\n    assert False\n",
     )
     .unwrap();
     fs::write(
         root.join("tests/ignored_dir/test_bad.py"),
-        "def test_dir_should_not_run():\n    assert False\n",
+        "def test_ignored_directory():\n    assert False\n",
     )
     .unwrap();
     // Explicit gitignored file target must still execute when requested directly.
@@ -2326,9 +2410,9 @@ async fn cached_unified_run_respects_gitignore_directory_exclusions_and_allows_e
     let cold_rep = execute_cold_run(&cold_cfg)
         .await
         .expect("uncached gitignore run");
-    assert_eq!(cold_rep.exit_code, 0, "{cold_rep:?}");
-    assert_eq!(cold_rep.passed, 1, "{cold_rep:?}");
-    assert_eq!(cold_rep.failed, 0);
+    assert_eq!(cold_rep.exit_code, 1, "{cold_rep:?}");
+    assert_eq!(cold_rep.passed, 2, "{cold_rep:?}");
+    assert_eq!(cold_rep.failed, 2);
 
     let cached_dir_opts = UnifiedRunOptions {
         run: cold_cfg.clone(),
@@ -2338,20 +2422,16 @@ async fn cached_unified_run_respects_gitignore_directory_exclusions_and_allows_e
     let run1 = execute_unified_run(&cached_dir_opts)
         .await
         .expect("cached gitignore dir run 1");
-    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report);
-    assert_eq!(
-        run1.report.passed, 1,
-        "cached directory discovery must skip gitignored tests consistently with uncached runs: {:?}",
-        run1.report
-    );
-    assert_eq!(run1.report.failed, 0);
+    assert_eq!(run1.report.exit_code, 1, "{:?}", run1.report);
+    assert_eq!(run1.report.passed, 2, "{:?}", run1.report);
+    assert_eq!(run1.report.failed, 2);
 
     let run2 = execute_unified_run(&cached_dir_opts)
         .await
         .expect("cached gitignore dir run 2");
-    assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report);
-    assert_eq!(run2.report.tests_cached, 1, "{:?}", run2.report);
-    assert_eq!(run2.report.passed, 0);
+    assert_eq!(run2.report.exit_code, 1, "{:?}", run2.report);
+    assert_eq!(run2.report.failed, 2);
+    assert_eq!(run2.report.passed + run2.report.tests_cached, 2);
 
     let explicit_opts = UnifiedRunOptions {
         run: RunConfig {
@@ -2370,7 +2450,8 @@ async fn cached_unified_run_respects_gitignore_directory_exclusions_and_allows_e
         explicit_rep.report
     );
     assert_eq!(
-        explicit_rep.report.passed, 1,
+        explicit_rep.report.passed + explicit_rep.report.tests_cached,
+        1,
         "explicitly requested gitignored test file must still execute under --cache: {:?}",
         explicit_rep.report
     );
@@ -2419,7 +2500,7 @@ async fn gitignore_edit_cannot_suppress_git_tracked_tests_in_uncached_or_cached_
     assert!(commit_status.success(), "git commit failed");
 
     // Simulate an untrusted PR adding both `tests/` and the tracked guard test to `.gitignore`
-    // without removing it from Git, alongside an untracked generated test that must stay ignored.
+    // without removing it from Git, alongside an untracked generated test.
     fs::write(
         root.join(".gitignore"),
         "tests/\ntests/test_guard.py\ntests/test_untracked_gen.py\n",
@@ -2427,7 +2508,7 @@ async fn gitignore_edit_cannot_suppress_git_tracked_tests_in_uncached_or_cached_
     .unwrap();
     fs::write(
         root.join("tests/test_untracked_gen.py"),
-        "def test_untracked_should_not_run():\n    assert False\n",
+        "def test_untracked():\n    assert True\n",
     )
     .unwrap();
 
@@ -2438,8 +2519,8 @@ async fn gitignore_edit_cannot_suppress_git_tracked_tests_in_uncached_or_cached_
             .iter()
             .map(|f| f.rel_path.as_str())
             .collect::<Vec<_>>(),
-        vec!["tests/test_guard.py"],
-        "tracked test must stay discoverable while untracked gitignored test stays excluded"
+        vec!["tests/test_guard.py", "tests/test_untracked_gen.py"],
+        "both tracked and untracked tests must stay discoverable"
     );
 
     let cold_cfg = RunConfig {
@@ -2453,7 +2534,7 @@ async fn gitignore_edit_cannot_suppress_git_tracked_tests_in_uncached_or_cached_
         .await
         .expect("uncached tracked guard run");
     assert_eq!(cold_pass.exit_code, 0, "{cold_pass:?}");
-    assert_eq!(cold_pass.passed, 1, "{cold_pass:?}");
+    assert_eq!(cold_pass.passed, 2, "{cold_pass:?}");
     assert_eq!(cold_pass.failed, 0);
 
     let cached_opts = UnifiedRunOptions {
@@ -2465,7 +2546,7 @@ async fn gitignore_edit_cannot_suppress_git_tracked_tests_in_uncached_or_cached_
         .await
         .expect("cached tracked guard run");
     assert_eq!(cached_pass.report.exit_code, 0, "{:?}", cached_pass.report);
-    assert_eq!(cached_pass.report.passed, 1, "{:?}", cached_pass.report);
+    assert_eq!(cached_pass.report.passed, 2, "{:?}", cached_pass.report);
     assert_eq!(cached_pass.report.failed, 0);
 
     // If the tracked guard fails, a `.gitignore` edit must NEVER silence the failure in either
@@ -2511,7 +2592,7 @@ async fn gitignore_edit_cannot_suppress_git_tracked_tests_in_uncached_or_cached_
 }
 
 #[test]
-fn gitignore_double_star_only_crosses_slashes_as_standalone_path_component() {
+fn gitignore_wildcards_do_not_filter_pytest_collection() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
 
@@ -2570,10 +2651,13 @@ fn gitignore_double_star_only_crosses_slashes_as_standalone_path_component() {
     assert_eq!(
         rels,
         vec![
+            "tests/deep/nested/test_recursive_ignored.py",
+            "tests/sub_all/inner/test_in_sub.py",
+            "tests/test_direct.py",
             "tests/test_group/test_failure.py",
             "tests/triple/a/b/test_t.py",
-        ],
-        "non-standalone ** and *** must not cross '/'; standalone /**/ and /** must match recursively"
+            "tests/triple/a/test_t.py",
+        ]
     );
 }
 

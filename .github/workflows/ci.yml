@@ -299,19 +299,41 @@ jobs:
         shell: bash
         run: cargo build --release --locked -p pyrn-cli
 
+      - name: Check plain pytest and PyRN commands on a downstream CLI
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export PYRN_TEST_BINARY="$(pwd -W)/target/release/pyrn.exe"
+            python_bin=Scripts/python.exe
+          else
+            export PYRN_TEST_BINARY="$PWD/target/release/pyrn"
+            python_bin=bin/python
+          fi
+          profiles=(3.12:8.4.2 3.12:9.2.0)
+          if [ "${{ runner.os }}" != "macOS" ]; then
+            profiles+=(3.10:8.4.2 3.11:9.2.0 3.13:9.2.0 3.14:9.2.0 3.15:9.2.0)
+          fi
+          for profile in "${profiles[@]}"; do
+            version="${profile%:*}"
+            venv=".consumer-$version-${profile#*:}"
+            uv venv --no-project "$venv" --python "$version"
+            uv pip install --python "$venv/$python_bin" "pytest==${profile#*:}" \
+              'pytest-cov>=7,<8' 'click>=8,<9' 'rich>=14,<15'
+            "$venv/$python_bin" -m pytest -q -s -k plain_run \
+              crates/pyrn-runner/tests/test_consumer_coverage.py
+          done
+
       - name: Check SQLAlchemy workers and Click coverage with real pytest plugins
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          uv venv .consumer-venv --python 3.12
-          export PYRN_TEST_PYTHON="$PWD/.consumer-venv/bin/python"
-          uv pip install --python "$PYRN_TEST_PYTHON" 'pytest==8.4.2' 'pytest-cov>=7,<8' \
-            'SQLAlchemy>=2,<2.1' 'click>=8,<9' 'rich>=14,<15'
+          export PYRN_TEST_PYTHON="$PWD/.consumer-3.12-8.4.2/bin/python"
+          uv pip install --python "$PYRN_TEST_PYTHON" 'SQLAlchemy>=2,<2.1'
           PYRN_REQUIRE_SQLALCHEMY_TESTS=1 cargo test -p pyrn-runner --locked --test integration -- \
             class_startup_declarative_session_schema_is_independent_per_worker \
             global_plugin_fixture_with_package_scope_uses_its_session_owner
           PYRN_TEST_BINARY="$PWD/target/release/pyrn" "$PYRN_TEST_PYTHON" -m pytest -q \
-            crates/pyrn-runner/tests/test_consumer_coverage.py
+            crates/pyrn-runner/tests/test_consumer_coverage.py::test_cli_coverage_and_warning_count
 
       - name: Verify Python 3.11 and 3.13 worker compatibility
         if: runner.os == 'Linux'
@@ -322,7 +344,7 @@ jobs:
           PY311="${PWD}/.ci-venv-3.11/bin/python"
           ./target/release/pyrn doctor --repo . --python "$PY311"
           for test_name in \
-            python_311_guards_default_coverage_core_and_fails_closed_without_sys_monitoring \
+            python_311_ \
             reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_error \
             live_cold_ndjson_reconciles_flaky_crashed_and_timed_out_events \
             boot_listener_isolates_stalled_invalid_and_oversized_pre_auth_probes; do

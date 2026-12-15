@@ -585,6 +585,99 @@ pub fn git_changed_specs_with_deletion_base<'a>(
     changed_specs_and_preimages(repo_root, base_ref, config, Some(candidate))
 }
 
+/// A subproject's relative diff cannot see imports from sibling packages in
+/// the same checkout. Limit the extra Git queries to actual search roots.
+/// A positive result requires a full run because the project tree cannot
+/// resolve module or data dependencies inside those packages.
+pub fn git_sibling_imports_changed(
+    project_root: &Path,
+    base_ref: &str,
+    pythonpath: Option<&str>,
+    configured_paths: &[String],
+) -> Result<bool> {
+    if pythonpath.is_none_or(str::is_empty) && configured_paths.is_empty() {
+        return Ok(false);
+    }
+    let prefix = git_repo_prefix(project_root);
+    if prefix.is_empty() {
+        return Ok(false);
+    }
+    let project = strip_windows_verbatim_prefix(&project_root.canonicalize()?);
+    let checkout = project
+        .ancestors()
+        .nth(Path::new(&prefix).components().count())
+        .context("resolve Git worktree for sibling imports")?;
+    let mut paths = BTreeSet::new();
+    for entry in pythonpath
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(configured_paths.iter().map(std::path::PathBuf::from))
+    {
+        let path = project.join(entry);
+        // The import root itself may have been removed by the change.
+        let mut ancestor = path.as_path();
+        let resolved = loop {
+            match ancestor.canonicalize() {
+                Ok(real) => {
+                    break strip_windows_verbatim_prefix(&real).join(path.strip_prefix(ancestor)?);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().context("resolve missing import root")?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let Ok(relative) = resolved.strip_prefix(checkout) else {
+            continue;
+        };
+        if !resolved.starts_with(&project) {
+            let rel = relative
+                .to_str()
+                .context("non-UTF8 sibling path")?
+                .replace('\\', "/");
+            paths.insert(format!(
+                ":(literal){}",
+                if rel.is_empty() { "." } else { &rel }
+            ));
+        }
+    }
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    // PYTHONPATH=.. can include both the project and siblings.
+    paths.insert(format!(
+        ":(exclude,literal){}",
+        prefix.trim_end_matches('/')
+    ));
+    let base = resolve_git_base_ref(project_root, base_ref)?;
+    let diff = Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args([
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-renames",
+            &base,
+            "--",
+        ])
+        .args(&paths)
+        .output()?;
+    if !diff.status.success() {
+        return Ok(true);
+    }
+    let untracked = Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+        .args(paths)
+        .output()?;
+    Ok(!untracked.status.success()
+        || std::str::from_utf8(&untracked.stdout)?
+            .split_terminator('\0')
+            .any(|p| !is_untracked_build_or_cache_noise(p)))
+}
+
 fn workspace_preimages(
     repo_root: &Path,
     resolved_base: &str,

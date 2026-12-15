@@ -15,6 +15,7 @@
 //!   lines (such as `import sys; sys.path.append(...)`), unresolved/broken interpreters, missing or
 //!   unreadable `site-packages`, broken symlinks, or walks exceeding safety caps.
 
+mod editable;
 mod plugin_inventory;
 
 use crate::isolation::clean_canonical_path;
@@ -30,7 +31,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DOMAIN_INTERP_ENV_FP: &[u8] = b"pyrn.interp-env.v3";
+// Earlier workers could omit import-time inputs. Keep those cache rows out
+// of both execution and collection lookups under the new observer.
+const DOMAIN_INTERP_ENV_FP: &[u8] = b"pyrn.interp-env.v4";
 
 /// Binary magic header for the persistent stat cache (`stat_<kind>_<hash>.bin`).
 const ENV_FP_STAT_CACHE_MAGIC: &[u8; 8] = b"PYRNFP02";
@@ -98,6 +101,56 @@ const RUNTIME_ENV_VARS: &[&str] = &[
     "COVERAGE_PROCESS_CONFIG",
     "SETUPTOOLS_USE_DISTUTILS",
 ];
+
+/// Inputs the interpreter and native libraries may consume before a Python
+/// environment read can be observed. Share the digest between cache keys and
+/// impact selection. Do not persist paths or locale values in trace files.
+pub(crate) fn ambient_runtime_fingerprint(env_map: &BTreeMap<String, String>) -> String {
+    let mut entries = Vec::new();
+    for (key, value) in env_map {
+        #[cfg(windows)]
+        let key = key.to_ascii_uppercase();
+        let key = key.as_str();
+        if key.starts_with("LC_")
+            || key.starts_with("XDG_")
+            || matches!(
+                key,
+                "TZ" | "TZDIR"
+                    | "LANG"
+                    | "LANGUAGE"
+                    | "HOME"
+                    | "SSL_CERT_FILE"
+                    | "SSL_CERT_DIR"
+                    | "REQUESTS_CA_BUNDLE"
+                    | "CURL_CA_BUNDLE"
+                    | "PYTHONUTF8"
+                    | "PYTHONIOENCODING"
+                    | "PYTHONWARNDEFAULTENCODING"
+                    | "PYTHONCASEOK"
+                    | "PYTHON_CPU_COUNT"
+                    | "PYTHONASYNCIODEBUG"
+                    | "PYTHONMALLOC"
+                    | "PYTHONLEGACYWINDOWSSTDIO"
+            )
+            || cfg!(windows)
+                && matches!(
+                    key,
+                    "USERPROFILE" | "HOMEDRIVE" | "HOMEPATH" | "APPDATA" | "LOCALAPPDATA"
+                )
+        {
+            entries.push((key.to_owned(), value));
+        }
+    }
+    // Case folding on Windows can change the ordering of the original map.
+    entries.sort_unstable();
+    let mut h = blake3::Hasher::new();
+    write_lp(&mut h, b"pyrn.ambient-runtime.v1");
+    for (key, value) in entries {
+        write_lp(&mut h, key.as_bytes());
+        write_lp(&mut h, value.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
 
 /// Portable `pyvenv.cfg` keys that affect interpreter semantics without containing machine paths.
 const PORTABLE_PYVENV_KEYS: &[&str] = &[
@@ -607,6 +660,7 @@ fn compute_interpreter_fingerprint(
         }
     }
 
+    write_lp(&mut hasher, ambient_runtime_fingerprint(env_map).as_bytes());
     for &var_name in RUNTIME_ENV_VARS {
         write_lp(&mut hasher, b"env");
         write_lp(&mut hasher, var_name.as_bytes());
@@ -1901,14 +1955,14 @@ fn try_parallel_walk_stdlib_dir(
     normalizer: &PortableNormalizer,
     walk_budget: &mut usize,
 ) -> ParallelWalkOutcome<StdlibWalkOutput> {
-    let Ok(canon_root) = fs::canonicalize(stdlib_dir).map(clean_canonical_path) else {
+    if fs::canonicalize(stdlib_dir).is_err() {
         return ParallelWalkOutcome::FailClosed;
-    };
+    }
     let budget_limit = *walk_budget;
     let mut files: Vec<PendingContentHash> = Vec::new();
     let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
     let mut broken_symlinks: Vec<(String, String)> = Vec::new();
-    let mut level1_dirs: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+    let mut level1_dirs: Vec<(PathBuf, String)> = Vec::new();
 
     let Ok(root_entries) = fs::read_dir(stdlib_dir) else {
         return ParallelWalkOutcome::FailClosed;
@@ -1940,8 +1994,7 @@ fn try_parallel_walk_stdlib_dir(
                     if is_symlink {
                         return ParallelWalkOutcome::FallbackSequential;
                     }
-                    let child_canon = canon_root.join(entry.file_name());
-                    level1_dirs.push((path, name, child_canon));
+                    level1_dirs.push((path, name));
                 } else if meta.is_file() {
                     if files.len() >= budget_limit {
                         return ParallelWalkOutcome::FailClosed;
@@ -1961,8 +2014,8 @@ fn try_parallel_walk_stdlib_dir(
 
     // Expand one level down so large top-level subtrees (such as `Lib/test/`) split evenly across
     // worker threads.
-    let mut work_items: Vec<(PathBuf, String, PathBuf)> = Vec::new();
-    for (dir, rel_prefix, canon_dir) in level1_dirs {
+    let mut work_items: Vec<(PathBuf, String)> = Vec::new();
+    for (dir, rel_prefix) in level1_dirs {
         dir_records.push((rel_prefix.clone(), None));
         let Ok(entries) = fs::read_dir(&dir) else {
             return ParallelWalkOutcome::FailClosed;
@@ -1992,7 +2045,7 @@ fn try_parallel_walk_stdlib_dir(
                         if is_symlink {
                             return ParallelWalkOutcome::FallbackSequential;
                         }
-                        work_items.push((path, rel, canon_dir.join(entry.file_name())));
+                        work_items.push((path, rel));
                     } else if meta.is_file() {
                         if files.len() >= budget_limit {
                             return ParallelWalkOutcome::FailClosed;
@@ -2043,7 +2096,7 @@ fn try_parallel_walk_stdlib_dir(
                 let mut local_files = Vec::new();
                 let mut local_dirs = Vec::new();
                 let mut local_broken = Vec::new();
-                let mut stack: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+                let mut stack: Vec<(PathBuf, String)> = Vec::new();
 
                 while !sym_ref.load(Ordering::Relaxed) && !fail_ref.load(Ordering::Relaxed) {
                     let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
@@ -2051,7 +2104,7 @@ fn try_parallel_walk_stdlib_dir(
                         break;
                     }
                     stack.push(work_ref[idx].clone());
-                    while let Some((dir, rel_prefix, canon_dir)) = stack.pop() {
+                    while let Some((dir, rel_prefix)) = stack.pop() {
                         if sym_ref.load(Ordering::Relaxed) || fail_ref.load(Ordering::Relaxed) {
                             break;
                         }
@@ -2088,7 +2141,7 @@ fn try_parallel_walk_stdlib_dir(
                                             sym_ref.store(true, Ordering::Relaxed);
                                             break;
                                         }
-                                        stack.push((path, rel, canon_dir.join(entry.file_name())));
+                                        stack.push((path, rel));
                                     } else if meta.is_file() {
                                         let prev = count_ref.fetch_add(1, Ordering::Relaxed);
                                         if prev >= budget_limit {
@@ -2486,28 +2539,32 @@ fn hash_site_dir(
     cache_ctx: &StatCacheContext<'_>,
 ) -> Option<()> {
     let normalizer = PortableNormalizer::new(project_roots, venv_roots, &[site_dir]);
-    let mut top_entries: Vec<(String, PathBuf)> = Vec::new();
-    for entry_res in fs::read_dir(site_dir).ok()? {
-        let entry = entry_res.ok()?;
-        top_entries.push((
-            entry.file_name().to_string_lossy().into_owned(),
-            entry.path(),
-        ));
+    // Reuse the same inventory for metadata, path hooks and the contents
+    // walk. Windows directory entries already carry type and size metadata.
+    let mut top_entries = Vec::new();
+    for entry in fs::read_dir(site_dir).ok()? {
+        let entry = entry.ok()?;
+        top_entries.push((entry.file_name().to_string_lossy().into_owned(), entry));
     }
     top_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    repo_index.possible_startup_customization |= top_entries
-        .iter()
-        .any(|(name, _)| is_startup_module_name(name));
+    repo_index.possible_startup_customization |= top_entries.iter().any(|(name, _)| {
+        is_startup_module_name(name)
+            // Native extensions take precedence over a same-name finder source.
+            || (name.starts_with("__editable___") && is_native_shared_lib(&name.to_ascii_lowercase()))
+    });
 
     // Pass 1: Process `*.dist-info` / `*.egg-info` `direct_url.json` first so editable install
     // targets are hashed and we know whether PEP 660 editable finder `.pth` hooks are backed.
     let mut has_editable_dist = false;
     write_lp(hasher, b"site_direct_urls");
-    for (name, path) in &top_entries {
+    for (name, entry) in &top_entries {
         if !(name.ends_with(".dist-info") || name.ends_with(".egg-info")) {
             continue;
         }
-        let meta = fs::metadata(path).ok()?;
+        let path = entry.path();
+        let DirEntryMetaResult::Ready(meta, _) = read_dir_entry_meta(entry, &path, false)? else {
+            return None;
+        };
         if !meta.is_dir() {
             continue;
         }
@@ -2537,12 +2594,15 @@ fn hash_site_dir(
     // Pass 2: Process top-level `.pth` / `.egg-link` files (fail closed on unknown executable
     // lines; resolve plain path lines canonically so symlinks/8.3 paths remain portable).
     write_lp(hasher, b"site_pth_files");
-    for (name, path) in &top_entries {
+    for (name, entry) in &top_entries {
         let lower = name.to_ascii_lowercase();
         if !(lower.ends_with(".pth") || lower.ends_with(".egg-link")) {
             continue;
         }
-        let meta = fs::metadata(path).ok()?;
+        let path = entry.path();
+        let DirEntryMetaResult::Ready(meta, _) = read_dir_entry_meta(entry, &path, false)? else {
+            return None;
+        };
         if !meta.is_file() {
             continue;
         }
@@ -2551,6 +2611,7 @@ fn hash_site_dir(
         hash_pth_file(
             hasher,
             &text,
+            name,
             site_dir,
             project_canon,
             venv_canon,
@@ -2566,7 +2627,7 @@ fn hash_site_dir(
     // Pass 3: Walk the ENTIRE `site_dir` (parallel across non-symlink subtrees, with exact
     // sequential DFS fallback on any symlink/reparse dir) and content-hash all Python, sourceless
     // bytecode, extension, archive, and distribution metadata files.
-    let (mut files_to_hash, mut dir_records) = match try_parallel_walk_site_dir(site_dir) {
+    let (mut files_to_hash, mut dir_records) = match try_parallel_walk_site_dir(top_entries) {
         ParallelWalkOutcome::Completed(res) => res,
         ParallelWalkOutcome::FailClosed => return None,
         ParallelWalkOutcome::FallbackSequential => walk_site_dir_sequential(site_dir)?,
@@ -2618,6 +2679,8 @@ fn classify_site_file(rel_prefix: &str, name: &str, lower: &str, file_size: u64)
                 name,
                 "METADATA"
                     | "PKG-INFO"
+                    | "WHEEL"
+                    | "INSTALLER"
                     | "entry_points.txt"
                     | "top_level.txt"
                     | "namespace_packages.txt"
@@ -2650,22 +2713,14 @@ fn classify_site_file(rel_prefix: &str, name: &str, lower: &str, file_size: u64)
 
 type SiteWalkOutput = (Vec<PendingContentHash>, Vec<(String, Option<String>)>);
 
-fn try_parallel_walk_site_dir(site_dir: &Path) -> ParallelWalkOutcome<SiteWalkOutput> {
-    let Ok(canon_root) = fs::canonicalize(site_dir).map(clean_canonical_path) else {
-        return ParallelWalkOutcome::FailClosed;
-    };
+fn try_parallel_walk_site_dir(
+    root_entries: Vec<(String, fs::DirEntry)>,
+) -> ParallelWalkOutcome<SiteWalkOutput> {
     let mut files: Vec<PendingContentHash> = Vec::new();
     let mut dir_records: Vec<(String, Option<String>)> = Vec::new();
-    let mut work_items: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+    let mut work_items: Vec<(PathBuf, String)> = Vec::new();
 
-    let Ok(root_entries) = fs::read_dir(site_dir) else {
-        return ParallelWalkOutcome::FailClosed;
-    };
-    for entry_res in root_entries {
-        let Ok(entry) = entry_res else {
-            return ParallelWalkOutcome::FailClosed;
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for (name, entry) in root_entries {
         if name == "__pycache__" {
             continue;
         }
@@ -2680,7 +2735,7 @@ fn try_parallel_walk_site_dir(site_dir: &Path) -> ParallelWalkOutcome<SiteWalkOu
             if is_symlink {
                 return ParallelWalkOutcome::FallbackSequential;
             }
-            work_items.push((path, name, canon_root.join(entry.file_name())));
+            work_items.push((path, name));
         } else if meta.is_file()
             && let Some(normalize_text) = classify_site_file("", &name, &lower, meta.len())
         {
@@ -2726,7 +2781,7 @@ fn try_parallel_walk_site_dir(site_dir: &Path) -> ParallelWalkOutcome<SiteWalkOu
             handles.push(s.spawn(move || {
                 let mut local_files = Vec::new();
                 let mut local_dirs = Vec::new();
-                let mut stack: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+                let mut stack: Vec<(PathBuf, String)> = Vec::new();
 
                 while !sym_ref.load(Ordering::Relaxed) && !fail_ref.load(Ordering::Relaxed) {
                     let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
@@ -2734,7 +2789,7 @@ fn try_parallel_walk_site_dir(site_dir: &Path) -> ParallelWalkOutcome<SiteWalkOu
                         break;
                     }
                     stack.push(work_ref[idx].clone());
-                    while let Some((dir, rel_prefix, canon_dir)) = stack.pop() {
+                    while let Some((dir, rel_prefix)) = stack.pop() {
                         if sym_ref.load(Ordering::Relaxed) || fail_ref.load(Ordering::Relaxed) {
                             break;
                         }
@@ -2766,7 +2821,7 @@ fn try_parallel_walk_site_dir(site_dir: &Path) -> ParallelWalkOutcome<SiteWalkOu
                                     sym_ref.store(true, Ordering::Relaxed);
                                     break;
                                 }
-                                stack.push((path, rel, canon_dir.join(entry.file_name())));
+                                stack.push((path, rel));
                             } else if meta.is_file()
                                 && let Some(normalize_text) =
                                     classify_site_file(&rel_prefix, &name, &lower, meta.len())
@@ -2913,8 +2968,7 @@ fn hash_files_parallel_cached(
     }
 
     if !HAS_PERSISTENT_STAT_CACHE || cache_ctx.cache_dir.is_none() {
-        let all_refs: Vec<(usize, &PendingContentHash)> = items.iter().enumerate().collect();
-        return hash_items_parallel_uncached(&all_refs, normalizer);
+        return hash_items_parallel_uncached(items, normalizer, |item| item);
     }
 
     let norm_tag_if_normalized = normalizer.cache_tag();
@@ -2951,7 +3005,7 @@ fn hash_files_parallel_cached(
     }
 
     if !misses.is_empty() {
-        let miss_digests = hash_items_parallel_uncached(&misses, normalizer)?;
+        let miss_digests = hash_items_parallel_uncached(&misses, normalizer, |(_, item)| *item)?;
         for ((idx, _), digest) in misses.iter().zip(miss_digests) {
             results[*idx] = Some(digest);
         }
@@ -2995,10 +3049,15 @@ fn hash_files_parallel_cached(
     Some(out)
 }
 
-fn hash_items_parallel_uncached(
-    misses: &[(usize, &PendingContentHash)],
+/// Reuse a bounded pool across all roots and daemon requests. Inventory
+/// order stays deterministic even when expensive reads finish out of order.
+fn hash_items_parallel_uncached<T: Sync>(
+    items: &[T],
     normalizer: &PortableNormalizer,
+    pending: impl Fn(&T) -> &PendingContentHash + Sync,
 ) -> Option<Vec<FileDigest>> {
+    use rayon::prelude::*;
+
     let hash_one = |item: &PendingContentHash, buf: &mut [u8]| -> Option<FileDigest> {
         if item.normalize_text {
             let bytes = fs::read(&item.path).ok()?;
@@ -3013,71 +3072,36 @@ fn hash_items_parallel_uncached(
         hash_file_digest_with_buf(&item.path, buf)
     };
 
-    if misses.len() < 32 {
+    let serial = || {
         let mut buf = vec![0u8; 64 * 1024];
-        let mut out = Vec::with_capacity(misses.len());
-        for (_, item) in misses {
-            out.push(hash_one(item, &mut buf)?);
-        }
-        return Some(out);
+        items
+            .iter()
+            .map(|item| hash_one(pending(item), &mut buf))
+            .collect()
+    };
+    if items.len() < 32 {
+        return serial();
     }
-
-    let threads = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4)
-        .clamp(1, 16)
-        .min(misses.len());
-    const BATCH: usize = 8;
-    let cursor = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let total = misses.len();
-
-    let mut thread_parts: Vec<Vec<(usize, FileDigest)>> = Vec::with_capacity(threads);
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            let cursor_ref = &cursor;
-            let fail_ref = &failed;
-            handles.push(s.spawn(move || {
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut local: Vec<(usize, FileDigest)> = Vec::new();
-                while !fail_ref.load(Ordering::Relaxed) {
-                    let start = cursor_ref.fetch_add(BATCH, Ordering::Relaxed);
-                    if start >= total {
-                        break;
-                    }
-                    let end = (start + BATCH).min(total);
-                    for (pos, (_, item)) in misses.iter().enumerate().take(end).skip(start) {
-                        if let Some(d) = hash_one(item, &mut buf) {
-                            local.push((pos, d));
-                        } else {
-                            fail_ref.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                }
-                local
-            }));
-        }
-        for h in handles {
-            if let Ok(part) = h.join() {
-                thread_parts.push(part);
-            } else {
-                failed.store(true, Ordering::Relaxed);
-            }
-        }
-    });
-
-    if failed.load(Ordering::Relaxed) {
-        return None;
-    }
-    let mut out: Vec<Option<FileDigest>> = vec![None; total];
-    for part in thread_parts {
-        for (pos, digest) in part {
-            out[pos] = Some(digest);
-        }
-    }
-    out.into_iter().collect()
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let Some(pool) = POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism().map_or(4, |n| n.get());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count.min(16))
+            .build()
+            .ok()
+    }) else {
+        return serial();
+    };
+    pool.install(|| {
+        items
+            .par_iter()
+            .with_min_len(8)
+            .map_init(
+                || vec![0u8; 64 * 1024],
+                |buf, item| hash_one(pending(item), buf),
+            )
+            .collect()
+    })
 }
 
 /// Returns `Some(is_editable)` on success or `None` on fail-closed error.
@@ -3171,6 +3195,7 @@ fn hash_direct_url_json(
 fn hash_pth_file(
     hasher: &mut blake3::Hasher,
     text: &str,
+    filename: &str,
     site_dir: &Path,
     project_canon: &Path,
     venv_canon: Option<&Path>,
@@ -3197,11 +3222,14 @@ fn hash_pth_file(
             {
                 repo_index.has_executable_startup_hook = true;
             }
-            // An editable finder can expose the startup module from a location that is
-            // not a top-level entry on any filesystem search path.
-            if let Some(stmt) = trimmed.strip_prefix("import ").map(str::trim_start) {
-                repo_index.possible_startup_customization |=
-                    stmt.starts_with("_editable_impl_") || stmt.starts_with("__editable__");
+            // A finder can expose startup modules outside the normal search paths.
+            // Only ordinary checkout package mappings are already covered by the graph.
+            if let Some(stmt) = trimmed.strip_prefix("import ").map(str::trim_start)
+                && (stmt.starts_with("_editable_impl_") || stmt.starts_with("__editable__"))
+                && !repo_index.possible_startup_customization
+            {
+                repo_index.possible_startup_customization = env_is_non_empty(env_map, "PYTHONPATH")
+                    || editable::checkout_finder(site_dir, filename, text, repo_index).is_none();
             }
             write_lp(hasher, b"pth:exec");
             write_lp(hasher, normalizer.normalize(trimmed).as_bytes());
@@ -3278,11 +3306,12 @@ fn is_allowed_executable_pth_line(
     {
         return true;
     }
-    if trimmed.starts_with("import os; var = 'SETUPTOOLS_USE_DISTUTILS';")
-        && trimmed.ends_with("__import__('_distutils_hack').add_shim()")
-        && !trimmed.contains("sys.path")
-        && !trimmed.contains("meta_path")
-        && !trimmed.contains("addsitedir")
+    const DISTUTILS_SHIM: &str = concat!(
+        "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; ",
+        "enabled = os.environ.get(var, 'local') == 'local'; ",
+        "enabled and __import__('_distutils_hack').add_shim()"
+    );
+    if trimmed.strip_suffix(';').unwrap_or(trimmed) == DISTUTILS_SHIM
         && site_dir.join("_distutils_hack").is_dir()
     {
         return true;
@@ -3379,6 +3408,11 @@ fn hash_referenced_dir_target(
         write_lp(hasher, rel.as_bytes());
         if canon.is_dir() {
             let root_is_known_source_root = repo_index.is_known_source_root(&rel);
+            // An editable .pth may expose a second distribution inventory
+            // under src/. Pluggy reads it before the per-test observer starts.
+            if root_is_known_source_root && !rel.is_empty() {
+                write_lp(hasher, checkout_entry_points(&canon)?.as_bytes());
+            }
             hash_uncovered_project_dir(
                 hasher,
                 &canon,
@@ -4038,8 +4072,19 @@ fn hex_val(b: u8) -> Option<u8> {
 
 fn hash_file_digest_with_buf(path: &Path, buf: &mut [u8]) -> Option<(u64, [u8; 32])> {
     let mut file = File::open(path).ok()?;
+    // Most interpreter files fit in one read. Hash those directly without
+    // constructing a streaming hasher. Always check EOF, even on short reads.
+    let mut used = 0;
+    while used < buf.len() {
+        let n = file.read(&mut buf[used..]).ok()?;
+        if n == 0 {
+            return Some((used as u64, *blake3::hash(&buf[..used]).as_bytes()));
+        }
+        used += n;
+    }
     let mut file_hasher = blake3::Hasher::new();
-    let mut total: u64 = 0;
+    file_hasher.update(buf);
+    let mut total = used as u64;
     loop {
         let n = file.read(buf).ok()?;
         if n == 0 {
@@ -5532,6 +5577,127 @@ mod tests {
     }
 
     #[test]
+    fn pep660_only_narrows_plain_checkout_package_finders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        write_file(&repo.join("src/widget/__init__.py"), b"VALUE = 42\n");
+        let repo = clean_canonical_path(fs::canonicalize(repo).unwrap());
+        let (exe, site) = create_mock_venv(
+            &tmp.path().join("venv"),
+            &tmp.path().join("base"),
+            &repo,
+            false,
+            "3.12.8",
+        );
+        let info = site.join("myproj-0.1.0.dist-info");
+        write_file(&info.join("WHEEL"), b"Generator: setuptools (84.2.1)\n");
+        write_file(
+            &site.join("__editable__.myproj-0.1.0.pth"),
+            b"import __editable___myproj_0_1_0_finder; __editable___myproj_0_1_0_finder.install()\n",
+        );
+        let opaque = |source: &str| {
+            write_file(
+                &site.join("__editable___myproj_0_1_0_finder.py"),
+                source.as_bytes(),
+            );
+            compute_interpreter_fingerprint(
+                &repo,
+                &exe.to_string_lossy(),
+                &BTreeMap::new(),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .opaque_startup
+        };
+        let source = format!(
+            r#"import sys
+from importlib.util import spec_from_file_location
+from pathlib import Path
+MAPPING: dict[str, str] = {{'widget': {:?}}}
+NAMESPACES: dict[str, list[str]] = {{}}
+class _EditableFinder:
+    @classmethod
+    def find_spec(cls, fullname, path=None, target=None):
+        if fullname in MAPPING:
+            return spec_from_file_location(fullname, Path(MAPPING[fullname]) / "__init__.py")
+def install():
+    sys.meta_path.append(_EditableFinder)
+"#,
+            repo.join("src/widget")
+        );
+        assert!(!opaque(&source));
+        let key = || {
+            compute_interpreter_env_fingerprint_with_cache_dir(
+                &repo,
+                &exe.to_string_lossy(),
+                &BTreeMap::new(),
+                None,
+                None,
+            )
+            .unwrap()
+            .fingerprint
+        };
+        let original = key();
+        write_file(&repo.join("README.md"), b"docs only");
+        assert_eq!(key(), original);
+        write_file(&info.join("WHEEL"), b"Generator: setuptools (84.2.2)\n");
+        let updated_metadata = key();
+        assert_ne!(updated_metadata, original);
+        assert!(!opaque(&format!("# updated finder\n{source}")));
+        assert_ne!(key(), updated_metadata);
+        for altered in [
+            source.replace("'widget'", "'alias'"),
+            source.replace("= {}", "= {'space': []}"),
+            source.replace("if fullname", "open(fullname)\n        if fullname"),
+            source.replace("if fullname", "Path = open\n        if fullname"),
+            format!("{source}    sys.path.append('.')\n"),
+        ] {
+            assert!(opaque(&altered), "{altered}");
+        }
+        write_file(&repo.join("src/pluggy/__init__.py"), b"");
+        assert!(opaque(&source.replace("widget", "pluggy")));
+        write_file(&info.join("WHEEL"), b"Generator: different\n");
+        assert!(opaque(&source));
+    }
+
+    #[test]
+    fn editable_src_entry_points_are_runtime_inputs_even_when_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let dist = repo.join("src/example.egg-info/entry_points.txt");
+        write_file(&dist, b"[pytest11]\nexample = mypkg.first\n");
+        let (exe, _) = create_mock_venv(
+            &tmp.path().join("venv"),
+            &tmp.path().join("base"),
+            &repo,
+            false,
+            "3.12.8",
+        );
+        let indexed = BTreeSet::from([
+            "src/example.egg-info/entry_points.txt".to_owned(),
+            "src/docs/entry_points.txt".to_owned(),
+        ]);
+        let fingerprint = || {
+            compute_interpreter_env_fingerprint_with_cache_dir(
+                &repo,
+                &exe.to_string_lossy(),
+                &BTreeMap::new(),
+                Some(&indexed),
+                None,
+            )
+            .unwrap()
+            .fingerprint
+        };
+        let original = fingerprint();
+        write_file(&repo.join("src/docs/entry_points.txt"), b"docs only");
+        assert_eq!(fingerprint(), original);
+        write_file(&dist, b"[pytest11]\nexample = mypkg.other\n");
+        assert_ne!(fingerprint(), original);
+    }
+
+    #[test]
     fn executable_pth_lines_fail_closed_unless_explicitly_allowlisted() {
         let tmp = tempfile::tempdir().unwrap();
         let base_dir = tmp.path().join("base-py312");
@@ -5541,6 +5707,28 @@ mod tests {
         let (exe, venv_site) =
             create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.8");
         let env = BTreeMap::new();
+
+        fs::create_dir(venv_site.join("_distutils_hack")).unwrap();
+        let shim = concat!(
+            "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; ",
+            "enabled = os.environ.get(var, 'local') == 'local'; ",
+            "enabled and __import__('_distutils_hack').add_shim()"
+        );
+        for suffix in ["", "; "] {
+            write_file(
+                &venv_site.join("distutils-precedence.pth"),
+                format!("{shim}{suffix}\n").as_bytes(),
+            );
+            assert!(
+                compute_interpreter_env_fingerprint(&repo, &exe.to_string_lossy(), &env).is_some()
+            );
+        }
+        assert!(!is_allowed_executable_pth_line(
+            &shim.replace("enabled =", "open('README.md'); enabled ="),
+            &venv_site,
+            true,
+            &env,
+        ));
 
         // Standard coverage startup `.pth` hook is allowed when COVERAGE_PROCESS_* is unset.
         write_file(
@@ -6191,6 +6379,111 @@ mod tests {
         let (exe, _) = create_mock_venv(&repo.join(".venv"), &base_dir, &repo, false, "3.12.10");
         let ver = resolve_python_version_fast(&repo, &exe.to_string_lossy(), None);
         assert_eq!(ver, "3.12.10");
+    }
+
+    #[test]
+    fn ambient_inputs_partition_the_interpreter_but_unrelated_settings_do_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let (exe, _) = create_mock_venv(
+            &repo.join(".venv"),
+            &tmp.path().join("base"),
+            &repo,
+            false,
+            "3.12.8",
+        );
+        let key = |env: &BTreeMap<String, String>| {
+            compute_interpreter_env_fingerprint_with_cache_dir(
+                &repo,
+                &exe.to_string_lossy(),
+                env,
+                None,
+                None,
+            )
+            .unwrap()
+            .fingerprint
+        };
+        let baseline = key(&BTreeMap::new());
+        for (name, value) in [
+            ("TZ", "UTC0"),
+            ("TZDIR", "timezones"),
+            ("LANG", "en_US.UTF-8"),
+            ("LANGUAGE", "fr"),
+            ("LC_ALL", "C"),
+            ("LC_TIME", "de_DE"),
+            ("LC_NUMERIC", "pl_PL"),
+            ("LC_MESSAGES", "en_US"),
+            ("HOME", "home"),
+            ("XDG_CONFIG_HOME", "settings"),
+            ("SSL_CERT_FILE", "custom.pem"),
+            ("SSL_CERT_DIR", "certificates"),
+            ("PYTHONUTF8", "0"),
+            ("PYTHONIOENCODING", "utf-8"),
+        ] {
+            let env = BTreeMap::from([(name.to_owned(), value.to_owned())]);
+            let changed = key(&env);
+            assert_ne!(changed, baseline, "{name}");
+            assert_ne!(
+                changed,
+                key(&BTreeMap::from([(name.to_owned(), String::new())])),
+                "{name}"
+            );
+            let lowercase = key(&BTreeMap::from([(
+                name.to_ascii_lowercase(),
+                value.to_owned(),
+            )]));
+            assert_eq!(
+                &lowercase,
+                if cfg!(windows) { &changed } else { &baseline },
+                "{name}"
+            );
+        }
+        assert_eq!(
+            key(&BTreeMap::from([(
+                "DEMO_SETTING".to_owned(),
+                "different".to_owned()
+            )])),
+            baseline
+        );
+    }
+
+    #[test]
+    fn parallel_content_fingerprints_preserve_order_and_full_digest_across_buffer_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let normalizer = PortableNormalizer::new(&[], &[], &[]);
+        let mut items = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..64 {
+            let rel = format!("{i}.py");
+            let path = tmp.path().join(&rel);
+            let len = [0, 1, 65535, 65536, 65537, 131073][i % 6];
+            let mut contents = vec![i as u8; len];
+            let normalize_text = i % 7 == 0;
+            if normalize_text {
+                contents.extend_from_slice(b"\r\n");
+            }
+            write_file(&path, &contents);
+            items.push(PendingContentHash {
+                rel,
+                path,
+                normalize_text,
+                stat: None,
+            });
+            if normalize_text {
+                contents.pop();
+                *contents.last_mut().unwrap() = b'\n';
+            }
+            expected.push((contents.len() as u64, *blake3::hash(&contents).as_bytes()));
+        }
+        let digest = || hash_items_parallel_uncached(&items, &normalizer, |item| item);
+        assert_eq!(digest().unwrap(), expected);
+        assert_eq!(digest().unwrap(), expected);
+        fs::remove_file(&items[33].path).unwrap();
+        assert!(
+            digest().is_none(),
+            "a failed read must invalidate the whole walk"
+        );
     }
 
     #[test]

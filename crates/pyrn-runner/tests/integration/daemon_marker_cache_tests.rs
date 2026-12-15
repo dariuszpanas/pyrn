@@ -413,30 +413,36 @@ import pytest
 
 @pytest.mark.fast
 def test_payload():
-    signal = Path({signal_literal})
     payload = Path("payload.txt")
     value = payload.read_text(encoding="ascii")
     if value != "fresh":
-        will_restore = signal.is_file() and signal.read_text(encoding="ascii") == "will-restore"
-        signal.write_text("waiting", encoding="ascii")
-        deadline = monotonic() + 3
-        while value != "fresh" and monotonic() < deadline:
-            sleep(0.01)
-            value = payload.read_text(encoding="ascii")
-        if value == "fresh" and will_restore:
-            signal.write_text("observed", encoding="ascii")
-            # Wait for the exact restoration before pytest finishes.
-            deadline = monotonic() + 15
-            current = payload.read_text(encoding="ascii")
-            saw_empty = False
-            while current != "stale" and monotonic() < deadline:
-                if current == "" and not saw_empty:
-                    signal.write_text("truncated", encoding="ascii")
-                    saw_empty = True
-                sleep(0.01)
-                current = payload.read_text(encoding="ascii")
-            signal.write_text("restored" if current == "stale" else "still-edited", encoding="ascii")
+        value = wait_for_editor(payload, value)
     assert value == "fresh"
+
+# Only the concurrent edit scenario observes an external coordination file
+# and a clock. Keep those operations out of the stable input reader.
+def wait_for_editor(payload, value):
+    signal = Path({signal_literal})
+    will_restore = signal.read_text(encoding="ascii") == "will-restore"
+    signal.write_text("waiting", encoding="ascii")
+    deadline = monotonic() + 3
+    while value != "fresh" and monotonic() < deadline:
+        sleep(0.01)
+        value = payload.read_text(encoding="ascii")
+    if value == "fresh" and will_restore:
+        signal.write_text("observed", encoding="ascii")
+        # Wait for the exact restoration before pytest finishes.
+        deadline = monotonic() + 15
+        current = payload.read_text(encoding="ascii")
+        saw_empty = False
+        while current != "stale" and monotonic() < deadline:
+            if current == "" and not saw_empty:
+                signal.write_text("truncated", encoding="ascii")
+                saw_empty = True
+            sleep(0.01)
+            current = payload.read_text(encoding="ascii")
+        signal.write_text("restored" if current == "stale" else "still-edited", encoding="ascii")
+    return value
 "#
         ),
     )
@@ -458,6 +464,8 @@ def test_payload():
         ..options(&repo, &cache, &python, daemon, Some("fast"))
     };
 
+    // Seed the coordination file so the reader needs no untracked stat probe.
+    fs::write(&signal, "initial").unwrap();
     // Exercise the first seed with a save that remains in place until pytest exits.
     let (changed, ()) = tokio::join!(execute_unified_run(&opts), async {
         wait_for_payload_test(&signal, "waiting").await;
