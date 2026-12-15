@@ -1,6 +1,6 @@
 //! Append-only result lines. Keep the test selector free of prefixes and styling.
 use super::{TestOutcome, safe_nodeid, test_percent};
-use crate::terminal::{wrap_result, wrap_text};
+use crate::terminal::{result_parts, wrap_text};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ impl Completion {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Layout {
-    Stream,
+    Stream { wrap: bool },
     Terminal { color: bool, soft_wrap: bool },
 }
 
@@ -42,7 +42,7 @@ impl Layout {
         completion: Option<Completion>,
     ) -> String {
         let percent = completion.and_then(Completion::label);
-        if matches!(self, Self::Stream) {
+        if matches!(self, Self::Stream { .. }) {
             let suffix = percent.map(|p| format!(" | {p}")).unwrap_or_default();
             return format!("pyrn [{elapsed:.1}s] {message}{suffix}");
         }
@@ -84,7 +84,8 @@ impl Layout {
                 timing.push(' ');
                 timing.push_str(&p);
             }
-            return wrap_result(&id, label, &timing, width).concat();
+            let wrap = matches!(self, Self::Stream { wrap: true });
+            return result_parts(&id, label, &timing, wrap.then_some(width)).concat();
         };
 
         // Leave the last column free to avoid auto-wrap joining adjacent

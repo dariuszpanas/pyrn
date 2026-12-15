@@ -48,18 +48,23 @@ fn env_truthy(name: &str) -> bool {
     })
 }
 
+/// CI log destinations can appear interactive under a pseudo-terminal.
+#[must_use]
+pub fn in_ci() -> bool {
+    env_truthy("CI") || env_truthy("GITHUB_ACTIONS")
+}
+
 /// Detect whether the current CLI invocation should render live TTY progress on `stderr`.
 #[must_use]
 pub fn detect_live_progress_enabled(plain: bool, json: bool, ndjson: bool) -> bool {
     let dumb_term = env::var("TERM")
         .is_ok_and(|s| matches!(s.to_ascii_lowercase().as_str(), "dumb" | "unknown"));
-    let ci_env = env_truthy("CI") || env_truthy("GITHUB_ACTIONS");
     should_enable_live_progress(ProgressDecisionInputs {
         stderr_is_tty: std::io::stderr().is_terminal(),
         plain,
         json,
         ndjson,
-        ci_env,
+        ci_env: in_ci(),
         dumb_term,
     })
 }
@@ -88,7 +93,9 @@ impl LogProgress {
     pub fn new(verbose: bool) -> Self {
         Self {
             start: Instant::now(),
-            layout: Layout::Stream,
+            layout: Layout::Stream {
+                wrap: crate::terminal::has_explicit_width(),
+            },
             streamed: verbose.then(Default::default),
         }
     }
@@ -1132,7 +1139,9 @@ mod tests {
         let clean = safe_nodeid(id);
         assert!(!clean.contains(['\r', '\n', '\u{1b}', '\u{2028}']));
         assert!(clean.contains(r"hello\r\n"));
-        let line = Layout::Stream.result(id, TestOutcome::TimedOut, 50.0, 32, None);
+        let row = Layout::Stream { wrap: false }.result(id, TestOutcome::TimedOut, 50.0, 32, None);
+        assert_eq!(row, format!("{clean} TIMED OUT (50.0ms)"));
+        let line = Layout::Stream { wrap: true }.result(id, TestOutcome::TimedOut, 50.0, 32, None);
         assert!(line.lines().count() > 1);
         assert!(line.lines().all(|row| row.width() <= 32));
         assert!(line.replace("\n  ", "").contains(&clean));
@@ -1177,10 +1186,11 @@ mod tests {
             total: 3,
             estimated: true,
         });
-        let row = Layout::Stream.result(id, TestOutcome::Passed, 0.5, 100, partial);
+        let log = Layout::Stream { wrap: true };
+        let row = log.result(id, TestOutcome::Passed, 0.5, 100, partial);
         assert!(row.ends_with(" (0.5ms) 66%"), "{row}");
         assert_eq!(
-            Layout::Stream.status(1.2, "running", partial),
+            log.status(1.2, "running", partial),
             "pyrn [1.2s] running | 66%"
         );
         progress.estimated = false;
@@ -1192,13 +1202,13 @@ mod tests {
         let failed = terminal.result(id, TestOutcome::Failed, 0.5, 100, Some(progress));
         assert!(failed.contains("\x1b[1;31mFAILED"));
         assert!(strip_ansi(&failed).ends_with("0.5ms │ 100%"));
-        let stream = Layout::Stream.result(id, TestOutcome::Failed, 0.5, 100, Some(progress));
+        let stream = log.result(id, TestOutcome::Failed, 0.5, 100, Some(progress));
         assert_eq!(stream, format!("{id} FAILED (0.5ms) 100%"));
         let long = format!("test_api.py::test_billing[{}]", "界".repeat(90));
         let row = terminal.result(&long, TestOutcome::Passed, 12.0, 80, Some(progress));
         assert!(row.starts_with(&format!("{long}\n  ")));
         assert_eq!(strip_ansi(&row).lines().last().unwrap().width(), 79);
-        let stream = Layout::Stream.result(
+        let stream = log.result(
             &"a".repeat(60),
             TestOutcome::Passed,
             12.0,

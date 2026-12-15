@@ -15,6 +15,16 @@ pub fn output_width(stderr: bool) -> usize {
     )
 }
 
+/// Whether the user requested a fixed width, including for redirected rows.
+#[must_use]
+pub fn has_explicit_width() -> bool {
+    parse_width(
+        env::var("TERMINAL_WIDTH").ok().as_deref(),
+        env::var("COLUMNS").ok().as_deref(),
+    )
+    .is_some()
+}
+
 #[cfg(any(unix, windows))]
 pub(crate) fn stream_width(stderr: bool) -> Option<usize> {
     let size = if stderr {
@@ -35,16 +45,29 @@ fn resolve_width(
     columns: Option<&str>,
     detect: impl FnOnce() -> Option<usize>,
 ) -> usize {
-    [terminal_width, columns]
-        .into_iter()
-        .flatten()
-        .filter_map(|value| value.trim().parse::<usize>().ok())
-        .find(|&width| width > 0)
+    parse_width(terminal_width, columns)
         .or_else(detect)
         .filter(|&width| width > 0)
         .unwrap_or(96)
         // Keep bordered tables usable and bound allocations for padded rows.
         .clamp(24, 4096)
+}
+
+fn parse_width(terminal_width: Option<&str>, columns: Option<&str>) -> Option<usize> {
+    [terminal_width, columns]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.trim().parse::<usize>().ok())
+        .find(|&width| width > 0)
+}
+
+/// Render a complete result on one line unless a width is requested.
+#[must_use]
+pub fn result_parts(nodeid: &str, label: &str, timing: &str, width: Option<usize>) -> [String; 3] {
+    match width {
+        Some(width) => wrap_result(nodeid, label, timing, width),
+        None => [format!("{nodeid} "), label.to_owned(), format!(" {timing}")],
+    }
 }
 
 /// Wrap a verbose row before applying any ANSI styles. The three parts can be

@@ -580,6 +580,70 @@ fn cli_non_tty_plain_json_ndjson_emit_zero_progress_escapes() {
 }
 
 #[test]
+fn cli_redirected_verbose_rows_obey_only_explicit_widths() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let repo = work.path().join("repo");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    let param = "a_long_parameter_".repeat(10);
+    fs::write(
+        repo.join("tests/test_rows.py"),
+        format!("import pytest\n@pytest.mark.parametrize('n', [1], ids=['{param}'])\ndef test_row(n):\n    assert n == 1\n"),
+    )
+    .unwrap();
+    let id = format!("tests/test_rows.py::test_row[{param}]");
+    for progress in ["log", "off"] {
+        for narrow in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyrn"));
+            cmd.args([
+                "--plain",
+                "run",
+                "-v",
+                "--top-slow=0",
+                "--progress",
+                progress,
+                "-w",
+                "1",
+                "--python",
+                &python,
+                "--repo",
+            ])
+            .arg(&repo)
+            .arg("--cache-dir")
+            .arg(work.path().join(format!("cache-{progress}-{narrow}")))
+            .env("GITHUB_ACTIONS", "true")
+            .env_remove("TERMINAL_WIDTH")
+            .env_remove("COLUMNS");
+            if narrow {
+                cmd.env("TERMINAL_WIDTH", "0").env("COLUMNS", "64");
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stdout}\n{stderr}");
+            let rows = if progress == "log" { &stderr } else { &stdout };
+            let first = rows
+                .lines()
+                .find(|s| s.starts_with("tests/test_rows.py::"))
+                .unwrap_or_else(|| panic!("{stdout}\n{stderr}"));
+            if narrow {
+                assert_eq!(first.len(), 64, "{rows}");
+                assert!(rows.replace("\n  ", "").contains(&id), "{rows}");
+            } else {
+                assert!(first.starts_with(&format!("{id} PASSED (")), "{rows}");
+                assert!(
+                    first.ends_with(if progress == "log" { "ms) 100%" } else { "ms)" }),
+                    "{rows}"
+                );
+                assert_eq!(stdout.matches(&id).count() + stderr.matches(&id).count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
 fn cli_actions_verbose_streams_completed_test_and_heartbeat_before_release() {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;

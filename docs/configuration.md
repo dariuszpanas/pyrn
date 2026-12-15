@@ -194,7 +194,7 @@ worker_mem_mb = 300
 | `FORCE_COLOR` / `CLICOLOR_FORCE` | `pyrn-cli` (`presentation.rs`) | unset | Forces ANSI color output on `stdout` even when piped (stripped inside worker sandboxes so test assertions stay deterministic). |
 | `CI` / `GITHUB_ACTIONS` | `pyrn-runner` (`progress.rs`) | unset | A truthy value selects line-oriented progress in [automatic mode](commands.md#following-a-run). Use `--progress off` to suppress updates. |
 | `TERM` | `pyrn-runner` (`progress.rs`) | unset | `dumb` and `unknown` select log lines in automatic mode. |
-| `TERMINAL_WIDTH` / `COLUMNS` | `pyrn-runner` (`terminal.rs`) | Terminal width or `96` | PyRN checks `TERMINAL_WIDTH` first, then `COLUMNS`. It skips invalid or zero values, then measures the destination separately for stderr progress and stdout reports. Redirected streams default to 96 columns. Widths are limited to 24–4096 columns. |
+| `TERMINAL_WIDTH` / `COLUMNS` | `pyrn-runner` (`terminal.rs`) | Terminal width or `96` for tables | PyRN checks `TERMINAL_WIDTH` first, then `COLUMNS`. It skips invalid or zero values, then measures stderr and stdout separately. In CI and redirected output, verbose results stay on one line unless you specify a width. Widths are limited to 24–4096 columns. |
 
 ### Python, pytest, and coverage runtime variables hashed into `cas_env_fp`
 

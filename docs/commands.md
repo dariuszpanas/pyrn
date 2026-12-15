@@ -243,11 +243,12 @@ report while following the human log. Cache hits, retries and results from
 a warm daemon can appear at the end when their outcomes are known.
 
 At the terminal's native width, streamed test IDs wrap naturally so you
-can copy the entire selector. Redirected logs and width overrides use
-indented continuation lines. To set the width, try
+can copy the entire selector. In CI and redirected output, each verbose
+result stays on one line by default, even for long parameter IDs.
+To wrap long rows onto indented continuation lines, try
 `TERMINAL_WIDTH=200 pyrn run -v`. PyRN uses the first valid setting from
 `TERMINAL_WIDTH` and `COLUMNS`, then the destination terminal's width,
-then 96 columns. See [configuration](configuration.md) for limits and
+then 96 columns for tables. See [configuration](configuration.md) for limits and
 [terminal coverage](execution-engine.md#terminal-coverage) for tables that
 need more space.
 

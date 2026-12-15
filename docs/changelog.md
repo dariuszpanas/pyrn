@@ -17,6 +17,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - With `xdist_worker_id` enabled, keep independent files eligible for parallel execution
   when simple helpers in a package `conftest.py` compute worker names and indices.
 - Explain when PyRN groups files because they may share package setup or teardown.
+- Keep each verbose test result on one line in CI and redirected output, including
+  long parameter IDs. Explicit width settings still wrap results (#485).
 
 ## [0.6.0] - 2026-12-12
 

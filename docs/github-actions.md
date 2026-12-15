@@ -27,8 +27,10 @@ a published binary. Set `version` explicitly to select a different release.
 The [0.6.0 Action](changelog.md#060-2026-12-12) defaults to `verbose: "1"` and
 `progress: auto`. GitHub Actions selects line-by-line output automatically.
 Test IDs, outcomes, durations and whole percentages appear on stderr as tests
-finish. A status line reports worker activity about every five seconds, even
-during a long test.
+finish. PyRN keeps each result on one line so you can search for a full test
+ID. Set `TERMINAL_WIDTH` or `COLUMNS` to wrap long results at a fixed width.
+A status line reports worker activity about every five seconds, even during
+a long test.
 
 | Desired job log | Inputs under `with` |
 | --- | --- |

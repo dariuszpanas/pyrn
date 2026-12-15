@@ -19,8 +19,8 @@ use pyrn_core::{CacheStats, ExecVerdict, PyrnConfig, ReplaySummary, SlotRole, Te
 use pyrn_runner::{
     BottleneckHint, BottleneckSeverity, DoctorReport, LogProgress, RunReport, TestOutcome,
     TestRecord, analyze_plan_bottlenecks,
-    progress::safe_nodeid,
-    terminal::{output_width, wrap_result},
+    progress::{in_ci, safe_nodeid},
+    terminal::{has_explicit_width, output_width, result_parts},
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -151,6 +151,7 @@ fn outcome_badge(outcome: TestOutcome) -> (&'static str, Style) {
 pub struct RichOutput {
     /// Keep completed CI progress rows out of the final verbose listing.
     pub streamed: Option<LogProgress>,
+    verbose_width: Option<usize>,
     context: RenderContext,
     styled: bool,
     colors: bool,
@@ -180,6 +181,7 @@ impl RichOutput {
         let colors = styled && !env_flag("NO_COLOR");
         Self {
             streamed: None,
+            verbose_width: (has_explicit_width() || (terminal && !in_ci())).then_some(width),
             context: RenderContext {
                 width,
                 height: None,
@@ -447,11 +449,11 @@ impl RichOutput {
 
     fn append_verbose_result(&mut self, rec: &TestRecord) {
         let (label, style) = outcome_badge(rec.outcome);
-        let [nodeid, outcome, timing] = wrap_result(
+        let [nodeid, outcome, timing] = result_parts(
             &safe_nodeid(&rec.nodeid),
             label,
             &format!("({:.1}ms)", rec.total_ms),
-            self.context.width,
+            self.verbose_width,
         );
         self.buffer.push_str(&nodeid);
         self.append_span(&outcome, &style);
@@ -1683,6 +1685,7 @@ mod width_tests {
         report.results = records;
         let mut out = RichOutput::new(false, true);
         out.context.width = width;
+        out.verbose_width = Some(width);
         out.render_run_report(&report, 0, 0, 3, verbose, tb, false);
         out.finish()
     }
