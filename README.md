@@ -22,6 +22,11 @@ The standalone installer and the Python wheel ship the same executable.
   a pass. [The cache](https://dariuszpanas.github.io/pyrn/caching.html) keeps the local
   `agent` role separate from the `verify` role used by the GitHub Action.
 
+**[Unreleased](https://dariuszpanas.github.io/pyrn/changelog.html#unreleased)**.
+The development build checks installed plugin metadata for fixture selection.
+It also supports opt-in tracking for isolated Python child scripts and private
+dependency groups in uv workspaces. See the changelog for setup and limits.
+
 ## Benchmarks
 
 [Compare PyRN with pytest-xdist](https://dariuszpanas.github.io/pyrn/benchmarks.html)

@@ -11,10 +11,18 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 - Set `[runner].xdist_worker_id = true` to give cold and daemon workers an xdist-style
   `PYTEST_XDIST_WORKER` value before `conftest.py` loads. The default remains off (#478).
+- Record inputs to supported Python subprocesses with the wheel's `pyrn.child`
+  helpers and `[runner].follow_python_children = true`. Missing evidence or
+  unsupported code keeps the calling test eligible for reruns (#482).
+- Declare private dependency groups for isolated uv workspace members.
+  Plans and cache keys can then distinguish a member's dependency changes from
+  changes to shared tools and collection settings (#484).
+- Pass an explicit interpreter path to `plan --python` or the Action's `python`
+  input to check for installed pytest plugins without running Python (#487).
 
 ### Changed
 
-- Rust callers that construct `PyrnConfig`, `WorkerSpawnSpec`, `ChangedFileSpec`
+- Rust callers that construct `PyrnConfig`, `WorkerSpawnSpec`, `DynamicTestTrace`, `ChangedFileSpec`
   or `ImpactResult` directly need to supply the new fields. JSON plans include
   `impact.selected_nodeids_by_file` only for partial file selections.
 
@@ -33,6 +41,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   Python module and all tests using it were deleted together (#483).
 - Select individual consumers of simple function-scoped fixture providers in strict
   plans and runs. Preserve unaffected results and traces in the same file (#480).
+- Keep verified fixture imports separate from shared file reads during startup.
+  Recheck plugin metadata on subsequent runs and retain broad selection when
+  plugins can introduce additional fixture requests (#487).
 
 ## [0.6.0] - 2026-12-12
 
