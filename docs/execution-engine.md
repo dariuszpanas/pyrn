@@ -172,11 +172,12 @@ Static impact and cache checks keep their conservative dependencies.
 A literal `pytest_plugins` entry for the installed `pytest_django.plugin` uses the
 same fixture dependencies as the plugin loaded with `-p`.
 
-If an independently scheduled unit encounters an unexpected fixture owned by
-a pytest package, the worker reports a setup error before running the fixture.
-This protects against duplicate setup when application startup installs a fixture
-dynamically. A package fixture that pytest attaches to the session still works
-once per worker.
+PyRN keeps package owners together when `pytest_generate_tests` delegates
+parametrization or a fixture registration can request package scope. If an
+opaque plugin adds a package fixture after scheduling, pytest still runs its
+setup and teardown. PyRN warns that setup may repeat across units and stops
+caching results in that unit from the first affected test onward. It never
+replays completed tests to regroup them.
 
 !!! note "Worker groups in 0.6.0"
     Pyrn keeps files that declare the same `xdist_group("name")` on one worker. Static discovery
@@ -354,13 +355,32 @@ Both hooks clear `django.contrib.contenttypes.models.ContentType.objects` cache 
 Each worker owns a `WorkerSandbox` with RAII cleanup on worker drop:
 
 - **Compact sandbox directory**: `<OS temp>/pr-<uid>/w<slot>-<12hex>` on POSIX (`0700`, UID-verified) or `<OS temp>/pr/w<slot>-<12hex>` on Windows (intentionally `< 48` characters with 48-bit CSPRNG exclusive creation to prevent collisions and Windows 260-character `MAX_PATH` failures under pytest's `tmp_path`), passed as `TMPDIR`, `TEMP`, `TMP`, and pytest `--basetemp <tmp>/t`.
-- **Disjoint port range**: each worker allocates a 100-port block in `[20000..49000)` from a process-seeded atomic cursor with a loopback bind probe so concurrent `pyrn run` invocations do not collide, exported via `PYRN_PORT_START`, `PYRN_PORT_END`, and `DJANGO_LIVE_TEST_SERVER_ADDRESS=127.0.0.1:<start>-<end>`.
+- **Disjoint port range**. Each worker uses a process-seeded atomic cursor
+  and a loopback bind probe to select a 100-port block in `[20000..49000)`.
+  PyRN exports the range through
+  `PYRN_PORT_START` and `PYRN_PORT_END`. It sets
+  `DJANGO_LIVE_TEST_SERVER_ADDRESS=127.0.0.1:<start>-<end>` only when the
+  address is unset. An explicit value or removal takes precedence.
 - **Sanitized / stripped ambient environment variables** (cleaned before spawn to eliminate bleed):
   With [`xdist_worker_id`](configuration.md#worker-identity) enabled, PyRN assigns
   `PYTEST_XDIST_WORKER=gw<slot>` after removing the inherited xdist environment.
   The sandbox strips `PYTEST_CURRENT_TEST`, `PYTEST_XDIST_WORKER`, `PYTEST_XDIST_WORKER_COUNT`, `PYTEST_XDIST_TESTRUNUID`, `PYTHONDONTWRITEBYTECODE`, `COVERAGE_FILE`, `COVERAGE_CORE`, `COV_CORE_SOURCE`, `COV_CORE_CONFIG`, `COV_CORE_DATAFILE`, `FORCE_COLOR`, `CLICOLOR_FORCE`. `PYTEST_ADDOPTS` is sanitized via `sanitize_pytest_addopts` (preserving `-c`, `-o`, `-m`, `-k`, `-W`, `--doctest-modules`, quoted empty arguments, and Windows backslashes while stripping conflicting `xdist` 2.x/3.x, `pytest-cov`, worker-owned `--basetemp`, and disabled-plugin `-p` flags) and applied once during pytest config boot before restoring `os.environ["PYTEST_ADDOPTS"]` for tests.
-- **Injected sterile Python variables**:
-  `PYTHONPYCACHEPREFIX=<OS temp>/pc-<uid>/<12hex>` on POSIX (`<OS temp>/pc/<12hex>` on Windows; per-repository persistent external bytecode cache `pyrn.pycache.v2` keyed by OS, arch, canonical interpreter, and canonical repository root—preventing sibling-repo cache bloat while keeping `__pycache__` out of the repository. It stays active during Python startup (`sitecustomize.py` and `.pth` hooks) and then delegates post-startup stdlib and `site-packages` imports to prebuilt `.pyc` files via a selective `sys.meta_path` bootstrap, while a BLAKE3 + racy-mtime manifest covering symlinked `.py` files and retargeted directory symlinks plus two-tier PEP 552 16-byte header pruning—`2 s` for external stdlib/`site-packages`, `30 s` for in-repo virtualenvs and local `PYTHONPATH` trees—guarantees zero stale bytecode), `PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1`, `PYTHONUTF8=1`, `PYRN_WORKER_ID=w<slot>-<lane>`.
+- **Python startup settings**. Workers inherit `PYTHONUTF8` from the caller.
+  When it is unset, the interpreter chooses its default UTF-8 mode.
+  PyRN sets `PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1` and
+  `PYRN_WORKER_ID=w<slot>-<lane>`.
+- **Bytecode cache**. PyRN sets `PYTHONPYCACHEPREFIX` to
+  `<OS temp>/pc-<uid>/<12hex>` on POSIX and `<OS temp>/pc/<12hex>` on Windows.
+  This persistent external cache (`pyrn.pycache.v2`) is keyed by OS,
+  architecture, canonical interpreter and canonical repository root. It
+  keeps `__pycache__` outside the repository, including during startup hooks
+  such as `sitecustomize.py` and `.pth` files. After startup a selective
+  `sys.meta_path` hook uses prebuilt `.pyc` files for standard library and
+  `site-packages` imports. PyRN checks file contents and modification times
+  with a BLAKE3 manifest covering symlinked Python files and retargeted
+  directory symlinks. It also checks 16-byte PEP 552 headers with a two-second
+  window for external packages and the standard library, and a 30-second
+  window for virtual environments in the repository and local `PYTHONPATH` trees.
 
 ## Warm daemon lifecycle and invalidation
 

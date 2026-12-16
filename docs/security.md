@@ -78,8 +78,9 @@ Before spawning each Python worker, `WorkerSandbox` constructs a clean runtime b
   ownership, and the materialized `pyrn_worker_<hash>.py` entrypoint is BLAKE3- and mode-verified on
   every run.
 - Assigns a process-seeded, loopback-probed disjoint block of 100 loopback ports
-  (`PYRN_PORT_START`..`PYRN_PORT_END` and `DJANGO_LIVE_TEST_SERVER_ADDRESS`) to prevent
-  cross-worker and cross-invocation socket collisions.
+  (`PYRN_PORT_START`..`PYRN_PORT_END`) to reduce socket collisions. Django uses
+  this range unless the caller sets `DJANGO_LIVE_TEST_SERVER_ADDRESS`. Callers
+  supplying a shared address must allow enough ports for concurrent workers.
 
 ## Bounded machine outputs and fail-closed defaults
 

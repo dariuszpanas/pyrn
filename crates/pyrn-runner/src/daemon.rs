@@ -735,7 +735,6 @@ fn is_volatile_daemon_env_key(key: &str) -> bool {
         "PYRN_WORKER_ID",
         "PYRN_PORT_START",
         "PYRN_PORT_END",
-        "DJANGO_LIVE_TEST_SERVER_ADDRESS",
         "TMP",
         "TEMP",
         "TMPDIR",

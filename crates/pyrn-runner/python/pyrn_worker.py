@@ -34,6 +34,7 @@ import os
 import socket
 import sys
 import time
+import warnings
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -272,11 +273,21 @@ def _untraced_environment(exclude: frozenset[str]) -> dict[str, str]:
     # Internal template fingerprinting must not register ambient test dependencies.
     env_getitem = _TRACE._ORIG_ENVIRON_GETITEM or type(os.environ).__getitem__
     env_iter = _TRACE._ORIG_ENVIRON_ITER or type(os.environ).__iter__
-    return {
+    environment = {
         key: env_getitem(os.environ, key)
         for key in env_iter(os.environ)
         if key not in _IGNORED_TRACE_ENV_KEYS and key not in exclude
     }
+    # The generated port range differs for every worker. An explicit address
+    # is a real setting and can affect Django configuration and migrations.
+    key = "DJANGO_LIVE_TEST_SERVER_ADDRESS"
+    address = _untraced_env_get(key)
+    if address is not None and key not in exclude:
+        start = _untraced_env_get("PYRN_PORT_START")
+        end = _untraced_env_get("PYRN_PORT_END")
+        if address != f"127.0.0.1:{start}-{end}":
+            environment[key] = address
+    return environment
 
 
 def _django_support() -> ModuleType:
@@ -530,6 +541,7 @@ def main() -> int:
 
     class _FixtureTracePlugin:
         check_package_scope: frozenset[str] | None = None
+        late_package_setup = False
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_fixture_setup(self, fixturedef: Any, request: Any) -> Any:
@@ -543,10 +555,19 @@ def main() -> int:
                     request.node.path, root_str, root_lower, allow_root=True
                 ) not in self.check_package_scope
             ):
-                pytest.fail(
-                    f"Unexpected package fixture {fixturedef.argname!r} for {request.node.nodeid!r}. "
-                    "Discovery scheduled independent units. Stopping before duplicate setup.",
-                    pytrace=False,
+                # An opaque hook can install a fixture during collection. At
+                # this point replaying the package could repeat completed tests.
+                # Let pytest own this setup and teardown, and report the risk
+                # separately from the test outcome, even under -W error.
+                self.late_package_setup = True
+                worker_plugin.pytest_warning_recorded(
+                    warnings.WarningMessage(
+                        f"PyRN discovered package fixture {fixturedef.argname!r} after scheduling. "
+                        "Setup may repeat in separate units. Declare its package scope in "
+                        "conftest.py before collection to keep consumers together.",
+                        pytest.PytestWarning, str(request.node.path), 0,
+                    ),
+                    "runtest", request.node.nodeid,
                 )
             active_tr = _TRACE._ACTIVE_TRACER
             token = (
@@ -1041,6 +1062,7 @@ def main() -> int:
             fixture_trace_plugin.check_package_scope = (
                 frozenset(allowed_roots) if allowed_roots is not None else None
             )
+            fixture_trace_plugin.late_package_setup = False
             unit_id: str = msg["unit_id"]
             paths: list[str] = msg["paths"]
             markers: str | None = msg.get("markers")
@@ -1704,6 +1726,11 @@ def main() -> int:
                     if res["outcome"] in ("passed", "xpassed") and output_closed():
                         res["outcome"] = "error"
                         res["longrepr"] = "Test closed a worker stdout or stderr stream"
+                    if trace_enabled and fixture_trace_plugin.late_package_setup:
+                        # Subsequent items may reuse this fixture without a new setup hook.
+                        _TRACE._record_audit_taint(
+                            tracer, tracer.active, tracer.collect_cap, "dynamic:late_package_scope"
+                        )
                     trace_rec = tracer.end_test(res["outcome"]) if trace_enabled else None
 
                     payload: dict[str, Any] = {

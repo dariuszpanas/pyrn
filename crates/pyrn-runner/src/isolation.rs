@@ -2506,11 +2506,15 @@ impl WorkerSandbox {
         cov_sysmon: bool,
         cov_branch: bool,
     ) {
-        let mut utf8_configured = std::env::var_os("PYTHONUTF8").is_some();
+        const LIVE_ADDRESS: &str = "DJANGO_LIVE_TEST_SERVER_ADDRESS";
+        let mut live_address_configured = std::env::var_os(LIVE_ADDRESS).is_some();
         let mut cmd_cov_override: Option<Option<String>> = None;
         for (k, v) in cmd.as_std().get_envs() {
-            if k.to_string_lossy().eq_ignore_ascii_case("PYTHONUTF8") {
-                utf8_configured = v.is_some();
+            // An explicit env_remove must also beat our per-worker default.
+            if k == LIVE_ADDRESS
+                || cfg!(windows) && k.to_string_lossy().eq_ignore_ascii_case(LIVE_ADDRESS)
+            {
+                live_address_configured = true;
             }
             if k.to_string_lossy().eq_ignore_ascii_case("COVERAGE_CORE") {
                 cmd_cov_override = Some(
@@ -2537,16 +2541,17 @@ impl WorkerSandbox {
         }
         cmd.env("PYTHONFAULTHANDLER", "1");
         cmd.env("PYTHONUNBUFFERED", "1");
-        if !utf8_configured {
-            cmd.env("PYTHONUTF8", "1");
-        }
+        // The protocol already uses UTF-8 sockets. Let Python choose its own
+        // default text encoding, including on legacy Windows code pages.
         cmd.env("PYRN_WORKER_ID", &self.worker_id);
         cmd.env("PYRN_PORT_START", self.port_start.to_string());
         cmd.env("PYRN_PORT_END", self.port_end.to_string());
-        cmd.env(
-            "DJANGO_LIVE_TEST_SERVER_ADDRESS",
-            format!("127.0.0.1:{}-{}", self.port_start, self.port_end),
-        );
+        if !live_address_configured {
+            cmd.env(
+                LIVE_ADDRESS,
+                format!("127.0.0.1:{}-{}", self.port_start, self.port_end),
+            );
+        }
         if cov_sysmon {
             if let Some(core) = explicit_cov_core {
                 cmd.env("COVERAGE_CORE", core);
@@ -3123,7 +3128,6 @@ async fn invoke_coverage_batch(
         }
     }
     cmd.env("COVERAGE_FILE", data_file)
-        .env("PYTHONUTF8", "1")
         .env_remove("PYTHONDONTWRITEBYTECODE");
     if let Some(ref pycache) = pycache_prefix {
         cmd.env("PYTHONPYCACHEPREFIX", pycache);
@@ -3534,6 +3538,35 @@ pub fn generate_auth_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_keeps_explicit_environment_removals_and_default_live_server_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = WorkerSandbox::create(dir.path(), 0, "w0", None).unwrap();
+        let key = "DJANGO_LIVE_TEST_SERVER_ADDRESS";
+        let mut cmd = tokio::process::Command::new("python");
+        sandbox.apply_env(&mut cmd, false);
+        let vars: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+        assert!(!vars.contains_key(std::ffi::OsStr::new("PYTHONUTF8")));
+        let address = format!("127.0.0.1:{}-{}", sandbox.port_start, sandbox.port_end);
+        assert_eq!(
+            vars.get(std::ffi::OsStr::new(key)).copied().flatten(),
+            std::env::var_os(key)
+                .is_none()
+                .then_some(std::ffi::OsStr::new(&address))
+        );
+
+        let mut cmd = tokio::process::Command::new("python");
+        cmd.env_remove(key).env_remove("PYTHONUTF8");
+        sandbox.apply_env(&mut cmd, false);
+        for removed in [key, "PYTHONUTF8"] {
+            assert!(
+                cmd.as_std()
+                    .get_envs()
+                    .any(|(k, v)| k == removed && v.is_none())
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]

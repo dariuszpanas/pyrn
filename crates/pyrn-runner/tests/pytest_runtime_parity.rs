@@ -272,6 +272,149 @@ def pytest_collect_file(file_path, parent):
 }
 
 #[tokio::test]
+async fn worker_preserves_unset_encoding_and_explicit_live_server_address() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    run.env_overrides
+        .insert("PYTHONUTF8".into(), pyrn_runner::ENV_REMOVE_SENTINEL.into());
+    let address = "DJANGO_LIVE_TEST_SERVER_ADDRESS";
+    run.env_overrides
+        .insert(address.into(), "localhost:47989".into());
+    fs::write(
+        run.project_root.join("tests/test_env.py"),
+        r#"import os
+def test_worker_environment():
+    assert "PYTHONUTF8" not in os.environ
+    assert os.environ["DJANGO_LIVE_TEST_SERVER_ADDRESS"] == "localhost:47989"
+    assert int(os.environ["PYRN_PORT_END"]) > int(os.environ["PYRN_PORT_START"])
+"#,
+    )
+    .unwrap();
+    let mut opts = UnifiedRunOptions {
+        run,
+        cache: true,
+        ..Default::default()
+    };
+    let first = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((first.exit_code, first.passed), (0, 1), "{first:?}");
+    opts.run
+        .env_overrides
+        .insert(address.into(), "localhost:47000".into());
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(
+        (changed.failed, changed.tests_cached),
+        (1, 0),
+        "{changed:?}"
+    );
+}
+
+#[tokio::test]
+async fn indirect_package_generator_keeps_shared_lifetime_and_ordinary_generators_parallel() {
+    let Some((_tmp, run)) = project() else {
+        return;
+    };
+    let tests = run.project_root.join("tests");
+    fs::write(tests.join("__init__.py"), "").unwrap();
+    for name in ["a", "b"] {
+        fs::write(
+            tests.join(format!("test_{name}.py")),
+            "def test_resource(resource): assert resource == 42\n",
+        )
+        .unwrap();
+    }
+    let conftest = tests.join("conftest.py");
+    fs::write(
+        &conftest,
+        r#"import pytest
+from pathlib import Path
+
+@pytest.fixture
+def resource(request):
+    assert request.scope == "package"
+    with Path("events").open("a") as log: print("setup", file=log)
+    yield request.param
+    with Path("events").open("a") as log: print("teardown", file=log)
+
+def pytest_generate_tests(metafunc):
+    configure = metafunc.parametrize
+    configure("resource", [42], indirect=True, scope="package")
+"#,
+    )
+    .unwrap();
+    let grouped = execute_cold_run(&run).await.unwrap();
+    assert_eq!((grouped.exit_code, grouped.passed), (0, 2), "{grouped:?}");
+    assert!(grouped.warnings.is_empty(), "{grouped:?}");
+    let events = fs::read_to_string(run.project_root.join("events")).unwrap();
+    assert_eq!(events.lines().collect::<Vec<_>>(), ["setup", "teardown"]);
+    fs::write(
+        &conftest,
+        r#"def pytest_generate_tests(metafunc):
+    if "resource" in metafunc.fixturenames:
+        metafunc.parametrize("resource", [42])
+"#,
+    )
+    .unwrap();
+    let separate = execute_cold_run(&run).await.unwrap();
+    assert_eq!(
+        (separate.exit_code, separate.passed),
+        (0, 2),
+        "{separate:?}"
+    );
+    assert_eq!(
+        separate.schedule_diagnostics.unwrap().package_grouped_files,
+        0
+    );
+    assert_eq!(separate.workers_requested, 2);
+}
+
+#[tokio::test]
+async fn opaque_late_package_setup_preserves_pytest_outcome_and_blocks_reuse() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let tests = run.project_root.join("tests");
+    fs::write(tests.join("__init__.py"), "").unwrap();
+    fs::write(
+        tests.join("conftest.py"),
+        "import pytest\n@pytest.fixture\ndef resource(request): return request.param\n",
+    )
+    .unwrap();
+    fs::write(tests.join("test_other.py"), "def test_other(): pass\n").unwrap();
+    fs::write(
+        tests.join("test_late.py"),
+        r#"exec('''
+def pytest_generate_tests(metafunc):
+    metafunc.parametrize("resource", [42], indirect=True, scope="package")
+''')
+def test_late(resource): assert resource == 42
+"#,
+    )
+    .unwrap();
+    run.extra_pytest_args = vec!["-W".into(), "error".into()];
+    run.trace = true;
+    let report = execute_cold_run(&run).await.unwrap();
+    assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
+    assert!(
+        report.warnings.iter().any(|w| w
+            .message
+            .contains("package fixture 'resource' after scheduling")),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .traces
+            .iter()
+            .any(|trace| trace.nodeid.contains("test_late")
+                && trace
+                    .taint_reasons
+                    .iter()
+                    .any(|r| r == "dynamic:late_package_scope")),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
 async fn explicit_encoding_and_importlib_preserve_the_callers_search_path() {
     let Some((_tmp, mut run)) = project() else {
         return;

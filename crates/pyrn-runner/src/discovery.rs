@@ -439,21 +439,54 @@ struct ParametrizationScopes {
     module: bool,
     class: bool,
     package_or_unknown: bool,
+    in_generator: bool,
 }
 
 impl<'ast> Visitor<'ast> for ParametrizationScopes {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if let Stmt::FunctionDef(def) = stmt
+            && def.name.as_str() == "pytest_generate_tests"
+        {
+            let previous = self.in_generator;
+            self.in_generator = true;
+            self.visit_body(&def.body);
+            self.in_generator = previous;
+            return;
+        }
+        if let Stmt::ImportFrom(import) = stmt
+            && import.names.iter().any(|alias| {
+                alias.asname.as_ref().unwrap_or(&alias.name).as_str() == "pytest_generate_tests"
+            })
+        {
+            // An imported collector can promote a request after worker startup.
+            self.package_or_unknown = true;
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
     fn visit_expr(&mut self, expr: &'ast Expr) {
         if self.package_or_unknown {
             return;
         }
-        if let Expr::Call(call) = expr
-            && match call.func.as_ref() {
-                Expr::Attribute(attribute) => attribute.attr.as_str() == "parametrize",
-                Expr::Name(name) => name.id.as_str() == "parametrize",
-                _ => false,
-            }
-        {
+        if let Expr::Call(call) = expr {
             let arguments = &call.arguments;
+            let method = match call.func.as_ref() {
+                Expr::Attribute(attribute) => attribute.attr.as_str(),
+                Expr::Name(name) => name.id.as_str(),
+                _ => "",
+            };
+            // An indirect decorator may be imported or bound under an alias.
+            // The scope override still controls the fixture's actual owner.
+            let indirect_override = arguments.find_keyword("indirect").is_some()
+                && arguments.find_keyword("scope").is_some();
+            if !matches!(
+                method,
+                "parametrize" | "register_fixture" | "_register_fixture"
+            ) && !indirect_override
+            {
+                visitor::walk_expr(self, expr);
+                return;
+            }
             if arguments
                 .keywords
                 .iter()
@@ -469,7 +502,7 @@ impl<'ast> Visitor<'ast> for ParametrizationScopes {
                 let scope = arguments
                     .find_keyword("scope")
                     .map(|keyword| &keyword.value)
-                    .or_else(|| arguments.args.get(4));
+                    .or_else(|| arguments.args.get(4).filter(|_| method == "parametrize"));
                 match scope {
                     None | Some(Expr::NoneLiteral(_)) => {}
                     Some(Expr::StringLiteral(scope)) => match scope.value.to_str() {
@@ -480,6 +513,31 @@ impl<'ast> Visitor<'ast> for ParametrizationScopes {
                     },
                     Some(_) => self.package_or_unknown = true,
                 }
+            }
+            // A direct call with a known scope is safe. Visit its arguments
+            // without treating the method itself as an escaped callback.
+            for arg in &arguments.args {
+                self.visit_expr(arg);
+            }
+            for keyword in &arguments.keywords {
+                self.visit_expr(&keyword.value);
+            }
+            return;
+        }
+        if self.in_generator {
+            match expr {
+                // Handing the Metafunc or its bound method to another function
+                // can change the effective scope without a literal call here.
+                Expr::Name(name) if name.id.as_str() == "metafunc" => {
+                    self.package_or_unknown = true;
+                    return;
+                }
+                Expr::Attribute(attr) if matches!(attr.value.as_ref(), Expr::Name(name) if name.id.as_str() == "metafunc") =>
+                {
+                    self.package_or_unknown |= attr.attr.as_str() == "parametrize";
+                    return;
+                }
+                _ => {}
             }
         }
         visitor::walk_expr(self, expr);
@@ -524,7 +582,11 @@ fn mentions_async_function(content: &str) -> bool {
 
 fn parametrization_scopes(content: &str) -> ParametrizationScopes {
     let mut overrides = ParametrizationScopes::default();
-    if content.contains("parametrize") {
+    if content.contains("parametrize")
+        || content.contains("pytest_generate_tests")
+        || content.contains("register_fixture")
+        || content.contains("indirect") && content.contains("scope")
+    {
         if let Ok(parsed) = ruff_python_parser::parse_module(content) {
             overrides.visit_body(&parsed.syntax().body);
         } else {
@@ -5700,8 +5762,8 @@ pub(crate) struct ConftestFixtureSummary {
     /// Only a successful source scan can rule out an xdist worker ID reference.
     #[serde(skip)]
     xdist_worker_unreferenced: bool,
-    /// A conftest hook can promote an indirect fixture after the boot handshake.
-    #[serde(skip)]
+    /// A conftest or plugin hook can promote a fixture after the boot handshake.
+    #[serde(default)]
     generated_package_scope: bool,
     defs: Vec<ConftestFixtureDef>,
     dynamic_module_scope: bool,
@@ -15842,9 +15904,10 @@ fn scan_module_level_fixture_bindings(
         // Source is decoded lossily. Keep uninspectable conftests conservative.
         summary.xdist_worker_unreferenced = !content.contains("PYTEST_XDIST_WORKER")
             && !content.contains(char::REPLACEMENT_CHARACTER);
-        summary.generated_package_scope = content.contains("pytest_generate_tests")
-            && parametrization_scopes(content).package_or_unknown;
     }
+    summary.generated_package_scope = (content.contains("pytest_generate_tests")
+        || content.contains("register_fixture"))
+        && parametrization_scopes(content).package_or_unknown;
     let (site_module_bound_names, site_module_binding_counts) = if site_plugin_mode {
         let Some(pair) = collect_site_plugin_module_bindings(content) else {
             summary.dynamic_module_scope = true;
@@ -17880,6 +17943,7 @@ fn scan_module_level_fixture_bindings(
                             summary.has_conftest_plugin_registration |=
                                 sub.has_conftest_plugin_registration;
                             summary.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
+                            summary.generated_package_scope |= sub.generated_package_scope;
                             summary
                                 .unresolved_imported_names
                                 .extend(sub.unresolved_imported_names);
@@ -21901,6 +21965,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
             combined.has_unresolved_wildcard_or_plugin |= sub.has_unresolved_wildcard_or_plugin;
             combined.has_conftest_plugin_registration |= sub.has_conftest_plugin_registration;
             combined.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
+            combined.generated_package_scope |= sub.generated_package_scope;
             combined.has_pytest_asyncio_plugin |= sub.has_pytest_asyncio_plugin;
             combined.has_anyio_plugin |= sub.has_anyio_plugin;
             combined
@@ -24551,7 +24616,7 @@ fn resolve_effective_conftest_module_scope<'a>(
         let mut autouse_package_roots: BTreeSet<String> = BTreeSet::new();
         let mut all_package_roots: BTreeSet<String> = BTreeSet::new();
         let mut enclosing_package_dirs: Vec<String> = Vec::new();
-        let mut generated_package_scope = false;
+        let mut generated_package_scope = root_plugin_summary.generated_package_scope;
         let mut has_conftest_plugin_registration =
             root_plugin_summary.has_conftest_plugin_registration;
         let mut has_dynamic_startup_hook = root_plugin_summary.has_dynamic_startup_hook;
@@ -27883,6 +27948,32 @@ pub fn diff_changed_test_files(prev: &RepoFingerprint, curr: &RepoFingerprint) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_scope_evidence_distinguishes_delegation_from_direct_generators() {
+        for source in [
+            "from helpers import pytest_generate_tests",
+            "def pytest_generate_tests(metafunc): configure(metafunc)",
+            "@cases('db', [1], indirect=True, scope='package')\ndef test_db(db): pass",
+            "pytest.register_fixture(name='db', func=db, node=owner, scope=choose_scope())",
+        ] {
+            assert!(
+                parametrization_scopes(source).package_or_unknown,
+                "{source}"
+            );
+        }
+        for source in [
+            "def pytest_generate_tests(metafunc): metafunc.parametrize('data', [1])",
+            "def pytest_generate_tests(metafunc): metafunc.parametrize('data', [1], scope='function')",
+            "@cases('db', [1], indirect=True, scope='session')\ndef test_db(db): pass",
+            "pytest.register_fixture(name='db', func=db, node=owner, scope='module')",
+        ] {
+            assert!(
+                !parametrization_scopes(source).package_or_unknown,
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn discovers_both_prefix_and_suffix_test_files() {

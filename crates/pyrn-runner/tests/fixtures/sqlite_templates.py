@@ -282,6 +282,8 @@ elif scenario == "identity":
         assert w0_named == w1_named
         assert other_non_worker != w1_file
         assert other_non_worker != w1_named
+        os.environ["DJANGO_LIVE_TEST_SERVER_ADDRESS"] = "localhost:47989"
+        assert worker._qualified_sqlite_template(str(base), conn) != w1_mem
     finally:
         for k, v in saved_env.items():
             if v is None:

@@ -127,6 +127,9 @@ pub(crate) fn ambient_runtime_fingerprint(env_map: &BTreeMap<String, String>) ->
                     | "SSL_CERT_DIR"
                     | "REQUESTS_CA_BUNDLE"
                     | "CURL_CA_BUNDLE"
+                    // Only the caller's value is stable. Generated per-worker
+                    // ranges are intentionally absent from the ambient map.
+                    | "DJANGO_LIVE_TEST_SERVER_ADDRESS"
                     | "PYTHONUTF8"
                     | "PYTHONIOENCODING"
                     | "PYTHONWARNDEFAULTENCODING"
@@ -148,9 +151,9 @@ pub(crate) fn ambient_runtime_fingerprint(env_map: &BTreeMap<String, String>) ->
     // Case folding on Windows can change the ordering of the original map.
     entries.sort_unstable();
     let mut h = blake3::Hasher::new();
-    // Earlier evidence can omit metadata read via callbacks or values
-    // shared by a memoized helper. Invalidate both traces and cached results.
-    write_lp(&mut h, b"pyrn.ambient-runtime.v3");
+    // Earlier workers forced UTF-8 when unset and overrode the caller's
+    // Django address. Their traces and results cannot be reused.
+    write_lp(&mut h, b"pyrn.ambient-runtime.v4");
     for (key, value) in entries {
         write_lp(&mut h, key.as_bytes());
         write_lp(&mut h, value.as_bytes());
@@ -6553,6 +6556,7 @@ def install():
             ("XDG_CONFIG_HOME", "settings"),
             ("SSL_CERT_FILE", "custom.pem"),
             ("SSL_CERT_DIR", "certificates"),
+            ("DJANGO_LIVE_TEST_SERVER_ADDRESS", "localhost:47474"),
             ("PYTHONUTF8", "0"),
             ("PYTHONIOENCODING", "utf-8"),
         ] {

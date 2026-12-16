@@ -307,6 +307,10 @@ When `--cache` is enabled, `pyrn-runner` folds the following Python, pytest, and
 
 ### Worker-injected and sanitized variables
 
+Workers inherit `PYTHONUTF8`, including when it is unset. An explicit
+`DJANGO_LIVE_TEST_SERVER_ADDRESS` overrides the generated loopback range.
+PyRN includes this setting in the runtime fingerprint.
+
 Each worker process spawned by `pyrn-runner` receives a sterile sandbox environment with `PYTEST_XDIST_*`, `PYTEST_CURRENT_TEST`, `PYTHONDONTWRITEBYTECODE`, `FORCE_COLOR`, `CLICOLOR_FORCE`, and ambient `COVERAGE_*` stripped, `PYTEST_ADDOPTS` sanitized to remove conflicting `xdist`/`pytest-cov` flags, and receives a per-repository persistent external `PYTHONPYCACHEPREFIX`, `PYRN_WORKER_ID`, `PYRN_PORT_START`, `PYRN_PORT_END`, `DJANGO_LIVE_TEST_SERVER_ADDRESS`, isolated `TMPDIR`/`TEMP`/`TMP`, and (under `--cov-sysmon`) `COVERAGE_CORE` + per-worker `COVERAGE_FILE`. See [Execution engine](execution-engine.md#per-worker-sandboxing-and-environment-sanitization) for the complete list.
 
 ## Related guides

@@ -543,7 +543,7 @@ sys.modules["tests.conftest"].shared = shared
 }
 
 #[tokio::test]
-async fn child_package_fixtures_do_not_authorize_late_parent_setup_on_rerun() {
+async fn late_parent_package_setup_keeps_child_packages_together_on_rerun() {
     let Some(python) = django_python() else {
         return;
     };
@@ -569,7 +569,8 @@ def local_setup():
         .unwrap();
         fs::write(child.join("test_local.py"), "def test_local(): pass\n").unwrap();
         // A module-level generation hook runs during collection, after the
-        // workers have reported startup fixtures and received separate units.
+        // workers have reported startup fixtures. Both modules target a
+        // parent. Give the registrations distinct names to avoid shadowing.
         fs::write(
             child.join("test_late.py"),
             r#"import pytest
@@ -577,8 +578,10 @@ from pathlib import Path
 
 def pytest_generate_tests(metafunc):
     parent = metafunc.definition.getparent(pytest.Package).parent
-    def shared():
+    def shared(request):
+        assert request.scope == "package"
         Path(__file__).parents[1].joinpath("parent_ran").touch()
+        return request.node.nodeid
     promote = Path(__file__).parent.name == "b"
     scope = "function" if promote else "package"
     if hasattr(pytest, "register_fixture"):
@@ -593,13 +596,21 @@ def pytest_generate_tests(metafunc):
         configure("shared", [1], indirect=True, scope="package")
 
 def test_late(shared):
-    pass
-"#,
+    assert shared == "tests"
+    marker = Path(__file__).with_name("first_attempt")
+    if not marker.exists():
+        marker.touch()
+        pytest.fail("exercise the configured retry")
+"#
+            .replace("shared", &format!("shared_{name}")),
         )
         .unwrap();
     }
-    // Both the ordinary and inline (--maxfail) retry paths must keep checking.
+    // Both the ordinary and inline (--maxfail) retry paths must work.
     for maxfail in [None, Some(3)] {
+        for marker in ["parent_ran", "a/first_attempt", "b/first_attempt"] {
+            let _ = fs::remove_file(tests.join(marker));
+        }
         let config = RunConfig {
             project_root: repo.path().to_path_buf(),
             python_exe: python.clone(),
@@ -611,9 +622,14 @@ def test_late(shared):
             ..RunConfig::default()
         };
         let report = execute_cold_run(&config).await.unwrap();
-        assert_eq!(report.workers_requested, 2, "{report:?}");
-        assert_ne!(report.exit_code, 0, "{report:?}");
-        assert_eq!((report.passed, report.errors), (2, 2), "{report:?}");
+        assert_eq!(report.workers_requested, 1, "{report:?}");
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        assert_eq!(
+            (report.passed, report.flaky, report.errors),
+            (2, 2, 0),
+            "{report:?}"
+        );
+        assert!(report.warnings.is_empty(), "{report:?}");
         let late: Vec<_> = report
             .results
             .iter()
@@ -622,14 +638,8 @@ def test_late(shared):
         assert_eq!(late.len(), 2, "{report:?}");
         for rec in late {
             assert_eq!(rec.attempts, 2, "{rec:?}");
-            assert!(
-                rec.longrepr.as_deref().is_some_and(
-                    |msg| msg.contains("Unexpected package fixture 'shared' for 'tests'")
-                ),
-                "{rec:?}"
-            );
         }
-        assert!(!tests.join("parent_ran").exists());
+        assert!(tests.join("parent_ran").exists());
         for name in ["a", "b"] {
             assert!(tests.join(name).join("local_ran").exists());
         }
