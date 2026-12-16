@@ -5,6 +5,62 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{CmpOp, Expr, Stmt, StmtFunctionDef};
 use std::collections::{HashMap, HashSet};
 
+/// The visible body need not be the implementation pluggy calls. Only
+/// pytest's own registration metadata preserves the function identity.
+pub(super) fn opaque_finish_binding(body: &[Stmt]) -> bool {
+    const FINISH: &str = "pytest_collection_finish";
+    let bound = |e: &Expr| matches!(e,Expr::Name(n) if matches!(n.id.as_str(), FINISH | "pytest"));
+    let mut definition = false;
+    let mut pytest_import = false;
+    for stmt in body {
+        match stmt {
+            Stmt::Import(i) => {
+                pytest_import |= i
+                    .names
+                    .iter()
+                    .any(|n| n.name.as_str() == "pytest" && n.asname.is_none())
+            }
+            Stmt::Assign(a) if a.targets.iter().any(&bound) => return true,
+            Stmt::AnnAssign(a) if bound(&a.target) => return true,
+            Stmt::FunctionDef(f) if f.name.as_str() == FINISH => {
+                if definition || f.is_async {
+                    return true;
+                }
+                definition = true;
+                for d in &f.decorator_list {
+                    let decorator = match &d.expression {
+                        Expr::Call(c)
+                            if c.arguments.args.is_empty()
+                                && c.arguments.keywords.iter().all(|kw| {
+                                    matches!(
+                                        kw.arg.as_deref(),
+                                        Some("tryfirst" | "trylast" | "optionalhook")
+                                    ) && matches!(&kw.value, Expr::BooleanLiteral(_))
+                                }) =>
+                        {
+                            c.func.as_ref()
+                        }
+                        e => e,
+                    };
+                    if !pytest_import || !path(decorator, "pytest.hookimpl") {
+                        return true;
+                    }
+                }
+            }
+            Stmt::FunctionDef(f)
+                if f.decorator_list.iter().any(|d| {
+                    matches!(&d.expression, Expr::Call(c) if c.arguments.keywords.iter().any(|kw|
+                    kw.arg.as_deref()==Some("specname") && str_is(&kw.value,FINISH)))
+                }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// A session finalizer can decide the exit status from the full inventory,
 /// even when collection itself has no finish hook.
 pub(super) fn finalizer_needs_inventory(body: &[Stmt]) -> bool {

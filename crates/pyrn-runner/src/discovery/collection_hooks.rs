@@ -361,7 +361,10 @@ pub(crate) fn collection_requirements(
                 return;
             };
             let body = &module.syntax().body;
-            if check_finish && effects::finalizer_needs_inventory(body) {
+            if check_finish && effects::finalizer_needs_inventory(body)
+                || source.contains("pytest_collection_finish")
+                    && effects::opaque_finish_binding(body)
+            {
                 result.scope = result.scope.max(PerWorker);
             }
             if check_markers && let Some(filter) = markers {

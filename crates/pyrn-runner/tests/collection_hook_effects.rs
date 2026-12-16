@@ -619,3 +619,50 @@ def pytest_collection_finish(session):
         );
     }
 }
+
+#[tokio::test]
+async fn finish_replacements_cannot_hide_a_dependency_on_the_inventory() {
+    let Some((_tmp, run)) = project() else { return };
+    let root = &run.project_root;
+    fs::write(
+        root.join("custom.py"),
+        r#"def count(original):
+    def wrapped(session):
+        session.total = len(session.items)
+        original(session)
+    return wrapped
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_1.py"),
+        "def test_count(request): assert request.session.total == 4\n",
+    )
+    .unwrap();
+    for hook in [
+        "@count\ndef pytest_collection_finish(session): pass",
+        "def pytest_collection_finish(session): pass\npytest_collection_finish = count(pytest_collection_finish)",
+        "@pytest.hookimpl(specname='pytest_collection_finish')\ndef pytest_count(session): session.total = len(session.items)",
+    ] {
+        fs::write(
+            root.join("conftest.py"),
+            format!("import pytest\nfrom custom import count\n{hook}\n"),
+        )
+        .unwrap();
+        let report = execute_unified_run(&UnifiedRunOptions {
+            run: run.clone(),
+            cache: true,
+            tia: true,
+            changed_files: vec!["tests/test_1.py".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .report;
+        assert_eq!(
+            (report.exit_code, report.passed, report.tests_cached),
+            (0, 4, 0),
+            "{hook}: {report:?}"
+        );
+    }
+}
