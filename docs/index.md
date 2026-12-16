@@ -15,7 +15,7 @@ Python environment you already use for pytest.
 [Install and run your first suite](getting-started.md){ .md-button .md-button--primary }
 [Browse CLI commands](commands.md){ .md-button }
 
-<p class="pyrn-facts">Pure safe Rust (<code>#![forbid(unsafe_code)]</code>) · Zero-dependency Python wheel · Python 3.12+ · pytest 8.4+ · Apache-2.0</p>
+<p class="pyrn-facts">Safe Rust core (<code>#![forbid(unsafe_code)]</code>) · Zero-dependency Python wheel · Python 3.12+ · pytest 8.4+ · Apache-2.0</p>
 
 ## New to `pyrn`?
 

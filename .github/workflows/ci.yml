@@ -216,6 +216,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check Windows file and process bindings
+        if: runner.os == 'Windows'
+        run: |
+          rustup component add clippy
+          cargo clippy -p pyrn-win32 --all-targets --locked -- -D warnings
+
       - name: Prepare Python test environment (pytest + coverage)
         shell: bash
         run: |
@@ -323,8 +329,9 @@ jobs:
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
-            export PYRN_TEST_PYTHON="$(pwd -W)/.consumer-3.12-8.4.2/Scripts/python.exe"
-            export PYRN_TEST_BINARY="$(pwd -W)/target/release/pyrn.exe"
+            root="$(pwd -W)"
+            export PYRN_TEST_PYTHON="$root/.consumer-3.12-8.4.2/Scripts/python.exe"
+            export PYRN_TEST_BINARY="$root/target/release/pyrn.exe"
           else
             export PYRN_TEST_PYTHON="$PWD/.consumer-3.12-8.4.2/bin/python"
             export PYRN_TEST_BINARY="$PWD/target/release/pyrn"
@@ -341,7 +348,8 @@ jobs:
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
-            export PYRN_TEST_BINARY="$(pwd -W)/target/release/pyrn.exe"
+            root="$(pwd -W)"
+            export PYRN_TEST_BINARY="$root/target/release/pyrn.exe"
             python_bin=Scripts/python.exe
           else
             export PYRN_TEST_BINARY="$PWD/target/release/pyrn"

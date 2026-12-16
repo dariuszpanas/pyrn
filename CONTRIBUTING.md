@@ -20,6 +20,7 @@ or a focused fix is welcome. Please follow the [Code of conduct](CODE_OF_CONDUCT
 | `crates/pyrn-core` | Pure-Rust in-memory TIA, symbol-level AST diff, BLAKE3 cache keys, config loader, receipts, optional `fs`/`cache`/`process` features |
 | `crates/pyrn-runner` | Cold and persistent warm-pool worker supervisor, container-aware resource budgeter, SQLite template cloning, tracing, `--cov-sysmon`, `pyrn doctor` |
 | `crates/pyrn-cli` | Standalone `pyrn` CLI (`run`, `plan`, `pre-push`, `daemon`, `cache`, `config`, `doctor`, `replay-git`, `self`, `completion`) |
+| `crates/pyrn-win32` | NTFS file identity and change times, worker job objects |
 | `src/pyrn/` & `scripts/native_wheel.py` | Zero-dependency `py3-none-<platform>` Python launcher wheel |
 | `docs/` & `zensical.toml` | Zensical documentation site and `scripts/check_docs.py` link verifier |
 
@@ -55,7 +56,9 @@ directories when finished with local checks.
 
 ## Engineering Rules
 
-- Preserve `#![forbid(unsafe_code)]` across all crates in the workspace.
+- Keep `#![forbid(unsafe_code)]` in the core, runner and CLI. Isolate native
+  Windows calls in `pyrn-win32` and document the safety requirements of each
+  unsafe block.
 - Keep `pyrn-core` compiling and passing tests with `--no-default-features` (zero filesystem,
   SQLite/C FFI, or subprocess dependencies).
 - Never hardcode project-specific fixture or repository names inside `pyrn-core` or `pyrn-runner`.

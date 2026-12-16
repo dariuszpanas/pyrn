@@ -37,6 +37,7 @@ check every item once it is complete.
 | `crates/pyrn-core` | Rust library | Pure-Rust in-memory TIA, symbol-level AST diff, BLAKE3 cache keys, `.pyrn.toml` / `pyproject.toml` config, `CompactReceipt` (`<= 2 KiB`), `CrashCapsule` (`<= 128 B`), `RunMetrics`; optional `fs`, `cache`, `process` features |
 | `crates/pyrn-runner` | Rust library | Isolated cold/warm worker supervisor, container-aware `ResourceBudget`, unified TIA + CAS run pipeline, SQLite template cloning, PEP 669 + PEP 578 + `os.environ` tracer, `--cov-sysmon`, `pyrn doctor` |
 | `crates/pyrn-cli` | Rust binary (`pyrn`) | Standalone CLI (`run`, `plan`, `pre-push`, `daemon`, `cache`, `config`, `doctor`, `replay-git`, `self`, `completion`) with deterministic `0`/`1`/`2`/`4`/`5` exit codes |
+| `crates/pyrn-win32` | Windows library | NTFS file identity and change times, worker job objects |
 | `src/pyrn/` & `scripts/native_wheel.py` | Python wheel | Zero-dependency `py3-none-<platform>` binary launcher wheel (`hatch_build.py`) |
 | `docs/`, `overrides/`, `zensical.toml` | Documentation | Zensical documentation site and `scripts/check_docs.py` link/anchor verifier |
 
@@ -237,7 +238,9 @@ Every push to `main` builds and publishes the clean site to GitHub Pages via
 
 ## Engineering and documentation conventions
 
-- **No `unsafe` Rust:** keep `#![forbid(unsafe_code)]` enforced across all crates.
+- Keep `#![forbid(unsafe_code)]` in the core, runner and CLI. Isolate native
+  Windows calls in `pyrn-win32` and document the safety requirements of each
+  unsafe block.
 - **Keep `pyrn-core` pure by default:** any filesystem, SQLite, or subprocess dependency must stay
   gated behind its Cargo feature (`fs`, `cache`, `process`).
 - **Zero repo-specific hardcoding:** engine rules must remain generic and driven by configuration
