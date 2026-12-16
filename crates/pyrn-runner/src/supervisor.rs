@@ -3422,7 +3422,10 @@ impl PoolExecState {
         worker_stats.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
 
         let mut collect_errors = self.shared_collect_errors.lock().await.clone();
-        let leftover_units = self.shared_queue.lock().await.remaining();
+        let leftover_units = {
+            let queue = self.shared_queue.lock().await;
+            queue.remaining() + queue.inventory.as_ref().map_or(0, |plan| plan.unclaimed())
+        };
         if leftover_units > 0
             && !maxfail_reached(&self.shared_failures, self.effective_maxfail)
             && !self.abort_flag.load(Ordering::Acquire)
@@ -4411,9 +4414,10 @@ async fn run_worker_loop(
             if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
                 break PopDecision::Done;
             }
-            // A finish hook must not observe another shard on the same session.
+            // This session already pulled work until its inventory was exhausted.
+            // Another full collection belongs to a different worker.
             // Recovery units are still eligible after a worker replacement.
-            if did_work && q.pending_inventory_shard() {
+            if did_work && q.pending_inventory_session() {
                 break PopDecision::Done;
             }
             if did_work && worker.lane != ResourceLane::SerialExternal && !q.has_serial_external() {
@@ -4590,9 +4594,12 @@ async fn run_worker_loop(
             }
             _ => BTreeMap::new(),
         };
+        let inventory_session = !collection.inventory_splits.is_empty();
+        let mut dispatch = crate::scheduler::InventorySession::default();
         let wire = CheckedRunUnit {
             testrun_uid: &testrun_uid,
             command: &cmd,
+            trace_for_seed_only,
             item_checks: &checks,
             collection,
         };
@@ -4676,6 +4683,51 @@ async fn run_worker_loop(
             }
             match read_res {
                 Ok(Ok(Some(ev))) => match ev {
+                    request @ (WorkerEvent::InventoryReady { .. }
+                    | WorkerEvent::InventoryNext { .. }) => {
+                        if let WorkerEvent::InventoryReady { item_count, .. } = &request {
+                            // Each replica sees every item. Replace estimates once with equal
+                            // shares of the known total, regardless of who executes each job.
+                            let share = item_count / unit.shard_total
+                                + usize::from(unit.shard_index < item_count % unit.shard_total);
+                            progress.collected(&unit.unit_id, share);
+                        }
+                        let assignment = {
+                            let mut q = queue.lock().await;
+                            q.inventory
+                                .as_mut()
+                                .filter(|_| inventory_session && current_test.is_none())
+                                .and_then(|plan| dispatch.assign(plan, &unit.unit_id, request))
+                        };
+                        let (jobs, last) = if let Some(batch) = assignment {
+                            batch
+                        } else {
+                            let message =
+                                "workers collected different test inventories before partitioning";
+                            let mut errors = collect_errors.lock().await;
+                            if !errors.iter().any(|err| err == message) {
+                                errors.push(message.to_owned());
+                                record_failure_and_notify(
+                                    &failure_count,
+                                    maxfail,
+                                    &maxfail_notify,
+                                    1,
+                                );
+                            }
+                            dispatch.reject()
+                        };
+                        let reply = serde_json::json!({
+                            "cmd": "assign_inventory",
+                            "unit_id": unit.unit_id,
+                            "jobs": jobs,
+                            "final": last,
+                        });
+                        if let Err(err) = worker.send_wire(&reply).await {
+                            fault_kind =
+                                Some(("crashed", format!("inventory dispatch failed: {err}")));
+                            break;
+                        }
+                    }
                     WorkerEvent::Warnings {
                         warnings,
                         dropped,
@@ -4685,8 +4737,16 @@ async fn run_worker_loop(
                             warnings,
                             dropped,
                             suppressed,
-                            unit.shard_total > 1 && unit.paths.len() > 1,
+                            inventory_session,
                         );
+                    }
+                    WorkerEvent::DynamicPluginRegistered => {
+                        // This unit may still have many items to run. Veto cache
+                        // publication before other workers take their next unit.
+                        dynamic_plugin_flag.store(true, Ordering::Release);
+                        worker.tainted_dynamic_plugin = true;
+                        trace_backend_tracker.record(None);
+                        checks.clear();
                     }
                     WorkerEvent::UnitCollected {
                         unit_id,
@@ -4700,22 +4760,11 @@ async fn run_worker_loop(
                         dynamic_plugin_registered,
                         ..
                     } => {
-                        if unit.shard_total > 1
-                            && unit.paths.len() > 1
-                            && !queue.lock().await.inventory_agrees(inventory_digest)
+                        if inventory_session
+                            && (unit_id != unit.unit_id || !dispatch.acknowledge(inventory_digest))
                         {
-                            let message =
-                                "workers collected different test inventories before partitioning";
-                            let mut errors = collect_errors.lock().await;
-                            if !errors.iter().any(|err| err == message) {
-                                errors.push(message.to_owned());
-                                record_failure_and_notify(
-                                    &failure_count,
-                                    maxfail,
-                                    &maxfail_notify,
-                                    1,
-                                );
-                            }
+                            fault_kind = Some(("crashed", "unexpected inventory batch".to_owned()));
+                            break;
                         }
                         if unit_id != unit.unit_id || !collected_nodeids.is_empty() {
                             checks.clear();
@@ -4724,7 +4773,9 @@ async fn run_worker_loop(
                         if !collection_skips.is_empty() {
                             collect_skips.lock().await.extend(collection_skips);
                         }
-                        deselected_counter.fetch_add(deselected, Ordering::Relaxed);
+                        if !inventory_session || unit.retry_attempt == 0 {
+                            deselected_counter.fetch_add(deselected, Ordering::Relaxed);
+                        }
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
                             worker.tainted_dynamic_plugin = true;
@@ -4741,11 +4792,13 @@ async fn run_worker_loop(
                         if !zero_test_files.is_empty() {
                             zero_test_files_store.lock().await.extend(zero_test_files);
                         }
-                        progress.collected(&unit.unit_id, nodeids.len());
+                        if !inventory_session {
+                            progress.collected(&unit.unit_id, nodeids.len());
+                        }
                         if collect_only && !nodeids.is_empty() {
                             collected_store.lock().await.extend(nodeids.iter().cloned());
                         }
-                        collected_nodeids = nodeids;
+                        collected_nodeids.extend(nodeids);
                     }
                     WorkerEvent::UnitCollectError {
                         collect_ms,
@@ -4900,6 +4953,11 @@ async fn run_worker_loop(
                         collection_reflection_paths,
                         ..
                     } => {
+                        if dispatch.awaiting_ack() {
+                            fault_kind =
+                                Some(("crashed", "unacknowledged inventory assignment".to_owned()));
+                            break;
+                        }
                         if trace && unit_needs_backend {
                             trace_backend_tracker.record(if unit_id == unit.unit_id {
                                 trace_backend.as_deref()
@@ -5025,8 +5083,11 @@ async fn run_worker_loop(
         if let Some((kind, reason)) = fault_kind {
             worker.hard_kill().await;
 
+            // A lost transfer after claiming work cannot be safely recovered by
+            // re-running the entire replica, which could execute a sibling twice.
             let blamed = current_test.clone();
-            let recover_collection = blamed.is_none()
+            let recover_collection = !dispatch.awaiting_ack()
+                && blamed.is_none()
                 && collected_nodeids.is_empty()
                 && unit.paths.len() > 1
                 && unit.retry_attempt < 8
@@ -5163,7 +5224,29 @@ async fn run_worker_loop(
                 });
             }
 
-            let requeued_count = requeued_nodeids + requeued_paths;
+            // A crashed session cannot request another batch. Keep its slot
+            // available to drain unclaimed jobs even if every peer crashed.
+            let resume_inventory = if inventory_session
+                && blamed.is_some()
+                && !maxfail_reached(&failure_count, maxfail)
+            {
+                let mut q = queue.lock().await;
+                let resume = q
+                    .inventory
+                    .as_mut()
+                    .is_some_and(|plan| dispatch.replace_crashed(plan));
+                if resume {
+                    q.push_front(WorkUnit {
+                        retry_attempt: unit.retry_attempt + 1,
+                        priority: true,
+                        ..unit.clone()
+                    });
+                }
+                resume
+            } else {
+                false
+            };
+            let requeued_count = requeued_nodeids + requeued_paths + usize::from(resume_inventory);
             if requeued_count == 0 {
                 // A failed worker cannot take its reserved unit while it
                 // respawns, even if no part of its own work needs retrying.
@@ -5719,6 +5802,7 @@ async fn run_single_unit_for_flake(
     let wire = CheckedRunUnit {
         testrun_uid,
         command: &cmd,
+        trace_for_seed_only: false,
         item_checks: &BTreeMap::new(),
         collection,
     };

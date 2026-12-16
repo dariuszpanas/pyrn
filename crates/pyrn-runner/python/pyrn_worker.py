@@ -517,6 +517,23 @@ def main() -> int:
 
     class _CollectionPlugin(_session._WorkerPlugin):
         literal_selectors: set[str] | None = None
+        directory_inventory = False
+
+        @pytest.hookimpl(wrapper=True, trylast=True)
+        def pytest_collection_finish(self, session: Any) -> Any:
+            if self.collection_wrappers:
+                with self.collection_imports(session):
+                    return (yield)
+            return (yield)
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True, specname="pytest_ignore_collect")
+        def pytest_inventory_ignore_collect(self, collection_path: Path, config: Any) -> Any:
+            ignored = yield
+            # A project hook may return False before our normal first-result
+            # hook runs. It cannot opt an unassigned sibling into this unit.
+            if ignored is False and self.directory_inventory:
+                return self.pytest_ignore_collect(collection_path, config) or False
+            return ignored
 
         @pytest.hookimpl(wrapper=True, tryfirst=True)
         def pytest_collection_modifyitems(self, items: list[Any]) -> Any:
@@ -898,18 +915,30 @@ def main() -> int:
     } if capture_boot_trace else {}
     baseline_plugins: set[int] = {id(p) for p in plugin_manager.get_plugins()}
     saw_dynamic_plugin_register = False
+    trace_for_seed_only = False
+    trace_enabled = False
     orig_pm_register = plugin_manager.register
     orig_pm_unregister = plugin_manager.unregister
 
+    def _plugin_changed() -> None:
+        nonlocal saw_dynamic_plugin_register, trace_enabled
+        saw_dynamic_plugin_register = True
+        if (trace_for_seed_only and trace_enabled and tracer is not None
+                and _TRACE._ACTIVE_TRACER is tracer):
+            # A restored plugin cannot undo the veto. Tell the supervisor
+            # before dropping any evidence, even if the current item crashes.
+            chan.send({"event": "dynamic_plugin_registered"})
+            trace_enabled = False
+            tracer.untraced_imports_occurred = True
+            tracer.uninstall()
+
     def _tracked_pm_unregister(plugin: Any = None, name: str | None = None) -> Any:
-        nonlocal saw_dynamic_plugin_register
         removed = orig_pm_unregister(plugin=plugin, name=name)
         if removed is not None and id(removed) in baseline_plugins:
-            saw_dynamic_plugin_register = True
+            _plugin_changed()
         return removed
 
     def _tracked_pm_register(plugin: Any, name: str | None = None) -> Any:
-        nonlocal saw_dynamic_plugin_register
         conftest_mods = getattr(plugin_manager, "_conftest_plugins", None) or ()
         pfile = getattr(plugin, "__file__", None)
         is_repo_conftest = bool(
@@ -921,7 +950,7 @@ def main() -> int:
             and _normalize_repo_rel(os.path.realpath(pfile), root_str, root_lower) is not None
         )
         if not is_repo_conftest:
-            saw_dynamic_plugin_register = True
+            _plugin_changed()
         result = orig_pm_register(plugin, name=name)
         if is_repo_conftest and capture_boot_trace and plugin not in conftest_state:
             conftest_state[plugin] = _state._conftest_state(plugin, project_root)
@@ -1102,6 +1131,7 @@ def main() -> int:
                     break
                 executed_test_modules.clear()
                 session_exited = None
+                session.items = []
                 session.testsfailed = 0
                 # Session's public setters deliberately reject clearing a stop.
                 session._shouldstop = False
@@ -1132,11 +1162,14 @@ def main() -> int:
             keyword: str | None = msg.get("keyword")
             shard_index: int = int(msg.get("shard_index", 0))
             shard_total: int = int(msg.get("shard_total", 1))
+            full_inventory = bool(msg.get("full_inventory"))
             collection_nodeids: dict[str, list[str]] = msg.get("collection_nodeids") or {}
+            worker_plugin.collection_wrappers = msg.get("collection_wrappers") or {}
             explicit_nodeids: list[str] | None = msg.get("explicit_nodeids")
             exclude_nodeids: list[str] | None = msg.get("exclude_nodeids")
             changed_paths: list[str] = msg.get("changed_paths") or []
-            trace_enabled: bool = bool(msg.get("trace", False))
+            trace_enabled = bool(msg.get("trace", False))
+            trace_for_seed_only = msg.get("trace_for_seed_only") is True
             trace_granularity: str = str(msg.get("trace_granularity") or "file")
             trace_symbols: bool = bool(msg.get("trace_symbols", True))
             unit_reflect_lines: Any = msg.get("reflect_symbol_lines")
@@ -1319,14 +1352,22 @@ def main() -> int:
                 )
                 tracer.begin_collect()
             elif tracer is not None:
-                tracer.pause()
+                if trace_for_seed_only:
+                    # Another worker vetoed storage. Pausing alone still
+                    # dispatches every previously armed monitoring callback.
+                    tracer.uninstall()
+                else:
+                    tracer.pause()
                 tracer.untraced_imports_occurred = True
                 # Cold workers use the same trace flag for boot and every unit.
                 # A daemon can observe collection reads without enabling test tracing.
-                if capture_boot_trace:
+                if capture_boot_trace and not trace_for_seed_only:
                     _TRACE._COLLECTION_ASSET_OBSERVER = tracer
 
             t_col0 = time.perf_counter()
+            # Even an empty selection (no perform_collect call) replaces the
+            # previous inventory, e.g. when retrying a subset on this worker.
+            session.items = []
             collect_error: str | None = None
             collected: list[Any] = []
             items: list[Any] = []
@@ -1372,7 +1413,14 @@ def main() -> int:
 
             current_paths: list[str] = list(paths)
             try:
-                if explicit_init_paths_list is not None and current_paths:
+                directory_args = None
+                if full_inventory and not collection_nodeids and current_paths:
+                    directory_args = worker_plugin.inventory_directories(
+                        current_paths, explicit_init_paths_list or [], py_config,
+                        project_root, invocation_dir, speculative_custom_set,
+                    )
+                worker_plugin.directory_inventory = directory_args is not None
+                if directory_args is None and explicit_init_paths_list is not None and current_paths:
                     with (
                         contextlib.redirect_stdout(io.StringIO()),
                         _session._catch_warnings_context(py_config, py_config.hook, "collect", None),
@@ -1384,7 +1432,8 @@ def main() -> int:
                             py_config,
                             project_root,
                         )
-                worker_plugin.set_collect_targets(current_paths, project_root)
+                if directory_args is None:
+                    worker_plugin.set_collect_targets(current_paths, project_root)
                 while current_paths:
                     try:
                         with (
@@ -1397,7 +1446,9 @@ def main() -> int:
                             worker_plugin.literal_selectors = None
                             if invocation_dir != project_root:
                                 collect_args = [str(project_root / p) for p in current_paths]
-                            if any("[" in p for p in collect_args) or any(
+                            if directory_args is not None:
+                                collect_args = directory_args
+                            elif any("[" in p for p in collect_args) or any(
                                 p.endswith(".py") and p in speculative_custom_set for p in current_paths
                             ):
                                 # Passing a speculative source file explicitly
@@ -1470,7 +1521,7 @@ def main() -> int:
                             if not matched_any:
                                 all_recoverable = False
                                 break
-                        if all_recoverable and matched_uncollected:
+                        if directory_args is None and all_recoverable and matched_uncollected:
                             worker_plugin.reset_unit()
                             current_paths = [
                                 p for p in current_paths if p not in matched_uncollected
@@ -1503,6 +1554,7 @@ def main() -> int:
                 collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
             finally:
                 worker_plugin.literal_selectors = None
+                worker_plugin.directory_inventory = False
                 worker_plugin.clear_collect_targets()
                 if trace_enabled:
                     tracer.end_collect()
@@ -1567,6 +1619,8 @@ def main() -> int:
                     raw_item_files.add(rel_it)
 
             dynamic_plugin_registered = _has_dynamic_plugin_registered()
+            if dynamic_plugin_registered and trace_for_seed_only and trace_enabled:
+                _plugin_changed()
             raw_hashseed = os.environ.get("PYTHONHASHSEED", "").strip()
             hashseed_ok = bool(raw_hashseed) and raw_hashseed.isdigit()
             inipath = getattr(py_config, "inipath", None)
@@ -1728,19 +1782,23 @@ def main() -> int:
             else:
                 reported_deselected = worker_plugin.deselected_count if shard_index == 0 else 0
 
-            inventory_digest = None
-            if shard_total > 1 and len(paths) > 1:
-                # Finish hooks see the complete pytest session. Only the execution
-                # list is partitioned, after explicit selectors and exclusions.
-                items, inventory_digest = _session._inventory_shard(
-                    items, norm_unit_paths, msg["shard_positions"], shard_index, root_str, root_lower
+            inventory = None
+            inventory_splits = msg.get("inventory_splits")
+            if inventory_splits is not None:
+                # Index the finished session once. Only the execution list is
+                # partitioned; hooks and tests retain the complete session.items.
+                inventory = _session._Inventory(
+                    items, paths, msg["shard_positions"], inventory_splits, root_str, root_lower,
                 )
+                if fixture_trace_plugin.check_package_scope is not None:
+                    fixture_trace_plugin.check_package_scope |= inventory.package_roots
+                items = inventory.pull(chan, unit_id, first=True)
             elif shard_total > 1 and explicit_nodeids is None:
                 items = _session._select_shard(items, shard_index, shard_total, msg.get("shard_positions"))
 
             unit_collected_payload: dict[str, Any] = {
                 "event": "unit_collected",
-                "inventory_digest": inventory_digest,
+                "inventory_digest": inventory.digest if inventory is not None else None,
                 "unverified_audit_callback": _TRACE._UNVERIFIED_AUDIT_CALLBACK,
                 "unit_id": unit_id,
                 "nodeids": [it.nodeid for it in items],
@@ -1775,7 +1833,8 @@ def main() -> int:
                 _imod = None
                 items.clear()
                 collected.clear()
-                session.items = []
+                if not full_inventory:
+                    session.items = []
                 worker_plugin._collectors_by_nodeid.clear()
                 done_co_payload: dict[str, Any] = {
                     "event": "unit_done",
@@ -1801,6 +1860,7 @@ def main() -> int:
                     continue
             total_items = len(items)
             unit_failures = 0
+            interrupted = None
             unit_teardown_error: str | None = None
             closed_output = False
             try:
@@ -1859,12 +1919,26 @@ def main() -> int:
                     if closed_output and res["outcome"] not in ("failed", "error"):
                         res["outcome"] = "error"
                         res["longrepr"] = "Test closed a worker stdout or stderr stream"
+                    # pytest checks both flags after the runtest protocol. A
+                    # plugin can stop after a passing item, even at the end
+                    # of an assignment. Do not publish a pass for that item.
+                    if not aborted_by_exit and res["outcome"] not in ("failed", "error"):
+                        if session.shouldfail:
+                            res["outcome"] = "failed"
+                            res["longrepr"] = f"pytest session failed: {session.shouldfail}"
+                        elif session.shouldstop:
+                            interrupted = f"pytest session interrupted: {session.shouldstop}"
+                            worker_had_failures = True
+                    # A fixture may have disabled cache-only tracing mid-item.
+                    observe_item = observe_item and trace_enabled
                     if observe_item and fixture_trace_plugin.late_package_setup:
                         # Subsequent items may reuse this fixture without a new setup hook.
                         _TRACE._record_audit_taint(
                             tracer, tracer.active, tracer.collect_cap, "dynamic:late_package_scope"
                         )
                     trace_rec = tracer.end_test(res["outcome"]) if observe_item else None
+                    if interrupted is not None:
+                        trace_rec = None
 
                     payload: dict[str, Any] = {
                         "event": "test_result",
@@ -1926,7 +2000,25 @@ def main() -> int:
                         or getattr(session, "shouldfail", False)
                     ):
                         break
+                    if inventory is not None and not inventory.final and idx + 1 == total_items:
+                        # The last item already tore down this job's fixtures.
+                        # Append to the execution list consumed by enumerate,
+                        # without repeating collection or resetting the session.
+                        more = inventory.pull(chan, unit_id, first=False)
+                        chan.send({
+                            "event": "unit_collected",
+                            "unit_id": unit_id,
+                            "inventory_digest": inventory.digest,
+                            "nodeids": [it.nodeid for it in more],
+                            "deselected": 0,
+                            "collect_ms": 0.0,
+                            "unverified_audit_callback": _TRACE._UNVERIFIED_AUDIT_CALLBACK,
+                        })
+                        items.extend(more)
+                        total_items = len(items)
+                        del more
             finally:
+                inventory = None
                 if tracer is not None:
                     tracer.pause()
                 with contextlib.suppress(OSError):
@@ -1970,7 +2062,11 @@ def main() -> int:
                 cleanup_funcs = []
                 items.clear()
                 collected.clear()
-                session.items = []
+                # The execution lists above are copies. Keep pytest's original
+                # inventory, including other workers' items, for session-scoped
+                # finalizers and pytest_sessionfinish until the next request.
+                if not full_inventory:
+                    session.items = []
                 worker_plugin._collectors_by_nodeid.clear()
 
             if sqlite_support is not None:
@@ -2001,6 +2097,9 @@ def main() -> int:
             db_delta_ms = round(max(0.0, float(db_stats["db_setup_ms"]) - db_before_ms), 3)
             hits_delta = max(0, int(db_stats["db_template_hits"]) - hits_before)
             _record_session_finalization_requirement()
+            if interrupted is not None:
+                send_completion({"event": "worker_error", "message": interrupted})
+                continue
             done_payload: dict[str, Any] = {
                 "event": "unit_done",
                 "unverified_audit_callback": _TRACE._UNVERIFIED_AUDIT_CALLBACK,

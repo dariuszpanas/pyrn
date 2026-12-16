@@ -248,6 +248,29 @@ replays completed tests to regroup them.
     files. Computed markers and marks added by collection hooks are outside static discovery's
     coverage. [Issue #257](https://github.com/dariuszpanas/pyrn/issues/257)
 
+## Collection hooks and worker groups
+
+PyRN checks what a `pytest_collection_finish` hook does. For example,
+printing each collected ID allows independent batches. Asserting that
+the session contains a specific number of items requires the full selection.
+When PyRN cannot establish that a hook works independently, it keeps
+the complete inventory.
+
+For a parallel run that needs this inventory, each worker collects once.
+PyRN passes pytest directory roots when they cover the selected files
+and preserve ignore rules. Explicit file selections and ambiguous directory
+patterns keep their file arguments. Workers index the final items by file,
+connect files that share package fixtures or `xdist_group` marks, and
+split eligible heavy files. Two files linked by a new mark stay on one
+worker. Other files remain available to any free worker.
+
+The coordinator compares each worker’s inventory with the first one
+before assigning it work. A mismatch fails the run. Workers draw batches
+from a shared queue, starting with expensive groups. They keep the same
+pytest session when they request more work, so finish hooks see the
+complete selection only once per worker. Retries collect the original
+selection and execute just the requested items.
+
 ## LPT scheduling, heavy-file sharding, adaptive batching, and sticky work-stealing
 
 For a cold run with up to two short, similarly sized files per worker, one

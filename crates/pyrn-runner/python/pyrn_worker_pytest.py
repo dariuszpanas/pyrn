@@ -8,7 +8,7 @@ import os
 import sys
 from collections import namedtuple
 from pathlib import Path
-from types import BuiltinFunctionType, CodeType, FunctionType, MethodType, ModuleType
+from types import BuiltinFunctionType, CodeType, FunctionType, GetSetDescriptorType, MethodType, ModuleType
 from typing import Any
 
 _getframe = getattr(sys, "_getframe", None)
@@ -260,6 +260,14 @@ def _warning_text(value: object, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _wraps_import(value: Any, wrapper: type, field: str, original: Any) -> bool:
+    """Check an ordinary wrapper without invoking user attribute or equality hooks."""
+    if type(value) is not wrapper or type(vars(wrapper).get("__dict__")) is not GetSetDescriptorType:
+        return False
+    fields = object.__getattribute__(value, "__dict__")
+    return type(fields) is dict and len(fields) == 1 and fields.get(field) is original
+
+
 class _WorkerPlugin:
     """Lightweight pytest plugin to track deselected items, collected modules, reports, and errors."""
 
@@ -268,6 +276,8 @@ class _WorkerPlugin:
 
     def __init__(self, root_str: str, root_lower: str, module_cls: type[Any]) -> None:
         self.no_cover_plugin: Any = None
+        self.collection_wrappers: dict[str, list[list[str]]] = {}
+        self._wrapped_imports: dict[tuple[FunctionType, str], tuple[Any, Any]] = {}
         self._root_str = root_str
         self._root_lower = root_lower
         self._module_cls = module_cls
@@ -367,6 +377,52 @@ class _WorkerPlugin:
             if warnings.showwarning is show:
                 warnings.showwarning = original
 
+    @contextlib.contextmanager
+    def collection_imports(self, session: Any) -> Any:
+        """Supply a finish hook's original inputs when it wrapped its own imports.
+
+        Only statically verified substitutions participate. Identify the live
+        implementation by function, never by plugin order. A change to either
+        the binding or the wrapper's contents belongs to the user.
+        """
+        pending = []
+        completed = False
+        try:
+            for impl in session.config.hook.pytest_collection_finish.get_hookimpls():
+                fn = impl.function
+                if type(fn) is not FunctionType or type(impl.plugin) is not ModuleType:
+                    continue
+                namespace = vars(impl.plugin)
+                if fn.__globals__ is not namespace or namespace.get("pytest_collection_finish") is not fn:
+                    continue
+                source = _normalize_repo_rel(fn.__code__.co_filename, self._root_str, self._root_lower)
+                for name, class_name, field in self.collection_wrappers.get(source, ()):
+                    wrapper = namespace.get(class_name)
+                    if type(wrapper) is not type or name not in namespace:
+                        continue
+                    key = (fn, name)
+                    previous = self._wrapped_imports.get(key)
+                    original = namespace[name]
+                    if previous is not None:
+                        original, bound = previous
+                        if namespace[name] is not bound or not _wraps_import(bound, wrapper, field, original):
+                            continue
+                    pending.append((key, original, previous, wrapper, field))
+                    if previous is not None:
+                        namespace[name] = original
+            yield
+            completed = True
+        finally:
+            for key, original, previous, wrapper, field in pending:
+                fn, name = key
+                namespace = fn.__globals__
+                value = namespace.get(name)
+                verified = _wraps_import(value, wrapper, field, original)
+                if not completed and previous is not None and (value is original or verified):
+                    namespace[name] = previous[1]
+                elif verified:
+                    self._wrapped_imports[key] = original, value
+
     def reset_unit(self) -> None:
         self.deselected_count = 0
         self.deselected_by_file = {}
@@ -444,6 +500,60 @@ class _WorkerPlugin:
         self._allowed_collect_files = None
         self._allowed_collect_dirs = None
         self._allowed_collect_subtrees = ()
+
+    def inventory_directories(
+        self, paths: list[str], init: list[str], config: Any, root: Path,
+        invocation_dir: Path, speculative: set[str],
+    ) -> list[str] | None:
+        """Use pytest's directory collector only for an equivalent directory request.
+
+        Rust already selected the files. Constrain traversal to their lexical
+        ancestors, leaving pytest to apply its own ignore hooks exactly once.
+        Explicit files, testpath globs, overlapping roots and custom Python
+        patterns that require explicit file collection retain the file path.
+        """
+        from _pytest.python import path_matches_patterns
+
+        roots: dict[Path, str] = {}
+        for raw in init or config.getini("testpaths") or (".",):
+            directory = root / raw
+            if (
+                not directory.is_relative_to(root) or ".." in directory.parts
+                or not directory.is_dir()
+                or any(directory.is_relative_to(d) or d.is_relative_to(directory) for d in roots)
+            ):
+                return None
+            arg = os.path.relpath(directory, invocation_dir)
+            if "[" in arg:
+                return None
+            roots[directory] = arg
+
+        patterns = config.getini("python_files")
+        selected_roots: set[Path] = set()
+        files: set[str] = set()
+        parents: set[str] = set()
+        for path in paths:
+            file = root / path
+            owner = next((d for d in roots if file.is_relative_to(d)), None)
+            if (
+                owner is None or not file.is_file()
+                or (file.suffix == ".py" and path not in speculative
+                    and not path_matches_patterns(file, patterns))
+            ):
+                return None
+            selected_roots.add(owner)
+            norm = os.path.normcase(str(file))
+            files.add(norm)
+            parent = os.path.dirname(norm)
+            while parent and parent not in parents:
+                parents.add(parent)
+                parent = os.path.dirname(parent)
+        self._allowed_collect_files = files
+        self._allowed_collect_dirs = parents
+        self._allowed_collect_subtrees = ()
+        # Passing a root to pytest imports its own conftest even when all
+        # descendants are ignored. Do not enter a root outside this plan.
+        return [arg for directory, arg in roots.items() if directory in selected_roots]
 
     def pytest_ignore_collect(self, collection_path: Path, config: Any) -> bool | None:
         del config
@@ -1130,50 +1240,144 @@ def _class_group_safe_to_split(grp: list[Any]) -> bool:
     return True
 
 
-def _inventory_shard(
-    items: list[Any],
-    paths: list[str],
-    positions: list[int],
-    index: int,
-    root: str,
-    root_lower: str,
-) -> tuple[list[Any], str]:
-    """Honor groups added by hooks, even through an imported helper."""
-    import hashlib
+class _Inventory:
+    """Index one pytest session by fixture/marker component and optional subshard."""
 
-    owners = dict(zip(paths, positions, strict=True))
-    # Coalesce whole shards to preserve any static marker and fixture affinity.
-    # Always elect the lowest owner so hook iteration order cannot change it.
-    parents = list(range(max(positions) + 1))
+    def __init__(
+        self, items: list[Any], paths: list[str], positions: list[int], splits: list[int],
+        root: str, root_lower: str,
+    ) -> None:
+        import hashlib
+        from _pytest.fixtures import get_scope_package
 
-    def leader(owner: int) -> int:
-        while parents[owner] != owner:
-            parents[owner] = parents[parents[owner]]
-            owner = parents[owner]
-        return owner
+        if not paths or len(paths) != len(positions) or len(paths) != len(splits):
+            raise ValueError("invalid inventory dimensions")
+        owners = {path: i for i, path in enumerate(paths)}
+        # Stock pytest items already have absolute pathlib paths. Use one
+        # lookup per item, including every parameter of the same function.
+        root_path = Path(root)
+        by_path = {root_path / path: i for path, i in owners.items()}
+        parents = list(range(len(paths)))
 
-    first: dict[str, int] = {}
-    proposed = []
-    for item in items:
-        rel = _normalize_repo_rel(getattr(item, "path", None), root, root_lower)
-        # Synthetic items without a source path get exactly one owner.
-        owner = owners.get(rel) if rel is not None else None
-        if owner is None:
-            owner = owners.get(item.nodeid.partition("::")[0], 0)
-        proposed.append(owner)
-        for mark in item.iter_markers("xdist_group"):
-            group = mark.args[0] if mark.args else mark.kwargs.get("name", "default")
-            other = first.setdefault(str(group), owner)
-            a, b = leader(owner), leader(other)
+        def leader(owner: int) -> int:
+            while parents[owner] != owner:
+                parents[owner] = parents[parents[owner]]
+                owner = parents[owner]
+            return owner
+
+        def join(a: int, b: int) -> None:
+            a, b = leader(a), leader(b)
             parents[max(a, b)] = min(a, b)
 
-    # A process-dependent hook can remove precisely the item its worker owns.
-    # Compare the multiset before dropping items destined for other shards.
-    assignments = [(leader(owner), it.nodeid) for it, owner in zip(items, proposed, strict=True)]
-    digest = hashlib.sha256(
-        json.dumps(sorted(assignments), separators=(",", ":")).encode()
-    ).hexdigest()
-    return [it for it, (owner, _) in zip(items, assignments, strict=True) if owner == index], digest
+        # Positions are static file components, never preassigned worker
+        # buckets. A new edge must not pull unrelated files into this group.
+        for index, other in enumerate(positions):
+            join(index, other)
+        first: dict[str, int] = {}
+        packages: dict[str, int] = {}
+        unsplittable: set[int] = set()
+        proposed = []
+        for item in items:
+            path = getattr(item, "path", None)
+            owner = by_path.get(path) if type(path) is type(root_path) else None
+            if owner is None:
+                # Assign a synthetic item to exactly one file.
+                rel = _normalize_repo_rel(path, root, root_lower)
+                owner = owners.get(rel, owners.get(item.nodeid.partition("::")[0], 0))
+                unsplittable.add(owner)
+            proposed.append(owner)
+            for mark in item.iter_markers("xdist_group"):
+                group = mark.args[0] if mark.args else mark.kwargs.get("name", "default")
+                join(owner, first.setdefault(str(group), owner))
+                unsplittable.add(owner)
+
+            # Hooks and indirect parametrization can promote fixture scope
+            # after static discovery. Ask pytest for the actual package owner.
+            fixtures = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", None)
+            if fixtures is None:
+                unsplittable.add(owner)
+                continue
+            scopes = getattr(getattr(item, "callspec", None), "_arg2scope", {})
+            for name, definitions in fixtures.items():
+                # An override may request the same-named parent fixture.
+                for fixture in definitions:
+                    scope = scopes.get(name, fixture.scope)
+                    scope = getattr(scope, "value", scope)
+                    if scope == "module" or (scope == "class" and getattr(item, "cls", None) is not None):
+                        unsplittable.add(owner)
+                    elif scope == "package":
+                        unsplittable.add(owner)
+                        package = get_scope_package(item, fixture)
+                        if package is not None and package is not item.session:
+                            path = _normalize_repo_rel(package.path, root, root_lower, allow_root=True)
+                            if path is not None:
+                                join(owner, packages.setdefault(path, owner))
+
+        # Include siblings which may request the fixture dynamically, even if
+        # only one member exposed it in its static fixture closure.
+        self.package_roots = frozenset(packages)
+        if packages:
+            for index, path in enumerate(paths):
+                while path:
+                    path = path.rpartition("/")[0]
+                    if (owner := packages.get(path or ".")) is not None:
+                        join(index, owner)
+
+        self.item_count = len(items)
+        self.file_groups = [leader(i) for i in range(len(paths))]
+        self.file_counts = [0] * len(paths)
+        members: dict[int, list[Any]] = {}
+        for owner, item in zip(proposed, items, strict=True):
+            members.setdefault(self.file_groups[owner], []).append(item)
+        for index, owner in enumerate(self.file_groups):
+            if owner != index:
+                unsplittable.add(owner)
+        self._order = {id(item): i for i, item in enumerate(items)}
+        self._jobs: dict[tuple[int, int], list[Any]] = {}
+        for owner, group in members.items():
+            count = min(splits[owner], len(group))
+            chunks = (
+                _split_items(group, count)
+                if count > 1 and owner not in unsplittable else [group]
+            )
+            for chunk in chunks:
+                if chunk:
+                    self._jobs[owner, self.file_counts[owner]] = chunk
+                    self.file_counts[owner] += 1
+
+        # Workers must agree on the actual item multiset for *each* possible
+        # assignment before any of those jobs can be executed.
+        assignments = [
+            (key, sorted(it.nodeid for it in chunk))
+            for key, chunk in sorted(self._jobs.items())
+        ]
+        self.digest = hashlib.sha256(
+            json.dumps([self.file_groups, assignments], separators=(",", ":")).encode()
+        ).hexdigest()
+        self.final = False
+
+    def pull(self, chan: _JsonChannel, unit_id: str, *, first: bool) -> list[Any]:
+        payload = {"event": "inventory_next", "unit_id": unit_id}
+        if first:
+            payload.update(
+                event="inventory_ready", inventory_digest=self.digest,
+                item_count=self.item_count, file_groups=self.file_groups, file_counts=self.file_counts,
+            )
+        chan.send(payload)
+        request = chan.recv()
+        if not request or request.get("cmd") != "assign_inventory" or request.get("unit_id") != unit_id:
+            raise RuntimeError("expected assignment for the current inventory")
+        self.final = request["final"]
+        jobs = request["jobs"]
+        if not jobs and not self.final:
+            raise RuntimeError("non-final inventory assignment must include work")
+        selected = []
+        for owner, split in jobs:
+            # Pop rather than look up so duplicate work cannot execute twice.
+            selected.extend(self._jobs.pop((owner, split)))
+        if len(jobs) > 1:
+            selected.sort(key=lambda it: self._order[id(it)])
+        return selected
 
 
 def _select_shard(
@@ -1192,6 +1396,11 @@ def _select_shard(
     ):
         return [it for idx, it in enumerate(items) if shard_positions[idx] == shard_index]
 
+    return _split_items(items, shard_total)[shard_index]
+
+
+def _split_items(items: list[Any], shard_total: int) -> list[list[Any]]:
+    """Build every candidate subset once while preserving class-scoped state."""
     groups: list[list[Any]] = []
     cur_key: Any = object()
     for it in items:
@@ -1204,14 +1413,12 @@ def _select_shard(
 
     if len(groups) < shard_total:
         if all(getattr(it, "cls", None) is None for it in items):
-            return [it for idx, it in enumerate(items) if idx % shard_total == shard_index]
+            return [items[i::shard_total] for i in range(shard_total)]
         # A decorator can attach class hooks after Rust source discovery.
         # Preserve even a lone class when it owns a shared lifetime.
         if all(_class_group_safe_to_split(grp) for grp in groups):
             n = len(items)
-            start = (n * shard_index) // shard_total
-            end = (n * (shard_index + 1)) // shard_total
-            return items[start:end]
+            return [items[n * i // shard_total:n * (i + 1) // shard_total] for i in range(shard_total)]
 
     # Split oversized stateless groups (e.g. a 60-method `TestHuge` mixed with small classes)
     # into balanced contiguous chunks <= ceil(len(items) / shard_total) before LPT bin-packing
@@ -1238,10 +1445,10 @@ def _select_shard(
         bucket_group_order[target].append((orig_idx, grp))
         loads[target] += len(grp)
 
-    selected: list[Any] = []
-    for _, grp in sorted(bucket_group_order[shard_index], key=lambda kv: kv[0]):
-        selected.extend(grp)
-    return selected
+    return [
+        [item for _, group in sorted(bucket, key=lambda kv: kv[0]) for item in group]
+        for bucket in bucket_group_order
+    ]
 
 
 def _normalize_collector_dir_key(node: Any) -> str | None:

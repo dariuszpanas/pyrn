@@ -57,16 +57,29 @@ registration and completion hooks that need the selected test bodies to run prev
 When a worker detects either condition, the runner also reruns the selection with its provisional
 cache exclusions removed.
 
+A finish hook that only prints the collected IDs can run on each batch.
+PyRN keeps impact selection and result caching available for verified
+local effects. A test that reads a reporter’s suite counter, or a hook
+that asserts the total number of items, needs the complete selection.
+
 When a collection hook needs the complete inventory, PyRN bypasses
-cached results. A partial hit could change the items pytest passes to the
+cached results and runs the full selection even with `--tia`. A partial hit could change the items pytest passes to the
 hook. Each worker collects the full selection before running its share of
 the files. Explicit test IDs limit what the hook sees. A retry preserves
 that selection while running only the failures. PyRN checks that workers
 agree on the selected tests and their owners. A disagreement fails the run.
 
 Files sharing package fixtures or a named worker group stay together.
-A cache miss can require other members to run again. Groups assigned
-during collection and stepwise runs still need one worker.
+A cache miss can require other members to run again. When a hook assigns
+groups during full collection, workers agree on group membership before
+sharing work. Stepwise runs still need one worker.
+
+When PyRN traces only to populate the cache, it stops tracing as soon as
+a plugin change rules out storing results. It can also skip tracing on
+a fresh run if every selected test depends directly on a module-level
+working-directory lookup that prevents reuse. Mixed selections still
+capture inputs for eligible tests. Explicit trace requests and impact
+selection keep their usual input checks.
 
 If you see `dynamic:opaque_native_import_callback`, a native callback during
 an import could have read an input PyRN cannot verify. The affected tests

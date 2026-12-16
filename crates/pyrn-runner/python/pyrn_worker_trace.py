@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import weakref
 from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType, MethodType, GetSetDescriptorType
 
@@ -644,6 +645,7 @@ class _ActiveTestCapture:
     __slots__ = (
         "nodeid",
         "file_path",
+        "seen_entries",
         "executed_py_files",
         "executed_symbols",
         "read_assets",
@@ -672,6 +674,7 @@ class _ActiveTestCapture:
     ) -> None:
         self.nodeid = nodeid
         self.file_path = file_path
+        self.seen_entries: dict[int, weakref.ReferenceType[CodeType]] = {}
         self.executed_py_files: set[str] = set()
         self.executed_symbols: set[str] = set()
         self.read_assets: set[str] = set()
@@ -789,6 +792,9 @@ _AUDIT_HOOK_INSTALLED = False
 _UNVERIFIED_AUDIT_CALLBACK = False
 _AUDIT_HOOK_PROBE: object | None = None
 _AUDIT_HOOK_PROBE_EVENT = "pyrn.worker.audit_probe"
+_OBSERVED_EVENTS = _AUDIT_EVENTS | {
+    _AUDIT_HOOK_PROBE_EVENT, "sys.addaudithook", "os.putenv", "os.unsetenv", "import", "exec",
+}
 _ENVIRON_HOOK_INSTALLED = False
 _ORIG_ENVIRON_GETITEM: Any = None
 _ORIG_ENVIRON_ITER: Any = None
@@ -1266,6 +1272,10 @@ _FIXTURE_SOURCE_LOADER = _fixture_source_loader()
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     global _AUDIT_HOOK_INSTALLED, _UNVERIFIED_AUDIT_CALLBACK
     global _UNSAFE_ENV_WRITE
+    # Monitoring callbacks themselves generate many audit events for
+    # builtins.id, sys._getframe and object.__getattr__.
+    if event not in _OBSERVED_EVENTS:
+        return
     if (
         event == _AUDIT_HOOK_PROBE_EVENT and _AUDIT_HOOK_PROBE is not None
         and len(args) == 1 and args[0] is _AUDIT_HOOK_PROBE
@@ -2142,8 +2152,15 @@ class _WorkerTracer:
     def _on_start(self, code: CodeType, offset: int):
         if _ACTIVE_TRACER is not self:
             return None
-        if self.active is not None and self._recent_code is code and code.co_name != "find_distributions":
-            return None
+        cap = self.active
+        if cap is not None and code.co_name != "find_distributions":
+            if self._recent_code is code:
+                return None
+            ref = cap.seen_entries.get(id(code))
+            if ref is not None and ref() is code:
+                self._calls.last_return = None
+                self._recent_code = code
+                return None
         if code.co_name == "find_distributions":
             self._observe_metadata_lookup(_getframe(1))
             # This call needs observing again for the next consumer.
@@ -2156,9 +2173,17 @@ class _WorkerTracer:
             # Exclude non-project code once. Project calls stay enabled so
             # every test and every fixture records its own dependencies.
             return sys.monitoring.DISABLE
-        if self.active is not None:
+        if cap is not None:
+            entries = cap.seen_entries
             self._recent_code = code
-            self._record_repo_hit(self.active, rel, code, symlink)
+            self._record_repo_hit(cap, rel, code, symlink)
+            # Only project entries whose dispatch has already been decided
+            # can reuse a set-valued file/symbol observation. Keep CALL,
+            # returns and input hooks running, including after rebinding.
+            # Use identity and a weak reference for generated code.
+            key = id(code)
+            if key in self._calls.armed or key in self._calls.deferred:
+                entries[key] = weakref.ref(code)
         elif self.collect_cap is not None:
             self._record_import_code_hit(rel, code, symlink)
         return None
@@ -2181,6 +2206,7 @@ class _WorkerTracer:
         global _ACTIVE_TRACER
         self.active = None
         self.collect_cap = None
+        self._active_item = None
         if _ACTIVE_TRACER is self:
             _ACTIVE_TRACER = None
 
@@ -2295,6 +2321,8 @@ class _WorkerTracer:
             "env": set(),
         }
         self._recent_code = None
+        if self.active is not None:
+            self.active.seen_entries = {}
         self._fixture_capture_stack.append(frame)
         return frame
 

@@ -50,6 +50,12 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Keep incremental collection, impact selection and cache eligibility for
+  finish hooks that only report progress or perform verified local work (#575).
+- Let workers share a queue after full pytest collection. Preserve runtime
+  groups and split eligible heavy files without collecting again (#576).
+- Stop cache-only tracing when a plugin change prevents reuse. Record repeated
+  code entries once per capture while preserving runtime input checks (#577).
 - Keep nested pytest options and Windows junction paths when selecting tests.
   Reject ambiguous option values before they can hide a failing test (#556).
 - Collect custom Python and data files through local and installed plugins.

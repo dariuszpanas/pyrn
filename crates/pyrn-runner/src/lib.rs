@@ -1197,7 +1197,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         &effective_discovery,
         &tree,
         &installed,
-        &run_cfg.python_exe,
+        &run_cfg,
         &env_map,
     );
     let file_selected = |file: &str| {
@@ -2084,8 +2084,22 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         });
-        // The worker observes function calls. It never needs an offset table.
-        if cas_opt.is_some() {
+        let trace_for_seed_only = cas_opt.is_some()
+            && !use_daemon
+            && !run_cfg.trace
+            && !opts.tia
+            && opts.trace_out.is_none()
+            && cached_count == 0
+            && empty_cached_count == 0;
+        // An existing trace may carry stronger backend guarantees, and a
+        // pure collection candidate can still seed a verified empty result.
+        let skip_seed_trace = trace_for_seed_only
+            && !run_cfg.collect_only
+            && opts.trace_in.is_none()
+            && dynamic_idx.is_empty()
+            && exec_cfg.pure_static_collection_files.is_none()
+            && static_cwd_blocks_all_results(&graph, &files_to_run, &key_by_base_nodeid);
+        if cas_opt.is_some() && !skip_seed_trace {
             exec_cfg.trace = true;
             exec_cfg.trace_symbols = true;
             exec_cfg.reflect_symbol_lines = Some(BTreeMap::new());
@@ -2103,6 +2117,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             && !bypass_cas_reads
             && !emit_ndjson_after
             && !opts.tia
+            && !skip_seed_trace
             && item_checks::supported(&exec_cfg)
             && let (Some(cas), Some(fp)) = (cas_opt.as_ref(), cas_env_fp_opt.as_deref())
         {
@@ -2143,12 +2158,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         } else {
             let cache = supervisor::ColdCache {
                 item_checks: (!item_permits.is_empty()).then_some(&item_permits),
-                trace_for_seed_only: cas_opt.is_some()
-                    && !run_cfg.trace
-                    && !opts.tia
-                    && opts.trace_out.is_none()
-                    && cached_count == 0
-                    && empty_cached_count == 0
+                trace_for_seed_only: trace_for_seed_only
                     && item_permits.values().all(|permit| permit == "capture"),
             };
             supervisor::execute_cold_run_with_exclusions_and_auth_config(
@@ -3287,6 +3297,41 @@ fn has_explicit_pytest_config_arg(
         .is_some_and(|s| discovery::has_explicit_config_file_arg(&discovery::split_shell_tokens(s)))
 }
 
+/// The worker cannot attest to the historical `+cwd_abspath` guarantee.
+/// Only rely on a module-level reason on the test itself or a direct static
+/// import. A taint from a fixture, an indirect edge or a conditional call
+/// can disappear when the graph is rebuilt with observations.
+fn static_cwd_blocks_all_results(
+    graph: &DependencyGraph,
+    files: &[String],
+    keys: &BTreeMap<String, TestCacheKeyRecord>,
+) -> bool {
+    let cwd_assignment = |path: &str| {
+        graph.py_files.get(path).is_some_and(|p| {
+            !p.cwd_abspath_lines.is_empty()
+                && p.module_taint_reasons
+                    .iter()
+                    .any(|r| r == "call:cwd_abspath")
+        })
+    };
+    !keys.is_empty()
+        && keys.values().all(|record| {
+            matches!(&record.safety, pyrn_core::CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "call:cwd_abspath"))
+        })
+        && files.iter().all(|file| {
+            cwd_assignment(file)
+                || graph.forward_deps.get(file).is_some_and(|edges| {
+                    edges.iter().any(|(target, edge)| {
+                        edge.caller_symbols.is_none()
+                            && (edge.kinds.contains(&EdgeKind::StaticImport)
+                                || edge.kinds.contains(&EdgeKind::PackageInit))
+                            && cwd_assignment(target)
+                    })
+                })
+        })
+}
+
 fn lower_tiers_to_dual_seed(effective_tier: ConfidenceTier) -> &'static [ConfidenceTier] {
     match effective_tier {
         ConfidenceTier::FullVerified => &[
@@ -4409,7 +4454,7 @@ fn discover_test_paths_without_reread(
     effective: &discovery::EffectiveDiscoveryConfig,
     tree: &InMemoryTree,
     installed: &[(String, String)],
-    python: &str,
+    run: &RunConfig,
     env: &BTreeMap<String, String>,
 ) -> DiscoveredPathsWithProvenance {
     let root_canon = clean_canonical_path(
@@ -4434,7 +4479,7 @@ fn discover_test_paths_without_reread(
         search.extend(
             env_fp::collect_python_plugin_search_dirs(
                 project_root,
-                Some(python),
+                Some(&run.python_exe),
                 &search,
                 env_fp::env_get(env, "PYTHONPATH"),
                 Some(env),
@@ -4482,9 +4527,20 @@ fn discover_test_paths_without_reread(
             }
         }
     }
+    let collection = discovery::collection_hooks::collection_requirements(
+        &root_canon,
+        &conftests,
+        &plugins,
+        &search,
+        effective.collection_markers(run.markers.as_deref()),
+    );
+    if collection.check_report_consumers() {
+        for path in &paths {
+            collection.observe_test(tree.get(path));
+        }
+    }
     let joint_collection =
-        discovery::collection_hooks::collection_scope(&root_canon, &conftests, &plugins, &search)
-            != discovery::collection_hooks::CollectionScope::Independent;
+        collection.scope() != discovery::collection_hooks::CollectionScope::Independent;
     (
         paths,
         spec_custom,

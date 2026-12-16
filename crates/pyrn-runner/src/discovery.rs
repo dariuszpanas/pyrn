@@ -1279,7 +1279,41 @@ pub(crate) struct EffectiveDiscoveryConfig {
     pub(crate) usefixtures: Vec<String>,
     pub(crate) asyncio_stateful_loop_scope: bool,
     pub(crate) configured_report_outputs: Vec<PathBuf>,
+    default_markexpr: Option<String>,
     config_addopts_tokens: Vec<String>,
+}
+
+impl EffectiveDiscoveryConfig {
+    /// Worker requests override the mark expression saved at pytest startup.
+    /// An explicit empty expression clears the startup filter.
+    pub(crate) fn collection_markers<'a>(&'a self, requested: Option<&'a str>) -> Option<&'a str> {
+        if self.disabled_plugins.contains("mark") || self.disabled_plugins.contains("_pytest.mark")
+        {
+            return None;
+        }
+        requested.or(self.default_markexpr.as_deref())
+    }
+}
+
+fn startup_markexpr<'a>(sources: impl IntoIterator<Item = &'a [String]>) -> Option<String> {
+    let mut tokens = sources.into_iter().flatten().map(String::as_str);
+    let mut last = None;
+    while let Some(arg) = tokens.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(mark) = arg.strip_prefix('-').and_then(|s| {
+            s.trim_start_matches(['v', 'q', 'x', 's', 'l', 'h', 'V'])
+                .strip_prefix('m')
+        }) {
+            last = if mark.is_empty() {
+                tokens.next()
+            } else {
+                Some(mark.strip_prefix('=').unwrap_or(mark))
+            };
+        }
+    }
+    last.map(str::to_owned)
 }
 
 fn read_text_lossy(path: &Path) -> Option<String> {
@@ -2594,6 +2628,11 @@ fn resolve_effective_discovery_config_with_env(
         usefixtures: extra_opts.usefixtures,
         asyncio_stateful_loop_scope,
         configured_report_outputs,
+        default_markexpr: startup_markexpr([
+            &config_addopts_tokens,
+            &env_shlex_tokens,
+            options.extra_pytest_args,
+        ]),
         config_addopts_tokens,
     }
 }
@@ -25699,14 +25738,17 @@ fn discover_test_files_inner(
             &mut grouping,
         );
     }
-    if seen_entries.len() > 1 {
-        grouping.collection = collection_hooks::collection_scope(
+    let collection = if !seen_entries.is_empty() {
+        collection_hooks::collection_requirements(
             &root_canon,
             &grouping.conftest_paths,
             &all_active_plugins,
             &plugin_pythonpath,
-        );
-    }
+            effective.collection_markers(exclude_markers),
+        )
+    } else {
+        Default::default()
+    };
     // Static planning stays conservative. At execution, a worker can disprove
     // uncertain conftest imports, but never a lifetime established by test
     // code, a package initializer, a scope override or a real fixture.
@@ -25725,6 +25767,7 @@ fn discover_test_files_inner(
         // decode lossily so static classification never crashes on non-UTF-8 test files.
         let raw_bytes = fs::read(abs_path)
             .with_context(|| format!("read discovered test file {}", abs_path.display()))?;
+        collection.observe_test(Some(&raw_bytes));
         let content = String::from_utf8_lossy(&raw_bytes);
         let is_py = rel_path.ends_with(".py");
         let line_count = content.lines().count();
@@ -25978,6 +26021,10 @@ fn discover_test_files_inner(
         all
     };
 
+    grouping.collection = collection.scope();
+    if grouping.collection == collection_hooks::CollectionScope::Independent {
+        grouping.collection_wrappers = collection.wrappers;
+    }
     let mut out = Vec::with_capacity(classified.len());
     grouping
         .confirmed_roots

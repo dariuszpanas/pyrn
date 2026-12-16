@@ -74,6 +74,90 @@ async fn seed_and_check_reuse(opts: &UnifiedRunOptions, total: usize, hits: usiz
 }
 
 #[tokio::test]
+async fn static_cwd_block_skips_only_unusable_cache_seed_traces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        &root,
+        "palette/__init__.py",
+        "import os\ntry:\n    ROOT = os.path.abspath(os.getcwd())\nexcept FileNotFoundError:\n    ROOT = ''\n",
+    );
+    write(
+        &root,
+        "palette/render.py",
+        "from pathlib import Path\nfrom . import ROOT\ndef read(): return (Path(ROOT) / 'color').read_text()\n",
+    );
+    write(
+        &root,
+        "test_color.py",
+        "from palette.render import read\ndef test_color(): assert read() == 'red'\n",
+    );
+    write(&root, "color", "red");
+    let mut opts = options(tmp.path(), &root);
+    opts.cache = true;
+    opts.run.trace_granularity = "symbol".into();
+    let cold = execute_unified_run(&opts).await.unwrap();
+    assert_eq!((cold.report.passed, cold.cache_seeded), (1, 0));
+    assert_eq!(cold.report.tests_tainted, 1);
+    assert!(cold.report.traces.is_empty(), "{:?}", cold.report);
+    write(&root, "color", "blue");
+    let changed = execute_unified_run(&opts).await.unwrap();
+    assert_eq!((changed.report.failed, changed.report.tests_cached), (1, 0));
+    assert!(changed.report.traces.is_empty());
+
+    // Each requested observation must work even with a completely fresh index.
+    for impact in [true, false] {
+        let cache = tempfile::tempdir().unwrap();
+        let mut requested = opts.clone();
+        requested.run.cache_dir = Some(cache.path().to_owned());
+        requested.run.trace = !impact;
+        requested.tia = impact;
+        requested.changed_files = vec!["test_color.py".into()];
+        let out = execute_unified_run(&requested).await.unwrap();
+        assert_eq!((out.report.failed, out.cache_seeded), (1, 0));
+        assert_eq!(out.report.traces.len(), 1, "{:?}", out.report);
+        assert!(!out.report.trace_cwd_abspath_verified);
+    }
+
+    // Even when all keys are initially tainted, a second module's ordinary
+    // audited input can narrow to a reusable key after the first observation.
+    write(
+        &root,
+        "check_color.py",
+        r#"import subprocess
+import sys
+
+def check_external():
+    subprocess.run([sys.executable, '-V'], check=True)
+"#,
+    );
+    write(
+        &root,
+        "test_narrow.py",
+        r#"from check_color import check_external
+
+def test_narrow():
+    with open('color') as f:
+        value = f.read()
+    if value == 'green':
+        check_external()
+    assert value == 'blue'
+"#,
+    );
+    let mixed = execute_unified_run(&opts).await.unwrap();
+    assert_eq!((mixed.report.failed, mixed.report.passed), (1, 1));
+    assert_eq!(mixed.report.tests_tainted, 2);
+    assert_eq!(mixed.report.traces.len(), 2);
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (warm.report.failed, warm.report.tests_cached),
+        (1, 1),
+        "{:?}",
+        warm.report.traces
+    );
+}
+
+#[tokio::test]
 async fn redefined_tests_count_once_and_never_hide_the_active_definition() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");
@@ -513,6 +597,65 @@ def test_control(): assert not options.Control().exists()
         20,
     )
     .await;
+}
+
+#[test]
+fn repeated_project_entries_record_symbols_once_per_capture_and_keep_later_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let python = options(tmp.path(), tmp.path()).run.python_exe;
+    write(
+        tmp.path(),
+        "paint.py",
+        "import os\ndef render(key): return os.getenv(key)\ndef style(): pass\n",
+    );
+    let output = Command::new(python)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("python"))
+        .args([
+            "-B",
+            "-c",
+            r#"import sys
+from pathlib import Path
+from types import SimpleNamespace
+from pyrn_worker import _trace_support
+
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+import paint
+
+tracer = _trace_support()._WorkerTracer(root, granularity="symbol")
+hits = []
+record = tracer._record_repo_hit
+def count(cap, rel, code, symlink):
+    hits.append(code.co_name)
+    record(cap, rel, code, symlink)
+tracer._record_repo_hit = count
+item = SimpleNamespace(path=root / "test.py", nodeid="test.py::test", iter_markers=lambda: [])
+fixture = SimpleNamespace(scope="session", argname="theme")
+tracer.install()
+try:
+    for _ in range(2):
+        tracer.begin_test(item)
+        hits.clear()
+        for _ in range(100):
+            paint.render("DEMO_INITIAL")
+            paint.style()
+        paint.render("DEMO_LATE")
+        assert hits == ["render", "style"], hits
+        assert {"DEMO_INITIAL", "DEMO_LATE"} <= tracer.active.env_vars_read
+        token = tracer.begin_fixture_setup(fixture)
+        paint.render("DEMO_FIXTURE")
+        tracer.end_fixture_setup(fixture, token)
+        assert "paint.py::render" in token["sym"] and "DEMO_FIXTURE" in token["env"]
+        assert hits == ["render", "style", "render"], hits
+        tracer.end_test("passed")
+finally:
+    tracer.uninstall()
+"#,
+        ])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]

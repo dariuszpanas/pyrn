@@ -1,0 +1,341 @@
+//! Local finish hooks must neither replicate collection nor disable selection.
+use pyrn_runner::{ENV_REMOVE_SENTINEL, RunConfig, UnifiedRunOptions, execute_unified_run};
+use std::fs;
+use std::process::Command;
+
+fn project() -> Option<(tempfile::TempDir, RunConfig)> {
+    let python = std::env::var("PYRN_TEST_PYTHON").unwrap_or_else(|_| "python".into());
+    if !Command::new(&python)
+        .args(["-c", "import pytest"])
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        assert!(std::env::var_os("PYRN_TEST_PYTHON").is_none());
+        return None;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\nmarkers = isolated\n",
+    )
+    .unwrap();
+    for i in 0..4 {
+        fs::write(
+            root.join(format!("tests/test_{i}.py")),
+            "def test_ok(): pass\n",
+        )
+        .unwrap();
+    }
+    let run = RunConfig {
+        project_root: root,
+        cache_dir: Some(tmp.path().join("cache")),
+        python_exe: python,
+        workers: Some(2),
+        env_overrides: [
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+            ("PYTEST_ADDOPTS".into(), ENV_REMOVE_SENTINEL.into()),
+            ("PYTEST_PLUGINS".into(), ENV_REMOVE_SENTINEL.into()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    Some((tmp, run))
+}
+
+async fn check_independent(run: &RunConfig) {
+    let opts = UnifiedRunOptions {
+        run: run.clone(),
+        cache: true,
+        ..Default::default()
+    };
+    let cold = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (
+            cold.report.exit_code,
+            cold.report.passed,
+            cold.report.worker_stats.len()
+        ),
+        (0, 4, 2),
+        "{cold:?}"
+    );
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (warm.report.exit_code, warm.report.tests_cached),
+        (0, 4),
+        "{warm:?}"
+    );
+    let changed = "tests/test_1.py";
+    let original = fs::read_to_string(run.project_root.join(changed)).unwrap();
+    fs::write(
+        run.project_root.join(changed),
+        format!("{original}\ndef test_changed(): assert False\n"),
+    )
+    .unwrap();
+    let tia = execute_unified_run(&UnifiedRunOptions {
+        run: run.clone(),
+        tia: true,
+        changed_files: vec![changed.into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (tia.report.exit_code, tia.report.passed, tia.report.failed),
+        (1, 1, 1),
+        "{tia:?}"
+    );
+}
+
+#[tokio::test]
+async fn installed_terminal_counter_and_read_only_conftest_allow_selection_and_hits() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = &run.project_root;
+    let site = root.join("site-packages");
+    let dist = site.join("counts-1.dist-info");
+    fs::create_dir_all(&dist).unwrap();
+    fs::write(dist.join("METADATA"), "Name: counts\nVersion: 1\n").unwrap();
+    fs::write(
+        dist.join("entry_points.txt"),
+        "[pytest11]\ncounts = counts\n",
+    )
+    .unwrap();
+    fs::write(
+        site.join("counts.py"),
+        r#"def pytest_collection_finish(session):
+    console = session.config.pluginmanager.getplugin("terminalreporter")
+    if console:
+        console.planned = len(session.items)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        r#"def pytest_collection_finish(session):
+    count = len(session.items)
+    print(f"Collected {count}")
+    for case in session.items:
+        print(case.nodeid)
+"#,
+    )
+    .unwrap();
+    run.env_overrides
+        .insert("PYTHONPATH".into(), site.to_string_lossy().into_owned());
+    run.env_overrides.insert(
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(),
+        ENV_REMOVE_SENTINEL.into(),
+    );
+    check_independent(&run).await;
+    // Now the output counter is a real input, even though the read itself
+    // happens through an ordinary helper outside the test files. The cached
+    // siblings must participate in the count.
+    fs::write(
+        root.join("helpers.py"),
+        "def total(output): return getattr(output, 'planned')\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_1.py"),
+        r#"import helpers
+def test_output(pytestconfig):
+    console = pytestconfig.pluginmanager.getplugin('terminalreporter')
+    assert helpers.total(console) == 4
+"#,
+    )
+    .unwrap();
+    let outcome = execute_unified_run(&UnifiedRunOptions {
+        run,
+        cache: true,
+        tia: true,
+        changed_files: vec!["tests/test_1.py".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            outcome.report.exit_code,
+            outcome.report.passed,
+            outcome.report.tests_cached
+        ),
+        (0, 4, 0),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn markers_added_after_deselection_still_protect_full_inventory() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = &run.project_root;
+    fs::write(
+        root.join("conftest.py"),
+        r#"import pytest
+pytest_plugins = ['late']
+def pytest_collection_finish(session):
+    count = sum(case.get_closest_marker("isolated") is not None for case in session.items)
+    if count == 0:
+        return
+    session.total = len(session.items)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("late.py"),
+        r#"import pytest
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        item.add_marker(pytest.mark.isolated)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_1.py"),
+        "def test_inventory(request): assert request.session.total == 4\n",
+    )
+    .unwrap();
+    run.markers = Some("not isolated".into());
+    let outcome = execute_unified_run(&UnifiedRunOptions {
+        run,
+        cache: true,
+        tia: true,
+        changed_files: vec!["tests/test_1.py".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            outcome.report.exit_code,
+            outcome.report.passed,
+            outcome.report.tests_cached
+        ),
+        (0, 4, 0),
+        "{outcome:?}"
+    );
+}
+
+fn with_module_adapter(run: &RunConfig) {
+    let root = &run.project_root;
+    fs::write(root.join("values.py"), "class Original: pass\n").unwrap();
+    fs::write(
+        root.join("tests/conftest.py"),
+        r#"import sys
+from pathlib import Path
+from values import Original
+
+HERE = str(Path(__file__).parent)
+
+class Adapter:
+    def __init__(self, value):
+        self.original = value
+
+def pytest_collection_finish(session):
+    replacements = [('Original', Original, Adapter(Original))]
+    for mod in list(sys.modules.values()):
+        path = getattr(mod, '__file__', None)
+        if path is not None and path.startswith(HERE):
+            for field, value, wrapped in replacements:
+                if getattr(mod, field, None) is value:
+                    setattr(mod, field, wrapped)
+"#,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn module_local_wrappers_allow_selection_and_hits() {
+    let Some((_tmp, run)) = project() else { return };
+    with_module_adapter(&run);
+    let root = &run.project_root;
+    for i in 0..4 {
+        fs::write(root.join(format!("tests/test_{i}.py")), "import values\nfrom values import Original\ndef test_ok(): assert Original.original is values.Original\n").unwrap();
+    }
+    check_independent(&run).await;
+}
+
+#[tokio::test]
+async fn a_test_rebinding_the_wrapped_import_keeps_its_own_value() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    with_module_adapter(&run);
+    run.workers = Some(1);
+    for i in 0..4 {
+        fs::write(
+            run.project_root.join(format!("tests/test_{i}.py")),
+            r#"import conftest, values
+from values import Original
+
+def test_use():
+    if not hasattr(values, 'replacement'):
+        assert Original.original is values.Original
+        values.replacement = object()
+    else:
+        # A subsequent call wraps the current binding. Restoring the first
+        # import here would silently discard the previous test's mutation.
+        assert conftest.Original.original is values.replacement
+        assert Original is values.Original
+    conftest.Original = values.replacement
+"#,
+        )
+        .unwrap();
+    }
+    let report = pyrn_runner::execute_cold_run(&run).await.unwrap();
+    assert_eq!((report.exit_code, report.passed), (0, 4), "{report:?}");
+}
+
+#[tokio::test]
+async fn effective_markers_gate_inventory_effects_and_respect_overrides() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = &run.project_root;
+    fs::write(
+        root.join("conftest.py"),
+        r#"import pytest
+@pytest.hookimpl(trylast=True)
+def pytest_collection_finish(session):
+    if session.config.option.collectonly or session.testsfailed:
+        return
+    marked = sum(case.get_closest_marker("isolated") is not None for case in session.items)
+    if marked == 0:
+        return
+    session.total = len(session.items)
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("tests/test_0.py"),"import pytest\ndef test_ok(): pass\n@pytest.mark.isolated\ndef test_shared(request): assert request.session.total == 6\n").unwrap();
+    run.env_overrides
+        .insert("PYTEST_ADDOPTS".into(), "-m 'not isolated'".into());
+    check_independent(&run).await;
+    // Override the environment and include the marked test. It must see the
+    // entire selection on cold and repeated requests, including cached peers.
+    run.markers = Some("isolated or not isolated".into());
+    for _ in 0..2 {
+        let outcome = execute_unified_run(&UnifiedRunOptions {
+            run: run.clone(),
+            cache: true,
+            tia: true,
+            changed_files: vec!["tests/test_0.py".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                outcome.report.exit_code,
+                outcome.report.passed,
+                outcome.report.failed,
+                outcome.report.tests_cached
+            ),
+            (1, 5, 1, 0),
+            "{outcome:?}"
+        );
+    }
+}

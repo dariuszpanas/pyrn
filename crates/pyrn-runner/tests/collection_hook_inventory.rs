@@ -697,7 +697,7 @@ async fn junit_keeps_one_error_per_failed_collector_across_inventory_copies() {
     let root = &run.project_root;
     fs::write(
         root.join("conftest.py"),
-        "def pytest_collection_finish(session): pass\n",
+        "def pytest_collection_finish(session): session.observed = len(session.items)\n",
     )
     .unwrap();
     for i in 0..4 {
@@ -733,4 +733,182 @@ async fn junit_keeps_one_error_per_failed_collector_across_inventory_copies() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn finish_hook_groups_do_not_capture_unrelated_work_or_repeat_collection() {
+    let Some((_tmp, run)) = project() else { return };
+    let root = &run.project_root;
+    fs::write(
+        root.join("conftest.py"),
+        r#"import pytest, os
+
+def pytest_collection_finish(session):
+    assert len(session.items) == 8
+    (session.config.rootpath / f'once-{os.getpid()}').touch(exist_ok=False)
+    for item in session.items:
+        if item.path.stem in ('test_0', 'test_1'):
+            item.add_marker(pytest.mark.xdist_group('pair'))
+"#,
+    )
+    .unwrap();
+    // Force the longest job to wait for all six other files. A fixed
+    // partition cannot satisfy this dependency, even with uniform timings.
+    for i in 0..8 {
+        let body = if i < 2 {
+            r#"def test_group(request):
+    import time
+    root = request.config.rootpath
+    deadline = time.monotonic() + 10
+    while len(list(root.glob('finished-*'))) != 6 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(list(root.glob('finished-*'))) == 6
+"#
+        } else {
+            r#"def test_peer(request):
+    (request.config.rootpath / ('finished-' + request.node.path.stem)).touch(exist_ok=False)
+"#
+        };
+        fs::write(root.join(format!("tests/test_{i}.py")), body).unwrap();
+    }
+    let report = pyrn_runner::execute_cold_run(&run).await.unwrap();
+    assert_eq!((report.exit_code, report.passed), (0, 8), "{report:?}");
+    let workers: std::collections::BTreeSet<_> =
+        report.results.iter().map(|r| &r.worker_id).collect();
+    assert_eq!(workers.len(), 2, "{report:?}");
+    assert_eq!(report.results[0].worker_id, report.results[1].worker_id);
+}
+
+#[tokio::test]
+async fn a_single_heavy_file_can_share_its_full_inventory_across_workers() {
+    let Some((_tmp, run)) = project() else { return };
+    fs::write(
+        run.project_root.join("conftest.py"),
+        "def pytest_collection_finish(session):\n    session.expected = len(session.items)\n",
+    )
+    .unwrap();
+    let mut tests = String::new();
+    for i in 0..64 {
+        tests.push_str(&format!(
+            "def test_{i}(request): assert request.session.expected == 64\n"
+        ));
+    }
+    fs::write(run.project_root.join("tests/test_heavy.py"), tests).unwrap();
+    let report = pyrn_runner::execute_cold_run(&run).await.unwrap();
+    assert_eq!((report.exit_code, report.passed), (0, 64), "{report:?}");
+    let items: std::collections::BTreeSet<_> = report.results.iter().map(|r| &r.nodeid).collect();
+    let workers: std::collections::BTreeSet<_> =
+        report.results.iter().map(|r| &r.worker_id).collect();
+    assert_eq!(items.len(), 64);
+    assert_eq!(workers.len(), 2, "{report:?}");
+}
+
+#[tokio::test]
+async fn stopping_after_a_pass_cannot_hide_the_rest_of_an_assignment() {
+    let Some((_tmp, run)) = project() else { return };
+    fs::write(
+        run.project_root.join("conftest.py"),
+        "def pytest_collection_finish(session): assert len(session.items) == 3\n",
+    )
+    .unwrap();
+    fs::write(
+        run.project_root.join("tests/test_second.py"),
+        "def test_peer(): pass\n",
+    )
+    .unwrap();
+    for (signal, expected) in [("shouldstop", 2), ("shouldfail", 1)] {
+        fs::write(
+            run.project_root.join("tests/test_first.py"),
+            format!(
+                r#"def test_stop(request):
+    request.session.{signal} = 'stop the session'
+
+def test_remaining():
+    assert False
+"#
+            ),
+        )
+        .unwrap();
+        let report = execute_unified_run(&UnifiedRunOptions {
+            run: run.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .report;
+        assert_eq!(report.exit_code, expected, "{report:?}");
+        assert!(
+            report
+                .collection_errors
+                .iter()
+                .any(|e| e.contains("stop the session"))
+                || report.results.iter().any(|r| r
+                    .longrepr
+                    .as_deref()
+                    .is_some_and(|e| e.contains("stop the session"))),
+            "{report:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn replacement_workers_resume_unclaimed_inventory_after_both_workers_crash() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    run.reruns = 1;
+    fs::write(
+        run.project_root.join("conftest.py"),
+        "def pytest_collection_finish(session): assert len(session.items) == 10\n",
+    )
+    .unwrap();
+    for i in 0..10 {
+        let src = format!(
+            r#"def test_case(request):
+    import os
+    root = request.config.rootpath
+    if {i} < 2 and not (root / 'attempt-{i}').exists():
+        (root / 'attempt-{i}').touch()
+        os._exit(10)
+    (root / 'ran-{i}').touch(exist_ok=False)
+"#
+        );
+        fs::write(run.project_root.join(format!("tests/test_{i}.py")), src).unwrap();
+    }
+    let report = pyrn_runner::execute_cold_run(&run).await.unwrap();
+    assert_eq!(
+        (report.passed, report.flaky, report.results.len()),
+        (8, 2, 10),
+        "{report:?}"
+    );
+    assert!(report.collection_errors.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn session_finish_can_reject_an_item_in_the_complete_selection() {
+    let Some((_tmp, run)) = project() else { return };
+    fs::write(
+        run.project_root.join("conftest.py"),
+        r#"def pytest_sessionfinish(session, exitstatus):
+    if len(session.items) == 4 and any(it.name == 'test_forbidden' for it in session.items):
+        session.exitstatus = 1
+"#,
+    )
+    .unwrap();
+    for name in ["one", "two", "three", "forbidden"] {
+        fs::write(
+            run.project_root.join(format!("tests/test_{name}.py")),
+            format!("def test_{name}(): pass\n"),
+        )
+        .unwrap();
+    }
+    let report = execute_unified_run(&UnifiedRunOptions {
+        run,
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(report.passed, 4, "{report:?}");
+    assert_ne!(report.exit_code, 0, "{report:?}");
 }

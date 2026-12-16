@@ -5,6 +5,9 @@ use ruff_python_ast::{Expr, Stmt};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+mod effects;
 
 use super::{
     CandidatePath, CollectorStmt, CustomCollectorHook, conftest_defines_custom_collector,
@@ -241,8 +244,8 @@ fn item_expansion(f: &ruff_python_ast::StmtFunctionDef) -> bool {
     uses.writes && !uses.shared
 }
 
-/// A finish hook needs a complete session in each process. Only groups
-/// created during collection lack a static ownership plan.
+/// A cross-inventory hook needs a complete session in each process.
+/// Workers can agree on dynamically created groups once collection finishes.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum CollectionScope {
     #[default]
@@ -251,14 +254,58 @@ pub(crate) enum CollectionScope {
     Serial,
 }
 
-pub(crate) fn collection_scope(
+/// A reporting plugin's counters are ordinarily UI state. If a test or its
+/// fixtures consume one, the count becomes an observable suite-wide input.
+/// Both discovery paths already have the test bytes available.
+#[derive(Default)]
+pub(crate) struct CollectionRequirements {
+    scope: CollectionScope,
+    pub(super) wrappers: crate::protocol::CollectionWrappers,
+    report_fields: HashSet<String>,
+    consumed: AtomicBool,
+}
+
+impl CollectionRequirements {
+    pub(crate) fn check_report_consumers(&self) -> bool {
+        self.scope == CollectionScope::Independent && !self.report_fields.is_empty()
+    }
+
+    pub(crate) fn observe_test(&self, source: Option<&[u8]>) {
+        if self.check_report_consumers()
+            && source.is_none_or(|bytes| {
+                let source = String::from_utf8_lossy(bytes);
+                source.contains("terminalreporter")
+                    || self
+                        .report_fields
+                        .iter()
+                        .any(|field| super::identifier_in_source(&source, field))
+            })
+        {
+            self.consumed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn scope(&self) -> CollectionScope {
+        if self.consumed.load(Ordering::Relaxed) {
+            self.scope.max(CollectionScope::PerWorker)
+        } else {
+            self.scope
+        }
+    }
+}
+
+pub(crate) fn collection_requirements(
     root: &Path,
     conftests: &std::collections::BTreeSet<String>,
     plugins: &[String],
     search: &[String],
-) -> CollectionScope {
+    markers: Option<&str>,
+) -> CollectionRequirements {
     use CollectionScope::{Independent, PerWorker, Serial};
-    let mut scope = Independent;
+    let mut result = CollectionRequirements::default();
+    let mut reporter_used = false;
+    let mut requires_filter = false;
+    let mut may_restore_markers = false;
     // Inspect global providers once, including when there is no root conftest.
     let root_hook = root.join("conftest.py");
     let paths = std::iter::once((root_hook, plugins)).chain(
@@ -268,35 +315,77 @@ pub(crate) fn collection_scope(
             .map(|name| (root.join(name), &[][..])),
     );
     for (path, active) in paths {
-        providers(root, &path, active, search, |_, source| {
+        providers(root, &path, active, search, |provider, source| {
+            let check_consumers = provider == path && source.contains("terminalreporter");
+            let check_markers = markers.is_some()
+                && ["add_marker", "own_markers", "markexpr"]
+                    .iter()
+                    .any(|name| source.contains(name));
+            let check_finish = source.contains("pytest_sessionfinish")
+                && (source.contains("items") || source.contains("testscollected"));
             if !source.contains("pytest_collection_finish")
+                && !check_finish
                 && !source.contains("xdist_group")
                 && !source.contains("pytest_collection_modifyitems")
                 && !source.contains("pytest_itemcollected")
                 && !source.contains("pytest_generate_tests")
+                && !check_consumers
+                && !check_markers
             {
                 return;
             }
             let Ok(module) = ruff_python_parser::parse_module(source) else {
+                result.scope = result.scope.max(PerWorker);
                 return;
             };
+            let body = &module.syntax().body;
+            if check_finish && effects::finalizer_needs_inventory(body) {
+                result.scope = result.scope.max(PerWorker);
+            }
+            if check_markers && let Some(filter) = markers {
+                may_restore_markers |= effects::may_restore_markers(body, filter);
+            }
             // Marker creation can be delegated to a helper in this provider.
             // A consumer which only reads a mark should not force one worker.
             let assigns_groups = source.contains("xdist_group")
                 && ["add_marker", "own_markers", "marks=", "marks ="]
                     .iter()
                     .any(|s| source.contains(s));
-            for stmt in &module.syntax().body {
+            for stmt in body {
+                if check_consumers
+                    && !matches!(stmt, Stmt::FunctionDef(f) if f.name.as_str() == "pytest_collection_finish")
+                {
+                    reporter_used |= effects::consumes_reporter(stmt);
+                }
                 let required = match stmt {
                     Stmt::FunctionDef(f) => match f.name.as_str() {
-                        "pytest_collection_finish" if assigns_groups => Serial,
-                        "pytest_collection_finish" if !item_expansion(f) => PerWorker,
+                        "pytest_collection_finish" if assigns_groups => PerWorker,
+                        "pytest_collection_finish" if !item_expansion(f) => {
+                            if effects::independent(body, f, None, &mut result.report_fields) {
+                                Independent
+                            } else if markers.is_some()
+                                && effects::independent(body, f, markers, &mut result.report_fields)
+                            {
+                                requires_filter = true;
+                                Independent
+                            } else if provider == path
+                                && let Ok(rel) = provider.strip_prefix(root)
+                                && let Some(bindings) = effects::module_patches(body, f)
+                            {
+                                result
+                                    .wrappers
+                                    .insert(rel.to_string_lossy().replace('\\', "/"), bindings);
+                                Independent
+                            } else {
+                                PerWorker
+                            }
+                        }
                         "pytest_collection_modifyitems"
                         | "pytest_itemcollected"
                         | "pytest_generate_tests"
                             if assigns_groups =>
                         {
-                            Serial
+                            PerWorker
                         }
                         _ => Independent,
                     },
@@ -317,12 +406,15 @@ pub(crate) fn collection_scope(
                     }
                     _ => Independent,
                 };
-                scope = scope.max(required);
+                result.scope = result.scope.max(required);
             }
         });
-        if scope == Serial {
+        if result.scope == Serial {
             break;
         }
     }
-    scope
+    if reporter_used && result.check_report_consumers() || requires_filter && may_restore_markers {
+        result.scope = result.scope.max(PerWorker);
+    }
+    result
 }

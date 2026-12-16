@@ -237,10 +237,13 @@ jobs:
         shell: bash
         run: cargo test --workspace --locked
 
-      - name: Check pytest warning events across worker sessions
+      - name: Check pytest warnings and inventory dispatch
         if: runner.os == 'Linux'
         shell: bash
-        run: '"$PYRN_TEST_PYTHON" -B -m pytest -q -p no:cacheprovider crates/pyrn-runner/tests/test_worker_warnings.py'
+        run: |
+          "$PYRN_TEST_PYTHON" -B -m pytest -q -p no:cacheprovider \
+            crates/pyrn-runner/tests/test_worker_warnings.py \
+            crates/pyrn-runner/tests/test_worker_inventory.py
 
       - name: Verify Windows signature cache behavior for bound methods and parked threads
         if: runner.os == 'Windows'
@@ -336,7 +339,7 @@ jobs:
             export PYRN_TEST_PYTHON="$PWD/.consumer-3.12-8.4.2/bin/python"
             export PYRN_TEST_BINARY="$PWD/target/release/pyrn"
           fi
-          cargo test -p pyrn-runner --locked --test pytest_runtime_parity
+          cargo test -p pyrn-runner --locked --test pytest_runtime_parity --test collection_hook_effects
           uv pip install --python "$PYRN_TEST_PYTHON" 'SQLAlchemy>=2,<2.1'
           PYRN_REQUIRE_SQLALCHEMY_TESTS=1 cargo test -p pyrn-runner --locked --test integration -- \
             class_startup_declarative_session_schema_is_independent_per_worker \

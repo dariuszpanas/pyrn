@@ -119,6 +119,78 @@ async fn cache_only_trace_stops_after_session_veto_but_requested_trace_is_comple
 }
 
 #[tokio::test]
+async fn cache_only_trace_stops_within_the_registering_item_but_requested_trace_continues() {
+    let Some(python) = test_python() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    let test = r#"import sys
+
+def monitored():
+    return any(sys.monitoring.get_tool(i) == "pyrn-worker-tia" for i in range(6))
+
+def test_before():
+    assert monitored()
+
+def test_during(pytestconfig):
+    manager = pytestconfig.pluginmanager
+    plugin = object()
+    manager.register(plugin, "temporary")
+    manager.unregister(plugin)
+    assert monitored() is EXPECT
+
+def test_after():
+    assert monitored() is EXPECT
+"#;
+    let mut opts = options(&repo, &cache, &python, false);
+    for requested in [false, true] {
+        let expect = if requested { "True" } else { "False" };
+        fixture(&repo, "", &format!("EXPECT = {expect}\n{test}"));
+        opts.run.trace = requested;
+        let out = execute_unified_run(&opts).await.unwrap();
+        let report = &out.report;
+        assert_eq!((report.exit_code, report.passed), (0, 3), "{report:?}");
+        assert!(report.dynamic_plugin_registered);
+        assert_eq!((report.tests_cached, out.cache_seeded), (0, 0));
+        assert_eq!(report.traces.len(), if requested { 3 } else { 1 });
+        if !requested {
+            assert!(!report.trace_symbols_verified);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cache_only_trace_stops_during_collection_without_skipping_failures() {
+    let Some(python) = test_python() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    fixture(
+        &repo,
+        r#"def pytest_collection_modifyitems(config):
+    plugin = object()
+    config.pluginmanager.register(plugin, "temporary")
+    config.pluginmanager.unregister(plugin)
+"#,
+        "def test_ok(): pass\ndef test_failure(): assert False\n",
+    );
+    let mut opts = options(&repo, &cache, &python, false);
+    for requested in [false, true] {
+        opts.trace_out = requested.then(|| temp.path().join("trace.json"));
+        let out = execute_unified_run(&opts).await.unwrap();
+        let report = &out.report;
+        assert_eq!(
+            (report.exit_code, report.passed, report.failed),
+            (1, 1, 1),
+            "{report:?}"
+        );
+        assert!(report.dynamic_plugin_registered);
+        assert_eq!((report.tests_cached, out.cache_seeded), (0, 0));
+        assert_eq!(report.traces.len(), if requested { 2 } else { 0 });
+    }
+}
+
+#[tokio::test]
 async fn restoring_the_logging_plugin_still_counts_as_dynamic_registration() {
     let Some(python) = test_python() else {
         return;
