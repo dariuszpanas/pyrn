@@ -27191,6 +27191,20 @@ pub struct RepoFingerprint {
 
 #[cfg(unix)]
 const FINGERPRINT_RACY_WINDOW_NS: u128 = 2_500_000_000;
+
+// A same-size overwrite can restore mtime while two changes still share
+// one filesystem ctime tick. Never trust a hash recorded inside either
+// timestamp's uncertainty window, even on a later scan.
+#[cfg(unix)]
+fn recent_repo_stat(now_ns: u128, mtime_ns: u128, ctime_ns: i128) -> bool {
+    let Ok(changed) = u128::try_from(ctime_ns) else {
+        return true;
+    };
+    mtime_ns == 0
+        || changed == 0
+        || now_ns.saturating_sub(mtime_ns.max(changed)) < FINGERPRINT_RACY_WINDOW_NS
+}
+
 const FINGERPRINT_MAX_ASSET_HASH_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_STAT_HASH_CACHE_ENTRIES: usize = 65_536;
@@ -27856,9 +27870,7 @@ fn scan_repo_fingerprint_impl(
     {
         let cache_guard = repo_stat_hash_cache().read().ok();
         for (idx, ent) in entries.iter().enumerate() {
-            let is_racy = ent.mtime_ns == 0
-                || now_ns <= ent.mtime_ns
-                || now_ns.saturating_sub(ent.mtime_ns) < FINGERPRINT_RACY_WINDOW_NS;
+            let is_racy = recent_repo_stat(now_ns, ent.mtime_ns, ent.ctime_ns);
             let cached_hit = if !ent.is_symlink && !is_racy {
                 cache_guard
                     .as_ref()
@@ -28037,6 +28049,18 @@ pub fn diff_changed_test_files(prev: &RepoFingerprint, curr: &RepoFingerprint) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn restored_mtime_cannot_bypass_recent_change_time() {
+        let now = FINGERPRINT_RACY_WINDOW_NS * 4;
+        let aged = now - FINGERPRINT_RACY_WINDOW_NS;
+        assert!(!recent_repo_stat(now, aged, aged as i128));
+        assert!(recent_repo_stat(now, aged + 1, aged as i128));
+        for change in [-1, 0, aged as i128 + 1, now as i128, now as i128 + 1] {
+            assert!(recent_repo_stat(now, aged, change));
+        }
+    }
 
     #[test]
     fn package_scope_evidence_distinguishes_delegation_from_direct_generators() {
