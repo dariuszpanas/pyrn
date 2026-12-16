@@ -4611,6 +4611,7 @@ async fn run_worker_loop(
                 queue.lock().await.unregister_worker_slot(worker.slot_index);
                 break;
             }
+            did_work = false;
             sent_reflect_lines =
                 boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
             queue.lock().await.register_worker_slot(
@@ -5211,6 +5212,7 @@ async fn run_worker_loop(
                 }
                 break;
             }
+            did_work = false;
             sent_reflect_lines =
                 boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
             queue.lock().await.register_worker_slot(

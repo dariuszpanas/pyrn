@@ -453,3 +453,37 @@ def test_two(): assert False
         assert_eq!(count, 4, "{report:?}");
     }
 }
+
+#[tokio::test]
+async fn finish_hook_groups_added_by_an_imported_helper_share_a_process() {
+    let Some((_tmp, run)) = project() else { return };
+    fs::write(
+        run.project_root.join("helpers.py"),
+        r#"import pytest
+
+def assign(items):
+    for i, item in enumerate(items):
+        for group in (i, i+1):
+            item.add_marker(pytest.mark.xdist_group(name=str(group)))
+
+seen = []
+"#,
+    )
+    .unwrap();
+    fs::write(run.project_root.join("conftest.py"), "from helpers import assign\ndef pytest_collection_finish(session): assign(session.items)\n").unwrap();
+    let report = run_finish(
+        run,
+        [r#"from helpers import seen
+def test_one():
+    assert not seen
+    seen.append(True)
+"#; 4],
+    )
+    .await;
+    // A split would incorrectly turn additional cases green.
+    assert_eq!(
+        (report.exit_code, report.passed, report.failed),
+        (1, 1, 3),
+        "{report:?}"
+    );
+}

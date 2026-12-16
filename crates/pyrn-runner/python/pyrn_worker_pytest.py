@@ -1128,6 +1128,52 @@ def _class_group_safe_to_split(grp: list[Any]) -> bool:
     return True
 
 
+def _inventory_shard(
+    items: list[Any],
+    paths: list[str],
+    positions: list[int],
+    index: int,
+    root: str,
+    root_lower: str,
+) -> tuple[list[Any], str]:
+    """Honor groups added by hooks, even through an imported helper."""
+    import hashlib
+
+    owners = dict(zip(paths, positions, strict=True))
+    # Coalesce whole shards to preserve any static marker and fixture affinity.
+    # Always elect the lowest owner so hook iteration order cannot change it.
+    parents = list(range(max(positions) + 1))
+
+    def leader(owner: int) -> int:
+        while parents[owner] != owner:
+            parents[owner] = parents[parents[owner]]
+            owner = parents[owner]
+        return owner
+
+    first: dict[str, int] = {}
+    proposed = []
+    for item in items:
+        rel = _normalize_repo_rel(getattr(item, "path", None), root, root_lower)
+        # Synthetic items without a source path get exactly one owner.
+        owner = owners.get(rel) if rel is not None else None
+        if owner is None:
+            owner = owners.get(item.nodeid.partition("::")[0], 0)
+        proposed.append(owner)
+        for mark in item.iter_markers("xdist_group"):
+            group = mark.args[0] if mark.args else mark.kwargs.get("name", "default")
+            other = first.setdefault(str(group), owner)
+            a, b = leader(owner), leader(other)
+            parents[max(a, b)] = min(a, b)
+
+    # A process-dependent hook can remove precisely the item its worker owns.
+    # Compare the multiset before dropping items destined for other shards.
+    assignments = [(leader(owner), it.nodeid) for it, owner in zip(items, proposed, strict=True)]
+    digest = hashlib.sha256(
+        json.dumps(sorted(assignments), separators=(",", ":")).encode()
+    ).hexdigest()
+    return [it for it, (owner, _) in zip(items, assignments, strict=True) if owner == index], digest
+
+
 def _select_shard(
     items: list[Any], shard_index: int, shard_total: int, shard_positions: list[int] | None = None
 ) -> list[Any]:
