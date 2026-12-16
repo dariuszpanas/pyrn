@@ -454,6 +454,9 @@ def _pyrn_boot():
     _loader = _ibe.SourceFileLoader
     _get_code = _loader.get_code
     _cache_bytecode = _loader._cache_bytecode
+    # Reinitializing the bootstrap must not put an earlier wrapper between
+    # get_code and the source check, even when the mirror prefix changes.
+    _cache_bytecode = getattr(_cache_bytecode, "_pyrn_cache_original", _cache_bytecode)
     _getframe = getattr(sys, "_getframe", None)
     _mirror = os.path.normcase(os.path.abspath(_prefix)) + os.sep
     _site_dirs = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
@@ -478,6 +481,7 @@ def _pyrn_boot():
                 data = _magic + (3).to_bytes(4, "little") + digest + data[16:]
         return _cache_bytecode(self, source_path, bytecode_path, data)
     if _get_code is _ibe.SourceLoader.get_code:
+        _site_cache_bytecode._pyrn_cache_original = _cache_bytecode
         _site_cache_bytecode.__wrapped__ = _cache_bytecode
         _loader._cache_bytecode = _site_cache_bytecode
     _abs_script = os.path.abspath(_script)
@@ -4685,6 +4689,7 @@ try:
         ts_redir = pathlib.Path(ibe.cache_from_source(str(ts_mod_path)))
         assert os.path.normcase(str(ts_redir)).startswith(os.path.normcase(str(prefix)))
         assert ts_redir.is_file(), f"expected redirected timestamp pyc at {ts_redir}"
+        assert int.from_bytes(ts_redir.read_bytes()[4:8], "little") == 3
 
         # Checked hash-based .pyc with same-size edit and pinned exact mtime_ns.
         m_hash = importlib.import_module("pyrn_unit_reload_hash")
