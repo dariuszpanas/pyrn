@@ -1060,6 +1060,7 @@ impl DynamicTraceIndex {
                     "dynamic:sys_monitoring_unavailable"
                         | "dynamic:audit_hook_unavailable"
                         | "dynamic:unverified_audit_callback"
+                        | "dynamic:seed_trace_omitted"
                         | "dynamic:daemon_untraced_imports"
                 )
             });

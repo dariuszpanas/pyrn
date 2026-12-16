@@ -655,6 +655,35 @@ fn metadata_inventory_preserves_clean_key_beside_a_verified_reflection_taint() {
 }
 
 #[test]
+fn startup_veto_records_a_gap_only_for_unobserved_cases() {
+    let observed = DynamicTestTrace {
+        nodeid: "test_one.py::test_observed".to_owned(),
+        file_path: "test_one.py".to_owned(),
+        outcome: "passed".to_owned(),
+        ..Default::default()
+    };
+    let omitted = DynamicTestTrace {
+        nodeid: "test_one.py::test_omitted".to_owned(),
+        taint_reasons: vec![
+            "dynamic:environ_iter".into(),
+            "dynamic:seed_trace_omitted".into(),
+        ],
+        ..observed.clone()
+    };
+    let file = DynamicTraceFile::compact_v2(
+        &[observed, omitted],
+        0.0,
+        "3.12".to_owned(),
+        "sys.monitoring+audit+environ+symbols".to_owned(),
+    );
+    let index = DynamicTraceIndex::from_trace_file(file);
+    assert!(index.has_verified_base_trace("test_one.py::test_observed"));
+    assert!(!index.has_verified_base_trace("test_one.py::test_omitted"));
+    assert!(!index.has_verified_symbols_base_trace("test_one.py::test_omitted"));
+    assert!(!index.by_test_file["test_one.py"].verified_pep669_audit);
+}
+
+#[test]
 fn metadata_inventory_requires_consistent_listings_and_complete_audited_traces() {
     const FILE: &str = "tests/test_metadata.py";
     const BACKEND: &str = "sys.monitoring+audit+environ+symbols";
