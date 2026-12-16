@@ -25,6 +25,7 @@ from types import (
     WrapperDescriptorType,
 )
 from typing import Any
+from weakref import ref as _weakref
 
 
 _MISSING = object()
@@ -385,10 +386,10 @@ def _conftest_state(
         return None
 
 
-def _unused_loggers(
+def _pristine_loggers(
     registry: dict[str, Any], names: frozenset[str], manager: Any,
 ) -> list[str]:
-    """Only undo creation of pristine top-level loggers under the same manager."""
+    """Identify new top-level loggers without configuration changes."""
     logging = sys.modules.get("logging")
     if type(logging) is not ModuleType or vars(manager).get("loggerDict") is not registry:
         raise TypeError("changed logger registry")
@@ -434,8 +435,16 @@ def _matches_conftest_state(
                 if type(lock) is not _thread.RLock or not lock.acquire(False):
                     return False
                 try:
-                    for name in _unused_loggers(storage, original, expected):
+                    for name in _pristine_loggers(storage, original, expected):
+                        # A dependency may retain even an unconfigured logger.
+                        # Drop only the manager's reference under its lock. If
+                        # another owner survives, restore the *same* instance
+                        # for teardown and retire the worker.
+                        reference = _weakref(storage[name])
                         del storage[name]
+                        if (retained := reference()) is not None:
+                            storage[name] = retained
+                            return False
                 finally:
                     lock.release()
                 continue

@@ -600,7 +600,7 @@ fn retained_data_checks_skip_opaque_hooks_and_bound_buffer_copies() {
             "-c",
             r#"
 from types import ModuleType
-from pyrn_worker_state import _conftest_state as snapshot
+from pyrn_worker_state import _conftest_state as snapshot, _matches_conftest_state as matches
 
 plugin = ModuleType('conftest')
 exec('''
@@ -653,6 +653,15 @@ resources = ModuleType('conftest')
 resources.log = logging.getLogger("app")
 before = snapshot(resources)
 assert before is not None
+logging.getLogger("ephemeral")
+assert matches(resources, before)
+assert "ephemeral" not in resources.log.manager.loggerDict
+dependency = ModuleType("dependency")
+dependency.log = logging.getLogger("retained")
+assert not matches(resources, before)
+assert logging.getLogger("retained") is dependency.log
+del dependency.log
+assert matches(resources, before)
 resources.log.getChild("worker.http").disabled = True
 assert snapshot(resources) != before
 resources.root = logging.getLogger()
