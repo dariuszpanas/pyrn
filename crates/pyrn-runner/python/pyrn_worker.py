@@ -37,7 +37,7 @@ import time
 import warnings
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Iterator
 
 _BUNDLED_MODULES = None
 _WORKER_MODULES = {}
@@ -115,20 +115,21 @@ def _sanitize_surrogates(obj: Any) -> Any:
     return obj
 
 
-def _matches_nodeid(nid: str, selectors: set[str]) -> bool:
-    """Match an exact node, a parametrized function, or any enclosing class/file."""
-    if nid in selectors:
-        return True
+def _nodeid_owners(nid: str) -> Iterator[str]:
+    """Yield selectors for the enclosing file, parametrized function and classes."""
     # A literal path can contain brackets, and a parameter ID can contain '::'.
     owner, _, case = nid.partition("::")
-    if owner in selectors:
-        return True
-    case = case.partition("[")[0]
-    while case:
-        if f"{owner}::{case}" in selectors:
-            return True
+    yield owner
+    case, bracket, _ = case.partition("[")
+    if not bracket:
         case = case.rpartition("::")[0]
-    return False
+    while case:
+        yield f"{owner}::{case}"
+        case = case.rpartition("::")[0]
+
+
+def _matches_nodeid(nid: str, selectors: set[str]) -> bool:
+    return nid in selectors or not selectors.isdisjoint(_nodeid_owners(nid))
 
 
 class _JsonChannel:
@@ -513,6 +514,7 @@ def main() -> int:
         root_s = root_s + os.sep
     root_str = root_s
     root_lower = root_s.lower()
+
     class _CollectionPlugin(_session._WorkerPlugin):
         literal_selectors: set[str] | None = None
 
@@ -522,6 +524,15 @@ def main() -> int:
             # arguments. Restrict the list before ordinary collection hooks.
             if self.literal_selectors is not None:
                 items[:] = [it for it in items if _matches_nodeid(it.nodeid, self.literal_selectors)]
+                # Match before -k/-m deselection. A bare file may legitimately
+                # collect no items (e.g. a module-level skip). An absent explicit
+                # item, however, must stop the run before a sibling can execute.
+                missing = {s for s in self.literal_selectors if "::" in s}
+                for item in items:
+                    missing.discard(item.nodeid)
+                    missing.difference_update(_nodeid_owners(item.nodeid))
+                if missing and not self.collection_errors:
+                    raise pytest.UsageError(*(f"not found: {s}" for s in sorted(missing)))
             return (yield)
 
     worker_plugin = _CollectionPlugin(root_str, root_lower, pytest.Module)
@@ -1423,6 +1434,27 @@ def main() -> int:
                         # and its custom `pytest_collect_file` hook returned `None` at runtime.
                         # Explicit file targets keep pytest's `UsageError` collection failure.
                         err_tuple = exc.args
+                        if collection_nodeids and worker_plugin.collection_skips:
+                            # A skipped module has no collector for an explicit
+                            # item. Preserve the usage error without inventing a
+                            # second failed case in JUnit for the same module.
+                            skipped = {
+                                _extract_not_found_target_norm(f"not found: {target}"): target
+                                for path in worker_plugin.collection_skips
+                                for target in collection_nodeids.get(path, ())
+                            }
+                            remaining = []
+                            for message in err_tuple:
+                                target = skipped.get(_extract_not_found_target_norm(message))
+                                if target is None:
+                                    remaining.append(message)
+                                else:
+                                    worker_plugin.collection_errors.append(f"ERROR: not found: {target}")
+                            if not remaining:
+                                break
+                            if len(remaining) < len(err_tuple):
+                                collect_error = f"UsageError: {pytest.UsageError(*remaining)}"
+                                break
                         matched_uncollected: set[str] = set()
                         all_recoverable = bool(err_tuple)
                         for err_msg in err_tuple:

@@ -487,13 +487,23 @@ async fn literal_directory_scan_filters_ids_before_collection_hooks() {
     let Some((_tmp, mut run)) = project() else {
         return;
     };
-    let root = &run.project_root;
+    let root = run.project_root.clone();
     let directory = root.join("tests/peers/[generated]");
     fs::create_dir_all(&directory).unwrap();
-    fs::write(directory.join("test_peer.py"), "def test_peer(): pass\n").unwrap();
+    fs::write(
+        directory.join("test_peer.py"),
+        "def test_peer(pytestconfig): (pytestconfig.rootpath / 'ran').touch()\n",
+    )
+    .unwrap();
+    fs::write(
+        directory.join("test_skipped.py"),
+        "import pytest\npytest.skip('optional', allow_module_level=True)\n",
+    )
+    .unwrap();
     fs::write(
         root.join("tests/test_selected.py"),
         r#"import pytest
+@pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize("case", ["selected::value", "hidden"])
 def test_one(case):
     assert case == "selected::value"
@@ -512,7 +522,14 @@ def pytest_collection_finish(session):
 "#,
     )
     .unwrap();
-    for (case, exit) in [("selected::value", 0), ("missing", 4)] {
+    for (case, keyword, markers, exit, passed) in [
+        ("missing", None, None, 4, 0),
+        ("selected::value", None, None, 0, 2),
+        ("selected::value", Some("test_peer"), None, 0, 1),
+        ("selected::value", None, Some("not filterwarnings"), 0, 1),
+    ] {
+        run.keyword = keyword.map(str::to_owned);
+        run.markers = markers.map(str::to_owned);
         run.targets = vec![
             format!("tests/test_selected.py::test_one[{case}]"),
             "tests/peers".into(),
@@ -524,11 +541,13 @@ def pytest_collection_finish(session):
         .await
         .unwrap()
         .report;
-        assert_eq!(report.exit_code, exit, "{report:?}");
-        if exit == 0 {
-            assert_eq!(report.passed, 2, "{report:?}");
-            assert!(report.warnings.is_empty(), "{report:?}");
-        }
+        assert_eq!(
+            (report.exit_code, report.passed),
+            (exit, passed),
+            "{report:?}"
+        );
+        assert_eq!(root.join("ran").exists(), exit == 0, "{report:?}");
+        assert!(report.warnings.is_empty(), "{report:?}");
     }
 }
 
