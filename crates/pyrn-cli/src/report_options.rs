@@ -235,10 +235,17 @@ pub(super) fn apply_configured_reports(
     );
     // pytest handles these during its command-line phase. Sending them to
     // an isolated worker would either run tests or try to read closed stdin.
-    for tokens in [&config, &env, &args.extra_pytest_args] {
+    for (tokens, explicit) in [
+        (&config, false),
+        (&env, false),
+        (&args.extra_pytest_args, true),
+    ] {
         for flag in tokens.iter().take_while(|flag| flag.as_str() != "--") {
             match flag.as_str() {
-                "--markers" => args.list_pytest_markers = true,
+                "--markers" if explicit => args.list_pytest_markers = true,
+                "--markers" => bail!(
+                    "--markers lists markers without running tests. Remove it from addopts and pass it explicitly on the command line"
+                ),
                 "--pdb" | "--trace" => args.pdb = true,
                 _ => {}
             }
@@ -275,6 +282,24 @@ mod tests {
             unreachable!()
         };
         parsed
+    }
+
+    #[test]
+    fn configured_options_cannot_select_information_only_mode() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        for env in [None, Some("--markers")] {
+            let config = if env.is_some() { "" } else { "--markers" };
+            std::fs::write(
+                root.join("pytest.ini"),
+                format!("[pytest]\naddopts = {config}\n"),
+            )
+            .unwrap();
+            let mut args = parse(&["--tia", "--base", "HEAD", "--fail-on-empty"]);
+            let err = apply_configured_reports(&mut args, root, root, env).unwrap_err();
+            assert!(err.to_string().contains("pass it explicitly"));
+            assert!(!args.list_pytest_markers);
+        }
     }
 
     #[test]
