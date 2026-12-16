@@ -14,6 +14,11 @@ import time
 from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType, MethodType, GetSetDescriptorType
 
+# Keep the real builtin and its stack depth even while a test patches sys.
+_getframe = getattr(sys, "_getframe", None)
+if type(_getframe) is not BuiltinFunctionType:
+    _getframe = None
+
 _FOLLOW_PYTHON_CHILDREN = os.environ.pop("PYRN_FOLLOW_PYTHON_CHILDREN", None) == "1"
 if _FOLLOW_PYTHON_CHILDREN:
     import ast as _child_ast
@@ -27,7 +32,6 @@ if _FOLLOW_PYTHON_CHILDREN:
     _CHILD_RESULT = _child_process.CompletedProcess
     _CHILD_COMMAND_LINE = _child_process.list2cmdline
     _CHILD_SHA256 = _child_hashlib.sha256
-    _CHILD_FRAME = sys._getframe
 
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
@@ -371,7 +375,7 @@ def _is_stdlib_socketpair_connect(args: tuple[Any, ...]) -> bool:
     if not isinstance(host, str) or host not in _LOOPBACK_HOSTS:
         return False
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return False
     if frame is None:
@@ -394,7 +398,7 @@ _CTYPES_INIT_SUFFIX = os.sep + "ctypes" + os.sep + "__init__.py"
 def _is_stdlib_ctypes_init() -> bool:
     """Return True iff a `ctypes.dlopen` / `ctypes.dlsym` audit event originates from CPython stdlib `ctypes/__init__.py` module initialization."""
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return False
     depth = 0
@@ -418,7 +422,7 @@ def _is_stdlib_ctypes_init() -> bool:
 
 
 _WORKER_GLOBALS = {id(globals())}
-_WORKER_MODULE_CODES = (sys._getframe().f_code,) if hasattr(sys, "_getframe") else ()
+_WORKER_MODULE_CODES = (_getframe().f_code,) if _getframe is not None else ()
 _CALLER_CACHE_MISS: Any = object()
 
 
@@ -439,7 +443,7 @@ def _repo_caller_rel(
 ) -> str | None:
     """Find the checkout caller or shared import that owns a trace event."""
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return None
     rr_str = real_root_str or root_str
@@ -1202,7 +1206,7 @@ def _install_audit_hook() -> None:
 @contextlib.contextmanager
 def _capture_early_pytest_assets(observer: _EarlyPytestAssets | None) -> Any:
     global _EARLY_PYTEST_ASSET_OBSERVER
-    if observer is not None:
+    if observer is not None and _getframe is not None:
         _install_audit_hook()
         _EARLY_PYTEST_ASSET_OBSERVER = observer
     try:
@@ -1221,7 +1225,7 @@ def _fixture_source_loader() -> Any:
             SourceFileLoader.get_code.__code__,
             SourceFileLoader.exec_module.__code__,
         )
-        get_frame = sys._getframe
+        get_frame = _getframe
         if type(get_frame) is not BuiltinFunctionType or any(
             code.co_filename != "<frozen importlib._bootstrap_external>" for code in codes
         ):
@@ -1268,7 +1272,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         # Ordinary mapping writes are checked after fixture and monkeypatch cleanup.
         expected = _ENV_SET_CODE if event == "os.putenv" else _ENV_DELETE_CODE
         try:
-            if sys._getframe(1).f_code is not expected:
+            if _getframe(1).f_code is not expected:
                 _UNSAFE_ENV_WRITE = True
             elif _BOOT_ENV is not None and args[0] not in (
                 "PYTEST_CURRENT_TEST", b"PYTEST_CURRENT_TEST"
@@ -1592,7 +1596,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                 # Only the graph can discharge it against a matching project tree.
                 child, cap.child_launch = cap.child_launch, None
                 with contextlib.suppress(Exception):
-                    frame = _CHILD_FRAME(1)
+                    frame = _getframe(1)
                     if event == "subprocess.Popen":
                         if (not cap.taint_reasons and tracer.capture_symbols and not _UNVERIFIED_AUDIT_CALLBACK
                                 and (tracer.granularity == "test" or not tracer.file_taint_accum)):
@@ -1622,7 +1626,7 @@ def _is_internal_environ_snapshot_frame() -> bool:
     or `unittest.mock.patch.dict` save/restore (`_patch_dict` / `_unpatch_dict`).
     """
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return False
     depth = 0
@@ -1994,6 +1998,10 @@ class _WorkerTracer:
                 return None, False
         return location
 
+    def _is_shared_input(self, field: str, value: str) -> bool:
+        capture = self._import_captures._modules.get(_EXTERNAL_IMPORT)
+        return capture is not None and value in getattr(capture, field)
+
     def _dependency_owner(self, callers):
         return _repo_caller_rel(
             self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
@@ -2058,6 +2066,9 @@ class _WorkerTracer:
         if self._installed:
             return
         self._installed = True
+        if _getframe is None:
+            self._set_backend()
+            return
         # Compute path prefixes before enabling hooks that use them.
         _ = self.benign_external_prefixes, self.non_benign_venv_src_prefixes
         _install_audit_hook()
@@ -2116,12 +2127,12 @@ class _WorkerTracer:
         if self.active is not None and self._recent_code is code and code.co_name != "find_distributions":
             return None
         if code.co_name == "find_distributions":
-            self._observe_metadata_lookup(sys._getframe(1))
+            self._observe_metadata_lookup(_getframe(1))
             # This call needs observing again for the next consumer.
             if self._repo_code_path(code)[0] is None:
                 return None
         rel, symlink = self._repo_code_path(code)
-        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+        if self._calls.observe_start(code, _getframe(1), rel is None):
             return None
         if rel is None:
             # Exclude non-project code once. Project calls stay enabled so
@@ -2145,7 +2156,7 @@ class _WorkerTracer:
             cap = self.active
             if cap is not None and cap.child_launch is not None and _ACTIVE_TRACER is self:
                 with contextlib.suppress(Exception):
-                    cap.child_launch.finish(cap, _CHILD_FRAME(1), value)
+                    cap.child_launch.finish(cap, _getframe(1), value)
             return
 
     def pause(self) -> None:

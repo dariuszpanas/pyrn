@@ -105,6 +105,14 @@ identity excludes entries produced before the session completion contract.
 Options such as `--no-logfire` can leave the plugin's `pytest_sessionfinish`
 hook installed. PyRN still finalizes those sessions and skips result reuse.
 
+The `cache_session_blocked` diagnostic explains when a session needs executed
+results or the plugin set changes during a run. Restoring the plugin set
+does not make earlier results safe to reuse. On a cold `--cache` run without
+hits, PyRN can stop tracing later units once it knows the session cannot
+save results. Tests and completion hooks still run. Pass `--trace` or
+`--trace-out` for a complete trace even in a blocked session. Impact
+analysis also keeps tracing.
+
 Between daemon requests PyRN checks for imports under temporary environment
 changes and mutations of retained conftest objects. A worker with a detected
 change is replaced before the next request. Checks include private conftest

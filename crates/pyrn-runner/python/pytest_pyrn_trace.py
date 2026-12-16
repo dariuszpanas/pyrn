@@ -16,12 +16,15 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import FunctionType, GetSetDescriptorType, MethodType
+from types import BuiltinFunctionType, FunctionType, GetSetDescriptorType, MethodType
 from typing import Any
 
 import pytest
 
 from pyrn_worker_calls import _DependencyCalls
+
+# Keep the real builtin and its stack depth even while a test patches sys.
+_getframe = getattr(sys, "_getframe", None)
 
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
@@ -408,7 +411,7 @@ def _is_stdlib_socketpair_connect(args: tuple[Any, ...]) -> bool:
     if not isinstance(host, str) or host not in _LOOPBACK_HOSTS:
         return False
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return False
     if frame is None:
@@ -431,7 +434,7 @@ _CTYPES_INIT_SUFFIX = os.sep + "ctypes" + os.sep + "__init__.py"
 def _is_stdlib_ctypes_init() -> bool:
     """Return True iff a `ctypes.dlopen` / `ctypes.dlsym` audit event originates from CPython stdlib `ctypes/__init__.py` module initialization."""
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return False
     depth = 0
@@ -478,7 +481,7 @@ def _repo_caller_rel(
 ) -> str | None:
     """Find the checkout caller or shared import that owns a trace event."""
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return None
     rr_str = real_root_str or root_str
@@ -543,7 +546,7 @@ def _repo_caller_rel(
 
 def _is_internal_environ_snapshot_frame() -> bool:
     try:
-        frame = sys._getframe(2)
+        frame = _getframe(2)
     except ValueError:
         return False
     depth = 0
@@ -1378,6 +1381,17 @@ class _PyrnTracer:
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
         self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
 
+    def _is_shared_input(self, field: str, value: str) -> bool:
+        if field == "env_vars_read":
+            captures = self._import_env_by_file
+        elif field == "read_assets":
+            captures = self._import_assets_by_file
+        elif field == "listed_dirs":
+            captures = self._import_dirs_by_file
+        else:
+            captures = self._import_taints_by_file
+        return value in captures.get(_EXTERNAL_IMPORT, ())
+
     def _dependency_owner(self, callers):
         return _repo_caller_rel(
             self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
@@ -1623,6 +1637,9 @@ class _PyrnTracer:
         self.check_preimported_repo_modules(extra_plugins)
         _ACTIVE_TRACER = self
 
+        if type(_getframe) is not BuiltinFunctionType:
+            self.backend = self._format_backend()
+            return
         mon = sys.monitoring
         claimed: list[int] = []
         for candidate in (mon.OPTIMIZER_ID, 4, 3, 2):
@@ -1848,7 +1865,7 @@ class _PyrnTracer:
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
         rel, is_symlink = self._rel_cached(code.co_filename)
-        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+        if self._calls.observe_start(code, _getframe(1), rel is None):
             return None
         if rel is not None:
             cid = id(code)
@@ -1895,7 +1912,7 @@ class _PyrnTracer:
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
         rel, is_symlink = self._rel_cached(code.co_filename)
-        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+        if self._calls.observe_start(code, _getframe(1), rel is None):
             return None
         if rel is not None:
             cap = self.active

@@ -49,6 +49,13 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Keep tracing when application code removes or replaces `sys._getframe`
+  during a test (#531).
+- Avoid repeated stack walks for dependency inputs already shared across
+  tests. Keep tracking new values and changes to the environment (#529).
+- Explain when pytest plugins or session hooks prevent result reuse.
+  Skip further cache-only tracing once the session cannot save results,
+  and keep explicit traces complete (#530).
 - Keep unchanged daemon workers warm with common conftest constants, loggers,
   clients and engines. Recheck their state before reuse (#514).
 - Reduce call tracing overhead in hot loops and reuse hashes for large

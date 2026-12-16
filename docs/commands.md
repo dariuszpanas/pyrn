@@ -176,7 +176,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--tia` | — | — | `false` | Enable symbol-level TIA (`pyrn-core`) to select only impacted test files. |
 | `--base <BASE>` | — | — | unset (`HEAD` if `--tia` without `--changed`) | Git base ref for read-only symbol diffing (e.g., `HEAD`, `main`, `origin/main`). Implies `--tia`. |
 | `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Implies `--tia`, marks present paths `ChangedSymbols::All` and absent paths `ChangedSymbols::Deleted`, and still consults `--base` when supplied for base-tree policy/Django authority. |
-| `--cache` | — | — | `false` | Enable role-segregated SQLite WAL content-addressed test caching (`CasTestCache`). Auto-enables `--trace` on executed files. |
+| `--cache` | — | — | `false` | Cache test results by role in SQLite. Cache-only tracing can stop if a plugin or session hook prevents reuse. Add `--trace` or `--trace-out` for a complete trace of executed tests. |
 | `--daemon` | — | — | `false` | Route test execution through a running warm daemon for `(role, repo, python)`. |
 | `--role <ROLE>` | — | — | `agent` | Cache and daemon isolation role: `agent` or `verify`. |
 | `--tier <TIER>` | — | — | `strict` | TIA/cache confidence tier: `strict` (`strict_impacted`), `transitive` (`transitive_impacted`), or `full` (`full_verified`). |

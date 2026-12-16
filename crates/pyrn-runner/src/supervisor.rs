@@ -1663,11 +1663,19 @@ pub async fn execute_cold_run_with_exclusions(
         None,
         None,
         None,
-        None,
+        ColdCache::default(),
         true,
         None,
     ))
     .await
+}
+
+/// Only the cache population pass may stop implicit tracing when a
+/// session-wide veto makes all result writes impossible.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ColdCache<'a> {
+    pub(crate) item_checks: Option<&'a BTreeMap<String, String>>,
+    pub(crate) trace_for_seed_only: bool,
 }
 
 /// Execute a cold one-shot test run using an explicit authoritative `PyrnConfig` (e.g. from `--base`).
@@ -1677,6 +1685,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_and_auth_config(
     auth_pyrn_cfg: Option<&PyrnConfig>,
     auth_base_cfg_dir: Option<&Path>,
     graph: Option<&DependencyGraph>,
+    cache: ColdCache<'_>,
 ) -> Result<RunReport> {
     Box::pin(execute_cold_run_inner(
         cfg,
@@ -1684,29 +1693,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_and_auth_config(
         auth_pyrn_cfg,
         auth_base_cfg_dir,
         graph,
-        None,
-        true,
-        None,
-    ))
-    .await
-}
-
-/// Offer conditional cache checks only to the initial one-shot Verify pass.
-pub(crate) async fn execute_cold_run_with_item_checks(
-    cfg: &RunConfig,
-    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
-    auth_pyrn_cfg: Option<&PyrnConfig>,
-    auth_base_cfg_dir: Option<&Path>,
-    graph: Option<&DependencyGraph>,
-    item_checks: &BTreeMap<String, String>,
-) -> Result<RunReport> {
-    Box::pin(execute_cold_run_inner(
-        cfg,
-        exclude_nodeids_by_file,
-        auth_pyrn_cfg,
-        auth_base_cfg_dir,
-        graph,
-        Some(item_checks),
+        cache,
         true,
         None,
     ))
@@ -1730,7 +1717,7 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
         auth_pyrn_cfg,
         auth_base_cfg_dir,
         graph,
-        None,
+        ColdCache::default(),
         false,
         Some(&mut streamed_live),
     ))
@@ -1805,7 +1792,7 @@ async fn execute_cold_run_inner(
     auth_pyrn_cfg: Option<&PyrnConfig>,
     auth_base_cfg_dir: Option<&Path>,
     graph: Option<&DependencyGraph>,
-    item_checks: Option<&BTreeMap<String, String>>,
+    cold_cache: ColdCache<'_>,
     emit_run_finished: bool,
     streamed_live_out: Option<&mut bool>,
 ) -> Result<RunReport> {
@@ -2275,7 +2262,7 @@ async fn execute_cold_run_inner(
             hints,
             &spawn_spec.extra_pytest_args,
         );
-        if let Some(checks) = item_checks {
+        if let Some(checks) = cold_cache.item_checks {
             queue.prefer_item_checks(checks, herm_w, &spawn_spec.extra_pytest_args);
         }
     }
@@ -2306,7 +2293,7 @@ async fn execute_cold_run_inner(
             t_pool,
             t_start,
             cov_shard_dir.as_deref(),
-            item_checks,
+            cold_cache,
         ))
         .await?;
 
@@ -2545,6 +2532,7 @@ impl SessionFinalization {
 struct PoolExecState {
     testrun_uid: String,
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
+    trace_for_seed_only: bool,
     item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
     shared_collected: Arc<Mutex<Vec<String>>>,
@@ -2652,6 +2640,7 @@ impl PoolExecState {
             testrun_uid: generate_auth_token(),
             shared_queue: Arc::new(Mutex::new(queue)),
             item_checks: None,
+            trace_for_seed_only: false,
             shared_results: Arc::new(Mutex::new(Vec::new())),
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
@@ -2725,6 +2714,7 @@ impl PoolExecState {
         let fast_path = cfg.fast_path;
         let ndjson = cfg.ndjson;
         let trace = cfg.trace;
+        let trace_for_seed_only = self.trace_for_seed_only;
         let trace_granularity = cfg.trace_granularity.clone();
         let trace_symbols = cfg.trace_symbols;
         let reflect_symbol_lines = cfg.reflect_symbol_lines.clone().map(Arc::new);
@@ -2775,6 +2765,7 @@ impl PoolExecState {
                 fast_path,
                 ndjson,
                 trace,
+                trace_for_seed_only,
                 trace_granularity,
                 trace_symbols,
                 reflect_symbol_lines,
@@ -3571,7 +3562,7 @@ async fn spawn_and_execute_cold_streaming(
     t_pool: Instant,
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
-    item_checks: Option<&BTreeMap<String, String>>,
+    cold_cache: ColdCache<'_>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     spawn_and_execute_cold_streaming_with_cancel(
         base_spec,
@@ -3585,7 +3576,7 @@ async fn spawn_and_execute_cold_streaming(
         t_pool,
         t_start,
         run_cov_shard_dir,
-        item_checks,
+        cold_cache,
         None,
     )
     .await
@@ -3604,7 +3595,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     t_pool: Instant,
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
-    item_checks: Option<&BTreeMap<String, String>>,
+    cold_cache: ColdCache<'_>,
     cancel_notify: Option<Arc<Notify>>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     let expected_count = lanes.len();
@@ -3654,7 +3645,9 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
             .await
             .prepare_second_turns(lanes.len(), Arc::clone(&state.boot_notify));
     }
-    state.item_checks = item_checks
+    state.trace_for_seed_only = cold_cache.trace_for_seed_only;
+    state.item_checks = cold_cache
+        .item_checks
         .and_then(|checks| PendingItemChecks::prepare(cfg, checks))
         .map(|checks| Arc::new(Mutex::new(checks)));
     let initial_general_workers = lanes
@@ -4287,7 +4280,8 @@ async fn run_worker_loop(
     timeout_secs: u64,
     fast_path: bool,
     ndjson: bool,
-    trace: bool,
+    mut trace: bool,
+    trace_for_seed_only: bool,
     trace_granularity: String,
     trace_symbols: bool,
     reflect_symbol_lines: Option<Arc<crate::protocol::ReflectSymbolLinesMap>>,
@@ -4431,6 +4425,20 @@ async fn run_worker_loop(
         did_work = true;
         let _busy_guard = progress.worker_busy_guard();
 
+        // The flags only transition to true. Once either is set the
+        // unified runner cannot store any results from this invocation.
+        // Finish every test and every hook. A requested trace, a possible
+        // cache hit or an impact run always retains full observation.
+        if trace
+            && trace_for_seed_only
+            && (dynamic_plugin_flag.load(Ordering::Acquire)
+                || session_finalization_flag
+                    .needs_results
+                    .load(Ordering::Acquire))
+        {
+            trace = false;
+            trace_backend_tracker.record(None);
+        }
         let changed_to_send = std::mem::take(&mut pending_changed_paths);
         for p in &changed_to_send {
             worker.warm_files.remove(p);
@@ -4483,7 +4491,8 @@ async fn run_worker_loop(
 
         let mut checks = match &item_checks {
             Some(pending)
-                if stats.restarts == 0
+                if trace
+                    && stats.restarts == 0
                     && !worker.tainted_dynamic_plugin
                     && worker.unverified_audit_callback == Some(false) =>
             {
@@ -6300,7 +6309,7 @@ mod tests {
             t0,
             t0,
             None,
-            None,
+            ColdCache::default(),
             Some(cancel),
         )
         .await;

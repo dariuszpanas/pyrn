@@ -63,6 +63,100 @@ fn worker_script_path() -> PathBuf {
         .join("pyrn_worker.py")
 }
 
+#[tokio::test]
+async fn symbol_tracers_preserve_application_getframe_fallbacks() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("test_frame.py"),
+        r#"import os, sys
+from functools import lru_cache
+
+@lru_cache(None)
+def caller(key):
+    os.getenv(key)
+    try:
+        return sys._getframe(1).f_code.co_name
+    except AttributeError:
+        return "unavailable"
+    except ValueError:
+        return "module"
+
+def test_missing(monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.delattr(sys, "_getframe")
+        result = caller("FRAME_MISSING")
+    assert result == "unavailable"
+
+def test_raising(monkeypatch):
+    calls = []
+    def no_caller(depth):
+        calls.append(depth)
+        raise ValueError("call stack is not deep enough")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "_getframe", no_caller)
+        result = caller("FRAME_RAISING")
+    assert result == "module"
+    assert calls == [1]
+"#,
+    )
+    .unwrap();
+    let report = execute_cold_run(&RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(tmp.path().join("cache")),
+        trace: true,
+        trace_granularity: "symbol".into(),
+        ..RunConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
+
+    fs::write(
+        tmp.path().join("pytest_pyrn_trace.py"),
+        pyrn_runner::EMBEDDED_TRACE_PLUGIN_PY,
+    )
+    .unwrap();
+    let path = tmp.path().join("standalone.json");
+    let output = Command::new(python)
+        .current_dir(&repo)
+        .env("PYTHONPATH", tmp.path())
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-p",
+            "pytest_pyrn_trace",
+            "--pyrn-granularity=symbol",
+            "--pyrn-trace-out",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let plugin = pyrn_core::DynamicTraceIndex::load_json(&path).unwrap();
+    for (case, key) in [("missing", "FRAME_MISSING"), ("raising", "FRAME_RAISING")] {
+        let node = format!("test_frame.py::test_{case}");
+        let worker = report.traces.iter().find(|t| t.nodeid == node).unwrap();
+        for trace in [worker, &plugin.by_nodeid[&node]] {
+            assert!(trace.env_vars_read.contains(key), "{trace:?}");
+            assert!(
+                trace
+                    .executed_symbols
+                    .iter()
+                    .any(|s| s == "test_frame.py::caller"),
+                "{trace:?}"
+            );
+        }
+    }
+}
+
 struct WorkerHarness {
     child: std::process::Child,
     writer: std::net::TcpStream,

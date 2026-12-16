@@ -11,6 +11,7 @@ from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FunctionType, MethodType, ModuleType
 from typing import Any
 
+_getframe = getattr(sys, "_getframe", None)
 
 # The launcher supplies these shared services before pytest starts.
 _state: Any = None
@@ -136,11 +137,11 @@ def _is_under_dir(path_str: str, dir_str: str) -> bool:
 def _custom_collection_hook_active(tracer: _WorkerTracer) -> bool:
     """Find a registered non-stock collection hook on a Pluggy dispatch stack."""
     dispatch_code = tracer._collection_dispatch_code
-    if dispatch_code is None:
+    if dispatch_code is None or _getframe is None:
         return False
     # Compare identities because code equality can ignore the source filename.
     active_codes: set[int] = set()
-    frame = sys._getframe(2)
+    frame = _getframe(2)
     for _ in range(64):
         if frame is None:
             break
@@ -700,7 +701,7 @@ def _stock_workspace_config_read(trusted_pytest_dir: str, trusted_site_dirs: tup
             if "_load_pyproject_toml" in vars(findpaths)
             else (stock("load_config_dict_from_file"),)
         )
-        get_frame = sys._getframe
+        get_frame = _getframe
         if type(get_frame) is not BuiltinFunctionType or get_frame.__self__ is not sys:
             return None
         path_open = Path.open.__code__

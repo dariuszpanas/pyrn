@@ -10,6 +10,22 @@ from inspect import (
 from pathlib import Path
 from types import BuiltinFunctionType, FunctionType, MethodDescriptorType, MethodType, ModuleType
 
+# Capture once. The tracer skips monitoring if frame access is unavailable.
+_getframe = getattr(sys, "_getframe", None)
+
+# A native scalar dump cannot invoke an object reducer or buffer callback.
+# Capture the builtin once so replacing _pickle.dumps cannot opt another
+# callable out of the metadata guard.
+try:
+    import _pickle
+except ImportError:
+    _PICKLE_DUMPS = None
+else:
+    _PICKLE_DUMPS = vars(_pickle).get("dumps") if type(_pickle) is ModuleType else None
+    if (type(_PICKLE_DUMPS) is not BuiltinFunctionType
+            or _PICKLE_DUMPS.__self__ is not _pickle or _PICKLE_DUMPS.__name__ != "dumps"):
+        _PICKLE_DUMPS = None
+
 # os.stat and related metadata probes have no Python audit event. Match the
 # real functions by identity, including C implementations of os.path on Windows.
 # Keep strong references so replacing an attribute cannot recycle a watched id.
@@ -332,6 +348,18 @@ class _DependencyCalls:
         self.overflow = False
 
     def remember(self, field, value):
+        # A hot constructor can replay the same input thousands of times.
+        # Once the import capture already supplies it to every consumer,
+        # rewalking the stack cannot add evidence for another wrapper.
+        # Keep checking temporary environment values and arming deferred
+        # callers. The caller still records each test and fixture observation.
+        if (self.retained and not self.deferred
+                and (self.requires_restart or field == "env_vars_read")
+                and self.tracer._is_shared_input(field, value)):
+            if (not self.requires_restart and self.temporary_env is not None
+                    and self.temporary_env(value)):
+                self.requires_restart = True
+            return False
         callers = []
         owner = self.tracer._dependency_owner(callers)
         if callers and callers[-1][1] is None:
@@ -472,6 +500,7 @@ class _DependencyCalls:
             ordinary = type(module) is str and module.partition(".")[0] in sys.stdlib_module_names
             if function in _NATIVE_CALLABLES or (
                 function is not __build_class__ and function is not len
+                and not (function is _PICKLE_DUMPS and _scalar(first_arg))
                 and id(code) in self.dependencies and (
                     # An unpacked keyword mapping can forward a hidden key
                     # callback. Check the actual consumer without inspecting
@@ -479,7 +508,7 @@ class _DependencyCalls:
                     (code.co_flags & CO_VARKEYWORDS
                      and (function is min or function is max or function is sorted
                           or function.__name__ == "sort"))
-                    or _native_probe_reference(sys._getframe(1))
+                    or _native_probe_reference(_getframe(1))
                 )
             ):
                 metadata = True
@@ -488,7 +517,7 @@ class _DependencyCalls:
             ordinary = owner is list or owner is dict or owner is str or owner is set
             factory = not ordinary
             if function is list.sort and id(code) in self.dependencies:
-                metadata = code.co_flags & CO_VARKEYWORDS or _native_probe_reference(sys._getframe(1))
+                metadata = code.co_flags & CO_VARKEYWORDS or _native_probe_reference(_getframe(1))
         elif kind is type or issubclass(kind, type):
             factory = True
         elif kind is partial:
@@ -515,11 +544,11 @@ class _DependencyCalls:
             # Do not fetch a frame for ordinary calls unless this body
             # previously invoked an opaque wrapper in the same capture.
             if self.pending and code.co_qualname in self.pending_names:
-                self.pending.pop((code.co_qualname, id(sys._getframe(1))), None)
+                self.pending.pop((code.co_qualname, id(_getframe(1))), None)
         elif not self.overflow:
             # A native wrapper can return a previous value without entering
             # Python. Only these calls need to record the delegating frame.
-            frame_id = (code.co_qualname, id(sys._getframe(1)))
+            frame_id = (code.co_qualname, id(_getframe(1)))
             if len(self.pending) >= _LIMIT or len(self.pending_names) >= _LIMIT:
                 self.overflow = True
             else:

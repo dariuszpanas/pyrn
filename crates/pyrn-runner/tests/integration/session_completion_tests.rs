@@ -77,6 +77,48 @@ fn assert_failure(out: &pyrn_runner::UnifiedRunOutcome, expected_errors: usize) 
 }
 
 #[tokio::test]
+async fn cache_only_trace_stops_after_session_veto_but_requested_trace_is_complete() {
+    let Some(python) = test_python() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    fixture(
+        &repo,
+        "def pytest_sessionfinish(session, exitstatus):\n    assert exitstatus == 0\n",
+        "def test_first(): pass\n",
+    );
+    fs::write(repo.join("tests/test_next.py"), "def test_next(): pass\n").unwrap();
+    let mut opts = options(&repo, &cache, &python, false);
+    for requested in [false, true] {
+        opts.run.trace = requested;
+        let out = execute_unified_run(&opts).await.unwrap();
+        let report = &out.report;
+        assert_eq!((report.exit_code, report.passed), (0, 2), "{report:?}");
+        assert_eq!((report.tests_cached, out.cache_seeded), (0, 0));
+        assert_eq!(report.session_finalization_required, Some(true));
+        assert!(
+            report
+                .bottlenecks
+                .iter()
+                .any(|h| h.code == "cache_session_blocked")
+        );
+        assert_eq!(report.traces.len(), if requested { 2 } else { 1 });
+        if !requested {
+            assert!(!report.trace_symbols_verified);
+        }
+    }
+    fs::write(
+        repo.join("conftest.py"),
+        "def pytest_sessionfinish(session, exitstatus): session.exitstatus = 1\n",
+    )
+    .unwrap();
+    opts.run.trace = false;
+    let failing = execute_unified_run(&opts).await.unwrap();
+    assert_ne!(failing.report.exit_code, 0);
+    assert_eq!((failing.report.tests_cached, failing.cache_seeded), (0, 0));
+}
+
+#[tokio::test]
 async fn restoring_the_logging_plugin_still_counts_as_dynamic_registration() {
     let Some(python) = test_python() else {
         return;
@@ -125,6 +167,12 @@ def test_logging_is_suspended(pytestconfig):
     let cold = execute_unified_run(&opts).await.unwrap();
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
     assert!(cold.report.dynamic_plugin_registered);
+    assert!(
+        cold.report
+            .bottlenecks
+            .iter()
+            .any(|h| { h.code == "cache_session_blocked" && h.cause.contains("plugin") })
+    );
     assert_eq!(cold.cache_seeded, 0);
 
     let outcome = |out: &pyrn_runner::UnifiedRunOutcome, suffix: &str| {

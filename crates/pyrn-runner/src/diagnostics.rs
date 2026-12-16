@@ -173,7 +173,9 @@ pub fn analyze_run_bottlenecks(
     if let Some(hint) = detect_worker_restarts(report, ctx.extra_pytest_args) {
         hints.push(hint);
     }
-    if let Some(hint) = detect_high_cas_taint(report, ctx) {
+    if let Some(hint) =
+        detect_session_cache_block(report, ctx).or_else(|| detect_high_cas_taint(report, ctx))
+    {
         hints.push(hint);
     }
     if let Some(impact) = ctx.impact
@@ -188,7 +190,7 @@ fn hint_code_priority(code: &str) -> u8 {
     match code {
         "serial_unit_collapse" => 0,
         "worker_restarts" => 1,
-        "high_cas_taint" => 2,
+        "cache_session_blocked" | "high_cas_taint" => 2,
         "high_tia_fanout" => 3,
         "worker_tail_skew" => 4,
         "high_startup_overhead" => 5,
@@ -464,6 +466,35 @@ fn detect_serial_unit_collapse(
         summary,
         cause,
         suggestion,
+    })
+}
+
+fn detect_session_cache_block(
+    report: &RunReport,
+    ctx: &RunBottleneckContext<'_>,
+) -> Option<BottleneckHint> {
+    if !ctx.cache_enabled || ctx.collect_only || ctx.cache_seeded > 0 || report.results.is_empty() {
+        return None;
+    }
+    let cause = match (
+        report.dynamic_plugin_registered,
+        report.session_finalization_required,
+    ) {
+        (true, Some(true)) => {
+            "The pytest plugin set changed and PyRN had to finalize a worker session."
+        }
+        (true, _) => {
+            "A pytest plugin was registered or removed during the run, even if it was later restored."
+        }
+        (false, Some(true)) => "PyRN had to finalize a worker session before returning results.",
+        _ => return None,
+    };
+    Some(BottleneckHint {
+        code: "cache_session_blocked".to_owned(),
+        severity: BottleneckSeverity::Info,
+        summary: "PyRN could not save test results for reuse in this session".to_owned(),
+        cause: cause.to_owned(),
+        suggestion: "Check pytest plugins and session hooks. Explicit --trace keeps dependency tracking active even when caching is unavailable.".to_owned(),
     })
 }
 

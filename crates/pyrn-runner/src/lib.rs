@@ -1986,23 +1986,24 @@ pub async fn execute_unified_run_with_empty_exit_code(
             .await?;
             streamed_live_ndjson = streamed;
             r
-        } else if !item_permits.is_empty() {
-            supervisor::execute_cold_run_with_item_checks(
-                &exec_cfg,
-                exclude_arg,
-                raw_auth_base_cfg.as_ref(),
-                auth_base_dir_arg,
-                Some(&graph),
-                &item_permits,
-            )
-            .await?
         } else {
+            let cache = supervisor::ColdCache {
+                item_checks: (!item_permits.is_empty()).then_some(&item_permits),
+                trace_for_seed_only: cas_opt.is_some()
+                    && !run_cfg.trace
+                    && !opts.tia
+                    && opts.trace_out.is_none()
+                    && cached_count == 0
+                    && empty_cached_count == 0
+                    && item_permits.values().all(|permit| permit == "capture"),
+            };
             supervisor::execute_cold_run_with_exclusions_and_auth_config(
                 &exec_cfg,
                 exclude_arg,
                 raw_auth_base_cfg.as_ref(),
                 auth_base_dir_arg,
                 Some(&graph),
+                cache,
             )
             .await?
         };
@@ -2082,6 +2083,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
                     raw_auth_base_cfg.as_ref(),
                     auth_base_dir_arg,
                     Some(&graph),
+                    supervisor::ColdCache::default(),
                 )
                 .await?
             };
@@ -2949,7 +2951,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         &report,
         &RunBottleneckContext {
             impact: impact_opt.as_ref(),
-            cache_enabled: opts.cache,
+            cache_enabled: cas_opt.is_some(),
             collect_only: run_cfg.collect_only,
             available_workers: if use_daemon {
                 None

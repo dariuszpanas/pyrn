@@ -467,6 +467,80 @@ def test_control(): assert not options.Control().exists()
     .await;
 }
 
+#[test]
+fn repeated_shared_inputs_skip_stack_walks_without_losing_fixture_or_session_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let python = options(tmp.path(), tmp.path()).run.python_exe;
+    let output = Command::new(python)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("python"))
+        .args([
+            "-B",
+            "-c",
+            r#"from pathlib import Path
+import pytest_pyrn_trace as plugin
+from pyrn_worker import _trace_support
+
+worker = _trace_support()
+def helper(): pass
+for module, tracer in (
+    (worker, worker._WorkerTracer(Path.cwd())),
+    (plugin, plugin._PyrnTracer(Path.cwd(), Path("unused.json"))),
+):
+    def capture():
+        return module._ActiveTestCapture(nodeid="test.py::test", file_path="test.py",
+            fixtures=[], markers=[], taint_reasons=set(), start_ns=0)
+
+    calls = tracer._calls
+    walks = []
+    tracer._dependency_owner = lambda callers: walks.append(1)
+    calls._retain(helper.__code__, "env_vars_read", "DEMO")
+    tracer.active = capture()
+    calls._replay(helper)
+    calls._replay(helper)
+    assert len(walks) == 2  # Already in this test, but not globally shared.
+
+    tracer.active = None
+    tracer.collect_cap = module._CollectionCapture()
+    calls._replay(helper)
+    assert "DEMO" in tracer.collect_cap.env_vars_read
+    tracer.collect_cap = None
+    tracer.active = capture()
+    fixture = dict(env=set(), assets=set(), dirs=set(), taint=set())
+    tracer._fixture_capture_stack.append(fixture)
+    for _ in range(100):
+        calls._replay(helper)
+    assert "DEMO" in fixture["env"] and "DEMO" in tracer.active.env_vars_read
+    assert not calls.requires_restart
+    calls.temporary_env = lambda key: key == "DEMO"
+    calls._replay(helper)
+    assert calls.requires_restart
+    tracer.record_import_asset("<external import>", "settings.json")
+    tracer.record_import_dir("<external import>", "templates")
+    tracer.record_import_taint("<external import>", "dynamic:external_file_read")
+    calls._retain(helper.__code__, "read_assets", "settings.json")
+    calls._retain(helper.__code__, "listed_dirs", "templates")
+    calls._retain(helper.__code__, "taint_reasons", "dynamic:external_file_read")
+    calls._replay(helper)
+    assert "settings.json" in fixture["assets"] and "templates" in fixture["dirs"]
+    assert "dynamic:external_file_read" in fixture["taint"]
+    assert len(walks) == 2
+
+    tracer._fixture_capture_stack.clear()
+    calls.reset_pending()
+    if module is worker:
+        tracer.on_invalidate(["other.py"])
+    next_test = capture()
+    tracer._merge_collection_capture(next_test)
+    assert "DEMO" in next_test.env_vars_read and "settings.json" in next_test.read_assets
+    assert "templates" in next_test.listed_dirs
+    assert "dynamic:external_file_read" in next_test.taint_reasons
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[tokio::test]
 async fn cached_dependency_calls_keep_metadata_and_environment_inputs() {
     let tmp = tempfile::tempdir().unwrap();
@@ -527,9 +601,14 @@ def read(): return through(load)
 cached_load = memoize(load)
 def local(): return cached_load("DEMO_LOCAL")
 
+@memoize
+def outer(): return mode()
+
 def test_prime():
     flag()
-    mode()
+    # Repeated hits in the same test still need to teach the outer cache.
+    for _ in range(100): mode()
+    outer()
     read()
     local()
     os.path.basename(settings.value)
@@ -540,7 +619,7 @@ def test_entries(): assert "added.txt" not in entries()
 def test_text(): assert text() == "good"
 def test_flag(): assert not flag()
 def test_local(): assert local() == "good"
-def test_mode(): assert mode() == "good"
+def test_mode(): assert outer() == "good"
 def test_property(): assert os.path.basename(settings.value) == "good"
 def test_stable(): assert stable()
 "#,
