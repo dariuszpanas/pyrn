@@ -588,6 +588,7 @@ pub struct AffinityWorkQueue {
     hermetic: VecDeque<WorkUnit>,
     sqlite_django: VecDeque<WorkUnit>,
     serial_external: VecDeque<WorkUnit>,
+    interleaved_priorities: bool,
     progress_estimates: HashMap<String, usize>,
     reflection_placement: Option<ReflectionPlacement>,
     pub(crate) observed_collection_reflection: BTreeSet<String>,
@@ -1253,6 +1254,7 @@ impl AffinityWorkQueue {
             hermetic: VecDeque::from(hermetic_units),
             sqlite_django: VecDeque::from(sqlite_units),
             serial_external: VecDeque::from(serial_units),
+            interleaved_priorities: false,
             progress_estimates: HashMap::new(),
             reflection_placement: None,
             observed_collection_reflection: BTreeSet::new(),
@@ -1930,7 +1932,14 @@ impl AffinityWorkQueue {
                         true
                     };
 
-                    if let Some(pos) = dq.iter().position(|u| u.priority && is_ok(u)) {
+                    // Priority work is a prefix in every lane unless a recovery
+                    // put ordinary work ahead of it. Searching the full tail for
+                    // every dispatch makes even a queue with no priorities quadratic.
+                    if let Some(pos) = dq
+                        .iter()
+                        .take_while(|u| u.priority || self.interleaved_priorities)
+                        .position(|u| u.priority && is_ok(u))
+                    {
                         return Some(pos);
                     }
                     if !warm_files.is_empty() && dq.len() > 1 {
@@ -2095,11 +2104,13 @@ impl AffinityWorkQueue {
     /// Push a recovery/rerun unit to the front of its affinity queue so stragglers resolve fast.
     pub fn push_front(&mut self, unit: WorkUnit) {
         self.cancel_second_turns();
-        match unit.lane {
-            ResourceLane::Hermetic => self.hermetic.push_front(unit),
-            ResourceLane::SqliteDjango => self.sqlite_django.push_front(unit),
-            ResourceLane::SerialExternal => self.serial_external.push_front(unit),
-        }
+        let queue = match unit.lane {
+            ResourceLane::Hermetic => &mut self.hermetic,
+            ResourceLane::SqliteDjango => &mut self.sqlite_django,
+            ResourceLane::SerialExternal => &mut self.serial_external,
+        };
+        self.interleaved_priorities |= !unit.priority && queue.front().is_some_and(|u| u.priority);
+        queue.push_front(unit);
     }
 
     #[must_use]
@@ -4405,7 +4416,27 @@ mod tests {
             },
         );
         // Slot zero prefers a producer, but only b has a verified compatible scope.
-        assert_eq!(pop(&mut scoped, 0, &warm, &BTreeSet::from([dir])), b);
+        let loaded = BTreeSet::from([dir.clone()]);
+        assert_eq!(pop(&mut scoped, 0, &warm, &loaded), b);
+
+        // A send failure can put a normal unit in front of compatible priority
+        // work. Even a warm recovery must still yield to that priority.
+        let mut recovered = build();
+        for path in [&a, &d] {
+            recovered.file_conftest_scopes.insert(
+                path.clone(),
+                FileConftestScope {
+                    parent_dir: dir.clone(),
+                    non_isolated_conftests: BTreeSet::new(),
+                },
+            );
+        }
+        recovered.hermetic[0].priority = true;
+        let retry = recovered.hermetic.pop_back().unwrap();
+        assert_eq!(retry.paths, std::slice::from_ref(&d));
+        recovered.push_front(retry);
+        assert_eq!(pop(&mut recovered, 0, &sticky, &loaded), a);
+        assert_eq!(pop(&mut recovered, 0, &sticky, &loaded), d);
     }
 
     #[test]
