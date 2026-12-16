@@ -809,6 +809,268 @@ def test_enum(resources):
 }
 
 #[tokio::test]
+async fn retired_application_workers_serve_queued_and_idle_runs_once() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let events = tmp.path().join("events");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os, pytest
+from pathlib import Path
+from importlib.util import find_spec
+
+def record(phase):
+    with (Path(__file__).parent.parent / "events").open("a") as log:
+        print(phase, os.getpid(), file=log)
+
+record("boot")
+clients = []
+if find_spec("starlette") and (find_spec("httpx") or find_spec("httpx2")):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.responses import JSONResponse
+    from starlette.testclient import TestClient
+
+    async def echo(request):
+        return JSONResponse(await request.json())
+
+    clients.append(TestClient(Starlette(routes=[Route("/", echo, methods=["POST"])])))
+    if find_spec("fastapi"):
+        from fastapi import FastAPI
+        from pydantic import BaseModel
+
+        class Body(BaseModel):
+            count: int
+        app = FastAPI()
+        @app.post("/")
+        async def validated(body: Body):
+            return body
+        clients.append(TestClient(app))
+
+for client in clients:
+    client.headers["authorization"] = os.getenv("ORDERS_TEST_TOKEN", "initial")
+
+engine = None
+if find_spec("sqlalchemy"):
+    from sqlalchemy import create_engine
+    engine = create_engine("sqlite://")
+
+@pytest.fixture
+def resources():
+    record("use")
+    return clients, engine
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_app.py",
+        r#"import os
+
+def test_request(resources):
+    clients, engine = resources
+    for client in clients:
+        assert client.headers["authorization"] == os.environ["ORDERS_TEST_TOKEN"]
+        assert client.post("/", json={"count": 3}).json() == {"count": 3}
+        if hasattr(client.app, "openapi"):
+            assert client.post("/", json={"count": "bad"}).status_code == 422
+        client.headers["authorization"] = "previous request"
+    if engine is not None:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("create table per_request (id integer)")
+            conn.exec_driver_sql("insert into per_request values (42)")
+            assert conn.exec_driver_sql("select id from per_request").scalar() == 42
+        engine.dispose()
+    if not clients and engine is None:
+        clients.append("dirty")
+"#,
+    );
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        targets: vec!["test_app.py".to_owned()],
+        cache_dir: Some(cache.clone()),
+        env_overrides: [
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned()),
+            (
+                "ORDERS_TEST_TOKEN".to_owned(),
+                std::process::id().to_string(),
+            ),
+        ]
+        .into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    // Queue identical requests before either can finish. The second one
+    // must claim a fresh pool, without also booting an idle replacement.
+    let (a, b) = tokio::join!(execute_via_daemon(&cfg), execute_via_daemon(&cfg));
+    for _ in 0..200 {
+        if let Ok(DaemonResponse::Status {
+            workers_total: 1, ..
+        }) = daemon_status(&repo, &python, SlotRole::Agent, Some(&cache)).await
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let idle = execute_via_daemon(&cfg).await;
+    cfg.trace = true;
+    let traced = execute_via_daemon(&cfg).await;
+    stop_daemon(&repo, &cache, &python, handle).await;
+
+    let [a, b, idle, traced] = [a, b, idle, traced].map(Result::unwrap);
+    for report in [&a, &b, &idle, &traced] {
+        assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+    }
+    // Both requests start workers: the first changes the boot environment,
+    // the second claims the retired pool. No wall-clock speed threshold.
+    assert!(a.pool_ready_ms > 0 && b.pool_ready_ms > 0);
+    assert_eq!(idle.pool_ready_ms, 0);
+    assert!(!traced.traces.is_empty());
+    let log = fs::read_to_string(events).unwrap();
+    // The first run can change daemon startup flags. Count boots between
+    // actual executions, ignoring initial startup and post-reply refill.
+    let mut pids = BTreeSet::new();
+    let mut boots = 0;
+    for line in log.lines() {
+        let (phase, pid) = line.split_once(' ').unwrap();
+        if phase == "boot" {
+            boots += 1;
+        } else {
+            if !pids.is_empty() {
+                assert_eq!(boots, 1, "{log}");
+            }
+            assert!(pids.insert(pid), "{log}");
+            boots = 0;
+        }
+    }
+    assert_eq!(pids.len(), 4, "{log}");
+}
+
+#[tokio::test]
+async fn queued_one_shot_reports_session_fixture_teardown_before_reply() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"from pathlib import Path
+import pytest, warnings
+
+seen = []
+@pytest.fixture(scope="session")
+def resource():
+    path = Path(__file__).parent.parent / "used"
+    second = path.exists()
+    path.touch()
+    yield seen
+    if second:
+        warnings.warn("second session warning")
+        raise RuntimeError("second session failure")
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_use.py",
+        "def test_use(resource):\n    assert not resource\n    resource.append(1)\n",
+    );
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        targets: vec!["test_use.py".into()],
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let (a, b) = tokio::join!(execute_via_daemon(&cfg), execute_via_daemon(&cfg));
+    stop_daemon(&repo, &cache, &python, handle).await;
+    let mut reports = [a.unwrap(), b.unwrap()];
+    reports.sort_by_key(|r| r.exit_code);
+    let [first, second] = reports;
+    assert_eq!((first.exit_code, first.passed), (0, 1), "{first:?}");
+    assert_eq!((second.exit_code, second.errors), (1, 1), "{second:?}");
+    assert_eq!(second.session_finalization_required, Some(true));
+    assert!(second.results.iter().any(|r| {
+        r.longrepr
+            .as_deref()
+            .is_some_and(|s| s.contains("second session failure"))
+    }));
+    assert!(
+        second
+            .warnings
+            .iter()
+            .any(|w| w.message == "second session warning")
+    );
+}
+
+#[tokio::test]
+async fn rejected_request_cannot_refill_a_retired_nested_conftest_as_root() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(
+        &repo,
+        "nested/conftest.py",
+        r#"import pytest
+
+def pytest_addoption(parser):
+    parser.addoption("--nested-only", default="nested")
+
+state = []
+@pytest.fixture
+def dirty():
+    state.append(1)
+"#,
+    );
+    write_rel(
+        &repo,
+        "nested/test_dirty.py",
+        "def test_dirty(dirty, request): assert request.config.getoption('nested_only') == 'nested'\n",
+    );
+    write_rel(
+        &repo,
+        "test_root.py",
+        "def test_root(request): assert request.config.getoption('nested_only', None) is None\n",
+    );
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        targets: vec!["nested/test_dirty.py".into()],
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let nested = execute_via_daemon(&cfg).await;
+    cfg.targets = vec!["missing.py".into()];
+    let rejected = execute_via_daemon(&cfg).await;
+    // Allow the old idle refill to wake before requesting the root file.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cfg.targets = vec!["test_root.py".into()];
+    let root = execute_via_daemon(&cfg).await;
+    stop_daemon(&repo, &cache, &python, handle).await;
+    assert!(rejected.is_err(), "{rejected:?}");
+    for report in [nested.unwrap(), root.unwrap()] {
+        assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+    }
+}
+
+#[tokio::test]
 async fn warm_daemon_discards_imports_from_patched_env_and_mutated_conftest_instances() {
     let Some(python) = test_python() else {
         return;

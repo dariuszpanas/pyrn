@@ -269,6 +269,8 @@ struct DaemonRuntime {
     /// True once at least one run executed on the current warm pool (so subsequent `--cov` runs
     /// recycle fresh workers to measure module import-time definitions accurately).
     pool_has_executed_runs: bool,
+    /// An empty pool may be claimed by the next plain request before idle refill starts.
+    retired_targets: Option<Vec<String>>,
 }
 
 const INITIAL_BOOT_CONFTEST_HOOKS: &[&str] = &[
@@ -1270,6 +1272,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         active_initial_conftests,
         excluded_report_outputs,
         pool_has_executed_runs: false,
+        retired_targets: None,
     };
     let status_snapshot = Arc::new(StdRwLock::new(DaemonStatusSnapshot::from_runtime(&runtime)));
     let runtime = Arc::new(Mutex::new(runtime));
@@ -1585,6 +1588,16 @@ async fn handle_daemon_connection(
             } = *run_overrides;
 
             let mut rt = runtime.lock().await;
+            if stop_requested.load(Ordering::Acquire) {
+                let _ = write_daemon_resp(
+                    &mut w_half,
+                    &DaemonResponse::Error {
+                        message: "daemon is stopping".to_owned(),
+                    },
+                )
+                .await;
+                return;
+            }
             let effective_markers_contract = markers.clone().or_else(|| rt.cfg.markers.clone());
             let effective_cfg_contract = config_file
                 .as_deref()
@@ -1648,23 +1661,34 @@ async fn handle_daemon_connection(
                         report.daemon_startup_contract = Some(startup_contract);
                     }
                     update_snapshot(&status_snapshot, &rt);
-                    // Flush the response to the client BEFORE running post-run pool reset or
-                    // worker-pool refill so client latency excludes post-run housekeeping while
-                    // still holding the runtime lock before the next request runs.
+                    // Flush before housekeeping. Keep the lock until every worker has
+                    // either reset successfully or left the pool.
                     let _ = write_daemon_resp(&mut w_half, &resp).await;
                     let _ = w_half.shutdown().await;
-                    match post_action {
-                        Some(PostRunPoolAction::Reset(surviving)) => {
+                    drop(resp);
+                    let plain_targets = match post_action {
+                        Some(PostRunPoolAction::Reset {
+                            surviving,
+                            plain_targets,
+                        }) => {
                             match broadcast_invalidate_all(
                                 surviving,
                                 &[],
                                 &rt.spawn_spec,
                                 &rt.worker_listener,
+                                plain_targets.is_some(),
                             )
                             .await
                             {
+                                Ok(refreshed)
+                                    if refreshed.is_empty() && plain_targets.is_some() =>
+                                {
+                                    plain_targets
+                                }
                                 Ok(refreshed) => {
                                     rt.pool = refreshed;
+                                    update_snapshot(&status_snapshot, &rt);
+                                    return;
                                 }
                                 Err(err) => {
                                     eprintln!(
@@ -1673,64 +1697,36 @@ async fn handle_daemon_connection(
                                     rt.pool.clear();
                                     rt.pool_has_executed_runs = false;
                                     rt.active_initial_conftests.clear();
+                                    update_snapshot(&status_snapshot, &rt);
+                                    return;
                                 }
                             }
-                            update_snapshot(&status_snapshot, &rt);
                         }
-                        Some(PostRunPoolAction::RefillAfterFinalization) => {
-                            let cancelled = refill_cancel.notified();
-                            tokio::pin!(cancelled);
-                            cancelled.as_mut().enable();
-                            if !stop_requested.load(Ordering::Acquire) {
-                                let refill_res = tokio::select! {
-                                    biased;
-                                    () = &mut cancelled => None,
-                                    res = spawn_worker_pool(
-                                        &rt.spawn_spec,
-                                        &rt.worker_listener,
-                                        &rt.base_lanes,
-                                    ) => Some(res),
-                                };
-                                match refill_res {
-                                    Some(Ok(fresh_pool)) => {
-                                        if stop_requested.load(Ordering::Acquire) {
-                                            let mut to_close = fresh_pool;
-                                            shutdown_pool_parallel(&mut to_close).await;
-                                            rt.pool.clear();
-                                            rt.pool_has_executed_runs = false;
-                                            rt.active_initial_conftests.clear();
-                                        } else {
-                                            rt.pool = fresh_pool;
-                                            rt.pool_has_executed_runs = false;
-                                        }
-                                    }
-                                    Some(Err(err)) => {
-                                        eprintln!(
-                                            "[pyrn daemon] post-run worker refill failed (will respawn on next run): {err}"
-                                        );
-                                        rt.pool.clear();
-                                        rt.pool_has_executed_runs = false;
-                                        rt.active_initial_conftests.clear();
-                                    }
-                                    None => {
-                                        rt.pool.clear();
-                                        rt.pool_has_executed_runs = false;
-                                        rt.active_initial_conftests.clear();
-                                    }
-                                }
-                                update_snapshot(&status_snapshot, &rt);
-                            } else {
-                                rt.pool.clear();
-                                rt.pool_has_executed_runs = false;
-                                rt.active_initial_conftests.clear();
-                                update_snapshot(&status_snapshot, &rt);
-                            }
+                        Some(PostRunPoolAction::RefillAfterFinalization { plain_targets }) => {
+                            plain_targets
                         }
-                        None => {}
+                        None => return,
+                    };
+                    if let Some(targets) = plain_targets {
+                        // A queued run can claim the empty pool and start ordinary
+                        // fresh workers, avoiding a speculative traced boot. Never
+                        // start project code in parallel with the previous session.
+                        let run = rt.runs_served;
+                        rt.pool_has_executed_runs = false;
+                        rt.retired_targets = Some(targets);
+                        drop(rt);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        rt = runtime.lock().await;
+                        if run != rt.runs_served || rt.retired_targets.take().is_none() {
+                            return;
+                        }
                     }
+                    refill_idle_pool(&mut rt, &stop_requested, &refill_cancel).await;
+                    update_snapshot(&status_snapshot, &rt);
                 }
                 Err(err) => {
                     if rt.pool.is_empty() {
+                        rt.retired_targets = None;
                         rt.pool_has_executed_runs = false;
                         rt.active_initial_conftests.clear();
                     }
@@ -1746,6 +1742,35 @@ async fn handle_daemon_connection(
             }
         }
     }
+}
+
+async fn refill_idle_pool(rt: &mut DaemonRuntime, stop_requested: &AtomicBool, cancel: &Notify) {
+    debug_assert!(rt.pool.is_empty());
+    rt.pool_has_executed_runs = false;
+    let cancelled = cancel.notified();
+    tokio::pin!(cancelled);
+    cancelled.as_mut().enable();
+    if !stop_requested.load(Ordering::Acquire) {
+        tokio::select! {
+            biased;
+            () = &mut cancelled => {}
+            result = spawn_worker_pool(&rt.spawn_spec, &rt.worker_listener, &rt.base_lanes) => {
+                match result {
+                    Ok(mut pool) if stop_requested.load(Ordering::Acquire) => {
+                        shutdown_pool_parallel(&mut pool).await;
+                    }
+                    Ok(pool) => {
+                        rt.pool = pool;
+                        return;
+                    }
+                    Err(err) => eprintln!(
+                        "[pyrn daemon] post-run worker refill failed (will respawn on next run): {err}"
+                    ),
+                }
+            }
+        }
+    }
+    rt.active_initial_conftests.clear();
 }
 
 fn update_snapshot(snap: &StdRwLock<DaemonStatusSnapshot>, rt: &DaemonRuntime) {
@@ -1812,10 +1837,13 @@ fn record_generated_coverage_outputs(
 
 enum PostRunPoolAction {
     /// Broadcast an empty `Invalidate` reset to surviving warm workers after flushing the reply.
-    Reset(Vec<LiveWorker>),
+    Reset {
+        surviving: Vec<LiveWorker>,
+        plain_targets: Option<Vec<String>>,
+    },
     /// Pre-warm replacement workers after `finalize_worker_sessions` drained the pool so the next
     /// steady-state warm run does not pay a synchronous cold respawn penalty.
-    RefillAfterFinalization,
+    RefillAfterFinalization { plain_targets: Option<Vec<String>> },
 }
 
 async fn execute_daemon_run_locked(
@@ -1848,6 +1876,12 @@ async fn execute_daemon_run_locked(
         || resolved_cov_config.is_some()
         || !parsed_cov_reports.is_empty()
         || validated_fail_under.is_some();
+    let plain = !params.trace
+        && !effective_cov_sysmon
+        && !params.collect_only
+        && !params.speculative_cache_hits
+        && params.exclude_nodeids_by_file.is_none()
+        && params.reflect_symbol_lines.is_none();
 
     let t_run = Instant::now();
     let t_disc = Instant::now();
@@ -2200,6 +2234,20 @@ async fn execute_daemon_run_locked(
         || (untracked_selection && rt.pool_has_executed_runs)
         || base_parallel_count < rt.base_lanes.len();
 
+    // A one-shot worker has no need to collect startup evidence for future
+    // requests. Only skip this work after a complete retirement, and only for
+    // the same plain invocation. It can never enter the reusable pool.
+    let disposable = must_recycle
+        && rt
+            .retired_targets
+            .take()
+            .is_some_and(|previous| previous == params.paths)
+        && plain
+        && !env_changed
+        && !flags_changed
+        && !runtime_env_changed
+        && !initial_conftests_changed
+        && new_fp.core_epoch == rt.repo_fp.core_epoch;
     if must_recycle {
         let t_rec = Instant::now();
         shutdown_pool_parallel(&mut rt.pool).await;
@@ -2267,7 +2315,17 @@ async fn execute_daemon_run_locked(
                 needs_sqlite_template.then_some(new_cache.sqlite_template_path);
         }
 
-        rt.pool = spawn_worker_pool(&rt.spawn_spec, &rt.worker_listener, &rt.base_lanes).await?;
+        let once;
+        let spec = if disposable {
+            once = WorkerSpawnSpec {
+                capture_boot_trace: false,
+                ..rt.spawn_spec.clone()
+            };
+            &once
+        } else {
+            &rt.spawn_spec
+        };
+        rt.pool = spawn_worker_pool(spec, &rt.worker_listener, &rt.base_lanes).await?;
         rt.repo_fp = new_fp;
         rt.active_env_canon = effective_env_canon;
         rt.active_env_normalized = effective_env_normalized;
@@ -2288,6 +2346,7 @@ async fn execute_daemon_run_locked(
                 &changed_tests,
                 &rt.spawn_spec,
                 &rt.worker_listener,
+                false,
             )
             .await?;
             changed_tests.clear();
@@ -2509,7 +2568,12 @@ async fn execute_daemon_run_locked(
     }
 
     // An untracked import can also be used by the next, unrelated request.
-    let finalized_sessions = finalized_sessions || untracked_selection;
+    // One-shot workers never enter the pool. Their fixture teardown, errors
+    // and warnings belong to this request, just as in a cold run.
+    if disposable {
+        report.session_finalization_required = Some(true);
+    }
+    let finalized_sessions = finalized_sessions || untracked_selection || disposable;
     // Custom completion validation must run before the client sees success. Such
     // sessions cannot stay warm; once the reply flushes, the daemon pre-warms a
     // fresh replacement pool using the active `spawn_spec` and `base_lanes`.
@@ -2588,7 +2652,10 @@ async fn execute_daemon_run_locked(
                         rt.active_initial_conftests.clear();
                         None
                     } else {
-                        Some(PostRunPoolAction::Reset(surviving))
+                        Some(PostRunPoolAction::Reset {
+                            surviving,
+                            plain_targets: None,
+                        })
                     },
                 ));
             }
@@ -2670,9 +2737,14 @@ async fn execute_daemon_run_locked(
     rt.runs_served += 1;
 
     let post_action = if finalized_sessions {
-        Some(PostRunPoolAction::RefillAfterFinalization)
+        Some(PostRunPoolAction::RefillAfterFinalization {
+            plain_targets: disposable.then_some(run_cfg.targets),
+        })
     } else {
-        Some(PostRunPoolAction::Reset(surviving))
+        Some(PostRunPoolAction::Reset {
+            surviving,
+            plain_targets: plain.then_some(run_cfg.targets),
+        })
     };
     Ok((
         DaemonResponse::RunResult {
@@ -2699,6 +2771,7 @@ async fn broadcast_invalidate_all(
     changed_paths: &[String],
     spawn_spec: &WorkerSpawnSpec,
     listener: &Arc<Mutex<TcpListener>>,
+    defer_full_refill: bool,
 ) -> Result<Vec<LiveWorker>> {
     // Unlink persistent `.pyc` / `*-pytest-*.pyc` entries for edited test files BEFORE warm
     // workers evict `sys.modules` and re-collect, preventing same-second same-size bytecode hits.
@@ -2721,8 +2794,6 @@ async fn broadcast_invalidate_all(
     let mut handles = Vec::with_capacity(pool.len());
     for mut w in pool {
         let changed = changed_paths.to_vec();
-        let spec = spawn_spec.clone();
-        let lst = Arc::clone(listener);
         handles.push(tokio::spawn(async move {
             for p in &changed {
                 w.warm_files.remove(p);
@@ -2753,27 +2824,67 @@ async fn broadcast_invalidate_all(
                 let lane = w.lane;
                 let next_gen = w.generation.saturating_add(1);
                 w.hard_kill().await;
-                let (respawn_spec, respawn_lst) = match TcpListener::bind("127.0.0.1:0").await {
-                    Ok(l) => match l.local_addr() {
-                        Ok(addr) => {
-                            let mut s = spec.clone();
-                            s.port = addr.port();
-                            (s, Arc::new(Mutex::new(l)))
-                        }
-                        Err(_) => (spec, lst),
-                    },
-                    Err(_) => (spec, lst),
-                };
-                spawn_worker_with_generation(&respawn_spec, &respawn_lst, slot, lane, 0, next_gen)
-                    .await
+                Err((slot, lane, next_gen))
             }
         }));
     }
     let mut refreshed = Vec::with_capacity(handles.len());
+    let mut retired = Vec::new();
+    // Await every sibling before returning an error. Dropping a JoinHandle
+    // detaches the task and can leave an old boot racing the next request.
+    let mut failure = None;
     for h in handles {
-        let w = h.await.context("invalidate task panicked")??;
-        refreshed.push(w);
+        match h.await.context("invalidate task panicked") {
+            Ok(Ok(w)) => refreshed.push(w),
+            Ok(Err(slot)) => retired.push(slot),
+            Err(err) => {
+                failure.get_or_insert(err);
+            }
+        }
     }
+    if let Some(err) = failure.take() {
+        shutdown_pool_parallel(&mut refreshed).await;
+        return Err(err);
+    }
+    if defer_full_refill && refreshed.is_empty() {
+        return Ok(refreshed);
+    }
+    let mut respawns = Vec::with_capacity(retired.len());
+    for (slot, lane, next_gen) in retired {
+        let spec = spawn_spec.clone();
+        let lst = Arc::clone(listener);
+        respawns.push(tokio::spawn(async move {
+            let (respawn_spec, respawn_lst) = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(l) => match l.local_addr() {
+                    Ok(addr) => {
+                        let mut s = spec.clone();
+                        s.port = addr.port();
+                        (s, Arc::new(Mutex::new(l)))
+                    }
+                    Err(_) => (spec, lst),
+                },
+                Err(_) => (spec, lst),
+            };
+            spawn_worker_with_generation(&respawn_spec, &respawn_lst, slot, lane, 0, next_gen).await
+        }));
+    }
+    for h in respawns {
+        match h
+            .await
+            .context("replacement task panicked")
+            .and_then(|result| result)
+        {
+            Ok(w) => refreshed.push(w),
+            Err(err) => {
+                failure.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = failure {
+        shutdown_pool_parallel(&mut refreshed).await;
+        return Err(err);
+    }
+    refreshed.sort_by_key(|w| w.slot_index);
     Ok(refreshed)
 }
 

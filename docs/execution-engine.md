@@ -119,6 +119,17 @@ test clients and SQLAlchemy engines. For example, an idle SQLite engine can
 stay warm. A change to client headers or a pool holding a live SQLite connection
 causes the worker to restart before the next request.
 
+Actual HTTP requests can change a client's cookies or application middleware.
+Disposing a SQLAlchemy engine can replace its connection pool. In either case
+the daemon discards a worker whose state no longer matches. If every worker
+retires after a plain run, the daemon gives a queued request 50 ms to claim
+the empty pool before it starts an idle refill. A repeat of the same targets
+can start fresh workers without recording imports for future reuse. Those
+workers finish session teardown before returning the result, including
+teardown errors and warnings. No test or HTTP call is replayed
+to prepare a replacement. A later idle run can use the refilled pool.
+Trace, result cache and coverage runs retain their usual startup checks.
+
 Inspection stops at an unsupported object or when a conftest exceeds its
 budget of 4,096 visits, 16 levels or 64 KiB of mutable buffers. In those cases
 PyRN starts a fresh worker for the next request. These checks do not inspect
