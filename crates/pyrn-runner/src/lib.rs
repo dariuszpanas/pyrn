@@ -435,9 +435,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
     // `daemon_runtime_env_fp`) before discovery and every CAS lookup. Older daemons cannot
     // attest to this contract, so they remain executable without CAS.
     let mut daemon_default_contract = None;
-    let (daemon_marker_contract, daemon_startup_contract, daemon_status_rt_fp) = if use_daemon
-        && (opts.cache || opts.tia)
-    {
+    let (daemon_marker_contract, daemon_startup_contract, daemon_status_rt_fp) = if use_daemon {
         match daemon_status(
             &project_root,
             &run_cfg.python_exe,
@@ -546,7 +544,6 @@ pub async fn execute_unified_run_with_empty_exit_code(
         0
     };
     let cand_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
-    let mut resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
     let resource_budget = detect_worker_budget(Some(&project_root), run_cfg.workers, None);
 
     let mut combined_overrides = run_cfg.env_overrides.clone();
@@ -590,17 +587,25 @@ pub async fn execute_unified_run_with_empty_exit_code(
         .as_ref()
         .map_or(project_root.as_path(), EphemeralConfigDir::path);
 
-    let stepwise = (opts.tia || opts.cache) && {
-        let (config_args, env_args) = discovery::configured_pytest_args(
-            discovery_cfg_root,
-            run_cfg.config_file.as_deref(),
-            &run_cfg.extra_pytest_args,
-            env_addopts,
-        );
-        [&config_args, &env_args, &run_cfg.extra_pytest_args]
+    // Merge positional addopts once, before selection. Reapplying them to
+    // worker dispatch would put cached and unaffected files back in the queue.
+    let (config_args, env_args) = discovery::configured_pytest_args(
+        discovery_cfg_root,
+        run_cfg.config_file.as_deref(),
+        &run_cfg.extra_pytest_args,
+        env_addopts,
+    );
+    run_cfg.targets = discovery::configured_run_targets(
+        &project_root,
+        &[&config_args, &env_args, &run_cfg.extra_pytest_args],
+        env_fp::env_get(&combined_overrides, env_fp::INVOCATION_DIR_KEY),
+        run_cfg.targets,
+    )?;
+    let mut resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
+    let stepwise = (opts.tia || opts.cache)
+        && [&config_args, &env_args, &run_cfg.extra_pytest_args]
             .into_iter()
-            .any(|args| discovery::wants_stepwise(args))
-    };
+            .any(|args| discovery::wants_stepwise(args));
 
     if (!opts.tia && !opts.cache) || stepwise {
         let emit_ndjson = run_cfg.ndjson;

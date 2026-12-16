@@ -157,6 +157,115 @@ fn nested_run_resolves_addopts_ignores_from_the_callers_directory() {
 }
 
 #[test]
+fn positional_addopts_replace_defaults_and_combine_with_explicit_targets() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let tests = root.join("tests");
+    fs::create_dir_all(&tests).unwrap();
+    fs::create_dir(root.join("extra")).unwrap();
+    fs::write(tests.join("test_ok.py"), "def test_ok(): pass\n").unwrap();
+    fs::write(
+        root.join("extra/test_bad.py"),
+        "def test_bad(): assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cases.py"),
+        "def test_selected(): assert False\ndef test_other(): assert False\n",
+    )
+    .unwrap();
+    let run = |cwd: &Path, args: &[&str], env: &str, passed: u64, failed: u64| {
+        let out = Command::new(pyrn_bin())
+            .current_dir(cwd)
+            .env("PYTEST_ADDOPTS", env)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .args([
+                "run",
+                "--json",
+                "-w",
+                "1",
+                "--python",
+                &python,
+                "--cache-dir",
+            ])
+            .arg(tmp.path().join("cache"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(i32::from(failed > 0)), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["receipt"]["tests_passed"], passed, "{report}");
+        assert_eq!(report["receipt"]["tests_failed"], failed, "{report}");
+    };
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = --ignore extra extra\n",
+    )
+    .unwrap();
+    run(&root, &[], "", 0, 1);
+    run(
+        &root,
+        &["--cache", "tests"],
+        "cases.py::test_selected",
+        1,
+        2,
+    );
+    run(&root, &["-o", "addopts=-k test_ok"], "", 1, 0);
+    run(
+        &root,
+        &["-o", "addopts=", "--", "--strict-markers", "extra"],
+        "",
+        0,
+        1,
+    );
+    run(&tests, &["-o", "addopts="], "../extra", 0, 1);
+    run(
+        &tests,
+        &["-o", "addopts=../cases.py::test_selected", "."],
+        "",
+        1,
+        1,
+    );
+
+    // A valid plugin value can itself name a passing directory, hiding a
+    // failing default suite if it is guessed to be a positional target.
+    fs::write(
+        root.join("conftest.py"),
+        "def pytest_addoption(parser): parser.addoption('--my-dir')\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = extra\naddopts = --my-dir tests\n",
+    )
+    .unwrap();
+    let out = Command::new(pyrn_bin())
+        .current_dir(&root)
+        .env_remove("PYTEST_ADDOPTS")
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args(["--plain", "run", "--python", &python, "--cache-dir"])
+        .arg(tmp.path().join("cache"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--my-dir=VALUE"),
+        "{out:?}"
+    );
+    run(&root, &["-o", "addopts=--my-dir=tests"], "", 0, 1);
+    run(
+        &root,
+        &["-o", "addopts=", "--", "--my-dir", "sample"],
+        "",
+        0,
+        1,
+    );
+}
+
+#[test]
 fn activated_python_precedes_local_environments_and_explicit_python_wins() {
     let Some(python) = find_test_python() else {
         return;

@@ -138,6 +138,13 @@ Use `pyrn doctor` to check the selected environment. An unsupported runtime
 exits before collection with status 2 for a run or 1 for doctor. With
 `--json`, look for `ok: false` and the upgrade message in `error`.
 
+Test paths and node IDs in pytest's `addopts`, `PYTEST_ADDOPTS` and the
+arguments after `--` combine with explicit targets. Relative paths use the directory
+where you invoked PyRN. For example, `addopts = integration` selects that
+directory even when `testpaths` points to `unit`. If a plugin argument
+could be either an option value or a test path, PyRN reports the ambiguity.
+Write a value as `--option=value` or place a target before the plugin flag.
+
 PyRN reads coverage and JUnit options from pytest configuration and
 `PYTEST_ADDOPTS`. Explicit report paths and thresholds take precedence.
 For example, a configured `--cov-fail-under=95` still applies when you pass

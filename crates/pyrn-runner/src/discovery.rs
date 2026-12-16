@@ -1327,16 +1327,11 @@ fn extract_toml_str_list(val: Option<&toml::Value>) -> Option<Vec<String>> {
 
 fn extract_toml_addopts_tokens(val: Option<&toml::Value>) -> Vec<String> {
     match val {
+        // Array entries are already individual argv elements. Splitting again
+        // turns spaces in option values (e.g. --ignore) into extra targets.
         Some(toml::Value::Array(arr)) => arr
             .iter()
-            .filter_map(|v| v.as_str())
-            .flat_map(|elem| {
-                if elem.is_empty() {
-                    vec![String::new()]
-                } else {
-                    split_shell_tokens(elem)
-                }
-            })
+            .filter_map(|v| v.as_str().map(str::to_owned))
             .collect(),
         Some(toml::Value::String(s)) => split_shell_tokens(s),
         _ => Vec::new(),
@@ -2839,6 +2834,19 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
     tokens: &[String],
     strip_config_file: bool,
 ) -> Vec<String> {
+    partition_addopts(tokens, strip_config_file).worker
+}
+
+struct AddoptsPartition<'a> {
+    worker: Vec<String>,
+    targets: Vec<String>,
+    ambiguous: Vec<(&'a str, &'a str)>,
+}
+
+/// Use the same option arities as worker sanitization. In particular the
+/// argument to `--cov src`, a marker expression or a report filename must
+/// never narrow collection, even if it names an existing directory.
+fn partition_addopts(tokens: &[String], strip_config_file: bool) -> AddoptsPartition<'_> {
     const CONFLICTING_BOOL: &[&str] = &[
         "-f",
         "--looponfail",
@@ -2931,14 +2939,91 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
         "--log-file-level",
         "--log-file-format",
         "--log-file-date-format",
+        "--log-file-mode",
+        "--log-auto-indent",
+        "--log-disable",
+        "--show-capture",
+        "--verbosity",
+        "--report-chars",
+        "--max-warnings",
+        "--pdbcls",
+        "--pastebin",
+        "--ds",
+        "--dc",
+        "--timeout",
+        "--timeout-method",
+        "--asyncio-mode",
+        "--reruns",
+        "--reruns-delay",
+    ];
+    // A following word can only be a target when the preceding option is
+    // known to take no argument. Unknown plugin options need an explicit
+    // separator between flag and value to avoid silently narrowing discovery.
+    const SWITCHES: &[&str] = &[
+        "--markers",
+        "--exitfirst",
+        "--strict-config",
+        "--strict-markers",
+        "--strict",
+        "--fixtures",
+        "--funcargs",
+        "--fixtures-per-test",
+        "--pdb",
+        "--trace",
+        "--runxfail",
+        "--sw",
+        "--stepwise",
+        "--sw-skip",
+        "--stepwise-skip",
+        "--sw-reset",
+        "--stepwise-reset",
+        "--verbose",
+        "--no-header",
+        "--no-summary",
+        "--no-fold-skipped",
+        "--force-short-summary",
+        "--quiet",
+        "--disable-warnings",
+        "--disable-pytest-warnings",
+        "--showlocals",
+        "--no-showlocals",
+        "--xfail-tb",
+        "--fulltrace",
+        "--full-trace",
+        "--collectonly",
+        "--collect-only",
+        "--co",
+        "--pyargs",
+        "--noconftest",
+        "--keepduplicates",
+        "--keep-duplicates",
+        "--collect-in-virtualenv",
+        "--continue-on-collection-errors",
+        "--doctest-modules",
+        "--doctest-ignore-import-errors",
+        "--doctest-continue-on-failure",
+        "--version",
+        "--help",
+        "--disable-plugin-autoload",
+        "--traceconfig",
+        "--trace-config",
+        "--setuponly",
+        "--setup-only",
+        "--setupshow",
+        "--setup-show",
+        "--setupplan",
+        "--setup-plan",
     ];
 
     let mut kept = Vec::with_capacity(tokens.len());
+    let mut targets = Vec::new();
+    let mut ambiguous = Vec::new();
     let mut i = 0usize;
     let n = tokens.len();
     while i < n {
         let tok = tokens[i].as_str();
         if tok == "--" {
+            targets.extend_from_slice(&tokens[i + 1..]);
             kept.extend(tokens[i..].iter().cloned());
             break;
         }
@@ -3001,7 +3086,16 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
             i += if consume_next { 2 } else { 1 };
             continue;
         }
-        if !has_eq && KEPT_WITH_VALUE.contains(&tok) {
+        let short_tail = tok
+            .strip_prefix('-')
+            .filter(|s| !s.starts_with('-'))
+            .map(|s| s.trim_start_matches(['v', 'q', 'x', 's', 'l', 'h', 'V']));
+        let next_is_word = tokens.get(i + 1).is_some_and(|s| !s.starts_with('-'));
+        if !has_eq
+            && (KEPT_WITH_VALUE.contains(&tok)
+                || matches!(short_tail, Some("c" | "k" | "m" | "o" | "p" | "r" | "W"))
+                || tok == "--debug" && next_is_word)
+        {
             kept.push(tok.to_owned());
             if i + 1 < n {
                 kept.push(tokens[i + 1].clone());
@@ -3012,10 +3106,74 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
             continue;
         }
 
+        if !tok.starts_with('-') {
+            targets.push(tok.to_owned());
+        } else if !has_eq
+            && next_is_word
+            && !SWITCHES.contains(&tok)
+            && !short_tail
+                .is_some_and(|s| s.is_empty() || s.starts_with(['c', 'k', 'm', 'o', 'p', 'r', 'W']))
+        {
+            // A plugin may accept more than one argument. Keep the complete
+            // group as passthrough data until another option starts.
+            kept.push(tok.to_owned());
+            i += 1;
+            while let Some(word) = tokens.get(i).filter(|s| !s.starts_with('-')) {
+                ambiguous.push((tok, word.as_str()));
+                kept.push(word.clone());
+                i += 1;
+            }
+            continue;
+        }
         kept.push(tok.to_owned());
         i += 1;
     }
-    kept
+    AddoptsPartition {
+        worker: kept,
+        targets,
+        ambiguous,
+    }
+}
+
+pub(crate) fn configured_run_targets(
+    project_root: &Path,
+    sources: &[&[String]],
+    invocation_dir: Option<&str>,
+    explicit: Vec<String>,
+) -> Result<Vec<String>> {
+    let mut targets = Vec::new();
+    let cwd = project_root.join(invocation_dir.unwrap_or_default());
+    for args in sources {
+        let parsed = partition_addopts(args, false);
+        for (flag, value) in parsed.ambiguous {
+            // Unknown plugins often accept ordinary words (--case sample).
+            // Never let such an argument silently select a passing subset.
+            let path = value.split_once("::").map_or(value, |(path, _)| path);
+            if !path.is_empty() && cwd.join(path).exists() {
+                bail!(
+                    "ambiguous pytest argument after '{flag}': use '{flag}=VALUE' for an option value, or put the test target before the flag"
+                );
+            }
+        }
+        for target in parsed.targets {
+            let path = target.split_once("::").map_or(target.as_str(), |(p, _)| p);
+            if let Some(dir) = invocation_dir
+                && !path.trim().is_empty()
+                && Path::new(path).is_relative()
+            {
+                targets.push(format!("{dir}/{target}"));
+            } else {
+                targets.push(target);
+            }
+        }
+    }
+    targets.extend(explicit);
+    if targets.is_empty()
+        && let Some(dir) = invocation_dir
+    {
+        targets.push(dir.to_owned());
+    }
+    Ok(targets)
 }
 
 pub(crate) fn wants_stepwise(args: &[String]) -> bool {
@@ -28120,6 +28278,45 @@ mod tests {
         assert_ne!(
             fp_v1.core_epoch, fp_v2.core_epoch,
             "scan_repo_fingerprint must include src/demo/target/models.py"
+        );
+    }
+
+    #[test]
+    fn configured_run_targets_distinguish_pytest_values_switches_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args = split_shell_tokens(
+            "-qk test_name -ra -m 'not slow' -vn 2 --strict-markers --cov src --cov-report term --cov-fail-under 80 --ignore skip --junitxml reports/x.xml extra",
+        );
+        assert_eq!(
+            configured_run_targets(root, &[&args], None, vec![]).unwrap(),
+            ["extra"]
+        );
+        let bare = split_shell_tokens("--cov");
+        let env = split_shell_tokens("-qvx --strict-config 'other tests' -- cases.py::test_x");
+        let plugin = split_shell_tokens("--case sample -v more_tests");
+        assert_eq!(
+            configured_run_targets(
+                root,
+                &[&bare, &env, &plugin],
+                Some("pkg"),
+                vec!["pkg/more".into()]
+            )
+            .unwrap(),
+            [
+                "pkg/other tests",
+                "pkg/cases.py::test_x",
+                "pkg/more_tests",
+                "pkg/more"
+            ]
+        );
+        let config: toml::Table =
+            toml::from_str("addopts = ['--ignore', 'my docs/src', '--strict-markers', 'my tests']")
+                .unwrap();
+        let args = extract_toml_addopts_tokens(config.get("addopts"));
+        assert_eq!(
+            configured_run_targets(root, &[&args], None, vec![]).unwrap(),
+            ["my tests"]
         );
     }
 

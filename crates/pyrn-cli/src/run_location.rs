@@ -67,16 +67,14 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
         .to_str()
         .context("non-UTF-8 test directory")?
         .replace('\\', "/");
-    if args.targets.is_empty() {
-        args.targets.push(prefix.clone());
-    } else {
-        for target in &mut args.targets {
-            let path = target
-                .split_once("::")
-                .map_or(target.as_str(), |(path, _)| path);
-            if !path.trim().is_empty() && Path::new(path).is_relative() {
-                *target = format!("{prefix}/{target}");
-            }
+    // Leave the implicit cwd fallback to the runner. Positional addopts can
+    // supply the entire selection even when the CLI has no explicit targets.
+    for target in &mut args.targets {
+        let path = target
+            .split_once("::")
+            .map_or(target.as_str(), |(path, _)| path);
+        if !path.trim().is_empty() && Path::new(path).is_relative() {
+            *target = format!("{prefix}/{target}");
         }
     }
     for ignore in args.ignore.iter_mut().chain(&mut args.ignore_glob) {
