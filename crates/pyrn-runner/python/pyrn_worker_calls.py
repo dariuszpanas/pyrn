@@ -13,19 +13,6 @@ from types import BuiltinFunctionType, FunctionType, MethodDescriptorType, Metho
 # Capture once. The tracer skips monitoring if frame access is unavailable.
 _getframe = getattr(sys, "_getframe", None)
 
-# A native scalar dump cannot invoke an object reducer or buffer callback.
-# Capture the builtin once so replacing _pickle.dumps cannot opt another
-# callable out of the metadata guard.
-try:
-    import _pickle
-except ImportError:
-    _PICKLE_DUMPS = None
-else:
-    _PICKLE_DUMPS = vars(_pickle).get("dumps") if type(_pickle) is ModuleType else None
-    if (type(_PICKLE_DUMPS) is not BuiltinFunctionType
-            or _PICKLE_DUMPS.__self__ is not _pickle or _PICKLE_DUMPS.__name__ != "dumps"):
-        _PICKLE_DUMPS = None
-
 # os.stat and related metadata probes have no Python audit event. Match the
 # real functions by identity, including C implementations of os.path on Windows.
 # Keep strong references so replacing an attribute cannot recycle a watched id.
@@ -500,7 +487,6 @@ class _DependencyCalls:
             ordinary = type(module) is str and module.partition(".")[0] in sys.stdlib_module_names
             if function in _NATIVE_CALLABLES or (
                 function is not __build_class__ and function is not len
-                and not (function is _PICKLE_DUMPS and _scalar(first_arg))
                 and id(code) in self.dependencies and (
                     # An unpacked keyword mapping can forward a hidden key
                     # callback. Check the actual consumer without inspecting

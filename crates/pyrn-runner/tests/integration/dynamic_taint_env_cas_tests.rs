@@ -3802,7 +3802,7 @@ fn external_import_run(tmp: &Path) -> Option<(UnifiedRunOptions, BTreeMap<String
 }
 
 #[tokio::test]
-async fn scalar_pickle_imports_preserve_reuse_without_hiding_metadata_callbacks() {
+async fn native_pickle_options_cannot_hide_metadata_callbacks() {
     let tmp = tempfile::tempdir().unwrap();
     let Some((mut opts, env)) = external_import_run(tmp.path()) else {
         return;
@@ -3815,10 +3815,21 @@ async fn scalar_pickle_imports_preserve_reuse_without_hiding_metadata_callbacks(
         r#"import _pickle
 import os
 import pickle
-import stat
+from functools import partial
 
-# Importing both modules does not mean a scalar dump called os.stat.
-TOKEN = pickle.dumps(42, 2)
+def token():
+    return pickle.dumps(42, 2)
+
+def by_native_option(option):
+    probe = os.stat
+    try:
+        pickle.dumps(42, 2, fix_imports=option)
+    except FileNotFoundError:
+        return False
+    except TypeError:
+        # stat returned a stat_result rather than bool.
+        return True
+    raise AssertionError(probe)
 
 def resolve():
     return os.stat
@@ -3876,7 +3887,13 @@ def by_option():
         &repo.join("tests/test_codec.py"),
         r#"import codec_helper as codec
 
-def test_token(): assert codec.TOKEN
+def test_token(): assert codec.token()
+def test_native():
+        import os
+        from functools import partial
+        class NativeOption:
+            __bool__ = staticmethod(partial(os.stat, "flag"))
+        assert not codec.by_native_option(NativeOption())
 def test_unrelated(): assert True
 def test_replacement(): assert not codec.replaced()
 def test_reducer(): assert not codec.by_value()
@@ -3887,7 +3904,7 @@ def test_option(): assert not codec.by_option()
     let cold = execute_unified_run_with_env(&opts, Some(&env))
         .await
         .unwrap();
-    assert_eq!(cold.report.passed, 6, "{:?}", cold.report.results);
+    assert_eq!(cold.report.passed, 7, "{:?}", cold.report.results);
     assert_eq!(cold.cache_seeded, 2, "{:?}", cold.report.traces);
     for changed in [false, true] {
         if changed {
@@ -3897,7 +3914,7 @@ def test_option(): assert not codec.by_option()
             .await
             .unwrap();
         assert_eq!(run.report.tests_cached, 2, "{:?}", run.report.results);
-        assert_eq!(run.report.results.len(), 6);
+        assert_eq!(run.report.results.len(), 7);
         for row in &run.report.results {
             let expected = match row.nodeid.rsplit("::").next().unwrap() {
                 "test_token" | "test_unrelated" => TestOutcome::Cached,
