@@ -1,18 +1,11 @@
-//! Windows cache witnesses require a change time and file identity obtained
-//! from the open file. CreationTime is unchanged by an in-place rewrite.
-//! Limit this fast path to local NTFS and fall back to content on any error.
+//! A Windows fingerprint needs change time and file identity from the open
+//! file. Never substitute CreationTime or trust a cached directory entry.
 
-use std::ffi::OsStr;
+use std::fs::File;
 use std::path::Path;
 
-use fence_windows::{DirectoryEntry, DirectoryHandle, NodeHandle, NodeKind, RootHandle};
-use rayon::prelude::*;
-
-// Opening and enumerating a parent solely for a tiny file costs more than
-// reading it. Amortize the handles across a directory or a large payload.
-pub(crate) const LARGE_FILE: u64 = 1024 * 1024;
-pub(crate) const BATCH_FILE: u64 = 64 * 1024;
-pub(crate) const BATCH: usize = 32;
+// A handle check for a tiny metadata file costs more than reading it.
+pub(crate) const MIN_SIZE: u64 = 2 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
@@ -27,115 +20,46 @@ fn unix_ns(ticks: i64) -> Option<i128> {
     (ticks > 0).then(|| (i128::from(ticks) - 116_444_736_000_000_000) * 100)
 }
 
-fn open_local(parent: &Path) -> Option<DirectoryHandle> {
-    let volume = winsafe::GetVolumePathName(parent.to_str()?).ok()?;
-    if winsafe::GetDriveType(Some(&volume)) != winsafe::co::DRIVE::FIXED {
-        return None;
-    }
-    let mut fs_name = String::new();
-    let mut serial = 0;
-    winsafe::GetVolumeInformation(
-        Some(&volume),
-        None,
-        Some(&mut serial),
-        None,
-        None,
-        Some(&mut fs_name),
-    )
-    .ok()?;
-    if fs_name != "NTFS" {
-        return None;
-    }
-    let dir = RootHandle::open(parent).ok()?.into_directory();
-    // Reject paths that crossed onto a different volume during lookup.
-    (dir.metadata().identity.volume_serial as u32 == serial).then_some(dir)
+pub(crate) struct PinnedFile<'a> {
+    path: &'a Path,
+    file: File,
+    raw: pyrn_win32::FileStamp,
 }
 
-/// Only use the directory listing to locate files. A directory entry's own
-/// cached times can be stale, particularly when another hard link was written.
-pub(crate) fn visit<T: Send>(
-    parent: &Path,
-    wanted: impl Fn(&OsStr) -> bool,
-    record: impl Fn(&OsStr, Stamp, &NodeHandle) -> Option<T> + Sync,
-) -> Vec<T> {
-    let Some(dir) = open_local(parent) else {
-        return Vec::new();
-    };
-    let Ok(entries) = dir.entries() else {
-        return Vec::new();
-    };
-    let matching: Vec<_> = entries.iter().filter(|e| wanted(&e.name)).collect();
-    let check = |entry: &&DirectoryEntry| {
-        let node = dir.open_child(entry).ok()?;
-        let info = node.metadata();
-        if info.kind != NodeKind::RegularFile || info.identity.file_id == [0; 16] {
+impl<'a> PinnedFile<'a> {
+    pub(crate) fn open(path: &'a Path, volume: u32) -> Option<Self> {
+        let (file, raw) = pyrn_win32::open_stamped(path, volume)?;
+        Some(Self { path, file, raw })
+    }
+
+    pub(crate) fn for_plugin(path: &'a Path, size: u64) -> Option<Self> {
+        if size < MIN_SIZE {
             return None;
         }
-        let modified = unix_ns(info.last_write_time)?;
-        let changed = unix_ns(info.change_time)?;
-        let mut hash = blake3::Hasher::new();
-        hash.update(&info.identity.volume_serial.to_le_bytes());
-        hash.update(&info.identity.file_id);
-        let identity = u64::from_le_bytes(hash.finalize().as_bytes()[..8].try_into().unwrap());
-        record(
-            &entry.name,
-            Stamp {
-                size: info.size,
-                modified,
-                changed,
-                identity,
-            },
-            &node,
-        )
-    };
-    if matching.len() >= BATCH
-        && let Some(pool) = crate::env_fp::hash_pool()
-    {
-        pool.install(|| matching.par_iter().filter_map(check).collect())
-    } else {
-        matching.iter().filter_map(check).collect()
+        let volume = pyrn_win32::fixed_ntfs_volume(path.parent()?)?;
+        let pinned = Self::open(path, volume)?;
+        (pinned.raw.size == size).then_some(pinned)
     }
-}
 
-/// Read the same file that provided the identity. A second path lookup
-/// could open a different file during an environment update.
-pub(crate) fn read_stable<T>(
-    node: &NodeHandle,
-    read: impl FnOnce(std::fs::File) -> Option<T>,
-) -> Option<T> {
-    let value = read(node.try_clone_file().ok()?)?;
-    if node.refresh_metadata().ok()? != node.metadata() {
-        return None;
+    pub(crate) fn stamp(&self) -> Option<Stamp> {
+        let mut h = blake3::Hasher::new();
+        h.update(&self.raw.volume.to_le_bytes());
+        h.update(&self.raw.id);
+        Some(Stamp {
+            size: self.raw.size,
+            modified: unix_ns(self.raw.modified)?,
+            changed: unix_ns(self.raw.changed)?,
+            identity: u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap()),
+        })
     }
-    node.verify_path_identity().ok()?;
-    Some(value)
-}
 
-pub(crate) fn with_large_file<T: Send>(
-    path: &Path,
-    size: u64,
-    inspect: impl Fn(Stamp, &NodeHandle) -> Option<T> + Sync,
-) -> Option<T> {
-    if size < LARGE_FILE {
-        return None;
+    /// Hash from the handle we checked, then verify the path still designates
+    /// that same file. A replacement during a read must never seed the table.
+    pub(crate) fn read_stable<T>(self, read: impl FnOnce(File) -> Option<T>) -> Option<T> {
+        let value = read(self.file)?;
+        let (_, after) = pyrn_win32::open_stamped(self.path, self.raw.volume as u32)?;
+        (after == self.raw).then_some(value)
     }
-    let name = path.file_name()?;
-    visit(
-        path.parent()?,
-        |n| n == name,
-        |_, stamp, node| {
-            if stamp.size == size {
-                inspect(stamp, node)
-            } else {
-                None
-            }
-        },
-    )
-    .pop()
-}
-
-pub(crate) fn large_file(path: &Path, size: u64) -> Option<Stamp> {
-    with_large_file(path, size, |stamp, _| Some(stamp))
 }
 
 #[cfg(test)]
@@ -143,49 +67,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_ntfs_batch_verifies_each_selected_handle() {
+    fn local_ntfs_handles_reject_concurrent_writers_and_replacements() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let volume = winsafe::GetVolumePathName(dir.to_str().unwrap()).unwrap();
-        let mut fs_name = String::new();
-        winsafe::GetVolumeInformation(Some(&volume), None, None, None, None, Some(&mut fs_name))
-            .unwrap();
-        if fs_name != "NTFS" || winsafe::GetDriveType(Some(&volume)) != winsafe::co::DRIVE::FIXED {
+        let Some(volume) = pyrn_win32::fixed_ntfs_volume(dir) else {
             return;
+        };
+        let path = dir.join("module.py");
+        std::fs::write(&path, b"x").unwrap();
+        let writer = File::options().write(true).open(&path).unwrap();
+        assert!(PinnedFile::open(&path, volume).is_none());
+        drop(writer);
+        assert!(PinnedFile::open(&path, volume ^ 1).is_none());
+        let pinned = PinnedFile::open(&path, volume).unwrap();
+        let stamp = pinned.stamp().unwrap();
+        assert_eq!(stamp.size, 1);
+        assert!(stamp.modified > 0 && stamp.changed > 0);
+        let result = pinned.read_stable(|_| {
+            std::fs::rename(&path, dir.join("moved.py")).unwrap();
+            std::fs::write(&path, b"y").unwrap();
+            Some(())
+        });
+        assert!(result.is_none());
+        assert_ne!(
+            PinnedFile::open(&path, volume)
+                .unwrap()
+                .stamp()
+                .unwrap()
+                .identity,
+            stamp.identity
+        );
+    }
+
+    #[test]
+    fn local_ntfs_reparse_points_do_not_supply_stamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let Some(volume) = pyrn_win32::fixed_ntfs_volume(dir) else {
+            return;
+        };
+        let path = dir.join("real.py");
+        std::fs::write(&path, b"x").unwrap();
+        let link = dir.join("alias.py");
+        if std::os::windows::fs::symlink_file(&path, &link).is_ok() {
+            assert!(PinnedFile::open(&link, volume).is_none());
         }
-        for i in 0..=BATCH {
-            std::fs::write(dir.join(format!("{i}.py")), b"x").unwrap();
+        let target = dir.join("package");
+        std::fs::create_dir(&target).unwrap();
+        let alias = dir.join("alias");
+        if std::os::windows::fs::symlink_dir(&target, &alias).is_ok() {
+            assert!(pyrn_win32::fixed_ntfs_volume(&alias).is_none());
         }
-        let ids = visit(
-            dir,
-            |name| name != "0.py",
-            |_, stamp, _| {
-                assert_eq!(stamp.size, 1);
-                assert!(stamp.modified > 0 && stamp.changed > 0);
-                Some(stamp.identity)
-            },
-        );
-        assert_eq!(
-            ids.into_iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
-            BATCH
-        );
-        let path = dir.join("0.py");
-        let result = visit(
-            dir,
-            |n| n == "0.py",
-            |_, _, node| {
-                read_stable(node, |_| {
-                    std::fs::rename(&path, dir.join("moved.py")).unwrap();
-                    std::fs::write(&path, b"y").unwrap();
-                    Some(())
-                })
-            },
-        );
-        assert!(
-            result.is_empty(),
-            "must not publish a digest across a file replacement"
-        );
     }
 }

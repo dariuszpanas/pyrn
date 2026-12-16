@@ -1,7 +1,7 @@
 //! Async Tokio worker pool supervisor with:
 //! - Loopback TCP NDJSON worker control (zero stdout corruption)
 //! - Container-aware physical-core resource budgeting (`ResourceBudget`)
-//! - Per-test hard watchdog timeouts + process-tree termination (Windows & Unix, zero unsafe)
+//! - Per-test hard watchdog timeouts + process-tree termination (Windows & Unix)
 //! - Crash/segfault isolation with automatic worker respawn & exact remaining-item requeue
 //!   (including crash/timeout recovery during `--reruns` flake verification!)
 //! - Optional embedded PEP 669 + PEP 578 + `os.environ` dynamic tracing (`--trace`)
@@ -653,16 +653,18 @@ impl LiveWorker {
                     "worker {} session shutdown failed: {err}",
                     self.worker_id
                 ));
-                kill_process_tree(self.pid, &mut self.child).await;
+                self.hard_kill().await;
             }
             Err(()) => {
                 errors.push(format!(
                     "worker {} session shutdown timed out before completion",
                     self.worker_id
                 ));
-                kill_process_tree(self.pid, &mut self.child).await;
+                self.hard_kill().await;
             }
         }
+        #[cfg(windows)]
+        drop(self.sandbox.worker_job.take());
         if async_sandbox_cleanup && let Some(dir) = self.sandbox.take_deferred_cleanup_dir() {
             tokio::task::spawn_blocking(move || {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -676,6 +678,14 @@ impl LiveWorker {
     }
 
     pub async fn hard_kill(&mut self) {
+        // Closing the job kills surviving grandchildren even if the worker
+        // has already exited and its PID no longer identifies this tree.
+        #[cfg(windows)]
+        if let Some(job) = self.sandbox.worker_job.take() {
+            drop(job);
+            let _ = self.child.wait().await;
+            return;
+        }
         kill_process_tree(self.pid, &mut self.child).await;
     }
 
@@ -712,6 +722,10 @@ impl LiveWorker {
 
 impl Drop for LiveWorker {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.sandbox.worker_job.take().is_some() {
+            return;
+        }
         kill_process_tree_best_effort(self.pid, &mut self.child);
     }
 }
@@ -981,6 +995,8 @@ pub async fn spawn_worker_with_generation(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn Python worker via {}", spec.python_exe))?;
+    #[cfg(windows)]
+    let sandbox = sandbox.attach_worker(&child);
     let pid = child.id().unwrap_or(0);
 
     let stderr_capture = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
@@ -1279,6 +1295,8 @@ fn spawn_single_worker_slot(
     let child = cmd
         .spawn()
         .with_context(|| format!("spawn Python worker {worker_id}"))?;
+    #[cfg(windows)]
+    let sandbox = sandbox.attach_worker(&child);
     let pid = child.id().unwrap_or(0);
     // Wrap immediately in `LaunchedProcess` so any early return or unwind kills the whole
     // worker process tree (`kill_process_tree_best_effort`) rather than only the direct child.
@@ -1616,12 +1634,14 @@ async fn accept_matching_worker(
     }
 }
 
-/// Kill worker and its entire child process tree (safe, zero `unsafe`).
+/// Process-tree cleanup for Unix workers and Windows launchers without a job.
 pub async fn kill_process_tree(pid: u32, child: &mut Child) {
     #[cfg(windows)]
     {
-        // A Windows process ID may be reused once the child has been reaped.
-        if pid != 0 && child.id().is_some() {
+        // Never use a worker-reported PID. Only the child handle reserves
+        // the launcher PID until the supervisor reaps it.
+        let _ = pid;
+        if let Some(pid) = child.id().filter(|&pid| pid != 0) {
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .stdin(Stdio::null())
@@ -2004,6 +2024,7 @@ async fn execute_cold_run_inner(
         )
     };
     let check_lifetimes = initial_budget.selected_workers > 1
+        && files.len() > 1
         && grouping.needs_check(&files)
         && !files
             .iter()
@@ -6174,6 +6195,60 @@ mod tests {
                 .status()
                 .is_ok_and(|s| s.success())
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worker_job_stops_grandchild_after_launcher_exit() {
+        let Ok(python) = std::env::var("PYRN_TEST_PYTHON") else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let sandbox = WorkerSandbox::create(tmp.path(), 0, "w0", None).unwrap();
+        let mut launcher = Command::new(python)
+            .args([
+                "-c",
+                concat!(
+                    "import subprocess, sys\n",
+                    "assert sys.stdin.buffer.read(1) == b'R'\n",
+                    "subprocess.Popen([sys.executable, '-c', ",
+                    "\"import time; print('A', flush=True); time.sleep(30)\"])\n"
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let sandbox = sandbox.attach_worker(&launcher);
+        assert!(sandbox.worker_job.is_some());
+        let mut output = launcher.stdout.take().unwrap();
+        launcher
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"R")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert!(launcher.wait().await.unwrap().success());
+            let mut line = String::new();
+            BufReader::new(&mut output)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            assert_eq!(line.trim(), "A");
+        })
+        .await
+        .expect("launcher exit and grandchild readiness");
+        // A PID-based walk can no longer find grandchildren of a reaped launcher.
+        drop(sandbox);
+        let mut byte = [0];
+        let n = tokio::time::timeout(Duration::from_secs(5), output.read(&mut byte))
+            .await
+            .expect("grandchild still owns stdout after job close")
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[tokio::test]

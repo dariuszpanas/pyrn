@@ -8,7 +8,7 @@
 //!   unwritable/read-only cache directories) silently trigger a fresh recomputation without
 //!   returning an error.
 //! - **No mtime-only trust**: verify size, write time, change time and file identity
-//!   outside a 2-second recency guard. On Windows, only large local NTFS files
+//!   outside a 2-second recency guard. On Windows, only local NTFS files
 //!   with handle-based metadata qualify. All other cases fall back to BLAKE3.
 //! - **Symlink & shadowing resistance**: every positive probe records its canonical path; every
 //!   negative file probe is verified still absent (`NotFound`/`NotADirectory` or non-file) and
@@ -351,7 +351,8 @@ fn stat_tuple(meta: &fs::Metadata) -> Option<(u64, i128, i128, u64)> {
 
 fn proof_stamp(path: &Path, meta: &fs::Metadata) -> Option<(u64, i128, i128, u64)> {
     #[cfg(windows)]
-    if let Some(st) = crate::windows_stat::large_file(path, meta.len())
+    if let Some(file) = crate::windows_stat::PinnedFile::for_plugin(path, meta.len())
+        && let Some(st) = file.stamp()
         && st.modified == system_time_to_ns(meta.modified().ok()?)
     {
         return Some((st.size, st.modified, st.changed, st.identity));
@@ -372,14 +373,14 @@ pub(crate) fn read_file_with_proof(
     let pre = fs::metadata(path).ok().filter(fs::Metadata::is_file);
     #[cfg(windows)]
     let pinned = pre.as_ref().and_then(|meta| {
-        crate::windows_stat::with_large_file(path, meta.len(), |st, node| {
-            let bytes = crate::windows_stat::read_stable(node, |mut file| {
-                let mut contents = Vec::new();
-                file.read_to_end(&mut contents).ok()?;
-                Some(contents)
-            })?;
-            Some(((st.size, st.modified, st.changed, st.identity), bytes))
-        })
+        let file = crate::windows_stat::PinnedFile::for_plugin(path, meta.len())?;
+        let st = file.stamp()?;
+        let bytes = file.read_stable(|mut file| {
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).ok()?;
+            Some(contents)
+        })?;
+        Some(((st.size, st.modified, st.changed, st.identity), bytes))
     });
     #[cfg(not(windows))]
     let pinned = None;
@@ -444,6 +445,8 @@ fn verify_file_proof(proof: &FileProof, now_ns: i128) -> bool {
         && is_timestamp_cacheable(mtime_ns, now_ns)
         && is_timestamp_cacheable(ctime_ns, now_ns)
     {
+        #[cfg(all(test, windows))]
+        WINDOWS_PROOF_HITS.set(WINDOWS_PROOF_HITS.get() + 1);
         return true;
     }
 
@@ -455,25 +458,46 @@ fn verify_file_proof(proof: &FileProof, now_ns: i128) -> bool {
 }
 
 #[cfg(all(test, windows))]
+thread_local! {
+    static WINDOWS_PROOF_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, windows))]
 #[test]
 fn windows_plugin_proofs_reject_same_size_edits_with_restored_mtime() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("plugin.py");
     let now = system_time_to_ns(std::time::SystemTime::now()) + 10_000_000_000;
-    for size in [64, crate::windows_stat::LARGE_FILE as usize] {
+    let ntfs = pyrn_win32::fixed_ntfs_volume(tmp.path()).is_some();
+    for size in [64, 2048, 8192, 65536, 1048576] {
         fs::write(&path, vec![b'a'; size]).unwrap();
+        // NTFS can retain stale directory-entry times on the original name
+        // after an edit through a second hard link.
+        let alias = tmp.path().join("alias.py");
+        let edit_path = if ntfs && size == 8192 {
+            fs::hard_link(&path, &alias).unwrap();
+            &alias
+        } else {
+            &path
+        };
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
         let (_, proof) = read_file_with_proof(&path, now).unwrap();
         let proof = proof.unwrap();
-        assert_eq!(
-            proof.racily_clean,
-            crate::windows_stat::large_file(&path, size as u64).is_none()
-        );
+        let eligible = ntfs && size >= 2048;
+        assert_eq!(proof.racily_clean, !eligible);
+        WINDOWS_PROOF_HITS.set(0);
         assert!(verify_file_proof(&proof, now));
-        fs::write(&path, vec![b'b'; size]).unwrap();
+        eprintln!(
+            "warm plugin stat hits ({size} bytes): {}",
+            WINDOWS_PROOF_HITS.get()
+        );
+        assert_eq!(WINDOWS_PROOF_HITS.get(), usize::from(eligible));
+        assert!(verify_file_proof(&proof, system_time_to_ns(mtime)));
+        assert_eq!(WINDOWS_PROOF_HITS.get(), usize::from(eligible));
+        fs::write(edit_path, vec![b'b'; size]).unwrap();
         fs::OpenOptions::new()
             .write(true)
-            .open(&path)
+            .open(edit_path)
             .unwrap()
             .set_modified(mtime)
             .unwrap();

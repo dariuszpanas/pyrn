@@ -1,0 +1,28 @@
+[package]
+name = "pyrn-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Windows NTFS file identities and worker job lifetimes for PyRN"
+
+# Only the Win32 boundary needs FFI. Other crates inherit unsafe_code = "forbid".
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1.50", features = ["process"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }

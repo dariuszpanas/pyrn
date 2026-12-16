@@ -1,12 +1,16 @@
 # Security model
 
 `pyrn` is designed with narrow local IPC boundaries, strict cache isolation, fail-closed test
-selection defaults, and memory-safe Rust across the entire workspace.
+selection defaults, and a small Windows API boundary.
 
-## Pure safe Rust (`#![forbid(unsafe_code)]`)
+## Rust and Windows API boundaries
 
-Every crate in the workspace (`pyrn-core`, `pyrn-runner`, and `pyrn-cli`) enforces
-`unsafe_code = "forbid"` at the workspace lint level and via crate-root `#![forbid(unsafe_code)]`.
+`pyrn-core`, `pyrn-runner` and `pyrn-cli` forbid unsafe Rust. The Windows-only
+`pyrn-win32` crate isolates calls to `windows-sys` for NTFS file identity,
+change times and worker Job Objects. It requires a safety comment for each
+unsafe block. If file metadata cannot be verified, PyRN reads the contents.
+Windows assigns workers to jobs after spawning them. If the host rejects
+assignment, worker cleanup uses the existing process-tree fallback.
 
 - The default `pyrn-core` library build (`default-features = false`) has zero C/SQLite FFI, zero
   subprocess spawning, and zero filesystem walking.

@@ -2986,58 +2986,52 @@ type FileDigest = (u64, [u8; 32]);
 fn windows_file_stats<T: Send>(
     items: &[PendingContentHash],
     now_ns: i128,
-    verify: impl Fn(usize, FileStat, &fence_windows::NodeHandle) -> Option<T> + Sync,
+    verify: impl Fn(usize, FileStat, crate::windows_stat::PinnedFile<'_>) -> Option<T> + Sync,
 ) -> HashMap<usize, T> {
     use crate::windows_stat;
     use rayon::prelude::*;
-    use std::ffi::OsStr;
 
-    let mut dirs: HashMap<&Path, HashMap<&OsStr, usize>> = HashMap::new();
+    // Share volume checks across siblings. Open only the requested files,
+    // including small packages with just one Python module.
+    let mut dirs: HashMap<&Path, Vec<usize>> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
         if let Some(st) = item.stat
-            && st.size >= windows_stat::BATCH_FILE
+            && st.size >= windows_stat::MIN_SIZE
             && is_timestamp_cacheable(st.mtime_ns, now_ns)
-            && (items.len() >= windows_stat::BATCH || st.size >= windows_stat::LARGE_FILE)
-            && let (Some(dir), Some(name)) = (item.path.parent(), item.path.file_name())
+            && let Some(dir) = item.path.parent()
         {
-            dirs.entry(dir).or_default().insert(name, idx);
+            dirs.entry(dir).or_default().push(idx);
         }
     }
-    if dirs.is_empty() {
-        return HashMap::new();
-    }
-    let visit = |(parent, names): (&Path, HashMap<&OsStr, usize>)| {
-        let small = names.len() < windows_stat::BATCH;
-        let wanted = |idx: usize| {
-            !small
-                || items[idx]
-                    .stat
-                    .is_some_and(|st| st.size >= windows_stat::LARGE_FILE)
-        };
-        if !names.values().copied().any(wanted) {
+    let visit = |(parent, indices): (&Path, Vec<usize>)| {
+        let Some(volume) = pyrn_win32::fixed_ntfs_volume(parent) else {
             return Vec::new();
+        };
+        let check = |idx: usize| {
+            let st = items[idx].stat?;
+            let file = windows_stat::PinnedFile::open(&items[idx].path, volume)?;
+            let stamp = file.stamp()?;
+            if st.size != stamp.size || st.mtime_ns != stamp.modified {
+                return None;
+            }
+            let stat = FileStat {
+                size: stamp.size,
+                mtime_ns: stamp.modified,
+                ctime_ns: stamp.changed,
+                extra_id: stamp.identity,
+            };
+            if !is_stat_cacheable(&stat, now_ns) {
+                return None;
+            }
+            Some((idx, verify(idx, stat, file)?))
+        };
+        if indices.len() >= 32
+            && let Some(pool) = hash_pool()
+        {
+            pool.install(|| indices.into_par_iter().filter_map(check).collect())
+        } else {
+            indices.into_iter().filter_map(check).collect()
         }
-        windows_stat::visit(
-            parent,
-            |name| names.get(name).copied().is_some_and(wanted),
-            |name, stamp, node| {
-                let idx = names[name];
-                let st = items[idx].stat?;
-                if st.size != stamp.size || st.mtime_ns != stamp.modified {
-                    return None;
-                }
-                let stat = FileStat {
-                    size: stamp.size,
-                    mtime_ns: stamp.modified,
-                    ctime_ns: stamp.changed,
-                    extra_id: stamp.identity,
-                };
-                if !is_stat_cacheable(&stat, now_ns) {
-                    return None;
-                }
-                Some((idx, verify(idx, stat, node)?))
-            },
-        )
     };
     if dirs.len() >= 4
         && let Some(pool) = hash_pool()
@@ -3096,7 +3090,7 @@ fn hash_files_parallel_cached(
         if let Some(digest) = lookup(idx, st) {
             return Some((st, digest, true));
         }
-        let digest = crate::windows_stat::read_stable(node, |file| {
+        let digest = node.read_stable(|file| {
             hash_open_file(file, items[idx].normalize_text, normalizer, &mut [0; 65536])
         })?;
         Some((st, digest, false))
@@ -3138,7 +3132,9 @@ fn hash_files_parallel_cached(
 
     let out: Vec<FileDigest> = results.into_iter().collect::<Option<Vec<_>>>()?;
 
-    // Small Windows files are never in the table. Do not rebuild it just for them.
+    #[cfg(all(test, windows))]
+    tests::WINDOWS_STAT_HITS.set(hits);
+    // Unverified Windows files are never in the table.
     #[cfg(windows)]
     let capacity = stamps.len();
     #[cfg(not(windows))]
@@ -5455,52 +5451,82 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
+    thread_local! {
+        pub(super) static WINDOWS_STAT_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_stat_cache_reuses_aged_ntfs_files_and_rejects_restored_mtimes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let path = root.join("library.dll");
-        let old = vec![b'a'; crate::windows_stat::LARGE_FILE as usize];
-        fs::write(&path, &old).unwrap();
-        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let modules = [
+            ("tiny.py", 64),
+            ("small.py", 2048),
+            ("medium.py", 8192),
+            ("large.py", 65536),
+            ("library.dll", 1048576),
+        ];
+        for (name, size) in modules {
+            fs::write(root.join(name), vec![b'a'; size]).unwrap();
+        }
         let items = || {
-            vec![PendingContentHash {
-                rel: "library.dll".into(),
-                path: path.clone(),
-                normalize_text: false,
-                stat: file_stat_from_metadata(&fs::metadata(&path).unwrap()),
-            }]
+            modules
+                .iter()
+                .map(|&(name, _)| {
+                    let path = root.join(name);
+                    PendingContentHash {
+                        rel: name.into(),
+                        stat: file_stat_from_metadata(&fs::metadata(&path).unwrap()),
+                        path,
+                        normalize_text: name.ends_with(".py"),
+                    }
+                })
+                .collect::<Vec<_>>()
         };
         let cache = root.join("cache");
         let mut ctx = StatCacheContext::new(Some(&cache));
         let normalizer = PortableNormalizer::new(&[], &[], &[]);
-        assert!(
-            windows_file_stats(&items(), system_time_to_ns(mtime), |_, st, _| Some(st)).is_empty()
-        );
+        assert!(windows_file_stats(&items(), ctx.now_ns, |_, st, _| Some(st)).is_empty());
         // Advance the clock past the recency guard without sleeping in CI.
         ctx.now_ns += 10_000_000_000;
-        let stats = windows_file_stats(&items(), ctx.now_ns, |_, st, _| Some(st));
-        let hash =
-            || hash_files_parallel_cached(&items(), &normalizer, &ctx, "test", root).unwrap();
+        let hash = || {
+            WINDOWS_STAT_HITS.set(0);
+            hash_files_parallel_cached(&items(), &normalizer, &ctx, "test", root).unwrap()
+        };
         let before = hash();
+        assert_eq!(WINDOWS_STAT_HITS.get(), 0);
         let table = load_stat_cache(&ctx.cache_file_for("test", root).unwrap());
-        if crate::windows_stat::large_file(&path, old.len() as u64).is_some() {
-            assert_eq!(stats.len(), 1);
-            assert_eq!(table["library.dll"].digest, before[0].1);
-            assert_eq!(table["library.dll"].ctime_ns, stats[&0].ctime_ns);
-            assert_eq!(hash(), before);
-        } else {
-            assert!(table.is_empty());
-            assert!(stats.is_empty());
+        let ntfs = pyrn_win32::fixed_ntfs_volume(root).is_some();
+        let expected = if ntfs { modules.len() - 1 } else { 0 };
+        assert_eq!(table.len(), expected);
+        if ntfs {
+            assert!(!table.contains_key("tiny.py"));
+            for (index, &(name, _)) in modules.iter().enumerate().skip(1) {
+                assert_eq!(table[name].digest, before[index].1);
+            }
         }
-        fs::write(&path, vec![b'b'; old.len()]).unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
-        assert_ne!(hash(), before);
+        assert_eq!(hash(), before);
+        assert_eq!(WINDOWS_STAT_HITS.get(), expected);
+        eprintln!(
+            "warm environment stat hits: {expected}/{} modules",
+            modules.len()
+        );
+        for (name, size) in modules {
+            let path = root.join(name);
+            let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::write(&path, vec![b'b'; size]).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        for (after, original) in hash().iter().zip(before) {
+            assert_ne!(*after, original);
+        }
+        assert_eq!(WINDOWS_STAT_HITS.get(), 0);
     }
 
     #[test]

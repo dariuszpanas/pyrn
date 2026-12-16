@@ -2,11 +2,13 @@
 resolver = "3"
 members = [
     "crates/pyrn-core",
+    "crates/pyrn-win32",
     "crates/pyrn-runner",
     "crates/pyrn-cli",
 ]
 default-members = [
     "crates/pyrn-core",
+    "crates/pyrn-win32",
     "crates/pyrn-runner",
     "crates/pyrn-cli",
 ]
@@ -39,6 +41,7 @@ tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "sync", "ti
 toml = "1.2"
 walkdir = "2.5"
 pyrn-core = { version = "0.7.0", path = "crates/pyrn-core" }
+pyrn-win32 = { version = "0.7.0", path = "crates/pyrn-win32" }
 pyrn-runner = { version = "0.7.0", path = "crates/pyrn-runner" }
 
 [workspace.lints.rust]

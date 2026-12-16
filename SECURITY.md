@@ -14,8 +14,9 @@ For full architectural details on `pyrn`'s isolation, authentication, and trust 
 
 ## Security Properties
 
-- **Memory safety**: Every Rust crate in the workspace enforces `#![forbid(unsafe_code)]` via
-  workspace lints (`[workspace.lints.rust] unsafe_code = "forbid"`). The Python wheel launcher
+- **Memory safety**: The core, runner and CLI forbid unsafe Rust. The Windows-only
+  `pyrn-win32` crate isolates native file metadata and Job Object calls behind
+  safe interfaces. See [the security model](docs/security.md). The Python wheel launcher
   bundles the standalone binary directly without PyO3 or custom C extensions.
 - **Authenticated loopback IPC & private POSIX runtime state**: Worker pools and warm daemons bind
   exclusively to `127.0.0.1:0` and authenticate every worker handshake and daemon RPC request with a

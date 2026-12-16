@@ -2361,6 +2361,8 @@ pub struct WorkerSandbox {
     pub worker_id: String,
     pub cov_data_file: Option<PathBuf>,
     pub pycache_prefix: Option<PathBuf>,
+    #[cfg(windows)]
+    pub(crate) worker_job: Option<std::os::windows::io::OwnedHandle>,
     cleanup_on_drop: bool,
 }
 
@@ -2464,8 +2466,18 @@ impl WorkerSandbox {
             port_end,
             cov_data_file,
             pycache_prefix,
+            #[cfg(windows)]
+            worker_job: None,
             cleanup_on_drop: true,
         })
+    }
+
+    /// Keep the job alive through startup, handoff and teardown. Hosts that
+    /// forbid nested jobs still have the supervisor's process-tree fallback.
+    #[cfg(windows)]
+    pub(crate) fn attach_worker(mut self, child: &tokio::process::Child) -> Self {
+        self.worker_job = pyrn_win32::worker_job(child).ok();
+        self
     }
 
     /// Disarm synchronous `Drop` removal and return `tmp_dir` so the caller can delete the
@@ -2567,6 +2579,8 @@ impl WorkerSandbox {
 
 impl Drop for WorkerSandbox {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.worker_job.take());
         if self.cleanup_on_drop {
             let _ = fs::remove_dir_all(&self.tmp_dir);
         }
