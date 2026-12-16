@@ -50,6 +50,10 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Stop tracing solely for cache storage after an unverified audit callback
+  prevents reuse. Keep explicit traces and impact analysis active (#544).
+- Track constructor inputs at the invocation that read them and share one
+  stack walk across cached inputs replayed by a single callback (#545).
 - Combine configured and command-line coverage targets, enforce the effective
   coverage threshold and collect one JUnit report across workers (#533).
 - Recheck inputs shared through Python caches, callbacks and generators.

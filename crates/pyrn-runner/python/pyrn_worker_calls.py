@@ -59,6 +59,7 @@ _LRU_TYPE = type(lru_cache(len))
 _HIDDEN_CALLBACK = object()
 _KEY_CONSUMERS = frozenset(("sorted", "sort", "min", "max"))
 _SUSPENDS = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR
+_CPYTHON = sys.implementation.name == "cpython"
 
 
 _SIMPLE_BUILTINS = {
@@ -193,6 +194,20 @@ def _call_target(target):
     if type(target) is MethodType:
         target = target.__func__
     return target.__code__ if type(target) is FunctionType else target
+
+
+def _factory_site(frame):
+    return (id(frame.f_code), frame.f_lasti if _CPYTHON else None)
+
+
+def _opaque_dispatch(frame):
+    # An unpacked key or a builtin constructor can invoke a cached Python
+    # callback without an observable Python call. Only inspect deferred
+    # callers on an actual read, never per iteration of a scalar loop.
+    names = frame.f_code.co_names
+    builtins = frame.f_builtins
+    return (not _KEY_CONSUMERS.isdisjoint(names) or type(builtins) is not dict
+            or any(type(dict.get(builtins, name)) is type for name in names))
 
 
 def _project_needs_calls(code, frame):
@@ -358,7 +373,7 @@ class _DependencyCalls:
         self.factories.clear()
         self.overflow = False
 
-    def remember(self, field, value):
+    def remember(self, field, value, replay=None):
         self.last_return = None
         # A hot constructor can replay the same input thousands of times.
         # Once the import capture already supplies it to every consumer,
@@ -372,6 +387,21 @@ class _DependencyCalls:
                     and self.temporary_env(value)):
                 self.requires_restart = True
             return False
+        # Inputs delivered by one synchronous wrapper dispatch all have
+        # the same caller. Never carry this stack across a second call,
+        # a generator resume, a test boundary or another thread.
+        if replay is None:
+            context = self._input_context()
+        else:
+            if not replay:
+                replay.append(self._input_context())
+            context = replay[0]
+        if context is None:
+            return False
+        owner, callers, bodies = context
+        return self._remember_input(owner, callers, bodies, field, value)
+
+    def _input_context(self):
         callers = []
         bodies = []
         owner = self.tracer._dependency_owner(callers)
@@ -393,16 +423,11 @@ class _DependencyCalls:
                 if (frame.f_code.co_flags & _SUSPENDS or parent is not None and (
                         id(parent.f_code) in self.armed or id(parent.f_code) in self.deferred)):
                     bodies.append(frame.f_code)
-                # An unpacked mapping can hide a cache wrapper even in a
-                # deferred project loop. Share only on an actual read via
-                # this unresolved caller. Ordinary scalar min/max loops
-                # need no extra monitoring.
-                opaque = (frame is not reader and key in self.deferred
-                          and not _KEY_CONSUMERS.isdisjoint(frame.f_code.co_names))
-                if helper is not None or opaque or (
-                    frame is not reader and self.pending
-                    and (frame.f_code.co_qualname, id(frame)) in self.pending
-                ):
+                if helper is not None or (frame is not reader and (
+                    (key in self.deferred and _opaque_dispatch(frame))
+                    or (self.factories and _factory_site(frame) in self.factories)
+                    or (self.pending and (frame.f_code.co_qualname, id(frame)) in self.pending)
+                )):
                     callers.append((frame, helper))
                     if helper is not None and key not in self.dependencies:
                         break
@@ -410,9 +435,12 @@ class _DependencyCalls:
                     helper = frame
                 frame = frame.f_back
             if not callers and not bodies:
-                return False
+                return None
         elif owner is None:
-            return False
+            return None
+        return owner, callers, bodies
+
+    def _remember_input(self, owner, callers, bodies, field, value):
         if field != "env_vars_read" or (
             self.temporary_env is not None and self.temporary_env(value)
         ):
@@ -459,14 +487,17 @@ class _DependencyCalls:
                 helper.f_code, field, value
             ):
                 return True
-            name = frame.f_code.co_qualname
-            if name in self.factories:
-                ref = self.factories[name]
-                target = ref() if ref is not None else None
-                if target is None or not self._retain(target, field, value):
-                    return True
+            if self.factories:
+                # CPython suspends the caller at the monitored CALL while
+                # native dispatch runs a constructor or a magic method. A
+                # later read at another call in this body belongs elsewhere.
+                ref = self.factories.get(_factory_site(frame), False)
+                if ref is not False:
+                    target = ref() if ref is not None else None
+                    if target is None or not self._retain(target, field, value):
+                        return True
             if self.pending:
-                ref = self.pending.get((name, id(frame)), False)
+                ref = self.pending.get((frame.f_code.co_qualname, id(frame)), False)
                 if ref is not False:
                     if ref is _HIDDEN_CALLBACK:
                         # The first miss itself may have gone through a
@@ -596,17 +627,25 @@ class _DependencyCalls:
             frame = frame.f_back
         return False
 
-    def _apply(self, field, value):
+    def _apply_inputs(self, inputs):
+        # Retention may grow during replay. Snapshot the values, and keep
+        # per-input validation, fixture capture and import attribution.
+        if inputs:
+            replay = [] if len(inputs) > 1 else None
+            for field, value in tuple(inputs):
+                self._apply(field, value, replay)
+
+    def _apply(self, field, value, replay=None):
         tracer = self.tracer
         if tracer.active is not None:
             if field == "env_vars_read":
-                tracer._add_cap_env(tracer.active, value)
+                tracer._add_cap_env(tracer.active, value, replay)
             elif field == "listed_dirs":
-                tracer._add_cap_dir(tracer.active, value)
+                tracer._add_cap_dir(tracer.active, value, replay)
             elif field == "read_assets":
-                tracer._add_cap_asset(tracer.active, value)
+                tracer._add_cap_asset(tracer.active, value, replay)
             else:
-                tracer._add_cap_taint(tracer.active, value)
+                tracer._add_cap_taint(tracer.active, value, replay)
         elif tracer.collect_cap is not None:
             getattr(tracer.collect_cap, field).add(value)
             # A value initialized during collection can escape via sys.modules.
@@ -679,21 +718,21 @@ class _DependencyCalls:
 
         if factory and not self.overflow:
             # Constructors and native method descriptors can be called in
-            # tight loops. Keep one candidate per body instead of obtaining
-            # the frame on each iteration. If identity is ambiguous, share
-            # any inputs observed through this body for the current worker.
-            name = code.co_qualname
-            if name in self.factories:
-                ref = self.factories[name]
+            # tight loops. Keep one candidate per site without fetching a
+            # frame on each iteration. Retain body-wide attribution on other
+            # interpreters and share inputs if a site has multiple targets.
+            site = (id(code), offset if _CPYTHON else None)
+            if site in self.factories:
+                ref = self.factories[site]
                 if ref is not None and ref() is not function:
-                    self.factories[name] = None
+                    self.factories[site] = None
             elif len(self.factories) >= _LIMIT:
                 self.overflow = True
             else:
                 try:
-                    self.factories[name] = weakref.ref(function)
+                    self.factories[site] = weakref.ref(function)
                 except TypeError:
-                    self.factories[name] = None
+                    self.factories[site] = None
         if (ordinary or factory) and not hidden:
             # Do not fetch a frame for ordinary calls unless this body
             # previously invoked an opaque wrapper in the same capture.
@@ -719,8 +758,7 @@ class _DependencyCalls:
                 # Native keyword callbacks and methodcaller can hit an LRU
                 # wrapper with neither CALL nor a Python frame. Only these
                 # dispatches need the union of possible wrapper inputs.
-                for field, value in self.wrapper_inputs | self.hidden_inputs:
-                    self._apply(field, value)
+                self._apply_inputs(self.wrapper_inputs | self.hidden_inputs)
             if not ordinary or kind is FunctionType:
                 self._replay(function)
             if callable(first_arg):
@@ -729,9 +767,7 @@ class _DependencyCalls:
     def _replay(self, target):
         target = _call_target(target)
         if type(target) is _LRU_TYPE:
-            for field, value in tuple(self.hidden_inputs):
-                self._apply(field, value)
+            self._apply_inputs(self.hidden_inputs)
         entry = self.retained.get(id(target))
         if entry is not None and entry[0]() is target:
-            for field, value in tuple(entry[1]):
-                self._apply(field, value)
+            self._apply_inputs(entry[1])

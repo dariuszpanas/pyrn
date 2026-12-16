@@ -2025,35 +2025,35 @@ class _WorkerTracer:
             via_dependency=True, helper_callers=callers,
         )
 
-    def _add_cap_asset(self, cap: _ActiveTestCapture, rel: str) -> None:
+    def _add_cap_asset(self, cap: _ActiveTestCapture, rel: str, replay=None) -> None:
         cap.read_assets.add(rel)
-        if self._calls.remember("read_assets", rel):
+        if self._calls.remember("read_assets", rel, replay):
             self.record_import_asset(_EXTERNAL_IMPORT, rel)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["assets"].add(rel)
 
-    def _add_cap_dir(self, cap: _ActiveTestCapture, rel: str) -> None:
+    def _add_cap_dir(self, cap: _ActiveTestCapture, rel: str, replay=None) -> None:
         cap.listed_dirs.add(rel)
-        if self._calls.remember("listed_dirs", rel):
+        if self._calls.remember("listed_dirs", rel, replay):
             self.record_import_dir(_EXTERNAL_IMPORT, rel)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["dirs"].add(rel)
 
-    def _add_cap_env(self, cap: _ActiveTestCapture, key: str) -> None:
+    def _add_cap_env(self, cap: _ActiveTestCapture, key: str, replay=None) -> None:
         cap.env_vars_read.add(key)
-        if self._calls.remember("env_vars_read", key):
+        if self._calls.remember("env_vars_read", key, replay):
             self.record_import_env(_EXTERNAL_IMPORT, key)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["env"].add(key)
 
-    def _add_cap_taint(self, cap: _ActiveTestCapture, reason: str) -> None:
+    def _add_cap_taint(self, cap: _ActiveTestCapture, reason: str, replay=None) -> None:
         cap.taint_reasons.add(reason)
         if reason in (
             "dynamic:external_file_read", "dynamic:symlink_read", "dynamic:environ_iter"
-        ) and self._calls.remember("taint_reasons", reason):
+        ) and self._calls.remember("taint_reasons", reason, replay):
             self.record_import_taint(_EXTERNAL_IMPORT, reason)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:

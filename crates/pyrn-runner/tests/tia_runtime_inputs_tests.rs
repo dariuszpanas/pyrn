@@ -1371,6 +1371,103 @@ async fn git_diff_considers_only_importable_sibling_roots() {
 }
 
 #[test]
+fn constructor_callbacks_keep_their_inputs_without_tainting_other_call_sites() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    write(tmp.path(), "outside.txt", "value");
+    write(tmp.path(), "worker.py", pyrn_runner::EMBEDDED_WORKER_PY);
+    write(
+        tmp.path(),
+        "vendor.py",
+        r#"from functools import lru_cache
+import os
+
+def load():
+    with open(os.path.join(os.path.dirname(__file__), "outside.txt")) as data: return data.read()
+class Meta(type):
+    @lru_cache
+    def __call__(cls): return os.getenv("FACTORY")
+class Settings(metaclass=Meta): pass
+"#,
+    );
+    write(
+        &root,
+        "test_sites.py",
+        r#"from functools import lru_cache
+import os
+from vendor import Settings, load
+
+class Item:
+    @lru_cache
+    def __index__(self): return int(os.getenv("DEFERRED_INDEX", "3"))
+    @lru_cache
+    def __str__(self): return os.getenv("LOCAL_STR", "ok")
+item = Item()
+def deferred(): return range(item)
+def prime():
+    tmp = range(3)
+    return load()
+def prime_many():
+    tmp = list(range(3)), str(1), dict()
+    return load()
+def unrelated(): return list(range(3)), str(1), dict()
+def constant(): return 1
+def construct(): return Settings()
+def convert(): return str(item)
+"#,
+    );
+    let output = Command::new(options(tmp.path(), &root).run.python_exe)
+        .current_dir(tmp.path())
+        .args([
+            "-c",
+            r#"from pathlib import Path
+import sys
+import worker
+
+root = Path.cwd() / "repo"
+sys.path.insert(0, str(root))
+import test_sites
+m = worker._trace_support()
+tracer = m._WorkerTracer(root, "symbol")
+# The scratch directory and the worker's own directory are normally exempt.
+# Here both also contain the external package and its data file.
+tracer._benign_external_prefixes = ()
+def capture(name):
+    tracer._calls.reset_pending()
+    tracer._recent_code = None
+    tracer.active = cap = m._ActiveTestCapture(name, "test_sites.py", [], [], set(), 0)
+    getattr(test_sites, name)()
+    tracer._merge_collection_capture(cap)
+    tracer.active = None
+    return cap
+
+tracer.install()
+try:
+    # No previous external dispatch has armed the builtin-only caller.
+    for _ in range(2):
+        assert "DEFERRED_INDEX" in capture("deferred").env_vars_read
+    for name in ("prime", "prime_many"):
+        assert "dynamic:external_file_read" in capture(name).taint_reasons
+        clean = capture("unrelated")
+        assert "dynamic:external_file_read" not in clean.taint_reasons, clean
+        assert "dynamic:external_file_read" not in capture("constant").taint_reasons
+    # A cached metaclass or implicit protocol method can return the second
+    # value entirely from native code, bypassing another Python entry.
+    for name, key in (("construct", "FACTORY"), ("convert", "LOCAL_STR")):
+        for _ in range(2):
+            assert key in capture(name).env_vars_read
+        assert key not in capture("constant").env_vars_read
+finally:
+    tracer.uninstall()
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
 fn ordinary_loops_avoid_per_call_frame_lookups_without_losing_dynamic_inputs() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
@@ -1517,6 +1614,33 @@ try:
         assert not invoke(helper, callback)
         assert mon.get_local_events(tracer.tool_id, helper.__code__) & mon.events.CALL
         assert "dynamic:external_file_read" in tracer.active.taint_reasons
+
+    # One native dispatch may replay many cached inputs. Walk its stack
+    # once, while retaining all values independently in each new test.
+    from functools import lru_cache
+    cached = source(root.parent / "wrap.py", "wrap", """
+@lru_cache(None)
+def work(key): return os.getenv(key)
+""", os=os, lru_cache=lru_cache)
+    prime = source(root / "keys.py", "keys", "def work(keys): return [cached(k) for k in keys]", cached=cached)
+    keys = ["DEMO_REPLAY_%d" % i for i in range(24)]
+    prime(keys)
+    pairs = {("env_vars_read", key) for key in keys}
+    assert pairs <= tracer._calls.wrapper_inputs, tracer._calls.wrapper_inputs
+    # Forwarding the key through **options means the tracer cannot see
+    # which retained wrapper is invoked, even on a hit.
+    pick = source(root.parent / "choose.py", "choose", """
+def work(key, options): return min([key], **options)
+""")
+    choose = source(root / "picker.py", "picker", """
+def work(key): return pick(key, {"key": cached})
+""", pick=pick, cached=cached)
+    for i in range(2):
+        tracer.active = m._ActiveTestCapture("hit", "picker.py", [], [], set(), 0)
+        frames.clear()
+        assert choose(keys[i]) == keys[i]
+        assert set(keys) <= tracer.active.env_vars_read
+        assert len(frames) < len(keys), len(frames)
 finally:
     tracer.uninstall()
 "#,

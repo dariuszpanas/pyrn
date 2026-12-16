@@ -61,9 +61,14 @@ keyword filters in all comparisons. Begin with a plain run before adding TIA, ca
    `schedule_diagnostics.package_grouped_files` if the run used fewer workers than requested.
    Package-scoped fixtures and plugins that may introduce them can keep files in a single work unit.
 
-If a repeat with `--cache` still runs every case, check `tests_cached`, `dynamic_plugin_registered`,
-and `session_finalization_required` in the report. Late plugin registration or required session
-finalization can prevent reuse. [Cache eligibility rules](caching.md#what-a-cache-hit-verifies)
+If a repeat with `--cache` still runs every case, check `tests_cached` and look
+for `cache_session_blocked` in the cold run's report. A change to the plugin
+registry, required session finalization or an unverified audit callback can
+prevent saving results for the entire run. The corresponding fields are
+`dynamic_plugin_registered`, `session_finalization_required` and
+`unverified_audit_callback`. PyRN can stop tracing later work units once it
+knows it cannot save results. Request `--trace` for complete observations.
+See [cache eligibility rules](caching.md#what-a-cache-hit-verifies).
 
 In inline-snapshot 0.37.0, `--inline-snapshot=disable` leaves the plugin's session hook registered.
 For a run that can omit snapshot reporting, compare with `-p no:inline_snapshot` in the pytest
