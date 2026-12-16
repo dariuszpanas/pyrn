@@ -5,7 +5,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use fence_windows::{DirectoryEntry, DirectoryHandle, NodeKind, RootHandle};
+use fence_windows::{DirectoryEntry, DirectoryHandle, NodeHandle, NodeKind, RootHandle};
 use rayon::prelude::*;
 
 // Opening and enumerating a parent solely for a tiny file costs more than
@@ -53,15 +53,17 @@ fn open_local(parent: &Path) -> Option<DirectoryHandle> {
 
 /// Only use the directory listing to locate files. A directory entry's own
 /// cached times can be stale, particularly when another hard link was written.
-pub(crate) fn visit(
+pub(crate) fn visit<T: Send>(
     parent: &Path,
     wanted: impl Fn(&OsStr) -> bool,
-    mut record: impl FnMut(&OsStr, Stamp),
-) {
+    record: impl Fn(&OsStr, Stamp, &NodeHandle) -> Option<T> + Sync,
+) -> Vec<T> {
     let Some(dir) = open_local(parent) else {
-        return;
+        return Vec::new();
     };
-    let Ok(entries) = dir.entries() else { return };
+    let Ok(entries) = dir.entries() else {
+        return Vec::new();
+    };
     let matching: Vec<_> = entries.iter().filter(|e| wanted(&e.name)).collect();
     let check = |entry: &&DirectoryEntry| {
         let node = dir.open_child(entry).ok()?;
@@ -75,41 +77,65 @@ pub(crate) fn visit(
         hash.update(&info.identity.volume_serial.to_le_bytes());
         hash.update(&info.identity.file_id);
         let identity = u64::from_le_bytes(hash.finalize().as_bytes()[..8].try_into().unwrap());
-        Some(Stamp {
-            size: info.size,
-            modified,
-            changed,
-            identity,
-        })
+        record(
+            &entry.name,
+            Stamp {
+                size: info.size,
+                modified,
+                changed,
+                identity,
+            },
+            &node,
+        )
     };
-    if matching.len() < BATCH {
-        for entry in &matching {
-            if let Some(stamp) = check(entry) {
-                record(&entry.name, stamp);
-            }
-        }
+    if matching.len() >= BATCH
+        && let Some(pool) = crate::env_fp::hash_pool()
+    {
+        pool.install(|| matching.par_iter().filter_map(check).collect())
     } else {
-        let stamps: Vec<_> = matching.par_iter().map(check).collect();
-        for (entry, stamp) in matching.iter().zip(stamps) {
-            if let Some(stamp) = stamp {
-                record(&entry.name, stamp);
-            }
-        }
+        matching.iter().filter_map(check).collect()
     }
 }
 
-pub(crate) fn large_file(path: &Path, size: u64) -> Option<Stamp> {
+/// Read the same file that provided the identity. A second path lookup
+/// could open a different file during an environment update.
+pub(crate) fn read_stable<T>(
+    node: &NodeHandle,
+    read: impl FnOnce(std::fs::File) -> Option<T>,
+) -> Option<T> {
+    let value = read(node.try_clone_file().ok()?)?;
+    if node.refresh_metadata().ok()? != node.metadata() {
+        return None;
+    }
+    node.verify_path_identity().ok()?;
+    Some(value)
+}
+
+pub(crate) fn with_large_file<T: Send>(
+    path: &Path,
+    size: u64,
+    inspect: impl Fn(Stamp, &NodeHandle) -> Option<T> + Sync,
+) -> Option<T> {
     if size < LARGE_FILE {
         return None;
     }
-    let mut result = None;
     let name = path.file_name()?;
     visit(
         path.parent()?,
         |n| n == name,
-        |_, stamp| result = Some(stamp),
-    );
-    result.filter(|st| st.size == size)
+        |_, stamp, node| {
+            if stamp.size == size {
+                inspect(stamp, node)
+            } else {
+                None
+            }
+        },
+    )
+    .pop()
+}
+
+pub(crate) fn large_file(path: &Path, size: u64) -> Option<Stamp> {
+    with_large_file(path, size, |stamp, _| Some(stamp))
 }
 
 #[cfg(test)]
@@ -130,16 +156,36 @@ mod tests {
         for i in 0..=BATCH {
             std::fs::write(dir.join(format!("{i}.py")), b"x").unwrap();
         }
-        let mut ids = std::collections::HashSet::new();
-        visit(
+        let ids = visit(
             dir,
             |name| name != "0.py",
-            |_, stamp| {
+            |_, stamp, _| {
                 assert_eq!(stamp.size, 1);
                 assert!(stamp.modified > 0 && stamp.changed > 0);
-                assert!(ids.insert(stamp.identity));
+                Some(stamp.identity)
             },
         );
-        assert_eq!(ids.len(), BATCH);
+        assert_eq!(
+            ids.into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            BATCH
+        );
+        let path = dir.join("0.py");
+        let result = visit(
+            dir,
+            |n| n == "0.py",
+            |_, _, node| {
+                read_stable(node, |_| {
+                    std::fs::rename(&path, dir.join("moved.py")).unwrap();
+                    std::fs::write(&path, b"y").unwrap();
+                    Some(())
+                })
+            },
+        );
+        assert!(
+            result.is_empty(),
+            "must not publish a digest across a file replacement"
+        );
     }
 }

@@ -369,11 +369,24 @@ pub(crate) fn read_file_with_proof(
     path: &Path,
     now_ns: i128,
 ) -> Option<(Vec<u8>, Option<FileProof>)> {
-    let pre_stat = fs::metadata(path)
-        .ok()
-        .filter(fs::Metadata::is_file)
-        .and_then(|meta| proof_stamp(path, &meta));
-    let bytes = fs::read(path).ok()?;
+    let pre = fs::metadata(path).ok().filter(fs::Metadata::is_file);
+    #[cfg(windows)]
+    let pinned = pre.as_ref().and_then(|meta| {
+        crate::windows_stat::with_large_file(path, meta.len(), |st, node| {
+            let bytes = crate::windows_stat::read_stable(node, |mut file| {
+                let mut contents = Vec::new();
+                file.read_to_end(&mut contents).ok()?;
+                Some(contents)
+            })?;
+            Some(((st.size, st.modified, st.changed, st.identity), bytes))
+        })
+    });
+    #[cfg(not(windows))]
+    let pinned = None;
+    let (pre_stat, bytes) = match pinned {
+        Some((stamp, bytes)) => (Some(stamp), bytes),
+        None => (pre.as_ref().and_then(stat_tuple), fs::read(path).ok()?),
+    };
     let proof = (|| -> Option<FileProof> {
         let path_str = path.to_str()?;
         let pre_stat = pre_stat?;

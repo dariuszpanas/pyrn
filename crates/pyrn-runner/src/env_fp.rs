@@ -2982,7 +2982,11 @@ fn walk_site_dir_sequential(site_dir: &Path) -> Option<SiteWalkOutput> {
 type FileDigest = (u64, [u8; 32]);
 
 #[cfg(windows)]
-fn windows_file_stats(items: &[PendingContentHash], now_ns: i128) -> HashMap<usize, FileStat> {
+fn windows_file_stats<T: Send>(
+    items: &[PendingContentHash],
+    now_ns: i128,
+    verify: impl Fn(usize, FileStat, &fence_windows::NodeHandle) -> Option<T> + Sync,
+) -> HashMap<usize, T> {
     use crate::windows_stat;
     use rayon::prelude::*;
     use std::ffi::OsStr;
@@ -2998,41 +3002,49 @@ fn windows_file_stats(items: &[PendingContentHash], now_ns: i128) -> HashMap<usi
             dirs.entry(dir).or_default().insert(name, idx);
         }
     }
-    dirs.into_par_iter()
-        .flat_map_iter(|(parent, names)| {
-            let small = names.len() < windows_stat::BATCH;
-            let wanted = |idx: usize| {
-                !small
-                    || items[idx]
-                        .stat
-                        .is_some_and(|st| st.size >= windows_stat::LARGE_FILE)
-            };
-            let mut batch = Vec::new();
-            if names.values().copied().any(wanted) {
-                windows_stat::visit(
-                    parent,
-                    |name| names.get(name).copied().is_some_and(wanted),
-                    |name, stamp| {
-                        let idx = names[name];
-                        if items[idx].stat.is_some_and(|st| {
-                            st.size == stamp.size && st.mtime_ns == stamp.modified
-                        }) {
-                            batch.push((
-                                idx,
-                                FileStat {
-                                    size: stamp.size,
-                                    mtime_ns: stamp.modified,
-                                    ctime_ns: stamp.changed,
-                                    extra_id: stamp.identity,
-                                },
-                            ));
-                        }
-                    },
-                );
-            }
-            batch
-        })
-        .collect()
+    if dirs.is_empty() {
+        return HashMap::new();
+    }
+    let visit = |(parent, names): (&Path, HashMap<&OsStr, usize>)| {
+        let small = names.len() < windows_stat::BATCH;
+        let wanted = |idx: usize| {
+            !small
+                || items[idx]
+                    .stat
+                    .is_some_and(|st| st.size >= windows_stat::LARGE_FILE)
+        };
+        if !names.values().copied().any(wanted) {
+            return Vec::new();
+        }
+        windows_stat::visit(
+            parent,
+            |name| names.get(name).copied().is_some_and(wanted),
+            |name, stamp, node| {
+                let idx = names[name];
+                let st = items[idx].stat?;
+                if st.size != stamp.size || st.mtime_ns != stamp.modified {
+                    return None;
+                }
+                let stat = FileStat {
+                    size: stamp.size,
+                    mtime_ns: stamp.modified,
+                    ctime_ns: stamp.changed,
+                    extra_id: stamp.identity,
+                };
+                if !is_stat_cacheable(&stat, now_ns) {
+                    return None;
+                }
+                Some((idx, verify(idx, stat, node)?))
+            },
+        )
+    };
+    if dirs.len() >= 4
+        && let Some(pool) = hash_pool()
+    {
+        pool.install(|| dirs.into_par_iter().flat_map_iter(visit).collect())
+    } else {
+        dirs.into_iter().flat_map(visit).collect()
+    }
 }
 
 /// Hash a slice of files in parallel across worker threads, reusing verified
@@ -3055,17 +3067,6 @@ fn hash_files_parallel_cached(
     if !HAS_PERSISTENT_STAT_CACHE || cache_ctx.cache_dir.is_none() {
         return hash_items_parallel_uncached(items, normalizer, |item| item);
     }
-    #[cfg(windows)]
-    let stamps = windows_file_stats(items, cache_ctx.now_ns);
-    #[cfg(windows)]
-    if stamps.is_empty() {
-        return hash_items_parallel_uncached(items, normalizer, |item| item);
-    }
-    #[cfg(windows)]
-    let stat = |idx: usize| stamps.get(&idx).copied();
-    #[cfg(not(windows))]
-    let stat = |idx: usize| items[idx].stat;
-
     let norm_tag_if_normalized = normalizer.cache_tag();
     let cache_file_opt = cache_ctx.cache_file_for(cache_kind, cache_root);
     let prev_map = cache_file_opt
@@ -3073,27 +3074,55 @@ fn hash_files_parallel_cached(
         .map(load_stat_cache)
         .unwrap_or_else(|| Arc::new(HashMap::new()));
 
+    let lookup = |idx: usize, st: FileStat| {
+        let item = &items[idx];
+        let expected_tag = if item.normalize_text {
+            norm_tag_if_normalized
+        } else {
+            0
+        };
+        let cached = prev_map.get(&item.rel)?;
+        (is_stat_cacheable(&st, cache_ctx.now_ns)
+            && cached.file_size == st.size
+            && cached.mtime_ns == st.mtime_ns
+            && cached.ctime_ns == st.ctime_ns
+            && cached.extra_id == st.extra_id
+            && cached.normalizer_tag == expected_tag)
+            .then_some((cached.digest_len, cached.digest))
+    };
+    #[cfg(windows)]
+    let stamps = windows_file_stats(items, cache_ctx.now_ns, |idx, st, node| {
+        if let Some(digest) = lookup(idx, st) {
+            return Some((st, digest, true));
+        }
+        let digest = crate::windows_stat::read_stable(node, |file| {
+            hash_open_file(file, items[idx].normalize_text, normalizer, &mut [0; 65536])
+        })?;
+        Some((st, digest, false))
+    });
+    #[cfg(windows)]
+    if stamps.is_empty() {
+        return hash_items_parallel_uncached(items, normalizer, |item| item);
+    }
+    #[cfg(windows)]
+    let stat = |idx: usize| stamps.get(&idx).map(|e| e.0);
+    #[cfg(not(windows))]
+    let stat = |idx: usize| items[idx].stat;
+
     let mut results: Vec<Option<FileDigest>> = vec![None; items.len()];
     let mut misses: Vec<(usize, &PendingContentHash)> = Vec::new();
     let mut hits: usize = 0;
 
     for (idx, item) in items.iter().enumerate() {
-        let expected_norm_tag = if item.normalize_text {
-            norm_tag_if_normalized
-        } else {
-            0
-        };
-        if let Some(st) = stat(idx)
-            && is_stat_cacheable(&st, cache_ctx.now_ns)
-            && let Some(cached) = prev_map.get(&item.rel)
-            && cached.file_size == st.size
-            && cached.mtime_ns == st.mtime_ns
-            && cached.ctime_ns == st.ctime_ns
-            && cached.extra_id == st.extra_id
-            && cached.normalizer_tag == expected_norm_tag
-        {
-            results[idx] = Some((cached.digest_len, cached.digest));
-            hits += 1;
+        #[cfg(windows)]
+        let resolved = stamps.get(&idx).map(|&(_, digest, hit)| (digest, hit));
+        #[cfg(not(windows))]
+        let resolved = stat(idx)
+            .and_then(|st| lookup(idx, st))
+            .map(|digest| (digest, true));
+        if let Some((digest, hit)) = resolved {
+            results[idx] = Some(digest);
+            hits += usize::from(hit);
             continue;
         }
         misses.push((idx, item));
@@ -3108,11 +3137,15 @@ fn hash_files_parallel_cached(
 
     let out: Vec<FileDigest> = results.into_iter().collect::<Option<Vec<_>>>()?;
 
-    // Fast path: every file hit and the persisted table has no stale deleted entries to prune.
+    // Small Windows files are never in the table. Do not rebuild it just for them.
+    #[cfg(windows)]
+    let capacity = stamps.len();
+    #[cfg(not(windows))]
+    let capacity = items.len();
     if let Some(cache_file) = cache_file_opt
-        && !(misses.is_empty() && hits == prev_map.len())
+        && !(hits == capacity && hits == prev_map.len())
     {
-        let mut next_entries: HashMap<String, StatCacheEntry> = HashMap::with_capacity(items.len());
+        let mut next_entries: HashMap<String, StatCacheEntry> = HashMap::with_capacity(capacity);
         for (idx, (item, &(digest_len, digest))) in items.iter().zip(&out).enumerate() {
             if let Some(st) = stat(idx)
                 && is_stat_cacheable(&st, cache_ctx.now_ns)
@@ -3144,6 +3177,38 @@ fn hash_files_parallel_cached(
     Some(out)
 }
 
+pub(crate) fn hash_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism().map_or(4, |n| n.get());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count.min(16))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn hash_open_file(
+    mut file: File,
+    normalize_text: bool,
+    normalizer: &PortableNormalizer,
+    buf: &mut [u8],
+) -> Option<FileDigest> {
+    if normalize_text {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let norm = normalizer.normalize(text);
+            let digest = blake3::hash(norm.as_bytes());
+            return Some((norm.len() as u64, *digest.as_bytes()));
+        }
+        let digest = blake3::hash(&bytes);
+        return Some((bytes.len() as u64, *digest.as_bytes()));
+    }
+    digest_open_file(file, buf)
+}
+
 /// Reuse a bounded pool across all roots and daemon requests. Inventory
 /// order stays deterministic even when expensive reads finish out of order.
 fn hash_items_parallel_uncached<T: Sync>(
@@ -3154,17 +3219,12 @@ fn hash_items_parallel_uncached<T: Sync>(
     use rayon::prelude::*;
 
     let hash_one = |item: &PendingContentHash, buf: &mut [u8]| -> Option<FileDigest> {
-        if item.normalize_text {
-            let bytes = fs::read(&item.path).ok()?;
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                let norm = normalizer.normalize(text);
-                let digest = blake3::hash(norm.as_bytes());
-                return Some((norm.len() as u64, *digest.as_bytes()));
-            }
-            let digest = blake3::hash(&bytes);
-            return Some((bytes.len() as u64, *digest.as_bytes()));
-        }
-        hash_file_digest_with_buf(&item.path, buf)
+        hash_open_file(
+            File::open(&item.path).ok()?,
+            item.normalize_text,
+            normalizer,
+            buf,
+        )
     };
 
     let serial = || {
@@ -3177,14 +3237,7 @@ fn hash_items_parallel_uncached<T: Sync>(
     if items.len() < 32 {
         return serial();
     }
-    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    let Some(pool) = POOL.get_or_init(|| {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get());
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(count.min(16))
-            .build()
-            .ok()
-    }) else {
+    let Some(pool) = hash_pool() else {
         return serial();
     };
     pool.install(|| {
@@ -4165,8 +4218,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn hash_file_digest_with_buf(path: &Path, buf: &mut [u8]) -> Option<(u64, [u8; 32])> {
-    let mut file = File::open(path).ok()?;
+fn digest_open_file(mut file: File, buf: &mut [u8]) -> Option<FileDigest> {
     // Most interpreter files fit in one read. Hash those directly without
     // constructing a streaming hasher. Always check EOF, even on short reads.
     let mut used = 0;
@@ -4193,7 +4245,7 @@ fn hash_file_digest_with_buf(path: &Path, buf: &mut [u8]) -> Option<(u64, [u8; 3
 
 fn hash_file_digest(path: &Path) -> Option<(u64, [u8; 32])> {
     let mut buf = [0u8; 64 * 1024];
-    hash_file_digest_with_buf(path, &mut buf)
+    digest_open_file(File::open(path).ok()?, &mut buf)
 }
 
 fn hash_file_streaming(hasher: &mut blake3::Hasher, path: &Path) -> Option<()> {
@@ -5421,10 +5473,12 @@ mod tests {
         let cache = root.join("cache");
         let mut ctx = StatCacheContext::new(Some(&cache));
         let normalizer = PortableNormalizer::new(&[], &[], &[]);
-        assert!(windows_file_stats(&items(), system_time_to_ns(mtime)).is_empty());
+        assert!(
+            windows_file_stats(&items(), system_time_to_ns(mtime), |_, st, _| Some(st)).is_empty()
+        );
         // Advance the clock past the recency guard without sleeping in CI.
         ctx.now_ns += 10_000_000_000;
-        let stats = windows_file_stats(&items(), ctx.now_ns);
+        let stats = windows_file_stats(&items(), ctx.now_ns, |_, st, _| Some(st));
         let hash =
             || hash_files_parallel_cached(&items(), &normalizer, &ctx, "test", root).unwrap();
         let before = hash();
