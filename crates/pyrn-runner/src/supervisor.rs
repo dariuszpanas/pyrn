@@ -2024,7 +2024,6 @@ async fn execute_cold_run_inner(
         )
     };
     let check_lifetimes = initial_budget.selected_workers > 1
-        && files.len() > 1
         && grouping.needs_check(&files)
         && !files
             .iter()
@@ -3496,6 +3495,7 @@ impl PoolExecState {
             workers_requested,
             worker_limit_reason: worker_limit_reason.to_owned(),
             wall_ms,
+            daemon_queue_ms: None,
             discovery_ms,
             pool_ready_ms,
             tia_parse_ms: 0,
@@ -5894,6 +5894,7 @@ pub fn empty_report(
         workers_requested,
         worker_limit_reason: worker_limit_reason.to_owned(),
         wall_ms,
+        daemon_queue_ms: None,
         discovery_ms,
         pool_ready_ms: 0,
         tia_parse_ms: 0,

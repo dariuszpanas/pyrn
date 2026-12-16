@@ -425,6 +425,10 @@ pub struct RunReport {
     pub workers_requested: usize,
     pub worker_limit_reason: String,
     pub wall_ms: u64,
+    /// Time within wall_ms spent waiting for exclusive access to the daemon's
+    /// worker pool, including any reset or refill after the previous reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_queue_ms: Option<u64>,
     pub discovery_ms: u64,
     pub pool_ready_ms: u64,
     pub tia_parse_ms: u64,

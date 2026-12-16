@@ -662,10 +662,11 @@ pub async fn execute_unified_run_with_empty_exit_code(
             exec_cfg.markers = orig_client_markers;
             exec_cfg.config_file = orig_client_config_file;
             exec_cfg.extra_pytest_args = orig_client_extra_args;
-            let rep = execute_via_daemon(&exec_cfg).await?;
+            let mut rep = execute_via_daemon(&exec_cfg).await?;
             if !exec_cfg.trace {
                 mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
             }
+            rep.wall_ms = t_total.elapsed().as_millis() as u64;
             (rep, false)
         } else {
             supervisor::execute_cold_run_with_exclusions_defer_finish(
@@ -6563,6 +6564,10 @@ fn merge_fallback_run_reports(
         workers_requested: pass1.workers_requested.max(pass2.workers_requested),
         worker_limit_reason: pass2.worker_limit_reason,
         wall_ms: pass1.wall_ms.saturating_add(pass2.wall_ms),
+        daemon_queue_ms: match (pass1.daemon_queue_ms, pass2.daemon_queue_ms) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (value, None) | (None, value) => value,
+        },
         discovery_ms: pass1.discovery_ms.saturating_add(pass2.discovery_ms),
         pool_ready_ms: pass1.pool_ready_ms.saturating_add(pass2.pool_ready_ms),
         tia_parse_ms: pass1.tia_parse_ms,

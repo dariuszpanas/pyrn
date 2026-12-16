@@ -144,8 +144,11 @@ pub(crate) struct PackageGrouping {
 
 impl PackageGrouping {
     pub(crate) fn needs_check(&self, files: &[DiscoveredFile]) -> bool {
+        files.len() > 1 && self.needs_common_seed(files)
+    }
+
+    pub(crate) fn needs_common_seed(&self, files: &[DiscoveredFile]) -> bool {
         !self.conftest_paths.is_empty()
-            && files.len() > 1
             && files.iter().any(|file| {
                 file.package_fixture_roots
                     .iter()

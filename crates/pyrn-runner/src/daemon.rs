@@ -1030,18 +1030,6 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         }
     }
 
-    let budget = detect_worker_budget(Some(&cfg.project_root), cfg.workers, None);
-    let w = budget.selected_workers.max(1);
-    let sqlite_w = if w == 1 { 1 } else { ((w * 2) / 5).max(1) };
-    let herm_w = w - sqlite_w;
-    let mut base_lanes = Vec::with_capacity(w);
-    for _ in 0..sqlite_w {
-        base_lanes.push(ResourceLane::SqliteDjango);
-    }
-    for _ in 0..herm_w {
-        base_lanes.push(ResourceLane::Hermetic);
-    }
-
     let worker_listener = TcpListener::bind("127.0.0.1:0").await?;
     let worker_port = worker_listener.local_addr()?.port();
     let mut worker_listener = Arc::new(Mutex::new(worker_listener));
@@ -1183,6 +1171,18 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
     let repo_fp: RepoFingerprint =
         scan_daemon_repo_fingerprint(&cfg.project_root, &pyrn_cfg, &initial_excluded_outputs);
     let excluded_report_outputs: BTreeSet<PathBuf> = initial_excluded_outputs.into_iter().collect();
+
+    // Use the inventory we already took, never the first request's filter.
+    // Keep an explicit pool size and allow non-Python collections to start
+    // normally when the fingerprint has no test files to estimate from.
+    let file_cap = (cfg.workers.unwrap_or(0) == 0 && !repo_fp.test_files.is_empty())
+        .then_some(repo_fp.test_files.len());
+    let budget = detect_worker_budget(Some(&cfg.project_root), cfg.workers, file_cap);
+    let w = budget.selected_workers.max(1);
+    let sqlite_w = if w == 1 { 1 } else { ((w * 2) / 5).max(1) };
+    let herm_w = w - sqlite_w;
+    let mut base_lanes = vec![ResourceLane::SqliteDjango; sqlite_w];
+    base_lanes.resize(w, ResourceLane::Hermetic);
 
     let t_boot = Instant::now();
     let (pool, active_initial_conftests) = if default_initial_conftests.is_empty() {
@@ -1587,7 +1587,9 @@ async fn handle_daemon_connection(
                 speculative_cache_hits,
             } = *run_overrides;
 
+            let queued = Instant::now();
             let mut rt = runtime.lock().await;
+            let queue_ms = queued.elapsed().as_millis() as u64;
             if stop_requested.load(Ordering::Acquire) {
                 let _ = write_daemon_resp(
                     &mut w_half,
@@ -1657,6 +1659,8 @@ async fn handle_daemon_connection(
             match Box::pin(execute_daemon_run_locked(&mut rt, run_params)).await {
                 Ok((mut resp, post_action)) => {
                     if let DaemonResponse::RunResult { report } = &mut resp {
+                        report.daemon_queue_ms = Some(queue_ms);
+                        report.wall_ms = queued.elapsed().as_millis() as u64;
                         report.daemon_marker_selection = Some(marker_selection);
                         report.daemon_startup_contract = Some(startup_contract);
                     }
@@ -2181,9 +2185,10 @@ async fn execute_daemon_run_locked(
         });
     // Only seed the common ancestor of this request, just as in a cold
     // run. Sibling conftests must remain isolated. Changes to the seed
-    // follow the existing worker recycle path.
+    // follow the existing worker recycle path. A single-file request in
+    // the same package needs the same seed even though it cannot be split.
     if rt.base_lanes.len() > 1
-        && grouping.needs_check(&files)
+        && grouping.needs_common_seed(&files)
         && required_initial_conftests.is_empty()
         && !effective_worker_args
             .iter()
@@ -3173,6 +3178,7 @@ async fn execute_via_daemon_inner(
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     speculative_cache_hits: bool,
 ) -> Result<RunReport> {
+    let started = Instant::now();
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
     let _parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
     let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
@@ -3271,6 +3277,8 @@ async fn execute_via_daemon_inner(
                 );
             }
             report.tier = cfg.tier;
+            // A direct client sees validation, transport and queueing too.
+            report.wall_ms = started.elapsed().as_millis() as u64;
             Ok(*report)
         }
         DaemonResponse::Error { message } => bail!("daemon error: {message}"),

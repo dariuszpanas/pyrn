@@ -512,12 +512,6 @@ impl RichOutput {
             }
         };
 
-        let fp_pct = if report.total_collected > 0 {
-            (report.fast_path_tests as f64 / report.total_collected as f64) * 100.0
-        } else {
-            0.0
-        };
-
         let mut outcome_text = Text::new();
         outcome_text.push_styled(
             format!("{} passed", report.passed),
@@ -578,17 +572,17 @@ impl RichOutput {
             format!("{:.2}s wall", report.wall_ms as f64 / 1000.0),
             Style::new().bold(),
         );
+        if let Some(ms) = report.daemon_queue_ms {
+            timing_text.push_styled(format!(" · queued {ms}ms"), Style::new().dim());
+        }
         timing_text.push_styled(
             format!(
-                "  |  discovery {}ms · pool {}ms · collect {:.2}s · db {:.2}s (tpl={}) · fast-path {}/{} ({:.1}%) · restarts {}",
+                "  |  discovery {}ms · pool {}ms · collect {:.2}s · db {:.2}s (tpl={}) · restarts {}",
                 report.discovery_ms,
                 report.pool_ready_ms,
                 report.collect_total_ms / 1000.0,
                 report.db_setup_total_ms / 1000.0,
                 report.db_template_hits,
-                report.fast_path_tests,
-                report.total_collected,
-                fp_pct,
                 report.worker_restarts,
             ),
             Style::new().dim(),
@@ -979,10 +973,6 @@ impl RichOutput {
                 top_tests.push_styled(
                     format!("{:7.1}ms ", rec.total_ms),
                     Style::parse("bold yellow"),
-                );
-                top_tests.push_styled(
-                    format!("[{}] ", if rec.fast_path { "fast" } else { "pytest" }),
-                    Style::new().dim(),
                 );
                 top_tests.push(rec.nodeid.clone());
             }

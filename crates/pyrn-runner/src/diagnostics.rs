@@ -1401,8 +1401,12 @@ pub fn print_human_summary(report: &RunReport, top_slow: usize, show_failures: u
         report.total_collected,
         report.deselected,
     );
+    let queued = report
+        .daemon_queue_ms
+        .map(|ms| format!(" | daemon_queue={ms}ms"))
+        .unwrap_or_default();
     println!(
-        "Timing:   wall={:.2}s | discovery={}ms | tia={}ms | pool_ready={}ms | sum_collect={:.2}s | sum_db_setup={:.2}s (template_hits={}) | fast_path={}/{} ({:.1}%) | restarts={}",
+        "Timing:   wall={:.2}s{queued} | discovery={}ms | tia={}ms | pool_ready={}ms | sum_collect={:.2}s | sum_db_setup={:.2}s (template_hits={}) | fast_path={}/{} ({:.1}%) | restarts={}",
         report.wall_ms as f64 / 1000.0,
         report.discovery_ms,
         report.tia_parse_ms + report.tia_graph_ms,

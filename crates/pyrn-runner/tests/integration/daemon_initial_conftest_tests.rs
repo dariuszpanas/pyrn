@@ -740,6 +740,7 @@ class Mode(Enum):
 
 LOG = logging.getLogger(__name__)
 LOG.getChild("payments")
+LOG.addHandler(logging.NullHandler())
 CONSTANTS = (re.compile("abc"), timezone.utc, Decimal("1.5"), UUID(int=1))
 RESOURCES = {"logger": LOG, "mode": Mode.NORMAL, "state": State}
 if find_spec("sqlalchemy"):
@@ -763,6 +764,7 @@ def resources():
         r#"def test_clean(resources):
     assert not resources["logger"].disabled
     assert not resources["logger"].getChild("payments").disabled
+    assert resources["logger"].handlers[0].level == 0
     assert not resources["state"].labels
     assert not hasattr(resources["mode"], "dirty")
     if "engine" in resources:
@@ -775,6 +777,9 @@ def test_change(resources):
 
 def test_child(resources):
     resources["logger"].getChild("payments").disabled = True
+
+def test_handler(resources):
+    resources["logger"].handlers[0].setLevel(40)
 
 def test_enum(resources):
     resources["state"].labels.append("dirty")
@@ -791,7 +796,7 @@ def test_enum(resources):
     let handle = start_daemon(&repo, &cache, &python, 1).await;
     let mut checks = Vec::new();
     for name in [
-        "clean", "clean", "change", "clean", "child", "clean", "enum", "clean",
+        "clean", "clean", "change", "clean", "child", "clean", "enum", "clean", "handler", "clean",
     ] {
         cfg.targets = vec![format!("test_resources.py::test_{name}")];
         let report = execute_via_daemon(&cfg).await.unwrap();
@@ -802,10 +807,114 @@ def test_enum(resources):
         assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
     }
     assert_eq!(checks[0].1, checks[1].1);
-    for change in [2, 4, 6] {
+    for change in [2, 4, 6, 8] {
         assert_eq!(checks[change - 1].1, checks[change].1);
         assert_ne!(checks[change].1, checks[change + 1].1);
     }
+}
+
+#[tokio::test]
+async fn initialized_resources_reuse_only_verified_stateless_requests() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !std::process::Command::new(&python)
+        .args([
+            "-c",
+            "from importlib.util import find_spec as find\n\
+             web = find('starlette') and (find('httpx') or find('httpx2'))\n\
+             raise SystemExit(not (find('sqlalchemy') or web))",
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os, pytest
+from importlib.util import find_spec
+from pathlib import Path
+
+client = engine = None
+if find_spec("starlette") and (find_spec("httpx") or find_spec("httpx2")):
+    from starlette.testclient import TestClient
+    if find_spec("fastapi"):
+        from fastapi import FastAPI as App
+    else:
+        from starlette.applications import Starlette as App
+    client = TestClient(App())
+    assert client.get("/").status_code == 404
+    original = client.cookies.jar._now, client.cookies.jar._policy._now
+
+if find_spec("sqlalchemy"):
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import NullPool
+    engine = create_engine("sqlite://", poolclass=NullPool)
+    with engine.connect() as connection:
+        connection.exec_driver_sql("SELECT 1")
+    del connection
+
+@pytest.fixture
+def resources():
+    (Path(__file__).parent.parent / "pid").write_text(str(os.getpid()))
+    if client is not None:
+        jar = client.cookies.jar
+        assert jar._now is original[0] and jar._policy._now is original[1]
+        assert "dirty" not in client.cookies
+    return client, engine
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_app.py",
+        r#"def test_stateless(resources):
+    client, engine = resources
+    if client is not None:
+        assert client.get("/").status_code == 404
+        # Even intentional edits cannot escape into the next request.
+        client.cookies.jar._now = -55
+    if engine is not None:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT 1").scalar() == 1
+
+def test_dirty(resources):
+    client, engine = resources
+    if client is not None:
+        client.cookies.set("dirty", "yes")
+    if engine is not None:
+        engine.dispose()
+"#,
+    );
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let mut runs = Vec::new();
+    for name in ["stateless", "stateless", "dirty", "stateless"] {
+        cfg.targets = vec![format!("test_app.py::test_{name}")];
+        let report = execute_via_daemon(&cfg).await;
+        runs.push((report, fs::read_to_string(tmp.path().join("pid"))));
+    }
+    stop_daemon(&repo, &cache, &python, handle).await;
+    let mut pids = Vec::new();
+    for (report, pid) in runs {
+        let report = report.unwrap();
+        assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+        pids.push(pid.unwrap());
+    }
+    assert_eq!(pids[0], pids[1]);
+    assert_eq!(pids[1], pids[2]);
+    assert_ne!(pids[2], pids[3]);
 }
 
 #[tokio::test]
@@ -926,7 +1035,13 @@ def test_request(resources):
     let [a, b, idle, traced] = [a, b, idle, traced].map(Result::unwrap);
     for report in [&a, &b, &idle, &traced] {
         assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+        let queued = report.daemon_queue_ms.expect("daemon queue duration");
+        assert!(
+            report.wall_ms >= queued + report.pool_ready_ms,
+            "{report:?}"
+        );
     }
+    assert!(a.daemon_queue_ms.max(b.daemon_queue_ms).unwrap() > 0);
     // Both requests start workers: the first changes the boot environment,
     // the second claims the retired pool. No wall-clock speed threshold.
     assert!(a.pool_ready_ms > 0 && b.pool_ready_ms > 0);

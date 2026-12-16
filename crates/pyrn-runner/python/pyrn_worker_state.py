@@ -27,7 +27,11 @@ from types import (
 from typing import Any
 
 
-def _conftest_state(plugin: Any) -> dict[str, Any] | None:
+_CookieClocks = dict[int, tuple[dict[str, Any], int]]
+_ConftestState = tuple[dict[str, Any], _CookieClocks]
+
+
+def _conftest_state(plugin: Any) -> _ConftestState | None:
     """Check retained conftest bindings without copying or calling user objects.
 
     Follow data owned by the conftest, including functions and their captured
@@ -68,6 +72,10 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
     root_logger = loaded_type("logging", "RootLogger")
     log_manager = loaded_type("logging", "Manager")
     log_placeholder = loaded_type("logging", "PlaceHolder")
+    null_handler = loaded_type("logging", "NullHandler")
+    cookie_jar = loaded_type("http.cookiejar", "CookieJar")
+    cookie_policy = loaded_type("http.cookiejar", "DefaultCookiePolicy")
+    clocks: _CookieClocks = {}
     weak_ref = loaded_type("weakref", "ReferenceType")
     weak_keys = loaded_type("weakref", "WeakKeyDictionary")
     condition = loaded_type("threading", "Condition")
@@ -107,6 +115,13 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
         if cls is list or cls is tuple or cls is set or cls is frozenset or cls is parameter_set:
             return key, tuple(binding(item, depth + 1) for item in value)
         if cls is dict:
+            if key in clocks:
+                # Both clock values are kept separately. All other fields,
+                # including cookies, policy settings and custom attrs, count.
+                return key, tuple(
+                    (binding(k, depth + 1), None if k == "_now" else binding(v, depth + 1))
+                    for k, v in value.items()
+                )
             return key, tuple(
                 (binding(k, depth + 1), binding(v, depth + 1)) for k, v in value.items()
             )
@@ -144,9 +159,10 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
             return key
         if cls is BuiltinFunctionType:
             return key, binding(value.__self__, depth + 1)
-        if cls is log_manager or cls is log_placeholder:
+        if cls is log_manager or cls is log_placeholder or cls is null_handler:
             # getChild() resolves through the shared registry. Follow its
-            # logger and placeholder links once under the same snapshot budget.
+            # logger and placeholder links, including libraries' inert null
+            # handlers. A handler with a live stream still requires a reset.
             return key, binding(vars(value), depth + 1)
         if cls is logger or cls is root_logger:
             # Logging memoizes level checks in _cache.
@@ -226,7 +242,16 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
                 and descriptor.__name__ == "__dict__"
                 and (descriptor.__objclass__ is base or descriptor.__objclass__ is object)
             ):
-                fields.append(binding(descriptor.__get__(value, cls), depth + 1))
+                storage = descriptor.__get__(value, cls)
+                if in_app and (cls is cookie_jar or cls is cookie_policy):
+                    # A stateless request updates two integer clocks even
+                    # when no cookies change. Only exact stdlib instances
+                    # already initialized at boot can restore them.
+                    if (type(storage) is dict and len(storage) <= remaining
+                            and all(type(k) is str for k in storage)
+                            and type(storage.get("_now")) is int):
+                        clocks[id(storage)] = (storage, storage["_now"])
+                fields.append(binding(storage, depth + 1))
                 inspected_dict = True
             for slot in vars(base).values():
                 if type(slot) is MemberDescriptorType and slot.__objclass__ is base:
@@ -237,13 +262,27 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
         return tuple(fields)
 
     try:
-        return {
+        state = {
             k: binding(v) for k, v in namespace.items()
             if type(k) is str and k not in {"__builtins__", "__loader__", "__spec__"}
         }
+        return state, clocks
     except Exception:
         # Concurrent changes or unusual modules cannot establish a clean state.
         return None
+
+
+def _matches_conftest_state(plugin: Any, baseline: _ConftestState | None) -> bool:
+    if baseline is None:
+        return False
+    current = _conftest_state(plugin)
+    if current is None or current[0] != baseline[0] or current[1].keys() != baseline[1].keys():
+        return False
+    # Never leave even an intentional timestamp edit visible to a later run.
+    # A missing, replaced or newly initialized jar fails comparison above.
+    for storage, original in baseline[1].values():
+        storage["_now"] = original
+    return True
 
 
 class _MonkeyPatchLeakGuard:

@@ -1038,7 +1038,7 @@ def main() -> int:
                     recycle_reason = "worker restart required: process environment changed"
                     break
                 if any(
-                    baseline is None or _state._conftest_state(plugin) != baseline
+                    not _state._matches_conftest_state(plugin, baseline)
                     for plugin, baseline in conftest_state.items()
                 ):
                     recycle_reason = "worker restart required: retained conftest state changed"
