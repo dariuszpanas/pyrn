@@ -68,6 +68,8 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   items. Retries still see the original selection (#569).
 - Report each failed collector separately in JUnit XML, including when
   workers collect the same modules (#570).
+- Count a redefined test name once and run its active definition instead
+  of reusing an ambiguous cached result (#572).
 - Check installed plugin behavior at startup and avoid redundant work for
   empty package initializers (#554, #558).
 - Preserve live session patches and verify retained application state before

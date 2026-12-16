@@ -12,7 +12,7 @@
 //!   prefixes (e.g. `DJANGO_*`) from `PyrnConfig::env_allowlist_prefixes`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -599,6 +599,25 @@ impl DependencyGraph {
             })
             .collect();
 
+        // Keep every definition in the dependency graph. A result, however, belongs
+        // to one pytest node ID. With repeated bindings we cannot infer which
+        // definition survived import, even if the function bodies look identical.
+        let mut indices = Vec::new();
+        let mut seen = HashSet::new();
+        let mut redefined = HashSet::new();
+        for file in test_files {
+            seen.clear();
+            for &idx in &self.tests_by_file[file] {
+                let id = self.tests[idx].nodeid.as_str();
+                if seen.insert(id) {
+                    indices.push(idx);
+                } else {
+                    redefined.insert(id);
+                }
+            }
+        }
+        indices.sort_unstable();
+
         let build_record = |idx: usize| -> TestCacheKeyRecord {
             let t = &self.tests[idx];
             let mut safety = self.test_safety[idx].clone();
@@ -626,8 +645,11 @@ impl DependencyGraph {
                 .get(t.file_path.as_str())
                 .map(|((c, r, s, d, m), _)| (*c, *r, *s, d.as_str(), m.as_deref()))
                 .unwrap_or((0, true, false, "EMPTY", None));
-            if let Some(dep) = missing_dep {
-                let tag = format!("unindexed_closure_dep:{dep}");
+            let missing = missing_dep.map(|dep| format!("unindexed_closure_dep:{dep}"));
+            let duplicate = redefined
+                .contains(t.nodeid.as_str())
+                .then(|| "duplicate_test_definition".to_owned());
+            for tag in missing.into_iter().chain(duplicate) {
                 match &mut safety {
                     CacheSafety::TaintedAlwaysRun { reasons } => {
                         if !reasons.contains(&tag) {
@@ -729,39 +751,25 @@ impl DependencyGraph {
             }
         };
 
-        match file_filter {
-            None => (0..self.tests.len())
+        if let Some(index) = conditional_index {
+            return indices
                 .into_par_iter()
-                .map(build_record)
-                .collect(),
-            Some(_) => {
-                let mut indices: Vec<usize> = test_files
-                    .iter()
-                    .filter_map(|tf| self.tests_by_file.get(*tf))
-                    .flat_map(|v| v.iter().copied())
-                    .collect();
-                indices.sort_unstable();
-                if let Some(index) = conditional_index {
-                    return indices
-                        .into_par_iter()
-                        .filter_map(|idx| {
-                            let test = &self.tests[idx];
-                            let (_, projection) = closures.get(test.file_path.as_str())?;
-                            if !projection.as_ref()?.observed_initialization(
-                                index,
-                                &test.file_path,
-                                &test.nodeid,
-                            ) {
-                                return None;
-                            }
-                            let record = build_record(idx);
-                            (!record.safety.is_tainted()).then_some(record)
-                        })
-                        .collect();
-                }
-                indices.into_par_iter().map(build_record).collect()
-            }
+                .filter_map(|idx| {
+                    let test = &self.tests[idx];
+                    let (_, projection) = closures.get(test.file_path.as_str())?;
+                    if !projection.as_ref()?.observed_initialization(
+                        index,
+                        &test.file_path,
+                        &test.nodeid,
+                    ) {
+                        return None;
+                    }
+                    let record = build_record(idx);
+                    (!record.safety.is_tainted()).then_some(record)
+                })
+                .collect();
         }
+        indices.into_par_iter().map(build_record).collect()
     }
 
     /// Compute deterministic 64-hex BLAKE3 empty-collection cache keys (`pyrn.collection-key.v3`)
@@ -956,6 +964,20 @@ def test_unobserved():
             &index,
         );
         (ordinary, conditional)
+    }
+
+    #[test]
+    fn redefined_tests_cannot_use_ordinary_or_conditional_cache_hits() {
+        let tier = ConfidenceTier::StrictImpacted;
+        let test = format!("{TEST}\ndef test_ok():\n    assert True\n");
+        let (ordinary, conditional) = keys(PROVIDER, &test, trace(), tier);
+        assert_eq!(ordinary.len(), 2);
+        assert!(matches!(
+            &ordinary.iter().find(|rec| rec.nodeid == NODE).unwrap().safety,
+            CacheSafety::TaintedAlwaysRun { reasons }
+                if reasons.iter().any(|r| r == "duplicate_test_definition")
+        ));
+        assert!(conditional.is_empty());
     }
 
     #[test]

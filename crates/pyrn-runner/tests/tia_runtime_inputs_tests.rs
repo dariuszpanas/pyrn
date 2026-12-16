@@ -73,6 +73,54 @@ async fn seed_and_check_reuse(opts: &UnifiedRunOptions, total: usize, hits: usiz
     }
 }
 
+#[tokio::test]
+async fn redefined_tests_count_once_and_never_hide_the_active_definition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let body = "def test_same(): assert True\n";
+    write(&root, "test_names.py", &body.repeat(2));
+    write(&root, "test_other.py", body);
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.cache = true;
+    opts.run.targets.push("test_names.py::test_same".into());
+    let selected = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(selected.tests_selected, 1);
+    assert_eq!(selected.tests_cached, 0);
+    assert_eq!(selected.passed, 1);
+
+    opts.run.targets.clear();
+    seed_and_check_reuse(&opts, 2, 1).await;
+    write(
+        &root,
+        "test_names.py",
+        &format!("{body}def test_same(): assert False\n"),
+    );
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(changed.exit_code, 1);
+    assert_eq!(changed.failed, 1);
+    assert_eq!(changed.results.len(), 2);
+    let repeated = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((repeated.failed, repeated.tests_cached), (1, 1));
+
+    // Static definitions can collide, but distinct runtime items must survive.
+    write(
+        &root,
+        "test_names.py",
+        &format!(
+            "{body}import pytest\n@pytest.mark.parametrize('x', [1,2])\ndef test_same(x): assert x\n"
+        ),
+    );
+    opts.run.targets.push("test_names.py::test_same".into());
+    let params = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((params.passed, params.tests_cached), (2, 0));
+    let ids: Vec<_> = params.results.iter().map(|r| r.nodeid.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["test_names.py::test_same[1]", "test_names.py::test_same[2]"]
+    );
+}
+
 // Exercise impact-only and combined against the original seed before a
 // cache-only run can update the stored traces with the changed inputs.
 async fn compare_failures(
