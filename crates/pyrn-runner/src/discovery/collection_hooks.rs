@@ -67,20 +67,27 @@ fn providers(
     file: &Path,
     plugins: &[String],
     search: &[String],
-    mut visit: impl FnMut(&Path, &str),
+    mut visit: impl FnMut(&Path, &str, bool),
 ) {
-    let mut pending = vec![file.to_path_buf()];
+    // A plugin can be both autoloaded and named in pytest_plugins. In
+    // that case its explicit role must survive either traversal order.
+    let mut pending = vec![(file.to_path_buf(), true)];
     let mut visited = HashSet::new();
     let resolve = |name: &str| resolve_module_file_in_repo(root, file, 0, name, search);
-    pending.extend(plugins.iter().filter_map(|name| resolve(name)));
-    while let Some(path) = pending.pop() {
-        if !visited.insert(path.clone()) {
+    pending.extend(
+        plugins
+            .iter()
+            .filter_map(|name| resolve(name))
+            .map(|p| (p, false)),
+    );
+    while let Some((path, declared)) = pending.pop() {
+        if !visited.insert((path.clone(), declared)) {
             continue;
         }
         let Ok(source) = std::fs::read_to_string(&path) else {
             continue;
         };
-        visit(&path, &source);
+        visit(&path, &source, declared);
         if source.contains("pytest_plugins")
             && let Ok(module) = ruff_python_parser::parse_module(&source)
         {
@@ -88,7 +95,13 @@ fn providers(
             for stmt in &module.syntax().body {
                 declarations.visit_stmt(stmt);
             }
-            pending.extend(declarations.0.iter().filter_map(|name| resolve(name)));
+            pending.extend(
+                declarations
+                    .0
+                    .iter()
+                    .filter_map(|name| resolve(name))
+                    .map(|p| (p, true)),
+            );
         }
     }
 }
@@ -121,7 +134,7 @@ impl<'a> Collectors<'a> {
                     &dir.join("conftest.py"),
                     plugins,
                     self.search,
-                    |file, source| {
+                    |file, source, _| {
                         if source.contains("pytest_collect_file")
                             && conftest_defines_custom_collector(file)
                         {
@@ -315,8 +328,8 @@ pub(crate) fn collection_requirements(
             .map(|name| (root.join(name), &[][..])),
     );
     for (path, active) in paths {
-        providers(root, &path, active, search, |provider, source| {
-            let check_consumers = provider == path && source.contains("terminalreporter");
+        providers(root, &path, active, search, |provider, source, declared| {
+            let check_consumers = source.contains("terminalreporter");
             let check_markers = markers.is_some()
                 && ["add_marker", "own_markers", "markexpr"]
                     .iter()
@@ -352,7 +365,13 @@ pub(crate) fn collection_requirements(
                     .iter()
                     .any(|s| source.contains(s));
             for stmt in body {
+                // Autoloaded reporting hooks often update their own UI.
+                // Fixtures and explicitly loaded modules can pass the
+                // counter to tests even when tests never name the reporter.
                 if check_consumers
+                    && (declared
+                        || matches!(stmt, Stmt::FunctionDef(f)
+                        if !f.decorator_list.is_empty() && !f.name.as_str().starts_with("pytest_")))
                     && !matches!(stmt, Stmt::FunctionDef(f) if f.name.as_str() == "pytest_collection_finish")
                 {
                     reporter_used |= effects::consumes_reporter(stmt);

@@ -14,7 +14,10 @@ fn project() -> Option<(tempfile::TempDir, RunConfig)> {
         return None;
     }
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("project");
+    // Windows TEMP can use an 8.3 alias. Give PYTHONPATH the same spelling
+    // as the worker's canonical project root so this tests a normal install.
+    let base = pyrn_runner::isolation::clean_canonical_path(fs::canonicalize(tmp.path()).unwrap());
+    let root = base.join("project");
     fs::create_dir_all(root.join("tests")).unwrap();
     fs::write(
         root.join("pytest.ini"),
@@ -30,7 +33,7 @@ fn project() -> Option<(tempfile::TempDir, RunConfig)> {
     }
     let run = RunConfig {
         project_root: root,
-        cache_dir: Some(tmp.path().join("cache")),
+        cache_dir: Some(base.join("cache")),
         python_exe: python,
         workers: Some(2),
         env_overrides: [
@@ -338,4 +341,56 @@ def pytest_collection_finish(session):
             "{outcome:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn declared_plugin_fixture_can_consume_a_reporter_counter() {
+    let Some((_tmp, run)) = project() else { return };
+    let root = &run.project_root;
+    fs::write(
+        root.join("conftest.py"),
+        r#"pytest_plugins = ["suite_plugin"]
+
+def pytest_collection_finish(session):
+    console = session.config.pluginmanager.getplugin("terminalreporter")
+    if console:
+        console.planned = len(session.items)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("suite_plugin.py"),
+        "pytest_plugins = ['count_plugin']\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("count_plugin.py"),
+        r#"import pytest
+
+@pytest.fixture
+def expected_total(pytestconfig):
+    return pytestconfig.pluginmanager.getplugin("terminalreporter").planned
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_1.py"),
+        "def test_total(expected_total): assert expected_total == 4\n",
+    )
+    .unwrap();
+    let result = execute_unified_run(&UnifiedRunOptions {
+        run,
+        cache: true,
+        tia: true,
+        changed_files: vec!["tests/test_1.py".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(
+        (result.exit_code, result.passed, result.tests_cached),
+        (0, 4, 0),
+        "{result:?}"
+    );
 }
