@@ -911,12 +911,8 @@ pub async fn execute_unified_run_with_empty_exit_code(
     let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
     // A running daemon may have loaded plugins before the current on-disk
     // inventory or client environment. Its startup contract omits that list.
-    if use_daemon
-        || env_addopts.is_some_and(|v| !v.is_empty())
-        || !effective_discovery.usefixtures.is_empty()
-        || !effective_discovery.active_plugins.is_empty()
+    let plugin_inputs = !effective_discovery.active_plugins.is_empty()
         || discovery::requests_plugin(&run_cfg.extra_pytest_args)
-        || effective_discovery.doctest_modules
         || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty())
         || (env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)
             && !verified_empty_pytest_plugins(
@@ -924,7 +920,12 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 &run_cfg.python_exe,
                 &env_map,
                 &effective_discovery.extra_pythonpath,
-            ))
+            ));
+    if use_daemon
+        || plugin_inputs
+        || env_addopts.is_some_and(|v| !v.is_empty())
+        || !effective_discovery.usefixtures.is_empty()
+        || effective_discovery.doctest_modules
     {
         base_graph_cfg.project.implicit_fixture_requests = true;
     }
@@ -1034,8 +1035,34 @@ pub async fn execute_unified_run_with_empty_exit_code(
         .with_file_name(format!("dynamic_traces_{project_fp_prefix}.json"));
     let t_trace_load = Instant::now();
     let local_trace = read_trace_text(&persisted_trace_path);
-    let mut ambient = env_fp::ambient_runtime_fingerprint(&env_map);
-    let mut requires_baseline = env_fp::env_get(&env_map, "DJANGO_SETTINGS_MODULE").is_some();
+    // Git cannot see inputs consumed by pytest_configure. A trace from an
+    // invocation with a different plugin set cannot establish their absence.
+    use env_fp::write_lp;
+    let mut inputs = blake3::Hasher::new();
+    write_lp(&mut inputs, b"pyrn.impact-runtime.v1");
+    write_lp(
+        &mut inputs,
+        env_fp::ambient_runtime_fingerprint(&env_map).as_bytes(),
+    );
+    inputs.update(&[u8::from(plugin_inputs)]);
+    for key in [
+        "PYTEST_PLUGINS",
+        "PYTEST_ADDOPTS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ] {
+        write_lp(
+            &mut inputs,
+            env_fp::env_get(&env_map, key)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+    }
+    for plugin in &effective_discovery.active_plugins {
+        write_lp(&mut inputs, plugin.as_bytes());
+    }
+    let mut ambient = inputs.finalize().to_hex().to_string();
+    let mut requires_baseline =
+        plugin_inputs || env_fp::env_get(&env_map, "DJANGO_SETTINGS_MODULE").is_some();
     let mut import_roots_verified = import_roots.is_ok();
     if let Ok(roots) = &import_roots
         && !roots.external.is_empty()
@@ -4198,8 +4225,8 @@ fn compute_cas_env_fingerprint(
         hasher.update(&(data.len() as u64).to_le_bytes());
         hasher.update(data);
     };
-    // Discard entries written before the post-run input stability check.
-    write_lp(&mut h, b"pyrn.cas-env.v5");
+    // Discard results seeded before callbacks and plugin inputs were tracked.
+    write_lp(&mut h, b"pyrn.cas-env.v6");
     // Invalidate passes/empty-collection records created before completion hooks
     // were finalized and excluded from caching, before attempting any lookup.
     write_lp(&mut h, b"pyrn.session-completion.v1");

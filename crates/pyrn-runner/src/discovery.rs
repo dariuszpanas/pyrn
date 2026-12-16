@@ -2105,7 +2105,8 @@ fn plugin_arguments(tokens: &[String]) -> impl Iterator<Item = &str> {
     })
 }
 
-pub(crate) fn requests_plugin(tokens: &[String]) -> bool {
+/// Whether an option list can load a pytest plugin, including via a short flag.
+pub fn requests_plugin(tokens: &[String]) -> bool {
     // A later block cannot undo a plugin's import-time side effects.
     plugin_arguments(tokens).any(|name| !name.starts_with("no:"))
 }

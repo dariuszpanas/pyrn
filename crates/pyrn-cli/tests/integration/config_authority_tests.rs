@@ -464,6 +464,116 @@ pub(super) fn git_ok(repo: &Path, args: &[&str]) {
 }
 
 #[test]
+fn clean_git_cannot_rule_out_configuration_inputs_of_plugins() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    for source in ["command", "addopts", "env", "autoload", "none"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let config = if source == "addopts" {
+            "[pytest]\naddopts = -p sample_plugin\n"
+        } else {
+            "[pytest]\n"
+        };
+        fs::write(root.join("pytest.ini"), config).unwrap();
+        fs::write(
+            root.join("sample_plugin.py"),
+            "import os\ndef pytest_configure(config): config.flag = os.getenv('SAMPLE_FLAG')\n",
+        )
+        .unwrap();
+        if source == "autoload" {
+            let dist = root.join("sample_plugin-1.dist-info");
+            fs::create_dir(&dist).unwrap();
+            fs::write(
+                dist.join("METADATA"),
+                "Metadata-Version: 2.1\nName: sample-plugin\nVersion: 1\n",
+            )
+            .unwrap();
+            fs::write(
+                dist.join("entry_points.txt"),
+                "[pytest11]\nsample_plugin = sample_plugin\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("test_flag.py"),
+            "def test_flag(pytestconfig): assert getattr(pytestconfig, 'flag', 'off') == 'off'\n",
+        )
+        .unwrap();
+        git_ok(&root, &["init", "-q"]);
+        git_ok(&root, &["add", "."]);
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "user.name=CI",
+                "-c",
+                "user.email=ci@example.com",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        let command = || {
+            let mut cmd = Command::new(pyrn_bin());
+            cmd.current_dir(&root)
+                .env_remove("PYTEST_PLUGINS")
+                .env_remove("DJANGO_SETTINGS_MODULE")
+                .env_remove("PYTHONPATH")
+                .env_remove("PYTEST_ADDOPTS")
+                .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+                .env("SAMPLE_FLAG", "on");
+            if source == "env" {
+                cmd.env("PYTEST_PLUGINS", "sample_plugin");
+            }
+            if source == "autoload" {
+                cmd.env_remove("PYTEST_DISABLE_PLUGIN_AUTOLOAD");
+            }
+            cmd
+        };
+        let mut run = command();
+        run.args([
+            "run",
+            "--python",
+            &python,
+            "--tia",
+            "--base",
+            "HEAD",
+            "-w",
+            "1",
+            "--cache-dir",
+        ])
+        .arg(tmp.path().join("cache"));
+        if source == "command" {
+            run.args(["--", "-p", "sample_plugin"]);
+        }
+        let out = run.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(source != "none")),
+            "{source}: {out:?}"
+        );
+        for django in [true, false] {
+            let mut plan = command();
+            plan.args(["plan", "--base", "HEAD", "--json", "--python", &python]);
+            if django {
+                plan.env("DJANGO_SETTINGS_MODULE", "demo.settings");
+            }
+            let out = plan.output().unwrap();
+            assert!(out.status.success(), "{source}: {out:?}");
+            let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                data["selected_nodeids_count"],
+                usize::from(django || !matches!(source, "none" | "command")),
+                "{source} {data}"
+            );
+        }
+    }
+}
+
+#[test]
 fn removed_consumers_plan_needs_an_exact_git_base() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

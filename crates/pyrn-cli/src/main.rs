@@ -1530,6 +1530,17 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
     Ok(outcome.report.exit_code)
 }
 
+// A plan must never run a candidate interpreter to inspect its plugins.
+fn plan_interpreter(root: &Path) -> Option<String> {
+    ["VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "CONDA_PREFIX"]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).filter(|v| !v.is_empty()))
+        .map(|path| root.join(path))
+        .chain([".venv", "venv", "env"].map(|name| root.join(name)))
+        .find_map(|path| find_venv_python_binary(&path))
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
 fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
     let project_root = run_location::command_root(args.repo.as_deref())?;
     let role = SlotRole::parse(&args.role)?;
@@ -1557,7 +1568,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
     let mut trusted_is_django_project = false;
     let plan_cwd = std::env::current_dir().ok();
     let mut deletion_base = None;
-    let explicit_changed: Option<Vec<ChangedFileSpec>> = if !changed_files.is_empty() {
+    let mut explicit_changed: Option<Vec<ChangedFileSpec>> = if !changed_files.is_empty() {
         let mut specs: Vec<ChangedFileSpec> = changed_files
             .iter()
             .map(|p| {
@@ -1645,9 +1656,14 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
     let env_values = collect_env_map();
     // A source-only plan has no interpreter inventory. Never infer that the
     // worker's plugin environment matches whichever Python is on PATH.
+    let mut runtime_plugin = false;
     if std::env::var_os("PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(|v| v.is_empty()) {
         let cfg = authoritative_config.get_or_insert(cand_cfg);
-        cfg.implicit_fixture_requests |= args.python.as_deref().is_none_or(|python| {
+        let interpreter = args
+            .python
+            .clone()
+            .or_else(|| plan_interpreter(&project_root));
+        runtime_plugin = interpreter.as_deref().is_some_and(|python| {
             !pyrn_runner::verified_empty_pytest_plugins(
                 &project_root,
                 python,
@@ -1655,6 +1671,27 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
                 &cfg.source_roots,
             )
         });
+        cfg.implicit_fixture_requests |= args.python.is_none() || runtime_plugin;
+    }
+    if args.base.is_some() && changed_files.is_empty() {
+        let (config, env) = pyrn_runner::discovery::configured_pytest_args(
+            &project_root,
+            None,
+            &[],
+            std::env::var("PYTEST_ADDOPTS").ok().as_deref(),
+        );
+        // A static Git diff (even an empty one) cannot attest to the runtime
+        // inputs of installed hooks. Explicit --changed remains source-only.
+        if runtime_plugin
+            || pyrn_runner::discovery::requests_plugin(&config)
+            || pyrn_runner::discovery::requests_plugin(&env)
+            || ["PYTEST_PLUGINS", "DJANGO_SETTINGS_MODULE"]
+                .iter()
+                .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        {
+            explicit_changed = None;
+            deletion_base = None;
+        }
     }
     let mut opts = PlanOptions {
         tier,
