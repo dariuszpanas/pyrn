@@ -157,7 +157,9 @@ by pytest-cov. These checks provide no timing or speedup claims.
 
 Use clean, disposable checkouts and a separate Python 3.12 environment for each.
 Install pytest 9.2.0 and coverage in each environment. Install pytest-xdist 3.9.0
-for the two multi-worker samples. Run each command from the PyRN repository
+for the two multi-worker samples. After installing the dependencies below,
+install each checkout in its own environment with `uv pip install --no-deps -e .`
+from the checkout root. Run each command from the PyRN repository
 using the corresponding interpreter. Set `PYRN` to an absolute binary path.
 
 | Sample and revision | Environment and scope |

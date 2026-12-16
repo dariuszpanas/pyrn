@@ -49,6 +49,23 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Combine configured and command-line coverage targets, enforce the effective
+  coverage threshold and collect one JUnit report across workers (#533).
+- Recheck inputs shared through Python caches, callbacks and generators.
+  Track files, listings and environment values used by pytest plugins while
+  excluding pytest's own terminal sizing from test dependencies (#534, #535).
+- Check changes to Django settings, external Python import roots and data
+  files inside source packages during impact selection (#536).
+- Collect tests in bracketed directories and handle overlapping test paths,
+  plugin switches and strict warning filters on pytest 9 (#537).
+- Avoid repeated worker startup for ordinary test packages. Limit small
+  daemon pools and include waiting for the daemon in elapsed time (#538, #540).
+- Reuse verified hashes for smaller Python modules on NTFS and supervise
+  timed-out worker processes with Windows jobs (#539).
+- Find the same project from subdirectories across commands and prefer an
+  active virtual environment in the GitHub Action (#541).
+- Detect recent Unix file changes even when a same-size rewrite restores
+  the original modification time (#542).
 - Keep tracing when application code removes or replaces `sys._getframe`
   during a test (#531).
 - Avoid repeated stack walks for dependency inputs already shared across

@@ -189,6 +189,10 @@ def compare(project, repo, binary, tmp):
     actual = tmp / "actual.json"
     py = [
         sys.executable,
+        # Keep the checkout as the import root, as in python -m pytest.
+        # Executing the recorder by filename would put scripts/ there.
+        "-c",
+        "import runpy,sys;sys.argv.pop(0);runpy.run_path(sys.argv[0], run_name='__main__')",
         str(Path(__file__).resolve()),
         "--reference",
         str(control),
