@@ -1069,6 +1069,9 @@ class Globals(dict):
         raise KeyError(name)
 custom = Globals(__name__="special")
 exec(compile("def work(path): return range(path)", str(root.parent / "special.py"), "exec"), custom)
+build = source(root.parent / "models.py", "models", "def work(**data): return data['value']")
+order = source(root.parent / "order.py", "order", "def work(path, **opts): [path].sort(**opts)")
+sort_by = source(root / "order.py", "sort_by", "def work(): order('.', key=probe)", order=order, probe=os.stat)
 
 frames = []
 def audit(event, args):
@@ -1099,6 +1102,11 @@ try:
     finally:
         mon.register_callback(tracer.tool_id, mon.events.CALL, previous)
     assert "app.py::plus" in tracer.active.executed_symbols
+    assert build(value=1) == 1
+    frames.clear()
+    for i in range(256):
+        assert build(value=i) == i
+    assert len(frames) < 32, len(frames)
     assert released(Token())
     for helper in (rebind, other):
         assert not invoke(helper, None)
@@ -1122,6 +1130,9 @@ try:
     rebind.__globals__["check"] = os.path.exists
     custom["work"](".")
     assert mon.get_local_events(tracer.tool_id, custom["work"].__code__) & mon.events.CALL
+    tracer.active.taint_reasons.clear()
+    sort_by()
+    assert "dynamic:external_file_read" in tracer.active.taint_reasons
     for helper, callback in ((rebind, None), (other, os.path.exists)):
         tracer.active.taint_reasons.clear()
         assert not invoke(helper, callback)

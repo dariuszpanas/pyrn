@@ -114,10 +114,10 @@ def _callback_argument(code, frame):
 
 def _forwards_key(code):
     # Keyword callbacks passed to native functions have no CALL of their
-    # own. Inspect parameters at entry only in possible forwarding bodies.
+    # own. Keep entry observation for explicit keywords only. Merely
+    # accepting **kwargs is common in e.g. model constructors.
     return (code.co_flags & CO_OPTIMIZED
-            and (code.co_flags & CO_VARKEYWORDS
-                 or any(type(c) is tuple and "key" in c for c in code.co_consts)))
+            and any(type(c) is tuple and "key" in c for c in code.co_consts))
 
 
 def _simple_dependency(code, frame):
@@ -472,7 +472,15 @@ class _DependencyCalls:
             ordinary = type(module) is str and module.partition(".")[0] in sys.stdlib_module_names
             if function in _NATIVE_CALLABLES or (
                 function is not __build_class__ and function is not len
-                and id(code) in self.dependencies and _native_probe_reference(sys._getframe(1))
+                and id(code) in self.dependencies and (
+                    # An unpacked keyword mapping can forward a hidden key
+                    # callback. Check the actual consumer without inspecting
+                    # locals in a running frame or retaining its contents.
+                    (code.co_flags & CO_VARKEYWORDS
+                     and (function is min or function is max or function is sorted
+                          or function.__name__ == "sort"))
+                    or _native_probe_reference(sys._getframe(1))
+                )
             ):
                 metadata = True
         elif kind is MethodDescriptorType:
@@ -480,7 +488,7 @@ class _DependencyCalls:
             ordinary = owner is list or owner is dict or owner is str or owner is set
             factory = not ordinary
             if function is list.sort and id(code) in self.dependencies:
-                metadata = _native_probe_reference(sys._getframe(1))
+                metadata = code.co_flags & CO_VARKEYWORDS or _native_probe_reference(sys._getframe(1))
         elif kind is type or issubclass(kind, type):
             factory = True
         elif kind is partial:
