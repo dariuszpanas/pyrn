@@ -42,6 +42,12 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Include positional test targets from project and environment `addopts`
+  when resolving the scope of a run (#510).
+- Invalidate impacted tests and cached results when indirect filesystem
+  checks or memoized inputs change (#513, #515).
+- Replace a daemon worker before the next request if conftest data changed
+  in place or cannot be checked safely (#516).
 - Follow pytest recursion rules in output directories. Resolve configured
   ignore rules, coverage thresholds and reports from a nested invocation
   directory (#510, #511).

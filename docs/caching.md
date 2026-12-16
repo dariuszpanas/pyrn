@@ -16,6 +16,12 @@ directory reads, and environment keys. The worker uses `sys.monitoring`. If all 
 monitoring slots are occupied, PyRN runs the tests without reuse. Previously
 stored results are isolated from the new observer by a runtime fingerprint change.
 
+When tests share a memoized helper, later callers can depend on a file or
+environment variable that only the first caller read. PyRN carries those
+observations forward for tracked calls. When a dependency checks file
+metadata indirectly and PyRN cannot identify a precise input, it can
+rerun the affected tests even on an unchanged checkout.
+
 Use this marker for live databases, external services, time-dependent behavior,
 native code with hidden inputs, or other tests whose inputs cannot be recorded.
 

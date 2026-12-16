@@ -19,7 +19,8 @@ use walkdir::WalkDir;
 pub const EMBEDDED_WORKER_PY: &str = include_str!(concat!(env!("OUT_DIR"), "/pyrn_worker.py"));
 
 /// Embedded standalone pytest dynamic trace plugin source.
-pub const EMBEDDED_TRACE_PLUGIN_PY: &str = include_str!("../python/pytest_pyrn_trace.py");
+pub const EMBEDDED_TRACE_PLUGIN_PY: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/pytest_pyrn_trace.py"));
 
 /// Env vars stripped from every worker to eliminate xdist/pytest/ambient bleed.
 /// Note: `PYTEST_ADDOPTS` is intentionally NOT stripped here; it is sanitized via

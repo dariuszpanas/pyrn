@@ -21,6 +21,8 @@ from typing import Any
 
 import pytest
 
+from pyrn_worker_calls import _DependencyCalls
+
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
 _CTYPES_INIT_EXEMPT_EVENTS = frozenset({"ctypes.dlopen", "ctypes.dlsym"})
@@ -470,6 +472,9 @@ def _repo_caller_rel(
     real_root_lower: str = "",
     raw_root_str: str = "",
     raw_root_lower: str = "",
+    *,
+    via_dependency: bool = False,
+    helper_callers: list | None = None,
 ) -> str | None:
     """Find the checkout caller or shared import that owns a trace event."""
     try:
@@ -479,7 +484,11 @@ def _repo_caller_rel(
     rr_str = real_root_str or root_str
     rr_lower = real_root_lower or root_lower
     external_body = False
+    external_helper = False
     while frame is not None:
+        if frame.f_globals is _DependencyCalls.on_call.__globals__:
+            frame = frame.f_back
+            continue
         fname = frame.f_code.co_filename
         if fname:
             if fname.startswith("<frozen importlib") or fname.startswith("<frozen zipimport"):
@@ -499,7 +508,11 @@ def _repo_caller_rel(
                         raw_root_str,
                         raw_root_lower,
                     )
+                    if helper_callers is not None and external_helper:
+                        helper_callers.append(frame)
                     if rel is not None:
+                        if via_dependency and not (external_body or external_helper):
+                            return None
                         # Subsequent imports can reuse this module via sys.modules
                         # without repeating the observed read. Keep the input in
                         # the shared module capture, even for a test-file importer.
@@ -517,6 +530,9 @@ def _repo_caller_rel(
                         return None
                     if frame.f_code.co_name == "<module>":
                         external_body = True
+                    elif via_dependency and (type(mod_name) is not str or
+                            mod_name.partition(".")[0] not in sys.stdlib_module_names):
+                        external_helper = True
         frame = frame.f_back
     return None
 
@@ -1332,6 +1348,7 @@ class _PyrnTracer:
         self.repo_tool_id: int | None = None
         # Track code objects strictly by `id(code)` (while holding strong refs) because
         # structurally identical functions in different files have `code_a == code_b`!
+        self._calls = _DependencyCalls(self, {id(globals()), id(_DependencyCalls.on_call.__globals__)})
         self._repo_code_rels: dict[int, tuple[Any, str, bool]] = {}
         self._fired_repo_codes: dict[int, Any] = {}
         self.backend = "none"
@@ -1340,28 +1357,32 @@ class _PyrnTracer:
         self._installed = False
 
     def record_import_env(self, caller_rel: str, key: str) -> None:
+        if caller_rel != _EXTERNAL_IMPORT and self._calls.remember("env_vars_read", key):
+            caller_rel = _EXTERNAL_IMPORT
         self._import_env_by_file.setdefault(caller_rel, set()).add(key)
 
     def record_import_asset(self, caller_rel: str, rel: str) -> None:
+        if caller_rel != _EXTERNAL_IMPORT and self._calls.remember("read_assets", rel):
+            caller_rel = _EXTERNAL_IMPORT
         self._import_assets_by_file.setdefault(caller_rel, set()).add(rel)
 
     def record_import_dir(self, caller_rel: str, rel: str) -> None:
+        if caller_rel != _EXTERNAL_IMPORT and self._calls.remember("listed_dirs", rel):
+            caller_rel = _EXTERNAL_IMPORT
         self._import_dirs_by_file.setdefault(caller_rel, set()).add(rel)
 
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
         self._import_taints_by_file.setdefault(caller_rel, set()).add(reason)
 
-    def _inside_external_import(self) -> bool:
-        # Imports can be deferred to a test or fixture. A later test can reuse
-        # their initialized state without another open or environ lookup.
+    def _dependency_owner(self, callers):
         return _repo_caller_rel(
             self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
-            self.raw_root_str, self.raw_root_lower,
-        ) == _EXTERNAL_IMPORT
+            self.raw_root_str, self.raw_root_lower, via_dependency=True, helper_callers=callers,
+        )
 
     def _add_cap_asset(self, cap: _ActiveTestCapture, rel: str) -> None:
         cap.read_assets.add(rel)
-        if self._inside_external_import():
+        if self._calls.remember("read_assets", rel):
             self.record_import_asset(_EXTERNAL_IMPORT, rel)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
@@ -1369,13 +1390,15 @@ class _PyrnTracer:
 
     def _add_cap_dir(self, cap: _ActiveTestCapture, rel: str) -> None:
         cap.listed_dirs.add(rel)
+        if self._calls.remember("listed_dirs", rel):
+            self.record_import_dir(_EXTERNAL_IMPORT, rel)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["dirs"].add(rel)
 
     def _add_cap_env(self, cap: _ActiveTestCapture, key: str) -> None:
         cap.env_vars_read.add(key)
-        if self._inside_external_import():
+        if self._calls.remember("env_vars_read", key):
             self.record_import_env(_EXTERNAL_IMPORT, key)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
@@ -1385,7 +1408,7 @@ class _PyrnTracer:
         cap.taint_reasons.add(reason)
         if reason in (
             "dynamic:external_file_read", "dynamic:symlink_read", "dynamic:environ_iter"
-        ) and self._inside_external_import():
+        ) and self._calls.remember("taint_reasons", reason):
             self.record_import_taint(_EXTERNAL_IMPORT, reason)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
@@ -1607,6 +1630,8 @@ class _PyrnTracer:
                     break
             except ValueError:
                 continue
+        if claimed:
+            mon.register_callback(claimed[0], mon.events.CALL, self._calls.on_call)
         if len(claimed) == 2:
             self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
             mon.register_callback(
@@ -1650,6 +1675,7 @@ class _PyrnTracer:
         if self.tool_id is not None:
             with contextlib.suppress(Exception):
                 mon.set_events(self.tool_id, 0)
+                self._calls.close(self.tool_id)
                 mon.register_callback(self.tool_id, mon.events.PY_START, None)
                 mon.free_tool_id(self.tool_id)
             self.tool_id = None
@@ -1818,6 +1844,8 @@ class _PyrnTracer:
     def _on_discover_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
         rel, is_symlink = self._rel_cached(code.co_filename)
+        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+            return None
         if rel is not None:
             cid = id(code)
             self._repo_code_rels[cid] = (code, rel, is_symlink)
@@ -1863,6 +1891,8 @@ class _PyrnTracer:
     def _on_py_start(self, code: Any, instruction_offset: int) -> Any:
         del instruction_offset
         rel, is_symlink = self._rel_cached(code.co_filename)
+        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+            return None
         if rel is not None:
             cap = self.active
             if cap is not None:
@@ -1930,6 +1960,7 @@ class _PyrnTracer:
             self.file_taint_accum.clear()
 
         self._active_item = item
+        self._calls.pending.clear()
         self.active = _ActiveTestCapture(
             nodeid=item.nodeid,
             file_path=rel_file,

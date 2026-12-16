@@ -121,6 +121,33 @@ pytest 8.3 to check the upgrade message before collection. The workspace
 suite also installs current pytest, so changes to its private interfaces
 are tested independently of the pinned profiles.
 
+#### Checking for missed failures
+
+Matching pass counts can hide a skipped file or a result carried over
+from another request. For release qualification, use disposable copies
+of an application that depends on the framework.
+
+1. Run the whole project with plain `pytest` and `pyrn run`. Keep the
+   project's own plugins, environment selection and `addopts`. Repeat
+   from a child directory with a configured target outside that directory.
+2. Change a known passing assertion to fail. Keep another test passing.
+   Check the failing case and exit status in both runners. In a separate
+   reporting run, compare JUnit case names, outcomes and duplicate counts.
+   Check any generated parameter IDs before normalizing them.
+3. Restore the assertion. With `--cache`, establish a pass and verify an
+   unchanged hit. Change one input, including an initially missing file
+   or a value returned by a memoized dependency. Compare full, `--tia`,
+   `--cache` and combined runs with fresh pytest. Keep an unrelated test
+   as a control for unnecessary reruns.
+4. On a warm daemon, run a writer and reader together, then request the
+   reader alone twice. The independent reads must agree with fresh pytest
+   processes. Check process IDs to distinguish reuse from a worker restart.
+
+Record elapsed times separately. A fast run that misses a failure fails
+qualification.
+
+#### Comparing selected tests
+
 For more detail about individual tests, omit `--whole-project`.
 The [consumer check](https://github.com/dariuszpanas/pyrn/blob/main/scripts/check_consumers.py)
 runs selected upstream tests in an existing checkout. It compares the complete

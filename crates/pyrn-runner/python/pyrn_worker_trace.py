@@ -11,7 +11,6 @@ import json
 import os
 import sys
 import time
-import weakref
 from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType, MethodType, GetSetDescriptorType
 
@@ -29,41 +28,6 @@ if _FOLLOW_PYTHON_CHILDREN:
     _CHILD_COMMAND_LINE = _child_process.list2cmdline
     _CHILD_SHA256 = _child_hashlib.sha256
     _CHILD_FRAME = sys._getframe
-
-# os.stat and related metadata probes have no Python audit event. Match the
-# real functions by identity, including C implementations of os.path on Windows.
-# Keep strong references so replacing an attribute cannot recycle a watched id.
-_METADATA_PROBES = tuple(
-    getattr(owner, name)
-    for owner, names in (
-        (os, ("stat", "lstat", "fstat", "access", "readlink", "statvfs", "fstatvfs")),
-        (os.path, (
-            "exists", "lexists", "isfile", "isdir", "islink", "ismount", "isjunction",
-            "getsize", "getmtime", "getatime", "getctime", "samefile",
-        )),
-        (Path, (
-            "exists", "is_file", "is_dir", "is_symlink", "is_mount", "is_junction",
-            "is_socket", "is_fifo", "is_block_device", "is_char_device", "stat",
-            "lstat", "readlink", "samefile", "owner", "group",
-        )),
-    )
-    for name in names
-    if hasattr(owner, name)
-)
-_METADATA_CALL_IDS = frozenset(map(id, _METADATA_PROBES))
-
-
-def _external_probe_caller(frame) -> bool:
-    if id(frame.f_globals) in _WORKER_GLOBALS:
-        return False
-    name = frame.f_globals.get("__name__")
-    if type(name) is not str:
-        return True
-    package = name.partition(".")[0]
-    return package not in sys.stdlib_module_names and package not in {
-        "_pytest", "pytest", "iniconfig", "pluggy",
-    }
-
 
 _DEFAULT_TAINTED_MARKERS: frozenset[str] = frozenset()
 _DEFAULT_TAINTED_FIXTURES: frozenset[str] = frozenset({"live_server"})
@@ -471,6 +435,7 @@ def _repo_caller_rel(
     caller_cache: dict[str, str | None] | None = None,
     *,
     via_dependency: bool = False,
+    helper_callers: list | None = None,
 ) -> str | None:
     """Find the checkout caller or shared import that owns a trace event."""
     try:
@@ -520,6 +485,8 @@ def _repo_caller_rel(
                     ):
                         caller_cache[fname] = cached
                 if cached != "":
+                    if helper_callers is not None and external_helper:
+                        helper_callers.append(frame)
                     if cached is not None:
                         if via_dependency and not (external_body or external_helper):
                             return None
@@ -1927,10 +1894,7 @@ class _WorkerTracer:
         self.file_sym_accum: set[str] = set()
         self.file_taint_accum: set[str] = set()
         self.tool_id: int | None = None
-        # A daemon must not pin dynamically generated dependency functions.
-        self._metadata_observers: weakref.WeakValueDictionary[int, CodeType] = (
-            weakref.WeakValueDictionary()
-        )
+        self._calls = _DependencyCalls(self, _WORKER_GLOBALS)
         self.backend = "none"
         self._filename_cache: dict[str, tuple[str | None, bool]] = {}
         self._worker_code_ids: set[int] | None = None
@@ -1958,14 +1922,20 @@ class _WorkerTracer:
         return self._non_benign_venv_src_prefixes
 
     def record_import_env(self, caller_rel: str, key: str) -> None:
+        if caller_rel != _EXTERNAL_IMPORT and self._calls.remember("env_vars_read", key):
+            caller_rel = _EXTERNAL_IMPORT
         self._import_captures.record(caller_rel, "env_vars_read", key)
 
     def record_import_asset(self, caller_rel: str, rel: str, *, checked_loader: bool = False) -> None:
         if not checked_loader:
             self._fixture_sources.discard(rel)
+            if caller_rel != _EXTERNAL_IMPORT and self._calls.remember("read_assets", rel):
+                caller_rel = _EXTERNAL_IMPORT
         self._import_captures.record(caller_rel, "read_assets", rel)
 
     def record_import_dir(self, caller_rel: str, rel: str) -> None:
+        if caller_rel != _EXTERNAL_IMPORT and self._calls.remember("listed_dirs", rel):
+            caller_rel = _EXTERNAL_IMPORT
         self._import_captures.record(caller_rel, "listed_dirs", rel)
 
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
@@ -2007,17 +1977,16 @@ class _WorkerTracer:
                 return None, False
         return location
 
-    def _inside_external_import(self) -> bool:
-        # Imports can be deferred to a test or fixture. A later test can reuse
-        # their initialized state without another open or environ lookup.
+    def _dependency_owner(self, callers):
         return _repo_caller_rel(
             self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
             self.raw_root_str, self.raw_root_lower, self._caller_filename_cache,
-        ) == _EXTERNAL_IMPORT
+            via_dependency=True, helper_callers=callers,
+        )
 
     def _add_cap_asset(self, cap: _ActiveTestCapture, rel: str) -> None:
         cap.read_assets.add(rel)
-        if self._inside_external_import():
+        if self._calls.remember("read_assets", rel):
             self.record_import_asset(_EXTERNAL_IMPORT, rel)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
@@ -2025,13 +1994,15 @@ class _WorkerTracer:
 
     def _add_cap_dir(self, cap: _ActiveTestCapture, rel: str) -> None:
         cap.listed_dirs.add(rel)
+        if self._calls.remember("listed_dirs", rel):
+            self.record_import_dir(_EXTERNAL_IMPORT, rel)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["dirs"].add(rel)
 
     def _add_cap_env(self, cap: _ActiveTestCapture, key: str) -> None:
         cap.env_vars_read.add(key)
-        if self._inside_external_import():
+        if self._calls.remember("env_vars_read", key):
             self.record_import_env(_EXTERNAL_IMPORT, key)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
@@ -2041,7 +2012,7 @@ class _WorkerTracer:
         cap.taint_reasons.add(reason)
         if reason in (
             "dynamic:external_file_read", "dynamic:symlink_read", "dynamic:environ_iter"
-        ) and self._inside_external_import():
+        ) and self._calls.remember("taint_reasons", reason):
             self.record_import_taint(_EXTERNAL_IMPORT, reason)
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
@@ -2057,6 +2028,7 @@ class _WorkerTracer:
 
     def begin_collect(self) -> None:
         self.active = None
+        self._calls.pending.clear()
         self.collect_cap = self._unit_collect_cap = _CollectionCapture()
         self.collection_reflections = 0
 
@@ -2081,7 +2053,7 @@ class _WorkerTracer:
                 continue
             self.tool_id = slot
             monitor.register_callback(slot, monitor.events.PY_START, self._on_start)
-            monitor.register_callback(slot, monitor.events.CALL, self._on_metadata_call)
+            monitor.register_callback(slot, monitor.events.CALL, self._calls.on_call)
             monitor.set_events(slot, monitor.events.PY_START)
             break
         self._set_backend()
@@ -2091,29 +2063,6 @@ class _WorkerTracer:
         self.backend = f"{mode}({self.granularity})+audit+environ"
         if self.capture_symbols:
             self.backend += "+symbols"
-
-    def _observe_external_metadata(self) -> None:
-        if _ACTIVE_TRACER is not self or (self.active is None and self.collect_cap is None):
-            return
-        owner = _repo_caller_rel(
-            self.root_str, self.root_lower, self.real_root_str, self.real_root_lower,
-            self.raw_root_str, self.raw_root_lower, self._caller_filename_cache,
-            via_dependency=True,
-        )
-        if owner is None:
-            return
-        # A dependency can cache an absent file, or a timestamp independent of
-        # file bytes. Retained module state must not survive a daemon request.
-        if owner == _EXTERNAL_IMPORT:
-            self._retained_collection_cap.taint_reasons.add("dynamic:external_file_read")
-        _record_audit_external_taint(self, self.active, self.collect_cap)
-
-    def _on_metadata_call(self, code, offset, function, first_arg):
-        # Never inspect attributes on an application-defined callable.
-        if type(function) is MethodType:
-            function = function.__func__
-        if id(function) in _METADATA_CALL_IDS:
-            self._observe_external_metadata()
 
     def _observe_metadata_lookup(self, frame):
         # importlib.metadata memoizes directory scans across tests. Account for
@@ -2153,14 +2102,9 @@ class _WorkerTracer:
             if self._repo_code_path(code)[0] is None:
                 return None
         rel, symlink = self._repo_code_path(code)
+        if self._calls.observe_start(code, sys._getframe(1), rel is None):
+            return None
         if rel is None:
-            # Project metadata probes are handled by the source graph.
-            # Observe actual calls from dependency code, including aliases,
-            # without instrumenting every call in pytest or the interpreter.
-            if _external_probe_caller(sys._getframe(1)):
-                monitor = sys.monitoring
-                monitor.set_local_events(self.tool_id, code, monitor.events.CALL)
-                self._metadata_observers[id(code)] = code
             # Exclude non-project code once. Project calls stay enabled so
             # every test and every fixture records its own dependencies.
             return sys.monitoring.DISABLE
@@ -2212,10 +2156,7 @@ class _WorkerTracer:
             slot, self.tool_id = self.tool_id, None
             monitor.set_events(slot, 0)
             monitor.register_callback(slot, monitor.events.PY_START, None)
-            for code in self._metadata_observers.values():
-                monitor.set_local_events(slot, code, 0)
-            self._metadata_observers.clear()
-            monitor.register_callback(slot, monitor.events.CALL, None)
+            self._calls.close(slot)
             if _FOLLOW_PYTHON_CHILDREN:
                 monitor.set_local_events(slot, _CHILD_RUN, 0)
                 monitor.register_callback(slot, monitor.events.PY_RETURN, None)
@@ -2485,6 +2426,7 @@ class _WorkerTracer:
             self.file_taint_accum.clear()
 
         self._active_item = item
+        self._calls.pending.clear()
         self.active = _ActiveTestCapture(
             nodeid=item.nodeid,
             file_path=rel_file,

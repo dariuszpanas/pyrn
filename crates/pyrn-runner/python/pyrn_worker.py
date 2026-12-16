@@ -234,6 +234,7 @@ def _trace_support() -> ModuleType:
         trace._is_under_dir = _session._is_under_dir
         trace._custom_collection_hook_active = _session._custom_collection_hook_active
         trace._stock_workspace_config_read = _session._stock_workspace_config_read
+        trace._DependencyCalls = _load_worker_module("calls")._DependencyCalls
         trace._WORKER_GLOBALS = _WORKER_GLOBALS
         trace._WORKER_MODULE_CODES = _WORKER_MODULE_CODES
         _session._TRACE = trace
@@ -962,6 +963,11 @@ def main() -> int:
                     break
                 if session_cwds:
                     recycle_reason = "worker restart required: session fixture changed directory"
+                    break
+                # Native wrappers can hold a cached value after its observed
+                # inputs change, even when checkout modules are invalidated.
+                if tracer is not None and tracer._calls.requires_restart:
+                    recycle_reason = "worker restart required: a dependency can retain observed inputs"
                     break
                 # Plugin objects survive the normal reset between daemon requests.
                 if retained.read_assets or retained.listed_dirs or retained.taint_reasons:

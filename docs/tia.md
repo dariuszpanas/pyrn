@@ -372,6 +372,12 @@ An ordinary run with neither option leaves it off.
    - The default `--trace-granularity file` accumulates executed files across
      tests in a file. Use `test` for per-item observations or `symbol` to also
      record qualified names in `executed_symbols`.
+   - The worker and standalone plugin use local call events in project and
+     dependency code to recognize filesystem metadata checks, including
+     checks passed as callbacks. When a helper can return a cached value,
+     later calls inherit its observed environment, file, and directory inputs.
+     This can rerun callers with different arguments to the same helper.
+     A daemon can restart the worker to clear retained state between requests.
    - The worker does not inspect interpreter bytecode or verify individual
      source lines. A call alone cannot establish which branch ran or which
      attributes it read. PyRN can retain broader dependencies in those cases.

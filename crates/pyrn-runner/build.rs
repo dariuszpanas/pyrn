@@ -208,7 +208,7 @@ fn bundle_worker() {
     println!("cargo:rerun-if-changed=python/pyrn_worker.py");
     let main = fs::read_to_string(root.join("pyrn_worker.py")).expect("read worker entry point");
     let mut modules = std::collections::BTreeMap::new();
-    for name in ["state", "options", "pytest", "django", "trace"] {
+    for name in ["state", "options", "pytest", "django", "trace", "calls"] {
         let path = root.join(format!("pyrn_worker_{name}.py"));
         println!("cargo:rerun-if-changed={}", path.display());
         modules.insert(name, fs::read_to_string(path).expect("read worker module"));
@@ -219,6 +219,14 @@ fn bundle_worker() {
     let worker = main.replace(marker, &format!("_BUNDLED_MODULES = {sources}"));
     let out = std::env::var_os("OUT_DIR").expect("cargo output directory");
     fs::write(Path::new(&out).join("pyrn_worker.py"), worker).expect("write bundled worker");
+
+    // Keep the exported plugin self-contained just like the worker.
+    println!("cargo:rerun-if-changed=python/pytest_pyrn_trace.py");
+    let plugin = fs::read_to_string(root.join("pytest_pyrn_trace.py")).expect("read trace plugin");
+    let marker = "from pyrn_worker_calls import _DependencyCalls";
+    assert_eq!(plugin.matches(marker).count(), 1);
+    let bundled = plugin.replace(marker, &modules["calls"]);
+    fs::write(Path::new(&out).join("pytest_pyrn_trace.py"), bundled).expect("write trace plugin");
 }
 
 fn main() {

@@ -311,6 +311,7 @@ async fn external_metadata_calls_preserve_reuse_for_unaffected_tests() {
         tmp.path(),
         "packages/vendor_options.py",
         r#"from os import stat as lookup
+import os.path as files
 from os.path import exists as present, isfile
 from pathlib import Path
 
@@ -336,9 +337,36 @@ def by_os():
 def by_file():
     return isfile("flag")
 
+def by_map():
+    return any(map(Path.exists, [Path("flag")]))
+
+def by_filter():
+    return list(filter(Path.is_file, [Path("flag")]))
+
+def by_partial():
+    from functools import partial
+    return partial(present, "flag")()
+
+def by_keyword():
+    paths = [Path("flag"), Path("missing")]
+    return sorted(paths, key=Path.exists)[0] == paths[0]
+
+def by_native_alias():
+    return max(["missing", "flag"], key=present) == "missing"
+
+def by_native_module():
+    return max(["missing", "flag"], key=files.exists) == "missing"
+
+def by_native_local():
+    from os.path import exists as check
+    return max(["missing", "flag"], key=check) == "missing"
+
 class Control:
-    def exists(self):
+    def exists(self, name=None):
         return False
+
+def by_lookalike():
+    return max(["missing", "flag"], key=Control().exists) == "missing"
 "#,
     );
     write(
@@ -352,6 +380,14 @@ def test_path(): assert not options.by_path()
 def test_dir(): assert not options.by_dir()
 def test_os(): assert not options.by_os()
 def test_file(): assert not options.by_file()
+def test_map(): assert not options.by_map()
+def test_filter(): assert not options.by_filter()
+def test_partial(): assert not options.by_partial()
+def test_keyword(): assert options.by_keyword()
+def test_native_alias(): assert options.by_native_alias()
+def test_native_module(): assert options.by_native_module()
+def test_native_local(): assert options.by_native_local()
+def test_lookalike(): assert options.by_lookalike()
 def test_control(): assert not options.Control().exists()
 "#,
     );
@@ -361,7 +397,7 @@ def test_control(): assert not options.Control().exists()
         "PYTHONPATH".into(),
         tmp.path().join("packages").to_string_lossy().into_owned(),
     );
-    seed_and_check_reuse(&opts, 7, 1).await;
+    seed_and_check_reuse(&opts, 15, 2).await;
     write(tmp.path(), "external.txt", "changed");
     write(&root, "flag", "");
     write(&root, "folder/file", "");
@@ -370,13 +406,158 @@ def test_control(): assert not options.Control().exists()
         &[
             "test_helpers.py::test_dir",
             "test_helpers.py::test_file",
+            "test_helpers.py::test_filter",
+            "test_helpers.py::test_keyword",
+            "test_helpers.py::test_map",
+            "test_helpers.py::test_native_alias",
+            "test_helpers.py::test_native_local",
+            "test_helpers.py::test_native_module",
             "test_helpers.py::test_os",
+            "test_helpers.py::test_partial",
             "test_helpers.py::test_path",
             "test_helpers.py::test_size",
             "test_helpers.py::test_stat",
         ],
-        7,
-        7,
+        15,
+        15,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cached_dependency_calls_keep_metadata_and_environment_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", "flag\n");
+    write(&root, "data/.keep", "");
+    write(&root, "data/value.txt", "good");
+    write(
+        tmp.path(),
+        "packages/vendor_settings.py",
+        r#"import os
+from functools import lru_cache
+from pathlib import Path
+
+@lru_cache
+def flag():
+    return Path("flag").exists()
+
+@lru_cache
+def mode():
+    return os.getenv("DEMO_SETTING")
+
+@lru_cache
+def entries():
+    return os.listdir("data")
+
+@lru_cache
+def text():
+    return Path("data/value.txt").read_text()
+
+def stable():
+    return True
+"#,
+    );
+    write(
+        &root,
+        "test_config.py",
+        r#"from vendor_settings import entries, flag, mode, stable, text
+
+def test_prime():
+    flag()
+    mode()
+    entries()
+    text()
+def test_entries(): assert "added.txt" not in entries()
+def test_text(): assert text() == "good"
+def test_flag(): assert not flag()
+def test_mode(): assert mode() == "good"
+def test_stable(): assert stable()
+"#,
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    opts.run
+        .env_overrides
+        .insert("DEMO_SETTING".into(), "good".into());
+    // Exercise the self-contained plugin with no worker helpers on sys.path.
+    write(
+        tmp.path(),
+        "packages/pytest_pyrn_trace.py",
+        pyrn_runner::EMBEDDED_TRACE_PLUGIN_PY,
+    );
+    let trace = tmp.path().join("standalone.json");
+    let plugin = Command::new(&opts.run.python_exe)
+        .current_dir(&root)
+        .envs(&opts.run.env_overrides)
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-p",
+            "pytest_pyrn_trace",
+            "--rootdir=.",
+            "--pyrn-trace-out",
+        ])
+        .arg(&trace)
+        .output()
+        .unwrap();
+    assert!(plugin.status.success(), "{plugin:?}");
+    let index = DynamicTraceIndex::load_json(&trace).unwrap();
+    let traces = &index.by_base_nodeid;
+    assert!(
+        traces["test_config.py::test_flag"]
+            .taint_reasons
+            .contains("dynamic:external_file_read")
+    );
+    assert!(
+        traces["test_config.py::test_mode"]
+            .env_vars_read
+            .contains("DEMO_SETTING")
+    );
+    assert!(
+        traces["test_config.py::test_entries"]
+            .listed_dirs
+            .contains("data")
+    );
+    assert!(
+        traces["test_config.py::test_text"]
+            .read_assets
+            .contains("data/value.txt")
+    );
+    let stable = &traces["test_config.py::test_stable"];
+    assert!(!stable.env_vars_read.contains("DEMO_SETTING"));
+    assert!(!stable.taint_reasons.contains("dynamic:external_file_read"));
+    // Metadata and ordinary directory listings must run. The environment
+    // reader, tracked file reader and unrelated helper can reuse their passes.
+    seed_and_check_reuse(&opts, 6, 3).await;
+    write(&root, "flag", "");
+    opts.run
+        .env_overrides
+        .insert("DEMO_SETTING".into(), "bad".into());
+    opts.cache = true;
+    let after = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(after.report.failed, 2, "{:?}", after.report.results);
+    assert!(after.report.results.iter().any(|row| {
+        row.nodeid == "test_config.py::test_stable" && row.outcome == TestOutcome::Cached
+    }));
+    // Changing a tracked directory can invalidate the whole test file.
+    write(&root, "data/added.txt", "");
+    write(&root, "data/value.txt", "bad");
+    compare_failures(
+        &opts,
+        &[
+            "test_config.py::test_entries",
+            "test_config.py::test_flag",
+            "test_config.py::test_mode",
+            "test_config.py::test_text",
+        ],
+        6,
+        6,
     )
     .await;
 }
