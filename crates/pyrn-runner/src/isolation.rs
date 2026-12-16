@@ -3003,8 +3003,13 @@ def _main():
                     reported = directory or cov.get_option("html:directory") or os.path.join(req["project_root"], "htmlcov")
                     generated_reports.append(f"html -> {reported}")
     except Exception as exc:
-        sys.stderr.write(f"coverage report failed: {exc}\n")
-        return 13
+        # pytest-cov compares an empty measurement with the requested floor
+        # as zero coverage. Other report failures remain operational errors.
+        if isinstance(exc, coverage.exceptions.NoDataError) and effective_fail_under > 0:
+            threshold_error = _check_fail_under(0.0, effective_fail_under, precision)
+        else:
+            sys.stderr.write(f"coverage report failed: {exc}\n")
+            return 13
 
     print("PYRN_COV_JSON:" + json.dumps({
         "merged": merged,

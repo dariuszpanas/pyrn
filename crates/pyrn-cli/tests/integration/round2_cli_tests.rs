@@ -243,6 +243,46 @@ fn cli_reporting_merges_worker_results_and_appends_coverage_sources() {
     }
     run(&["--cov-reset", "--", "--cov=test", "--cov-report="], 0);
     run(&["--cov", ".", "--cov-fail-under=0"], 0);
+
+    // lib has 2/3 lines covered. Including the tests would push it above
+    // 80%, hiding the failure if an empty CI variable became a bare --cov.
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = unit\naddopts = --cov=lib --cov-fail-under=80 --cov-report=json:gate.json --junitxml=gate.xml\n",
+    )
+    .unwrap();
+    let empty = run(&["--cov="], 1);
+    assert!(empty["coverage_threshold_error"].is_string(), "{empty}");
+    let gate = parse_json_stdout(&fs::read(repo.join("gate.json")).unwrap());
+    let files = gate["files"].as_object().unwrap();
+    assert_eq!(files.len(), 1, "{gate}");
+    assert_eq!(
+        Path::new(files.keys().next().unwrap()),
+        Path::new("lib").join("__init__.py")
+    );
+    run(&["--cov"], 0);
+    fs::remove_file(repo.join("gate.json")).unwrap();
+    fs::remove_file(repo.join("gate.xml")).unwrap();
+    run(&["--", "--cov-reset"], 0);
+    assert!(!repo.join("gate.json").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("gate.xml"))
+            .unwrap()
+            .matches("<testcase ")
+            .count(),
+        2
+    );
+    let missing = run(
+        &["--cov-reset", "--cov=pyrn_nonexistent_coverage_source"],
+        1,
+    );
+    assert!(
+        missing["coverage_threshold_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("total of 0")),
+        "{missing}"
+    );
+    assert!(!repo.join("gate.json").exists());
 }
 
 fn find_files_named(root: &Path, name: &str, out: &mut Vec<PathBuf>) {

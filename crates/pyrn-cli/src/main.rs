@@ -191,7 +191,7 @@ struct RunArgs {
     #[arg(
         long = "cov",
         num_args = 0..=1,
-        default_missing_value = "",
+        default_missing_value = report_options::BARE_COV,
         require_equals = true,
         value_delimiter = ','
     )]
@@ -2820,7 +2820,7 @@ mod tests {
         .expect("parse bare --cov and --deselect");
         match bare_cov.command {
             Commands::Run(r) => {
-                assert_eq!(r.cov, vec![""]);
+                assert_eq!(r.cov, vec![report_options::BARE_COV]);
                 assert_eq!(r.targets, vec!["tests/test_only.py"]);
                 assert_eq!(r.deselect, vec!["tests/test_only.py::test_skip_me"]);
             }

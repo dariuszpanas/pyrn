@@ -6,6 +6,10 @@ use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+// Clap needs a distinct default for a missing optional value. NUL cannot
+// appear in argv, whereas an explicit --cov= passes a real empty string.
+pub(super) const BARE_COV: &str = "\0";
+
 /// Accept pytest-cov's separate source argument, while retaining PyRN's bare
 /// flag before an explicit test file, node ID or tests directory. A target
 /// before the flag and a source joined with '=' are always unambiguous.
@@ -61,8 +65,10 @@ pub(super) fn normalize_coverage_args(args: &mut Vec<OsString>) {
 
 #[derive(Default)]
 struct ReportOptions {
-    sources: Vec<String>,
+    // Only a genuinely bare --cov (None) requests unfiltered measurement.
+    sources: Vec<Option<String>>,
     native_sources: Vec<String>,
+    sources_reset: bool,
     reports: Vec<String>,
     config: Option<PathBuf>,
     threshold: Option<f64>,
@@ -78,6 +84,7 @@ impl ReportOptions {
     fn reset_sources(&mut self) {
         self.sources.clear();
         self.native_sources.clear();
+        self.sources_reset = true;
         self.pytest_output = false;
     }
 
@@ -129,8 +136,7 @@ impl ReportOptions {
                     self.sources.push(
                         inline
                             .map(str::to_owned)
-                            .or_else(|| args.next_if(|v| !v.starts_with('-')))
-                            .unwrap_or_default(),
+                            .or_else(|| args.next_if(|v| !v.starts_with('-'))),
                     );
                 }
                 "--cov-reset" => self.reset_sources(),
@@ -168,7 +174,11 @@ impl ReportOptions {
         if args.cov_reset {
             self.reset_sources();
         }
-        self.sources.append(&mut args.cov);
+        self.sources.extend(
+            args.cov
+                .drain(..)
+                .map(|source| (source != BARE_COV).then_some(source)),
+        );
         self.native_sources.append(&mut args.cov_source);
         for report in args.cov_report.drain(..) {
             self.add_report(report);
@@ -183,7 +193,16 @@ impl ReportOptions {
 
     fn apply(self, args: &mut RunArgs, root: &Path) -> Result<()> {
         args.junitxml = self.junit;
-        args.no_cov = self.disabled;
+        let has_sources = !self.sources.is_empty() || !self.native_sources.is_empty();
+        // After a final reset, pytest-cov leaves reports and thresholds
+        // dormant. Explicit PyRN capture options still enable measurement.
+        let reset_only = self.sources_reset
+            && !has_sources
+            && !args.cov_sysmon
+            && args.cov_out.is_none()
+            && args.cov_include.is_empty()
+            && args.cov_omit.is_empty();
+        args.no_cov = self.disabled || reset_only;
         if args.no_cov {
             return Ok(());
         }
@@ -200,12 +219,25 @@ impl ReportOptions {
         }
         // A bare --cov removes pytest-cov's filter. The independent PyRN
         // --cov-source option still applies when explicitly requested.
-        args.cov = if self.sources.iter().any(String::is_empty) {
+        args.cov = if self.sources.iter().any(Option::is_none) {
             vec![String::new()]
         } else {
             self.sources
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .collect()
         };
-        args.cov_source = self.native_sources;
+        args.cov_source = self
+            .native_sources
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if has_sources && args.cov.is_empty() && args.cov_source.is_empty() {
+            bail!(
+                "empty coverage source. Specify --cov=PACKAGE or use bare --cov to measure all sources"
+            );
+        }
         args.cov_report = self.reports;
         args.cov_config = self.config;
         args.cov_fail_under = self.threshold;
@@ -309,7 +341,7 @@ mod tests {
         assert_eq!(args.targets, ["tests/test_cli.py"]);
         for target in ["tests", "tests/test_api.py::test_a", "test_api.py"] {
             let args = parse(&["--cov", target]);
-            assert_eq!(args.cov, [""]);
+            assert_eq!(args.cov, [BARE_COV]);
             assert_eq!(args.targets, [target]);
         }
         for source in [".", "test", "src/test"] {
@@ -407,6 +439,85 @@ mod tests {
         let bare = resolve(&["--cov", "--cov-source=lib"]);
         assert_eq!(bare.cov, [""]);
         assert_eq!(bare.cov_source, ["lib"]);
+    }
+
+    #[test]
+    fn explicit_empty_sources_never_remove_coverage_filters() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let resolve = |config: &str, env: &str, flags: &[&str]| {
+            std::fs::write(
+                root.join("pytest.ini"),
+                format!("[pytest]\naddopts = {config}\n"),
+            )
+            .unwrap();
+            let mut args = parse(flags);
+            apply_configured_reports(&mut args, root, root, Some(env)).map(|()| args)
+        };
+        for (config, env, flags) in [
+            ("--cov=lib --cov=", "", &[][..]),
+            ("--cov=lib", "--cov ''", &[]),
+            ("--cov=lib", "", &["--cov="]),
+            ("--cov=lib", "", &["--cov", ""]),
+            ("--cov=lib", "", &["--", "--cov="]),
+            ("--cov=lib", "", &["--", "--cov", ""]),
+            ("", "", &["--cov=lib,"]),
+        ] {
+            let args = resolve(config, env, flags).unwrap();
+            assert_eq!(args.cov, ["lib"]);
+        }
+        for (config, env, flags) in [
+            ("--cov=", "", &[][..]),
+            ("", "--cov=", &[]),
+            ("", "", &["--cov="]),
+            ("", "", &["--", "--cov", ""]),
+            ("", "", &["--cov-source= "]),
+        ] {
+            let error = resolve(config, env, flags).unwrap_err();
+            assert!(error.to_string().contains("empty coverage source"));
+        }
+        for (config, env, flags) in [
+            ("--cov=lib --cov", "", &[][..]),
+            ("--cov=lib", "--cov", &[]),
+            ("--cov=lib", "", &["--cov"]),
+            ("--cov=lib", "", &["--", "--cov"]),
+        ] {
+            assert_eq!(resolve(config, env, flags).unwrap().cov, [""]);
+        }
+        assert!(resolve("--cov=", "", &["--no-cov"]).unwrap().no_cov);
+    }
+
+    #[test]
+    fn final_reset_disables_pytest_coverage_unless_capture_is_requested_again() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        std::fs::write(root.join("pytest.ini"),
+            "[pytest]\naddopts = --cov=lib --cov-report=json:out.json --cov-fail-under=99 --junitxml=run.xml\n",
+        ).unwrap();
+        let resolve = |env: &str, flags: &[&str]| {
+            let mut args = parse(flags);
+            apply_configured_reports(&mut args, root, root, Some(env)).unwrap();
+            args
+        };
+        for args in [
+            resolve("--cov-reset", &[]),
+            resolve("--cov-context=test", &["--cov-reset"]),
+            resolve("", &["--cov=app", "--", "--cov-reset"]),
+        ] {
+            assert!(args.no_cov);
+            assert_eq!(args.junitxml, Some(root.join("run.xml")));
+        }
+        for flags in [
+            &["--cov-sysmon"][..],
+            &["--cov"],
+            &["--cov=app"],
+            &["--cov-source=app"],
+        ] {
+            let args = resolve("--cov-reset", flags);
+            assert!(!args.no_cov);
+            assert_eq!(args.cov_fail_under, Some(99.0));
+            assert_eq!(args.cov_report, ["json:out.json"]);
+        }
     }
 
     #[test]
