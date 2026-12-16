@@ -86,6 +86,9 @@ PyRN honors configured coverage thresholds and JUnit reports. A selection
 that unexpectedly collects no tests exits 5. Result caching is opt-in.
 Use `@pytest.mark.no_cache` for a test that depends on external state.
 For a fresh verification run, omit both `--cache` and `--tia`.
+When a plugin needs to see the full collection or assigns groups during
+collection, PyRN can keep those tests on one worker. Use `pyrn run --collect-only`
+to inspect the worker plan.
 
 ```sh
 pyrn doctor

@@ -57,6 +57,18 @@ registration and completion hooks that need the selected test bodies to run prev
 When a worker detects either condition, the runner also reruns the selection with its provisional
 cache exclusions removed.
 
+If you see `dynamic:opaque_native_import_callback`, a native callback during
+an import could have read an input PyRN cannot verify. The affected tests
+run again. An unchanged working tree alone cannot establish a cache hit.
+
+For a project with a `[project]` table outside a configured workspace,
+the runner can ignore standalone formatting and type-checker tables such
+as `[tool.ruff]` in the default cache key. A test that reads
+`pyproject.toml` still depends on its contents. Pytest options, their order,
+and changes to editable import mappings can invalidate cached results.
+An editable installer that runs unrecognized startup code may require a
+broader check of the checkout.
+
 !!! note "Package initializer hooks in 0.6.0"
     Passing results for a package with initializer hooks are reused together. The keys
     include the selected files and the dependency keys of all their tests. A miss in

@@ -170,6 +170,16 @@ Positional arguments before `--` are treated as target test files, directories, 
 pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=20 -- --setup-show
 ```
 
+PyRN uses `--trace` for dependency tracing. Interactive debugging needs
+a foreground terminal. Use `python -m pytest --pdb` to debug a failure or
+`python -m pytest --trace` to stop at the start of each test.
+
+If permissions prevent creating the cache directory, an ordinary run uses
+temporary storage and warns on stderr. The next run cannot reuse that
+temporary data. Daemon and failure-history commands still need persistent storage.
+For coverage, set `--cov-out` or `COVERAGE_FILE` to a writable, persistent
+location. PyRN stops if the coverage database would disappear after the run.
+
 ### Options
 
 | Flag | Short / Alias | Env var | Default | Description |
@@ -213,7 +223,11 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--lfnf <MODE>` | — | — | `all` | Behavior of `--lf` when no prior failures are recorded: `all` (run all selected tests) or `none` (skip execution and exit `0`). |
 | `--ff` | `--failed-first` | — | `false` | Prioritize previously failed test files at the front of the work queue, followed by the rest of the suite. |
 | `--test-timeout <SECS>` | — | — | `60` | Hard per-test watchdog timeout in seconds (clamped to `>= 1`). Collection watchdog scales with `2 * test_timeout` (no hardcoded 45 s floor). |
-| `--markers <EXPR>` | `-m` | — | unset | Pytest marker expression (`-m`). Included in CAS environment fingerprint when caching. |
+| `--markers <EXPR>` | `-m` | — | unset | Filter by a marker expression. Bare `--markers` lists markers without running tests. |
+| `-p <PLUGIN>` | — | — | empty | Load a plugin or use `no:NAME` to disable it. Repeat for multiple plugins. |
+| `--showlocals` | `-l` | — | `false` | Include local values in pytest tracebacks. |
+| `-r <CHARS>` | — | — | unset | Pass the short summary selection to pytest plugins. PyRN formats the final summary. |
+| `--color <MODE>` | — | — | unset | Choose `yes`, `no` or `auto` for pytest. The `no` option also selects plain PyRN output. |
 | `--keyword <EXPR>` | `-k` | — | unset | Pytest keyword expression (`-k`). Included in CAS environment fingerprint when caching. |
 | `--deselect <NODEID>` | — | — | empty | Deselect a specific pytest nodeid during collection (repeatable; forwarded to pytest workers). |
 | `--ignore <PATH>` | — | — | empty | Exclude a test file or directory from discovery and TIA (repeatable; merged with `.pyrn.toml` `ignore`). |
@@ -238,7 +252,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--no-sqlite-template` | — | — | `false` | Disable SQLite `:memory:` and file-backed migration template cloning. |
 | `--top-slow <N>` | `--durations` | — | `5` | Number of timings to show. `--durations=0` shows all timings. `--top-slow 0` disables timing diagnostics. |
 | `--show-failures <N>` | — | — | `20` | Maximum failure/fault/flake entries printed in human diagnostics. |
-| `--tb <STYLE>` | — | — | `auto` | Failure and collection-error traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
+| `--tb <STYLE>` | — | — | `auto` | Failure and collection-error traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `native` (Python traceback), `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
 | `--progress <MODE>` | — | — | `auto` | Select `auto`, `log` or `off` for progress on stderr. |
 | `--verbose` | `-v` / `-vv` | — | `0` | Show per-test output and forward verbosity to pytest for expanded assertion details. |
 | `--quiet` | `-q` | — | `false` | Decrease output verbosity (suppresses the `Diagnostics` panel unless `--top-slow`/`--durations` is explicitly set). |
@@ -497,7 +511,7 @@ pyrn config init --repo . [--force] [--json]
 ```
 
 - `config show` merges the active pytest config (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml` `[tool.pytest]` / `[tool.pytest.ini_options]`, `tox.ini`, or `setup.cfg`), `pyproject.toml` (`[tool.hatch]`, `[tool.setuptools]`, `[tool.poetry]`, `[tool.pyrn]`), and `.pyrn.toml` / `pyrn.toml` and prints the active settings.
-- `config init` writes a commented `.pyrn.toml` preserving detected `testpaths` (`["."]` when no pytest config sets `testpaths`) and `python_files`; fails with exit `2` if `.pyrn.toml` already exists unless `--force` is passed.
+- `config init` writes a commented `.pyrn.toml` preserving detected `testpaths` (`["."]` when no pytest config sets `testpaths`) and `python_files`; fails with exit `2` if `.pyrn.toml` already exists unless `--force` is passed. With `--force`, PyRN can replace a malformed `.pyrn.toml` if the other configuration files are valid.
 
 | Subcommand | Flag | Alias | Default | Description |
 | --- | --- | --- | --- | --- |

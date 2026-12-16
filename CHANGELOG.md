@@ -50,6 +50,23 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Keep nested pytest options and Windows junction paths when selecting tests.
+  Reject ambiguous option values before they can hide a failing test (#556).
+- Collect custom Python and data files through local and installed plugins.
+  Keep a single inventory for session collection hooks and dynamically
+  assigned worker groups. Count import-time skips in reports (#559).
+- Check installed plugin behavior at startup and avoid redundant work for
+  empty package initializers (#554, #558).
+- Preserve live session patches and verify retained application state before
+  reusing a daemon worker (#553).
+- Limit reflection tracking to the methods that need it, avoid attributing
+  unused file probes to tests and report unresolved native callbacks (#530, #561).
+- Keep verified editable installs and unrelated formatting configuration
+  changes from invalidating independent cached tests (#557).
+- Finish sibling tests after a test closes its output stream. Fall back to
+  coverage.py's C tracer when Python monitoring slots are busy (#555).
+- Support marker listings, recover broken project configuration on explicit
+  request and use temporary storage when a run cannot write its cache (#560).
 - Stop tracing solely for cache storage after an unverified audit callback
   prevents reuse. Keep explicit traces and impact analysis active (#544).
 - Track constructor inputs at the invocation that read them and share one

@@ -79,8 +79,11 @@ includes checkout, dependency installation and a pinned Action commit.
     requests four workers explicitly. Check [worker sizing](resource-budgeting.md)
     before choosing a count for a hosted runner or container.
 
-!!! note "`pytest-cov` flags in `addopts` are stripped automatically"
-    `pyrn` boots workers with `-p no:cov` and strips `--cov*` flags from `pyproject.toml`, `pytest.toml`, `pytest.ini`, and `PYTEST_ADDOPTS`. Always enable coverage explicitly via `cov-sysmon: "true"` or one of the `cov-*` action inputs (`cov-out`, `cov-source`, `cov-report`, `cov-fail-under`).
+!!! note "Configured coverage"
+    Starting in 0.8.0, PyRN applies supported `pytest-cov` options from project
+    `addopts` and `PYTEST_ADDOPTS` to the combined report. Additional coverage
+    sources accumulate. Use `--cov-reset` to clear earlier sources. If the
+    Action runs an older PyRN version, set the coverage inputs explicitly.
 
 ## TIA + CAS cache workflow
 
