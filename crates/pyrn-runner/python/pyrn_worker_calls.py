@@ -1,5 +1,6 @@
 """Call observations shared by the embedded worker and standalone trace plugin."""
 
+import _thread
 import bisect
 import heapq
 import itertools
@@ -17,6 +18,7 @@ from types import BuiltinFunctionType, FunctionType, MethodDescriptorType, Metho
 
 # Capture once. The tracer skips monitoring if frame access is unavailable.
 _getframe = getattr(sys, "_getframe", None)
+_thread_count = getattr(_thread, "_count", None)
 
 # os.stat and related metadata probes have no Python audit event. Match the
 # real functions by identity, including C implementations of os.path on Windows.
@@ -369,7 +371,12 @@ class _DependencyCalls:
             return False
         if dependency:
             self.dependencies[id(code)] = code
-            if _simple_dependency(code, frame):
+            # A concurrent Python thread can replace a scalar loop's
+            # global helper with a warmed native wrapper after PY_START.
+            # Keep CALL armed in that case, even if the thread finishes
+            # before the next iteration or the invoking test returns.
+            if (_thread_count is not None and _thread_count() == 0
+                    and _simple_dependency(code, frame)):
                 # Stay observable: rebinding even one helper, or receiving a
                 # callback instead of a scalar, must arm this same invocation.
                 return True
