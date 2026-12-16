@@ -3135,7 +3135,12 @@ fn compute_file_shard_count(
         median_tests,
         worker_test_share,
     );
-    if !has_history && subprocess_tests >= 2 && f.estimated_tests >= 4 {
+    if full_inventory && !has_history && subprocess_tests >= 2 {
+        // The module is already collected everywhere. Avoid bundling
+        // several expensive launches into one assignment while peers idle.
+        // The item index enforces actual fixture and group boundaries.
+        shards.max(subprocess_tests.min(workers).min(32))
+    } else if !has_history && subprocess_tests >= 2 && f.estimated_tests >= 4 {
         // Amortize each extra module import over roughly three launches.
         // A handful of slow parameter cases can outweigh a much larger file.
         let target = subprocess_tests.div_ceil(3).clamp(2, 32).min(workers);
@@ -4526,14 +4531,14 @@ def ordinary(fn):
                 count(children, false),
                 if plugins.is_some() { 1 } else { 3 }
             );
-            assert_eq!(count(children, true), 3);
+            assert_eq!(count(children, true), 8);
             let literal = file("tests/test_literal.py");
             assert_eq!(
                 crate::discovery::recorded_sharding_hints(&literal.abs_path).0,
                 7
             );
             assert_eq!(count(literal, false), if plugins.is_some() { 1 } else { 3 });
-            assert_eq!(count(literal, true), 3);
+            assert_eq!(count(literal, true), 7);
             for name in ["dynamic", "indirect", "scoped"] {
                 let control = file(&format!("tests/test_{name}.py"));
                 assert_eq!(
