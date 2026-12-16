@@ -4750,6 +4750,7 @@ async fn run_worker_loop(
                     WorkerEvent::UnitCollectError {
                         collect_ms,
                         error,
+                        additional_errors,
                         collection_skips,
                         dynamic_plugin_registered,
                         ..
@@ -4768,25 +4769,30 @@ async fn run_worker_loop(
                                 true,
                             );
                         }
-                        let message = format!("{}: {error}", unit.paths.join(","));
-                        let mut errors = collect_errors.lock().await;
-                        if unit.shard_total == 1
-                            || unit.paths.len() == 1
-                            || !errors.contains(&message)
-                        {
-                            errors.push(message);
-                            if record_failure_and_notify(
+                        let added = {
+                            let mut errors = collect_errors.lock().await;
+                            let before = errors.len();
+                            for message in std::iter::once(error).chain(additional_errors) {
+                                if unit.shard_total == 1 || !errors.contains(&message) {
+                                    errors.push(message);
+                                }
+                            }
+                            errors.len() - before
+                        };
+                        if added > 0
+                            && record_failure_and_notify(
                                 &failure_count,
                                 maxfail,
                                 &maxfail_notify,
-                                1,
-                            ) {
-                                hit_maxfail_locally = true;
-                            }
+                                added,
+                            )
+                        {
+                            hit_maxfail_locally = true;
                         }
-                        drop(errors);
                         progress.collected(&unit.unit_id, 0);
-                        progress.on_collection_error();
+                        for _ in 0..added {
+                            progress.on_collection_error();
+                        }
                         progress.on_unit_finished();
                         unit_finished = true;
                     }

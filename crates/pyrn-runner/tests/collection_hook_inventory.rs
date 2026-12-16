@@ -546,3 +546,49 @@ def shared(): return 1
         report.warnings
     );
 }
+
+#[tokio::test]
+async fn junit_keeps_one_error_per_failed_collector_across_inventory_copies() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = &run.project_root;
+    fs::write(
+        root.join("conftest.py"),
+        "def pytest_collection_finish(session): pass\n",
+    )
+    .unwrap();
+    for i in 0..4 {
+        fs::write(root.join(format!("tests/test_{i}.py")), "import warnings\nwarnings.warn('deprecated', DeprecationWarning)\ndef test_it(): pass\n").unwrap();
+    }
+    run.extra_pytest_args = vec!["-W".into(), "error::DeprecationWarning".into()];
+    for workers in [1, 2] {
+        run.workers = Some(workers);
+        let report = execute_unified_run(&UnifiedRunOptions {
+            run: run.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .report;
+        assert_eq!(
+            (report.exit_code, report.collection_errors.len()),
+            (2, 4),
+            "{report:?}"
+        );
+        let xml = pyrn_runner::diagnostics::format_junit_xml(&report, "warnings");
+        assert_eq!(xml.matches("<error type=").count(), 4, "{xml}");
+        for i in 0..4 {
+            let path = format!("tests/test_{i}.py: ");
+            assert_eq!(
+                report
+                    .collection_errors
+                    .iter()
+                    .filter(|error| error.starts_with(&path))
+                    .count(),
+                1,
+                "{xml}"
+            );
+        }
+    }
+}

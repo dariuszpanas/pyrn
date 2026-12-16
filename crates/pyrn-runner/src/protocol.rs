@@ -240,6 +240,8 @@ pub enum WorkerEvent {
         unit_id: String,
         collect_ms: f64,
         error: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_errors: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         collection_skips: BTreeMap<String, String>,
         #[serde(default)]

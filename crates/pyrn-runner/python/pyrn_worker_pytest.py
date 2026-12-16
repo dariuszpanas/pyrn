@@ -512,7 +512,9 @@ class _WorkerPlugin:
 
     def pytest_collectreport(self, report: Any) -> None:
         if report.failed:
-            self.collection_errors.append(str(report.longrepr))
+            nid = getattr(report, "nodeid", None)
+            path = nid.partition("::")[0] if isinstance(nid, str) else ""
+            self.collection_errors.append(f"{path}: {report.longrepr}" if path else str(report.longrepr))
             return
         nid = getattr(report, "nodeid", None)
         stack = self._collectors_by_nodeid.get(nid) if isinstance(nid, str) else None

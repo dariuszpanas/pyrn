@@ -1447,16 +1447,18 @@ def main() -> int:
                             _options._checkpoint_coverage_fast(active_cov)
                 worker_had_collect_errors = True
                 worker_prior_non_static_files = True
-                if worker_plugin.collection_errors and collect_error:
-                    err_text = "\n".join(worker_plugin.collection_errors) + "\n" + collect_error
-                else:
-                    err_text = collect_error or "\n".join(worker_plugin.collection_errors)
+                # One pytest CollectReport per failed collector, even when
+                # several modules share a worker or a full hook inventory.
+                errors = list(worker_plugin.collection_errors)
+                if collect_error:
+                    errors.append(f"{','.join(paths)}: {collect_error}")
                 err_payload: dict[str, Any] = {
                     "event": "unit_collect_error",
                     "unverified_audit_callback": _TRACE._UNVERIFIED_AUDIT_CALLBACK,
                     "unit_id": unit_id,
                     "collect_ms": collect_ms,
-                    "error": err_text,
+                    "error": errors[0],
+                    "additional_errors": errors[1:],
                 }
                 if worker_plugin.collection_skips and shard_index == 0:
                     err_payload["collection_skips"] = worker_plugin.collection_skips
