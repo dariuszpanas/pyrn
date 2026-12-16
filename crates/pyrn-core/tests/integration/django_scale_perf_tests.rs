@@ -732,8 +732,25 @@ fn django_3000_file_scale_plan_and_impact_stay_subsecond_with_linear_hub_edges()
         },
     );
     let plan_wall_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
-    // Every importer of `svc_00.py` only imports `compute_0`, so editing `compute_1` prunes all of them!
-    assert_eq!(plan.selected_files.len(), 0);
+    // Every importer uses only compute_0. The edit alone selects nothing,
+    // while a cold run still checks the settings consumers of DEPLOY_REGION.
+    let edit_only = graph.compute_impact_with_symbols(
+        &[ChangedFileSpec::with_symbols(
+            "apps/app_00/services/svc_00.py",
+            ChangedSymbols::Some {
+                names: ["compute_1".to_owned()].into_iter().collect(),
+            },
+        )],
+        ConfidenceTier::StrictImpacted,
+    );
+    assert_eq!(edit_only.impacted_test_files, 0);
+    assert_eq!(plan.selected_files.len(), 800);
+    assert!(
+        plan.impact
+            .impacted
+            .iter()
+            .all(|test| test.reasons == ["dynamic:unversioned_input"])
+    );
     assert!(plan.impact.symbol_pruned_edges > 0);
     assert!(
         plan_wall_ms < 8_000.0,
