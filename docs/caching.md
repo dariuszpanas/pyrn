@@ -60,8 +60,9 @@ cache exclusions removed.
 When a collection hook needs the complete inventory, PyRN bypasses
 cached results. A partial hit could change the items pytest passes to the
 hook. Each worker collects the full selection before running its share of
-the files. PyRN checks that workers agree on the selected tests and their
-owners. A disagreement fails the run.
+the files. Explicit test IDs limit what the hook sees. A retry preserves
+that selection while running only the failures. PyRN checks that workers
+agree on the selected tests and their owners. A disagreement fails the run.
 
 Files sharing package fixtures or a named worker group stay together.
 A cache miss can require other members to run again. Groups assigned
@@ -304,6 +305,12 @@ baseline. It selects the full suite when Django settings, explicit plugins
 or an inspected environment indicate possible hooks. Use `--python` to
 identify the environment for a plan. PyRN inspects it without starting it.
 An explicit `--changed` list describes source changes only.
+
+An ignored file can appear or change size without a Git diff. When
+PyRN cannot verify the input to an existence or metadata check, impact
+selection keeps the affected tests. For example, a helper calling
+`Path(name).exists()` may require a rerun even after a successful cache
+seed.
 
 The new cache partition discards passes recorded before these checks.
 PyRN checks source hashes before reusing its mirrored installed-package

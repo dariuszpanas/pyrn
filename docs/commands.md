@@ -149,12 +149,19 @@ Write a value as `--option=value` or place a target before the plugin flag.
 PyRN combines coverage and JUnit options from pytest configuration,
 `PYTEST_ADDOPTS`, the command line and the arguments after `--`. Coverage
 sources accumulate until `--cov-reset`. Explicit report paths and thresholds
-take precedence. PyRN writes one combined JUnit report across workers.
+take precedence. PyRN writes one combined JUnit report across workers,
+with one error per failed collector even when several workers see it.
 For example, a configured `--cov-fail-under=95` still applies when you pass
 `--cov-report=term`. A failed coverage gate returns 1 even if all tests pass.
 Explicitly disable coverage with `--no-cov` or clear configured options with
 `-o addopts=`. Unsupported reporting options such as `--cov-context` produce
 an error. Use pytest directly if the project requires those features.
+
+A bare `--cov` measures all sources. An explicitly empty source such as
+`--cov=` leaves other named sources in effect and raises a usage error
+if it is the only source. This can catch an empty variable in CI.
+A final `--cov-reset` without a new source leaves inherited pytest-cov
+reports and thresholds inactive. JUnit reporting remains independent.
 
 When you start PyRN below a project root, it keeps your working directory
 for relative pytest ignore rules, coverage configuration, and report paths.

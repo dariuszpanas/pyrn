@@ -59,6 +59,15 @@ All notable changes to `pyrn` are recorded here and summarized in the root
   the tests or their assigned worker (#564).
 - Retire daemon workers when a hook leaves new attributes on pytest’s
   session or configuration that could change the next run (#566).
+- Keep configured coverage targets when a later source expands to an empty
+  string. A final `--cov-reset` clears inherited sources and leaves JUnit
+  reporting enabled (#567).
+- Recheck tests that use file metadata or computed existence checks when
+  Git cannot see the input change (#568).
+- Apply explicit test IDs before collection hooks inspect the selected
+  items. Retries still see the original selection (#569).
+- Report each failed collector separately in JUnit XML, including when
+  workers collect the same modules (#570).
 - Check installed plugin behavior at startup and avoid redundant work for
   empty package initializers (#554, #558).
 - Preserve live session patches and verify retained application state before
