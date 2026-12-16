@@ -33,17 +33,26 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify tag matches package versions
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Verify workspace and Python package versions
         shell: bash
         run: |
           set -euo pipefail
-          TAG_VER="${GITHUB_REF_NAME#v}"
-          PY_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
-          RS_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
-          echo "tag=$TAG_VER pyproject=$PY_VER cargo=$RS_VER"
-          test "$TAG_VER" = "$PY_VER"
-          test "$TAG_VER" = "$RS_VER"
+          args=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            args+=(--tag "$GITHUB_REF_NAME")
+          fi
+          uv run --no-project --python 3.12 python scripts/check_release_versions.py "${args[@]}"
+
+      # A first upload cannot use the existing crates' trusted publisher.
+      # Verify it before any registry job starts, including PyPI.
+      - name: Verify first pyrn-win32 publication against the release commit
+        if: github.ref == 'refs/tags/v0.8.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 60 https://static.crates.io/crates/pyrn-win32/pyrn-win32-0.8.0.crate |
+            tar -xzO pyrn-win32-0.8.0/.cargo_vcs_info.json |
+            uv run --no-project --python 3.12 python scripts/check_release_versions.py --published-commit "$GITHUB_SHA"
 
       - name: Format, clippy, and pure-core checks
         run: |
@@ -278,4 +287,11 @@ jobs:
       - name: Publish workspace crates to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
-        run: cargo publish --workspace --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$GITHUB_REF" == refs/tags/v0.8.0 ]]; then
+            args+=(--exclude pyrn-win32)
+          fi
+          cargo publish --workspace --locked "${args[@]}"

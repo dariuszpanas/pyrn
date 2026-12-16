@@ -216,7 +216,12 @@ once smoke checks finish.
    and source distribution against the same commit.
 4. Before pushing a version tag, confirm the release is approved, review the
    open issue list again and verify the final `main` tree and CI results.
-   Pushing a `v*` tag starts publication to GitHub, PyPI and crates.io.
+5. For 0.8.0 only, publish the new `pyrn-win32` crate from that clean,
+   approved commit before tagging. Verify the published package and configure
+   trusted publishing for the Release workflow. The tag workflow checks the
+   crate's source commit and excludes this first upload from its workspace
+   publish. Subsequent versions of every crate go through Actions.
+6. Pushing a `v*` tag starts publication to GitHub, PyPI and crates.io.
 
 ## Building and verifying documentation locally
 
