@@ -595,19 +595,34 @@ pub fn git_sibling_imports_changed(
     pythonpath: Option<&str>,
     configured_paths: &[String],
 ) -> Result<bool> {
+    let roots = git_import_roots(project_root, pythonpath, configured_paths)?;
+    // Source-only plans have no previous snapshot of external files.
+    Ok(!roots.external.is_empty() || roots.siblings_changed(project_root, base_ref)?)
+}
+
+#[derive(Default)]
+pub struct GitImportRoots {
+    checkout: std::path::PathBuf,
+    paths: BTreeSet<String>,
+    pub external: Vec<std::path::PathBuf>,
+}
+
+/// Separate files covered by a Git diff from external interpreter inputs.
+pub fn git_import_roots(
+    project_root: &Path,
+    pythonpath: Option<&str>,
+    configured_paths: &[String],
+) -> Result<GitImportRoots> {
+    let mut roots = GitImportRoots::default();
     if pythonpath.is_none_or(str::is_empty) && configured_paths.is_empty() {
-        return Ok(false);
+        return Ok(roots);
     }
     let prefix = git_repo_prefix(project_root);
-    if prefix.is_empty() {
-        return Ok(false);
-    }
     let project = strip_windows_verbatim_prefix(&project_root.canonicalize()?);
     let checkout = project
         .ancestors()
         .nth(Path::new(&prefix).components().count())
         .context("resolve Git worktree for sibling imports")?;
-    let mut paths = BTreeSet::new();
     for entry in pythonpath
         .into_iter()
         .flat_map(std::env::split_paths)
@@ -628,6 +643,7 @@ pub fn git_sibling_imports_changed(
             }
         };
         let Ok(relative) = resolved.strip_prefix(checkout) else {
+            roots.external.push(resolved);
             continue;
         };
         if !resolved.starts_with(&project) {
@@ -635,47 +651,58 @@ pub fn git_sibling_imports_changed(
                 .to_str()
                 .context("non-UTF8 sibling path")?
                 .replace('\\', "/");
-            paths.insert(format!(
+            roots.paths.insert(format!(
                 ":(literal){}",
                 if rel.is_empty() { "." } else { &rel }
             ));
         }
     }
-    if paths.is_empty() {
-        return Ok(false);
+    if !roots.paths.is_empty() {
+        roots.checkout = checkout.to_owned();
+        // PYTHONPATH=.. can include both the project and siblings.
+        roots.paths.insert(format!(
+            ":(exclude,literal){}",
+            prefix.trim_end_matches('/')
+        ));
     }
-    // PYTHONPATH=.. can include both the project and siblings.
-    paths.insert(format!(
-        ":(exclude,literal){}",
-        prefix.trim_end_matches('/')
-    ));
-    let base = resolve_git_base_ref(project_root, base_ref)?;
-    let diff = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
-        .args([
-            "diff",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-renames",
-            &base,
-            "--",
-        ])
-        .args(&paths)
-        .output()?;
-    if !diff.status.success() {
-        return Ok(true);
+    Ok(roots)
+}
+
+impl GitImportRoots {
+    pub fn siblings_changed(&self, project_root: &Path, base_ref: &str) -> Result<bool> {
+        let paths = &self.paths;
+        let checkout = &self.checkout;
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        let base = resolve_git_base_ref(project_root, base_ref)?;
+        let diff = Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args([
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-renames",
+                &base,
+                "--",
+            ])
+            .args(paths)
+            .output()?;
+        if !diff.status.success() {
+            return Ok(true);
+        }
+        let untracked = Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+            .args(paths)
+            .output()?;
+        Ok(!untracked.status.success()
+            || std::str::from_utf8(&untracked.stdout)?
+                .split_terminator('\0')
+                .any(|p| !is_untracked_build_or_cache_noise(p)))
     }
-    let untracked = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
-        .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
-        .args(paths)
-        .output()?;
-    Ok(!untracked.status.success()
-        || std::str::from_utf8(&untracked.stdout)?
-            .split_terminator('\0')
-            .any(|p| !is_untracked_build_or_cache_noise(p)))
 }
 
 fn workspace_preimages(

@@ -922,6 +922,122 @@ async fn changed_helper_selects_doctest_with_or_without_a_trace() {
 }
 
 #[tokio::test]
+async fn cold_impact_checks_unversioned_readers_before_the_first_trace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", ".env\n");
+    write(&root, ".env", "wrong");
+    write(tmp.path(), "external.txt", "wrong");
+    write(
+        &root,
+        "test_dot.py",
+        "from pathlib import Path\ndef test_dot(): assert Path('.env').read_text() == 'ok'\n",
+    );
+    write(
+        &root,
+        "test_external.py",
+        "from pathlib import Path\ndef test_outside(): assert Path('../external.txt').read_text() == 'ok'\n",
+    );
+    write(
+        &root,
+        "reader.py",
+        "import os\ndef setting(): return os.getenv('DEMO_SETTING')\n",
+    );
+    write(
+        &root,
+        "test_env.py",
+        "from reader import setting\ndef test_setting(): assert setting() == 'ok'\n",
+    );
+    write(&root, "test_other.py", "def test_ok(): pass\n");
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run
+        .env_overrides
+        .insert("DEMO_SETTING".into(), "wrong".into());
+    opts.tia = true;
+    let out = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (
+            out.report.exit_code,
+            out.report.tests_selected,
+            out.report.failed
+        ),
+        (1, 3, 3),
+        "{:?}",
+        out.report.results
+    );
+}
+
+#[tokio::test]
+async fn outside_search_root_and_django_settings_need_a_current_baseline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let lib = tmp.path().join("external");
+    write(&lib, "demo.py", "VALUE = 1\n");
+    write(
+        &root,
+        "test_demo.py",
+        "from demo import VALUE\ndef test_value(): assert VALUE == 1\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run
+        .env_overrides
+        .insert("PYTHONPATH".into(), lib.to_string_lossy().into_owned());
+    opts.tia = true;
+    assert_eq!(execute_unified_run(&opts).await.unwrap().report.passed, 1);
+    opts.cache = true;
+    assert_eq!(execute_unified_run(&opts).await.unwrap().report.passed, 1);
+    assert_eq!(
+        execute_unified_run(&opts)
+            .await
+            .unwrap()
+            .report
+            .tests_selected,
+        0
+    );
+    opts.run
+        .env_overrides
+        .insert("DJANGO_SETTINGS_MODULE".into(), "demo".into());
+    assert_eq!(execute_unified_run(&opts).await.unwrap().report.passed, 1);
+    write(&lib, "demo.py", "VALUE = 22\n");
+    for cache in [false, true] {
+        opts.cache = cache;
+        let out = execute_unified_run(&opts).await.unwrap();
+        assert_eq!(out.report.failed, 1, "{:?}", out.report.results);
+    }
+}
+
+#[tokio::test]
+async fn package_markdown_is_runtime_data_in_a_cold_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, "src/demo/__init__.py", "");
+    write(&root, "src/demo/prompt.md", "good");
+    write(
+        &root,
+        "test_demo.py",
+        "from pathlib import Path\ndef test_prompt(): assert Path('src', 'demo', 'prompt' + '.md').read_text() == 'good'\n",
+    );
+    commit_baseline(&root);
+    write(&root, "src/demo/prompt.md", "bad");
+    let tree = InMemoryTree::load_from_fs(&root).unwrap();
+    let plan = plan_python_tests(
+        None,
+        &tree,
+        None,
+        &PlanOptions {
+            explicit_changed: Some(vec![ChangedFileSpec::all("src/demo/prompt.md")]),
+            ..PlanOptions::default()
+        },
+    );
+    assert_eq!(plan.selected_files, ["test_demo.py"]);
+    let mut opts = options(tmp.path(), &root);
+    opts.tia = true;
+    assert_eq!(execute_unified_run(&opts).await.unwrap().report.failed, 1);
+}
+
+#[tokio::test]
 async fn clean_diff_rechecks_traced_environment_and_ignored_assets_only() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");

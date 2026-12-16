@@ -130,6 +130,7 @@ pub(crate) fn ambient_runtime_fingerprint(env_map: &BTreeMap<String, String>) ->
                     // Only the caller's value is stable. Generated per-worker
                     // ranges are intentionally absent from the ambient map.
                     | "DJANGO_LIVE_TEST_SERVER_ADDRESS"
+                    | "DJANGO_SETTINGS_MODULE"
                     | "PYTHONUTF8"
                     | "PYTHONIOENCODING"
                     | "PYTHONWARNDEFAULTENCODING"

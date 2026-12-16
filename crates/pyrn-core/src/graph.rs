@@ -4578,6 +4578,38 @@ impl DependencyGraph {
         }
         unversioned_input_files.extend(unindexed_probes.iter().cloned());
 
+        // A clean diff is not a baseline for environment or untracked
+        // file reads. Before observing a test, follow executable imports
+        // back from these inputs. Keep this separate from existence probes,
+        // which must also block result hits even with a trace.
+        let mut pending: Vec<_> = py_files
+            .iter()
+            .filter(|(_, py)| {
+                py.uses_unresolvable_content_asset_io
+                    || py.uses_unresolvable_audited_asset_io
+                    || py
+                        .asset_path_refs
+                        .iter()
+                        .any(|p| !raw_hashes.contains_key(p) && !all_dirs.contains(p))
+            })
+            .map(|(path, _)| node_index[path] as usize)
+            .collect();
+        visited.clear();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let file = &node_names[id];
+            if is_test_node[id] && dynamic.is_none_or(|idx| !idx.by_test_file.contains_key(file)) {
+                unversioned_input_files.insert(file.clone());
+            }
+            pending.extend(
+                rev_exec_adj[id]
+                    .iter()
+                    .filter_map(|&(caller, asset_only)| (!asset_only).then_some(caller as usize)),
+            );
+        }
+
         // Precompute `potential_source_introspection_test_files` via multi-source reverse BFS,
         // retaining `seen_si` for narrowing symbol-aware namespace/fallback closure proofs below.
         let mut potential_source_introspection_test_files: BTreeSet<String> = BTreeSet::new();
@@ -4685,6 +4717,11 @@ impl DependencyGraph {
             .filter(|(_, s)| !s.is_empty())
             .map(|(k, s)| (k, s.into_iter().collect()))
             .collect();
+        for file in file_transitive_env_vecs.keys() {
+            if dynamic.is_none_or(|idx| !idx.by_test_file.contains_key(file)) {
+                unversioned_input_files.insert(file.clone());
+            }
+        }
 
         type VerifiedTraceFlags = (bool, bool, bool, bool, bool);
         let (test_safety, verified_trace_flags): (Vec<CacheSafety>, Vec<VerifiedTraceFlags>) =
@@ -13676,7 +13713,9 @@ fn is_known_unreferenced_safe_file(rel: &str, helm_chart_roots: &BTreeSet<String
         return false;
     }
     // Never treat files inside test/fixture directories as unconditionally safe doc/image noise.
-    if lower.starts_with("tests/")
+    if lower.starts_with("src/")
+        || lower.contains("/src/")
+        || lower.starts_with("tests/")
         || lower.contains("/tests/")
         || lower.starts_with("fixtures/")
         || lower.contains("/fixtures/")

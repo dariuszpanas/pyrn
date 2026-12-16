@@ -940,6 +940,15 @@ pub async fn execute_unified_run_with_empty_exit_code(
     // Resolve TIA diff specs and base-commit Django signals BEFORE building the dependency graph
     // so deleting or editing away the last Django marker or import in the candidate tree cannot
     // disable Django classification or deletion recovery under `unknown_path_policy = "mapped_only"`.
+    let import_roots = if opts.tia || opts.cache {
+        pyrn_core::git_replay::git_import_roots(
+            &project_root,
+            env_pythonpath,
+            &effective_discovery.extra_pythonpath,
+        )
+    } else {
+        Ok(Default::default())
+    };
     let mut deletion_base = None;
     let precomputed_tia_diff: Option<std::result::Result<Vec<ChangedFileSpec>, String>> = if opts
         .tia
@@ -993,13 +1002,9 @@ pub async fn execute_unified_run_with_empty_exit_code(
             let base = opts.base_ref.as_deref().unwrap_or("HEAD");
             match git_changed_specs_with_deletion_base(&project_root, base, &pyrn_cfg, &tree) {
                 Ok(_)
-                    if pyrn_core::git_replay::git_sibling_imports_changed(
-                        &project_root,
-                        base,
-                        env_pythonpath,
-                        &effective_discovery.extra_pythonpath,
-                    )
-                    .unwrap_or(true) =>
+                    if import_roots.as_ref().map_or(true, |roots| {
+                        roots.siblings_changed(&project_root, base).unwrap_or(true)
+                    }) =>
                 {
                     Some(Err(
                         "sibling Python import root changed or could not be verified".to_owned(),
@@ -1028,16 +1033,33 @@ pub async fn execute_unified_run_with_empty_exit_code(
         .with_file_name(format!("dynamic_traces_{project_fp_prefix}.json"));
     let t_trace_load = Instant::now();
     let local_trace = read_trace_text(&persisted_trace_path);
-    let ambient = env_fp::ambient_runtime_fingerprint(&env_map);
+    let mut ambient = env_fp::ambient_runtime_fingerprint(&env_map);
+    let mut requires_baseline = env_fp::env_get(&env_map, "DJANGO_SETTINGS_MODULE").is_some();
+    let mut import_roots_verified = import_roots.is_ok();
+    if let Ok(roots) = &import_roots
+        && !roots.external.is_empty()
+    {
+        requires_baseline = true;
+        let mut hasher = blake3::Hasher::new();
+        for path in &roots.external {
+            hasher.update(path.as_os_str().as_encoded_bytes());
+            hasher.update(&[0]);
+        }
+        import_roots_verified =
+            env_fp::hash_extra_search_paths(&mut hasher, &roots.external, &project_root, None)
+                .is_some();
+        ambient.push_str(&hasher.finalize().to_hex());
+    }
     // Native libraries and the interpreter can consume e.g. TZ and LC_* before
     // Python can observe a read. Git cannot attribute a change to specific tests.
-    let ambient_changed = local_trace.as_deref().is_some_and(|raw| {
-        #[derive(serde::Deserialize)]
-        struct Stamp<'a> {
-            ambient_runtime: &'a str,
-        }
-        !serde_json::from_str::<Stamp<'_>>(raw).is_ok_and(|s| s.ambient_runtime == ambient)
-    });
+    let ambient_changed = !import_roots_verified
+        || local_trace.as_deref().map_or(requires_baseline, |raw| {
+            #[derive(serde::Deserialize)]
+            struct Stamp<'a> {
+                ambient_runtime: &'a str,
+            }
+            !serde_json::from_str::<Stamp<'_>>(raw).is_ok_and(|s| s.ambient_runtime == ambient)
+        });
     let mut dynamic_idx = if let Some(ref loaded) = loaded_trace_in {
         drop(local_trace);
         loaded.clone()
@@ -2408,12 +2430,13 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 merged_traces_backend(Some(&dynamic_idx), &merged_list, Some(&report));
             // A failing or filtered run must not certify untouched cases
             // under a different environment. Require a complete refresh.
-            let stamp = if ambient_changed
-                && (report.exit_code != 0
-                    || !resolved_targets.is_empty()
-                    || !merged_list
-                        .iter()
-                        .all(|trace| executed_full_files.contains(&trace.file_path)))
+            let stamp = if !import_roots_verified
+                || ambient_changed
+                    && (report.exit_code != 0
+                        || !resolved_targets.is_empty()
+                        || !merged_list
+                            .iter()
+                            .all(|trace| executed_full_files.contains(&trace.file_path)))
             {
                 "unverified"
             } else {
