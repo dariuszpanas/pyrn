@@ -7,10 +7,9 @@
 //!   group/world-accessible (`mode & 0o077 != 0` on Unix) cache files or directories (or
 //!   unwritable/read-only cache directories) silently trigger a fresh recomputation without
 //!   returning an error.
-//! - **No mtime-only trust on Windows**: matching `env_fp.rs`, safe Rust on Windows lacks an
-//!   unforgeable `ctime`, so every visited `.py` and `entry_points.txt` proof is verified via
-//!   parallel BLAKE3 content hashing on Windows. On Unix, `(size, mtime_ns, ctime_ns, dev/ino)`
-//!   is trusted only outside a 2-second recency guard (falling back to BLAKE3 inside the guard).
+//! - **No mtime-only trust**: verify size, write time, change time and file identity
+//!   outside a 2-second recency guard. On Windows, only large local NTFS files
+//!   with handle-based metadata qualify. All other cases fall back to BLAKE3.
 //! - **Symlink & shadowing resistance**: every positive probe records its canonical path; every
 //!   negative file probe is verified still absent (`NotFound`/`NotADirectory` or non-file) and
 //!   every negative directory probe is verified still non-directory (`NotFound`/`NotADirectory`
@@ -57,9 +56,6 @@ const MAX_MEM_PLUGIN_ENTRIES: usize = 256;
 
 /// Minimum age (2 seconds) before Unix `(size, mtime_ns, ctime_ns, dev/ino)` may skip hashing.
 const MTIME_RECENCY_GUARD_NS: i128 = 2_000_000_000;
-
-/// Only Unix exposes unforgeable `ctime` + `(dev, ino)` in safe Rust `std::fs::Metadata`.
-const HAS_PERSISTENT_STAT_CACHE: bool = cfg!(unix);
 
 /// Per-invocation cache hit/miss counters returned by test/diagnostic helpers (zero shared global
 /// counter cross-talk across parallel tests).
@@ -353,6 +349,18 @@ fn stat_tuple(meta: &fs::Metadata) -> Option<(u64, i128, i128, u64)> {
     Some((meta.len(), mtime_ns, ctime_ns, extra_id))
 }
 
+fn proof_stamp(path: &Path, meta: &fs::Metadata) -> Option<(u64, i128, i128, u64)> {
+    #[cfg(windows)]
+    if let Some(st) = crate::windows_stat::large_file(path, meta.len())
+        && st.modified == system_time_to_ns(meta.modified().ok()?)
+    {
+        return Some((st.size, st.modified, st.changed, st.identity));
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    stat_tuple(meta)
+}
+
 /// Read raw bytes of `path` and simultaneously capture a TOCTOU-checked [`FileProof`].
 /// Returns `Some((bytes, Some(proof)))` on a clean UTF-8-path capture, `Some((bytes, None))` if
 /// the file was readable but cannot be safely fingerprinted (non-UTF-8 path, concurrent edit
@@ -361,27 +369,26 @@ pub(crate) fn read_file_with_proof(
     path: &Path,
     now_ns: i128,
 ) -> Option<(Vec<u8>, Option<FileProof>)> {
-    let pre_meta = fs::metadata(path).ok();
+    let pre_stat = fs::metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .and_then(|meta| proof_stamp(path, &meta));
     let bytes = fs::read(path).ok()?;
     let proof = (|| -> Option<FileProof> {
         let path_str = path.to_str()?;
-        let pre = pre_meta?;
-        if !pre.is_file() {
-            return None;
-        }
-        let pre_stat = stat_tuple(&pre)?;
+        let pre_stat = pre_stat?;
         let post = fs::metadata(path).ok()?;
         if !post.is_file() {
             return None;
         }
-        let post_stat = stat_tuple(&post)?;
+        let post_stat = proof_stamp(path, &post)?;
         if pre_stat != post_stat || pre_stat.0 != bytes.len() as u64 {
             return None;
         }
         let canon = clean_canonical_path(fs::canonicalize(path).ok()?);
         let canon_str = canon.to_str()?;
         let (size, mtime_ns, ctime_ns, extra_id) = post_stat;
-        let racily_clean = !HAS_PERSISTENT_STAT_CACHE
+        let racily_clean = ctime_ns == 0
             || !is_timestamp_cacheable(mtime_ns, now_ns)
             || !is_timestamp_cacheable(ctime_ns, now_ns);
         let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
@@ -414,9 +421,9 @@ fn verify_file_proof(proof: &FileProof, now_ns: i128) -> bool {
     if canon.to_str() != Some(proof.canon_path.as_str()) {
         return false;
     }
-    #[cfg(unix)]
     if !proof.racily_clean
-        && let Some((size, mtime_ns, ctime_ns, extra_id)) = stat_tuple(&meta)
+        && let Some((size, mtime_ns, ctime_ns, extra_id)) = proof_stamp(path, &meta)
+        && ctime_ns != 0
         && size == proof.size
         && mtime_ns == proof.mtime_ns
         && ctime_ns == proof.ctime_ns
@@ -426,14 +433,39 @@ fn verify_file_proof(proof: &FileProof, now_ns: i128) -> bool {
     {
         return true;
     }
-    #[cfg(not(unix))]
-    let _ = now_ns;
 
     let Ok(bytes) = fs::read(path) else {
         return false;
     };
     bytes.len() as u64 == proof.size
         && blake3::hash(&bytes).to_hex().as_str() == proof.blake3_hex.as_str()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_plugin_proofs_reject_same_size_edits_with_restored_mtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("plugin.py");
+    let now = system_time_to_ns(std::time::SystemTime::now()) + 10_000_000_000;
+    for size in [64, crate::windows_stat::LARGE_FILE as usize] {
+        fs::write(&path, vec![b'a'; size]).unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let (_, proof) = read_file_with_proof(&path, now).unwrap();
+        let proof = proof.unwrap();
+        assert_eq!(
+            proof.racily_clean,
+            crate::windows_stat::large_file(&path, size as u64).is_none()
+        );
+        assert!(verify_file_proof(&proof, now));
+        fs::write(&path, vec![b'b'; size]).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(!verify_file_proof(&proof, now));
+    }
 }
 
 fn verify_resolved_probe(path: &str, expected_canon: &str) -> bool {
@@ -575,7 +607,7 @@ fn disk_stamp_from_meta(meta: &fs::Metadata) -> (u64, i128, i128, u64) {
 
 fn can_trust_mem_disk_stamp(stamp: (u64, i128, i128, u64), now_ns: i128) -> bool {
     let (_, mtime_ns, ctime_ns, _) = stamp;
-    HAS_PERSISTENT_STAT_CACHE
+    ctime_ns != 0
         && is_timestamp_cacheable(mtime_ns, now_ns)
         && is_timestamp_cacheable(ctime_ns, now_ns)
 }

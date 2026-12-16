@@ -42,12 +42,9 @@ const ENV_FP_STAT_CACHE_MAGIC: &[u8; 8] = b"PYRNFP02";
 ///
 /// - On Unix, POSIX `(size, mtime_ns, ctime_ns, dev, ino)` updates `ctime` unconditionally on
 ///   in-place writes even when `mtime` is restored via `utime`/`shutil.copy2`.
-/// - On Windows, safe `std::os::windows::fs::MetadataExt` exposes only `creation_time` (file
-///   creation time), not NTFS modification-sensitive `ChangeTime`; an in-place same-length
-///   overwrite followed by restoring an old `mtime` (>2 s) would leave every safe stat field
-///   unchanged. Under `#![forbid(unsafe_code)]`, Windows therefore keeps stat-cache hits disabled
-///   and always content-hashes files via parallel BLAKE3 for 100% CAS soundness.
-const HAS_PERSISTENT_STAT_CACHE: bool = cfg!(unix);
+/// - On Windows, only local NTFS file handles supplying ChangeTime and a
+///   volume-qualified file ID are eligible. Never substitute creation time.
+const HAS_PERSISTENT_STAT_CACHE: bool = cfg!(any(unix, windows));
 
 /// Maximum entries accepted when loading a stat cache file from disk.
 const MAX_STAT_CACHE_ENTRIES: usize = 250_000;
@@ -2981,11 +2978,65 @@ fn walk_site_dir_sequential(site_dir: &Path) -> Option<SiteWalkOutput> {
 
 type FileDigest = (u64, [u8; 32]);
 
+#[cfg(windows)]
+fn windows_file_stats(items: &[PendingContentHash], now_ns: i128) -> HashMap<usize, FileStat> {
+    use crate::windows_stat;
+    use rayon::prelude::*;
+    use std::ffi::OsStr;
+
+    let mut dirs: HashMap<&Path, HashMap<&OsStr, usize>> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(st) = item.stat
+            && st.size >= windows_stat::BATCH_FILE
+            && is_timestamp_cacheable(st.mtime_ns, now_ns)
+            && (items.len() >= windows_stat::BATCH || st.size >= windows_stat::LARGE_FILE)
+            && let (Some(dir), Some(name)) = (item.path.parent(), item.path.file_name())
+        {
+            dirs.entry(dir).or_default().insert(name, idx);
+        }
+    }
+    dirs.into_par_iter()
+        .flat_map_iter(|(parent, names)| {
+            let small = names.len() < windows_stat::BATCH;
+            let wanted = |idx: usize| {
+                !small
+                    || items[idx]
+                        .stat
+                        .is_some_and(|st| st.size >= windows_stat::LARGE_FILE)
+            };
+            let mut batch = Vec::new();
+            if names.values().copied().any(wanted) {
+                windows_stat::visit(
+                    parent,
+                    |name| names.get(name).copied().is_some_and(wanted),
+                    |name, stamp| {
+                        let idx = names[name];
+                        if items[idx].stat.is_some_and(|st| {
+                            st.size == stamp.size && st.mtime_ns == stamp.modified
+                        }) {
+                            batch.push((
+                                idx,
+                                FileStat {
+                                    size: stamp.size,
+                                    mtime_ns: stamp.modified,
+                                    ctime_ns: stamp.changed,
+                                    extra_id: stamp.identity,
+                                },
+                            ));
+                        }
+                    },
+                );
+            }
+            batch
+        })
+        .collect()
+}
+
 /// Hash a slice of files in parallel across worker threads, reusing verified
 /// `(size, mtime_ns, ctime_ns, extra_id)` stat-cache entries ONLY on platforms that provide a
 /// kernel-enforced modification-sensitive identity (strictly enforcing the 2-second recency guard
 /// on both `mtime_ns` and `ctime_ns` plus exact normalizer-tag match). When that identity is
-/// unavailable (such as safe stable Rust on Windows without NTFS `ChangeTime`), fails safe by
+/// unavailable, falls back to
 /// content-hashing every file in parallel with reusable per-thread buffers.
 fn hash_files_parallel_cached(
     items: &[PendingContentHash],
@@ -3001,6 +3052,16 @@ fn hash_files_parallel_cached(
     if !HAS_PERSISTENT_STAT_CACHE || cache_ctx.cache_dir.is_none() {
         return hash_items_parallel_uncached(items, normalizer, |item| item);
     }
+    #[cfg(windows)]
+    let stamps = windows_file_stats(items, cache_ctx.now_ns);
+    #[cfg(windows)]
+    if stamps.is_empty() {
+        return hash_items_parallel_uncached(items, normalizer, |item| item);
+    }
+    #[cfg(windows)]
+    let stat = |idx: usize| stamps.get(&idx).copied();
+    #[cfg(not(windows))]
+    let stat = |idx: usize| items[idx].stat;
 
     let norm_tag_if_normalized = normalizer.cache_tag();
     let cache_file_opt = cache_ctx.cache_file_for(cache_kind, cache_root);
@@ -3019,7 +3080,7 @@ fn hash_files_parallel_cached(
         } else {
             0
         };
-        if let Some(st) = item.stat
+        if let Some(st) = stat(idx)
             && is_stat_cacheable(&st, cache_ctx.now_ns)
             && let Some(cached) = prev_map.get(&item.rel)
             && cached.file_size == st.size
@@ -3049,8 +3110,8 @@ fn hash_files_parallel_cached(
         && !(misses.is_empty() && hits == prev_map.len())
     {
         let mut next_entries: HashMap<String, StatCacheEntry> = HashMap::with_capacity(items.len());
-        for (item, &(digest_len, digest)) in items.iter().zip(&out) {
-            if let Some(st) = item.stat
+        for (idx, (item, &(digest_len, digest))) in items.iter().zip(&out).enumerate() {
+            if let Some(st) = stat(idx)
                 && is_stat_cacheable(&st, cache_ctx.now_ns)
             {
                 let normalizer_tag = if item.normalize_text {
@@ -5336,6 +5397,53 @@ pub(crate) fn resolve_python_version_fast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stat_cache_reuses_aged_ntfs_files_and_rejects_restored_mtimes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let path = root.join("library.dll");
+        let old = vec![b'a'; crate::windows_stat::LARGE_FILE as usize];
+        fs::write(&path, &old).unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let items = || {
+            vec![PendingContentHash {
+                rel: "library.dll".into(),
+                path: path.clone(),
+                normalize_text: false,
+                stat: file_stat_from_metadata(&fs::metadata(&path).unwrap()),
+            }]
+        };
+        let cache = root.join("cache");
+        let mut ctx = StatCacheContext::new(Some(&cache));
+        let normalizer = PortableNormalizer::new(&[], &[], &[]);
+        assert!(windows_file_stats(&items(), system_time_to_ns(mtime)).is_empty());
+        // Advance the clock past the recency guard without sleeping in CI.
+        ctx.now_ns += 10_000_000_000;
+        let stats = windows_file_stats(&items(), ctx.now_ns);
+        let hash =
+            || hash_files_parallel_cached(&items(), &normalizer, &ctx, "test", root).unwrap();
+        let before = hash();
+        let table = load_stat_cache(&ctx.cache_file_for("test", root).unwrap());
+        if crate::windows_stat::large_file(&path, old.len() as u64).is_some() {
+            assert_eq!(stats.len(), 1);
+            assert_eq!(table["library.dll"].digest, before[0].1);
+            assert_eq!(table["library.dll"].ctime_ns, stats[&0].ctime_ns);
+            assert_eq!(hash(), before);
+        } else {
+            assert!(table.is_empty());
+            assert!(stats.is_empty());
+        }
+        fs::write(&path, vec![b'b'; old.len()]).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_ne!(hash(), before);
+    }
 
     #[test]
     fn checkout_entry_points_follow_distribution_discovery() {

@@ -33,6 +33,8 @@ pub mod terminal;
 #[cfg(test)]
 mod trace_refresh_tests;
 mod warnings;
+#[cfg(windows)]
+mod windows_stat;
 mod worker_groups;
 
 pub use daemon::{

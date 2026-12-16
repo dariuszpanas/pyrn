@@ -33,6 +33,10 @@ walkdir.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
 
+[target.'cfg(windows)'.dependencies]
+fence-windows = "=0.1.0-alpha.2"
+winsafe = { version = "0.0.29", features = ["kernel"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 
