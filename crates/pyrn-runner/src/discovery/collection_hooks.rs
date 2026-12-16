@@ -285,6 +285,14 @@ impl CollectionRequirements {
                         .report_fields
                         .iter()
                         .any(|field| super::identifier_in_source(&source, field))
+                    || (source.contains("pytestconfig") || source.contains("request"))
+                        && ruff_python_parser::parse_module(&source).map_or(true, |module| {
+                            module
+                                .syntax()
+                                .body
+                                .iter()
+                                .any(|stmt| effects::consumes_reporter(stmt, true))
+                        })
             })
         {
             self.consumed.store(true, Ordering::Relaxed);
@@ -322,7 +330,9 @@ pub(crate) fn collection_requirements(
     );
     for (path, active) in paths {
         providers(root, &path, active, search, |provider, source, declared| {
-            let check_consumers = source.contains("terminalreporter");
+            let check_consumers = source.contains("terminalreporter")
+                || source.contains("pytestconfig")
+                || declared && source.contains("request");
             let check_markers = markers.is_some()
                 && [
                     "add_marker",
@@ -374,7 +384,7 @@ pub(crate) fn collection_requirements(
                         if !f.decorator_list.is_empty() && !f.name.as_str().starts_with("pytest_")))
                     && !matches!(stmt, Stmt::FunctionDef(f) if f.name.as_str() == "pytest_collection_finish")
                 {
-                    reporter_used |= effects::consumes_reporter(stmt);
+                    reporter_used |= effects::consumes_reporter(stmt, declared);
                 }
                 let required = match stmt {
                     Stmt::FunctionDef(f) => match f.name.as_str() {

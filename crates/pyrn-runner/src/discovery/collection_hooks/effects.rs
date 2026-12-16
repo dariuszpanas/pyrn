@@ -56,17 +56,66 @@ pub(super) fn finalizer_needs_inventory(body: &[Stmt]) -> bool {
     reader.inventory || (reader.reported_count && reader.controls_result)
 }
 
-pub(super) fn consumes_reporter(stmt: &Stmt) -> bool {
-    struct Reads(bool);
+/// A helper that receives pytest's config can read the counter without
+/// mentioning the reporter or the field at the call site. Treat escaping
+/// config as observable even through aliases and locally imported helpers.
+pub(super) fn consumes_reporter(stmt: &Stmt, project: bool) -> bool {
+    struct Reads {
+        project: bool,
+        request: bool,
+        found: bool,
+    }
     impl<'a> Visitor<'a> for Reads {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            let previous = self.request;
+            if self.project
+                && let Stmt::FunctionDef(f) = stmt
+                && f.parameters
+                    .args
+                    .iter()
+                    .any(|a| a.parameter.name.as_str() == "request")
+            {
+                // Other application functions (e.g. HTTP handlers) can
+                // legitimately have a parameter named request.
+                self.request = f.name.as_str().starts_with("test")
+                    || f.decorator_list.iter().any(|d| {
+                        let mut e = &d.expression;
+                        if let Expr::Call(c) = e {
+                            e = &c.func;
+                        }
+                        matches!(e, Expr::Name(n) if n.id.as_str() == "fixture")
+                            || matches!(e, Expr::Attribute(a) if a.attr.as_str() == "fixture")
+                    });
+            }
+            visitor::walk_stmt(self, stmt);
+            self.request = previous;
+        }
+
         fn visit_expr(&mut self, expr: &'a Expr) {
-            self.0 |= str_is(expr, "terminalreporter");
+            let config = |e| path(e, "pytestconfig") || self.project && path(e, "request.config");
+            if let Expr::Attribute(a) = expr
+                && (config(&a.value)
+                    && matches!(
+                        a.attr.as_str(),
+                        "getoption" | "getini" | "option" | "rootpath"
+                    )
+                    || self.request && path(expr, "request.param"))
+            {
+                return;
+            }
+            self.found |= str_is(expr, "terminalreporter")
+                || config(expr)
+                || self.request && path(expr, "request");
             visitor::walk_expr(self, expr);
         }
     }
-    let mut reads = Reads(false);
+    let mut reads = Reads {
+        project,
+        request: false,
+        found: false,
+    };
     reads.visit_stmt(stmt);
-    reads.0
+    reads.found
 }
 
 /// A filter proves absence only while subsequent hooks cannot add the

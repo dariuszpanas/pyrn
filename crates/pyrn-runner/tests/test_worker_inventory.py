@@ -264,7 +264,7 @@ class TestState:
         assert len(results) == 4 and all(r["outcome"] == "passed" for r in results), results
 
 
-def test_finish_inputs_require_the_same_implementation_binding_and_unmodified_wrapper(tmp_path):
+def test_finish_inputs_reuse_the_same_wrapper_until_the_import_is_rebound(tmp_path):
     worker = runpy.run_path(str(WORKER))
     root = str(tmp_path) + os.sep
     plugin = worker["_session"]._WorkerPlugin(root, root.lower(), pytest.Module)
@@ -274,6 +274,7 @@ def test_finish_inputs_require_the_same_implementation_binding_and_unmodified_wr
 class Thing: pass
 class Checked:
     def __init__(self, value): self.target = value
+    def touch(self): self.used = True
     def __getattr__(self, name): raise AssertionError("must not inspect user attributes")
 def pytest_collection_finish(session):
     setattr(session, "Thing", Checked(Thing))
@@ -302,10 +303,19 @@ def pytest_collection_finish(session):
         raise RuntimeError("a later plugin failed")
     assert implementation.function is module.pytest_collection_finish
     assert module.Thing is first
-    first.target = object()
+    first.touch()
+    another = ModuleType("another")
     with plugin.collection_imports(session):
-        assert module.Thing is first
-        assert implementation.function is module.pytest_collection_finish
+        implementation.function(another)
+        assert another.Thing is first
+        assert another.Thing.used
+    # The hook wrote one object for the whole inventory. Additional units
+    # must also see the user's edits to that object, including its target.
+    changed = first.target = object()
+    with plugin.collection_imports(session):
+        implementation.function(another)
+        assert module.Thing is another.Thing is first
+        assert another.Thing.target is changed
     first.target = original
     rebound = module.Thing = module.Checked(original)
     with plugin.collection_imports(session):

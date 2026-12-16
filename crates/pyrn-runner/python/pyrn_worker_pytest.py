@@ -399,9 +399,11 @@ class _WorkerPlugin:
             previous = self._wrapped_imports.get(key)
             if previous is not None:
                 original, bound = previous
+                # The original association was verified when the hook made
+                # the assignment. Later state on that same object belongs to
+                # the tests. Inspect only the binding and the wrapper type.
                 if ((namespace[name] is not bound and namespace[name] is not original)
-                        or not _wraps_import(bound, wrapper, field, original)):
-                    # A test changed the binding or the wrapper itself.
+                        or type(bound) is not wrapper):
                     continue
                 scope[name] = original
             targets[name] = (key, wrapper, field, original, previous)

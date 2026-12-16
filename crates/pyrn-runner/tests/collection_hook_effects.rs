@@ -222,6 +222,12 @@ async fn installed_terminal_counter_and_read_only_conftest_allow_selection_and_h
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(),
         ENV_REMOVE_SENTINEL.into(),
     );
+    // Ordinary config reads never expose the reporter to the helper.
+    fs::write(
+        root.join("tests/test_2.py"),
+        "def test_option(pytestconfig): assert pytestconfig.getini('testpaths') == ['tests']\n",
+    )
+    .unwrap();
     check_independent(&run).await;
     // Now the output counter is a real input, even though the read itself
     // happens through an ordinary helper outside the test files. The cached
@@ -356,6 +362,8 @@ HERE = str(Path(__file__).parent)
 class Adapter:
     def __init__(self, value):
         self.original = value
+    def touch(self):
+        self.used = True
 
 def pytest_collection_finish(session):
     replacements = [('Original', Original, Adapter(Original))]
@@ -396,7 +404,7 @@ async fn repeated_collection_preserves_shared_adapter_identity() {
     for i in 0..4 {
         fs::write(
             root.join(format!("tests/test_{i}.py")),
-            "import shared, conftest, values\nfrom values import Original\ndef test_same():\n    assert Original is shared.Original is conftest.Original\n    assert Original.original is values.Original\n",
+            "import shared, conftest, values\nfrom values import Original\ndef test_same():\n    Original.touch()\n    assert Original is shared.Original is conftest.Original\n    assert Original.original is values.Original\n",
         ).unwrap();
     }
     let reference = Command::new(&run.python_exe)
@@ -561,4 +569,53 @@ def expected_total(pytestconfig):
         (0, 4, 0),
         "{result:?}"
     );
+}
+
+#[tokio::test]
+async fn ordinary_helpers_can_consume_a_reporter_counter_through_config() {
+    let Some((_tmp, run)) = project() else { return };
+    let root = &run.project_root;
+    fs::write(
+        root.join("reader.py"),
+        "def read_total(config): return config.pluginmanager.getplugin('terminalreporter').planned\ndef read_request(request): return read_total(request.config)\n",
+    )
+    .unwrap();
+    let finish = r#"import pytest
+def pytest_collection_finish(session):
+    console = session.config.pluginmanager.getplugin("terminalreporter")
+    if console:
+        console.planned = len(session.items)
+"#;
+    for (fixture, test) in [
+        (
+            "from reader import read_total\n@pytest.fixture\ndef total(pytestconfig): return read_total(pytestconfig)\n",
+            "def test_total(total): assert total == 4\n",
+        ),
+        (
+            "",
+            "def test_total(request):\n    import reader as r\n    assert r.read_total(request.config) == 4\n",
+        ),
+        (
+            "from reader import read_request\n@pytest.fixture\ndef total(request): return read_request(request)\n",
+            "def test_total(total): assert total == 4\n",
+        ),
+    ] {
+        fs::write(root.join("conftest.py"), format!("{finish}{fixture}")).unwrap();
+        fs::write(root.join("tests/test_1.py"), test).unwrap();
+        let result = execute_unified_run(&UnifiedRunOptions {
+            run: run.clone(),
+            cache: true,
+            tia: true,
+            changed_files: vec!["tests/test_1.py".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .report;
+        assert_eq!(
+            (result.exit_code, result.passed, result.tests_cached),
+            (0, 4, 0),
+            "{result:?}"
+        );
+    }
 }
