@@ -179,6 +179,10 @@ struct RunArgs {
     #[arg(long = "no-cov")]
     no_cov: bool,
 
+    /// Clear coverage sources supplied by addopts or earlier --cov flags.
+    #[arg(long = "cov-reset")]
+    cov_reset: bool,
+
     /// Output path for merged `--cov-sysmon` `.coverage` file (falls back to `COVERAGE_FILE` when coverage is active). Implies `--cov-sysmon`.
     #[arg(long)]
     cov_out: Option<PathBuf>,
@@ -238,7 +242,7 @@ struct RunArgs {
     json_out: Option<PathBuf>,
 
     /// Write standard JUnit XML test report to this path (creates parent directories).
-    #[arg(long = "junitxml")]
+    #[arg(long = "junitxml", alias = "junit-xml")]
     junitxml: Option<PathBuf>,
 
     /// Suite name recorded in `--junitxml` output.
@@ -425,7 +429,7 @@ struct RunArgs {
     /// Target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`).
     targets: Vec<String>,
 
-    /// Extra pytest arguments forwarded verbatim to workers after `--`.
+    /// Extra pytest arguments after `--`. Coverage and JUnit reports are merged across workers.
     #[arg(last = true)]
     extra_pytest_args: Vec<String>,
 }

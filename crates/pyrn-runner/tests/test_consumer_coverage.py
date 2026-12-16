@@ -176,16 +176,22 @@ def test_plain_run_uses_nested_coverage_gate_and_report_directory(tmp_path):
         (repo / "pytest.ini").write_text(
             "[pytest]\naddopts = --cov=src --cov-report=json:cov.json --junitxml=tests.xml\n"
         )
+        # Capture and reporting must use the same directory. A parent's
+        # omit rule would hide the only untested file from the gate.
+        (repo / ".coveragerc").write_text("[run]\nomit = */missed.py\n")
         (child / ".coveragerc").write_text("[report]\nfail_under = 100\n")
         (child / "src/app.py").write_text(
-            "def work():\n    return 1\ndef untouched():\n    return 2\n"
+            "def work():\n    return 1\n"
         )
+        (child / "src/__init__.py").write_text("")
+        (child / "src/missed.py").write_text("def untouched():\n    return 2\n")
         (child / "test_pass.py").write_text(
             "from src.app import work\ndef test_true(): assert work() == 1\n"
         )
         plain_run(child, runner, 1)
         measured = json.loads((child / "cov.json").read_text())["files"]
-        assert measured[str(Path("src/app.py"))]["missing_lines"] == [4]
+        assert measured[str(Path("src/app.py"))]["missing_lines"] == []
+        assert measured[str(Path("src/missed.py"))]["missing_lines"] == [1, 2]
         assert len(ET.parse(child / "tests.xml").findall(".//testcase")) == 1
         assert (child / ".coverage").is_file()
         assert not (repo / ".coverage").exists()

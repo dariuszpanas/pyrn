@@ -442,17 +442,20 @@ def main() -> int:
     finalize_cov_on_shutdown = False
     if cov_data_file:
         try:
-            cov_ctrl = _options._create_coverage_controller(
-                cov_data_file,
-                cov_source=boot_cov_source,
-                cov_include=boot_cov_include,
-                cov_omit=boot_cov_omit,
-                cov_config=boot_cov_config,
-                cov_branch=boot_cov_branch,
-            )
-            if cov_ctrl is not None:
-                cov_ctrl.start()
-                cov_running = True
+            # Match coverage reporting and pytest-cov's lookup of config,
+            # source directories and relative omit patterns from the caller.
+            with contextlib.chdir(invocation_dir):
+                cov_ctrl = _options._create_coverage_controller(
+                    cov_data_file,
+                    cov_source=boot_cov_source,
+                    cov_include=boot_cov_include,
+                    cov_omit=boot_cov_omit,
+                    cov_config=boot_cov_config,
+                    cov_branch=boot_cov_branch,
+                )
+                if cov_ctrl is not None:
+                    cov_ctrl.start()
+                    cov_running = True
         except Exception as exc:
             sys.stderr.write(f"coverage initialization failed: {type(exc).__name__}: {exc}\n")
             sys.stderr.flush()
@@ -756,8 +759,7 @@ def main() -> int:
                     os.environ["PYTEST_ADDOPTS"] = shlex.join(kept_env_tokens)
                     restored_env_addopts = True
 
-    # Keep coverage/configuration paths project-relative, but give pytest,
-    # initial conftests and test modules the caller's working directory.
+    # Give pytest, initial conftests and test modules the caller's directory.
     os.chdir(invocation_dir)
     devnull_out = _DevNullStream()
     if capture_boot_trace:
@@ -1957,7 +1959,7 @@ def main() -> int:
         finally:
             if cov_ctrl is not None and cov_running:
                 with contextlib.suppress(OSError):
-                    os.chdir(project_root)
+                    os.chdir(invocation_dir)
                 with contextlib.suppress(Exception):
                     cov_ctrl.stop()
                     cov_ctrl.save()

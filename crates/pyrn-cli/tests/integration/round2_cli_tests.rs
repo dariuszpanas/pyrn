@@ -61,6 +61,89 @@ fn pyrn_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pyrn")
 }
 
+#[test]
+fn cli_reporting_merges_worker_results_and_appends_coverage_sources() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("unit")).unwrap();
+    fs::create_dir(repo.join("test")).unwrap();
+    fs::create_dir(repo.join("lib")).unwrap();
+    fs::write(repo.join("test/__init__.py"), "VALUE = 42\n").unwrap();
+    fs::write(
+        repo.join("lib/__init__.py"),
+        "VALUE = 7\ndef missed():\n    return 5\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_outside.py"),
+        "def test_outside(): assert False\n",
+    )
+    .unwrap();
+    for name in ["one", "two"] {
+        fs::write(
+            repo.join(format!("unit/test_{name}.py")),
+            format!("import test, lib\ndef test_{name}(): assert test.VALUE + lib.VALUE == 49\n"),
+        )
+        .unwrap();
+    }
+    let run = |flags: &[&str], expected: i32| {
+        let out = Command::new(pyrn_bin())
+            .current_dir(&repo)
+            .env_remove("PYTEST_ADDOPTS")
+            .env_remove("COVERAGE_FILE")
+            .args([
+                "run",
+                "-w",
+                "2",
+                "--python",
+                &python,
+                "--json",
+                "--cache-dir",
+            ])
+            .arg(tmp.path().join("cache"))
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+        let result = parse_json_stdout(&out.stdout);
+        assert_eq!(result["receipt"]["tests_passed"], 2, "{result}");
+        result
+    };
+    fs::write(repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = unit\naddopts = --cov=lib --cov-context test --cov-precision=2 --no-cov-on-fail\n"
+    ).unwrap();
+    run(&["--", "--no-cov", "--junitxml=merged.xml"], 0);
+    let xml = fs::read_to_string(repo.join("merged.xml")).unwrap();
+    assert_eq!(xml.matches("<testcase ").count(), 2, "{xml}");
+    assert!(xml.contains("test_one") && xml.contains("test_two"));
+    assert!(!repo.join(".coverage").exists());
+    if !python_has_coverage(&python) {
+        return;
+    }
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = unit\naddopts = --cov=lib --cov-fail-under=99\n",
+    )
+    .unwrap();
+    let failed = run(&["--cov", "test", "--", "--cov-report=json:total.json"], 1);
+    assert!(failed["coverage_threshold_error"].is_string(), "{failed}");
+    let coverage = parse_json_stdout(&fs::read(repo.join("total.json")).unwrap());
+    let measured = coverage["files"].as_object().unwrap();
+    for package in ["lib", "test"] {
+        assert!(
+            measured
+                .keys()
+                .any(|p| Path::new(p) == Path::new(package).join("__init__.py")),
+            "{measured:?}"
+        );
+    }
+    run(&["--cov-reset", "--", "--cov=test", "--cov-report="], 0);
+    run(&["--cov", ".", "--cov-fail-under=0"], 0);
+}
+
 fn find_files_named(root: &Path, name: &str, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(root) else {
         return;

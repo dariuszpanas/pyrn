@@ -22,109 +22,196 @@ pub(super) fn normalize_coverage_args(args: &mut Vec<OsString>) {
         return;
     }
     let mut i = cmd.0 + 1;
-    while i + 1 < args.len() && args[i] != "--" {
-        if args[i] == "--cov"
-            && let Some(value) = args[i + 1].to_str()
+    let mut last_reset = None;
+    while i < args.len() && args[i] != "--" {
+        if args[i] == "--cov-reset" {
+            last_reset = Some(i);
+        } else if matches!(args[i].to_str(), Some("--cov" | "--cov-source"))
+            && let Some(value) = args.get(i + 1).and_then(|s| s.to_str())
         {
             let path = Path::new(value);
             let is_target = value.contains("::")
                 || value.ends_with(".py")
                 || value.ends_with(".txt")
-                || value == "."
-                || path
-                    .components()
-                    .any(|c| matches!(c.as_os_str().to_str(), Some("test" | "tests")));
-            if !value.starts_with('-') && !is_target {
-                args[i] = format!("--cov={value}").into();
+                || path.components().any(|c| c.as_os_str() == "tests");
+            if !value.starts_with('-') && (!is_target || args[i] == "--cov-source") {
+                args[i] = format!("{}={value}", args[i].to_string_lossy()).into();
                 args.remove(i + 1);
             }
         }
         i += 1;
+    }
+    // Clap collects repeatable options separately. Keep only sources after
+    // the last reset while their original ordering is still available.
+    if let Some(reset) = last_reset {
+        let mut index = 0;
+        args.retain(|arg| {
+            let before = index < reset;
+            index += 1;
+            !before
+                || !arg.to_str().is_some_and(|s| {
+                    s == "--cov"
+                        || s == "--cov-reset"
+                        || s.starts_with("--cov=")
+                        || s.starts_with("--cov-source=")
+                })
+        });
     }
 }
 
 #[derive(Default)]
 struct ReportOptions {
     sources: Vec<String>,
+    native_sources: Vec<String>,
     reports: Vec<String>,
     config: Option<PathBuf>,
     threshold: Option<f64>,
     branch: bool,
     append: bool,
     disabled: bool,
+    unsupported_cov: Option<String>,
+    pytest_output: bool,
     junit: Option<PathBuf>,
 }
 
 impl ReportOptions {
-    fn read(&mut self, tokens: &[String]) -> Result<()> {
-        let mut args = tokens.iter().map(String::as_str).peekable();
+    fn reset_sources(&mut self) {
+        self.sources.clear();
+        self.native_sources.clear();
+        self.pytest_output = false;
+    }
+
+    fn add_report(&mut self, report: String) {
+        // Like pytest-cov, keep a single destination per report format.
+        fn format_name(spec: &str) -> &str {
+            spec.split_once(':').map_or(spec, |(kind, _)| kind).trim()
+        }
+        if let Some(existing) = self
+            .reports
+            .iter_mut()
+            .find(|existing| format_name(existing).eq_ignore_ascii_case(format_name(&report)))
+        {
+            *existing = report;
+        } else {
+            self.reports.push(report);
+        }
+    }
+
+    /// Parse each source separately. Only unowned arguments from the
+    /// passthrough may reach workers, especially with shared report paths.
+    fn read(&mut self, tokens: Vec<String>, report_dir: &Path) -> Result<Vec<String>> {
+        let mut remaining = Vec::new();
+        let mut args = tokens.into_iter().peekable();
         while let Some(token) = args.next() {
             let (flag, inline) = token
                 .split_once('=')
-                .map_or((token, None), |(key, val)| (key, Some(val)));
+                .map_or((token.as_str(), None), |(key, val)| (key, Some(val)));
             let mut value = || {
                 inline
+                    .map(str::to_owned)
                     .or_else(|| args.next_if(|v| !v.starts_with('-')))
-                    .with_context(|| format!("missing value for {flag} in pytest addopts"))
+                    .with_context(|| format!("missing value for {flag} in pytest arguments"))
             };
             match flag {
-                "--" => break,
-                "--cov" => {
-                    let source = inline.or_else(|| args.next_if(|v| !v.starts_with('-')));
-                    self.sources.push(source.unwrap_or_default().to_owned());
+                "--" => {
+                    remaining.push(token);
+                    remaining.extend(args);
+                    break;
                 }
-                "--cov-reset" => self.sources.clear(),
+                "--cov-reset" | "--no-cov" | "--cov-append" | "--cov-branch"
+                | "--no-cov-on-fail"
+                    if inline.is_some() =>
+                {
+                    bail!("{flag} does not accept a value")
+                }
+                "--cov" => {
+                    self.pytest_output = true;
+                    self.sources.push(
+                        inline
+                            .map(str::to_owned)
+                            .or_else(|| args.next_if(|v| !v.starts_with('-')))
+                            .unwrap_or_default(),
+                    );
+                }
+                "--cov-reset" => self.reset_sources(),
                 "--no-cov" => self.disabled = true,
                 "--cov-append" => self.append = true,
                 "--cov-branch" => self.branch = true,
                 "--cov-config" => self.config = Some(value()?.into()),
-                "--cov-report" => self.reports.push(value()?.to_owned()),
+                "--cov-report" => self.add_report(value()?),
                 "--cov-fail-under" => {
                     self.threshold = Some(
                         value()?
                             .parse()
-                            .context("invalid --cov-fail-under in pytest addopts")?,
+                            .context("invalid --cov-fail-under in pytest arguments")?,
                     );
                 }
-                "--junitxml" | "--junit-xml" => self.junit = Some(value()?.into()),
-                "--junit-prefix" | "--junitprefix" | "--cov-context" | "--cov-precision"
-                | "--no-cov-on-fail" => {
+                "--junitxml" | "--junit-xml" => self.junit = Some(report_dir.join(value()?)),
+                "--junit-prefix" | "--junitprefix" => {
                     bail!(
-                        "unsupported {flag} in pytest addopts. Override addopts with -o or use pytest for this run"
+                        "unsupported {flag} in pytest arguments. Override addopts with -o or use pytest for this run"
                     )
                 }
-                _ => {}
+                "--cov-context" | "--cov-precision" | "--no-cov-on-fail" => {
+                    if flag != "--no-cov-on-fail" {
+                        value()?;
+                    }
+                    self.unsupported_cov = Some(flag.to_owned());
+                }
+                _ => remaining.push(token),
             }
         }
-        Ok(())
+        Ok(remaining)
     }
 
-    fn apply(self, args: &mut RunArgs, root: &Path) {
-        if args.junitxml.is_none() {
-            args.junitxml = self.junit.map(|p| root.join(p));
+    fn read_cli(&mut self, args: &mut RunArgs) {
+        if args.cov_reset {
+            self.reset_sources();
         }
-        args.no_cov |= self.disabled;
+        self.sources.append(&mut args.cov);
+        self.native_sources.append(&mut args.cov_source);
+        for report in args.cov_report.drain(..) {
+            self.add_report(report);
+        }
+        self.junit = args.junitxml.take().or(self.junit.take());
+        self.config = args.cov_config.take().or(self.config.take());
+        self.threshold = args.cov_fail_under.or(self.threshold);
+        self.disabled |= args.no_cov;
+        self.branch |= args.cov_branch;
+        self.append |= args.cov_append;
+    }
+
+    fn apply(self, args: &mut RunArgs, root: &Path) -> Result<()> {
+        args.junitxml = self.junit;
+        args.no_cov = self.disabled;
         if args.no_cov {
-            return;
+            return Ok(());
         }
-        // Each explicit CLI setting wins independently. In particular, supplying
-        // a report or a source must never implicitly disable a configured gate.
-        if !self.sources.is_empty()
+        if let Some(flag) = self.unsupported_cov {
+            bail!(
+                "unsupported {flag} in pytest arguments. Disable coverage with --no-cov or use pytest for this run"
+            );
+        }
+        if self.pytest_output
             && args.cov_out.is_none()
             && std::env::var_os("COVERAGE_FILE").is_none_or(|s| s.is_empty())
         {
             args.cov_out = Some(root.join(".coverage"));
         }
-        if args.cov.is_empty() && args.cov_source.is_empty() {
-            args.cov = self.sources;
-        }
-        if args.cov_report.is_empty() {
-            args.cov_report = self.reports;
-        }
-        args.cov_config = args.cov_config.take().or(self.config);
-        args.cov_fail_under = args.cov_fail_under.or(self.threshold);
-        args.cov_branch |= self.branch;
-        args.cov_append |= self.append;
+        // A bare --cov removes pytest-cov's filter. The independent PyRN
+        // --cov-source option still applies when explicitly requested.
+        args.cov = if self.sources.iter().any(String::is_empty) {
+            vec![String::new()]
+        } else {
+            self.sources
+        };
+        args.cov_source = self.native_sources;
+        args.cov_report = self.reports;
+        args.cov_config = self.config;
+        args.cov_fail_under = self.threshold;
+        args.cov_branch = self.branch;
+        args.cov_append = self.append;
+        Ok(())
     }
 }
 
@@ -147,10 +234,12 @@ pub(super) fn apply_configured_reports(
         env_addopts,
     );
     let mut options = ReportOptions::default();
-    options.read(&config)?;
-    options.read(&env)?;
-    options.apply(args, report_dir);
-    Ok(())
+    options.read(config, report_dir)?;
+    options.read(env, report_dir)?;
+    options.read_cli(args);
+    args.extra_pytest_args =
+        options.read(std::mem::take(&mut args.extra_pytest_args), report_dir)?;
+    options.apply(args, report_dir)
 }
 
 #[cfg(test)]
@@ -177,10 +266,15 @@ mod tests {
         let args = parse(&["--cov", "src", "tests/test_cli.py"]);
         assert_eq!(args.cov, ["src"]);
         assert_eq!(args.targets, ["tests/test_cli.py"]);
-        for target in ["tests", "tests/test_api.py::test_a", "test_api.py", "."] {
+        for target in ["tests", "tests/test_api.py::test_a", "test_api.py"] {
             let args = parse(&["--cov", target]);
             assert_eq!(args.cov, [""]);
             assert_eq!(args.targets, [target]);
+        }
+        for source in [".", "test", "src/test"] {
+            let args = parse(&["--cov", source]);
+            assert_eq!(args.cov, [source]);
+            assert!(args.targets.is_empty());
         }
     }
 
@@ -197,7 +291,7 @@ mod tests {
             Some("--cov-fail-under=92.5 --cov-report term"),
         )
         .unwrap();
-        assert_eq!(args.cov, ["app"]);
+        assert_eq!(args.cov, ["src", "app"]);
         assert_eq!(args.cov_fail_under, Some(92.5));
         assert_eq!(args.cov_report, ["term"]);
         assert!(args.cov_branch);
@@ -209,6 +303,94 @@ mod tests {
         let mut reset = parse(&["-o", "addopts="]);
         apply_configured_reports(&mut reset, repo.path(), repo.path(), None).unwrap();
         assert!(reset.cov.is_empty() && reset.junitxml.is_none());
+    }
+
+    #[test]
+    fn report_sources_accumulate_and_reset_in_argument_order() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join("pytest.ini"),
+            "[pytest]\naddopts = --cov=config --cov-fail-under 75 --junitxml=config.xml\n",
+        )
+        .unwrap();
+        let resolve = |flags: &[&str]| {
+            let mut args = parse(flags);
+            apply_configured_reports(
+                &mut args,
+                repo.path(),
+                repo.path(),
+                Some("--cov env --cov-fail-under=80 --cov-report=xml:old.xml"),
+            )
+            .unwrap();
+            args
+        };
+        let args = resolve(&[
+            "--cov",
+            "cli",
+            "--cov-source=lib",
+            "--cov-fail-under",
+            "92",
+            "--",
+            "-k",
+            "keep",
+            "--cov",
+            "extra",
+            "--junit-xml",
+            "extra.xml",
+            "--cov-fail-under=99",
+            "--cov-report",
+            "xml:merged.xml",
+            "tests",
+        ]);
+        assert_eq!(args.cov, ["config", "env", "cli", "extra"]);
+        assert_eq!(args.cov_source, ["lib"]);
+        assert_eq!(args.cov_report, ["xml:merged.xml"]);
+        assert_eq!(args.cov_fail_under, Some(99.0));
+        assert_eq!(args.junitxml, Some(repo.path().join("extra.xml")));
+        assert_eq!(args.extra_pytest_args, ["-k", "keep", "tests"]);
+
+        let reset = resolve(&[
+            "--cov=first",
+            "--cov-source",
+            "also",
+            "--cov-reset",
+            "--cov",
+            "last",
+        ]);
+        assert_eq!(reset.cov, ["last"]);
+        assert!(reset.cov_source.is_empty());
+        assert_eq!(reset.cov_fail_under, Some(80.0));
+        let extra_reset = resolve(&["--cov=cli", "--", "--cov-reset", "--cov=last"]);
+        assert_eq!(extra_reset.cov, ["last"]);
+        assert!(extra_reset.extra_pytest_args.is_empty());
+        let bare = resolve(&["--cov", "--cov-source=lib"]);
+        assert_eq!(bare.cov, [""]);
+        assert_eq!(bare.cov_source, ["lib"]);
+    }
+
+    #[test]
+    fn disabling_coverage_does_not_drop_junit_or_reject_unused_cov_options() {
+        let repo = tempfile::tempdir().unwrap();
+        for flags in [&["--no-cov"][..], &["--", "--no-cov"]] {
+            let mut args = parse(flags);
+            apply_configured_reports(&mut args, repo.path(), repo.path(), Some(
+                "--cov=src --cov-precision 2 --cov-context=test --no-cov-on-fail --junitxml=out.xml",
+            )).unwrap();
+            assert!(args.no_cov && args.extra_pytest_args.is_empty());
+            assert_eq!(args.junitxml, Some(repo.path().join("out.xml")));
+        }
+        for flags in [
+            &["--", "--no-cov=false"][..],
+            &["--", "--junitxml"],
+            &["--no-cov", "--", "--junit-prefix=unsafe"],
+            &["--", "--cov-fail-under=no"],
+        ] {
+            let mut args = parse(flags);
+            assert!(
+                apply_configured_reports(&mut args, repo.path(), repo.path(), None).is_err(),
+                "{flags:?}"
+            );
+        }
     }
 
     #[test]
