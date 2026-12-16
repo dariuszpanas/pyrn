@@ -1663,7 +1663,7 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
             .python
             .clone()
             .or_else(|| plan_interpreter(&project_root));
-        runtime_plugin = interpreter.as_deref().is_some_and(|python| {
+        let possible_autoload = interpreter.as_deref().is_some_and(|python| {
             !pyrn_runner::verified_empty_pytest_plugins(
                 &project_root,
                 python,
@@ -1671,7 +1671,19 @@ fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
                 &cfg.source_roots,
             )
         });
-        cfg.implicit_fixture_requests |= args.python.is_none() || runtime_plugin;
+        cfg.implicit_fixture_requests |= args.python.is_none() || possible_autoload;
+        runtime_plugin = possible_autoload
+            && args.base.is_some()
+            && changed_files.is_empty()
+            && interpreter.as_deref().is_some_and(|python| {
+                !pyrn_runner::discovery::installed_pytest_plugins(
+                    &project_root,
+                    python,
+                    &env_values,
+                    &cfg.source_roots,
+                )
+                .is_empty()
+            });
     }
     if args.base.is_some() && changed_files.is_empty() {
         let (config, env) = pyrn_runner::discovery::configured_pytest_args(

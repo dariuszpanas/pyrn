@@ -25328,6 +25328,25 @@ fn parse_pytest11_entry_points_txt(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Inspect installed entry points without running the interpreter. Startup
+/// files such as a virtual environment's .pth can make fixture narrowing
+/// unsafe without themselves registering any pytest hook.
+pub fn installed_pytest_plugins(
+    root: &Path,
+    python: &str,
+    env: &BTreeMap<String, String>,
+    extra_pythonpath: &[String],
+) -> Vec<(String, String)> {
+    let dirs = crate::env_fp::collect_python_plugin_search_dirs(
+        root,
+        Some(python),
+        extra_pythonpath,
+        crate::env_fp::env_get(env, "PYTHONPATH"),
+        Some(env),
+    );
+    discover_pytest11_entry_points(&dirs)
+}
+
 fn discover_pytest11_entry_points(search_dirs: &[PathBuf]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen_ep_files: HashSet<PathBuf> = HashSet::new();

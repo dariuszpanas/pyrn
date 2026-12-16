@@ -909,20 +909,22 @@ pub async fn execute_unified_run_with_empty_exit_code(
     }
 
     let mut base_graph_cfg = GraphConfig::from_project(graph_pyrn_cfg);
+    let explicit_plugins = !effective_discovery.active_plugins.is_empty()
+        || discovery::requests_plugin(&run_cfg.extra_pytest_args)
+        || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty());
+    let possible_autoload = env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+        .is_none_or(str::is_empty)
+        && !verified_empty_pytest_plugins(
+            &project_root,
+            &run_cfg.python_exe,
+            &env_map,
+            &effective_discovery.extra_pythonpath,
+        );
     // A running daemon may have loaded plugins before the current on-disk
     // inventory or client environment. Its startup contract omits that list.
-    let plugin_inputs = !effective_discovery.active_plugins.is_empty()
-        || discovery::requests_plugin(&run_cfg.extra_pytest_args)
-        || env_fp::env_get(&env_map, "PYTEST_PLUGINS").is_some_and(|v| !v.is_empty())
-        || (env_fp::env_get(&env_map, "PYTEST_DISABLE_PLUGIN_AUTOLOAD").is_none_or(str::is_empty)
-            && !verified_empty_pytest_plugins(
-                &project_root,
-                &run_cfg.python_exe,
-                &env_map,
-                &effective_discovery.extra_pythonpath,
-            ));
     if use_daemon
-        || plugin_inputs
+        || explicit_plugins
+        || possible_autoload
         || env_addopts.is_some_and(|v| !v.is_empty())
         || !effective_discovery.usefixtures.is_empty()
         || effective_discovery.doctest_modules
@@ -1044,7 +1046,20 @@ pub async fn execute_unified_run_with_empty_exit_code(
         &mut inputs,
         env_fp::ambient_runtime_fingerprint(&env_map).as_bytes(),
     );
-    inputs.update(&[u8::from(plugin_inputs)]);
+    let installed = if possible_autoload && (opts.cache || opts.tia) {
+        discovery::installed_pytest_plugins(
+            &project_root,
+            &run_cfg.python_exe,
+            &env_map,
+            &effective_discovery.extra_pythonpath,
+        )
+    } else {
+        Vec::new()
+    };
+    for (name, module) in &installed {
+        write_lp(&mut inputs, name.as_bytes());
+        write_lp(&mut inputs, module.as_bytes());
+    }
     for key in [
         "PYTEST_PLUGINS",
         "PYTEST_ADDOPTS",
@@ -1061,8 +1076,9 @@ pub async fn execute_unified_run_with_empty_exit_code(
         write_lp(&mut inputs, plugin.as_bytes());
     }
     let mut ambient = inputs.finalize().to_hex().to_string();
-    let mut requires_baseline =
-        plugin_inputs || env_fp::env_get(&env_map, "DJANGO_SETTINGS_MODULE").is_some();
+    let mut requires_baseline = explicit_plugins
+        || !installed.is_empty()
+        || env_fp::env_get(&env_map, "DJANGO_SETTINGS_MODULE").is_some();
     let mut import_roots_verified = import_roots.is_ok();
     if let Ok(roots) = &import_roots
         && !roots.external.is_empty()
@@ -1171,13 +1187,14 @@ pub async fn execute_unified_run_with_empty_exit_code(
         lifecycles
     };
     let (impact_opt, selected_files) = if opts.tia {
-        let precomputed_tia_diff = if ambient_changed {
-            Some(Err(
-                "ambient runtime environment changed or could not be verified".to_owned(),
-            ))
-        } else {
-            precomputed_tia_diff
-        };
+        let precomputed_tia_diff =
+            if ambient_changed && !matches!(precomputed_tia_diff, Some(Err(_))) {
+                Some(Err(
+                    "ambient runtime environment changed or could not be verified".to_owned(),
+                ))
+            } else {
+                precomputed_tia_diff
+            };
         let (changed_specs, imp): (Vec<ChangedFileSpec>, ImpactResult) = match precomputed_tia_diff
         {
             Some(Ok(specs)) => {
