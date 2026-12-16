@@ -117,6 +117,7 @@ async fn pycache_prefix_is_scoped_per_repo_and_never_deletes_sibling_repo_byteco
         role: SlotRole::Agent,
         cache_dir: Some(cache_a),
         test_timeout_secs: 20,
+        env_overrides: [("PYTHONDONTWRITEBYTECODE".into(), String::new())].into(),
         ..RunConfig::default()
     })
     .await
@@ -125,6 +126,9 @@ async fn pycache_prefix_is_scoped_per_repo_and_never_deletes_sibling_repo_byteco
     assert_eq!(count_pyc_files(&repo_a), 0, "no .pyc inside repo_a");
 
     let pre_a = prepare_pycache_prefix(&python, &repo_a).expect("prepare prefix_a");
+    // Initial site startup can leave unchecked timestamps (e.g. .pth imports)
+    // before the worker installs checked writes. Count only reusable entries.
+    invalidate_stale_pycache(&pre_a, &repo_a);
     let a_pycs_before = count_pyc_files(&pre_a);
     assert!(a_pycs_before > 0, "repo_a should populate its own prefix");
 

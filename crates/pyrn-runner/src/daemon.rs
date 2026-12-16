@@ -741,7 +741,6 @@ fn is_volatile_daemon_env_key(key: &str) -> bool {
         "TEMP",
         "TMPDIR",
         "PYTHONPYCACHEPREFIX",
-        "PYTHONDONTWRITEBYTECODE",
         "COVERAGE_FILE",
         "COV_CORE_SOURCE",
         "COV_CORE_CONFIG",

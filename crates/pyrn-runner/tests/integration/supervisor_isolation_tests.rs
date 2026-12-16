@@ -1,5 +1,5 @@
 //! Regression tests for `pyrn-runner` isolation & supervisor stability:
-//! - Persistent short `PYTHONPYCACHEPREFIX` replacing `PYTHONDONTWRITEBYTECODE=1`,
+//! - Persistent short `PYTHONPYCACHEPREFIX` with optional `PYTHONDONTWRITEBYTECODE=1`,
 //!   repo `__pycache__` cleanliness, and same-second/same-size stale `.pyc` soundness guard
 //! - Multibyte UTF-8 stderr char-boundary safety (`recent_stderr` and `attach_pipe_drainers`)
 //! - Fast worker startup failure surfacing captured Python stderr (no 60s hang)
@@ -278,10 +278,10 @@ async fn pycache_prefix_keeps_repo_clean_and_handles_same_second_same_size_edits
         .modified()
         .expect("mtime");
 
-    // Run 1 with v1 = 1111 (also verifying ambient PYTHONDONTWRITEBYTECODE=1 is stripped).
+    // Explicitly enable writes for both runs even on CI hosts that disable them.
     let mut env1 = BTreeMap::new();
     env1.insert("EXPECTED_CALC_VAL".to_owned(), "1111".to_owned());
-    env1.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+    env1.insert("PYTHONDONTWRITEBYTECODE".to_owned(), String::new());
     let cfg1 = RunConfig {
         project_root: repo.clone(),
         python_exe: python.clone(),
@@ -329,6 +329,7 @@ async fn pycache_prefix_keeps_repo_clean_and_handles_same_second_same_size_edits
 
     let mut env2 = BTreeMap::new();
     env2.insert("EXPECTED_CALC_VAL".to_owned(), "2222".to_owned());
+    env2.insert("PYTHONDONTWRITEBYTECODE".to_owned(), String::new());
     let cfg2 = RunConfig {
         project_root: repo.clone(),
         python_exe: python.clone(),
@@ -356,6 +357,7 @@ async fn pycache_prefix_keeps_repo_clean_and_handles_same_second_same_size_edits
     let compile_status = std::process::Command::new(&python)
         .env("PYTHONPYCACHEPREFIX", &iso_prefix)
         .env_remove("PYTHONDONTWRITEBYTECODE")
+        .arg("-S") // Isolate this repo-only check from startup .pth modules.
         .arg("-c")
         .arg("import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)")
         .arg(&calc_path)
@@ -1058,6 +1060,85 @@ async fn warm_daemon_same_second_same_size_test_edit_never_executes_stale_byteco
 
     let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache_dir)).await;
     let _ = tokio::time::timeout(Duration::from_secs(10), server_handle).await;
+}
+
+#[tokio::test]
+async fn installed_mirror_checks_old_same_size_sources_and_honors_no_writes() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("project");
+    let site = tmp.path().join("site-packages");
+    let package = site.join("aged_package");
+    let receipt = tmp.path().join("cache_path");
+    let write_version = |dir: &Path, version: u8| {
+        write_file(dir, "__init__.py", &format!("VALUE = {version}\n"));
+        fs::File::options()
+            .write(true)
+            .open(dir.join("__init__.py"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+    };
+    write_version(&package, 1);
+    write_file(
+        &repo,
+        "test_aged.py",
+        r#"import os, sys
+from pathlib import Path
+import aged_package
+
+def test_value():
+    assert sys.dont_write_bytecode is (os.environ["NO_WRITES"] == "1")
+    path = Path(aged_package.__spec__.cached)
+    assert path.is_relative_to(sys.pycache_prefix)
+    Path(os.environ["RECEIPT"]).write_text(str(path), encoding="utf8")
+    Path(os.environ["RECEIPT"] + ".value").write_text(str(aged_package.VALUE))
+    assert aged_package.VALUE == 1
+"#,
+    );
+    let config = |no_writes: &str| RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(tmp.path().join("cache")),
+        env_overrides: [
+            ("PYTHONPATH".into(), site.to_string_lossy().into_owned()),
+            ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+            ("PYTHONDONTWRITEBYTECODE".into(), no_writes.into()),
+            ("NO_WRITES".into(), no_writes.into()),
+            ("RECEIPT".into(), receipt.to_string_lossy().into_owned()),
+        ]
+        .into(),
+        ..RunConfig::default()
+    };
+    let first = execute_cold_run(&config("")).await.unwrap();
+    assert_eq!(first.passed, 1, "{:?}", first.results);
+    let mirror = PathBuf::from(fs::read_to_string(&receipt).unwrap());
+    let seed = fs::read(&mirror).unwrap();
+    assert_eq!(&seed[4..8], &3u32.to_le_bytes(), "expected checked hash");
+    let stamp = fs::metadata(&mirror).unwrap().modified().unwrap();
+    let warm = execute_cold_run(&config("")).await.unwrap();
+    assert_eq!(warm.passed, 1, "{:?}", warm.results);
+    assert_eq!(fs::metadata(&mirror).unwrap().modified().unwrap(), stamp);
+
+    // A replacement package has the same lexical name, size and old mtime,
+    // just as when a site-packages link points to a different directory.
+    fs::rename(&package, tmp.path().join("old")).unwrap();
+    write_version(&package, 2);
+    for no_writes in ["1", ""] {
+        let observed = receipt.with_extension("value");
+        fs::remove_file(&observed).unwrap();
+        let changed = execute_cold_run(&config(no_writes)).await.unwrap();
+        assert_eq!(changed.failed, 1, "{:?}", changed.results);
+        assert_eq!(fs::read_to_string(&observed).unwrap(), "2");
+        assert_eq!(fs::read(&mirror).unwrap() == seed, no_writes == "1");
+    }
+    assert!(!package.join("__pycache__").exists());
+    write_version(&package, 1);
+    let restored = execute_cold_run(&config("")).await.unwrap();
+    assert_eq!(restored.passed, 1, "{:?}", restored.results);
 }
 
 #[tokio::test]
@@ -1830,6 +1911,7 @@ async fn retargeted_directory_symlink_with_identical_old_timestamps_invalidates_
     let compile_status = std::process::Command::new(&python)
         .env("PYTHONPYCACHEPREFIX", &iso_prefix)
         .env_remove("PYTHONDONTWRITEBYTECODE")
+        .arg("-S") // Exclude unrelated timestamp caches from startup .pth modules.
         .arg("-c")
         .arg("import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)")
         .arg(active_link.join("mod_a.py"))

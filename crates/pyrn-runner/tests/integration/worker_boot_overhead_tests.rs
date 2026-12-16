@@ -356,20 +356,33 @@ fn parallel_external_pyc_prune_handles_large_batch_and_skips_worker_pyc_cache() 
     let old_src_mtime = now_secs.saturating_sub(3600);
     let racy_src_mtime = now_secs;
 
-    // 24 installed-env `.pyc` files (>= 16 triggers the rayon parallel evaluation path):
-    // 12 non-racy (kept) + 12 racy (unlinked).
+    // Keep checked hashes. Neither old nor recent timestamps establish that a
+    // replacement package with the same size and mtime has identical source.
     let ext_dir = prefix.join("ext/lib/site-packages");
     let mut kept_paths = Vec::new();
     let mut racy_paths = Vec::new();
     for i in 0..12 {
         let kp = ext_dir.join(format!("safe_{i}.cpython-312.pyc"));
         write_timestamp_pyc(&kp, old_src_mtime);
+        let mut checked = fs::read(&kp).unwrap();
+        checked[4..8].copy_from_slice(&3u32.to_le_bytes());
+        fs::write(&kp, checked).unwrap();
         kept_paths.push(kp);
 
         let rp = ext_dir.join(format!("racy_{i}.cpython-312.pyc"));
-        write_timestamp_pyc(&rp, racy_src_mtime);
+        write_timestamp_pyc(
+            &rp,
+            if i % 2 == 0 {
+                old_src_mtime
+            } else {
+                racy_src_mtime
+            },
+        );
         racy_paths.push(rp);
     }
+    let stdlib = prefix.join("python312/lib/tokenize.cpython-312.pyc");
+    write_timestamp_pyc(&stdlib, old_src_mtime);
+    kept_paths.push(stdlib);
 
     // Worker bytecode cache under `.pyrn-worker-pyc` must never be pruned by external scan.
     let worker_pyc = prefix.join(".pyrn-worker-pyc/pyrn_worker_0123456789abcdef.magic.opt-0.pyc");
@@ -388,13 +401,13 @@ fn parallel_external_pyc_prune_handles_large_batch_and_skips_worker_pyc_cache() 
         ".pyrn-worker-pyc entry must be preserved"
     );
 
-    // Second pass hits ext_safe_v1.json stat fast path.
+    // Second pass hits the new manifest's stat fast path.
     let unlinked_second = invalidate_stale_pycache(&prefix, &repo);
     assert_eq!(unlinked_second, 0);
-    let manifest_raw = fs::read_to_string(prefix.join(".pyrn-manifests/ext_safe_v1.json"))
-        .expect("ext_safe_v1.json written");
+    let manifest_raw = fs::read_to_string(prefix.join(".pyrn-manifests/ext_safe_v2.json"))
+        .expect("ext_safe_v2.json written");
     let manifest: BTreeMap<String, (u64, u32)> = serde_json::from_str(&manifest_raw).unwrap();
-    assert_eq!(manifest.len(), 12);
+    assert_eq!(manifest.len(), kept_paths.len());
 }
 
 #[tokio::test]
