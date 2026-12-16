@@ -679,7 +679,7 @@ fn malformed_pyrn_toml_and_tool_pyrn_exit_2_across_all_cli_commands() {
     let cache_s = cache.path().to_str().unwrap();
 
     // 1. Typo key in `.pyrn.toml` (`tainted_marker` instead of `tainted_markers`) must exit 2
-    //    across `config show`, `config init --force`, `plan`, `run`, `doctor`, `replay-git`, and `daemon start`.
+    //    across commands that consume the existing configuration.
     fs::write(
         repo.path().join(".pyrn.toml"),
         "tainted_marker = [\"external_api\"]\n",
@@ -688,7 +688,6 @@ fn malformed_pyrn_toml_and_tool_pyrn_exit_2_across_all_cli_commands() {
 
     let invocations: &[&[&str]] = &[
         &["config", "show", "--repo", repo_s, "--json"],
-        &["config", "init", "--repo", repo_s, "--force"],
         &["plan", "--repo", repo_s, "--json"],
         &[
             "run",
@@ -740,6 +739,23 @@ fn malformed_pyrn_toml_and_tool_pyrn_exit_2_across_all_cli_commands() {
         );
     }
 
+    let init = |extra: &[&str]| {
+        Command::new(pyrn_bin())
+            .args(["config", "init", "--repo", repo_s])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(init(&[]).status.code(), Some(2));
+    assert!(
+        fs::read_to_string(repo.path().join(".pyrn.toml"))
+            .unwrap()
+            .contains("tainted_marker =")
+    );
+    let result = init(&["--force"]);
+    assert!(result.status.success(), "{result:?}");
+    pyrn_core::PyrnConfig::try_load_from_dir(repo.path()).unwrap();
+
     // 2. Invalid `[tool.pyrn]` in `pyproject.toml` must also exit 2.
     fs::remove_file(repo.path().join(".pyrn.toml")).unwrap();
     fs::write(
@@ -752,6 +768,220 @@ fn malformed_pyrn_toml_and_tool_pyrn_exit_2_across_all_cli_commands() {
         .output()
         .unwrap();
     assert_eq!(pyproj_out.status.code(), Some(2));
+    assert_eq!(init(&["--force"]).status.code(), Some(2));
+    assert!(!repo.path().join(".pyrn.toml").exists());
+}
+
+#[test]
+fn pytest_reporting_flags_and_marker_listing_do_not_change_selection() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\nmarkers =\n    custom_info: list without running\n",
+    )
+    .unwrap();
+    let sentinel = root.join("executed");
+    fs::write(
+        root.join("test_sample.py"),
+        r#"from pathlib import Path
+def test_sample(pytestconfig):
+    Path("executed").touch()
+    assert pytestconfig.option.verbose <= -2
+    assert pytestconfig.option.showlocals
+    assert pytestconfig.option.tbstyle == "native"
+    assert pytestconfig.option.color == "no"
+    assert pytestconfig.option.reportchars == "a"
+    assert not pytestconfig.pluginmanager.hasplugin("warnings")
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(pyrn_bin())
+            .current_dir(root)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .args(["run", "--python", &python, "-w", "1"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [vec!["--markers"], vec!["--", "--markers"]] {
+        let out = run(&args);
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("custom_info"),
+            "{out:?}"
+        );
+        assert!(!sentinel.exists());
+    }
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::write(root.join("a/b/conftest.py"), "def pytest_configure(config): config.addinivalue_line('markers', 'nested_info: only for b')\n").unwrap();
+    fs::write(
+        root.join("a/b/test_case.py"),
+        "def test_nested(): assert False\n",
+    )
+    .unwrap();
+    let listed = Command::new(pyrn_bin())
+        .current_dir(root.join("a"))
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args(["run", "--python", &python, "b/test_case.py", "--markers"])
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success() && String::from_utf8_lossy(&listed.stdout).contains("nested_info"),
+        "{listed:?}"
+    );
+    for args in [vec!["--pdb"], vec!["--", "--pdb"], vec!["--", "--trace"]] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("interactive debugging"));
+        assert!(!sentinel.exists());
+    }
+    let out = run(&[
+        "-qq",
+        "-ra",
+        "-l",
+        "-p",
+        "no:warnings",
+        "--tb=native",
+        "--color=no",
+        "test_sample.py",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(sentinel.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_junction_invocation_keeps_lexical_ancestor_configuration() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let target = tmp.path().join("outside");
+    let link = root.join("alias");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(
+        target.join("test_alias.py"),
+        "from pathlib import Path\ndef test_alias(): assert Path.cwd().name == 'alias'\n",
+    )
+    .unwrap();
+    let create = Command::new(&python)
+        .args([
+            "-c",
+            "import _winapi, sys; _winapi.CreateJunction(*sys.argv[1:])",
+        ])
+        .arg(&target)
+        .arg(&link)
+        .output()
+        .unwrap();
+    assert!(create.status.success(), "{create:?}");
+    for (options, expected) in [("-k unmatched_filter", 5), ("", 0)] {
+        fs::write(
+            root.join("pytest.ini"),
+            format!("[pytest]\naddopts = {options}\n"),
+        )
+        .unwrap();
+        for mut cmd in [
+            {
+                let mut cmd = Command::new(&python);
+                cmd.args(["-m", "pytest", "-q"]);
+                cmd
+            },
+            {
+                let mut cmd = Command::new(pyrn_bin());
+                cmd.args(["run", "--python", &python, "-w", "1"]);
+                cmd
+            },
+        ] {
+            let result = cmd
+                .current_dir(&link)
+                .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(expected), "{cmd:?} {result:?}");
+        }
+    }
+    fs::write(target.join("conftest.py"),
+        "def pytest_addoption(parser): parser.addoption('--nested-junction', action='store_true')\n").unwrap();
+    let out = Command::new(pyrn_bin())
+        .current_dir(&link)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "run",
+            "--python",
+            &python,
+            "-w",
+            "1",
+            "--",
+            "--nested-junction",
+            "test_alias.py",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_execution_preserves_the_verdict_on_read_only_cache_storage() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    fs::write(
+        repo.path().join("test_case.py"),
+        "def test_case(): assert False\n",
+    )
+    .unwrap();
+    let dir = Path::new("/sys").join(format!("pyrn-test-{}", std::process::id()));
+    if !Path::new("/sys").is_dir() || dir.exists() {
+        return;
+    }
+    let run = |mode: &[&str]| {
+        Command::new(pyrn_bin())
+            .current_dir(repo.path())
+            .env_remove("COVERAGE_FILE")
+            .env_remove("PYTEST_ADDOPTS")
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .args(["run", "--python", &python, "--cache-dir"])
+            .arg(&dir)
+            .args(mode)
+            .output()
+            .unwrap()
+    };
+    for mode in [&[][..], &["--cache"]] {
+        let result = run(mode);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("temporary storage"),
+            "{result:?}"
+        );
+    }
+    for mode in [&["--cov"][..], &["--cov", "--cov-append"]] {
+        let result = run(mode);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("--cov-out"),
+            "{result:?}"
+        );
+    }
+    if Command::new(&python)
+        .args(["-c", "import coverage"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        let result = run(&["--cov", "--cov-out", "explicit.coverage"]);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            repo.path().join("explicit.coverage").is_file(),
+            "{result:?}"
+        );
+    }
 }
 
 #[test]
@@ -1022,6 +1252,11 @@ fn explicit_config_empty_norecursedirs_override_allows_darcs_tests_in_runner() {
         "[tool.pytest]\nnorecursedirs = []\n",
     )
     .unwrap();
+    fs::write(
+        repo.path().join("allow_legacy.toml"),
+        "[tool.pytest.ini_options]\nnorecursedirs = []\n",
+    )
+    .unwrap();
 
     let repo_s = repo.path().to_str().unwrap();
     let cache_s = cache.path().to_str().unwrap();
@@ -1045,8 +1280,23 @@ fn explicit_config_empty_norecursedirs_override_allows_darcs_tests_in_runner() {
         .unwrap();
     assert_eq!(default_run.status.code(), Some(5));
 
-    // Explicit `-c allow_all.ini` and `-c allow_all.toml` clear `norecursedirs` and execute `_darcs/test_darcs.py`.
-    for cfg_name in ["allow_all.ini", "allow_all.toml"] {
+    // Pytest 8 reads [tool.pytest.ini_options]. Native [tool.pytest]
+    // support starts in pytest 9. Compare the native format to this runtime.
+    for cfg_name in ["allow_all.ini", "allow_legacy.toml", "allow_all.toml"] {
+        let expected = if cfg_name == "allow_all.toml" {
+            let reference = Command::new(&python)
+                .current_dir(repo.path())
+                .args(["-m", "pytest", "-c", cfg_name, "-q"])
+                .output()
+                .unwrap();
+            assert!(
+                matches!(reference.status.code(), Some(0 | 5)),
+                "{reference:?}"
+            );
+            reference.status.code().unwrap()
+        } else {
+            0
+        };
         let out = Command::new(pyrn_bin())
             .args([
                 "run",
@@ -1066,12 +1316,15 @@ fn explicit_config_empty_norecursedirs_override_allows_darcs_tests_in_runner() {
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(0),
-            "expected -c {cfg_name} to clear norecursedirs and run _darcs test: {}",
+            Some(expected),
+            "expected -c {cfg_name} to match pytest for _darcs: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(j["receipt"]["tests_passed"].as_u64(), Some(1));
+        assert_eq!(
+            j["receipt"]["tests_passed"].as_u64(),
+            Some(u64::from(expected == 0))
+        );
     }
 
     // Explicitly targeting `_darcs` (`pyrn run _darcs`) or configuring `-o testpaths=_darcs`
@@ -2422,4 +2675,80 @@ fn base_symlinked_config_and_empty_python_functions_pattern_preserved_under_tia_
         Some(1),
         "expected test_ver_parity to select and pass against {winning_file}: {ver_json}"
     );
+}
+
+#[test]
+fn plugin_wrapper_cannot_consume_a_failing_target_as_an_option_value() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let tests = temp.path().join("tests");
+    fs::create_dir(&tests).unwrap();
+    fs::write(temp.path().join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        tests.join("test_fail.py"),
+        "def test_fail(): assert False\n",
+    )
+    .unwrap();
+    fs::write(tests.join("test_pass.py"), "def test_pass(): pass\n").unwrap();
+
+    let run = |body: &str| {
+        fs::write(
+            tests.join("conftest.py"),
+            format!(
+                r#"class BooleanOptions:
+    def __init__(self, parser):
+        self.parser = parser
+    def addoption(self, name):
+        self.parser.addoption(name, action="store_true")
+
+def pytest_addoption(parser):
+    {body}
+"#
+            ),
+        )
+        .unwrap();
+        Command::new(pyrn_bin())
+            .current_dir(temp.path())
+            .env_remove("PYTEST_ADDOPTS")
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .args([
+                "run",
+                "--python",
+                &python,
+                "-w",
+                "1",
+                "--",
+                "--slow",
+                "tests/test_fail.py",
+                "tests/test_pass.py",
+            ])
+            .output()
+            .unwrap()
+    };
+    for body in [
+        "opts = BooleanOptions(parser)\n    opts.addoption('--slow')",
+        "parser = BooleanOptions(parser)\n    parser.addoption('--slow')",
+        "BooleanOptions(parser).addoption('--slow')",
+    ] {
+        let result = run(body);
+        assert_eq!(result.status.code(), Some(2), "{body}: {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("--slow=VALUE"),
+            "{result:?}"
+        );
+    }
+    for body in [
+        "parser.addoption('--slow', action='store_true')",
+        "group = parser.getgroup('demo')\n    group.addoption('--slow', action='store_true')",
+        "parser.getgroup('demo').addoption('--slow', action='store_true')",
+    ] {
+        let result = run(body);
+        assert_eq!(result.status.code(), Some(1), "{body}: {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("test_fail.py"),
+            "{result:?}"
+        );
+    }
 }

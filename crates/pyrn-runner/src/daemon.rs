@@ -18,7 +18,7 @@ use crate::discovery::{
     compute_migrations_hash, detect_pytest_supports_isolated_subdir_conftests,
     diff_changed_test_files, discover_test_files_with_config_root_and_cache,
     merge_explicit_allowlists, normalize_ignore_entries, resolve_effective_discovery_for_root,
-    resolve_targets, scan_daemon_repo_fingerprint, to_rel_posix,
+    resolve_run_targets, scan_daemon_repo_fingerprint, to_rel_posix,
 };
 use crate::env_fp::{self, resolve_python_exe_for_project};
 use crate::isolation::{
@@ -2368,6 +2368,7 @@ async fn execute_daemon_run_locked(
         &files,
         &conftest_pythonpath,
         &rt.spawn_spec.extra_pytest_args,
+        grouping.joint_collection,
     );
     grouping.verify(&mut files, &rt.pool);
     let (mut queue, _, _) = AffinityWorkQueue::build_with_worker_groups(
@@ -3182,7 +3183,7 @@ async fn execute_via_daemon_inner(
     let _parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
     let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
     let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
-    let _ = resolve_targets(&cfg.project_root, &cfg.targets)?;
+    let _ = resolve_run_targets(&cfg.project_root, &cfg.targets)?;
     let effective_cov_sysmon = cfg.coverage_enabled();
 
     let cache = CacheLayout::prepare(

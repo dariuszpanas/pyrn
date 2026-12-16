@@ -39,6 +39,8 @@ pub enum TracebackStyle {
     /// Complete untruncated traceback and captured output sections.
     #[value(alias = "full")]
     Long,
+    /// Ask pytest to format a native Python traceback.
+    Native,
     /// Single-line failure summary per failing test.
     Line,
     /// Suppress failure tracebacks (show failure headers only).
@@ -461,6 +463,19 @@ impl RichOutput {
         self.buffer.push('\n');
     }
 
+    fn append_collection_skips(&mut self, report: &RunReport, verbose: u8) {
+        if verbose == 0 || report.collection_skips.is_empty() {
+            return;
+        }
+        for (nodeid, reason) in &report.collection_skips {
+            self.buffer.push_str(&safe_nodeid(nodeid));
+            self.append_span(" SKIPPED ", &Style::new().foreground(Color::Yellow));
+            self.buffer.push_str(&safe_nodeid(reason));
+            self.buffer.push('\n');
+        }
+        self.buffer.push('\n');
+    }
+
     /// Render a Rich summary + diagnostics report for `pyrn run`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_run_report(
@@ -473,6 +488,7 @@ impl RichOutput {
         tb: TracebackStyle,
         tia_zero_impact: bool,
     ) {
+        self.append_collection_skips(report, verbose);
         if verbose >= 1 && !report.results.is_empty() {
             let mut sorted: Vec<_> = report
                 .results
@@ -731,7 +747,7 @@ impl RichOutput {
                                 push_captured_sections(&mut body, secs, Some(16));
                             }
                         }
-                        TracebackStyle::Long => {
+                        TracebackStyle::Long | TracebackStyle::Native => {
                             push_traceback_lines(&mut body, tb_part, None);
                             if let Some(secs) = sections_part {
                                 push_captured_sections(&mut body, secs, None);
@@ -1367,7 +1383,9 @@ impl RichOutput {
         } else {
             tb_style
         };
-        let limit = if verbose >= 2 || matches!(effective_tb, TracebackStyle::Long) {
+        let limit = if verbose >= 2
+            || matches!(effective_tb, TracebackStyle::Long | TracebackStyle::Native)
+        {
             errors.len()
         } else {
             show_failures.max(1)
@@ -1416,7 +1434,7 @@ impl RichOutput {
                         push_captured_sections(&mut body, secs, Some(16));
                     }
                 }
-                TracebackStyle::Long => {
+                TracebackStyle::Long | TracebackStyle::Native => {
                     push_traceback_lines(&mut body, tb_part, None);
                     if let Some(secs) = sections_part {
                         push_captured_sections(&mut body, secs, None);
@@ -1453,6 +1471,7 @@ impl RichOutput {
         if !report.collected_nodeids.is_empty() {
             self.buffer.push('\n');
         }
+        self.append_collection_skips(report, verbose);
         let is_empty_non_tia = !tia_zero_impact
             && report.collected_nodeids.is_empty()
             && report.collection_errors.is_empty();
@@ -1483,6 +1502,12 @@ impl RichOutput {
                 )),
             ),
         ];
+        if !report.collection_skips.is_empty() {
+            rows.push((
+                "Collection skips",
+                Text::from(report.collection_skips.len().to_string()),
+            ));
+        }
         if let Some(schedule) = &report.schedule_diagnostics
             && schedule.worker_budget > 1
             && report.workers_requested == 1

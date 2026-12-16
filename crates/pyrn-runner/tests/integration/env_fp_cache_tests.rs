@@ -875,6 +875,129 @@ async fn active_python_venv_including_windowsapps_achieves_100pct_cas_hit_and_st
 }
 
 #[tokio::test]
+async fn cold_cache_tracks_pytest_option_order_and_rejects_invalid_config() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let config = repo.join("pyproject.toml");
+    let project = "[project]\nname = 'widget'\n[tool.pytest.ini_options]\n";
+    let valid = format!("{project}minversion = '8'\naddopts = '-q'\n");
+    write_file(&config, valid.as_bytes());
+    write_file(
+        &repo.join("test_order.py"),
+        b"def test_order(pytestconfig):\n    assert tuple(pytestconfig.inicfg)[:2] == ('minversion', 'addopts')\n",
+    );
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo,
+            python_exe: python,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let seed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(seed.passed, 1, "{seed:?}");
+    write_file(
+        &config,
+        format!("{valid}\n[tool.ruff]\nline-length = 88\n").as_bytes(),
+    );
+    let warm = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(warm.tests_cached, 1, "{warm:?}");
+
+    // Both files have identical parsed options to Rust. Pytest exposes
+    // declaration order, and refuses a BOM before the first table.
+    write_file(
+        &config,
+        format!("{project}addopts = '-q'\nminversion = '8'\n").as_bytes(),
+    );
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(
+        (changed.tests_cached, changed.failed),
+        (0, 1),
+        "{changed:?}"
+    );
+    write_file(&config, format!("\u{feff}{valid}").as_bytes());
+    let err = execute_unified_run(&opts).await.unwrap_err();
+    assert!(format!("{err:#}").contains("pyproject.toml"), "{err:#}");
+}
+
+#[tokio::test]
+async fn editable_metadata_and_offline_tools_keep_raw_reader_dependencies() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let config = repo.join("pyproject.toml");
+    let entry = repo.join("src/widget.egg-info/entry_points.txt");
+    let project = "[project]\nname = 'widget'\nversion = '1.0'\n[tool.ruff]\nline-length = 80\n";
+    write_file(&config, project.as_bytes());
+    write_file(&repo.join(".ignore"), b"*.egg-info/\n");
+    write_file(&entry, b"[console_scripts]\ncli = widget:first\n");
+    write_file(
+        &repo.join("tests/test_control.py"),
+        b"def test_control(): pass\n",
+    );
+    write_file(
+        &repo.join("tests/test_entry.py"),
+        b"from pathlib import Path\ndef test_entry():\n    assert 'first' in Path('src/widget.egg-info/entry_points.txt').read_text()\n",
+    );
+    write_file(
+        &repo.join("tests/test_tool.py"),
+        b"from pathlib import Path\ndef test_tool():\n    assert '80' in Path('pyproject.toml').read_text()\n",
+    );
+    #[cfg(windows)]
+    write_file(
+        &repo.join("tests/test_registry.py"),
+        b"import winreg\ndef test_registry():\n    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Software'): pass\n",
+    );
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let seed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(seed.exit_code, 0, "{seed:?}");
+    let warm = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(warm.tests_cached, 3, "{warm:?}");
+    #[cfg(windows)]
+    assert!(
+        warm.results
+            .iter()
+            .any(|r| r.nodeid.ends_with("::test_registry") && r.outcome == TestOutcome::Passed)
+    );
+
+    write_file(&entry, b"[console_scripts]\ncli = widget:other\n");
+    write_file(&config, project.replace("80", "88").as_bytes());
+    let edited = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((edited.exit_code, edited.failed), (1, 2), "{edited:?}");
+    assert!(
+        edited
+            .results
+            .iter()
+            .any(|r| r.nodeid.ends_with("::test_control") && r.outcome == TestOutcome::Cached),
+        "{edited:?}"
+    );
+
+    write_file(&config, project.replace("1.0", "2.0").as_bytes());
+    let changed_project = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(changed_project.tests_cached, 0, "{changed_project:?}");
+}
+
+#[tokio::test]
 async fn pythonpath_lib_invalidates_cas_and_empty_collection_cache_end_to_end() {
     let Some(python) = find_test_python() else {
         return;

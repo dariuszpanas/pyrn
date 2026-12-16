@@ -13,6 +13,7 @@ use pyrn_runner::{RunConfig, UnifiedRunOptions, execute_unified_run};
 
 const REGISTRY: &str =
     "import hashlib\nKEY = hashlib.sha256(b'input').hexdigest()\ndef lookup(): return KEY\n";
+const UNVERIFIED: &str = "import hashlib\nmake = hashlib.sha256\nKEY = make(b'input').hexdigest()\ndef lookup(): return KEY\n";
 const CONFTEST: &str = "import pytest\nfrom registry import lookup\n@pytest.fixture(autouse=True)\ndef check(): assert lookup()\n";
 
 fn config(tmp: &Path) -> RunConfig {
@@ -103,7 +104,7 @@ async fn targeting_a_member_of_an_unverified_package_keeps_the_common_seed() {
     let mut cfg = config(tmp.path());
     cfg.workers = Some(2);
     let root = &cfg.project_root;
-    fs::write(root.join("registry.py"), REGISTRY).unwrap();
+    fs::write(root.join("registry.py"), UNVERIFIED).unwrap();
     fs::write(root.join("tests/conftest.py"), CONFTEST).unwrap();
     for name in ["a", "b", "c"] {
         fs::write(
@@ -150,7 +151,7 @@ async fn an_empty_package_keeps_independent_hits_only_for_known_fixture_lifetime
         ..UnifiedRunOptions::default()
     };
     // A complete hit for a tentative group needs no worker at all.
-    fs::write(root.join("registry.py"), REGISTRY).unwrap();
+    fs::write(root.join("registry.py"), UNVERIFIED).unwrap();
     fs::write(root.join("tests/test_b.py"), "def test_plain(): pass\n").unwrap();
     for expected in [0, 2] {
         let out = execute_unified_run(&opts).await.unwrap().report;
@@ -161,10 +162,14 @@ async fn an_empty_package_keeps_independent_hits_only_for_known_fixture_lifetime
         "def test_dynamic(): assert eval('True')\n",
     )
     .unwrap();
-    // Only the initializer and plain fixture are present in the first
-    // case. A tentative registration in the second case needs the whole
-    // selection, even if startup then clears the way for parallelism.
-    for (source, hits) in [("def lookup(): return True\n", 1), (REGISTRY, 0)] {
+    // Both the literal and the digest of a known constructor are independent.
+    // An indirect factory still needs the whole selection, even if startup
+    // then clears the way for parallelism.
+    for (source, hits) in [
+        ("def lookup(): return True\n", 1),
+        (REGISTRY, 1),
+        (UNVERIFIED, 0),
+    ] {
         fs::write(root.join("registry.py"), source).unwrap();
         for expected in [0, hits] {
             let out = execute_unified_run(&opts).await.unwrap().report;

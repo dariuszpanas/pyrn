@@ -268,6 +268,45 @@ impl InMemoryTree {
             candidate_paths.push((tracked_rel, abs, stream_only));
         }
 
+        // Editable installs commonly leave ignored *.egg-info directories
+        // beside the sources. Pluggy reads their entry points. Include only
+        // those regular files in the versioned cache snapshot, so a traced
+        // read gets the normal raw asset hash and post-run stability check.
+        if capture_versions {
+            for dir in [canonical_root.clone(), canonical_root.join("src")] {
+                if dir.canonicalize().ok().as_ref() != Some(&dir) {
+                    continue;
+                }
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if !name
+                        .to_str()
+                        .is_some_and(crate::graph::is_root_metadata_candidate_path)
+                        || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    {
+                        continue;
+                    }
+                    let path = entry.path().join("entry_points.txt");
+                    if path.canonicalize().ok().as_ref() != Some(&path)
+                        || !path
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() <= MAX_INDEXED_ASSET_BYTES)
+                    {
+                        continue;
+                    }
+                    let Ok(relative) = path.strip_prefix(&canonical_root) else {
+                        continue;
+                    };
+                    let rel = normalize_rel_path(&relative.to_string_lossy());
+                    if seen_rel.insert(rel.clone()) {
+                        candidate_paths.push((rel, path, false));
+                    }
+                }
+            }
+        }
         let loaded: Vec<_> = candidate_paths
             .into_par_iter()
             .filter_map(|(rel, abs, stream_only)| {

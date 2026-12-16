@@ -285,9 +285,31 @@ struct RunArgs {
     #[arg(long, default_value_t = 60)]
     test_timeout: u64,
 
-    /// Pytest marker expression (`-m`).
+    /// Pytest marker expression (`-m` or `--markers EXPR`). Bare `--markers` lists markers.
     #[arg(short = 'm', long = "markers")]
     markers: Option<String>,
+
+    #[arg(long, hide = true)]
+    list_pytest_markers: bool,
+
+    /// Load a pytest plugin or disable it with no:NAME (repeatable).
+    #[arg(short = 'p', value_name = "PLUGIN")]
+    plugins: Vec<String>,
+
+    /// Include local variables in pytest tracebacks.
+    #[arg(short = 'l', long = "showlocals")]
+    showlocals: bool,
+
+    /// Pass pytest's short summary selection to reporting plugins.
+    #[arg(short = 'r', value_name = "CHARS")]
+    report_chars: Option<String>,
+
+    /// Select pytest color handling.
+    #[arg(long, value_parser = ["yes", "no", "auto"])]
+    color: Option<String>,
+
+    #[arg(long, hide = true)]
+    pdb: bool,
 
     /// Pytest keyword expression (`-k`).
     #[arg(short = 'k', long = "keyword")]
@@ -403,8 +425,8 @@ struct RunArgs {
     verbose: u8,
 
     /// Decrease output verbosity (suppresses the Diagnostics panel unless `--top-slow`/`--durations` is set).
-    #[arg(short = 'q', long = "quiet")]
-    quiet: bool,
+    #[arg(short = 'q', long = "quiet", action = ArgAction::Count)]
+    quiet: u8,
 
     /// Disable pytest output capture (`-s` / `--capture=no`) and stream live worker stdout in human mode.
     #[arg(short = 's', long = "no-capture")]
@@ -1120,12 +1142,21 @@ fn load_file_durations_csv(path: &Path) -> Result<BTreeMap<String, f64>> {
 }
 
 async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
+    let plain = plain || args.color.as_deref() == Some("no");
     let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    if args.trace && !args.json && !args.ndjson {
+        eprintln!(
+            "pyrn: --trace records dependencies. Use python -m pytest --trace for the debugger."
+        );
+    }
     pyrn_runner::discovery::normalize_run_config_file(
         &mut args.config_file,
         &mut args.extra_pytest_args,
         env_addopts.as_deref(),
     )?;
+    // A marker listing runs pytest in the original invocation directory,
+    // while worker targets are made project-relative during resolution.
+    let original_targets = args.targets.clone();
     let (project_root, invocation_dir) = run_location::resolve(&mut args)?;
     let report_dir = invocation_dir
         .as_ref()
@@ -1136,6 +1167,38 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         &report_dir,
         env_addopts.as_deref(),
     )?;
+    if args.list_pytest_markers {
+        if args.json || args.ndjson || args.json_out.is_some() {
+            bail!("pytest --markers produces text. Remove JSON output options to list markers");
+        }
+        let python = resolve_python_exe(&project_root, args.python.as_deref())?;
+        if let Err(error) = pyrn_runner::diagnostics::check_runtime(&project_root, &python).await {
+            return Ok(runtime_error("run", false, &error));
+        }
+        let mut cmd = std::process::Command::new(python);
+        cmd.current_dir(report_dir)
+            .args(["-m", "pytest", "--markers"]);
+        if let Some(file) = args.config_file {
+            cmd.arg("-c").arg(file);
+        }
+        for plugin in args.plugins {
+            cmd.arg("-p").arg(plugin);
+        }
+        for pair in args.override_ini {
+            cmd.arg("-o").arg(pair);
+        }
+        cmd.args(
+            args.extra_pytest_args
+                .into_iter()
+                .filter(|arg| arg != "--markers"),
+        );
+        cmd.args(original_targets);
+        return Ok(cmd
+            .status()
+            .context("list pytest markers")?
+            .code()
+            .unwrap_or(2));
+    }
     let role = SlotRole::parse(&args.role)?;
     let tier = ConfidenceTier::parse(&args.tier)?;
     let workers = parse_workers(&args.workers)?;
@@ -1158,6 +1221,25 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         .collect();
     let targets = args.targets;
     let mut extra_pytest_args = Vec::new();
+    for plugin in args.plugins {
+        extra_pytest_args.extend(["-p".to_owned(), plugin]);
+    }
+    if args.showlocals {
+        extra_pytest_args.push("--showlocals".to_owned());
+    }
+    if let Some(chars) = args.report_chars {
+        extra_pytest_args.push(format!("-r{chars}"));
+    }
+    if let Some(color) = args.color {
+        extra_pytest_args.push(format!("--color={color}"));
+    }
+    if args.tb == TracebackStyle::Native {
+        extra_pytest_args.push("--tb=native".to_owned());
+    }
+    extra_pytest_args.extend(std::iter::repeat_n(
+        "-q".to_owned(),
+        usize::from(args.quiet),
+    ));
     for item in args.deselect {
         let trimmed = item.trim();
         if !trimmed.is_empty() {
@@ -1318,7 +1400,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
     } else {
         args.no_tests_exit_code.unwrap_or(5)
     };
-    let human_progress = !args.quiet && !args.json && !args.ndjson && !passthrough_stdout;
+    let human_progress = args.quiet == 0 && !args.json && !args.ndjson && !passthrough_stdout;
     let log_progress = (human_progress
         && match args.progress {
             ProgressArg::Auto => pyrn_runner::detect_log_progress_enabled(),
@@ -1495,7 +1577,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
     } else if !args.ndjson {
         let mut out = RichOutput::new(false, plain);
         out.streamed = opts.run.log_progress.clone();
-        let effective_verbose = if args.quiet { 0 } else { args.verbose };
+        let effective_verbose = if args.quiet > 0 { 0 } else { args.verbose };
         if args.collect_only {
             out.render_collect_only(
                 &outcome.report,
@@ -1508,7 +1590,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             let effective_top_slow = match args.durations {
                 Some(0) => usize::MAX,
                 Some(count) => count,
-                None => args.top_slow.unwrap_or(if args.quiet { 0 } else { 5 }),
+                None => args.top_slow.unwrap_or(if args.quiet > 0 { 0 } else { 5 }),
             };
             out.render_run_report(
                 &outcome.report,
@@ -2077,7 +2159,22 @@ fn cmd_config(args: ConfigArgs, plain: bool) -> Result<i32> {
                     target.display()
                 );
             }
-            let existing = PyrnConfig::try_load_from_dir(&project_root)?;
+            // Only an explicit overwrite can recover the file we are about to
+            // replace. An invalid pyproject or pyrn.toml still needs repair.
+            let existing = PyrnConfig::load_from_dir(&project_root);
+            if !existing.config_errors.is_empty()
+                && !(force
+                    && target.is_file()
+                    && existing
+                        .config_errors
+                        .iter()
+                        .all(|error| error.starts_with(".pyrn.toml:")))
+            {
+                bail!(
+                    "invalid pyrn configuration: {}",
+                    existing.config_errors.join("; ")
+                );
+            }
             let testpaths = if existing.testpaths.is_empty() {
                 vec!["tests".to_owned()]
             } else {
@@ -2123,8 +2220,14 @@ worker_mem_mb = 300\n\
 pure_autouse_guards = []\n\
 serial_markers = []\n"
             );
-            fs::write(&target, starter.as_bytes())
-                .with_context(|| format!("write '{}'", target.display()))?;
+            let mut output = tempfile::NamedTempFile::new_in(&project_root)?;
+            std::io::Write::write_all(&mut output, starter.as_bytes())?;
+            if force {
+                output.persist(&target)
+            } else {
+                output.persist_noclobber(&target)
+            }
+            .with_context(|| format!("write '{}'", target.display()))?;
             if as_json {
                 println!(
                     "{}",
@@ -2350,6 +2453,20 @@ fn normalize_run_args(mut args: Vec<OsString>) -> Vec<OsString> {
         });
     if !explicit {
         args.insert(index, "run".into());
+    }
+    if args.get(index).is_some_and(|cmd| cmd == "run") {
+        for i in index + 1..args.len() {
+            if args[i] == "--" {
+                break;
+            }
+            if args[i] == "--markers"
+                && args
+                    .get(i + 1)
+                    .is_none_or(|v| v.to_string_lossy().starts_with('-'))
+            {
+                args[i] = "--list-pytest-markers".into();
+            }
+        }
     }
     args
 }
@@ -2682,7 +2799,7 @@ mod tests {
                 assert_eq!(r.durations, Some(20));
                 assert_eq!(r.top_slow, None);
                 assert_eq!(r.verbose, 2);
-                assert!(r.quiet);
+                assert_eq!(r.quiet, 1);
                 assert!(r.no_capture);
                 assert_eq!(r.override_ini, vec!["faulthandler_timeout=90"]);
                 assert_eq!(r.pythonwarnings, vec!["error"]);

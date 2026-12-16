@@ -13,6 +13,7 @@ description = "Isolated warm-pool Rust execution engine, container-aware resourc
 workspace = true
 
 [dependencies]
+tempfile.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 getrandom.workspace = true
@@ -35,9 +36,6 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 pyrn-win32.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [build-dependencies]
 serde_json.workspace = true

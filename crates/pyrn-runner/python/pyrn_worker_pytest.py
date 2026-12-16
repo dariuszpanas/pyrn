@@ -275,6 +275,7 @@ class _WorkerPlugin:
         self.deselected_by_file: dict[str, int] = {}
         self.deselected_nodeids: list[str] = []
         self.collection_errors: list[str] = []
+        self.collection_skips: dict[str, str] = {}
         self.collected_modules: set[str] = set()
         self.any_non_module_collect_skipped: bool = False
         self._collectors_by_nodeid: dict[str, list[Any]] = {}
@@ -371,6 +372,7 @@ class _WorkerPlugin:
         self.deselected_by_file = {}
         self.deselected_nodeids = []
         self.collection_errors = []
+        self.collection_skips = {}
         self.collected_modules = set()
         self.any_non_module_collect_skipped = False
         self._collectors_by_nodeid = {}
@@ -519,6 +521,10 @@ class _WorkerPlugin:
         if is_plain_mod:
             start, self._reflection_start = self._reflection_start, None
         if getattr(report, "skipped", False):
+            if isinstance(nid, str) and nid:
+                self.collection_skips[nid] = _format_skip_or_xfail_reason(
+                    report, is_xfail=False
+                ) or "Skipped during collection"
             if not is_plain_mod:
                 self.any_non_module_collect_skipped = True
             return
@@ -1108,6 +1114,10 @@ def _class_group_safe_to_split(grp: list[Any]) -> bool:
                 return False
     # Guard against any class-scoped fixture used by items in this class.
     for it in grp:
+        # Parametrization may override scope without changing FixtureDef.
+        scopes = getattr(getattr(it, "callspec", None), "_arg2scope", {})
+        if any(getattr(scope, "value", scope) == "class" for scope in scopes.values()):
+            return False
         fi = getattr(it, "_fixtureinfo", None)
         name2defs = getattr(fi, "name2fixturedefs", None) if fi is not None else None
         if not name2defs:
@@ -1147,10 +1157,13 @@ def _select_shard(
     if len(groups) < shard_total:
         if all(getattr(it, "cls", None) is None for it in items):
             return [it for idx, it in enumerate(items) if idx % shard_total == shard_index]
-        n = len(items)
-        start = (n * shard_index) // shard_total
-        end = (n * (shard_index + 1)) // shard_total
-        return items[start:end]
+        # A decorator can attach class hooks after Rust source discovery.
+        # Preserve even a lone class when it owns a shared lifetime.
+        if all(_class_group_safe_to_split(grp) for grp in groups):
+            n = len(items)
+            start = (n * shard_index) // shard_total
+            end = (n * (shard_index + 1)) // shard_total
+            return items[start:end]
 
     # Split oversized stateless groups (e.g. a 60-method `TestHuge` mixed with small classes)
     # into balanced contiguous chunks <= ceil(len(items) / shard_total) before LPT bin-packing

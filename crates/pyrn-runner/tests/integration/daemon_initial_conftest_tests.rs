@@ -706,6 +706,229 @@ if find_spec("starlette") and (find_spec("httpx") or find_spec("httpx2")):
 }
 
 #[tokio::test]
+async fn retained_conftest_metadata_and_imports_match_fresh_pytest() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(&repo, "pkg/__init__.py", "");
+    write_rel(&repo, "shared.py", "class Box:\n    items = []\n");
+    write_rel(
+        &repo,
+        "pkg/helpers.py",
+        "from functools import lru_cache\n@lru_cache\ndef twice(n): return 2 * n\n",
+    );
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import functools, json, logging, os, pytest
+from pathlib import Path
+import pkg.helpers
+from shared import Box
+
+log = logging.getLogger("service")
+def make():
+    history = []
+    @functools.wraps(json.dumps)
+    def wrapped(): return history
+    return wrapped
+wrapped = make()
+
+def helper():
+    "original"
+method = staticmethod(helper)
+
+@pytest.fixture
+def state():
+    (Path(__file__).parent.parent / "pid").write_text(str(os.getpid()))
+    return globals()
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_state.py",
+        r#"import logging
+
+def test_clean(state):
+    assert not state["wrapped"]()
+    assert state["helper"].__doc__ == "original"
+    assert not state["helper"].__annotations__
+    assert not hasattr(state["method"], "changed")
+    assert not state["Box"].items
+    assert not state["pkg"].helpers.twice.cache_info().currsize
+    assert "unrelated" not in state["log"].manager.loggerDict
+    logging.getLogger("unrelated").info("unrelated")
+
+def test_wrapper(state): state["wrapped"]().append(1)
+def test_doc(state): state["helper"].__doc__ = "changed"
+def test_annotations(state): state["helper"].__annotations__["changed"] = str
+def test_method(state): state["method"].changed = True
+def test_class(state): state["Box"].items.append(1)
+def test_cached(state): assert state["pkg"].helpers.twice(3) == 6
+def test_logger(state): logging.getLogger("unrelated").disabled = True
+"#,
+    );
+    check_daemon_isolation(
+        &repo,
+        &cache,
+        &python,
+        &[
+            "wrapper",
+            "doc",
+            "annotations",
+            "method",
+            "class",
+            "cached",
+            "logger",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn warm_daemon_reuses_stateless_app_and_schema_but_retires_connections() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let packages = std::process::Command::new(&python)
+        .args([
+            "-c",
+            "from importlib.util import find_spec as has\n\
+             if has('fastapi') and (has('httpx') or has('httpx2')): print('web')\n\
+             if has('sqlalchemy'): print('db')",
+        ])
+        .output()
+        .unwrap();
+    assert!(packages.status.success(), "{packages:?}");
+    let mut changes = Vec::new();
+    for package in String::from_utf8(packages.stdout).unwrap().lines() {
+        match package {
+            "web" => changes.extend(["header", "cookie", "application"]),
+            "db" => changes.extend(["schema", "pool"]),
+            _ => {}
+        }
+    }
+    if changes.is_empty() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os, pytest
+from pathlib import Path
+from importlib.util import find_spec
+
+client = engine = None
+if find_spec("fastapi") and (find_spec("httpx") or find_spec("httpx2")):
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+    app = FastAPI()
+    @app.get("/ping")
+    def ping(): return {"ok": True}
+    @app.get("/items")
+    def items(): return []
+    client = TestClient(app)
+    unopened = client._state
+
+if find_spec("sqlalchemy"):
+    from sqlalchemy import Column, Integer, MetaData, Table, create_engine
+    from sqlalchemy.pool import NullPool
+    engine = create_engine("sqlite://", poolclass=NullPool)
+    metadata = MetaData()
+    table = Table("items", metadata, Column("id", Integer, primary_key=True))
+    with engine.begin() as conn:
+        metadata.create_all(conn)
+    del conn
+    pooled = create_engine("sqlite://")
+
+@pytest.fixture
+def state():
+    (Path(__file__).parent.parent / "pid").write_text(str(os.getpid()))
+    return globals()
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_state.py",
+        r#"def test_clean(state):
+    client = state["client"]
+    if client is not None:
+        assert client._state is state["unopened"]
+        assert client.app.middleware_stack is None
+        assert not hasattr(client.app.state, "changed")
+        assert "dirty" not in client.headers and "dirty" not in client.cookies
+        assert client.get("/ping").json() == {"ok": True}
+        assert client.get("/items").json() == []
+    if state["engine"] is not None:
+        assert "dirty" not in state["metadata"].tables
+        assert not state["pooled"].pool._all_conns
+        with state["engine"].begin() as conn:
+            state["metadata"].create_all(conn)
+            conn.exec_driver_sql("insert into items values (123)")
+            assert conn.exec_driver_sql("select id from items").scalar() == 123
+
+def test_header(state): state["client"].headers["dirty"] = "yes"
+def test_cookie(state): state["client"].cookies.set("dirty", "yes")
+def test_application(state): state["client"].app.state.changed = True
+def test_schema(state): state["Table"]("dirty", state["metadata"])
+def test_pool(state):
+    with state["pooled"].begin() as conn:
+        conn.exec_driver_sql("create table dirty (id integer)")
+"#,
+    );
+    check_daemon_isolation(&repo, &cache, &python, &changes).await;
+}
+
+async fn check_daemon_isolation(repo: &Path, cache: &Path, python: &str, changes: &[&str]) {
+    let fresh = std::process::Command::new(python)
+        .current_dir(repo)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args(["-m", "pytest", "-q", "test_state.py::test_clean"])
+        .output()
+        .unwrap();
+    assert!(fresh.status.success(), "{fresh:?}");
+    let mut cfg = RunConfig {
+        project_root: repo.to_owned(),
+        python_exe: python.to_owned(),
+        workers: Some(1),
+        cache_dir: Some(cache.to_owned()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(repo, cache, python, 1).await;
+    let mut runs = Vec::new();
+    let pid = repo.parent().unwrap().join("pid");
+    for name in ["clean", "clean"]
+        .into_iter()
+        .chain(changes.iter().flat_map(|&change| [change, "clean"]))
+    {
+        cfg.targets = vec![format!("test_state.py::test_{name}")];
+        let report = execute_via_daemon(&cfg).await;
+        runs.push((name, report, fs::read_to_string(&pid)));
+    }
+    stop_daemon(repo, cache, python, handle).await;
+    let mut previous = None;
+    for (name, report, pid) in runs {
+        let report = report.unwrap();
+        assert_eq!(
+            (report.exit_code, report.passed),
+            (0, 1),
+            "{name}: {report:?}"
+        );
+        let pid = pid.unwrap();
+        if let Some((prior, old_pid)) = previous {
+            assert_eq!(pid == old_pid, prior == "clean", "{prior} -> {name}");
+        }
+        previous = Some((name, pid));
+    }
+}
+
+#[tokio::test]
 async fn warm_daemon_reuses_unchanged_conftest_resources_and_discards_mutations() {
     let Some(python) = test_python() else {
         return;

@@ -215,6 +215,138 @@ def shared(pytestconfig):
 }
 
 #[tokio::test]
+async fn custom_python_and_data_collectors_registered_before_collection() {
+    for registration in ["local", "pytest_plugins", "entrypoint"] {
+        let Some((_tmp, mut run)) = project() else {
+            return;
+        };
+        let root = run.project_root.clone();
+        fs::write(root.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+        let hook = r#"import pytest
+
+class Case(pytest.Item):
+    def runtest(self):
+        assert self.path.read_text() == "case data"
+
+class Source(pytest.File):
+    def collect(self):
+        yield Case.from_parent(self, name="custom")
+
+def pytest_collect_file(file_path, parent):
+    if file_path.name.endswith(('_spec.py', '.custom')):
+        return Source.from_parent(parent, path=file_path)
+"#;
+        if registration == "local" {
+            fs::write(root.join("conftest.py"), hook).unwrap();
+        } else {
+            fs::write(root.join("plugin_cases.py"), hook).unwrap();
+            if registration == "pytest_plugins" {
+                fs::write(
+                    root.join("conftest.py"),
+                    "pytest_plugins = ('plugin_cases',)\n",
+                )
+                .unwrap();
+            } else {
+                let dist = root.join("demo_cases-1.dist-info");
+                fs::create_dir(&dist).unwrap();
+                fs::write(dist.join("METADATA"), "Name: demo-cases\nVersion: 1\n").unwrap();
+                fs::write(
+                    dist.join("entry_points.txt"),
+                    "[pytest11]\ncustom_plugin = plugin_cases\n",
+                )
+                .unwrap();
+                run.env_overrides.insert(
+                    "PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(),
+                    pyrn_runner::ENV_REMOVE_SENTINEL.into(),
+                );
+            }
+        }
+        fs::write(root.join("tests/sample_spec.py"), "case data").unwrap();
+        fs::write(root.join("tests/another.custom"), "case data").unwrap();
+        fs::write(
+            root.join("tests/unrelated.py"),
+            "raise AssertionError('never import me')",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_standard.py"),
+            "def test_standard(): pass\n",
+        )
+        .unwrap();
+        for cache in [false, true] {
+            let report = execute_unified_run(&UnifiedRunOptions {
+                run: run.clone(),
+                cache,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .report;
+            assert_eq!(
+                (report.exit_code, report.passed + report.tests_cached),
+                (0, 3),
+                "{registration} {cache}: {report:?}"
+            );
+        }
+        run.targets = vec!["tests/another.custom::custom".into()];
+        let selected = execute_cold_run(&run).await.unwrap();
+        assert_eq!(
+            (selected.exit_code, selected.passed),
+            (0, 1),
+            "{registration}: {selected:?}"
+        );
+        run.targets = vec!["tests/another.custom::missing".into()];
+        // The unified runner reconciles explicit selectors with the complete
+        // inventory after collection, including cached results.
+        for cache in [false, true] {
+            let missing = execute_unified_run(&UnifiedRunOptions {
+                run: run.clone(),
+                cache,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .report;
+            assert_eq!(missing.exit_code, 4, "{registration}: {missing:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_collection_hooks_see_the_complete_inventory_once() {
+    for hook in ["finish", "group", "plugin_finish", "plugin_group"] {
+        let Some((_tmp, mut run)) = project() else {
+            return;
+        };
+        let root = &run.project_root;
+        let source = if hook.ends_with("finish") {
+            "def pytest_collection_finish(session):\n    assert len(session.items) == 3\n    assert not hasattr(session.config, 'finished')\n    session.config.finished = True\n"
+        } else {
+            "import pytest\ndef pytest_collection_modifyitems(items):\n    for item in items: item.add_marker(pytest.mark.xdist_group(name='shared'))\n"
+        };
+        if hook.starts_with("plugin") {
+            run.extra_pytest_args = vec!["-p".into(), "session_plugin".into()];
+            fs::write(root.join("session_plugin.py"), source).unwrap();
+        } else {
+            fs::write(root.join("conftest.py"), source).unwrap();
+        }
+        for n in 0..3 {
+            fs::write(root.join(format!("tests/test_{n}.py")), "from pathlib import Path\nimport os\ndef test_it():\n    with Path('pids').open('a') as f: print(os.getpid(), file=f)\n").unwrap();
+        }
+        let report = execute_cold_run(&run).await.unwrap();
+        assert_eq!((report.exit_code, report.passed), (0, 3), "{report:?}");
+        let pids = fs::read_to_string(root.join("pids")).unwrap();
+        assert_eq!(pids.lines().count(), 3);
+        assert_eq!(
+            pids.lines()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn nested_conftest_scopes_ignored_paths_fixtures_and_custom_collection() {
     let Some((_tmp, mut run)) = project() else {
         return;
@@ -493,7 +625,11 @@ async fn plugin_options_preserve_following_pytest_targets() {
         "def test_unselected(): assert False\n",
     )
     .unwrap();
+    fs::write(root.join("tests/conftest.py"),
+        "def pytest_addoption(parser):\n    parser.addoption('--nested-switch', action='store_true')\n    parser.addoption('--nested-value', action='store')\n").unwrap();
     for args in [
+        "--nested-switch tests/test_one.py",
+        "--nested-value tests tests/test_one.py",
         "--runslow tests/test_one.py",
         "--reuse-db tests/test_one.py",
         "--pyargs --env prod tests.test_one",

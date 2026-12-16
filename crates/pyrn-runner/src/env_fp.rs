@@ -2582,7 +2582,8 @@ fn hash_site_dir(
     repo_index.possible_startup_customization |= top_entries.iter().any(|(name, _)| {
         is_startup_module_name(name)
             // Native extensions take precedence over a same-name finder source.
-            || (name.starts_with("__editable___") && is_native_shared_lib(&name.to_ascii_lowercase()))
+            || ((name.starts_with("__editable___") || name.starts_with("_editable_impl_"))
+                && is_native_shared_lib(&name.to_ascii_lowercase()))
     });
 
     // Pass 1: Process `*.dist-info` / `*.egg-info` `direct_url.json` first so editable install
@@ -5933,6 +5934,115 @@ def install():
         assert!(opaque(&source.replace("widget", "pluggy")));
         write_file(&info.join("WHEEL"), b"Generator: different\n");
         assert!(opaque(&source));
+    }
+
+    #[test]
+    fn hatch_exact_requires_checkout_mappings_and_verified_redirector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        write_file(&repo.join("src/widget/__init__.py"), b"VALUE = 42\n");
+        let repo = clean_canonical_path(fs::canonicalize(repo).unwrap());
+        let (exe, site) = create_mock_venv(
+            &tmp.path().join("venv"),
+            &tmp.path().join("base"),
+            &repo,
+            false,
+            "3.12.8",
+        );
+        fs::remove_file(site.join("_editable_proj.pth")).unwrap();
+        let info = site.join("myproj-0.1.0.dist-info");
+        write_file(&info.join("WHEEL"), b"Generator: hatchling 1.33.0\n");
+        write_file(
+            &site.join("_editable_impl_myproj.pth"),
+            b"import _editable_impl_myproj\n",
+        );
+        let package = site.join("editables/__init__.py");
+        let helper = site.join("editables/redirector.py");
+        write_file(
+            &package,
+            br#"from typing import Tuple
+__version__ = '0.6'
+__all__ = ('EditableProject', '__version__')
+class EditableException(Exception):
+    pass
+class EditableProject:
+    def __init__(self, files: Tuple[str, str]):
+        self.files = files
+    @property
+    def map_method(self) -> str:
+        return self._method
+"#,
+        );
+        let redirector = r#"import sys
+import importlib.abc
+class RedirectingFinder(importlib.abc.MetaPathFinder):
+    _redirections = {}
+    @classmethod
+    def install(cls):
+        if cls not in sys.meta_path:
+            sys.meta_path.append(cls)
+    @classmethod
+    def map_module(cls, name, path):
+        cls._redirections[name] = path
+"#;
+        write_file(&helper, redirector.as_bytes());
+        let source = format!(
+            "from editables.redirector import RedirectingFinder as F\nF.install()\nF.map_module('widget', {:?})\n",
+            repo.join("src/widget/__init__.py")
+        );
+        let check = |code: &str| {
+            write_file(&site.join("_editable_impl_myproj.py"), code.as_bytes());
+            compute_interpreter_fingerprint(
+                &repo,
+                &exe.to_string_lossy(),
+                &BTreeMap::new(),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let before = check(&source);
+        assert!(!before.opaque_startup);
+        write_file(&repo.join("README.md"), b"docs only");
+        assert_eq!(
+            check(&source).interpreter.fingerprint,
+            before.interpreter.fingerprint
+        );
+        for altered in [
+            source.replace("'widget'", "'alias'"),
+            source.replace("__init__.py", "alternate.py"),
+            source.replace("F.install()", "F.install(); open('README.md')"),
+            source.replace("editables.redirector", "other.redirector"),
+        ] {
+            let changed = check(&altered);
+            assert!(changed.opaque_startup, "{altered}");
+            assert_ne!(
+                changed.interpreter.fingerprint,
+                before.interpreter.fingerprint
+            );
+        }
+        write_file(
+            &helper,
+            format!("{redirector}open('README.md')\n").as_bytes(),
+        );
+        assert!(check(&source).opaque_startup);
+        write_file(&helper, redirector.replace("= path", "= name").as_bytes());
+        assert!(check(&source).opaque_startup);
+        write_file(&helper, redirector.as_bytes());
+        for init in [
+            "import os\nos.getenv('MODE')\n",
+            "class EditableProject:\n    def __class_getitem__(cls, name): return open(name).read()\n__version__ = EditableProject['mode.txt']\n",
+            "class EditableProject:\n    pass\n__version__ = EditableProject['mode.txt']\n",
+            "class EditableProject:\n    pass\ndef build(arg: EditableProject['mode.txt']): pass\n",
+            "class EditableProject:\n    def __init_subclass__(cls): open('mode.txt')\nclass EditableException(EditableProject): pass\n",
+        ] {
+            write_file(&package, init.as_bytes());
+            assert!(check(&source).opaque_startup, "{init}");
+        }
+        write_file(&package, b"");
+        write_file(&info.join("WHEEL"), b"Generator: other\n");
+        assert!(check(&source).opaque_startup);
     }
 
     #[test]

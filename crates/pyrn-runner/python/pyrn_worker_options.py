@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,21 @@ def _create_coverage_controller(
     if omits:
         kwargs["omit"] = omits
     controller = coverage.Coverage(**kwargs)
+    # coverage.py searches from COVERAGE_ID upwards. Don't release another
+    # tool's slot, or let a failed sysmon start leave a partial collector.
+    # Choose the fallback on this controller only. Explicit unrelated core
+    # settings (including unsupported ones) must still reach coverage.py.
+    monitor = sys.monitoring
+    if all(
+        monitor.get_tool(slot) is not None
+        for slot in range(monitor.COVERAGE_ID, monitor.OPTIMIZER_ID + 1)
+    ):
+        if hasattr(controller.config, "core"):
+            if controller.get_option("run:core") in (None, "sysmon"):
+                controller.set_option("run:core", "ctrace")
+        elif os.environ.get("COVERAGE_CORE") in (None, "sysmon"):
+            # Older coverage.py has no run:core option.
+            controller.set_option("run:timid", True)
     # Bare --cov traces every Python file. Bundled helpers have synthetic
     # filenames, so coverage cannot read them when generating a report.
     # Keep configured omissions and exclude only this worker's own files.

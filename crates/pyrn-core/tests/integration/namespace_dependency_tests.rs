@@ -4859,6 +4859,48 @@ fn computed_reflective_calls_metadata_and_defaults_fail_closed_with_exact_spans(
 }
 
 #[test]
+fn only_plain_class_methods_can_own_reflection_sites() {
+    let source = r#"
+class Plain(dict):
+    def read(self, value): return eval(value)
+    def apply(self, value): exec(value)
+
+class Headers:
+    def read(self, value=eval("1")): return value
+    def apply(self, value): exec(value)
+
+class Hook:
+    def setup_class(cls): eval("1")
+
+class Decorated:
+    @staticmethod
+    def read(value): return eval(value)
+
+if enabled:
+    class Conditional:
+        def read(self, value): return eval(value)
+"#;
+    let tree = tree(&[("mod.py", source)]);
+    let graph = pyrn_core::DependencyGraph::build(
+        &tree,
+        None,
+        pyrn_core::GraphConfig::from_project(pyrn_core::PyrnConfig::from_tree(&tree)),
+    );
+    let parsed = &graph.py_files["mod.py"];
+    assert_eq!(
+        parsed.class_reflect_methods,
+        [(
+            "Plain".into(),
+            ["Plain.read".into(), "Plain.apply".into()].into()
+        )]
+        .into()
+    );
+    for class in ["Headers", "Hook", "Decorated", "Conditional"] {
+        assert!(parsed.symbol_reflect_lines.contains_key(class), "{class}");
+    }
+}
+
+#[test]
 fn b2_symbol_and_reflect_line_trace_refinement_and_fixture_safety_net() {
     let mut tree = InMemoryTree::default();
     tree.insert(".pyrn.toml", b"testpaths = [\"tests\"]\n".to_vec());
@@ -4950,7 +4992,15 @@ fn b2_symbol_and_reflect_line_trace_refinement_and_fixture_safety_net() {
     let s_sym = safety_for(
         "pyrn-worker.sys.monitoring+audit+environ+symbols",
         vec![
-            mk_trace("test_clean", &["tests/test_b2.py::test_clean"], &[]),
+            mk_trace(
+                "test_clean",
+                &[
+                    "tests/test_b2.py::test_clean",
+                    "pkg/helpers.py::Runner",
+                    "pkg/helpers.py::Runner.ok",
+                ],
+                &[],
+            ),
             mk_trace(
                 "test_nested",
                 &[

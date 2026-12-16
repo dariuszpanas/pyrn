@@ -133,8 +133,13 @@ async fn linked_git_worktree_shares_default_cas_and_isolates_per_worktree_state(
     );
     assert_eq!(paths_primary, paths_linked);
 
-    let g_primary = DependencyGraph::build(&tree_primary, None, GraphConfig::default());
-    let g_linked = DependencyGraph::build(&tree_linked, None, GraphConfig::default());
+    let mut g_primary = DependencyGraph::build(&tree_primary, None, GraphConfig::default());
+    let mut g_linked = DependencyGraph::build(&tree_linked, None, GraphConfig::default());
+    assert_eq!(g_primary.project_fingerprint, g_linked.project_fingerprint);
+    // These runs use the cold result cache. Derive the same partition as the
+    // runner before checking the shared snapshot path below.
+    g_primary.apply_cold_config_projection(&tree_primary);
+    g_linked.apply_cold_config_projection(&tree_linked);
     assert_eq!(g_primary.project_fingerprint, g_linked.project_fingerprint);
 
     // 2. Under the default OS-temp cache root (`cache_base = None`), primary and linked worktrees

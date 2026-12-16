@@ -73,6 +73,91 @@ fn write_file(root: &Path, rel: &str, content: &str) {
     fs::write(&p, content).expect("write test file");
 }
 
+#[tokio::test]
+async fn closed_output_reports_blocked_items_and_finishes_fresh_sibling_units() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    for (capture, after_close) in [
+        ("fd", "pass"),
+        ("sys", "pytest.skip('after closing')"),
+        ("no", "pytest.xfail('after closing')"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        write_file(
+            &repo,
+            "test_a_close.py",
+            &format!(
+                r#"from pathlib import Path
+import pytest
+import sys
+
+@pytest.fixture(scope="session", autouse=True)
+def session_cleanup():
+    yield
+    Path("finalized").touch()
+
+def test_close():
+    sys.stdout.close()
+    {after_close}
+
+def test_blocked():
+    Path("blocked").touch()
+"#
+            ),
+        );
+        write_file(
+            &repo,
+            "test_b_good.py",
+            r#"from pathlib import Path
+
+def test_good():
+    assert Path("finalized").exists()
+    print("healthy stream")
+    Path("ran").touch()
+"#,
+        );
+        let report = execute_cold_run(&RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(1),
+            cache_dir: Some(tmp.path().join("cache")),
+            env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+            extra_pytest_args: vec![format!("--capture={capture}")],
+            ..RunConfig::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (report.exit_code, report.results.len(), report.passed),
+            (1, 3, 1),
+            "{capture}: {report:?}"
+        );
+        assert!(report.collection_errors.is_empty(), "{report:?}");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.nodeid.ends_with("::test_close") && r.outcome.is_failure()),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.nodeid.ends_with("::test_blocked")
+                    && r.outcome == TestOutcome::Error
+                    && r.longrepr
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Not run because a previous test closed"))),
+            "{report:?}"
+        );
+        assert!(!repo.join("blocked").exists());
+        assert!(repo.join("ran").exists());
+    }
+}
+
 fn make_discovered(root: &Path, rel: &str) -> DiscoveredFile {
     let abs = root.join(rel);
     DiscoveredFile {

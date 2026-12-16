@@ -2034,6 +2034,19 @@ tracker = pw._state._MonkeyPatchLeakTracker()
 tracker.install()
 assert tracker._installed is True, "tracker must install on active pytest version"
 
+owner = types.ModuleType('conftest')
+owner.flag = "before"
+baseline = pw._state._conftest_state(owner)
+mp = MonkeyPatch()
+mp.setattr(owner, "flag", "session")
+patches = {1: pw._state._fixture_patches(mp, MonkeyPatch)}
+assert pw._state._matches_conftest_state(owner, baseline, patches=patches)
+assert owner.flag == "session"
+owner.flag = "from a test"
+assert not pw._state._matches_conftest_state(owner, baseline, patches=patches)
+mp.undo()
+assert pw._state._matches_conftest_state(owner, baseline)
+
 ext = SimpleNamespace(val="orig")
 live_mp = MonkeyPatch()
 live_mp.setattr(ext, "session_val", "keep", raising=False)

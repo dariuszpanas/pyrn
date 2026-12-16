@@ -233,6 +233,22 @@ pub(super) fn apply_configured_reports(
         &overrides,
         env_addopts,
     );
+    // pytest handles these during its command-line phase. Sending them to
+    // an isolated worker would either run tests or try to read closed stdin.
+    for tokens in [&config, &env, &args.extra_pytest_args] {
+        for flag in tokens.iter().take_while(|flag| flag.as_str() != "--") {
+            match flag.as_str() {
+                "--markers" => args.list_pytest_markers = true,
+                "--pdb" | "--trace" => args.pdb = true,
+                _ => {}
+            }
+        }
+    }
+    if args.pdb {
+        bail!(
+            "interactive debugging requires a foreground terminal. Use python -m pytest --pdb or python -m pytest --trace"
+        );
+    }
     let mut options = ReportOptions::default();
     options.read(config, report_dir)?;
     options.read(env, report_dir)?;

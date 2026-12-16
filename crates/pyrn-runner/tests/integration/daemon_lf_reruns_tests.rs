@@ -1619,6 +1619,7 @@ async fn reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_er
         warm_files: std::collections::HashSet::new(),
         loaded_subdir_conftests: std::collections::BTreeSet::new(),
         tainted_dynamic_plugin: false,
+        output_closed: false,
         reflect_lines_loaded: false,
         boot_absent_assets: Some(Vec::new()),
         independent_conftests: None,
@@ -2134,6 +2135,66 @@ def test_monitored():
     let changed = execute_unified_run(&opts).await.unwrap();
     assert_eq!(changed.report.failed, 1, "{:?}", changed.report.results);
     assert_eq!(changed.report.tests_cached, 0);
+}
+
+#[tokio::test]
+async fn monitoring_slots_exhausted_preserve_coverage_and_threshold_errors() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !python_has_coverage(&python) {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = monitoring_run(
+        temp.path(),
+        python,
+        &[0, 1, 2, 3, 4, 5],
+        r#"import sys
+from measured import answer
+
+def test_tools():
+    assert all(sys.monitoring.get_tool(slot) == "app" for slot in range(6))
+    assert answer() == 42
+"#,
+    )
+    .run;
+    fs::write(
+        cfg.project_root.join("measured.py"),
+        "def answer():\n    return 42\n\ndef unused():\n    return 99\n",
+    )
+    .unwrap();
+    cfg.cov_sysmon = true;
+    cfg.cov_source = vec!["measured".into()];
+    cfg.cov_report = vec!["json:measurements.json".into()];
+    cfg.env_overrides
+        .insert("COVERAGE_CORE".into(), "sysmon".into());
+    for (threshold, exit) in [(75.0, 0), (100.0, 1)] {
+        let data = temp.path().join(format!("data-{exit}"));
+        cfg.cov_out = Some(data.clone());
+        cfg.cov_fail_under = Some(threshold);
+        let report = execute_cold_run(&cfg).await.unwrap();
+        assert_eq!((report.passed, report.exit_code), (1, exit), "{report:?}");
+        assert_eq!(report.coverage_threshold_error.is_some(), exit != 0);
+        assert!(fs::metadata(data).unwrap().len() > 0);
+        let report_path = cfg.project_root.join("measurements.json");
+        let cov: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+        let measured = &cov["files"]["measured.py"];
+        assert_eq!(measured["executed_lines"], serde_json::json!([1, 2, 4]));
+        assert_eq!(measured["missing_lines"], serde_json::json!([5]));
+        fs::remove_file(report_path).unwrap();
+    }
+
+    // A backend with no usable fallback must still fail the run.
+    cfg.env_overrides
+        .insert("COVERAGE_CORE".into(), "unsupported".into());
+    let err = execute_cold_run(&cfg).await.unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("coverage initialization failed") && message.contains("unsupported"),
+        "{message}"
+    );
 }
 
 #[tokio::test]

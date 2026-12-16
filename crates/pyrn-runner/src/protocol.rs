@@ -223,6 +223,8 @@ pub enum WorkerEvent {
         nodeids: Vec<String>,
         deselected: usize,
         collect_ms: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        collection_skips: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         empty_files: Vec<EmptyCollectedFile>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -236,6 +238,8 @@ pub enum WorkerEvent {
         unit_id: String,
         collect_ms: f64,
         error: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        collection_skips: BTreeMap<String, String>,
         #[serde(default)]
         dynamic_plugin_registered: bool,
         #[serde(default)]
@@ -265,6 +269,9 @@ pub enum WorkerEvent {
         db_template_hits: u32,
         #[serde(default)]
         dynamic_plugin_registered: bool,
+        /// This process cannot safely collect or run another unit.
+        #[serde(default)]
+        output_closed: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace_backend: Option<String>,
         /// Scheduling hint only. Never used as evidence about a case's dependencies.
@@ -467,6 +474,10 @@ pub struct RunReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_threshold_error: Option<String>,
     pub collection_errors: Vec<String>,
+    /// Skipped collectors by node ID. These contribute to `skipped` but
+    /// produce no items, so a skip-only collection still has zero tests.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collection_skips: BTreeMap<String, String>,
     /// Warnings observed during collection, test execution and session hooks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<WarningRecord>,

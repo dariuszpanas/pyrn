@@ -48,6 +48,83 @@ pub fn pytest_config_projection(bytes: &[u8], config: &PyrnConfig) -> Option<Vec
     Some(toml::to_string(&project).ok()?.into_bytes())
 }
 
+/// For the cold runner, where an actual file read still creates a raw
+/// dependency. Retain packaging, dependency, pytest and unknown tool fields.
+/// Never apply this to workspace resolution or to an explicit pytest config.
+#[must_use]
+pub fn cold_config_projection(bytes: &[u8], config: &PyrnConfig) -> Option<Vec<u8>> {
+    if config.workspace.is_some() {
+        return pytest_config_projection(bytes, config);
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.starts_with('\u{feff}') {
+        // Rust accepts a BOM. Pytest reads UTF-8 and tomllib rejects it.
+        return None;
+    }
+    let doc = toml::de::DeTable::parse(text).ok()?;
+    doc.get_ref().get("project")?.get_ref().as_table()?;
+
+    // Pytest exposes the original option order through Config.inicfg.
+    // Preserve the source between actual TOML headers, including apparent
+    // headers inside multiline strings. Inline and dotted keys stay raw.
+    let mut boundaries = vec![0, text.len()];
+    collect_table_starts(doc.get_ref(), bytes, &mut boundaries);
+    boundaries.sort_unstable();
+    let mut out = Vec::with_capacity(bytes.len());
+    for pair in boundaries.windows(2) {
+        let section = text.get(pair[0]..pair[1])?;
+        let tool = section
+            .strip_prefix('[')
+            .and_then(|key| key.trim_start_matches('[').strip_prefix("tool."))
+            .and_then(|key| key.split_once(['.', ']']));
+        if matches!(
+            tool,
+            Some(("black" | "isort" | "mypy" | "pyright" | "ruff", _))
+        ) {
+            // TOML 1.1 allows multiline and trailing-comma inline tables,
+            // short times and new escapes. Older tomllib rejects them even
+            // in unrelated tables, so keep ambiguous syntax in the key.
+            if section.contains(['{', ':']) || section.contains("\\x") || section.contains("\\e") {
+                return None;
+            }
+            continue;
+        }
+        let body = section.trim_end_matches([' ', '\t', '\r', '\n']);
+        if !body.is_empty() {
+            out.extend_from_slice(body.as_bytes());
+            out.push(b'\n');
+        }
+    }
+    Some(out)
+}
+
+fn collect_table_starts(table: &toml::de::DeTable<'_>, bytes: &[u8], starts: &mut Vec<usize>) {
+    for value in table.values() {
+        let entries = value
+            .get_ref()
+            .as_array()
+            .map_or(std::slice::from_ref(value), AsRef::as_ref);
+        for entry in entries {
+            if let Some(child) = entry.get_ref().as_table() {
+                let pos = entry.span().start;
+                if bytes.get(pos) == Some(&b'[') {
+                    starts.push(pos);
+                }
+                collect_table_starts(child, bytes, starts);
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn cold_project_hash(tree: &dyn TreeSource, config: &PyrnConfig) -> Option<String> {
+    if config.workspace.is_some() {
+        return None;
+    }
+    let bytes = cold_config_projection(tree.get(PROJECT)?, config)?;
+    Some(blake3_domain_hex("pyrn.pytest.cold-config.v2", &bytes))
+}
+
 fn parse(bytes: &[u8]) -> Option<Table> {
     toml::from_str(std::str::from_utf8(bytes).ok()?).ok()
 }
@@ -790,4 +867,56 @@ fn member_partitions(
         return None;
     }
     Some(partitions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_projection_keeps_order_and_only_omits_complete_tool_tables() {
+        let config = PyrnConfig::default();
+        let project = "[project]\nname = 'demo'\ndescription = '''\n[tool.ruff]\nkeep me\n'''\n";
+        let pytest = "[tool.pytest.ini_options]\nminversion = '8'\naddopts = '-q'\n";
+        let plugins =
+            "[[tool.plugin.rules]]\nname = 'live'\n[[tool.plugin.rules]]\nname = 'extra'\n";
+        let clean = format!("{project}{pytest}{plugins}");
+        let with_tools = format!(
+            "{project}\n[tool.ruff]\nline-length = 90\n[tool.ruff.lint]\nselect = ['E']\n\
+             {pytest}\n[[tool.mypy.overrides]]\nmodule = 'demo'\n{plugins}"
+        );
+        let project_bytes = |input: &str| cold_config_projection(input.as_bytes(), &config);
+        assert_eq!(project_bytes(&clean).unwrap(), clean.as_bytes());
+        assert_eq!(project_bytes(&with_tools), project_bytes(&clean));
+        let reversed = "[tool.pytest.ini_options]\naddopts = '-q'\nminversion = '8'\n";
+        assert_ne!(
+            project_bytes(&clean),
+            project_bytes(&clean.replace(pytest, reversed))
+        );
+        assert_ne!(
+            project_bytes(&clean),
+            project_bytes(&clean.replace("keep me", "edit"))
+        );
+        assert_ne!(
+            project_bytes(&clean),
+            project_bytes(&clean.replace("extra", "another"))
+        );
+        assert_ne!(
+            project_bytes(&clean),
+            project_bytes(&format!("tool.ruff.check = 1\n{clean}"))
+        );
+        assert!(project_bytes(&format!("\u{feff}{clean}")).is_none());
+        for item in [
+            "a = { key = 1, }",
+            "a = {\nkey = 1\n}",
+            "a = 12:34",
+            r#"a = "\x22""#,
+            r#"a = "\e""#,
+        ] {
+            assert!(
+                project_bytes(&format!("{clean}[tool.ruff]\n{item}\n")).is_none(),
+                "{item}"
+            );
+        }
+    }
 }

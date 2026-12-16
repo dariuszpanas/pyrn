@@ -2353,15 +2353,16 @@ impl CacheLayout {
                 write_private_file_atomic(&worker_script, EMBEDDED_WORKER_PY.as_bytes());
             // A simultaneous publisher can install the exact script even if this
             // write failed. Every caller still verifies the published path.
-            verify_worker_script_file(&worker_script, &worker_digest).with_context(|| {
-                match publication {
-                    Ok(()) => format!("verify published worker script {}", worker_script.display()),
-                    Err(error) => format!(
-                        "materialize worker script {}: {error:#}",
-                        worker_script.display()
-                    ),
-                }
-            })?;
+            if let Err(error) = verify_worker_script_file(&worker_script, &worker_digest) {
+                // A missing file after a failed write must not hide the
+                // permission error needed for a temporary cold runtime.
+                publication.with_context(|| {
+                    format!("materialize worker script {}", worker_script.display())
+                })?;
+                return Err(error).with_context(|| {
+                    format!("verify published worker script {}", worker_script.display())
+                });
+            }
         }
 
         // SQLite template remains strictly keyed by `migrations_hash` so schema edits
@@ -3624,6 +3625,32 @@ mod tests {
                     .any(|(k, v)| k == removed && v.is_none())
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_worker_in_read_only_runtime_preserves_publication_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if current_unix_uid() == Some(0) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let prepare =
+            || CacheLayout::prepare(Some(&cache), SlotRole::Agent, temp.path(), "python", "");
+        let layout = prepare().unwrap();
+        fs::remove_file(layout.worker_script).unwrap();
+        fs::set_permissions(&layout.runtime_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = prepare();
+        fs::set_permissions(&layout.runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
     }
 
     #[cfg(windows)]

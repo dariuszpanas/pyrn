@@ -31,8 +31,8 @@ pub(super) fn command_root(repo: Option<&Path>) -> Result<PathBuf> {
     if let Some(root) = repo {
         return resolve_repo_root(root);
     }
-    let cwd = resolve_repo_root(Path::new("."))?;
-    Ok(project_root(&cwd).to_owned())
+    let cwd = std::env::current_dir()?;
+    resolve_repo_root(project_root(&cwd))
 }
 
 /// Discovery uses the project root. Only an implicit ancestor changes the
@@ -41,22 +41,28 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
     if let Some(repo) = &args.repo {
         return Ok((resolve_repo_root(repo)?, None));
     }
-    let cwd = resolve_repo_root(Path::new("."))?;
+    // Search the path through which the caller entered the checkout. Windows
+    // can preserve a junction in cwd even if its target has unrelated parents.
+    let cwd = std::env::current_dir()?;
     let root = if let Some(file) = &args.config_file {
-        resolve_repo_root(
-            cwd.join(file)
-                .parent()
-                .context("missing config directory")?,
-        )?
+        let directory = std::path::absolute(cwd.join(file))?
+            .parent()
+            .context("missing config directory")?
+            .to_owned();
+        if cfg!(windows) {
+            directory
+        } else {
+            resolve_repo_root(&directory)?
+        }
     } else {
         project_root(&cwd).to_owned()
     };
     // An external config file must not move collection outside the project.
     let Ok(relative) = cwd.strip_prefix(&root) else {
-        return Ok((cwd, None));
+        return Ok((resolve_repo_root(&cwd)?, None));
     };
     if relative.as_os_str().is_empty() {
-        return Ok((cwd, None));
+        return Ok((resolve_repo_root(&cwd)?, None));
     }
 
     // Explicit paths were supplied from the caller's directory. A bare Python
@@ -91,7 +97,7 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
             *ignore = format!("{prefix}/{ignore}");
         }
     }
-    Ok((root, Some(prefix)))
+    Ok((resolve_repo_root(&root)?, Some(prefix)))
 }
 
 #[cfg(test)]

@@ -405,6 +405,10 @@ pub struct ParsedPyFile {
     /// tracing). Omitted symbols fail closed on `PY_START`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub symbol_reflect_lines: BTreeMap<String, Vec<(u32, u32)>>,
+    /// Plain classes whose reflection sites are all inside known method bodies.
+    /// Keep the original class spans for consumers that trace executed lines.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub class_reflect_methods: BTreeMap<String, BTreeSet<String>>,
     /// Top-level symbols whose static `:reflect.` sites lacked a reliable statement line span
     /// (must fail closed on `PY_START` even if cross-module propagation adds other spans).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -1341,12 +1345,22 @@ pub(crate) fn parse_python_file_with_registry_scan(
         })
         .collect();
 
+    // Entering a class body defines its methods. Only attribute a reflection
+    // site to a method if *every* site in this class has a proven lazy owner.
+    let mut class_reflect_methods = BTreeMap::new();
     let mut symbol_reflect_lines: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
-    for (sym, spans) in ctx.symbol_reflect_lines {
+    for (sym, sites) in ctx.symbol_reflect_lines {
         if ctx.symbol_reflect_lines_incomplete.contains(&sym) {
             continue;
         }
-        let merged = merge_line_spans(spans);
+        if sites.lazy_class
+            && !sites.unattributed
+            && !sites.methods.is_empty()
+            && !conditional_symbol_taint_reasons.contains_key(&sym)
+        {
+            class_reflect_methods.insert(sym.clone(), sites.methods);
+        }
+        let merged = merge_line_spans(sites.spans);
         if !merged.is_empty() {
             symbol_reflect_lines.insert(sym, merged);
         }
@@ -1563,6 +1577,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
         module_taint_reasons: mod_taints,
         conditional_symbol_taint_reasons,
         symbol_reflect_lines,
+        class_reflect_methods,
         symbol_reflect_lines_incomplete: ctx.symbol_reflect_lines_incomplete,
         symbol_getattr_ctx_lines,
         cwd_abspath_lines: ctx.cwd_abspath_lines,
@@ -6910,6 +6925,7 @@ fn fallback_parsed(
         module_taint_reasons: vec!["parse_fallback".to_string()],
         conditional_symbol_taint_reasons: BTreeMap::new(),
         symbol_reflect_lines: BTreeMap::new(),
+        class_reflect_methods: BTreeMap::new(),
         symbol_reflect_lines_incomplete: BTreeSet::new(),
         symbol_getattr_ctx_lines: BTreeMap::new(),
         cwd_abspath_lines: BTreeSet::new(),
@@ -7259,6 +7275,14 @@ fn expr_contains_call_shallow(expr: &Expr) -> bool {
     }
 }
 
+#[derive(Clone, Default)]
+struct ReflectSites {
+    spans: Vec<(u32, u32)>,
+    methods: BTreeSet<String>,
+    unattributed: bool,
+    lazy_class: bool,
+}
+
 struct ExtractCtx<'a> {
     rel_path: String,
     source: &'a str,
@@ -7302,7 +7326,7 @@ struct ExtractCtx<'a> {
     module_taint_reasons: BTreeSet<String>,
     symbol_taint_reasons: BTreeMap<String, BTreeSet<String>>,
     current_reflect_range: Option<ruff_text_size::TextRange>,
-    symbol_reflect_lines: BTreeMap<String, Vec<(u32, u32)>>,
+    symbol_reflect_lines: BTreeMap<String, ReflectSites>,
     symbol_reflect_lines_incomplete: BTreeSet<String>,
     symbol_getattr_ctx_lines: BTreeMap<String, Vec<(u32, u32)>>,
     active_getattr_ctx_range: Option<ruff_text_size::TextRange>,
@@ -8310,6 +8334,14 @@ impl ExtractCtx<'_> {
             && !self.namespace_bindings.contains("*")
         {
             self.plain_top_classes.insert(c.name.to_string());
+            if !has_shared_class_hook
+                && let Some(sites) = self.symbol_reflect_lines.get_mut(c.name.as_str())
+            {
+                sites.lazy_class = !c
+                    .body
+                    .iter()
+                    .any(|s| matches!(s, Stmt::FunctionDef(f) if !f.decorator_list.is_empty()));
+            }
         }
         self.module_taint_reasons.extend(class_eager_taints);
         self.classes.push(ClassHierarchyInfo {
@@ -14632,10 +14664,15 @@ impl ExtractCtx<'_> {
             };
             let start_line = self.byte_offset_to_line_1based(start_off);
             let end_line = self.byte_offset_to_line_1based(end_off);
-            self.symbol_reflect_lines
-                .entry(sym)
-                .or_default()
-                .push((start_line, end_line));
+            let sites = self.symbol_reflect_lines.entry(sym.clone()).or_default();
+            sites.spans.push((start_line, end_line));
+            if let Some(qual) = &self.current_fn_qualname
+                && qual.split_once('.').is_some_and(|(name, _)| name == sym)
+            {
+                sites.methods.insert(qual.clone());
+            } else {
+                sites.unattributed = true;
+            }
         } else {
             self.symbol_reflect_lines_incomplete.insert(sym);
         }

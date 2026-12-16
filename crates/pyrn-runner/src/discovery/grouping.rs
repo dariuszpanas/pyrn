@@ -136,8 +136,10 @@ impl<'a> Observer<'a> {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PackageGrouping {
+    pub(crate) joint_collection: bool,
     pub(crate) confirmed_roots: BTreeSet<String>,
     pub(crate) conftest_paths: BTreeSet<String>,
+    pub(super) check_global_plugins: bool,
     pub(super) may_read_xdist_worker: bool,
     sources: BTreeMap<String, Evidence>,
 }
@@ -148,7 +150,7 @@ impl PackageGrouping {
     }
 
     pub(crate) fn needs_common_seed(&self, files: &[DiscoveredFile]) -> bool {
-        !self.conftest_paths.is_empty()
+        (self.check_global_plugins || !self.conftest_paths.is_empty())
             && files.iter().any(|file| {
                 file.package_fixture_roots
                     .iter()
@@ -173,8 +175,13 @@ impl PackageGrouping {
             let Some(paths) = &worker.independent_conftests else {
                 return false;
             };
-            if worker.tainted_dynamic_plugin || paths.is_empty() {
+            if worker.tainted_dynamic_plugin {
                 return false;
+            }
+            // A positive, empty list means pytest completed the fixture
+            // check in a project without conftests. None above is a veto.
+            if self.conftest_paths.is_empty() && paths.is_empty() && self.check_global_plugins {
+                continue;
             }
             let paths: BTreeSet<_> = paths.iter().collect();
             common.retain(|p| paths.contains(p));
@@ -197,7 +204,10 @@ impl PackageGrouping {
                 .skip(1)
                 .filter_map(|dir| loaded.get(dir))
                 .peekable();
-            if ancestors.peek().is_some() && ancestors.all(|verified| *verified) {
+            if (ancestors.peek().is_some()
+                || self.conftest_paths.is_empty() && self.check_global_plugins)
+                && ancestors.all(|verified| *verified)
+            {
                 let old = file.package_fixture_roots.len();
                 file.package_fixture_roots
                     .retain(|root| self.confirmed_roots.contains(root));

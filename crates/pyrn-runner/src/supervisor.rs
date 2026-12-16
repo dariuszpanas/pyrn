@@ -333,6 +333,8 @@ pub struct LiveWorker {
     pub loaded_subdir_conftests: BTreeSet<PathBuf>,
     /// True once this worker registered a dynamic pytest plugin during unit collection/execution.
     pub tainted_dynamic_plugin: bool,
+    /// A test closed an output stream needed by subsequent collection or capture.
+    pub output_closed: bool,
     /// True when this worker confirmed loading its boot `reflect_symbol_lines` table in `Hello`.
     pub reflect_lines_loaded: bool,
     /// Complete boot absence manifest, or `None` if the worker could not send it in `Hello`.
@@ -528,6 +530,10 @@ fn is_rerun_recovery(outcome: TestOutcome) -> bool {
 }
 
 impl LiveWorker {
+    fn needs_recycle(&self) -> bool {
+        self.tainted_dynamic_plugin || self.output_closed
+    }
+
     pub async fn send_cmd(&mut self, cmd: &WorkerCommand) -> Result<()> {
         self.send_wire(cmd).await
     }
@@ -547,6 +553,13 @@ impl LiveWorker {
         };
         let ev: WorkerEvent = serde_json::from_str(line.trim_end())
             .with_context(|| format!("decode worker event: {}", line.trim()))?;
+        if let WorkerEvent::UnitDone {
+            output_closed: true,
+            ..
+        } = ev
+        {
+            self.output_closed = true;
+        }
         if matches!(
             ev,
             WorkerEvent::UnitCollected {
@@ -1033,6 +1046,7 @@ pub async fn spawn_worker_with_generation(
         warm_files: HashSet::new(),
         loaded_subdir_conftests: BTreeSet::new(),
         tainted_dynamic_plugin: false,
+        output_closed: false,
         reflect_lines_loaded: hello.reflect_lines_loaded,
         boot_absent_assets: hello.boot_absent_assets,
         independent_conftests: hello.independent_conftests,
@@ -1086,6 +1100,15 @@ fn build_worker_boot_json(
         }
         None => None,
     };
+    let invocation_dir =
+        env_override_lookup(&spec.env_overrides, crate::env_fp::INVOCATION_DIR_KEY)
+            .filter(|dir| *dir != ENV_REMOVE_SENTINEL);
+    // Only the caller's own working directory can authorize an external
+    // junction. A relative path supplied via configuration alone cannot.
+    let invocation_alias = cfg!(windows)
+        && invocation_dir.is_some_and(|dir| {
+            std::env::current_dir().is_ok_and(|cwd| cwd == spec.project_root.join(dir))
+        });
     Ok(json!({
         "host": spec.host,
         "port": spec.port,
@@ -1093,8 +1116,8 @@ fn build_worker_boot_json(
         "worker_id": worker_id,
         "lane": lane.as_str(),
         "project_root": spec.project_root.to_string_lossy(),
-        "invocation_dir": env_override_lookup(&spec.env_overrides, crate::env_fp::INVOCATION_DIR_KEY)
-            .filter(|dir| *dir != ENV_REMOVE_SENTINEL),
+        "invocation_dir": invocation_dir,
+        "invocation_alias": invocation_alias,
         "config_file": spec.config_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "trusted_config_root": trusted_config_root,
         "conftest_seed_dir": effective_seed,
@@ -1554,6 +1577,7 @@ pub async fn spawn_worker_pool(
             warm_files: HashSet::new(),
             loaded_subdir_conftests: BTreeSet::new(),
             tainted_dynamic_plugin: false,
+            output_closed: false,
             reflect_lines_loaded: hello.reflect_lines_loaded,
             boot_absent_assets: hello.boot_absent_assets,
             independent_conftests: hello.independent_conftests,
@@ -1750,13 +1774,25 @@ pub(crate) fn worker_groups_for_run(
     files: &[DiscoveredFile],
     pythonpath: &[String],
     args: &[String],
+    joint_collection: bool,
 ) -> crate::worker_groups::WorkerGroups {
-    if crate::discovery::wants_stepwise(args) {
+    let stepwise = crate::discovery::wants_stepwise(args);
+    if stepwise || joint_collection {
         // Pytest's stepwise plugin needs a single ordered collection, one stop
         // decision and a single writer for the resume point.
         return files
             .iter()
-            .map(|f| (f.rel_path.clone(), BTreeSet::from(["stepwise".to_owned()])))
+            .map(|f| {
+                (
+                    f.rel_path.clone(),
+                    BTreeSet::from([if stepwise {
+                        "stepwise"
+                    } else {
+                        "collection hook"
+                    }
+                    .to_owned()]),
+                )
+            })
             .collect();
     }
     crate::worker_groups::collect_worker_groups(project_root, files, pythonpath)
@@ -1992,6 +2028,7 @@ async fn execute_cold_run_inner(
         &files,
         &conftest_pythonpath,
         &worker_extra_args,
+        grouping.joint_collection,
     );
     let learn_collection_reflection = cfg.role == SlotRole::Verify
         && cfg.tier == ConfidenceTier::StrictImpacted
@@ -2558,6 +2595,7 @@ struct PoolExecState {
     shared_collected: Arc<Mutex<Vec<String>>>,
     shared_traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     shared_collect_errors: Arc<Mutex<Vec<String>>>,
+    shared_collect_skips: Arc<Mutex<BTreeMap<String, String>>>,
     shared_warnings: Arc<Mutex<WarningSummary>>,
     shared_empty_files: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     shared_zero_test_files: Arc<Mutex<BTreeSet<String>>>,
@@ -2665,6 +2703,7 @@ impl PoolExecState {
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
             shared_collect_errors: Arc::new(Mutex::new(Vec::new())),
+            shared_collect_skips: Arc::default(),
             shared_warnings: Arc::new(Mutex::new(WarningSummary::default())),
             shared_empty_files: Arc::new(Mutex::new(Vec::new())),
             shared_zero_test_files: Arc::new(Mutex::new(BTreeSet::new())),
@@ -2710,6 +2749,7 @@ impl PoolExecState {
         let collected_store = Arc::clone(&self.shared_collected);
         let trace_store = Arc::clone(&self.shared_traces);
         let col_errs = Arc::clone(&self.shared_collect_errors);
+        let col_skips = Arc::clone(&self.shared_collect_skips);
         let warning_store = Arc::clone(&self.shared_warnings);
         let empty_files_store = Arc::clone(&self.shared_empty_files);
         let zero_test_files_store = Arc::clone(&self.shared_zero_test_files);
@@ -2759,6 +2799,7 @@ impl PoolExecState {
                 collected_store,
                 trace_store,
                 col_errs,
+                col_skips,
                 warning_store,
                 empty_files_store,
                 zero_test_files_store,
@@ -3058,7 +3099,7 @@ impl PoolExecState {
                             let chosen_idx = worker_pool.iter().rposition(|cand| {
                                 worker_compatible_with_paths(
                                     &cand.loaded_subdir_conftests,
-                                    cand.tainted_dynamic_plugin,
+                                    cand.needs_recycle(),
                                     file_slice,
                                     &conftest_scopes_snap,
                                 )
@@ -3378,7 +3419,8 @@ impl PoolExecState {
 
         let mut passed = 0usize;
         let mut failed = 0usize;
-        let mut skipped = 0usize;
+        let collection_skips = std::mem::take(&mut *self.shared_collect_skips.lock().await);
+        let mut skipped = collection_skips.len();
         let mut xfailed = 0usize;
         let mut xpassed = 0usize;
         let mut errors = 0usize;
@@ -3528,6 +3570,7 @@ impl PoolExecState {
             coverage_reports: Vec::new(),
             coverage_threshold_error: None,
             collection_errors: collect_errors,
+            collection_skips,
             warnings: warnings.records,
             warnings_dropped: warnings.dropped,
             warnings_suppressed: warnings.suppressed,
@@ -3813,6 +3856,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         warm_files: HashSet::new(),
                         loaded_subdir_conftests: BTreeSet::new(),
                         tainted_dynamic_plugin: false,
+                        output_closed: false,
                         reflect_lines_loaded: hello.reflect_lines_loaded,
                         boot_absent_assets: hello.boot_absent_assets,
                         independent_conftests: hello.independent_conftests,
@@ -3870,6 +3914,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     warm_files: HashSet::new(),
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
+                    output_closed: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -3933,6 +3978,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     warm_files: HashSet::new(),
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
+                    output_closed: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -4065,7 +4111,7 @@ pub(crate) async fn execute_on_pool_with_session_finalization(
             w.slot_index,
             w.lane,
             w.loaded_subdir_conftests.clone(),
-            w.tainted_dynamic_plugin,
+            w.needs_recycle(),
         );
     }
     let state = PoolExecState::new(
@@ -4276,6 +4322,7 @@ async fn run_worker_loop(
     collected_store: Arc<Mutex<Vec<String>>>,
     traces: Arc<Mutex<Vec<DynamicTestTrace>>>,
     collect_errors: Arc<Mutex<Vec<String>>>,
+    collect_skips: Arc<Mutex<BTreeMap<String, String>>>,
     warning_store: Arc<Mutex<WarningSummary>>,
     empty_files_store: Arc<Mutex<Vec<EmptyCollectedFile>>>,
     zero_test_files_store: Arc<Mutex<BTreeSet<String>>>,
@@ -4391,7 +4438,7 @@ async fn run_worker_loop(
                 worker.lane,
                 &worker.warm_files,
                 &worker.loaded_subdir_conftests,
-                worker.tainted_dynamic_plugin,
+                worker.needs_recycle(),
             );
             if is_initial_boot && matches!(decision, PopDecision::Run(_)) {
                 q.record_cold_dispatch(
@@ -4622,6 +4669,7 @@ async fn run_worker_loop(
                         nodeids,
                         deselected,
                         collect_ms,
+                        collection_skips,
                         empty_files,
                         zero_test_files,
                         dynamic_plugin_registered,
@@ -4631,6 +4679,9 @@ async fn run_worker_loop(
                             checks.clear();
                         }
                         stats.collect_ms += collect_ms;
+                        if !collection_skips.is_empty() {
+                            collect_skips.lock().await.extend(collection_skips);
+                        }
                         deselected_counter.fetch_add(deselected, Ordering::Relaxed);
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
@@ -4657,10 +4708,14 @@ async fn run_worker_loop(
                     WorkerEvent::UnitCollectError {
                         collect_ms,
                         error,
+                        collection_skips,
                         dynamic_plugin_registered,
                         ..
                     } => {
                         stats.collect_ms += collect_ms;
+                        if !collection_skips.is_empty() {
+                            collect_skips.lock().await.extend(collection_skips);
+                        }
                         if dynamic_plugin_registered {
                             dynamic_plugin_flag.store(true, Ordering::Release);
                             worker.tainted_dynamic_plugin = true;
@@ -5153,7 +5208,7 @@ async fn run_worker_loop(
                             let q = queue.lock().await;
                             let compat = worker_compatible_with_paths(
                                 &worker.loaded_subdir_conftests,
-                                worker.tainted_dynamic_plugin,
+                                worker.needs_recycle(),
                                 &rerun_unit.paths,
                                 q.file_conftest_scopes(),
                             );
@@ -5195,7 +5250,7 @@ async fn run_worker_loop(
                                 worker.slot_index,
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
-                                worker.tainted_dynamic_plugin,
+                                worker.needs_recycle(),
                             );
                         }
                         let rerun_cov_file =
@@ -5928,6 +5983,7 @@ pub fn empty_report(
         coverage_reports: Vec::new(),
         coverage_threshold_error: None,
         collection_errors: Vec::new(),
+        collection_skips: BTreeMap::new(),
         warnings: Vec::new(),
         warnings_dropped: 0,
         warnings_suppressed: false,

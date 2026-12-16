@@ -14,11 +14,33 @@ from inspect import (
 )
 from operator import methodcaller
 from pathlib import Path
-from types import BuiltinFunctionType, FunctionType, MethodDescriptorType, MethodType, ModuleType
+from types import (
+    BuiltinFunctionType, FunctionType, GetSetDescriptorType, MethodDescriptorType,
+    MethodType, ModuleType,
+)
 
 # Capture once. The tracer skips monitoring if frame access is unavailable.
 _getframe = getattr(sys, "_getframe", None)
 _thread_count = getattr(_thread, "_count", None)
+_PATH_TYPE = type(Path())
+_WORKER_TMP = os.getenv("TMPDIR") if os.getenv("PYRN_WORKER_ID") else None
+_BASE_TEMP = Path(_WORKER_TMP) / "t" if _WORKER_TMP else None
+
+# Optional CPython digest implementations. Keep strong references to
+# exact native operations, so rebinding a public hashlib name immediately
+# returns to normal dispatch even in the middle of a loop.
+try:
+    import _hashlib
+except ImportError:
+    _HASH_TYPE = None
+    _HASH_BUILDERS = {}
+else:
+    _HASH_TYPE = getattr(_hashlib, "HASH", None)
+    _HASH_BUILDERS = {
+        id(fn): fn for name, fn in vars(_hashlib).items()
+        if name.startswith("openssl_") and type(fn) is BuiltinFunctionType
+        and fn.__module__ == "_hashlib" and fn.__name__ == name
+    }
 
 # os.stat and related metadata probes have no Python audit event. Match the
 # real functions by identity, including C implementations of os.path on Windows.
@@ -45,6 +67,10 @@ _METADATA_CALL_IDS = frozenset(map(id, _METADATA_PROBES))
 _METADATA_CODE_IDS = frozenset(
     id(probe.__code__) for probe in _METADATA_PROBES if type(probe) is FunctionType
 )
+_EXISTS = os.path.exists
+_EXISTS_CODES = tuple(
+    probe.__code__ for probe in (_EXISTS, Path.exists) if type(probe) is FunctionType
+)
 
 _NATIVE_PROBES = frozenset(
     id(probe) for probe in _METADATA_PROBES if type(probe) is BuiltinFunctionType
@@ -59,6 +85,10 @@ _NATIVE_PATH_NAMES = frozenset(
 )
 _NATIVE_CALLABLES = frozenset(
     probe for probe in _METADATA_PROBES if type(probe) is BuiltinFunctionType
+)
+_NATIVE_WINDOWS_PATHS = frozenset(
+    probe for probe in _NATIVE_CALLABLES
+    if probe.__module__ == "nt" and probe.__name__.startswith("_path_")
 )
 _LIMIT = 4096
 _LRU_TYPE = type(lru_cache(len))
@@ -226,6 +256,25 @@ def _stdlib_frame(frame):
     return type(name) is str and name.partition(".")[0] in sys.stdlib_module_names
 
 
+def _test_output(tracer, path):
+    # Only a regular file directly under this test's private tmp_path.
+    # Other temporary directories can be stable inputs across invocations.
+    if (_BASE_TEMP is None or type(path) is not _PATH_TYPE or tracer.active is None
+            or "tmp_path" not in tracer.active.fixtures or tracer._active_item is None
+            or type(tracer._item_dict) is not GetSetDescriptorType):
+        return False
+    try:
+        state = tracer._item_dict.__get__(tracer._active_item)
+        args = dict.get(state, "funcargs")
+        directory = dict.get(args, "tmp_path") if type(args) is dict else None
+        return (type(directory) is _PATH_TYPE and directory.parent == _BASE_TEMP
+                and path.parent == directory and not path.is_symlink()
+                and path.resolve(strict=True) == path
+                and path.is_file())
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def _opaque_dispatch(frame):
     # An unpacked key or a builtin constructor can invoke a cached Python
     # callback without an observable Python call. Only inspect deferred
@@ -347,14 +396,20 @@ class _DependencyCalls:
                 self._replay(code)
             return True
         if id(code) in self.getters:
-            self._replay(code)
+            if id(code) in self.retained:
+                self._replay(code)
+            elif self.tracer.active is not None and hasattr(self.tracer, "_recent_code"):
+                # The worker can skip consecutive entries until a real
+                # read, another caller or a new test/fixture capture.
+                self.tracer._recent_code = code
             return True
         if id(code) in _METADATA_CODE_IDS:
             # Native code can invoke a Python callback passed as a keyword or
             # a non-leading argument. Its entry still has the Python caller.
             parent = frame.f_back
             if parent is not None and id(parent.f_code) in self.armed:
-                self._metadata()
+                path = _entry_arguments(code, frame)[0] if code in _EXISTS_CODES else None
+                self._metadata(path)
             return True
         if (id(code) in self.armed or id(code) in self.deferred
                 or id(frame.f_globals) in self.excluded_globals):
@@ -388,8 +443,8 @@ class _DependencyCalls:
             if _callback_argument(code, frame):
                 self._metadata()
         if dependency and _plain_property(frame):
-            # Attribute reads do not emit CALL. Keep the entry point of
-            # a plain Python getter observable for manual cache hits.
+            # Keep the entry observable: a cached getter can raise an
+            # exception instead of returning, so PY_RETURN is insufficient.
             self.getters[id(code)] = code
             return True
         return id(code) in self.forwarders
@@ -469,7 +524,7 @@ class _DependencyCalls:
                 parent = frame.f_back
                 # A callback used by e.g. json.dumps(default=...) may prime
                 # a dict or closure even with no monitored direct caller.
-                if (frame.f_code.co_flags & _SUSPENDS or parent is not None and (
+                if (key in self.getters or frame.f_code.co_flags & _SUSPENDS or parent is not None and (
                         id(parent.f_code) in self.armed or id(parent.f_code) in self.deferred
                         or _stdlib_frame(parent))):
                     bodies.append(frame.f_code)
@@ -592,6 +647,8 @@ class _DependencyCalls:
         if self.size >= _LIMIT:
             return False
         target = _call_target(target)
+        if getattr(self.tracer, "_recent_code", None) is target:
+            self.tracer._recent_code = None
         if type(target) is _LRU_TYPE:
             self.wrapper_inputs.add((field, value))
         key = id(target)
@@ -708,12 +765,19 @@ class _DependencyCalls:
             else:
                 tracer.record_import_taint("<external import>", value)
 
-    def _metadata(self):
+    def _metadata(self, path=None, *, native_project=False, opaque_import=False):
         if self.tracer.active is None and self.tracer.collect_cap is None:
             return
-        if self.tracer._dependency_owner(None) is not None:
+        if native_project or self.tracer._dependency_owner(None) is not None:
+            if path is not None and _test_output(self.tracer, path):
+                return
             self.requires_restart = True
             self._apply("taint_reasons", "dynamic:external_file_read")
+            if opaque_import:
+                # A possible callback in a dependency initializer is not
+                # proof that a file opened. Preserve the runtime-input veto
+                # while distinguishing this case in exported traces.
+                self._apply("taint_reasons", "dynamic:opaque_native_import_callback")
 
     def on_call(self, code, offset, function, first_arg):
         self.last_return = None
@@ -721,6 +785,16 @@ class _DependencyCalls:
         if tracer.active is None and tracer.collect_cap is None:
             return
         kind = type(function)
+        # These operations take no callback. Avoid repeated metadata and
+        # factory checks, but keep pending native-wrapper state accurate.
+        if ((kind is BuiltinFunctionType and (
+                (function is isinstance or function is len) and not callable(first_arg)
+                or type(first_arg) is bytes and id(function) in _HASH_BUILDERS))
+                or (kind is MethodDescriptorType and type(first_arg) is _HASH_TYPE
+                    and function.__name__ in ("digest", "hexdigest"))):
+            if self.pending and code.co_qualname in self.pending_names:
+                self.pending.pop((code.co_qualname, id(_getframe(1))), None)
+            return
         if kind is MethodType:
             function = function.__func__
             kind = type(function)
@@ -737,6 +811,7 @@ class _DependencyCalls:
                       or function.__name__ == "sort")
             if function in _NATIVE_CALLABLES or (
                 function is not __build_class__ and function is not len
+                and function is not isinstance and function is not issubclass
                 and id(code) in self.dependencies and (
                     # An unpacked keyword mapping can forward a hidden key
                     # callback. Check the actual consumer without inspecting
@@ -801,7 +876,19 @@ class _DependencyCalls:
                     self.pending[frame_id] = None
 
         if metadata or (callable(first_arg) and _probe(first_arg)):
-            self._metadata()
+            # Windows exposes os.path.exists et al. directly through nt.
+            # Project calls through those aliases bypass static os.path
+            # recognition and have no Python frame or audit event.
+            self._metadata(
+                first_arg if function is _EXISTS else None,
+                native_project=(kind is BuiltinFunctionType
+                                and function in _NATIVE_WINDOWS_PATHS
+                                and id(code) not in self.dependencies),
+                opaque_import=(metadata and code.co_name == "<module>"
+                               and (kind is MethodDescriptorType
+                                    or (kind is BuiltinFunctionType
+                                        and function not in _NATIVE_CALLABLES))),
+            )
         if self.retained:
             if hidden:
                 # Native keyword callbacks and methodcaller can hit an LRU

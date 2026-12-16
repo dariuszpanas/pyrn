@@ -24,8 +24,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 use walkdir::WalkDir;
 
 mod class_startup;
+pub(crate) mod collection_hooks;
 mod grouping;
 mod scalar_bindings;
+mod stdlib_digest;
 
 pub(crate) use grouping::PackageGrouping;
 
@@ -45,7 +47,7 @@ pub struct DiscoveredFile {
     /// lifecycle-aware group so package fixtures set up and tear down once per package.
     /// An empty relative path denotes the repository root package.
     pub package_fixture_roots: Vec<String>,
-    /// `true` strictly when this non-`.py` file was included speculatively by Rust directory
+    /// `true` strictly when this file was included speculatively by Rust directory
     /// traversal under an ancestor `pytest_collect_file` hook rather than targeted explicitly as a
     /// file or `file::nodeid`.
     pub speculative_custom_file: bool,
@@ -1074,6 +1076,24 @@ fn resolve_target_preserving_repo_symlinks(
 /// Non-empty `targets` fail fast with an error if any target path does not exist on disk or uses
 /// a malformed `::nodeid` selector.
 pub fn resolve_targets(project_root: &Path, targets: &[String]) -> Result<ResolvedTargets> {
+    parse_targets(project_root, targets, false)
+}
+
+/// The active pytest environment may provide collectors through entry points,
+/// explicit plugins or pytest_plugins. Let pytest validate a selector on an
+/// existing in-repo data file when collecting a run.
+pub(crate) fn resolve_run_targets(
+    project_root: &Path,
+    targets: &[String],
+) -> Result<ResolvedTargets> {
+    parse_targets(project_root, targets, true)
+}
+
+fn parse_targets(
+    project_root: &Path,
+    targets: &[String],
+    runtime_collectors: bool,
+) -> Result<ResolvedTargets> {
     if targets.is_empty() {
         return Ok(ResolvedTargets::default());
     }
@@ -1140,7 +1160,8 @@ pub fn resolve_targets(project_root: &Path, targets: &[String]) -> Result<Resolv
                     .and_then(|e| e.to_str())
                     .map(str::to_ascii_lowercase);
                 let is_py_or_doctest = matches!(ext_lower.as_deref(), Some("py" | "txt" | "rst"));
-                if !is_py_or_doctest
+                if !runtime_collectors
+                    && !is_py_or_doctest
                     && !has_ancestor_custom_collector(&root_canon, &lexical_path)
                     && !has_ancestor_custom_collector(&root_canon, &deref_canon)
                 {
@@ -3306,14 +3327,24 @@ pub(crate) fn expand_run_pyargs(
 
 // Only inspect a local option declaration for otherwise ambiguous arguments.
 // Do not execute conftest during discovery or guess the arity of custom actions.
-fn local_plugin_options(project_root: &Path) -> BTreeMap<String, bool> {
+fn local_plugin_options(directory: &Path) -> BTreeMap<String, bool> {
+    // Only pytest's Parser and OptionGroup have known addoption semantics.
+    // A project wrapper may default to store_true and consume no argument.
+    fn parser_group(value: &Expr) -> bool {
+        matches!(value, Expr::Call(call)
+            if matches!(call.func.as_ref(), Expr::Attribute(attr)
+                if attr.attr.as_str() == "getgroup"
+                && matches!(attr.value.as_ref(), Expr::Name(name) if name.id.as_str() == "parser")))
+    }
+
     let mut options = BTreeMap::new();
-    let Ok(source) = fs::read_to_string(project_root.join("conftest.py")) else {
+    let Ok(source) = fs::read_to_string(directory.join("conftest.py")) else {
         return options;
     };
     let Ok(module) = ruff_python_parser::parse_module(&source) else {
         return options;
     };
+    let mut found_hook = false;
     for stmt in &module.syntax().body {
         let Stmt::FunctionDef(hook) = stmt else {
             continue;
@@ -3321,13 +3352,54 @@ fn local_plugin_options(project_root: &Path) -> BTreeMap<String, bool> {
         if hook.name.as_str() != "pytest_addoption" {
             continue;
         }
+        if found_hook
+            || !hook.decorator_list.is_empty()
+            || hook.is_async
+            || !hook
+                .parameters
+                .posonlyargs
+                .iter()
+                .chain(&hook.parameters.args)
+                .any(|arg| arg.parameter.name.as_str() == "parser" && arg.default.is_none())
+        {
+            return BTreeMap::new();
+        }
+        found_hook = true;
+        let mut receivers = HashSet::from(["parser"]);
         for stmt in &hook.body {
-            let Stmt::Expr(expr) = stmt else { continue };
-            let Expr::Call(call) = expr.value.as_ref() else {
-                continue;
+            // Stop at possible rebindings rather than trusting an alias
+            // through assignments, conditional control flow or walruses.
+            let value = match stmt {
+                Stmt::Expr(expr) => expr.value.as_ref(),
+                Stmt::Assign(assign) => assign.value.as_ref(),
+                _ => break,
             };
-            if !matches!(call.func.as_ref(), Expr::Attribute(attr) if attr.attr.as_str() == "addoption")
-                || call.arguments.find_keyword("nargs").is_some()
+            if ruff_python_ast::helpers::any_over_expr(value, |e| matches!(e, Expr::Named(_))) {
+                break;
+            }
+            if let Stmt::Assign(assign) = stmt {
+                let [Expr::Name(name)] = assign.targets.as_slice() else {
+                    break;
+                };
+                if !parser_group(value) || !receivers.insert(name.id.as_str()) {
+                    break;
+                }
+                continue;
+            }
+            if matches!(value, Expr::StringLiteral(_)) {
+                continue;
+            }
+            let Expr::Call(call) = value else { break };
+            let Expr::Attribute(attr) = call.func.as_ref() else {
+                break;
+            };
+            if attr.attr.as_str() != "addoption"
+                || !(matches!(attr.value.as_ref(), Expr::Name(name) if receivers.contains(name.id.as_str()))
+                    || parser_group(&attr.value))
+            {
+                break;
+            }
+            if call.arguments.find_keyword("nargs").is_some()
                 || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
             {
                 continue;
@@ -3359,12 +3431,54 @@ pub(crate) fn configured_run_targets(
 ) -> Result<Vec<String>> {
     let mut targets = Vec::new();
     let cwd = project_root.join(invocation_dir.unwrap_or_default());
-    let local_options = std::cell::LazyCell::new(|| local_plugin_options(project_root));
+    let local_options = std::cell::LazyCell::new(|| {
+        // Pytest can load an initial conftest from a positional path before
+        // parsing options. Inspect only its in-project ancestors. Never scan
+        // unrelated subtrees for a flag or assume conflicting declarations.
+        let mut directories = BTreeSet::from([project_root.to_path_buf()]);
+        for (base, word) in sources
+            .iter()
+            .flat_map(|args| args.iter().map(|arg| (cwd.as_path(), arg)))
+            .chain(explicit.iter().map(|arg| (project_root, arg)))
+        {
+            if word.starts_with('-') {
+                continue;
+            }
+            let raw = word.split_once("::").map_or(word.as_str(), |(p, _)| p);
+            // Use the lexical ancestors that pytest sees through a junction.
+            // Never follow a parent traversal above the project boundary.
+            let full = base.join(raw);
+            let Ok((path, _, true, _)) = resolve_target_preserving_repo_symlinks(
+                project_root,
+                project_root,
+                &full.to_string_lossy(),
+            ) else {
+                continue;
+            };
+            for dir in path.ancestors().skip(usize::from(path.is_file())) {
+                if dir == project_root || !directories.insert(dir.to_owned()) {
+                    break;
+                }
+            }
+        }
+        let mut arities = BTreeMap::new();
+        for directory in directories {
+            for (flag, takes_value) in local_plugin_options(&directory) {
+                let entry = arities.entry(flag).or_insert(Some(takes_value));
+                if *entry != Some(takes_value) {
+                    *entry = None;
+                }
+            }
+        }
+        arities
+    });
     let pyargs = sources
         .iter()
         .any(|args| pyrn_core::config::args_enable_pyargs(args));
     for args in sources {
-        let parsed = partition_addopts(args, false, |flag| local_options.get(flag).copied());
+        let parsed = partition_addopts(args, false, |flag| {
+            local_options.get(flag).copied().flatten()
+        });
         for (flag, value) in parsed.ambiguous {
             // Unknown plugins often accept ordinary words (--case sample).
             // Never let such an argument silently select a passing subset.
@@ -5125,7 +5239,19 @@ fn parse_custom_collector_hook(conftest_path: &Path) -> Option<CustomCollectorHo
 
             let inline_tail = stmt[colon_pos + 1..].trim();
             idx += 1;
-            let body = if !inline_tail.is_empty() {
+            // A hook that only observes the collection cannot produce an
+            // extra collector. An opaque statement alone is not a return.
+            let produces_value = |line: &str| {
+                identifier_in_source(line, "return") || identifier_in_source(line, "yield")
+            };
+            let body = if !produces_value(inline_tail)
+                && !lines[idx..]
+                    .iter()
+                    .take_while(|(indent, _)| *indent > 0)
+                    .any(|(_, line)| produces_value(line))
+            {
+                Vec::new()
+            } else if !inline_tail.is_empty() {
                 vec![parse_inline_simple_stmt(inline_tail)]
             } else if idx < lines.len() && lines[idx].0 > 0 {
                 let body_indent = lines[idx].0;
@@ -5777,10 +5903,13 @@ impl CustomCollectorHook {
     fn definitely_accepts(&self, cand: &CandidatePath) -> bool {
         let mut env = HashMap::new();
         env.insert(self.path_param.clone(), EvalVal::PathObj);
-        matches!(
-            eval_collector_block(&self.body, self, cand, &mut env, 0),
-            BlockOutcome::ReturnsCollector | BlockOutcome::Unknown
-        )
+        match eval_collector_block(&self.body, self, cand, &mut env, 0) {
+            BlockOutcome::ReturnsCollector => true,
+            // Avoid scheduling collection machinery as extra test files on
+            // an ambiguous filter. Explicitly accepted paths still work.
+            BlockOutcome::Unknown => !matches!(cand.name.as_str(), "conftest.py" | "__init__.py"),
+            _ => false,
+        }
     }
 }
 
@@ -5799,12 +5928,12 @@ fn has_ancestor_custom_collector(root_canon: &Path, file_canon: &Path) -> bool {
     false
 }
 
-fn is_candidate_custom_collector_file(path: &Path, rel: &str) -> bool {
+fn is_candidate_custom_collector_file(path: &Path) -> bool {
     const MAX_CUSTOM_COLLECT_FILE_BYTES: u64 = 2 * 1024 * 1024;
     const SKIPPED_EXTS: &[&str] = &[
-        "py", "pyc", "pyo", "pyd", "so", "dll", "dylib", "exe", "o", "a", "lib", "obj", "pdb",
-        "wasm", "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "pdf", "zip", "tar", "gz",
-        "bz2", "xz", "7z", "whl", "egg", "sqlite", "sqlite3", "db", "lock",
+        "pyc", "pyo", "pyd", "so", "dll", "dylib", "exe", "o", "a", "lib", "obj", "pdb", "wasm",
+        "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "pdf", "zip", "tar", "gz", "bz2", "xz",
+        "7z", "whl", "egg", "sqlite", "sqlite3", "db", "lock",
     ];
     const SKIPPED_NAMES: &[&str] = &[
         "pyproject.toml",
@@ -5832,9 +5961,6 @@ fn is_candidate_custom_collector_file(path: &Path, rel: &str) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str())
         && SKIPPED_EXTS.iter().any(|s| s.eq_ignore_ascii_case(ext))
     {
-        return false;
-    }
-    if rel.ends_with(".py") {
         return false;
     }
     path.metadata()
@@ -13074,11 +13200,11 @@ fn expr_has_non_benign_call_impl(
             continue;
         };
         if !is_py_ident_char(prev_ch) && prev_ch != ')' && prev_ch != ']' {
-            // Grouping parens `(a + b)` or tuple literal `(1, 2)` — not a call.
+            // Grouping parens `(a + b)` or tuple literal `(1, 2)` â€” not a call.
             continue;
         }
         if prev_ch == ']' {
-            // Indexed callable `funcs[0]()` is dynamic — fail closed.
+            // Indexed callable `funcs[0]()` is dynamic â€” fail closed.
             return true;
         }
         if prev_ch == ')' {
@@ -16126,12 +16252,20 @@ fn scan_module_level_fixture_bindings(
     } else {
         HashSet::new()
     };
+    let digest_module =
+        if depth > 0 && track_local_helpers && track_conftest_reg && !site_plugin_mode {
+            stdlib_digest::unshadowed_module(content, &mut shadowed)
+        } else {
+            None
+        };
     let application = if depth > 0 && track_local_helpers && track_conftest_reg {
         application_registration(content, shadowed)
             .filter(|_| inert_package_initializers(root_canon, file_path, ctx))
     } else {
         None
     };
+    let digest_module =
+        digest_module.filter(|_| inert_package_initializers(root_canon, file_path, ctx));
     let ordinary_instances = if track_local_helpers && !line_numbers.is_empty() {
         class_startup::ordinary_instances(content)
     } else {
@@ -18327,6 +18461,13 @@ fn scan_module_level_fixture_bindings(
                     //    calls a non-stdlib/local factory function (`guard = make_fixture(...)`,
                     //    `guard = helper.build_fixture(...)`, `guard = factory()`).
                     if strict_conftest_mode {
+                        // A final digest produces bytes or text. Still inspect the entire
+                        // constructor and its arguments for arbitrary startup effects.
+                        let rhs_clean = digest_module
+                            .as_deref()
+                            .filter(|name| stdlib_modules.contains(*name))
+                            .and_then(|name| stdlib_digest::receiver(rhs_clean, name))
+                            .unwrap_or(rhs_clean);
                         let rhs_has_exec = expr_has_non_benign_module_exec(
                             rhs_clean,
                             &stdlib_modules,
@@ -21202,201 +21343,6 @@ fn is_installed_external_plugin_path(root_canon: &Path, target: &Path) -> bool {
     has_external_dist_info_anchor(root_canon, &canon)
 }
 
-// Source bytes from devtools 0.12.2 and executing 2.2.0. The audited devtools
-// entry point defines only function and session fixtures. Check its package
-// initializer and the modules it imports at startup as well as the entry point.
-const DEVTOOLS_PYTEST11_SOURCES: &[(&str, u64, &str)] = &[
-    (
-        "__init__.py",
-        301,
-        "3ce744babd31380eb5c359ac28949b99d49c4e88cbee177e0efb8679b12521d4",
-    ),
-    (
-        "ansi.py",
-        4118,
-        "f9fe86f5c89f91ae2f3808deefb0837b90ec8511d37565372d8d68045f8675ae",
-    ),
-    (
-        "debug.py",
-        7833,
-        "28480c8c74407da2bee447bad79c6c6bf540ceace2968f92ebd90c71f8a95e93",
-    ),
-    (
-        "prettier.py",
-        12185,
-        "0e0ad4f051a8f1ddd13e687ae9aa128527ff18eee875105a0cfc6454a1c8a991",
-    ),
-    (
-        "pytest_plugin.py",
-        9654,
-        "7d3779e023c905de28e379735e87cfe8522b6131c44c5d0ef1aac34bf8d53d42",
-    ),
-    (
-        "timer.py",
-        3039,
-        "377726a3cda800af6f9aee09a0f09a273283c3ea66c0287aa235070d06b15b9f",
-    ),
-    (
-        "utils.py",
-        4487,
-        "f516faddfed7f5bb51dd5e931f88d7605a8bbc2ad6d56d3ab0e78eafe60c51f7",
-    ),
-    (
-        "version.py",
-        19,
-        "a2872a93c46104662046d1364568a294943209a76bf74d26b9cba8ccee5f545d",
-    ),
-];
-
-const DEVTOOLS_EXECUTING_SOURCES: &[(&str, u64, &str)] = &[
-    (
-        "__init__.py",
-        831,
-        "3053914abb8a06631f8bff3507cd39283878fd2a8a3ff20997745aa7bfbe875e",
-    ),
-    (
-        "_exceptions.py",
-        568,
-        "d9aad1d9fdd075bedd8d101a85faccf79f7d90ddebbb7ad4ff667e990655eefd",
-    ),
-    (
-        "_position_node_finder.py",
-        34701,
-        "e32c36e469839aa0a1bc478aeb8172148da06ee60352e836721e45942f3a88b1",
-    ),
-    (
-        "_pytest_utils.py",
-        354,
-        "44e2917cbca6644b620562481123d4bd40a02386223a4ebaaadad3723964f28f",
-    ),
-    (
-        "executing.py",
-        42226,
-        "9c5728c6d41e419ac02fd2738d5dcffce8e47d7413706ab22fe97979a1e4c722",
-    ),
-    (
-        "version.py",
-        21,
-        "08fb0c281f1b80b00b33c2ea9e420c2ba2134244011b3c0f616ee9b3040fb5da",
-    ),
-];
-
-fn matches_audited_plugin_sources(package_dir: &Path, sources: &[(&str, u64, &str)]) -> bool {
-    let now_ns = current_time_ns();
-    sources.iter().all(|&(name, size, digest)| {
-        let path = package_dir.join(name);
-        fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == size)
-            && read_file_with_proof(&path, now_ns).is_some_and(|(_, proof)| {
-                proof.is_some_and(|proof| {
-                    Path::new(&proof.canon_path) == path && proof.blake3_hex == digest
-                })
-            })
-    })
-}
-
-fn verified_devtools_pytest11_summary(
-    root_canon: &Path,
-    target: &Path,
-    pythonpath: &[String],
-) -> Option<ConftestFixtureSummary> {
-    let devtools = target.parent()?;
-    let site_packages = devtools.parent()?;
-    if target != site_packages.join("devtools/pytest_plugin.py")
-        || !site_packages
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name.eq_ignore_ascii_case("site-packages")
-                    || name.eq_ignore_ascii_case("dist-packages")
-            })
-    {
-        return None;
-    }
-
-    // Core stdlib imports come from the interpreter rather than the plugin
-    // search roots. Reject project or search-path shadows, including the
-    // optional SQLAlchemy import normally supplied by the same installation.
-    const STDLIB_IMPORTS: &[&str] = &[
-        "__future__",
-        "ast",
-        "builtins",
-        "collections",
-        "contextvars",
-        "copy",
-        "ctypes",
-        "dataclasses",
-        "dis",
-        "enum",
-        "functools",
-        "inspect",
-        "io",
-        "itertools",
-        "linecache",
-        "msvcrt",
-        "operator",
-        "os",
-        "pathlib",
-        "re",
-        "sys",
-        "textwrap",
-        "threading",
-        "time",
-        "tokenize",
-        "types",
-        "typing",
-    ];
-    let alternatives = [
-        ("devtools", site_packages.join("devtools/__init__.py")),
-        ("executing", site_packages.join("executing/__init__.py")),
-        ("sqlalchemy", site_packages.join("sqlalchemy/__init__.py")),
-    ];
-    // Use the actual plugin search paths. The tests and src fallback
-    // directories matter here only when they are on the configured path.
-    let roots = std::iter::once(root_canon.to_path_buf())
-        .chain(pythonpath.iter().map(|entry| root_canon.join(entry)));
-    for root in roots {
-        if STDLIB_IMPORTS
-            .iter()
-            .any(|name| probe_module_under_base(&root, name, None, None).is_some())
-        {
-            return None;
-        }
-        for (module, expected) in &alternatives {
-            if let Some(found) = probe_module_under_base(&root, module, None, None)
-                && !fs::canonicalize(found)
-                    .is_ok_and(|path| clean_canonical_path(path) == *expected)
-            {
-                return None;
-            }
-        }
-    }
-    if !matches_audited_plugin_sources(devtools, DEVTOOLS_PYTEST11_SOURCES)
-        || !matches_audited_plugin_sources(
-            &site_packages.join("executing"),
-            DEVTOOLS_EXECUTING_SOURCES,
-        )
-    {
-        return None;
-    }
-
-    let mut summary = ConftestFixtureSummary {
-        dynamic_module_scope: true,
-        has_unresolved_wildcard_or_plugin: true,
-        ..ConftestFixtureSummary::default()
-    };
-    for (name, autouse, deps) in [
-        ("insert_assert", false, &[][..]),
-        ("insert_assert_add_to_builtins", true, &[][..]),
-        ("insert_assert_maybe_fail", true, &["pytestconfig"][..]),
-        ("insert_assert_session", true, &["pytestconfig"][..]),
-    ] {
-        summary.defs.push(make_plugin_fixture_with_deps(
-            name, false, false, false, autouse, deps,
-        ));
-    }
-    Some(summary)
-}
-
 /// A literal `pytest_plugins` declaration may repeat an installed plugin already loaded
 /// by `-p`. Use the same fixture dependencies in both cases. Never look through a local
 /// package initializer to a same-named submodule in site-packages.
@@ -21415,22 +21361,18 @@ fn installed_django_conftest_plugin(
     if !package.ends_with("__init__.py") || target.parent() != package.parent() {
         return None;
     }
-    known_installed_pytest11_summary(root, "pytest_django.plugin", &target, paths)
+    known_installed_pytest11_summary(root, "pytest_django.plugin", &target)
 }
 
 fn known_installed_pytest11_summary(
     root_canon: &Path,
     plug: &str,
     target: &Path,
-    pythonpath: &[String],
 ) -> Option<ConftestFixtureSummary> {
     if !is_installed_external_plugin_path(root_canon, target) {
         return None;
     }
     match plug {
-        "devtools.pytest_plugin" => {
-            verified_devtools_pytest11_summary(root_canon, target, pythonpath)
-        }
         "pytest_asyncio" | "pytest_asyncio.plugin" => {
             let mut s = ConftestFixtureSummary {
                 has_pytest_asyncio_plugin: true,
@@ -21984,7 +21926,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
             let is_cacheable_plugin =
                 is_ext_plugin || !crate::isolation::path_is_within(&target_canon, root_canon);
             let sub = if let Some(known) = if is_ext_plugin {
-                known_installed_pytest11_summary(root_canon, plug, &target_canon, pythonpath)
+                known_installed_pytest11_summary(root_canon, plug, &target_canon)
             } else {
                 None
             } {
@@ -25029,6 +24971,8 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
     root_canon: &Path,
     resolved: &ResolvedTargets,
     effective: &EffectiveDiscoveryConfig,
+    plugins: &[String],
+    pythonpath: &[String],
 ) -> (BTreeMap<String, PathBuf>, BTreeSet<String>) {
     let cfg = &effective.config;
     let doctest_modules = effective.doctest_modules;
@@ -25048,55 +24992,7 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
         .collect();
     let mut custom_dir_candidates = BTreeSet::<String>::new();
     let effective_targets = resolve_effective_discovery_targets(root_canon, resolved, effective);
-    let mut conftest_collector_cache = HashMap::<PathBuf, Option<CustomCollectorHook>>::new();
-
-    let dir_custom_collector_accepts =
-        |dir: &Path,
-         file_path: &Path,
-         cache: &mut HashMap<PathBuf, Option<CustomCollectorHook>>|
-         -> bool {
-            let mut cur = Some(dir);
-            let mut cand_opt: Option<CandidatePath> = None;
-            while let Some(d) = cur {
-                let has_hook = cache
-                    .entry(d.to_path_buf())
-                    .or_insert_with(|| {
-                        let cf = d.join("conftest.py");
-                        if !cf.is_file() {
-                            return None;
-                        }
-                        parse_custom_collector_hook(&cf).or_else(|| {
-                            conftest_defines_custom_collector(&cf).then(|| CustomCollectorHook {
-                                path_param: "__unknown__".to_owned(),
-                                str_consts: HashMap::new(),
-                                seq_consts: HashMap::new(),
-                                bool_helpers: HashMap::new(),
-                                body: vec![CollectorStmt::Unknown],
-                            })
-                        })
-                    })
-                    .is_some();
-                if has_hook {
-                    let cand = match cand_opt.as_ref() {
-                        Some(c) => c,
-                        None => match CandidatePath::from_path(file_path) {
-                            Some(c) => cand_opt.insert(c),
-                            None => return false,
-                        },
-                    };
-                    if let Some(Some(hook)) = cache.get(d)
-                        && hook.definitely_accepts(cand)
-                    {
-                        return true;
-                    }
-                }
-                if d == root_canon {
-                    break;
-                }
-                cur = d.parent();
-            }
-            false
-        };
+    let mut hooks = collection_hooks::Collectors::new(root_canon, plugins, pythonpath);
 
     for raw in &effective_targets {
         let Ok((lexical_path, deref_canon, _, target_rel)) =
@@ -25253,15 +25149,8 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                             && matches_doctest_globs(entry.path(), &rel, file_name, doctest_globs);
                         let matches_custom = !matches_py
                             && !matches_doctest
-                            && !rel.ends_with(".py")
-                            && entry.path().parent().is_some_and(|parent| {
-                                dir_custom_collector_accepts(
-                                    parent,
-                                    entry.path(),
-                                    &mut conftest_collector_cache,
-                                )
-                            })
-                            && is_candidate_custom_collector_file(entry.path(), &rel);
+                            && hooks.accepts(entry.path())
+                            && is_candidate_custom_collector_file(entry.path());
                         if (matches_py || matches_doctest || matches_custom)
                             && !cfg.is_ignored(&rel)
                             && !cfg.is_pytest_ignored_below(&rel, pytest_ignore_root)
@@ -25651,7 +25540,7 @@ fn discover_test_files_inner(
         ),
         None => root_canon.clone(),
     };
-    let resolved = resolve_targets(&root_canon, targets)?;
+    let resolved = resolve_run_targets(&root_canon, targets)?;
     let interpreter_site_dirs = crate::env_fp::collect_python_interpreter_site_dirs(
         &root_canon,
         env.python_exe,
@@ -25686,8 +25575,6 @@ fn discover_test_files_inner(
         addopts_overrides_pythonpath,
     );
     let cfg = &effective.config;
-    let (seen, speculative_custom_files) =
-        collect_matching_test_paths_with_provenance(&root_canon, &resolved, &effective);
 
     let expr_forces_serial =
         exclude_markers.is_some_and(|expr| expr_requires_serial_marker(expr, &cfg.serial_markers));
@@ -25760,6 +25647,13 @@ fn discover_test_files_inner(
         }
     }
 
+    let (seen, speculative_custom_files) = collect_matching_test_paths_with_provenance(
+        &root_canon,
+        &resolved,
+        &effective,
+        &all_active_plugins,
+        &plugin_pythonpath,
+    );
     let use_shared_cache = !env_with_cache.disable_shared_discovery_cache;
     let cli_plugin_summary = resolve_cli_plugins_fixture_summary_cached(
         &root_canon,
@@ -25785,6 +25679,8 @@ fn discover_test_files_inner(
     let mut conftest_summary_cache = HashMap::<PathBuf, ConftestFixtureSummary>::new();
     let mut conftest_effective_cache = HashMap::<PathBuf, EffectiveConftestModuleScope>::new();
     let mut grouping = PackageGrouping::default();
+    grouping.check_global_plugins = cli_plugin_summary.has_conftest_plugin_registration
+        && !cli_plugin_summary.generated_package_scope;
     for (_, abs_path) in &seen_entries {
         let parent_dir = abs_path.parent().unwrap_or(&root_canon);
         let _ = resolve_effective_conftest_module_scope(
@@ -25801,6 +25697,13 @@ fn discover_test_files_inner(
             &mut grouping,
         );
     }
+    grouping.joint_collection = seen_entries.len() > 1
+        && collection_hooks::needs_joint_collection(
+            &root_canon,
+            &grouping.conftest_paths,
+            &all_active_plugins,
+            &plugin_pythonpath,
+        );
     // Static planning stays conservative. At execution, a worker can disprove
     // uncertain conftest imports, but never a lifetime established by test
     // code, a package initializer, a scope override or a real fixture.
@@ -30408,42 +30311,6 @@ mod tests {
     }
 
     #[test]
-    fn audited_plugin_manifest_rechecks_dependency_contents() {
-        for &(_, _, hash) in DEVTOOLS_PYTEST11_SOURCES
-            .iter()
-            .chain(DEVTOOLS_EXECUTING_SOURCES)
-        {
-            assert!(
-                blake3::Hash::from_hex(hash).is_ok(),
-                "invalid source digest: {hash}"
-            );
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let entry_point = b"from .helper import sample\n";
-        let dependency = b"sample = 1\n";
-        let entry_hash = blake3::hash(entry_point).to_hex();
-        let dependency_hash = blake3::hash(dependency).to_hex();
-        let manifest = [
-            (
-                "pytest_plugin.py",
-                entry_point.len() as u64,
-                entry_hash.as_str(),
-            ),
-            (
-                "helper.py",
-                dependency.len() as u64,
-                dependency_hash.as_str(),
-            ),
-        ];
-        fs::write(tmp.path().join("pytest_plugin.py"), entry_point).unwrap();
-        fs::write(tmp.path().join("helper.py"), dependency).unwrap();
-        let canonical = clean_canonical_path(fs::canonicalize(tmp.path()).unwrap());
-        assert!(matches_audited_plugin_sources(&canonical, &manifest));
-        fs::write(tmp.path().join("helper.py"), b"sample = 2\n").unwrap();
-        assert!(!matches_audited_plugin_sources(&canonical, &manifest));
-    }
-
-    #[test]
     fn issue_216_known_pytest11_entries_and_in_repo_shadowing() {
         let make_pkg_repo = |root: &Path, conftest_src: &str| {
             fs::create_dir_all(root.join("tests/pkg")).unwrap();
@@ -30507,7 +30374,7 @@ mod tests {
             }
             fs::write(&target, src).unwrap();
 
-            let summary = known_installed_pytest11_summary(&repo, mod_name, &target, &[])
+            let summary = known_installed_pytest11_summary(&repo, mod_name, &target)
                 .unwrap_or_else(|| panic!("{mod_name}: expected known summary"));
             assert!(!summary.has_conftest_plugin_registration, "{mod_name}");
             assert_eq!(
@@ -30601,8 +30468,7 @@ mod tests {
             )
             .unwrap();
             assert!(
-                known_installed_pytest11_summary(&repo_shadow, mod_name, &shadow_target, &[])
-                    .is_none(),
+                known_installed_pytest11_summary(&repo_shadow, mod_name, &shadow_target).is_none(),
                 "{mod_name}: in-repo path must never match known_installed_pytest11_summary"
             );
             let addopts = format!("-p {mod_name}");

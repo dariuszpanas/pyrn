@@ -16,6 +16,7 @@ mod dynamic_taint_env_cas_tests;
 mod env_fp_cache_tests;
 mod integration_runner;
 mod package_fixture_tests;
+mod package_startup_tests;
 mod posix_isolation_permissions_tests;
 mod pytest_addopts_cache_tests;
 mod python_child_tests;

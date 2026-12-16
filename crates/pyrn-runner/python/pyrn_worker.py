@@ -332,9 +332,16 @@ def main() -> int:
     invocation_dir = project_root
     if cfg.get("invocation_dir"):
         relative = Path(cfg["invocation_dir"])
-        invocation_dir = (project_root / relative).resolve(strict=True)
-        if relative.anchor or not invocation_dir.is_relative_to(project_root):
+        if relative.anchor or ".." in relative.parts:
             raise ValueError("invocation directory must be inside the project root")
+        invocation_dir = project_root / relative
+        resolved = invocation_dir.resolve(strict=True)
+        if not resolved.is_relative_to(project_root) and not (
+            os.name == "nt" and cfg.get("invocation_alias")
+        ):
+            raise ValueError("invocation directory must be inside the project root")
+        if os.name != "nt":
+            invocation_dir = resolved
     raw_config_file: str | None = cfg.get("config_file")
     config_file: str | None = None
     if raw_config_file:
@@ -541,6 +548,8 @@ def main() -> int:
     # setup. Only a live session fixture can carry a directory across units.
     getcwd = os.getcwd
     session_cwds: dict[int, str] = {}
+    session_patches: dict[int, list[Any]] = {}
+    monkeypatch_type = pytest.MonkeyPatch
 
     class _FixtureTracePlugin:
         check_package_scope: frozenset[str] | None = None
@@ -587,6 +596,12 @@ def main() -> int:
                     before_cwd = getcwd()
             try:
                 outcome = yield
+                if capture_boot_trace and request.scope == "session" and outcome.excinfo is None:
+                    patches = _state._fixture_patches(outcome.get_result(), monkeypatch_type)
+                    if patches:
+                        patch_key = id(fixturedef)
+                        session_patches[patch_key] = patches
+                        request.addfinalizer(lambda: session_patches.pop(patch_key, None))
                 if before_cwd is not None and outcome.excinfo is None:
                     with contextlib.suppress(OSError):
                         after_cwd = getcwd()
@@ -840,7 +855,7 @@ def main() -> int:
     # Conftest modules survive requests. Include both the startup seed and
     # conftests registered later during incremental collection.
     conftest_state = {
-        plugin: _state._conftest_state(plugin)
+        plugin: _state._conftest_state(plugin, project_root)
         for plugin in getattr(plugin_manager, "_conftest_plugins", ())
     } if capture_boot_trace else {}
     baseline_plugins: set[int] = {id(p) for p in plugin_manager.get_plugins()}
@@ -871,7 +886,7 @@ def main() -> int:
             saw_dynamic_plugin_register = True
         result = orig_pm_register(plugin, name=name)
         if is_repo_conftest and capture_boot_trace and plugin not in conftest_state:
-            conftest_state[plugin] = _state._conftest_state(plugin)
+            conftest_state[plugin] = _state._conftest_state(plugin, project_root)
         return result
 
     plugin_manager.register = _tracked_pm_register  # type: ignore[method-assign]
@@ -1038,7 +1053,7 @@ def main() -> int:
                     recycle_reason = "worker restart required: process environment changed"
                     break
                 if any(
-                    not _state._matches_conftest_state(plugin, baseline)
+                    not _state._matches_conftest_state(plugin, baseline, project_root, session_patches)
                     for plugin, baseline in conftest_state.items()
                 ):
                     recycle_reason = "worker restart required: retained conftest state changed"
@@ -1338,7 +1353,12 @@ def main() -> int:
                             collect_args = current_paths
                             if invocation_dir != project_root:
                                 collect_args = [str(project_root / p) for p in current_paths]
-                            if any("[" in p for p in collect_args):
+                            if any("[" in p for p in collect_args) or any(
+                                p.endswith(".py") and p in speculative_custom_set for p in current_paths
+                            ):
+                                # Passing a speculative source file explicitly
+                                # would force pytest's built-in Python collector
+                                # to import it even when no custom hook accepts it.
                                 # pytest reserves '[' for parametrized selectors.
                                 # Start at a literal ancestor. The ignore hook
                                 # above still restricts traversal to this unit.
@@ -1434,6 +1454,8 @@ def main() -> int:
                     "collect_ms": collect_ms,
                     "error": err_text,
                 }
+                if worker_plugin.collection_skips and shard_index == 0:
+                    err_payload["collection_skips"] = worker_plugin.collection_skips
                 if _has_dynamic_plugin_registered():
                     err_payload["dynamic_plugin_registered"] = True
                 send_completion(err_payload)
@@ -1642,6 +1664,8 @@ def main() -> int:
                 "deselected": reported_deselected,
                 "collect_ms": collect_ms,
             }
+            if worker_plugin.collection_skips and shard_index == 0:
+                unit_collected_payload["collection_skips"] = worker_plugin.collection_skips
             if empty_files:
                 unit_collected_payload["empty_files"] = empty_files
             if zero_test_files:
@@ -1695,6 +1719,7 @@ def main() -> int:
             total_items = len(items)
             unit_failures = 0
             unit_teardown_error: str | None = None
+            closed_output = False
             try:
                 for idx, item in enumerate(items):
                     worker_executed_any_test = True
@@ -1706,14 +1731,27 @@ def main() -> int:
                         }
                     )
 
-                    if trace_enabled:
+                    observe_item = trace_enabled and not closed_output
+                    if observe_item:
                         tracer.begin_test(item)
 
                     aborted_by_exit = False
                     prev_testsfailed = getattr(session, "testsfailed", 0)
                     nextitem = items[idx + 1] if idx + 1 < total_items else keepalive_sentinel
                     try:
-                        res = _session._run_full_pytest_item(item, nextitem, worker_plugin)
+                        if closed_output:
+                            # Splitting this unit could repeat a shared fixture. Account for
+                            # each collected item without running it under broken capture.
+                            res = {
+                                "outcome": "error",
+                                "setup_ms": 0.0,
+                                "call_ms": 0.0,
+                                "teardown_ms": 0.0,
+                                "fast_path": False,
+                                "longrepr": "Not run because a previous test closed a worker stdout or stderr stream",
+                            }
+                        else:
+                            res = _session._run_full_pytest_item(item, nextitem, worker_plugin)
                     except pytest.exit.Exception as exc:
                         exit_rc = getattr(exc, "returncode", None)
                         session_exited = (
@@ -1732,17 +1770,18 @@ def main() -> int:
                         }
                         aborted_by_exit = True
 
-                    # With capture disabled pytest may report a pass after a
-                    # test closed the worker's own stdout or stderr.
-                    if res["outcome"] in ("passed", "xpassed") and output_closed():
+                    # A skip or expected failure can mask a broken output stream
+                    # just as a passing test can when capture is disabled.
+                    closed_output = closed_output or output_closed()
+                    if closed_output and res["outcome"] not in ("failed", "error"):
                         res["outcome"] = "error"
                         res["longrepr"] = "Test closed a worker stdout or stderr stream"
-                    if trace_enabled and fixture_trace_plugin.late_package_setup:
+                    if observe_item and fixture_trace_plugin.late_package_setup:
                         # Subsequent items may reuse this fixture without a new setup hook.
                         _TRACE._record_audit_taint(
                             tracer, tracer.active, tracer.collect_cap, "dynamic:late_package_scope"
                         )
-                    trace_rec = tracer.end_test(res["outcome"]) if trace_enabled else None
+                    trace_rec = tracer.end_test(res["outcome"]) if observe_item else None
 
                     payload: dict[str, Any] = {
                         "event": "test_result",
@@ -1854,6 +1893,13 @@ def main() -> int:
             if sqlite_support is not None:
                 sqlite_support._reset_sqlite_from_template_if_active(sqlite_template_path)
 
+            if not closed_output and output_closed():
+                closed_output = True
+                worker_had_failures = True
+                unit_teardown_error = (
+                    unit_teardown_error or "Unit teardown closed a worker stdout or stderr stream"
+                )
+
             if unit_teardown_error is not None:
                 chan.send(
                     {
@@ -1879,6 +1925,7 @@ def main() -> int:
                 "db_setup_ms": db_delta_ms,
                 "db_template_hit": hits_delta > 0,
                 "db_template_hits": hits_delta,
+                "output_closed": closed_output,
             }
             if trace_enabled:
                 done_payload["trace_backend"] = tracer.backend

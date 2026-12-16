@@ -7,7 +7,7 @@ import contextlib
 import os
 import sys
 from abc import ABCMeta
-from collections import deque
+from collections import defaultdict, deque
 from enum import EnumType
 from pathlib import Path
 from re import Pattern
@@ -27,16 +27,42 @@ from types import (
 from typing import Any
 
 
-_CookieClocks = dict[int, tuple[dict[str, Any], int]]
-_ConftestState = tuple[dict[str, Any], _CookieClocks]
+_MISSING = object()
+_Restores = list[tuple[dict[str, Any], str, Any, Any]]
+_ConftestState = tuple[dict[str, Any], _Restores]
 
 
-def _conftest_state(plugin: Any) -> _ConftestState | None:
+_Patch = tuple[dict[str, Any], str, Any, Any]
+
+
+def _fixture_patches(result: Any, monkeypatch_type: type) -> list[_Patch]:
+    """Remember scalar module replacements owned by a live session fixture."""
+    if type(result) is not monkeypatch_type:
+        return []
+    patches: list[_Patch] = []
+    try:
+        for mod, name, old in vars(result)["_setattr"]:
+            if type(mod) is not ModuleType or type(name) is not str:
+                continue
+            ns = vars(mod)
+            new = ns.get(name, _MISSING)
+            if all(any(type(v) is t for t in (str, bytes, int, bool, float, type(None)))
+                   for v in (old, new)):
+                patches.append((ns, name, old, new))
+    except Exception:
+        return []
+    return patches
+
+
+def _conftest_state(
+    plugin: Any, project_root: Path | None = None,
+    patches: dict[int, list[_Patch]] | None = None,
+) -> _ConftestState | None:
     """Check retained conftest bindings without copying or calling user objects.
 
-    Follow data owned by the conftest, including functions and their captured
-    arguments. Imported modules and code are not traversed. Decline reuse for
-    unknown data instead of trusting the identity of a mutable object.
+    Follow data owned by the conftest and its checkout imports, including
+    functions and their captured arguments. Decline reuse for unknown data
+    instead of trusting the identity of a mutable object.
     """
     if type(plugin) is not ModuleType:
         return None
@@ -50,9 +76,41 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
         mod = sys.modules.get(module)
         return vars(mod).get(name) if type(mod) is ModuleType else None
 
+    root = os.path.normcase(os.path.abspath(project_root)).rstrip(os.sep) + os.sep if project_root else ""
+    prefix = os.path.normcase(os.path.abspath(sys.prefix)).rstrip(os.sep) + os.sep
+
+    def local_namespace(ns: dict[str, Any]) -> bool:
+        if ns is namespace:
+            return True
+        path = ns.get("__file__")
+        if not root or type(path) is not str:
+            return False
+        path = os.path.normcase(os.path.abspath(path))
+        return path.startswith(root) and not (
+            prefix != root and prefix.startswith(root) and path.startswith(prefix)
+        )
+
     def declared_here(cls: type) -> bool:
         module = vars(cls).get("__module__")
-        return type(module) is str and module == owner
+        if type(module) is not str:
+            return False
+        mod = sys.modules.get(module)
+        return module == owner or type(mod) is ModuleType and local_namespace(vars(mod))
+
+    def module_data(ns: dict[str, Any], depth: int) -> dict[str, Any]:
+        # Compare the original binding without undoing a live session fixture.
+        # A later write by a test must still cause a restart.
+        original = {}
+        for changes in (patches or {}).values():
+            for storage, name, old, expected in changes:
+                if storage is ns:
+                    if ns.get(name, _MISSING) is not expected or name in original:
+                        raise ValueError("session patch changed or overlapped")
+                    original[name] = old
+        return {
+            k: binding(original.get(k, v), depth) for k, v in ns.items()
+            if type(k) is str and k not in {"__builtins__", "__loader__", "__spec__"}
+        }
 
     seen: set[int] = set()
     remaining = 4096
@@ -65,6 +123,7 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
     mark_decorator = loaded_type("_pytest.mark.structures", "MarkDecorator")
     enum_property = loaded_type("enum", "property")
     future_feature = loaded_type("__future__", "_Feature")
+    lru_wrapper = loaded_type("_functools", "_lru_cache_wrapper")
     decimal = loaded_type("decimal", "Decimal")
     timezone = loaded_type("datetime", "timezone")
     uuid = loaded_type("uuid", "UUID")
@@ -75,23 +134,26 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
     null_handler = loaded_type("logging", "NullHandler")
     cookie_jar = loaded_type("http.cookiejar", "CookieJar")
     cookie_policy = loaded_type("http.cookiejar", "DefaultCookiePolicy")
-    clocks: _CookieClocks = {}
+    restores: _Restores = []
     weak_ref = loaded_type("weakref", "ReferenceType")
     weak_keys = loaded_type("weakref", "WeakKeyDictionary")
     condition = loaded_type("threading", "Condition")
     immutable_dict = loaded_type("sqlalchemy.util", "immutabledict")
+    immutable_base = loaded_type("sqlalchemy.util._immutabledict_cy", "ImmutableDictBase")
+    quoted_name = loaded_type("sqlalchemy.sql.elements", "quoted_name")
+    client = loaded_type("starlette.testclient", "TestClient")
+    starlette = loaded_type("starlette.applications", "Starlette")
+    fastapi = loaded_type("fastapi.applications", "FastAPI")
     app_types = (
-        loaded_type("starlette.testclient", "TestClient"),
-        loaded_type("starlette.applications", "Starlette"),
-        loaded_type("fastapi.applications", "FastAPI"),
-        loaded_type("sqlalchemy.engine.base", "Engine"),
+        client, starlette, fastapi, loaded_type("sqlalchemy.engine.base", "Engine"),
+        loaded_type("sqlalchemy.sql.schema", "MetaData"), loaded_type("sqlalchemy.sql.schema", "Table"),
     )
     in_app = False
 
     def binding(value: Any, depth: int = 0) -> Any:
         nonlocal remaining, buffer_budget, in_app
         remaining -= 1
-        if remaining < 0 or depth > 16:
+        if remaining < 0 or depth > (32 if in_app else 16):
             raise OverflowError("conftest state exceeds snapshot budget")
         key = id(value)
         if key in seen:
@@ -115,26 +177,45 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
         if cls is list or cls is tuple or cls is set or cls is frozenset or cls is parameter_set:
             return key, tuple(binding(item, depth + 1) for item in value)
         if cls is dict:
-            if key in clocks:
-                # Both clock values are kept separately. All other fields,
-                # including cookies, policy settings and custom attrs, count.
-                return key, tuple(
-                    (binding(k, depth + 1), None if k == "_now" else binding(v, depth + 1))
-                    for k, v in value.items()
-                )
             return key, tuple(
                 (binding(k, depth + 1), binding(v, depth + 1)) for k, v in value.items()
             )
+        if cls is ModuleType:
+            ns = vars(value)
+            if local_namespace(ns):
+                return key, module_data(ns, depth + 1)
+            # An imported namespace package may expose local submodules even
+            # though its own __file__ is None.
+            if root and ns.get("__file__") is None and "__path__" in ns:
+                return key, module_data(ns, depth + 1)
+            return key
         if cls is FunctionType:
-            if type(value.__module__) is not str or value.__module__ != owner:
+            # functools.wraps copies __module__ from the wrapped function.
+            if not local_namespace(value.__globals__):
                 return key
-            fields = [value.__defaults__, value.__kwdefaults__, vars(value)]
+            # Reading deferred annotations can execute arbitrary user code.
+            if getattr(value, "__annotate__", None) is not None:
+                raise TypeError("deferred conftest annotations")
+            fields = [
+                value.__defaults__, value.__kwdefaults__, vars(value), value.__annotations__,
+                value.__doc__, value.__name__, value.__qualname__, value.__module__,
+            ]
             for cell in value.__closure__ or ():
                 with contextlib.suppress(ValueError):
                     fields.append(cell.cell_contents)
             return key, id(value.__code__), tuple(binding(v, depth + 1) for v in fields)
         if cls is staticmethod or cls is classmethod:
-            return key, binding(value.__func__, depth + 1)
+            return key, binding(value.__func__, depth + 1), binding(vars(value), depth + 1)
+        if cls is lru_wrapper:
+            # No user attribute lookup. Counts cannot prove the identity of a
+            # cached value, so only an untouched, empty cache qualifies.
+            info = vars(cls).get("cache_info")
+            if type(info) is not MethodDescriptorType or info.__objclass__ is not cls:
+                raise TypeError("opaque function cache")
+            hits, misses, _, size = info(value)
+            if hits or misses or size:
+                raise TypeError("populated function cache")
+            return key, binding(vars(value), depth + 1)
         if cls is property:
             return key, tuple(binding(v, depth + 1) for v in (value.fget, value.fset, value.fdel))
         if (
@@ -152,7 +233,7 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
             value is None or value is Ellipsis or cls is bool or cls is object
             or cls is complex or cls is range or cls is path_type
             or cls is GenericAlias or cls is UnionType
-            or cls is ModuleType or cls is future_feature
+            or cls is future_feature
             or cls is MemberDescriptorType or cls is GetSetDescriptorType
             or cls is WrapperDescriptorType or cls is MethodDescriptorType
         ):
@@ -163,6 +244,12 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
             # getChild() resolves through the shared registry. Follow its
             # logger and placeholder links, including libraries' inert null
             # handlers. A handler with a live stream still requires a reset.
+            if cls is log_manager:
+                registry = vars(value).get("loggerDict")
+                if type(registry) is dict and len(registry) <= remaining and all(
+                    type(k) is str for k in registry
+                ):
+                    restores.append((registry, "loggerDict", frozenset(registry), value))
             return key, binding(vars(value), depth + 1)
         if cls is logger or cls is root_logger:
             # Logging memoizes level checks in _cache.
@@ -215,6 +302,13 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
                 break
             if type(cls) is EnumType and (base is int or base is str):
                 continue
+            if in_app and base is str and cls is quoted_name:
+                # Keep the spelling as well as quoted_name's mutable slots.
+                fields.append(str.__str__(value))
+                continue
+            if in_app and base is defaultdict and cls is defaultdict:
+                fields.append(binding(value.default_factory, depth + 1))
+                continue
             if in_app and base is tuple:
                 fields.append(tuple(binding(v, depth + 1) for v in tuple.__iter__(value)))
                 continue
@@ -227,6 +321,9 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
                 module = vars(base).get("__module__")
                 if not in_app or not (
                     base is weak_keys or base is immutable_dict or base is condition
+                    # SQLAlchemy 2.1 uses a native base with only dict storage.
+                    or base is immutable_base and base.__base__ is dict
+                    and base.__basicsize__ == dict.__basicsize__
                     or type(module) is str and (
                         module in {"http.cookiejar", "typing", "collections.abc"}
                         or module.partition(".")[0] in {
@@ -243,14 +340,25 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
                 and (descriptor.__objclass__ is base or descriptor.__objclass__ is object)
             ):
                 storage = descriptor.__get__(value, cls)
-                if in_app and (cls is cookie_jar or cls is cookie_policy):
-                    # A stateless request updates two integer clocks even
-                    # when no cookies change. Only exact stdlib instances
-                    # already initialized at boot can restore them.
-                    if (type(storage) is dict and len(storage) <= remaining
-                            and all(type(k) is str for k in storage)
-                            and type(storage.get("_now")) is int):
-                        clocks[id(storage)] = (storage, storage["_now"])
+                if in_app and type(storage) is dict and len(storage) <= remaining and all(
+                    type(k) is str for k in storage
+                ):
+                    if cls is cookie_jar or cls is cookie_policy:
+                        clock = storage.get("_now", _MISSING)
+                        if clock is _MISSING or type(clock) is int:
+                            restores.append((storage, "_now", clock, int))
+                    elif cls is client:
+                        state = storage.get("_state")
+                        for lib in ("httpx._client", "httpx2._client"):
+                            enum = loaded_type(lib, "ClientState")
+                            if type(enum) is EnumType and type(state) is enum and (
+                                state is vars(enum).get("UNOPENED")
+                            ):
+                                restores.append((storage, "_state", state, vars(enum)["OPENED"]))
+                    elif cls is fastapi or cls is starlette:
+                        stack = loaded_type("starlette.middleware.errors", "ServerErrorMiddleware")
+                        if type(stack) is type and storage.get("middleware_stack", _MISSING) is None:
+                            restores.append((storage, "middleware_stack", None, stack))
                 fields.append(binding(storage, depth + 1))
                 inspected_dict = True
             for slot in vars(base).values():
@@ -262,27 +370,79 @@ def _conftest_state(plugin: Any) -> _ConftestState | None:
         return tuple(fields)
 
     try:
-        state = {
-            k: binding(v) for k, v in namespace.items()
-            if type(k) is str and k not in {"__builtins__", "__loader__", "__spec__"}
-        }
-        return state, clocks
+        return module_data(namespace, 0), restores
     except Exception:
         # Concurrent changes or unusual modules cannot establish a clean state.
         return None
 
 
-def _matches_conftest_state(plugin: Any, baseline: _ConftestState | None) -> bool:
+def _unused_loggers(
+    registry: dict[str, Any], names: frozenset[str], manager: Any,
+) -> list[str]:
+    """Only undo creation of pristine top-level loggers under the same manager."""
+    logging = sys.modules.get("logging")
+    if type(logging) is not ModuleType or vars(manager).get("loggerDict") is not registry:
+        raise TypeError("changed logger registry")
+    logger = vars(logging).get("Logger")
+    added = []
+    for name, obj in registry.items():
+        if name in names:
+            continue
+        if "." in name or type(obj) is not logger:
+            raise TypeError("new logger hierarchy")
+        data = vars(obj)
+        if not (
+            len(data) == 9 and all(type(k) is str for k in data)
+            and type(data["name"]) is str and data["name"] == name
+            and data["manager"] is manager and data["parent"] is vars(manager).get("root")
+            and type(data["level"]) is int and data["level"] == 0
+            and data["propagate"] is True and data["disabled"] is False
+            and type(data["handlers"]) is list and not data["handlers"]
+            and type(data["filters"]) is list and not data["filters"]
+            and type(data["_cache"]) is dict
+        ):
+            raise TypeError("new logger configuration")
+        added.append(name)
+    return added
+
+
+def _matches_conftest_state(
+    plugin: Any, baseline: _ConftestState | None, project_root: Path | None = None,
+    patches: dict[int, list[_Patch]] | None = None,
+) -> bool:
     if baseline is None:
         return False
-    current = _conftest_state(plugin)
-    if current is None or current[0] != baseline[0] or current[1].keys() != baseline[1].keys():
+    # Undo only verified lazy transitions on exact framework objects. The full
+    # boot snapshot still has to match afterwards, including all aliases,
+    # cookies, headers, routes, registered handlers and pool state.
+    try:
+        for storage, field, original, expected in baseline[1]:
+            if len(storage) > 4096 or not all(type(k) is str for k in storage):
+                return False
+            if field == "loggerDict":
+                logging = sys.modules.get("logging")
+                lock = vars(logging).get("_lock") if type(logging) is ModuleType else None
+                if type(lock) is not _thread.RLock or not lock.acquire(False):
+                    return False
+                try:
+                    for name in _unused_loggers(storage, original, expected):
+                        del storage[name]
+                finally:
+                    lock.release()
+                continue
+            value = storage.get(field, _MISSING)
+            if value is original:
+                continue
+            if not (value is expected if field == "_state" else type(value) is expected):
+                return False
+            if original is _MISSING:
+                del storage[field]
+            else:
+                storage[field] = original
+        current = _conftest_state(plugin, project_root, patches)
+        return current is not None and current[0] == baseline[0]
+    except Exception:
         return False
-    # Never leave even an intentional timestamp edit visible to a later run.
-    # A missing, replaced or newly initialized jar fails comparison above.
-    for storage, original in baseline[1].values():
-        storage["_now"] = original
-    return True
 
 
 class _MonkeyPatchLeakGuard:

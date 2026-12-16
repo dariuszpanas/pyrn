@@ -1614,6 +1614,7 @@ def synchronized_loop():
     def first_return(*args):
         ready.set()
         assert done.wait(5)
+        thread.join()
 
     mon = sys.monitoring
     slot = next(i for i in range(6) if mon.get_tool(i) is None)
@@ -1663,6 +1664,153 @@ def synchronized_loop():
         (1, 0),
         "{changed:?}"
     );
+}
+
+#[tokio::test]
+async fn dependency_metadata_distinguishes_unused_names_and_test_outputs_from_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        tmp.path(),
+        "packages/queries.py",
+        r#"import os
+
+def unused(value):
+    if False:
+        os.path.exists("not-used")
+    return isinstance(value, int)
+
+class Query:
+    path = os.sep
+    def exists(self):
+        return True
+
+def unrelated(q):
+    return isinstance(q.path, str) and q.exists() and q.path == os.sep
+
+class Settings:
+    value = None
+    @property
+    def enabled(self):
+        if self.value is None:
+            self.value = os.getenv("DEMO_FEATURE")
+        if self.value == "off":
+            raise ValueError()
+        return True
+
+settings = Settings()
+
+def exists(path):
+    return os.path.exists(path)
+"#,
+    );
+    write(
+        &root,
+        "test_queries.py",
+        r#"from pathlib import Path
+import queries
+
+def test_unused(): assert queries.unused(1)
+def test_query(): assert queries.unrelated(queries.Query())
+def test_prime():
+    try: queries.settings.enabled
+    except ValueError: pass
+def test_property():
+    try: queries.settings.enabled
+    except ValueError: return
+    assert False, "expected disabled feature"
+def test_output(tmp_path):
+    path = tmp_path / "result"
+    path.write_text("ok", encoding="utf8")
+    assert queries.exists(path)
+def test_input(tmp_path):
+    assert not queries.exists(Path("../external"))
+"#,
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    opts.run
+        .env_overrides
+        .insert("DEMO_FEATURE".into(), "off".into());
+    seed_and_check_reuse(&opts, 6, 5).await;
+    opts.run
+        .env_overrides
+        .insert("DEMO_FEATURE".into(), "on".into());
+    write(tmp.path(), "external", "now present");
+    opts.cache = true;
+    let report = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((report.failed, report.tests_cached), (2, 3), "{report:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn project_native_windows_path_probe_observes_an_ignored_file_appearing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", "flag\n");
+    write(
+        &root,
+        "test_native.py",
+        "from nt import _path_exists as probe\ndef test_flag(): assert not probe('flag')\n",
+    );
+    commit_baseline(&root);
+    let opts = options(tmp.path(), &root);
+    seed_and_check_reuse(&opts, 1, 0).await;
+    write(&root, "flag", "new");
+    compare_failures(&opts, &["test_native.py::test_flag"], 1, 1).await;
+}
+
+#[tokio::test]
+async fn importing_a_config_class_keeps_only_executed_reflection_uncached() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        &root,
+        "config.py",
+        r#"class Config(dict):
+    def from_mapping(self, values):
+        self.update(values)
+
+    def from_pyfile(self, filename):
+        with open(filename, "rb") as f:
+            exec(compile(f.read(), filename, "exec"), self)
+"#,
+    );
+    write(&root, "conftest.py", "from config import Config\n");
+    write(
+        &root,
+        "test_mapping.py",
+        r#"from config import Config
+
+def test_mapping():
+    config = Config()
+    config.from_mapping({"MODE": "dev"})
+    assert config["MODE"] == "dev"
+"#,
+    );
+    write(
+        &root,
+        "test_file.py",
+        r#"from config import Config
+
+def test_file():
+    config = Config()
+    config.from_pyfile("app.cfg")
+    assert config["MODE"] == "dev"
+"#,
+    );
+    write(&root, "test_other.py", "def test_other(): pass\n");
+    write(&root, ".gitignore", "app.cfg\n");
+    write(&root, "app.cfg", "MODE = 'dev'\n");
+    commit_baseline(&root);
+    let opts = options(tmp.path(), &root);
+    seed_and_check_reuse(&opts, 3, 2).await;
+    write(&root, "app.cfg", "MODE = 'prod'\n");
+    compare_failures(&opts, &["test_file.py::test_file"], 3, 1).await;
 }
 
 #[test]
@@ -1742,6 +1890,32 @@ class Globals(dict):
 custom = Globals(__name__="special")
 exec(compile("def work(path): return range(path)", str(root.parent / "special.py"), "exec"), custom)
 build = source(root.parent / "models.py", "models", "def work(**data): return data['value']")
+read_property = source(root.parent / "box.py", "box", """
+class Box:
+    value = 7
+    @property
+    def doubled(self):
+        return self.value * 2
+box = Box()
+def work():
+    return box.doubled
+""")
+digest = source(root.parent / "digests.py", "digests", """
+from hashlib import sha256
+def digest_series(n):
+    data = b"initial"
+    for _ in range(n):
+        data = sha256(data).digest()
+    return data
+work = digest_series
+""")
+hash_series = source(root / "hashes.py", "hashes", "def work(n): return digest(n)", digest=digest)
+replacement = source(root / "replacement.py", "replacement", """
+import os, hashlib
+def work(data):
+    os.getenv("DEMO_DIGEST_TARGET")
+    return hashlib.sha256(data)
+""")
 order = source(root.parent / "order.py", "order", "def work(path, **opts): [path].sort(**opts)")
 sort_by = source(root / "order.py", "sort_by", "def work(): order('.', key=probe)", order=order, probe=os.stat)
 
@@ -1781,6 +1955,20 @@ try:
     for i in range(256):
         assert build(value=i) == i
     assert len(frames) < 32, len(frames)
+    assert read_property() == 14
+    frames.clear()
+    for i in range(256):
+        assert read_property() == 14
+    assert len(frames) < 32, len(frames)
+    sha256 = digest.__globals__["sha256"]
+    if sha256.__module__ == "_hashlib":
+        hash_series(4)
+        frames.clear()
+        assert len(hash_series(256)) == 32
+        assert len(frames) < 32, len(frames)
+    digest.__globals__["sha256"] = replacement
+    hash_series(1)
+    assert "DEMO_DIGEST_TARGET" in tracer.active.env_vars_read
     assert released(Token())
     for helper in (rebind, other):
         assert not invoke(helper, None)
@@ -1957,12 +2145,87 @@ def pytest_configure(config):
     for trace in standalone.by_base_nodeid.values() {
         assert!(trace.env_vars_read.contains("DEMO_MODE"));
         assert!(trace.taint_reasons.contains("dynamic:external_file_read"));
+        assert!(
+            !trace
+                .taint_reasons
+                .contains("dynamic:opaque_native_import_callback")
+        );
     }
     seed_and_check_reuse(&opts, 2, 0).await;
     write(tmp.path(), "settings.txt", "bad");
     let changed = execute_unified_run(&opts).await.unwrap().report;
     assert_eq!(changed.failed, 1, "{:?}", changed.results);
     assert_eq!(changed.tests_cached, 0);
+}
+
+#[tokio::test]
+async fn opaque_native_import_callbacks_are_distinct_from_observed_file_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, "pytest.ini", "[pytest]\n");
+    write(&root, ".gitignore", "flag\n");
+    write(&root, "conftest.py", "import codec_helper\n");
+    write(
+        &root,
+        "test_codec.py",
+        "import codec_helper\ndef test_codec(): assert codec_helper.ok\n",
+    );
+    // These imports and the first dumps call mirror a template engine's
+    // bytecode header. CALL exposes only the first argument to the tracer.
+    let header = "import os, pickle, stat\nmagic = pickle.dumps(42, 2)\n";
+    write(
+        tmp.path(),
+        "packages/codec_helper.py",
+        &format!("{header}ok = bool(magic)\n"),
+    );
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").display().to_string(),
+    );
+    let standalone = trace_with_installed_plugins(tmp.path(), &opts);
+    let worker = tmp.path().join("worker.json");
+    opts.trace_out = Some(worker.clone());
+    seed_and_check_reuse(&opts, 1, 0).await;
+    for index in [standalone, DynamicTraceIndex::load_json(&worker).unwrap()] {
+        let reasons = &index.by_base_nodeid["test_codec.py::test_codec"].taint_reasons;
+        assert!(
+            reasons.contains("dynamic:external_file_read"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.contains("dynamic:opaque_native_import_callback"),
+            "{reasons:?}"
+        );
+    }
+
+    // Identical first argument, but a native special method observes a file
+    // without a Python function entry at the point of the hidden callback.
+    write(
+        tmp.path(),
+        "packages/codec_helper.py",
+        r#"import os, pickle, stat
+from functools import partial
+class Option:
+    __bool__ = staticmethod(partial(os.stat, "flag"))
+try:
+    pickle.dumps(42, 2, fix_imports=Option())
+except FileNotFoundError:
+    ok = True
+except TypeError:
+    ok = False  # stat_result is not a bool
+"#,
+    );
+    opts.trace_out = None;
+    seed_and_check_reuse(&opts, 1, 0).await;
+    write(&root, "flag", "");
+    opts.cache = true;
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(
+        (changed.failed, changed.tests_cached),
+        (1, 0),
+        "{changed:?}"
+    );
 }
 
 #[tokio::test]
