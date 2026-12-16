@@ -1531,15 +1531,10 @@ impl AffinityWorkQueue {
         let roots: BTreeSet<_> = unit
             .paths
             .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                unit.shard_total == 1
-                    || self
-                        .inventory_positions
-                        .get(*i)
-                        .is_none_or(|&owner| owner == unit.shard_index)
-            })
-            .filter_map(|(_, path)| self.package_fixture_files.get(path))
+            // Finish hooks may join complete shards after collection. Every
+            // declared root in this inventory can move to the elected owner.
+            // Match exact roots so undeclared parent scopes still warn.
+            .filter_map(|path| self.package_fixture_files.get(path))
             .flatten()
             .map(|root| if root.is_empty() { "." } else { root.as_str() })
             .collect();

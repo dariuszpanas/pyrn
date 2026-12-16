@@ -487,3 +487,62 @@ def test_one():
         "{report:?}"
     );
 }
+
+#[tokio::test]
+async fn grouped_shards_can_run_their_declared_package_fixtures_without_late_scope_warnings() {
+    let Some((_tmp, run)) = project() else { return };
+    let root = &run.project_root;
+    fs::write(
+        root.join("helpers.py"),
+        r#"import pytest
+def group(items):
+    for item in items:
+        item.add_marker(pytest.mark.xdist_group("both"))
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        "from helpers import group\ndef pytest_collection_finish(session): group(session.items)\n",
+    )
+    .unwrap();
+    for package in ["red", "blue"] {
+        let dir = root.join("tests").join(package);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("__init__.py"), "").unwrap();
+        fs::write(
+            dir.join("conftest.py"),
+            r#"import pytest
+@pytest.fixture(scope="package")
+def shared(): return 1
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("test_one.py"),
+            "def test_it(shared): assert shared == 1\n",
+        )
+        .unwrap();
+    }
+    let report = execute_unified_run(&UnifiedRunOptions {
+        run,
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(
+        (report.exit_code, report.passed, report.workers_requested),
+        (0, 2, 2),
+        "{report:?}"
+    );
+    assert_eq!(report.results[0].worker_id, report.results[1].worker_id);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .all(|w| !w.message.contains("package fixture")),
+        "{:?}",
+        report.warnings
+    );
+}
