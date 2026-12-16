@@ -279,10 +279,9 @@ def pytest_collection_finish(session):
     )
     .unwrap();
     fs::write(
-        root.join("late.py"),
+        root.join("helpers.py"),
         r#"import pytest
-@pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(items):
+def restore(items):
     for item in items:
         item.add_marker(pytest.mark.isolated)
 "#,
@@ -294,24 +293,53 @@ def pytest_collection_modifyitems(items):
     )
     .unwrap();
     run.markers = Some("not isolated".into());
-    let outcome = execute_unified_run(&UnifiedRunOptions {
-        run,
-        cache: true,
-        tia: true,
-        changed_files: vec!["tests/test_1.py".into()],
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    assert_eq!(
+    for (i, (imports, options, action)) in [
         (
-            outcome.report.exit_code,
-            outcome.report.passed,
-            outcome.report.tests_cached
+            "",
+            "trylast=True",
+            "for item in items: item.add_marker(pytest.mark.isolated)",
         ),
-        (0, 4, 0),
-        "{outcome:?}"
-    );
+        (
+            "from helpers import restore as late",
+            "trylast=True",
+            "late(items)",
+        ),
+        (
+            "import helpers as h",
+            "wrapper=True, tryfirst=True",
+            "yield\n    h.restore(items)",
+        ),
+        (
+            "",
+            "trylast=True",
+            "from helpers import restore\n    for case in items: restore([case])",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(root.join("late.py"),format!("import pytest\n{imports}\n@pytest.hookimpl({options})\ndef pytest_collection_modifyitems(items):\n    {action}\n")).unwrap();
+        let mut run = run.clone();
+        run.cache_dir = Some(root.parent().unwrap().join(format!("cache-{i}")));
+        let outcome = execute_unified_run(&UnifiedRunOptions {
+            run,
+            cache: true,
+            tia: true,
+            changed_files: vec!["tests/test_1.py".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                outcome.report.exit_code,
+                outcome.report.passed,
+                outcome.report.tests_cached
+            ),
+            (0, 4, 0),
+            "{outcome:?}"
+        );
+    }
 }
 
 fn with_module_adapter(run: &RunConfig) {
@@ -424,8 +452,24 @@ async fn effective_markers_gate_inventory_effects_and_respect_overrides() {
     };
     let root = &run.project_root;
     fs::write(
+        root.join("readers.py"),
+        r#"class Record:
+    @classmethod
+    def from_case(cls, case, root):
+        return str(case.path.relative_to(root))
+"#,
+    )
+    .unwrap();
+    fs::write(
         root.join("conftest.py"),
         r#"import pytest
+from readers import Record as Entry
+def relative(case, root):
+    return case.path.relative_to(root)
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        assert Entry.from_case(item, config.rootpath) == str(relative(item, config.rootpath))
 @pytest.hookimpl(trylast=True)
 def pytest_collection_finish(session):
     if session.config.option.collectonly or session.testsfailed:

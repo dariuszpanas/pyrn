@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod effects;
+mod markers;
 
 use super::{
     CandidatePath, CollectorStmt, CustomCollectorHook, conftest_defines_custom_collector,
@@ -323,9 +324,15 @@ pub(crate) fn collection_requirements(
         providers(root, &path, active, search, |provider, source, declared| {
             let check_consumers = source.contains("terminalreporter");
             let check_markers = markers.is_some()
-                && ["add_marker", "own_markers", "markexpr"]
-                    .iter()
-                    .any(|name| source.contains(name));
+                && [
+                    "add_marker",
+                    "own_markers",
+                    "markexpr",
+                    "pytest_collection_modifyitems",
+                    "pytest_deselected",
+                ]
+                .iter()
+                .any(|name| source.contains(name));
             let check_finish = source.contains("pytest_sessionfinish")
                 && (source.contains("items") || source.contains("testscollected"));
             if !source.contains("pytest_collection_finish")
@@ -348,7 +355,8 @@ pub(crate) fn collection_requirements(
                 result.scope = result.scope.max(PerWorker);
             }
             if check_markers && let Some(filter) = markers {
-                may_restore_markers |= effects::may_restore_markers(body, filter);
+                may_restore_markers |= effects::may_restore_markers(body, filter)
+                    || markers::may_delegate(root, provider, search, body, filter);
             }
             // Marker creation can be delegated to a helper in this provider.
             // A consumer which only reads a mark should not force one worker.
