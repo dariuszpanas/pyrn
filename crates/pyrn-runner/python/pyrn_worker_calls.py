@@ -1,5 +1,9 @@
 """Call observations shared by the embedded worker and standalone trace plugin."""
 
+import bisect
+import heapq
+import itertools
+import json
 import os
 import sys
 import weakref
@@ -57,7 +61,22 @@ _NATIVE_CALLABLES = frozenset(
 _LIMIT = 4096
 _LRU_TYPE = type(lru_cache(len))
 _HIDDEN_CALLBACK = object()
-_KEY_CONSUMERS = frozenset(("sorted", "sort", "min", "max"))
+# These also accept key= without necessarily exposing the callback to
+# sys.monitoring. Keep the real targets alive so aliases and partials match
+# by identity, even after the caller rebinds a module attribute.
+_STDLIB_KEY_TARGETS = (
+    itertools.groupby, bisect.bisect_left, bisect.bisect_right,
+    bisect.insort_left, bisect.insort_right, heapq.nlargest, heapq.nsmallest, heapq.merge,
+)
+_STDLIB_KEY_IDS = frozenset(map(id, _STDLIB_KEY_TARGETS))
+_KEY_CONSUMERS = frozenset(("sorted", "sort", "min", "max", "bisect", "insort")) | frozenset(
+    fn.__name__ for fn in _STDLIB_KEY_TARGETS
+)
+_JSON_WRITERS = tuple(fn.__code__ for fn in (json.dump, json.dumps) if type(fn) is FunctionType)
+_JSON_DEFAULTS = {
+    id(code): code.co_varnames.index("default") for code in _JSON_WRITERS
+    if "default" in code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+}
 _SUSPENDS = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR
 _CPYTHON = sys.implementation.name == "cpython"
 
@@ -200,6 +219,11 @@ def _factory_site(frame):
     return (id(frame.f_code), frame.f_lasti if _CPYTHON else None)
 
 
+def _stdlib_frame(frame):
+    name = frame.f_globals.get("__name__")
+    return type(name) is str and name.partition(".")[0] in sys.stdlib_module_names
+
+
 def _opaque_dispatch(frame):
     # An unpacked key or a builtin constructor can invoke a cached Python
     # callback without an observable Python call. Only inspect deferred
@@ -303,6 +327,17 @@ class _DependencyCalls:
     def observe_start(self, code, frame, dependency) -> bool:
         """True if this entry must stay observable on subsequent calls."""
         self.last_return = None
+        if id(code) in _JSON_DEFAULTS:
+            # The accelerated encoder invokes default without a CALL. Read
+            # only at function entry and avoid attributing every cached
+            # wrapper in the worker to ordinary JSON serialization.
+            if self.tracer.active is not None or self.tracer.collect_cap is not None:
+                callback = _entry_arguments(code, frame)[_JSON_DEFAULTS[id(code)]]
+                if _probe(callback):
+                    self._metadata()
+                if self.retained and callback is not None:
+                    self._replay(callback)
+            return True
         if id(code) in self.forwarders:
             if _callback_argument(code, frame):
                 self._metadata()
@@ -418,10 +453,18 @@ class _DependencyCalls:
                     break
                 key = id(frame.f_code)
                 if key not in self.armed and key not in self.deferred:
+                    # A stdlib dispatcher (e.g. heapq) can stand between
+                    # the callback body and its monitored native call site.
+                    if _stdlib_frame(frame):
+                        frame = frame.f_back
+                        continue
                     break
                 parent = frame.f_back
+                # A callback used by e.g. json.dumps(default=...) may prime
+                # a dict or closure even with no monitored direct caller.
                 if (frame.f_code.co_flags & _SUSPENDS or parent is not None and (
-                        id(parent.f_code) in self.armed or id(parent.f_code) in self.deferred)):
+                        id(parent.f_code) in self.armed or id(parent.f_code) in self.deferred
+                        or _stdlib_frame(parent))):
                     bodies.append(frame.f_code)
                 if helper is not None or (frame is not reader and (
                     (key in self.deferred and _opaque_dispatch(frame))
@@ -677,13 +720,13 @@ class _DependencyCalls:
         ordinary = kind is FunctionType
         metadata = False
         factory = False
-        hidden = False
+        hidden = id(function) in _STDLIB_KEY_IDS
         if kind is BuiltinFunctionType:
             module = function.__module__
             ordinary = type(module) is str and module.partition(".")[0] in sys.stdlib_module_names
             # min(items, **options) has neither an explicit keyword tuple
             # nor necessarily a **kwargs parameter in its caller.
-            hidden = (function is sorted or function is min or function is max
+            hidden = (hidden or function is sorted or function is min or function is max
                       or function.__name__ == "sort")
             if function in _NATIVE_CALLABLES or (
                 function is not __build_class__ and function is not len
@@ -691,9 +734,7 @@ class _DependencyCalls:
                     # An unpacked keyword mapping can forward a hidden key
                     # callback. Check the actual consumer without inspecting
                     # locals in a running frame or retaining its contents.
-                    (code.co_flags & CO_VARKEYWORDS
-                     and (function is min or function is max or function is sorted
-                          or function.__name__ == "sort"))
+                    (code.co_flags & CO_VARKEYWORDS and hidden)
                     or _native_probe_reference(_getframe(1))
                 )
             ):
@@ -710,7 +751,8 @@ class _DependencyCalls:
         elif kind is partial:
             metadata = _probe(function)
             target = function.func
-            hidden = (target is sorted or target is min or target is max or target is list.sort
+            hidden = (id(target) in _STDLIB_KEY_IDS
+                      or target is sorted or target is min or target is max or target is list.sort
                       or type(target) is methodcaller
                       or type(target) is BuiltinFunctionType and target.__name__ == "sort")
         elif kind is methodcaller:
@@ -766,8 +808,19 @@ class _DependencyCalls:
 
     def _replay(self, target):
         target = _call_target(target)
-        if type(target) is _LRU_TYPE:
-            self._apply_inputs(self.hidden_inputs)
         entry = self.retained.get(id(target))
-        if entry is not None and entry[0]() is target:
+        if type(target) is _LRU_TYPE:
+            # An iterator such as groupby can call its key for the first
+            # time *after* its constructor returns. A later native hit
+            # skips that body entirely. The public __wrapped__ attribute
+            # can only add observations, never replace wrapper evidence.
+            inputs = self.hidden_inputs
+            body = _call_target(getattr(target, "__wrapped__", None))
+            saved = self.retained.get(id(body))
+            if saved is not None and saved[0]() is body:
+                inputs = inputs | saved[1]
+            if entry is not None and entry[0]() is target:
+                inputs = inputs | entry[1]
+            self._apply_inputs(inputs)
+        elif entry is not None and entry[0]() is target:
             self._apply_inputs(entry[1])

@@ -904,6 +904,116 @@ def test_lookup():
 }
 
 #[tokio::test]
+async fn stdlib_callbacks_retain_inputs_on_native_and_python_cache_hits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        &root,
+        "settings.py",
+        r#"import os
+from functools import lru_cache
+
+@lru_cache
+def rank(name):
+    return os.getenv(name)
+
+token = object()
+@lru_cache
+def serialize(obj):
+    return os.getenv("DEMO_DEFAULT")
+
+values = {}
+def encode(obj):
+    key = "DEMO_JSON"
+    if key not in values:
+        values[key] = os.getenv(key)
+    return values[key]
+"#,
+    );
+    write(
+        &root,
+        "test_a.py",
+        r#"import heapq, itertools, json
+from settings import encode, rank, serialize, token
+
+def test_prime():
+    # Prime a plain dictionary and a native wrapper through stdlib frames.
+    assert json.dumps([object()], default=encode)
+    assert serialize(token)
+    assert heapq.nsmallest(1, ["DEMO_REVERSE"], key=rank)
+    groups = itertools.groupby(["DEMO_DELAY"], key=rank)
+    assert next(groups)
+    for key in ("DEMO_GROUP", "DEMO_BISECT", "DEMO_HEAP", "DEMO_REFERENCE"):
+        assert rank(key)
+"#,
+    );
+    write(
+        &root,
+        "test_b.py",
+        r#"import bisect, heapq, itertools, json
+from settings import encode, rank, serialize, token
+
+def test_bisect():
+    assert bisect.bisect_left(["DEMO_BISECT"], "m", key=rank) == 1
+def test_default():
+    assert json.dumps(token, default=serialize) == '"a"'
+def test_delay():
+    assert rank("DEMO_DELAY") == "a"
+def test_group():
+    assert [key for key, _ in itertools.groupby(["DEMO_GROUP"], key=rank)] == ["a"]
+def test_heap():
+    assert heapq.nlargest(1, ["DEMO_HEAP", "DEMO_REFERENCE"], key=rank) == ["DEMO_REFERENCE"]
+def test_json():
+    assert encode(None) == "a"
+def test_reverse():
+    assert rank("DEMO_REVERSE") == "a"
+"#,
+    );
+    write(
+        &root,
+        "test_c.py",
+        "import json\ndef test_stable(): assert json.dumps([1]) == '[1]'\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    let cases = [
+        ("DEMO_BISECT", "test_b.py::test_bisect"),
+        ("DEMO_DEFAULT", "test_b.py::test_default"),
+        ("DEMO_DELAY", "test_b.py::test_delay"),
+        ("DEMO_GROUP", "test_b.py::test_group"),
+        ("DEMO_HEAP", "test_b.py::test_heap"),
+        ("DEMO_JSON", "test_b.py::test_json"),
+        ("DEMO_REVERSE", "test_b.py::test_reverse"),
+    ];
+    opts.run
+        .env_overrides
+        .insert("DEMO_REFERENCE".into(), "m".into());
+    for (key, _) in cases {
+        opts.run.env_overrides.insert(key.into(), "a".into());
+    }
+    opts.trace_out = Some(tmp.path().join("baseline.json"));
+    seed_and_check_reuse(&opts, 9, 9).await;
+    let index = DynamicTraceIndex::load_json(&opts.trace_out.take().unwrap()).unwrap();
+    let traces = &index.by_base_nodeid;
+    for (key, test) in cases {
+        assert!(traces[test].env_vars_read.contains(key), "{test}");
+        assert!(!traces["test_c.py::test_stable"].env_vars_read.contains(key));
+        opts.run.env_overrides.insert(key.into(), "z".into());
+    }
+    let mut targeted = opts.clone();
+    targeted.cache = true;
+    targeted.run.targets.push("test_b.py".into());
+    let changed = execute_unified_run(&targeted).await.unwrap();
+    assert_eq!(
+        changed.report.failed,
+        cases.len(),
+        "{:?}",
+        changed.report.results
+    );
+    compare_failures(&opts, &cases.map(|(_, test)| test), 9, 8).await;
+}
+
+#[tokio::test]
 async fn cached_descriptors_keep_inputs_when_later_reads_have_no_call_event() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
@@ -1465,6 +1575,86 @@ finally:
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+}
+
+#[tokio::test]
+async fn a_thread_rebinding_a_scalar_loop_to_a_cached_helper_cannot_hide_its_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        tmp.path(),
+        "packages/rankings.py",
+        r#"import os, sys, threading
+from functools import lru_cache
+
+@lru_cache
+def cached(n):
+    return os.getenv("DEMO_RANK")
+
+def rank(n):
+    return "a"
+
+def loop():
+    for n in range(2):
+        value = rank(n)
+    return value
+
+def synchronized_loop():
+    global rank
+    original = rank
+    ready = threading.Event()
+    done = threading.Event()
+    def replace():
+        global rank
+        if ready.wait(5):
+            rank = cached
+            done.set()
+
+    # Stop after the original helper returns, before the second lookup.
+    def first_return(*args):
+        ready.set()
+        assert done.wait(5)
+
+    mon = sys.monitoring
+    slot = next(i for i in range(6) if mon.get_tool(i) is None)
+    mon.use_tool_id(slot, "test-loop")
+    mon.register_callback(slot, mon.events.PY_RETURN, first_return)
+    mon.set_local_events(slot, original.__code__, mon.events.PY_RETURN)
+    thread = threading.Thread(target=replace)
+    thread.start()
+    try:
+        return loop()
+    finally:
+        thread.join()
+        rank = original
+        mon.set_local_events(slot, original.__code__, 0)
+        mon.register_callback(slot, mon.events.PY_RETURN, None)
+        mon.free_tool_id(slot)
+"#,
+    );
+    write(
+        &root,
+        "test_a.py",
+        "import rankings\ndef test_prime(): assert rankings.cached(1)\n",
+    );
+    write(
+        &root,
+        "test_b.py",
+        "import rankings\ndef test_loop(): assert rankings.synchronized_loop() == 'a'\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    opts.run.env_overrides.insert("DEMO_RANK".into(), "a".into());
+    seed_and_check_reuse(&opts, 2, 2).await;
+    opts.run.env_overrides.insert("DEMO_RANK".into(), "z".into());
+    opts.cache = true;
+    opts.run.targets.push("test_b.py".into());
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!((changed.failed, changed.tests_cached), (1, 0), "{changed:?}");
 }
 
 #[test]
