@@ -448,6 +448,73 @@ def test_path(pytestconfig):
 }
 
 #[tokio::test]
+async fn bracket_directories_and_dot_testpaths_collect_only_each_scheduled_file() {
+    let Some((_tmp, run)) = project() else { return };
+    let root = &run.project_root;
+    fs::create_dir(root.join("tests/[sub]")).unwrap();
+    fs::write(root.join("pytest.ini"), "[pytest]\ntestpaths = tests .\n").unwrap();
+    fs::write(
+        root.join("tests/[sub]/test_one.py"),
+        "def test_inside(): assert False\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/test_two.py"), "def test_outside(): pass\n").unwrap();
+    for filter in [false, true] {
+        let mut opts = UnifiedRunOptions {
+            run: run.clone(),
+            ..Default::default()
+        };
+        if filter {
+            opts.run.extra_pytest_args = vec!["-k".into(), "outside".into()];
+        }
+        let r = execute_unified_run(&opts).await.unwrap().report;
+        assert_eq!(
+            (r.passed, r.failed, r.exit_code),
+            if filter { (1, 0, 0) } else { (1, 1, 1) },
+            "{:?}",
+            r.results
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugin_options_preserve_following_pytest_targets() {
+    let Some((_tmp, run)) = project() else { return };
+    let root = &run.project_root;
+    fs::write(root.join("conftest.py"), "def pytest_addoption(parser):\n    parser.addoption('--runslow', action='store_true')\n    parser.addoption('--reuse-db', action='store_true')\n    parser.addoption('--env', action='store', default='prod')\n").unwrap();
+    fs::write(root.join("tests/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("tests/test_one.py"),
+        "def test_selected(pytestconfig): assert pytestconfig.getoption('--env') == 'prod'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_two.py"),
+        "def test_unselected(): assert False\n",
+    )
+    .unwrap();
+    for args in [
+        "--runslow tests/test_one.py",
+        "--reuse-db tests/test_one.py",
+        "--pyargs --env prod tests.test_one",
+    ] {
+        fs::write(
+            root.join("pytest.ini"),
+            format!("[pytest]\naddopts = {args}\n"),
+        )
+        .unwrap();
+        let r = execute_unified_run(&UnifiedRunOptions {
+            run: run.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .report;
+        assert_eq!((r.exit_code, r.passed), (0, 1), "{args} {:?}", r.results);
+    }
+}
+
+#[tokio::test]
 async fn xdist_identities_are_session_scoped_only_for_an_enabled_distribution() {
     let Some((tmp, mut run)) = project() else {
         return;
@@ -477,6 +544,11 @@ async fn xdist_identities_are_session_scoped_only_for_an_enabled_distribution() 
     fs::write(
         root.join(".pyrn.toml"),
         "[runner]\nxdist_worker_id = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\nfilterwarnings = error\n",
     )
     .unwrap();
     for letter in ["a", "b"] {

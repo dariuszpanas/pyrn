@@ -2898,7 +2898,7 @@ pub(crate) fn sanitize_pytest_addopts_tokens(
     tokens: &[String],
     strip_config_file: bool,
 ) -> Vec<String> {
-    partition_addopts(tokens, strip_config_file).worker
+    partition_addopts(tokens, strip_config_file, |_| None).worker
 }
 
 struct AddoptsPartition<'a> {
@@ -2910,7 +2910,11 @@ struct AddoptsPartition<'a> {
 /// Use the same option arities as worker sanitization. In particular the
 /// argument to `--cov src`, a marker expression or a report filename must
 /// never narrow collection, even if it names an existing directory.
-fn partition_addopts(tokens: &[String], strip_config_file: bool) -> AddoptsPartition<'_> {
+fn partition_addopts(
+    tokens: &[String],
+    strip_config_file: bool,
+    local_arity: impl Fn(&str) -> Option<bool>,
+) -> AddoptsPartition<'_> {
     const CONFLICTING_BOOL: &[&str] = &[
         "-f",
         "--looponfail",
@@ -3077,6 +3081,11 @@ fn partition_addopts(tokens: &[String], strip_config_file: bool) -> AddoptsParti
         "--setup-show",
         "--setupplan",
         "--setup-plan",
+        "--reuse-db",
+        "--create-db",
+        "--nomigrations",
+        "--no-migrations",
+        "--migrations",
     ];
 
     let mut kept = Vec::with_capacity(tokens.len());
@@ -3178,6 +3187,15 @@ fn partition_addopts(tokens: &[String], strip_config_file: bool) -> AddoptsParti
             && !short_tail
                 .is_some_and(|s| s.is_empty() || s.starts_with(['c', 'k', 'm', 'o', 'p', 'r', 'W']))
         {
+            if let Some(takes_value) = local_arity(tok) {
+                kept.push(tok.to_owned());
+                i += 1;
+                if takes_value {
+                    kept.push(tokens[i].clone());
+                    i += 1;
+                }
+                continue;
+            }
             // A plugin may accept more than one argument. Keep the complete
             // group as passthrough data until another option starts.
             kept.push(tok.to_owned());
@@ -3243,6 +3261,53 @@ pub(crate) fn expand_run_pyargs(
     }
 }
 
+// Only inspect a local option declaration for otherwise ambiguous arguments.
+// Do not execute conftest during discovery or guess the arity of custom actions.
+fn local_plugin_options(project_root: &Path) -> BTreeMap<String, bool> {
+    let mut options = BTreeMap::new();
+    let Ok(source) = fs::read_to_string(project_root.join("conftest.py")) else {
+        return options;
+    };
+    let Ok(module) = ruff_python_parser::parse_module(&source) else {
+        return options;
+    };
+    for stmt in &module.syntax().body {
+        let Stmt::FunctionDef(hook) = stmt else {
+            continue;
+        };
+        if hook.name.as_str() != "pytest_addoption" {
+            continue;
+        }
+        for stmt in &hook.body {
+            let Stmt::Expr(expr) = stmt else { continue };
+            let Expr::Call(call) = expr.value.as_ref() else {
+                continue;
+            };
+            if !matches!(call.func.as_ref(), Expr::Attribute(attr) if attr.attr.as_str() == "addoption")
+                || call.arguments.find_keyword("nargs").is_some()
+                || call.arguments.keywords.iter().any(|kw| kw.arg.is_none())
+            {
+                continue;
+            }
+            let takes_value = match call.arguments.find_keyword("action").map(|kw| &kw.value) {
+                None => true,
+                Some(Expr::StringLiteral(s)) => match s.value.to_str() {
+                    "store_true" | "store_false" | "store_const" | "count" => false,
+                    "store" | "append" => true,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            for arg in &call.arguments.args {
+                if let Expr::StringLiteral(s) = arg {
+                    options.insert(s.value.to_str().to_owned(), takes_value);
+                }
+            }
+        }
+    }
+    options
+}
+
 pub(crate) fn configured_run_targets(
     project_root: &Path,
     sources: &[&[String]],
@@ -3251,11 +3316,12 @@ pub(crate) fn configured_run_targets(
 ) -> Result<Vec<String>> {
     let mut targets = Vec::new();
     let cwd = project_root.join(invocation_dir.unwrap_or_default());
+    let local_options = std::cell::LazyCell::new(|| local_plugin_options(project_root));
     let pyargs = sources
         .iter()
         .any(|args| pyrn_core::config::args_enable_pyargs(args));
     for args in sources {
-        let parsed = partition_addopts(args, false);
+        let parsed = partition_addopts(args, false, |flag| local_options.get(flag).copied());
         for (flag, value) in parsed.ambiguous {
             // Unknown plugins often accept ordinary words (--case sample).
             // Never let such an argument silently select a passing subset.

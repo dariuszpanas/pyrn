@@ -619,28 +619,26 @@ def main() -> int:
             finally:
                 cov_ctrl.start()
 
-    class _NoCoverPlugin(_NoCoverHook):
-        @pytest.fixture
-        def no_cover(self) -> None:
-            """Request the same call-phase exclusion as pytest.mark.no_cover."""
+    @pytest.fixture
+    def no_cover() -> None:
+        """Request the same call-phase exclusion as pytest.mark.no_cover."""
 
     testrun_uid: str | None = None
     uid_requested = False
     cache_used = False
 
-    class _XdistIdentity:
-        @pytest.fixture(scope="session")
-        def worker_id(self) -> str:
-            return os.environ.get("PYTEST_XDIST_WORKER", "master")
+    @pytest.fixture(scope="session", name="worker_id")
+    def worker_id_fixture() -> str:
+        return os.environ.get("PYTEST_XDIST_WORKER", "master")
 
-        @pytest.fixture(scope="session")
-        def testrun_uid(self) -> str:
-            nonlocal uid_requested
-            uid_requested = True
-            if not testrun_uid:  # Standalone worker using the legacy protocol.
-                import uuid
-                return uuid.uuid4().hex
-            return testrun_uid
+    @pytest.fixture(scope="session", name="testrun_uid")
+    def run_uid_fixture() -> str:
+        nonlocal uid_requested
+        uid_requested = True
+        if not testrun_uid:  # Standalone worker using the legacy protocol.
+            import uuid
+            return uuid.uuid4().hex
+        return testrun_uid
 
     def _configure_cache(config: Any) -> None:
         # Keep pytest's own Cache and cache fixture, but not LFPlugin/NFPlugin.
@@ -781,13 +779,19 @@ def main() -> int:
                 py_config, extra_pytest_args, orig_env_addopts, configured_plugins
             )
             if restore_xdist:
-                py_config.pluginmanager.register(_XdistIdentity(), "pyrn-xdist-identity")
+                identities = types.ModuleType("_pyrn_xdist_identity")
+                identities.worker_id = worker_id_fixture
+                identities.testrun_uid = run_uid_fixture
+                py_config.pluginmanager.register(identities, "pyrn-xdist-identity")
                 if tracer is not None:
                     tracer.tainted_fixtures |= {"worker_id", "testrun_uid"}
             if tracer is not None and getattr(py_config, "cache", None) is not None:
                 tracer.tainted_fixtures |= {"cache"}
             if restore_no_cover:
-                worker_plugin.no_cover_plugin = _NoCoverPlugin()
+                cover_plugin = types.ModuleType("_pyrn_no_cover")
+                cover_plugin.no_cover = no_cover
+                cover_plugin.pytest_runtest_call = _NoCoverHook().pytest_runtest_call
+                worker_plugin.no_cover_plugin = cover_plugin
             elif any(
                 getattr(py_config.pluginmanager.getplugin(name), "__name__", None) == "pytest_cov.plugin"
                 for name in ("pytest_cov", "pytest_cov.plugin", "cov")
@@ -1334,6 +1338,11 @@ def main() -> int:
                             collect_args = current_paths
                             if invocation_dir != project_root:
                                 collect_args = [str(project_root / p) for p in current_paths]
+                            if any("[" in p for p in collect_args):
+                                # pytest reserves '[' for parametrized selectors.
+                                # Start at a literal ancestor. The ignore hook
+                                # above still restricts traversal to this unit.
+                                collect_args = [os.path.relpath(project_root, invocation_dir)]
                             collected = list(
                                 session.perform_collect(args=collect_args, genitems=True)
                             )

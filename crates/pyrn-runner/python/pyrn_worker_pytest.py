@@ -587,6 +587,10 @@ def _filter_ignored_collect_paths(
             if not pat:
                 continue
             pp = Path(pat)
+            if pp == Path("."):
+                _record_init(root_abs)
+                matched_any = True
+                continue
             if pp.is_absolute():
                 if pp.exists():
                     _record_init(pp)
