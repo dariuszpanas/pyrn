@@ -223,6 +223,13 @@ replays completed tests to regroup them.
 
 ## LPT scheduling, heavy-file sharding, adaptive batching, and sticky work-stealing
 
+For a cold run with up to two short, similarly sized files per worker, one
+worker can finish several files before the others finish starting. After
+its second file, PyRN may briefly let a peer claim its next file. A worker
+can still take queued work when a peer is slow or fails. This preference
+only applies to independent whole files in one lane with compatible
+conftests. Package groups, partial files and priority work bypass it.
+
 When a test module registers a fixture during collection, discovery follows imports
 such as `from pytest import register_fixture as attach` and simple assignments such
 as `attach = pytest.register_fixture`. A module scope, a computed scope, or unpacked

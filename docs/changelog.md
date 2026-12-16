@@ -23,6 +23,14 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- Let queued daemon requests start fresh workers when a previous run
+  retired the entire pool. Report their session teardown failures (#524).
+- Reduce tracing callbacks in dependency loops over scalar values. Recheck
+  arguments and global bindings when a helper runs again (#525).
+- Reuse parsed plugin sources and filesystem checks during discovery.
+  Avoid a second bytecode sweep when starting the rest of a cold pool (#526).
+- Give new workers a chance to take a second short file while keeping
+  work available to faster workers when a peer falls behind (#527).
 - Require Python 3.12+ and pytest 8.4+ in the test environment. Run
   `pyrn doctor` to check your interpreter. Older installations get an
   upgrade message before test collection. The worker uses Python's

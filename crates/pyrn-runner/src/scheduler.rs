@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// Persisted historical duration data (stored in external cache dir, NEVER in target repo).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -588,6 +591,7 @@ pub struct AffinityWorkQueue {
     file_conftest_scopes: HashMap<String, FileConftestScope>,
     has_non_isolated_conftests: bool,
     active_worker_slots: BTreeMap<usize, (ResourceLane, BTreeSet<PathBuf>, bool)>,
+    second_turns: Option<SecondTurns>,
     schedule_diagnostics: ScheduleDiagnostics,
     // Files already admitted by the fixture/lifecycle gates. Explicit subsets
     // and cold shards have no worker-side timing hints.
@@ -597,6 +601,16 @@ pub struct AffinityWorkQueue {
     module_fixture_files: HashSet<String>,
     serial_files: HashSet<String>,
     allow_module_fixture_sharding: bool,
+}
+
+/// A primed worker can finish several cheap units while its peers are
+/// starting. Keep their next opportunity in the shared queue, so a slow
+/// worker cannot strand work in a private batch.
+#[derive(Debug)]
+struct SecondTurns {
+    boot_until: Option<Instant>,
+    first_unit_until: HashMap<usize, Instant>,
+    boot_notify: Arc<Notify>,
 }
 
 impl AffinityWorkQueue {
@@ -1193,6 +1207,7 @@ impl AffinityWorkQueue {
             file_conftest_scopes,
             has_non_isolated_conftests,
             active_worker_slots: BTreeMap::new(),
+            second_turns: None,
             schedule_diagnostics,
             sharded_files,
             package_fixture_files,
@@ -1508,6 +1523,9 @@ impl AffinityWorkQueue {
         loaded_subdir_conftests: BTreeSet<PathBuf>,
         tainted_dynamic_plugin: bool,
     ) {
+        if tainted_dynamic_plugin {
+            self.cancel_second_turns();
+        }
         self.active_worker_slots.insert(
             slot_index,
             (lane, loaded_subdir_conftests, tainted_dynamic_plugin),
@@ -1516,6 +1534,7 @@ impl AffinityWorkQueue {
 
     pub fn unregister_worker_slot(&mut self, slot_index: usize) {
         self.active_worker_slots.remove(&slot_index);
+        self.cancel_second_turns();
     }
 
     #[must_use]
@@ -1953,6 +1972,7 @@ impl AffinityWorkQueue {
 
     /// Push a recovery/rerun unit to the front of its affinity queue so stragglers resolve fast.
     pub fn push_front(&mut self, unit: WorkUnit) {
+        self.cancel_second_turns();
         match unit.lane {
             ResourceLane::Hermetic => self.hermetic.push_front(unit),
             ResourceLane::SqliteDjango => self.sqlite_django.push_front(unit),
@@ -1968,6 +1988,97 @@ impl AffinityWorkQueue {
     #[must_use]
     pub fn has_serial_external(&self) -> bool {
         !self.serial_external.is_empty()
+    }
+
+    /// Only the short, uniform tail needs this preference. Do not delay
+    /// priorities, mixed affinity, expensive units or partial-file decisions.
+    pub(crate) fn prepare_second_turns(&mut self, workers: usize, boot_notify: Arc<Notify>) {
+        if workers < 2
+            || self.remaining() <= workers
+            || self.remaining() > workers.saturating_mul(2)
+            || self.has_serial_external()
+            || !self.package_fixture_files.is_empty()
+            || !self.worker_group_files.is_empty()
+            || self.reflection_placement.is_some()
+        {
+            return;
+        }
+        let units = if self.hermetic.is_empty() {
+            &self.sqlite_django
+        } else if self.sqlite_django.is_empty() {
+            &self.hermetic
+        } else {
+            return;
+        };
+        let scope = |u| unit_non_isolated_conftests(u, &self.file_conftest_scopes);
+        let first = &units[0];
+        if units.iter().all(|u| {
+            u.paths.len() == 1
+                && u.shard_total == 1
+                && u.explicit_nodeids.is_none()
+                && u.exclude_nodeids.is_none()
+                && u.speculative_custom_paths.is_empty()
+                && !u.priority
+                && u.estimated_ms <= 50.0
+                && u.estimated_ms * 1.5 >= first.estimated_ms
+                && scope(u) == scope(first)
+        }) {
+            self.second_turns = Some(SecondTurns {
+                boot_notify,
+                boot_until: None,
+                first_unit_until: HashMap::new(),
+            });
+        }
+    }
+
+    /// Recovery or a lost compatible slot invalidates the original worker
+    /// split. Wake workers already waiting on the old dispatch deadlines.
+    pub(crate) fn cancel_second_turns(&mut self) {
+        if let Some(turns) = self.second_turns.take() {
+            turns.boot_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn record_cold_dispatch(
+        &mut self,
+        slot: usize,
+        first: bool,
+        boot_ms: f64,
+        now: Instant,
+    ) {
+        let Some(turns) = &mut self.second_turns else {
+            return;
+        };
+        if first {
+            // A primed worker boots alone. Allow for contention when its
+            // peers start together, without extending the window on each
+            // Hello. DB creation and template loading happen later.
+            turns.boot_until.get_or_insert_with(|| {
+                now + Duration::from_millis(((2.0 * boot_ms) as u64).min(4000))
+            });
+            turns
+                .first_unit_until
+                .insert(slot, now + Duration::from_millis(350));
+        } else {
+            turns.first_unit_until.remove(&slot);
+        }
+    }
+
+    /// A worker has already run two units. Only yield if all remaining
+    /// units fit in the first two turns of peers still starting. Recheck
+    /// at the earliest expiry or when another slot takes its next unit.
+    pub(crate) fn second_turn_deadline(&self, booting: usize, now: Instant) -> Option<Instant> {
+        let turns = self.second_turns.as_ref()?;
+        let boot = turns.boot_until.filter(|&t| booting > 0 && t > now);
+        let mut reserved = if boot.is_some() { 2 * booting } else { booting };
+        let mut deadline = boot;
+        for &expiry in turns.first_unit_until.values() {
+            if expiry > now {
+                reserved += 1;
+                deadline = Some(expiry.min(deadline.unwrap_or(expiry)));
+            }
+        }
+        (self.remaining() <= reserved).then_some(deadline).flatten()
     }
 }
 
@@ -3018,6 +3129,151 @@ mod tests {
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         }
+    }
+
+    #[test]
+    fn cold_second_turns_leave_surplus_work_stealable_and_expire_for_slow_peers() {
+        let files: Vec<_> = (0..16)
+            .map(|n| progress_file(&format!("tests/test_{n}.py"), ResourceLane::Hermetic, 1))
+            .collect();
+        let build = || {
+            let (mut q, _, _) =
+                AffinityWorkQueue::build(&files, &TimingHistory::default(), 8, false, None, None);
+            q.prepare_second_turns(8, Arc::default());
+            q
+        };
+        let mut q = build();
+        let start = Instant::now();
+        let mut counts = [0; 8];
+        let dispatch = |q: &mut AffinityWorkQueue, counts: &mut [usize; 8], slot, now| {
+            let first = counts[slot] == 0;
+            let unit = q
+                .pop_for_sticky(ResourceLane::Hermetic, &HashSet::new())
+                .unwrap();
+            q.record_cold_dispatch(slot, first, 900.0, now);
+            counts[slot] += 1;
+            assert_eq!(unit.paths.len(), 1);
+        };
+        // No start barrier. A primed worker gets two files before any peers boot.
+        dispatch(&mut q, &mut counts, 0, start);
+        dispatch(&mut q, &mut counts, 0, start);
+        let expiry = q.second_turn_deadline(7, start).unwrap();
+        assert!(q.second_turn_deadline(7, expiry).is_none());
+        // Healthy peers can take their first and second units independently.
+        for slot in 1..8 {
+            dispatch(&mut q, &mut counts, slot, start);
+            assert!(q.second_turn_deadline(7 - slot, start).is_some());
+        }
+        for slot in 1..8 {
+            dispatch(&mut q, &mut counts, slot, start);
+        }
+        assert_eq!(counts, [2; 8]);
+        assert_eq!(q.remaining(), 0);
+
+        // A slow first use cannot hold a second file indefinitely. Exercise
+        // the exact deadline with a synthetic clock rather than a sleep.
+        let mut q = build();
+        let mut counts = [0; 8];
+        for slot in 0..8 {
+            dispatch(&mut q, &mut counts, slot, start);
+            if slot != 7 {
+                dispatch(&mut q, &mut counts, slot, start);
+            }
+        }
+        let deadline = q.second_turn_deadline(0, start).unwrap();
+        assert!(q.second_turn_deadline(0, deadline).is_none());
+        dispatch(&mut q, &mut counts, 0, deadline);
+        assert_eq!(counts, [3, 2, 2, 2, 2, 2, 2, 1]);
+        assert_eq!(q.remaining(), 0);
+    }
+
+    #[test]
+    fn cold_second_turns_wake_waiters_on_recovery_or_incompatible_workers() {
+        let files: Vec<_> = (0..6)
+            .map(|n| progress_file(&format!("tests/test_{n}.py"), ResourceLane::Hermetic, 1))
+            .collect();
+        for (retry, tainted) in [(true, false), (false, false), (false, true)] {
+            let (mut queue, _, _) =
+                AffinityWorkQueue::build(&files, &TimingHistory::default(), 3, false, None, None);
+            let notify = Arc::new(Notify::new());
+            queue.prepare_second_turns(3, Arc::clone(&notify));
+            let now = Instant::now();
+            for slot in 0..3 {
+                queue.register_worker_slot(slot, ResourceLane::Hermetic, BTreeSet::new(), false);
+            }
+            let mut dispatch = |slot, first| {
+                let unit = queue
+                    .pop_for_sticky(ResourceLane::Hermetic, &HashSet::new())
+                    .unwrap();
+                queue.record_cold_dispatch(slot, first, 2000.0, now);
+                unit
+            };
+            dispatch(0, true);
+            dispatch(1, true);
+            dispatch(0, false);
+            let failed = dispatch(1, false);
+            // Two files reserved for the booting peer, or one for a peer
+            // already running its first unit when it becomes unavailable.
+            if !retry {
+                dispatch(2, true);
+            }
+            let booting = usize::from(retry);
+            assert!(queue.second_turn_deadline(booting, now).is_some());
+            let waiter = notify.notified();
+            tokio::pin!(waiter);
+            assert!(!waiter.as_mut().enable());
+            if retry {
+                queue.push_front(failed);
+            } else if tainted {
+                queue.register_worker_slot(2, ResourceLane::Hermetic, BTreeSet::new(), true);
+            } else {
+                queue.unregister_worker_slot(2);
+            }
+            assert!(waiter.as_mut().enable());
+            assert!(queue.second_turn_deadline(booting, now).is_none());
+            assert!(queue.remaining() > booting);
+        }
+    }
+
+    #[test]
+    fn cold_second_turns_skip_skew_partial_hits_and_package_groups() {
+        let mut files: Vec<_> = (0..8)
+            .map(|n| DiscoveredFile {
+                line_count: 10,
+                ..progress_file(&format!("tests/test_{n}.py"), ResourceLane::SqliteDjango, 2)
+            })
+            .collect();
+        let prepare = |files: &[DiscoveredFile],
+                       history: &TimingHistory,
+                       exclusions: Option<&BTreeMap<String, Vec<String>>>| {
+            let (mut q, _, _) =
+                AffinityWorkQueue::build(files, history, 4, false, None, exclusions);
+            q.prepare_second_turns(4, Arc::default());
+            q
+        };
+        let history = TimingHistory::default();
+        assert!(prepare(&files, &history, None).second_turns.is_some());
+        let mut skew = history.clone();
+        skew.file_ms.insert(files[0].rel_path.clone(), 900.0);
+        assert!(prepare(&files, &skew, None).second_turns.is_none());
+        let exclusions = BTreeMap::from([(
+            files[1].rel_path.clone(),
+            vec!["tests/test_1.py::test_cached".into()],
+        )]);
+        let partial = prepare(&files, &history, Some(&exclusions));
+        assert!(partial.second_turns.is_none());
+        assert!(
+            partial
+                .sqlite_django
+                .iter()
+                .any(|u| u.exclude_nodeids.is_some())
+        );
+        for f in &mut files[..2] {
+            f.package_fixture_roots.push("tests".into());
+        }
+        let grouped = prepare(&files, &history, None);
+        assert!(grouped.second_turns.is_none());
+        assert!(grouped.sqlite_django.iter().any(|u| u.paths.len() == 2));
     }
 
     #[test]

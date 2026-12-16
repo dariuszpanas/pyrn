@@ -3647,6 +3647,13 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         t_start,
         run_cov_shard_dir,
     );
+    if !cfg.collect_only && cfg.maxfail.is_none() {
+        state
+            .shared_queue
+            .lock()
+            .await
+            .prepare_second_turns(lanes.len(), Arc::clone(&state.boot_notify));
+    }
     state.item_checks = item_checks
         .and_then(|checks| PendingItemChecks::prepare(cfg, checks))
         .map(|checks| Arc::new(Mutex::new(checks)));
@@ -4319,65 +4326,72 @@ async fn run_worker_loop(
         if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
             break;
         }
-        // Under streaming cold dispatch, if this worker has already run a unit and remaining units
-        // can be absorbed 1-to-1 by sibling workers that are already booting, yield so those fresh
-        // workers receive isolated units (avoiding unnecessary cross-directory conftest reuse when
-        // a 0.1ms unit finishes before sibling workers complete `Hello`).
-        if did_work && !boot_guard.active && worker.lane != ResourceLane::SerialExternal {
-            loop {
-                if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
-                    break;
-                }
-                let observed_booting = {
-                    let q = queue.lock().await;
-                    if q.has_serial_external() {
-                        0
-                    } else {
-                        let rem = q.remaining();
-                        let booting = booting_general.load(Ordering::Acquire);
-                        if rem > 0 && booting > 0 && rem <= booting {
-                            booting
-                        } else {
-                            0
-                        }
-                    }
-                };
-                if observed_booting == 0 {
-                    break;
-                }
-                let boot_fut = boot_notify.notified();
-                let mf_fut = maxfail_notify.notified();
-                tokio::pin!(boot_fut);
-                tokio::pin!(mf_fut);
-                boot_fut.as_mut().enable();
-                mf_fut.as_mut().enable();
-                if abort_flag.load(Ordering::Acquire)
-                    || maxfail_reached(&failure_count, maxfail)
-                    || booting_general.load(Ordering::Acquire) != observed_booting
-                {
-                    break;
-                }
-                tokio::select! {
-                    () = boot_fut => {}
-                    () = mf_fut => {}
-                }
-            }
-        }
-        let pop_decision = {
+        // Check the reservations and pop under the same lock. Otherwise
+        // two workers can both see a single surplus unit and take two.
+        let pop_decision = loop {
             let mut q = queue.lock().await;
             if abort_flag.load(Ordering::Acquire) || maxfail_reached(&failure_count, maxfail) {
-                PopDecision::Done
-            } else {
-                q.pop_for_worker(
-                    worker.slot_index,
-                    worker.lane,
-                    &worker.warm_files,
-                    &worker.loaded_subdir_conftests,
-                    worker.tainted_dynamic_plugin,
-                )
+                break PopDecision::Done;
             }
+            if did_work && worker.lane != ResourceLane::SerialExternal && !q.has_serial_external() {
+                let remaining = q.remaining();
+                let booting = booting_general.load(Ordering::Acquire);
+                let deadline = if stats.units_run >= 2 && remaining > booting {
+                    q.second_turn_deadline(booting, Instant::now())
+                } else {
+                    None
+                };
+                // Preserve one unit per still-booting peer for isolation.
+                // A second turn, where useful, is only a timed preference.
+                if (remaining > 0 && remaining <= booting) || deadline.is_some() {
+                    let boot_fut = boot_notify.notified();
+                    let mf_fut = maxfail_notify.notified();
+                    tokio::pin!(boot_fut);
+                    tokio::pin!(mf_fut);
+                    boot_fut.as_mut().enable();
+                    mf_fut.as_mut().enable();
+                    drop(q);
+                    if abort_flag.load(Ordering::Acquire)
+                        || maxfail_reached(&failure_count, maxfail)
+                        || booting_general.load(Ordering::Acquire) != booting
+                    {
+                        continue;
+                    }
+                    let timeout = async {
+                        match deadline {
+                            Some(t) => tokio::time::sleep_until(t.into()).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        () = boot_fut => {}
+                        () = mf_fut => {}
+                        () = timeout => {}
+                    }
+                    continue;
+                }
+            }
+            let decision = q.pop_for_worker(
+                worker.slot_index,
+                worker.lane,
+                &worker.warm_files,
+                &worker.loaded_subdir_conftests,
+                worker.tainted_dynamic_plugin,
+            );
+            if is_initial_boot && matches!(decision, PopDecision::Run(_)) {
+                q.record_cold_dispatch(
+                    worker.slot_index,
+                    !did_work,
+                    worker.boot_ms,
+                    Instant::now(),
+                );
+                if did_work && q.remaining() == 0 {
+                    boot_notify.notify_waiters();
+                }
+            }
+            boot_guard.release();
+            break decision;
         };
-        boot_guard.release();
         let (unit, shard_positions, check_package_scope) = match pop_decision {
             PopDecision::Run(u) => {
                 let q = queue.lock().await;
@@ -5007,6 +5021,9 @@ async fn run_worker_loop(
 
             let requeued_count = requeued_nodeids + requeued_paths;
             if requeued_count == 0 {
+                // A failed worker cannot take its reserved unit while it
+                // respawns, even if no part of its own work needs retrying.
+                queue.lock().await.cancel_second_turns();
                 progress.on_unit_finished();
             }
 
