@@ -595,17 +595,51 @@ pub async fn execute_unified_run_with_empty_exit_code(
         &run_cfg.extra_pytest_args,
         env_addopts,
     );
+    let sources = [&config_args[..], &env_args, &run_cfg.extra_pytest_args];
+    let invocation_dir = env_fp::env_get(&combined_overrides, env_fp::INVOCATION_DIR_KEY);
     run_cfg.targets = discovery::configured_run_targets(
         &project_root,
-        &[&config_args, &env_args, &run_cfg.extra_pytest_args],
-        env_fp::env_get(&combined_overrides, env_fp::INVOCATION_DIR_KEY),
+        &sources,
+        invocation_dir,
         run_cfg.targets,
     )?;
+    if run_cfg.targets.is_empty() {
+        // The implicit working directory is always a path, even with --pyargs.
+        run_cfg.targets.extend(invocation_dir.map(str::to_owned));
+    } else if sources
+        .iter()
+        .any(|args| pyrn_core::config::args_enable_pyargs(args))
+    {
+        let env = merge_env_override(&collect_normalized_env(), &combined_overrides);
+        let pythonpath = env_fp::env_get(&env, "PYTHONPATH");
+        let effective = discovery::resolve_effective_discovery_for_project_and_config_root(
+            &project_root,
+            discovery_cfg_root,
+            preloaded_auth_pyrn_cfg.as_ref().unwrap_or(&cand_pyrn_cfg),
+            run_cfg.config_file.as_deref(),
+            &run_cfg.extra_pytest_args,
+            discovery::EffectiveDiscoveryEnv {
+                addopts: env_addopts,
+                plugins: None,
+                pythonpath,
+                invocation_dir,
+            },
+            discovery::detect_pytest_supports_addopts_pythonpath_override(
+                &project_root,
+                Some(&run_cfg.python_exe),
+                pythonpath,
+                Some(&env),
+            ),
+        );
+        discovery::expand_run_pyargs(
+            &project_root,
+            invocation_dir,
+            &mut run_cfg.targets,
+            &effective.pyargs_search_paths,
+        );
+    }
     let mut resolved_targets = resolve_targets(&project_root, &run_cfg.targets)?;
-    let stepwise = (opts.tia || opts.cache)
-        && [&config_args, &env_args, &run_cfg.extra_pytest_args]
-            .into_iter()
-            .any(|args| discovery::wants_stepwise(args));
+    let stepwise = (opts.tia || opts.cache) && sources.into_iter().any(discovery::wants_stepwise);
 
     if (!opts.tia && !opts.cache) || stepwise {
         let emit_ndjson = run_cfg.ndjson;

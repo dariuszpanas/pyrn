@@ -1187,6 +1187,7 @@ pub(crate) struct EffectiveDiscoveryConfig {
     pub(crate) doctest_globs: Vec<String>,
     pub(crate) explicit_testpaths: bool,
     pyargs: bool,
+    pub(crate) pyargs_search_paths: Vec<String>,
     collect_in_virtualenv: bool,
     expanded_testpaths: OnceLock<Vec<String>>,
     pub(crate) active_plugins: Vec<String>,
@@ -2371,8 +2372,8 @@ fn resolve_effective_discovery_config_with_env(
     let pyargs = pyrn_core::config::args_enable_pyargs(&config_addopts_tokens)
         || pyrn_core::config::args_enable_pyargs(&env_shlex_tokens)
         || pyrn_core::config::args_enable_pyargs(options.extra_pytest_args);
+    let mut pyargs_search_paths = Vec::new();
     if pyargs {
-        let mut pyargs_search_paths = Vec::new();
         extend_unique_strings(&mut pyargs_search_paths, extra_pythonpath.clone());
         if !cli_overrode_pythonpath {
             extend_unique_strings(
@@ -2490,6 +2491,7 @@ fn resolve_effective_discovery_config_with_env(
         doctest_globs,
         explicit_testpaths,
         pyargs,
+        pyargs_search_paths,
         collect_in_virtualenv,
         expanded_testpaths: OnceLock::new(),
         active_plugins,
@@ -3135,6 +3137,50 @@ fn partition_addopts(tokens: &[String], strip_config_file: bool) -> AddoptsParti
     }
 }
 
+/// Convert dotted module selectors to checkout paths before validating them.
+/// The caller has already prefixed relative targets with the invocation dir.
+/// Leave ordinary paths and missing modules alone for normal path diagnostics.
+pub(crate) fn expand_run_pyargs(
+    root: &Path,
+    invocation_dir: Option<&str>,
+    targets: &mut [String],
+    search_paths: &[String],
+) {
+    let prefix = invocation_dir.map(|dir| format!("{dir}/"));
+    for target in targets {
+        let raw = prefix
+            .as_deref()
+            .and_then(|p| target.strip_prefix(p))
+            .unwrap_or(target);
+        let (module, selector) = raw
+            .split_once("::")
+            .map_or((raw, ""), |(name, _)| (name, &raw[name.len()..]));
+        let mut candidates = Vec::new();
+        pyrn_core::config::expand_pyargs_candidates_with_search_paths(
+            &[module.to_owned()],
+            &mut candidates,
+            &mut Vec::new(),
+            &[],
+        );
+        if candidates.is_empty() {
+            continue;
+        }
+        // A literal dotted filename is a filesystem fallback, not an import.
+        let paths = candidates
+            .iter()
+            .filter(|p| p.as_str() != module || !module.contains('.'));
+        if let Some(path) = search_paths
+            .iter()
+            .map(Path::new)
+            .chain([Path::new("")])
+            .flat_map(|dir| paths.clone().map(move |p| dir.join(p)))
+            .find(|p| root.join(p).exists())
+        {
+            *target = format!("{}{selector}", path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
 pub(crate) fn configured_run_targets(
     project_root: &Path,
     sources: &[&[String]],
@@ -3143,13 +3189,16 @@ pub(crate) fn configured_run_targets(
 ) -> Result<Vec<String>> {
     let mut targets = Vec::new();
     let cwd = project_root.join(invocation_dir.unwrap_or_default());
+    let pyargs = sources
+        .iter()
+        .any(|args| pyrn_core::config::args_enable_pyargs(args));
     for args in sources {
         let parsed = partition_addopts(args, false);
         for (flag, value) in parsed.ambiguous {
             // Unknown plugins often accept ordinary words (--case sample).
             // Never let such an argument silently select a passing subset.
             let path = value.split_once("::").map_or(value, |(path, _)| path);
-            if !path.is_empty() && cwd.join(path).exists() {
+            if !path.is_empty() && (pyargs || cwd.join(path).exists()) {
                 bail!(
                     "ambiguous pytest argument after '{flag}': use '{flag}=VALUE' for an option value, or put the test target before the flag"
                 );
@@ -3168,11 +3217,6 @@ pub(crate) fn configured_run_targets(
         }
     }
     targets.extend(explicit);
-    if targets.is_empty()
-        && let Some(dir) = invocation_dir
-    {
-        targets.push(dir.to_owned());
-    }
     Ok(targets)
 }
 
@@ -28285,6 +28329,8 @@ mod tests {
     fn configured_run_targets_distinguish_pytest_values_switches_and_paths() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let unknown = split_shell_tokens("--pyargs --demo-flag pkg.test_mod");
+        assert!(configured_run_targets(root, &[&unknown], None, vec![]).is_err());
         let args = split_shell_tokens(
             "-qk test_name -ra -m 'not slow' -vn 2 --strict-markers --cov src --cov-report term --cov-fail-under 80 --ignore skip --junitxml reports/x.xml extra",
         );

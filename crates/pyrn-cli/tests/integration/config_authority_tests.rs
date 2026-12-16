@@ -230,6 +230,36 @@ fn positional_addopts_replace_defaults_and_combine_with_explicit_targets() {
         1,
     );
 
+    // Module targets must be expanded before filesystem validation. Keep
+    // node selectors and the same import path when invoked below the root.
+    fs::create_dir_all(root.join("src/pkg")).unwrap();
+    fs::write(root.join("src/pkg/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("src/pkg/test_mod.py"),
+        "def test_selected(): assert False\ndef test_other(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\npythonpath = src\naddopts = --pyargs pkg.test_mod\n",
+    )
+    .unwrap();
+    run(&root, &[], "", 1, 1);
+    fs::create_dir_all(root.join("src/tests")).unwrap();
+    fs::write(
+        root.join("src/tests/test_shadow.py"),
+        "def test_shadow(): assert False\n",
+    )
+    .unwrap();
+    run(&tests, &["-o", "addopts=--pyargs"], "", 1, 0);
+    run(
+        &tests,
+        &["--cache", "-o", "addopts=--pyargs"],
+        "pkg.test_mod::test_selected",
+        0,
+        1,
+    );
+
     // A valid plugin value can itself name a passing directory, hiding a
     // failing default suite if it is guessed to be a positional target.
     fs::write(
