@@ -58,6 +58,8 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 - Run independent files in parallel when a pytest finish hook needs the
   complete collection. Report a collection error when workers disagree on
   the tests or their assigned worker (#564).
+- Retire daemon workers when a hook leaves new attributes on pytest’s
+  session or configuration that could change the next run (#566).
 - Check installed plugin behavior at startup and avoid redundant work for
   empty package initializers (#554, #558).
 - Preserve live session patches and verify retained application state before

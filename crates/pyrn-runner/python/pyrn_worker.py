@@ -954,6 +954,7 @@ def main() -> int:
             # A detached buffer can no longer report its closed state.
             return True
 
+    pytest_bindings = (vars(session).copy(), vars(py_config).copy()) if capture_boot_trace else None
     boot_ms = round((time.perf_counter() - t_boot0) * 1000.0, 3)
 
     chan = _JsonChannel(host, port)
@@ -1051,6 +1052,9 @@ def main() -> int:
                     or env_data != boot_env
                 ):
                     recycle_reason = "worker restart required: process environment changed"
+                    break
+                if pytest_bindings is not None and _state._pytest_bindings_changed(session, pytest_bindings):
+                    recycle_reason = "worker restart required: retained pytest attributes changed"
                     break
                 if any(
                     not _state._matches_conftest_state(plugin, baseline, project_root, session_patches)

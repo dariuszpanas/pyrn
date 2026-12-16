@@ -36,6 +36,30 @@ _ConftestState = tuple[dict[str, Any], _Restores]
 _Patch = tuple[dict[str, Any], str, Any, Any]
 
 
+def _pytest_bindings_changed(
+    session: Any,
+    before: tuple[dict[str, Any], dict[str, Any]],
+) -> bool:
+    """Detect attributes that would survive into the next daemon request."""
+    # Session.perform_collect replaces its own per-collection fields. PyRN
+    # also resets failure/stop state. Compare the other bindings by identity
+    # without invoking equality on config or plugin-owned objects.
+    reset = {
+        "items", "testscollected", "testsfailed", "_shouldstop", "_shouldfail",
+        "_initialpaths", "_initialpaths_with_parents", "_initial_parts",
+        "_notfound", "_collection_cache",
+    }
+    for owner, baseline in zip((session, session.config), before, strict=True):
+        current = vars(owner)
+        if current.keys() != baseline.keys() or any(
+            current.get(name, _MISSING) is not value
+            for name, value in baseline.items()
+            if owner is not session or name not in reset
+        ):
+            return True
+    return False
+
+
 def _fixture_patches(result: Any, monkeypatch_type: type) -> list[_Patch]:
     """Remember scalar module replacements owned by a live session fixture."""
     if type(result) is not monkeypatch_type:
