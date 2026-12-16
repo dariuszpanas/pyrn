@@ -449,29 +449,37 @@ def _pyrn_boot():
     # A mirrored path survives replacement of a site-packages directory (or
     # retargeting of a junction). Its timestamp and size cannot establish that
     # it still belongs to this source. Use importlib's checked-hash format for
-    # these writes, using the exact bytes passed to the compiler. Never reopen
-    # the source after compiling it, or change the package's own loader.
+    # these writes, using the exact bytes passed to the compiler. Preserve the
+    # native get_data -> get_code -> exec_module stack used for import evidence.
     _loader = _ibe.SourceFileLoader
     _get_code = _loader.get_code
+    _cache_bytecode = _loader._cache_bytecode
+    _getframe = getattr(sys, "_getframe", None)
     _mirror = os.path.normcase(os.path.abspath(_prefix)) + os.sep
     _site_dirs = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
-    class _MirrorLoader(_loader):
-        def source_to_code(self, data, path, *args, **kwargs):
-            self._digest = _imp.source_hash(_hash_key, data)
-            return super().source_to_code(data, path, *args, **kwargs)
-        def _cache_bytecode(self, source_path, bytecode_path, data):
-            if os.path.normcase(bytecode_path).startswith(_mirror):
-                data = _magic + (3).to_bytes(4, "little") + self._digest + data[16:]
-            return super()._cache_bytecode(source_path, bytecode_path, data)
-    def _site_get_code(self, fullname):
-        if type(self) is _loader and isinstance(self.path, str) and sys.pycache_prefix == _prefix:
-            path = os.path.normcase(self.path)
+    def _site_cache_bytecode(self, source_path, bytecode_path, data):
+        if type(self) is _loader and os.path.normcase(bytecode_path).startswith(_mirror):
+            path = os.path.normcase(source_path)
             if _site_dirs[0] in path or _site_dirs[1] in path:
-                self = _MirrorLoader(self.name, self.path)
-        return _get_code(self, fullname)
+                # A new open here could hash different bytes after a concurrent
+                # edit. If CPython no longer exposes the input, skip this write.
+                try:
+                    frame = _getframe(1)
+                    if frame.f_code is not _get_code.__code__:
+                        return
+                    inputs = frame.f_locals
+                    source = inputs.get("source_bytes")
+                    if (inputs.get("self") is not self or inputs.get("data") is not data
+                            or type(source) is not bytes):
+                        return
+                    digest = _imp.source_hash(_hash_key, source)
+                except Exception:
+                    return
+                data = _magic + (3).to_bytes(4, "little") + digest + data[16:]
+        return _cache_bytecode(self, source_path, bytecode_path, data)
     if _get_code is _ibe.SourceLoader.get_code:
-        _site_get_code.__wrapped__ = _get_code
-        _loader.get_code = _site_get_code
+        _site_cache_bytecode.__wrapped__ = _cache_bytecode
+        _loader._cache_bytecode = _site_cache_bytecode
     _abs_script = os.path.abspath(_script)
     _st_src = os.stat(_abs_script)
     with open(_abs_script, "rb") as _f:
