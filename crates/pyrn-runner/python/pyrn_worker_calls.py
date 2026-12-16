@@ -4,6 +4,9 @@ import os
 import sys
 import weakref
 from functools import partial
+from inspect import (
+    CO_ASYNC_GENERATOR, CO_COROUTINE, CO_GENERATOR, CO_OPTIMIZED, CO_VARARGS, CO_VARKEYWORDS,
+)
 from pathlib import Path
 from types import BuiltinFunctionType, FunctionType, MethodDescriptorType, MethodType, ModuleType
 
@@ -48,6 +51,96 @@ _NATIVE_CALLABLES = frozenset(
     probe for probe in _METADATA_PROBES if type(probe) is BuiltinFunctionType
 )
 _LIMIT = 4096
+
+
+_SIMPLE_BUILTINS = {
+    fn.__name__: fn for fn in (
+        abs, all, any, bool, enumerate, float, int, len, list, max, min, range,
+        reversed, round, sorted, sum, tuple, zip,
+    )
+}
+_LOOP_NAMES = frozenset(("range", "enumerate", "zip", "reversed", "append"))
+
+
+def _scalar(value):
+    kind = type(value)
+    return (value is None or kind is bool or kind is int or kind is float
+            or kind is str or kind is bytes)
+
+
+def _simple_body(code):
+    # Exclude nested code objects and suspended bodies. A resumed frame
+    # could see different targets without passing PY_START again.
+    return (code.co_flags & CO_OPTIMIZED
+            and not code.co_flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)
+            and not code.co_freevars and not code.co_cellvars
+            and len(code.co_consts) <= 32 and all(map(_scalar, code.co_consts)))
+
+
+def _entry_arguments(code, frame):
+    # Only at PY_START, before any user statement in an optimized function.
+    # In CPython 3.12 f_locals is a snapshot that otherwise holds strong
+    # references even after "del". Release only the parameters we copied.
+    # 3.13+ exposes a live proxy that must never be modified.
+    flags = code.co_flags
+    count = (code.co_argcount + code.co_kwonlyargcount
+             + bool(flags & CO_VARARGS) + bool(flags & CO_VARKEYWORDS))
+    if not count:
+        return ()
+    names = code.co_varnames[:count]
+    local = frame.f_locals
+    values = tuple(local.get(name) for name in names)
+    if (sys.version_info < (3, 13) and sys.implementation.name == "cpython"
+            and type(local) is dict and frame.f_trace is None):
+        for name in names:
+            local.pop(name, None)
+    return values
+
+
+def _callback_argument(code, frame):
+    values = _entry_arguments(code, frame)
+    if any(map(_probe, values)):
+        return True
+    if code.co_flags & CO_VARKEYWORDS:
+        kwargs = values[-1]
+        if type(kwargs) is dict and any(map(_probe, kwargs.values())):
+            return True
+        values = values[:-1]
+    if code.co_flags & CO_VARARGS:
+        args = values[-1]
+        return type(args) is tuple and any(map(_probe, args))
+    return False
+
+
+def _forwards_key(code):
+    # Keyword callbacks passed to native functions have no CALL of their
+    # own. Inspect parameters at entry only in possible forwarding bodies.
+    return (code.co_flags & CO_OPTIMIZED
+            and (code.co_flags & CO_VARKEYWORDS
+                 or any(type(c) is tuple and "key" in c for c in code.co_consts)))
+
+
+def _simple_dependency(code, frame):
+    # Pure helpers often spend most of their time looping over scalars.
+    # Check the entire set of available inputs at each entry. A first safe
+    # CALL never establishes the target of any subsequent call at that site.
+    names = code.co_names
+    if (len(names) > 24 or _LOOP_NAMES.isdisjoint(names) or type(frame.f_builtins) is not dict
+            or type(frame.f_globals) is not dict
+            or not _simple_body(code) or not all(map(_scalar, _entry_arguments(code, frame)))):
+        return False
+    for name in names:
+        value = dict.get(frame.f_globals, name, dict.get(frame.f_builtins, name))
+        if name == "append" and value is None:
+            # The only containers in scope are constructed by this body.
+            continue
+        if name in _SIMPLE_BUILTINS and value is _SIMPLE_BUILTINS[name]:
+            continue
+        if (type(value) is not FunctionType
+                or value.__defaults__ is not None or value.__kwdefaults__ is not None
+                or value.__code__.co_names or not _simple_body(value.__code__)):
+            return False
+    return True
 
 
 def _native_probe_reference(frame):
@@ -159,6 +252,7 @@ class _DependencyCalls:
         self.armed = weakref.WeakValueDictionary()
         self.dependencies = weakref.WeakValueDictionary()
         self.getters = weakref.WeakValueDictionary()
+        self.forwarders = weakref.WeakValueDictionary()
         self.deferred = weakref.WeakValueDictionary()
         self.pending = {}
         self.pending_names = set()
@@ -170,6 +264,12 @@ class _DependencyCalls:
 
     def observe_start(self, code, frame, dependency) -> bool:
         """True if this entry must stay observable on subsequent calls."""
+        if id(code) in self.forwarders:
+            if _callback_argument(code, frame):
+                self._metadata()
+            if id(code) in self.getters:
+                self._replay(code)
+            return True
         if id(code) in self.getters:
             self._replay(code)
             return True
@@ -193,17 +293,25 @@ class _DependencyCalls:
         if not dependency and not self.retained and not _project_needs_calls(code, frame):
             self.deferred[id(code)] = code
             return False
+        if dependency:
+            self.dependencies[id(code)] = code
+            if _simple_dependency(code, frame):
+                # Stay observable: rebinding even one helper, or receiving a
+                # callback instead of a scalar, must arm this same invocation.
+                return True
         mon = sys.monitoring
         mon.set_local_events(self.tracer.tool_id, code, mon.events.CALL)
         self.armed[id(code)] = code
-        if dependency:
-            self.dependencies[id(code)] = code
-            if _plain_property(frame):
-                # Attribute reads do not emit CALL. Keep the entry point of
-                # a plain Python getter observable for manual cache hits.
-                self.getters[id(code)] = code
-                return True
-        return False
+        if dependency and _forwards_key(code):
+            self.forwarders[id(code)] = code
+            if _callback_argument(code, frame):
+                self._metadata()
+        if dependency and _plain_property(frame):
+            # Attribute reads do not emit CALL. Keep the entry point of
+            # a plain Python getter observable for manual cache hits.
+            self.getters[id(code)] = code
+            return True
+        return id(code) in self.forwarders
 
     def close(self, slot):
         mon = sys.monitoring
@@ -212,6 +320,7 @@ class _DependencyCalls:
         self.armed.clear()
         self.dependencies.clear()
         self.getters.clear()
+        self.forwarders.clear()
         self.deferred.clear()
         self.reset_pending()
         mon.register_callback(slot, mon.events.CALL, None)
@@ -270,6 +379,12 @@ class _DependencyCalls:
                 self.armed[key] = code
             self.deferred.clear()
         for frame, helper in callers:
+            if helper is not None and id(helper.f_code) in self.dependencies and (
+                id(helper.f_code) not in self.armed
+            ):
+                # A dependency thought to be self-contained reached a real
+                # input. We cannot reconstruct any skipped native dispatch.
+                return True
             if _descriptor_read(frame, self.getters) or (
                 helper is not None and _descriptor_read(helper, self.getters)
             ):
@@ -364,6 +479,8 @@ class _DependencyCalls:
             owner = function.__objclass__
             ordinary = owner is list or owner is dict or owner is str or owner is set
             factory = not ordinary
+            if function is list.sort and id(code) in self.dependencies:
+                metadata = _native_probe_reference(sys._getframe(1))
         elif kind is type or issubclass(kind, type):
             factory = True
         elif kind is partial:

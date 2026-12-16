@@ -361,6 +361,21 @@ def by_native_local():
     from os.path import exists as check
     return max(["missing", "flag"], key=check) == "missing"
 
+def by_callback(path, probe):
+    check = probe
+    return max(["missing", path], key=check) == "missing"
+
+def by_args(path, *checks):
+    return max(["missing", path], key=checks[-1]) == "missing"
+
+def by_kwargs(path, **options):
+    return max(["missing", path], **options) == "missing"
+
+def by_sort(path, probe):
+    paths = [path, "missing"]
+    paths.sort(key=probe)
+    return paths[0] == path
+
 class Control:
     def exists(self, name=None):
         return False
@@ -387,6 +402,11 @@ def test_keyword(): assert options.by_keyword()
 def test_native_alias(): assert options.by_native_alias()
 def test_native_module(): assert options.by_native_module()
 def test_native_local(): assert options.by_native_local()
+def test_callback_control(): assert options.by_callback("flag", bool)
+def test_callback(): assert options.by_callback("flag", options.present)
+def test_args(): assert options.by_args("flag", bool, options.present)
+def test_kwargs(): assert options.by_kwargs("flag", key=options.present)
+def test_sort(): assert options.by_sort("flag", options.present)
 def test_lookalike(): assert options.by_lookalike()
 def test_control(): assert not options.Control().exists()
 "#,
@@ -397,17 +417,39 @@ def test_control(): assert not options.Control().exists()
         "PYTHONPATH".into(),
         tmp.path().join("packages").to_string_lossy().into_owned(),
     );
-    seed_and_check_reuse(&opts, 15, 2).await;
-    write(tmp.path(), "external.txt", "changed");
+    seed_and_check_reuse(&opts, 20, 3).await;
     write(&root, "flag", "");
+    let mut cached = opts.clone();
+    cached.cache = true;
+    let changed = execute_unified_run(&cached).await.unwrap().report;
+    assert_eq!(changed.failed, 15, "{:?}", changed.results);
+    let mut hits: Vec<_> = changed
+        .results
+        .iter()
+        .filter(|r| r.outcome == TestOutcome::Cached)
+        .map(|r| r.nodeid.as_str())
+        .collect();
+    hits.sort_unstable();
+    assert_eq!(
+        hits,
+        [
+            "test_helpers.py::test_callback_control",
+            "test_helpers.py::test_control",
+            "test_helpers.py::test_lookalike",
+        ]
+    );
+    write(tmp.path(), "external.txt", "changed");
     write(&root, "folder/file", "");
     compare_failures(
         &opts,
         &[
+            "test_helpers.py::test_args",
+            "test_helpers.py::test_callback",
             "test_helpers.py::test_dir",
             "test_helpers.py::test_file",
             "test_helpers.py::test_filter",
             "test_helpers.py::test_keyword",
+            "test_helpers.py::test_kwargs",
             "test_helpers.py::test_map",
             "test_helpers.py::test_native_alias",
             "test_helpers.py::test_native_local",
@@ -416,10 +458,11 @@ def test_control(): assert not options.Control().exists()
             "test_helpers.py::test_partial",
             "test_helpers.py::test_path",
             "test_helpers.py::test_size",
+            "test_helpers.py::test_sort",
             "test_helpers.py::test_stat",
         ],
-        15,
-        15,
+        20,
+        20,
     )
     .await;
 }
@@ -993,6 +1036,39 @@ def work(callback):
     return callback("flag")
 """)
 caller = source(root / "caller.py", "caller", "def work(callback): return go(callback)", go=dispatch)
+changing = """
+def check(path): return False
+def work(n, callback):
+    for _ in range(n):
+        if callback and callback("flag"): return True
+        if check("flag"): return True
+    return False
+"""
+rebind = source(root.parent / "rebind.py", "rebind", changing)
+other = source(root.parent / "other.py", "other", changing)
+invoke = source(root / "invoke.py", "invoke", "def work(go, cb): return go(1, cb)")
+import weakref
+class Token: pass
+released = source(root.parent / "release.py", "release", """
+def work(value):
+    for _ in range(1):
+        before = ref(value)
+        max(1, 2)
+        del value
+        if before() is not None:
+            return False
+        after = Token()
+        check = ref(after)
+        max(1, 2)
+        del after
+        return check() is None
+""", ref=weakref.ref, Token=Token)
+class Globals(dict):
+    def __missing__(self, name):
+        if name == "range": return os.stat
+        raise KeyError(name)
+custom = Globals(__name__="special")
+exec(compile("def work(path): return range(path)", str(root.parent / "special.py"), "exec"), custom)
 
 frames = []
 def audit(event, args):
@@ -1005,12 +1081,28 @@ tracer.install()
 assert tracer.tool_id is not None
 try:
     tracer.active = m._ActiveTestCapture("case", "case.py", [], [], set(), 0)
-    for run in (project, bridge):
-        run(4)
-        frames.clear()
-        assert run(256) == 511
-        assert len(frames) < 32, (run.__module__, len(frames))
+    # Count deliveries, including cheap callbacks that never fetch a frame.
+    calls = []
+    def counted(code, offset, fn, arg):
+        calls.append(code)
+        return previous(code, offset, fn, arg)
+    mon = sys.monitoring
+    previous = mon.register_callback(tracer.tool_id, mon.events.CALL, counted)
+    try:
+        for run in (project, bridge):
+            run(4)
+            frames.clear()
+            calls.clear()
+            assert run(256) == 511
+            assert len(frames) < 32, (run.__module__, len(frames))
+            assert len(calls) < 8, (run.__module__, len(calls))
+    finally:
+        mon.register_callback(tracer.tool_id, mon.events.CALL, previous)
     assert "app.py::plus" in tracer.active.executed_symbols
+    assert released(Token())
+    for helper in (rebind, other):
+        assert not invoke(helper, None)
+        assert not mon.get_local_events(tracer.tool_id, helper.__code__) & mon.events.CALL
     env = source(root.parent / "config.py", "config", "import os; work = lambda: os.getenv('DEMO_SETTING')")
     setting = source(root / "setting.py", "setting", "def work(): return env()", env=env)
     os.environ["DEMO_SETTING"] = "stable"
@@ -1027,6 +1119,14 @@ try:
     assert "dynamic:external_file_read" not in tracer.active.taint_reasons
     assert not caller(os.path.exists)
     assert "dynamic:external_file_read" in tracer.active.taint_reasons
+    rebind.__globals__["check"] = os.path.exists
+    custom["work"](".")
+    assert mon.get_local_events(tracer.tool_id, custom["work"].__code__) & mon.events.CALL
+    for helper, callback in ((rebind, None), (other, os.path.exists)):
+        tracer.active.taint_reasons.clear()
+        assert not invoke(helper, callback)
+        assert mon.get_local_events(tracer.tool_id, helper.__code__) & mon.events.CALL
+        assert "dynamic:external_file_read" in tracer.active.taint_reasons
 finally:
     tracer.uninstall()
 "#,
