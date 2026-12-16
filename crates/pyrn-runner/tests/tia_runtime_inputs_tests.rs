@@ -1648,13 +1648,21 @@ def synchronized_loop():
         "PYTHONPATH".into(),
         tmp.path().join("packages").to_string_lossy().into_owned(),
     );
-    opts.run.env_overrides.insert("DEMO_RANK".into(), "a".into());
+    opts.run
+        .env_overrides
+        .insert("DEMO_RANK".into(), "a".into());
     seed_and_check_reuse(&opts, 2, 2).await;
-    opts.run.env_overrides.insert("DEMO_RANK".into(), "z".into());
+    opts.run
+        .env_overrides
+        .insert("DEMO_RANK".into(), "z".into());
     opts.cache = true;
     opts.run.targets.push("test_b.py".into());
     let changed = execute_unified_run(&opts).await.unwrap().report;
-    assert_eq!((changed.failed, changed.tests_cached), (1, 0), "{changed:?}");
+    assert_eq!(
+        (changed.failed, changed.tests_cached),
+        (1, 0),
+        "{changed:?}"
+    );
 }
 
 #[test]
