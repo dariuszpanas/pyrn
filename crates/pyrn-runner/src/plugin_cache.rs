@@ -469,12 +469,12 @@ fn windows_plugin_proofs_reject_same_size_edits_with_restored_mtime() {
     let path = tmp.path().join("plugin.py");
     let now = system_time_to_ns(std::time::SystemTime::now()) + 10_000_000_000;
     let ntfs = pyrn_win32::fixed_ntfs_volume(tmp.path()).is_some();
-    for size in [64, 2048, 8192, 65536, 1048576] {
+    for size in [64, 2048, 8192, 65535, 65536, 1048576] {
         fs::write(&path, vec![b'a'; size]).unwrap();
         // NTFS can retain stale directory-entry times on the original name
         // after an edit through a second hard link.
-        let alias = tmp.path().join("alias.py");
-        let edit_path = if ntfs && size == 8192 {
+        let alias = tmp.path().join(format!("alias-{size}.py"));
+        let edit_path = if ntfs && matches!(size, 8192 | 65536) {
             fs::hard_link(&path, &alias).unwrap();
             &alias
         } else {
@@ -483,7 +483,7 @@ fn windows_plugin_proofs_reject_same_size_edits_with_restored_mtime() {
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
         let (_, proof) = read_file_with_proof(&path, now).unwrap();
         let proof = proof.unwrap();
-        let eligible = ntfs && size >= 2048;
+        let eligible = ntfs && size >= 65536;
         assert_eq!(proof.racily_clean, !eligible);
         WINDOWS_PROOF_HITS.set(0);
         assert!(verify_file_proof(&proof, now));

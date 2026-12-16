@@ -2,10 +2,50 @@
 //! file. Never substitute CreationTime or trust a cached directory entry.
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Component, Path};
+use std::sync::OnceLock;
 
-// A handle check for a tiny metadata file costs more than reading it.
-pub(crate) const MIN_SIZE: u64 = 2 * 1024;
+// For small modules, reading and hashing cached pages is cheaper than
+// resolving the mount and querying times and identity from a second handle.
+pub(crate) const MIN_SIZE: u64 = 64 * 1024;
+
+/// Share one volume lookup within a single directory scan. A drive letter
+/// alone cannot identify a filesystem: a descendant may be a mount point.
+pub(crate) struct ScanVolume<'a> {
+    root: &'a Path,
+    serial: OnceLock<Option<u32>>,
+}
+
+impl<'a> ScanVolume<'a> {
+    pub(crate) fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            serial: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn for_directory(&self, directory: &Path) -> Option<u32> {
+        let Ok(relative) = directory.strip_prefix(self.root) else {
+            // Interpreter binaries can live outside the cache key's root.
+            return pyrn_win32::fixed_ntfs_volume(directory);
+        };
+        let serial = (*self
+            .serial
+            .get_or_init(|| pyrn_win32::fixed_ntfs_volume(self.root)))?;
+        let mut path = self.root.to_owned();
+        for part in relative.components() {
+            let Component::Normal(name) = part else {
+                return None;
+            };
+            path.push(name);
+            if !pyrn_win32::plain_directory(&path) {
+                return None;
+            }
+        }
+        // The file handle must independently confirm this volume serial.
+        Some(serial)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
@@ -113,10 +153,15 @@ mod tests {
             assert!(PinnedFile::open(&link, volume).is_none());
         }
         let target = dir.join("package");
-        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        let scan = ScanVolume::new(dir);
+        assert_eq!(scan.for_directory(&target.join("nested")), Some(volume));
+        assert_eq!(scan.for_directory(&target.join("..")), None);
+        assert_eq!(scan.for_directory(&target.join("missing")), None);
         let alias = dir.join("alias");
         if std::os::windows::fs::symlink_dir(&target, &alias).is_ok() {
             assert!(pyrn_win32::fixed_ntfs_volume(&alias).is_none());
+            assert_eq!(scan.for_directory(&alias.join("nested")), None);
         }
     }
 }

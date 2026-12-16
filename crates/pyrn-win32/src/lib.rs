@@ -23,11 +23,17 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
+/// A directory without a mount point, junction or other reparse tag.
+pub fn plain_directory(directory: &Path) -> bool {
+    directory.symlink_metadata().is_ok_and(|meta| {
+        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    })
+}
+
 /// Serial of the fixed NTFS volume hosting this directory, for checking
 /// against each open file. Skip directory junctions and symlinks.
 pub fn fixed_ntfs_volume(directory: &Path) -> Option<u32> {
-    let meta = directory.symlink_metadata().ok()?;
-    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if !plain_directory(directory) {
         return None;
     }
     let mut path: Vec<_> = directory.as_os_str().encode_wide().collect();
