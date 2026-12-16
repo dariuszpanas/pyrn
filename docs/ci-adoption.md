@@ -11,8 +11,8 @@ Before changing CI jobs, inspect where your suite currently spends wall time:
 1. **Environment and worker budget:** run `pyrn doctor --repo .` locally and inside your CI
    container image to confirm Python version, `sys.monitoring` support, and effective cgroup CPU
    and memory limits.
-2. **Execution profile:** run `pyrn run --repo . -w auto` once and read the **"Why Was This Run
-   Slow?"** section. Pay attention to:
+2. Run `pyrn run --repo . -w auto` once. Check the timing breakdown and any
+   **Optimization Hints**. Look for
    - high `sum_collect` time (redundant collection across workers),
    - high `setup` percentage or `sum_db_setup` (repeated Django/SQLite migrations),
    - high `tail_skew` (straggler test files not sharded cleanly),
@@ -41,7 +41,7 @@ Review `cochange_recall_pct` and `full_fallback_commits` before enabling selecti
 | Django / SQLite DB setup | Repeats migrations per worker or per fixture | BLAKE3-keyed `:memory:` (`sqlite3.backup()`) and file-backed SQLite migration template cloning |
 | Worker crashes & hangs | A single segfault (`os._exit(139)`) or hang can abort sibling tests or stall the job | Per-test watchdogs (`--test-timeout`), instant worker respawn, and automatic re-queue of remaining tests |
 | Temp dirs & ports | Shared temp prefixes and colliding server ports; Windows `MAX_PATH` failures | Short RAII per-worker sandboxes (`<TEMP>/pr/w<slot>-<hex>`), stripped ambient pytest/xdist env, disjoint 100-port blocks |
-| Coverage overhead | `COVERAGE_CORE=ctrace` and `pytest-cov` in `addopts` add heavy interpreter overhead | Strips `pytest-cov` (`--cov*`) from `addopts`/`PYTEST_ADDOPTS` (`-p no:cov`); pass `--cov` / `--cov-sysmon` (`COVERAGE_CORE=sysmon` on Python 3.12+) to merge isolated per-worker shards cleanly |
+| Coverage | pytest-cov reads coverage options from the project and command line | PyRN merges worker coverage before enforcing the configured threshold. Use `--no-cov` to disable coverage for a run. |
 | Incremental runs | Re-runs full suite on small edits | Symbol-level Rust TIA (`--tia`) + role-segregated BLAKE3 SQLite WAL cache (`--cache`) |
 
 ### Per-worker resources
@@ -75,7 +75,9 @@ Run a small suite with `pyrn run -w 2 --json-out run.json` and check that distin
 `results[].worker_id` values map to distinct resources. Reserve enough resources
 for every slot, including a dedicated serial worker if used. Concurrent jobs need separate
 namespaces or service instances because slot numbering starts over in each pool. This option
-does not load pytest-xdist or provide its fixtures, worker count or test run UID.
+does not load pytest-xdist. When the xdist plugin is installed and enabled,
+PyRN provides the `worker_id` and `testrun_uid` fixtures. The option alone
+does not install fixtures or set the worker count.
 
 ### Why does `-w 8` show `1/1`?
 

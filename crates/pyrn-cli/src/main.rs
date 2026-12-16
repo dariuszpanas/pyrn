@@ -441,8 +441,8 @@ struct PlanArgs {
     python: Option<String>,
 
     /// Target repository root directory.
-    #[arg(long, alias = "project", default_value = ".")]
-    repo: PathBuf,
+    #[arg(long, alias = "project")]
+    repo: Option<PathBuf>,
 
     /// Git base ref to diff working tree against (e.g., `HEAD`, `main`).
     #[arg(long)]
@@ -511,8 +511,8 @@ struct DaemonArgs {
 enum DaemonAction {
     /// Start the persistent warm worker pool daemon in the foreground (until `pyrn daemon stop` or Ctrl-C).
     Start {
-        #[arg(long, alias = "project", default_value = ".")]
-        repo: PathBuf,
+        #[arg(long, alias = "project")]
+        repo: Option<PathBuf>,
         #[arg(long, env = "PYRN_PYTHON")]
         python: Option<String>,
         #[arg(
@@ -537,8 +537,8 @@ enum DaemonAction {
     },
     /// Query status of the active warm daemon for this `(role, repo, python)`.
     Status {
-        #[arg(long, alias = "project", default_value = ".")]
-        repo: PathBuf,
+        #[arg(long, alias = "project")]
+        repo: Option<PathBuf>,
         #[arg(long, env = "PYRN_PYTHON")]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
@@ -550,8 +550,8 @@ enum DaemonAction {
     },
     /// Gracefully stop the active warm daemon and terminate all its Python workers.
     Stop {
-        #[arg(long, alias = "project", default_value = ".")]
-        repo: PathBuf,
+        #[arg(long, alias = "project")]
+        repo: Option<PathBuf>,
         #[arg(long, env = "PYRN_PYTHON")]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
@@ -574,8 +574,8 @@ enum CacheAction {
     /// Show SQLite WAL content-addressed test cache statistics and disk footprint.
     #[command(alias = "stats")]
     Status {
-        #[arg(long, alias = "project", default_value = ".")]
-        repo: PathBuf,
+        #[arg(long, alias = "project")]
+        repo: Option<PathBuf>,
         #[arg(long, env = "PYRN_PYTHON")]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
@@ -587,8 +587,8 @@ enum CacheAction {
     },
     /// Prune stale cache entries older than `--max-age-days` (`0` clears all matching entries).
     Prune {
-        #[arg(long, alias = "project", default_value = ".")]
-        repo: PathBuf,
+        #[arg(long, alias = "project")]
+        repo: Option<PathBuf>,
         #[arg(long, env = "PYRN_PYTHON")]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
@@ -606,8 +606,8 @@ enum CacheAction {
     },
     /// Remove the SQLite CAS cache database (and WAL/SHM sidecars), recovering even corrupt databases.
     Clear {
-        #[arg(long, alias = "project", default_value = ".")]
-        repo: PathBuf,
+        #[arg(long, alias = "project")]
+        repo: Option<PathBuf>,
         #[arg(long, env = "PYRN_PYTHON")]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
@@ -622,8 +622,8 @@ enum CacheAction {
 #[derive(Args, Debug)]
 struct DoctorArgs {
     /// Target repository root directory.
-    #[arg(long, alias = "project", default_value = ".")]
-    repo: PathBuf,
+    #[arg(long, alias = "project")]
+    repo: Option<PathBuf>,
     /// Python interpreter executable (auto-detects `.venv` when omitted).
     #[arg(long, env = "PYRN_PYTHON")]
     python: Option<String>,
@@ -674,8 +674,8 @@ enum ConfigAction {
     /// Show effective merged configuration from `pyproject.toml` and `.pyrn.toml`.
     Show {
         /// Target repository root directory.
-        #[arg(long, alias = "project", default_value = ".")]
-        repo: PathBuf,
+        #[arg(long, alias = "project")]
+        repo: Option<PathBuf>,
         /// Emit structured JSON configuration to stdout.
         #[arg(long)]
         json: bool,
@@ -683,8 +683,8 @@ enum ConfigAction {
     /// Scaffold a documented starter `.pyrn.toml` in the repository root.
     Init {
         /// Target repository root directory.
-        #[arg(long, alias = "project", default_value = ".")]
-        repo: PathBuf,
+        #[arg(long, alias = "project")]
+        repo: Option<PathBuf>,
         /// Overwrite an existing `.pyrn.toml`.
         #[arg(long)]
         force: bool,
@@ -1525,7 +1525,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
 }
 
 fn cmd_plan(args: PlanArgs, plain: bool) -> Result<i32> {
-    let project_root = resolve_repo_root(&args.repo)?;
+    let project_root = run_location::command_root(args.repo.as_deref())?;
     let role = SlotRole::parse(&args.role)?;
     let tier = ConfidenceTier::parse(&args.tier)?;
 
@@ -1738,7 +1738,7 @@ async fn cmd_daemon(args: DaemonArgs) -> Result<i32> {
             no_sqlite_template,
             extra_pytest_args,
         } => {
-            let project_root = resolve_repo_root(&repo)?;
+            let project_root = run_location::command_root(repo.as_deref())?;
             let _ = PyrnConfig::try_load_from_dir(&project_root)?;
             let python_exe = resolve_python_exe(&project_root, python.as_deref())?;
             pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await?;
@@ -1765,7 +1765,7 @@ async fn cmd_daemon(args: DaemonArgs) -> Result<i32> {
             cache_dir,
             json: as_json,
         } => {
-            let project_root = resolve_repo_root(&repo)?;
+            let project_root = run_location::command_root(repo.as_deref())?;
             let python_exe = resolve_python_exe(&project_root, python.as_deref())?;
             let role = SlotRole::parse(&role)?;
             match daemon_status(&project_root, &python_exe, role, cache_dir.as_deref()).await {
@@ -1830,7 +1830,7 @@ async fn cmd_daemon(args: DaemonArgs) -> Result<i32> {
             cache_dir,
             json: as_json,
         } => {
-            let project_root = resolve_repo_root(&repo)?;
+            let project_root = run_location::command_root(repo.as_deref())?;
             let python_exe = resolve_python_exe(&project_root, python.as_deref())?;
             let role = SlotRole::parse(&role)?;
             let resp = daemon_stop(&project_root, &python_exe, role, cache_dir.as_deref()).await?;
@@ -1861,7 +1861,7 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
             cache_dir,
             json: as_json,
         } => {
-            let project_root = resolve_repo_root(&repo)?;
+            let project_root = run_location::command_root(repo.as_deref())?;
             let role = SlotRole::parse(&role)?;
             let cas_db_path =
                 CacheLayout::prepare_cas_db_path(cache_dir.as_deref(), role, &project_root)?;
@@ -1897,7 +1897,7 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
             only_role,
             json: as_json,
         } => {
-            let project_root = resolve_repo_root(&repo)?;
+            let project_root = run_location::command_root(repo.as_deref())?;
             let role = SlotRole::parse(&role)?;
             let cas_db_path =
                 CacheLayout::prepare_cas_db_path(cache_dir.as_deref(), role, &project_root)?;
@@ -1935,7 +1935,7 @@ fn cmd_cache(args: CacheArgs, plain: bool) -> Result<i32> {
             cache_dir,
             json: as_json,
         } => {
-            let project_root = resolve_repo_root(&repo)?;
+            let project_root = run_location::command_root(repo.as_deref())?;
             let role = SlotRole::parse(&role)?;
             let cas_db_path =
                 CacheLayout::prepare_cas_db_path(cache_dir.as_deref(), role, &project_root)?;
@@ -1987,7 +1987,7 @@ fn cmd_config(args: ConfigArgs, plain: bool) -> Result<i32> {
             repo,
             json: as_json,
         } => {
-            let project_root = resolve_repo_root(&repo)?;
+            let project_root = run_location::command_root(repo.as_deref())?;
             let cfg = PyrnConfig::try_load_from_dir(&project_root)?;
             let sources = describe_config_sources(&project_root, &cfg);
             if as_json {
@@ -2014,7 +2014,7 @@ fn cmd_config(args: ConfigArgs, plain: bool) -> Result<i32> {
             force,
             json: as_json,
         } => {
-            let project_root = resolve_repo_root(&repo)?;
+            let project_root = run_location::command_root(repo.as_deref())?;
             let target = project_root.join(".pyrn.toml");
             if target.exists() && !force {
                 bail!(
@@ -2166,7 +2166,7 @@ fn runtime_error(command: &str, json: bool, error: &dyn std::fmt::Display) -> i3
 }
 
 async fn cmd_doctor(args: DoctorArgs, plain: bool) -> Result<i32> {
-    let project_root = resolve_repo_root(&args.repo)?;
+    let project_root = run_location::command_root(args.repo.as_deref())?;
     let python_exe = match resolve_python_exe(&project_root, args.python.as_deref()) {
         Ok(python) => python,
         Err(error) => return Ok(runtime_error("doctor", args.json, &error)),
@@ -2785,7 +2785,7 @@ mod tests {
         let code = cmd_plan(
             PlanArgs {
                 python: None,
-                repo: repo.path().to_path_buf(),
+                repo: Some(repo.path().to_path_buf()),
                 base: None,
                 changed: vec!["src/app.py".to_owned()],
                 tier: "strict".to_owned(),
@@ -2841,7 +2841,7 @@ mod tests {
             });
         let code = cmd_doctor(
             DoctorArgs {
-                repo: repo.path().to_path_buf(),
+                repo: Some(repo.path().to_path_buf()),
                 python: test_python.clone(),
                 role: "agent".to_owned(),
                 cache_dir: Some(cache.path().to_path_buf()),
@@ -2860,7 +2860,7 @@ mod tests {
 
         let missing_code = cmd_doctor(
             DoctorArgs {
-                repo: repo.path().to_path_buf(),
+                repo: Some(repo.path().to_path_buf()),
                 python: Some("definitely_not_a_python_binary_xyz".to_owned()),
                 role: "agent".to_owned(),
                 cache_dir: Some(cache.path().to_path_buf()),
@@ -2896,7 +2896,7 @@ mod tests {
         let code = cmd_config(
             ConfigArgs {
                 action: ConfigAction::Init {
-                    repo: repo.path().to_path_buf(),
+                    repo: Some(repo.path().to_path_buf()),
                     force: false,
                     json: true,
                 },
@@ -2912,7 +2912,7 @@ mod tests {
             cmd_config(
                 ConfigArgs {
                     action: ConfigAction::Init {
-                        repo: repo.path().to_path_buf(),
+                        repo: Some(repo.path().to_path_buf()),
                         force: false,
                         json: false,
                     },
@@ -2925,7 +2925,7 @@ mod tests {
         let show_code = cmd_config(
             ConfigArgs {
                 action: ConfigAction::Show {
-                    repo: repo.path().to_path_buf(),
+                    repo: Some(repo.path().to_path_buf()),
                     json: false,
                 },
             },

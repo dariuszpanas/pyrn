@@ -231,8 +231,8 @@ def test_cli_coverage_and_warning_count(tmp_path):
     binary = Path(os.environ["PYRN_TEST_BINARY"])
     assert binary.is_absolute()
     repo = make_project(tmp_path)
-    env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
-    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONWARNINGS"):
+    env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "VIRTUAL_ENV": sys.prefix}
+    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONWARNINGS", "PYRN_PYTHON"):
         env.pop(key, None)
 
     def run(name, *command):
@@ -268,17 +268,12 @@ def test_cli_coverage_and_warning_count(tmp_path):
         binary,
         "--plain",
         "run",
-        "--python",
-        sys.executable,
-        "-w",
-        "1",
         "--progress",
         "log",
         "--cache-dir",
         tmp_path / "cache",
         "--json-out",
         report,
-        "--cov=sample_cli",
     )
     assert actual == expected
     source = (repo / "sample_cli.py").read_text().splitlines()

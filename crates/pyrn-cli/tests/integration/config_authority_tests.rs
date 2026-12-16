@@ -272,6 +272,15 @@ fn positional_addopts_replace_defaults_and_combine_with_explicit_targets() {
         "[pytest]\ntestpaths = extra\naddopts = --my-dir tests\n",
     )
     .unwrap();
+    // A direct addoption defaults to one value. Keep the failing default
+    // suite even when that value happens to name the passing directory.
+    run(&root, &[], "", 0, 1);
+    // A dynamically registered option still has unknown arity.
+    fs::write(
+        root.join("conftest.py"),
+        "def pytest_addoption(parser):\n    register = parser.addoption\n    register('--my-dir')\n",
+    )
+    .unwrap();
     let out = Command::new(pyrn_bin())
         .current_dir(&root)
         .env_remove("PYTEST_ADDOPTS")

@@ -170,8 +170,8 @@ def compare(project, repo, binary, tmp):
         )
     }
     env.update(
-        PYTHONPATH=os.pathsep.join([str(repo), str(repo / "src")]),
-        PYTHONUTF8="1",
+        VIRTUAL_ENV=sys.prefix,
+        PATH=os.pathsep.join((str(Path(sys.executable).parent), env["PATH"])),
         HOME=str(tmp),
         USERPROFILE=str(tmp),
         PIP_NO_INDEX="1",
@@ -198,8 +198,6 @@ def compare(project, repo, binary, tmp):
         str(binary),
         "--plain",
         "run",
-        "--python",
-        sys.executable,
         "-w",
         str(workers),
         "--json-out",
@@ -210,7 +208,6 @@ def compare(project, repo, binary, tmp):
     if cli:
         py += [f"--cov-report=json:{tmp / 'expected-cov.json'}"]
         run += [
-            "--cov=cookiecutter",
             "--cov-out",
             str(tmp / "actual.coverage"),
             f"--cov-report=json:{tmp / 'actual-cov.json'}",
@@ -221,6 +218,7 @@ def compare(project, repo, binary, tmp):
         ("pytest", py + SAMPLES[project] + options),
         ("pyrn", run + SAMPLES[project] + (["--"] + options if options else [])),
     ]:
+        started = time.perf_counter()
         subprocess.run(
             cmd,
             check=True,
@@ -228,6 +226,7 @@ def compare(project, repo, binary, tmp):
             timeout=360,
             env={**env, "COVERAGE_FILE": str(tmp / f"{label}.coverage")},
         )
+        print(f"{label} sampled elapsed={time.perf_counter() - started:.3f}s")
     expected = check_report(
         json.loads(control.read_text(encoding="utf-8")), workers, "pytest"
     )

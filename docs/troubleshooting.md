@@ -11,7 +11,7 @@ resolution, cache/daemon scoping, or fail-closed TIA fallbacks.
 | `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), stopped daemon status, or unhealthy `pyrn doctor` (missing Python/`pytest`) | Inspect failure summaries, `CrashCapsule`, `pyrn doctor`, or start the daemon |
 | `2` | Collection error, invalid CLI usage, configuration/coverage config error, or operational/runtime error | Fix collection/syntax errors, flags, `--cov-config`, Python path, Git ref, or cache permissions |
 | `4` | Pytest usage error (invalid `-m` / `-k` filter expression or missing explicit `file::nodeid` target) | Fix the marker/keyword expression or verify the nodeid path |
-| `5` | Non-TIA `pyrn run` collected 0 tests and served 0 cache hits with `--fail-on-empty` (or `--no-tests-exit-code 5`) | Check `testpaths`, `-m`/`-k` selectors, or target paths |
+| `5` | A regular run collected no tests and served no cached results | Check `testpaths`, selectors and targets. Use `--allow-empty` when an empty collection is expected. An empty impact selection succeeds. |
 
 When using `--json`, inspect stderr separately on exit `2`—CLI argument errors and operational
 errors write diagnostics to stderr.
@@ -28,8 +28,9 @@ pyrn doctor --repo . --json
 ```
 
 If `pyrn` picked the wrong Python interpreter, pass `--python /path/to/python` or set
-`PYRN_PYTHON`. By default, `pyrn` checks `.venv`, `venv`, and `VIRTUAL_ENV` inside `--repo` before
-falling back to `python` (Windows) or `python3` (POSIX).
+`PYRN_PYTHON`. PyRN checks active environments first, then `.venv`, `venv`
+and `env` in the project, then executables on `PATH`. See the
+[interpreter search order](commands.md).
 
 ## Pytest plugin compatibility
 

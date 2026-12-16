@@ -8,6 +8,39 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+#[test]
+fn nested_commands_share_the_inferred_root_and_respect_explicit_dot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let nested = root.join("tests");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    let python = std::env::var("PYRN_TEST_PYTHON").unwrap_or_else(|_| "python".into());
+    for (args, expected) in [
+        (&["config", "show"][..], &root),
+        (&["config", "show", "--repo", "."][..], &nested),
+        (&["doctor"][..], &root),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pyrn"))
+            .current_dir(&nested)
+            .env("PYRN_PYTHON", &python)
+            .env("PYRN_CACHE_DIR", tmp.path().join("cache"))
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let resolved = doc.get("doctor").unwrap_or(&doc)["project_root"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            fs::canonicalize(resolved).unwrap(),
+            fs::canonicalize(expected).unwrap()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nested_cwd_controls_relative_assets_across_cache_and_daemon_runs() {
     let python = std::env::var("PYRN_TEST_PYTHON").unwrap_or_else(|_| "python".into());

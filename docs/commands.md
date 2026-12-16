@@ -110,8 +110,9 @@ Every subcommand that accepts `--python` resolves the target interpreter in this
 3. Project-local environments in `.venv`, `venv`, then `env`.
 4. Python on the system path. Windows Store aliases are skipped.
 
-Run commands look upward for project configuration while keeping default
-test selection within the directory where the command was launched. Pass
+The `run`, `plan`, `doctor`, `config`, `cache` and `daemon` commands look upward
+for project configuration. A run keeps default test selection within
+the directory where you launched the command. Pass
 `--repo .` to keep the project root at the current directory.
 
 ---
@@ -145,8 +146,10 @@ directory even when `testpaths` points to `unit`. If a plugin argument
 could be either an option value or a test path, PyRN reports the ambiguity.
 Write a value as `--option=value` or place a target before the plugin flag.
 
-PyRN reads coverage and JUnit options from pytest configuration and
-`PYTEST_ADDOPTS`. Explicit report paths and thresholds take precedence.
+PyRN combines coverage and JUnit options from pytest configuration,
+`PYTEST_ADDOPTS`, the command line and the arguments after `--`. Coverage
+sources accumulate until `--cov-reset`. Explicit report paths and thresholds
+take precedence. PyRN writes one combined JUnit report across workers.
 For example, a configured `--cov-fail-under=95` still applies when you pass
 `--cov-report=term`. A failed coverage gate returns 1 even if all tests pass.
 Explicitly disable coverage with `--no-cov` or clear configured options with
@@ -171,7 +174,7 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 
 | Flag | Short / Alias | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--repo <REPO>` | `--project`, `--rootdir` | — | `.` | Target repository root directory. |
+| `--repo <REPO>` | `--project`, `--rootdir` | — | inferred | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable used by workers. |
 | `--tia` | — | — | `false` | Enable symbol-level TIA (`pyrn-core`) to select only impacted test files. |
 | `--base <BASE>` | — | — | unset (`HEAD` if `--tia` without `--changed`) | Git base ref for read-only symbol diffing (e.g., `HEAD`, `main`, `origin/main`). Implies `--tia`. |
@@ -186,7 +189,8 @@ pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=2
 | `--cov-append` | — | — | `false` | Preserve and append newly measured shards into an existing `.coverage` data file (`coverage combine --append`). Implies `--cov-sysmon`. |
 | `--no-cov` | — | — | `false` | Disable coverage collection even if `--cov` / `--cov-*` flags are also passed. |
 | `--cov-out <COV_OUT>` | — | `COVERAGE_FILE` (when coverage is active) | `<cache>/<role>/<proj>/<rt>/coverage/.coverage` | Destination path for merged `--cov-sysmon` coverage file (implies `--cov-sysmon`; falls back to `COVERAGE_FILE` only when coverage is enabled via CLI flags). |
-| `--cov[=<MODULE_OR_PATH>]` | — | — | unset | Enable coverage. Accepts `--cov src` or `--cov=src`. A test file, node ID, `.`, or `tests/` following bare `--cov` stays a test target. Use `=` for an ambiguous source, or place positional targets first. |
+| `--cov[=<MODULE_OR_PATH>]` | — | — | unset | Add a source such as `--cov src` or `--cov .`. A test file, node ID or `tests/` following bare `--cov` stays a test target. Use `=` for an ambiguous source. |
+| `--cov-reset` | — | — | unset | Clear coverage sources specified earlier. |
 | `--cov-source <MODULE_OR_PATH>` | — | — | unset | Module/package names or paths to measure under `--cov-sysmon` (repeatable or comma-separated; overrides `source`/`source_pkgs` in config and implies `--cov-sysmon`). |
 | `--cov-include <PATTERN>` | — | — | unset | Filename glob patterns to include under `--cov-sysmon` (repeatable or comma-separated; mutually exclusive with `--cov-source` and implies `--cov-sysmon`). |
 | `--cov-omit <PATTERN>` | — | — | unset | Filename glob patterns to omit under `--cov-sysmon` (repeatable or comma-separated; implies `--cov-sysmon`). |
@@ -312,7 +316,7 @@ If neither `--base` nor `--changed` is provided, `pyrn plan` conservatively sele
 
 | Flag | Alias | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
+| `--repo <REPO>` | `--project` | — | inferred | Target repository root directory. |
 | `--python <PYTHON>` | — | — | unset | Inspect the selected interpreter's plugin search paths without starting Python. An isolated environment with a verified empty pytest plugin inventory can enable [fixture-specific selection](tia.md#selecting-individual-fixture-consumers). |
 | `--base <BASE>` | — | — | unset | Git base ref to diff the working tree against (read-only symbol-level AST diff). |
 | `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Marks present paths `ChangedSymbols::All` and absent paths `ChangedSymbols::Deleted` (while consulting `--base` when supplied for base-tree policy/Django authority). |
@@ -345,7 +349,7 @@ pyrn daemon start [OPTIONS] [-- <EXTRA_PYTEST_ARGS>...]
 
 | Flag | Short / Alias | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
+| `--repo <REPO>` | `--project` | — | inferred | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable. |
 | `--workers <WORKERS>` | `-w`, `-n` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Total worker count (`auto` or integer `>= 1`). |
 | `--role <ROLE>` | — | — | `agent` | Isolation role (`agent` or `verify`). |
@@ -365,7 +369,7 @@ pyrn daemon status [OPTIONS]
 
 | Flag | Alias | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
+| `--repo <REPO>` | `--project` | — | inferred | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable. |
 | `--role <ROLE>` | — | — | `agent` | Isolation role (`agent` or `verify`). |
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base cache directory. |
@@ -405,7 +409,7 @@ pyrn cache stats [OPTIONS]
 
 | Flag | Alias | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
+| `--repo <REPO>` | `--project` | — | inferred | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable. |
 | `--role <ROLE>` | — | — | `agent` | Isolation role selecting `<cache_dir>/<role>/<project_fp>/cas_cache.sqlite3`. |
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base cache directory. |
@@ -421,7 +425,7 @@ pyrn cache prune [OPTIONS]
 
 | Flag | Alias | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
+| `--repo <REPO>` | `--project` | — | inferred | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable. |
 | `--role <ROLE>` | — | — | `agent` | Isolation role selecting the cache DB file (and filter target when `--only-role` is set). |
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base cache directory. |
@@ -451,7 +455,7 @@ pyrn doctor [OPTIONS]
 
 | Flag | Alias | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--repo <REPO>` | `--project` | — | `.` | Target repository root directory. |
+| `--repo <REPO>` | `--project` | — | inferred | Target repository root directory. |
 | `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable to probe. |
 | `--role <ROLE>` | — | — | `agent` | Cache and daemon isolation role (`agent` or `verify`). |
 | `--cache-dir <DIR>` | — | `PYRN_CACHE_DIR` | `<OS temp>/pyrn-<uid>` (POSIX) / `<OS temp>/pyrn-cache` (Windows) | Base cache directory. |
@@ -497,7 +501,7 @@ pyrn config init --repo . [--force] [--json]
 
 | Subcommand | Flag | Alias | Default | Description |
 | --- | --- | --- | --- | --- |
-| `show`, `init` | `--repo <REPO>` | `--project` | `.` | Target repository root directory. |
+| `show`, `init` | `--repo <REPO>` | `--project` | inferred | Target repository root directory. |
 | `init` | `--force` | — | `false` | Overwrite an existing `.pyrn.toml` file. |
 | `show`, `init` | `--json` | — | `false` | Emit structured `pyrn.v1` JSON (`config.show` or `config.init`) to `stdout`. |
 

@@ -1,6 +1,7 @@
 """Exercise the standalone CLI from a deliberately unsupported test environment."""
 
 import json
+import os
 import subprocess
 import sys
 from importlib.metadata import version
@@ -18,7 +19,9 @@ def check(binary: Path, repo: Path) -> None:
     )
     for command, expected in [("doctor", 1), ("run", 2)]:
         result = subprocess.run(
-            [binary, command, "--python", sys.executable, "--json"],
+            [binary, command, "--json"],
+            env={k: v for k, v in os.environ.items() if k != "PYRN_PYTHON"}
+            | {"VIRTUAL_ENV": sys.prefix},
             cwd=repo,
             capture_output=True,
             text=True,

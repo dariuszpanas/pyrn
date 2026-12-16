@@ -26,6 +26,15 @@ fn project_root(cwd: &Path) -> &Path {
     fallback.unwrap_or(cwd)
 }
 
+/// Resolve omitted roots consistently. An explicit --repo . never walks up.
+pub(super) fn command_root(repo: Option<&Path>) -> Result<PathBuf> {
+    if let Some(root) = repo {
+        return resolve_repo_root(root);
+    }
+    let cwd = resolve_repo_root(Path::new("."))?;
+    Ok(project_root(&cwd).to_owned())
+}
+
 /// Discovery uses the project root. Only an implicit ancestor changes the
 /// invocation directory relative to that root, including for daemon clients.
 pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {

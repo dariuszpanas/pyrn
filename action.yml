@@ -112,7 +112,7 @@ inputs:
     required: false
     default: "false"
   no-cov:
-    description: Override and disable coverage capture enabled by cov-* inputs (--no-cov; pytest-cov flags in addopts are stripped automatically; true/false)
+    description: Disable coverage requested by inputs or pytest addopts (--no-cov)
     required: false
     default: "false"
   tia:
@@ -256,7 +256,7 @@ inputs:
     required: false
     default: ""
   top-slow:
-    description: Number of slowest tests/files to display in diagnostics (--top-slow / --durations; 0 disables)
+    description: Number of slowest tests and files to display (--top-slow, 0 disables this section)
     required: false
     default: ""
   show-failures:
@@ -644,17 +644,6 @@ runs:
               fi
             fi
 
-            for rel in \
-              ".venv/Scripts/python.exe" \
-              ".venv/bin/python" \
-              ".venv/bin/python3" \
-              "venv/Scripts/python.exe" \
-              "venv/bin/python" \
-              "venv/bin/python3"; do
-              if probe_python_file "${repo_shell}/${rel}"; then
-                return 0
-              fi
-            done
           fi
 
           if [[ -n "${VIRTUAL_ENV:-}" ]]; then
@@ -668,6 +657,23 @@ runs:
                 fi
               done
             fi
+          fi
+
+          if [[ "$cmd_name" == "run" ]]; then
+            for rel in \
+              ".venv/Scripts/python.exe" \
+              ".venv/bin/python" \
+              ".venv/bin/python3" \
+              "venv/Scripts/python.exe" \
+              "venv/bin/python" \
+              "venv/bin/python3" \
+              "env/Scripts/python.exe" \
+              "env/bin/python" \
+              "env/bin/python3"; do
+              if probe_python_file "${repo_shell}/${rel}"; then
+                return 0
+              fi
+            done
           fi
 
           local IFS=':'

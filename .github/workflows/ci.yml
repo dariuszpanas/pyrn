@@ -319,27 +319,57 @@ jobs:
           done
 
       - name: Check SQLAlchemy workers and Click coverage with real pytest plugins
-        if: runner.os == 'Linux'
+        if: runner.os != 'macOS'
         shell: bash
         run: |
-          export PYRN_TEST_PYTHON="$PWD/.consumer-3.12-8.4.2/bin/python"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export PYRN_TEST_PYTHON="$(pwd -W)/.consumer-3.12-8.4.2/Scripts/python.exe"
+            export PYRN_TEST_BINARY="$(pwd -W)/target/release/pyrn.exe"
+          else
+            export PYRN_TEST_PYTHON="$PWD/.consumer-3.12-8.4.2/bin/python"
+            export PYRN_TEST_BINARY="$PWD/target/release/pyrn"
+          fi
           cargo test -p pyrn-runner --locked --test pytest_runtime_parity
           uv pip install --python "$PYRN_TEST_PYTHON" 'SQLAlchemy>=2,<2.1'
           PYRN_REQUIRE_SQLALCHEMY_TESTS=1 cargo test -p pyrn-runner --locked --test integration -- \
             class_startup_declarative_session_schema_is_independent_per_worker \
             global_plugin_fixture_with_package_scope_uses_its_session_owner
-          PYRN_TEST_BINARY="$PWD/target/release/pyrn" "$PYRN_TEST_PYTHON" -m pytest -q \
+          "$PYRN_TEST_PYTHON" -m pytest -q \
             crates/pyrn-runner/tests/test_consumer_coverage.py::test_cli_coverage_and_warning_count
 
-      - name: Reject unsupported Python and pytest versions before collection
-        if: runner.os == 'Linux'
+      - name: Check package ownership with pytest-asyncio
         shell: bash
         run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export PYRN_TEST_BINARY="$(pwd -W)/target/release/pyrn.exe"
+            python_bin=Scripts/python.exe
+          else
+            export PYRN_TEST_BINARY="$PWD/target/release/pyrn"
+            python_bin=bin/python
+          fi
+          for version in 8.4.2 9.2.0; do
+            python=".consumer-3.12-$version/$python_bin"
+            uv pip install --python "$python" 'pytest-asyncio==1.5.0'
+            "$python" -m pytest -q -s -p no:asyncio \
+              crates/pyrn-runner/tests/test_consumer_lifetimes.py
+          done
+
+      - name: Reject unsupported Python and pytest versions before collection
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            python_bin=Scripts/python.exe
+            binary=target/release/pyrn.exe
+          else
+            python_bin=bin/python
+            binary=target/release/pyrn
+          fi
           for profile in 3.11:9.2.0 3.12:8.3.5; do
             venv=".unsupported-${profile%:*}"
             uv venv --no-project "$venv" --python "${profile%:*}"
-            uv pip install --python "$venv/bin/python" "pytest==${profile#*:}"
-            "$venv/bin/python" scripts/check_runtime_floor.py target/release/pyrn
+            uv pip install --python "$venv/$python_bin" "pytest==${profile#*:}"
+            "$venv/$python_bin" scripts/check_runtime_floor.py "$binary"
           done
 
       - name: Verify Python 3.13 daemon, rerun and coverage behavior
