@@ -59,6 +59,7 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
     parameter_set = loaded_type("_pytest.mark.structures", "ParameterSet")
     mark = loaded_type("_pytest.mark.structures", "Mark")
     mark_decorator = loaded_type("_pytest.mark.structures", "MarkDecorator")
+    enum_property = loaded_type("enum", "property")
     future_feature = loaded_type("__future__", "_Feature")
     decimal = loaded_type("decimal", "Decimal")
     timezone = loaded_type("datetime", "timezone")
@@ -66,6 +67,7 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
     logger = loaded_type("logging", "Logger")
     root_logger = loaded_type("logging", "RootLogger")
     log_manager = loaded_type("logging", "Manager")
+    log_placeholder = loaded_type("logging", "PlaceHolder")
     weak_ref = loaded_type("weakref", "ReferenceType")
     weak_keys = loaded_type("weakref", "WeakKeyDictionary")
     condition = loaded_type("threading", "Condition")
@@ -122,13 +124,13 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
             return key, tuple(binding(v, depth + 1) for v in (value.fget, value.fset, value.fdel))
         if (
             cls is fixture_definition or cls is fixture_marker or cls is SimpleNamespace
-            or cls is mark or cls is mark_decorator
+            or cls is mark or cls is mark_decorator or cls is enum_property
         ):
             return key, binding(vars(value), depth + 1)
         if cls is type or cls is ABCMeta or cls is type(Any) or cls is EnumType:
-            if not declared_here(value):
-                if cls is EnumType:
-                    return key, binding(vars(value).get("_member_map_"), depth + 1)
+            # An imported enum can also own mutable nonmembers and value
+            # aliases. Walking _member_map_ alone misses both kinds of state.
+            if cls is not EnumType and not declared_here(value):
                 return key
             return key, tuple((id(k), binding(v, depth + 1)) for k, v in vars(value).items())
         if (
@@ -142,9 +144,12 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
             return key
         if cls is BuiltinFunctionType:
             return key, binding(value.__self__, depth + 1)
+        if cls is log_manager or cls is log_placeholder:
+            # getChild() resolves through the shared registry. Follow its
+            # logger and placeholder links once under the same snapshot budget.
+            return key, binding(vars(value), depth + 1)
         if cls is logger or cls is root_logger:
-            # Logging memoizes level checks in _cache and shares a process-wide
-            # registry. Inspect configuration without walking the registry.
+            # Logging memoizes level checks in _cache.
             manager = vars(value).get("manager", vars(logger).get("manager"))
             if type(manager) is not log_manager:
                 raise TypeError("opaque logger manager")
@@ -158,7 +163,7 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
                 else:
                     field = binding(v, depth + 1)
                 settings.append((binding(k, depth + 1), field))
-            return key, id(manager), binding(vars(manager).get("_disable"), depth + 1), tuple(settings)
+            return key, binding(manager, depth + 1), tuple(settings)
         # Only follow framework internals below an actual client, app or
         # engine. Keep the same depth, object and byte limits across cycles.
         if not in_app and any(cls is typ for typ in app_types):

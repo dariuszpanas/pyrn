@@ -653,6 +653,16 @@ resources = ModuleType('conftest')
 resources.log = logging.getLogger("app")
 before = snapshot(resources)
 assert before is not None
+resources.log.getChild("worker.http").disabled = True
+assert snapshot(resources) != before
+resources.root = logging.getLogger()
+before = snapshot(resources)
+resources.log.info("read")
+assert before is not None and snapshot(resources) == before
+resources.log.getChild("worker.http").setLevel(logging.INFO)
+assert snapshot(resources) != before
+before = snapshot(resources)
+assert before is not None
 logging.disable(logging.CRITICAL)
 assert snapshot(resources) != before
 logging.disable(logging.NOTSET)
@@ -705,6 +715,16 @@ async fn warm_daemon_reuses_unchanged_conftest_resources_and_discards_mutations(
     let cache = tmp.path().join("cache");
     write_rel(
         &repo,
+        "states.py",
+        r#"from enum import Enum, nonmember
+
+class State(Enum):
+    READY = 1
+    labels = nonmember([])
+"#,
+    );
+    write_rel(
+        &repo,
         "conftest.py",
         r#"import logging, os, re, pytest
 from datetime import timezone
@@ -713,13 +733,15 @@ from enum import Enum
 from importlib.util import find_spec
 from pathlib import Path
 from uuid import UUID
+from states import State
 
 class Mode(Enum):
     NORMAL = 1
 
 LOG = logging.getLogger(__name__)
+LOG.getChild("payments")
 CONSTANTS = (re.compile("abc"), timezone.utc, Decimal("1.5"), UUID(int=1))
-RESOURCES = {"logger": LOG, "mode": Mode.NORMAL}
+RESOURCES = {"logger": LOG, "mode": Mode.NORMAL, "state": State}
 if find_spec("sqlalchemy"):
     from sqlalchemy import create_engine
     RESOURCES["engine"] = create_engine("sqlite:///unused.db")
@@ -740,6 +762,8 @@ def resources():
         "test_resources.py",
         r#"def test_clean(resources):
     assert not resources["logger"].disabled
+    assert not resources["logger"].getChild("payments").disabled
+    assert not resources["state"].labels
     assert not hasattr(resources["mode"], "dirty")
     if "engine" in resources:
         assert not resources["engine"].hide_parameters
@@ -748,6 +772,12 @@ def resources():
 
 def test_change(resources):
     resources["logger"].disabled = True
+
+def test_child(resources):
+    resources["logger"].getChild("payments").disabled = True
+
+def test_enum(resources):
+    resources["state"].labels.append("dirty")
 "#,
     );
     let mut cfg = RunConfig {
@@ -760,7 +790,9 @@ def test_change(resources):
     };
     let handle = start_daemon(&repo, &cache, &python, 1).await;
     let mut checks = Vec::new();
-    for name in ["clean", "clean", "change", "clean"] {
+    for name in [
+        "clean", "clean", "change", "clean", "child", "clean", "enum", "clean",
+    ] {
         cfg.targets = vec![format!("test_resources.py::test_{name}")];
         let report = execute_via_daemon(&cfg).await.unwrap();
         checks.push((report, fs::read_to_string(tmp.path().join("pid")).unwrap()));
@@ -770,8 +802,10 @@ def test_change(resources):
         assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
     }
     assert_eq!(checks[0].1, checks[1].1);
-    assert_eq!(checks[1].1, checks[2].1);
-    assert_ne!(checks[2].1, checks[3].1);
+    for change in [2, 4, 6] {
+        assert_eq!(checks[change - 1].1, checks[change].1);
+        assert_ne!(checks[change].1, checks[change + 1].1);
+    }
 }
 
 #[tokio::test]

@@ -112,8 +112,9 @@ variables, mutable buffers, ordinary local instances, and the defaults and
 closure variables of local functions.
 
 Compiled regular expressions, fixed time zones, `Decimal`, `UUID` and enum
-constants can stay warm. PyRN checks logger settings while ignoring routine
-level-cache updates. It also checks the Python fields of Starlette and FastAPI
+constants can stay warm. PyRN checks imported enum class attributes and
+the logger registry, including child loggers, while ignoring routine log-level
+cache updates. It also checks the Python fields of Starlette and FastAPI
 test clients and SQLAlchemy engines. For example, an idle SQLite engine can
 stay warm. A change to client headers or a pool holding a live SQLite connection
 causes the worker to restart before the next request.
