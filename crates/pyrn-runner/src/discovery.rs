@@ -7293,14 +7293,19 @@ impl SharedDiscoveryCache {
         canon
     }
 
-    fn probe(&self, base: &Path, mod_path: &str) -> Option<PathBuf> {
+    fn probe(
+        &self,
+        base: &Path,
+        mod_path: &str,
+        recorder: Option<&mut PluginProbeRecorder>,
+    ) -> Option<PathBuf> {
         let key = (base.to_path_buf(), mod_path.to_owned());
         if let Ok(guard) = self.probe_cache.read()
             && let Some(hit) = guard.get(&key)
         {
             return hit.clone();
         }
-        let found = probe_module_under_base(base, mod_path, None, Some(self));
+        let found = probe_module_under_base(base, mod_path, recorder, Some(self));
         if let Ok(mut guard) = self.probe_cache.write() {
             guard.insert(key, found.clone());
         }
@@ -7402,14 +7407,15 @@ impl SharedDiscoveryCache {
     fn get_or_parse_module(
         &self,
         target_file: &Path,
-        canon_target: &Path,
+        key: &Path,
+        read_source: impl FnOnce() -> Option<String>,
     ) -> Option<Arc<CachedParsedModule>> {
         if let Ok(guard) = self.parsed_module_cache.read()
-            && let Some(hit) = guard.get(canon_target)
+            && let Some(hit) = guard.get(key)
         {
             return Some(Arc::clone(hit));
         }
-        let content = read_text_lossy(target_file)?;
+        let content = read_source()?;
         let (logical_lines, line_numbers) = grouping::module_lines(target_file, &content);
         let base_fixtures =
             parse_conftest_module_fixtures_from_lines(&content, &logical_lines, &line_numbers);
@@ -7420,7 +7426,7 @@ impl SharedDiscoveryCache {
             base_fixtures,
         });
         if let Ok(mut guard) = self.parsed_module_cache.write() {
-            guard.insert(canon_target.to_path_buf(), Arc::clone(&parsed));
+            guard.insert(key.to_path_buf(), Arc::clone(&parsed));
         }
         Some(parsed)
     }
@@ -7547,18 +7553,11 @@ fn check_dir_may_exist(
     cache: Option<&SharedDiscoveryCache>,
     recorder: Option<&mut PluginProbeRecorder>,
 ) -> bool {
-    if let Some(rec) = recorder {
-        if raw_dir_may_exist(dir) {
-            true
-        } else {
-            rec.record_negative_dir(dir);
-            false
-        }
-    } else if let Some(c) = cache {
-        c.dir_may_exist(dir)
-    } else {
-        raw_dir_may_exist(dir)
+    let exists = cache.map_or_else(|| raw_dir_may_exist(dir), |c| c.dir_may_exist(dir));
+    if !exists && let Some(rec) = recorder {
+        rec.record_negative_dir(dir);
     }
+    exists
 }
 
 fn join_module_rel_dir(base: &Path, mod_name: &str) -> Option<PathBuf> {
@@ -7652,10 +7651,8 @@ fn resolve_module_file_with_cache(
         for _ in 1..dots {
             base = base.parent()?;
         }
-        return if recorder.is_none()
-            && let Some(c) = cache
-        {
-            c.probe(base, module_name)
+        return if let Some(c) = cache {
+            c.probe(base, module_name, recorder)
         } else {
             probe_module_under_base(base, module_name, recorder, cache)
         };
@@ -7667,10 +7664,8 @@ fn resolve_module_file_with_cache(
 
     let parent = current_file.parent();
     if let Some(p) = parent {
-        let found = if recorder.is_none()
-            && let Some(c) = cache
-        {
-            c.probe(p, module_name)
+        let found = if let Some(c) = cache {
+            c.probe(p, module_name, recorder.as_deref_mut())
         } else {
             probe_module_under_base(p, module_name, recorder.as_deref_mut(), cache)
         };
@@ -7691,10 +7686,8 @@ fn resolve_module_file_with_cache(
         if parent == Some(base.as_path()) {
             continue;
         }
-        let found = if recorder.is_none()
-            && let Some(c) = cache
-        {
-            c.probe(base, module_name)
+        let found = if let Some(c) = cache {
+            c.probe(base, module_name, recorder.as_deref_mut())
         } else {
             probe_module_under_base(base, module_name, recorder.as_deref_mut(), cache)
         };
@@ -15982,6 +15975,24 @@ fn scan_module_level_fixture_bindings(
     let child_track_helpers = track_helpers_requested && !site_plugin_mode;
     let track_local_helpers = strict_conftest_mode && child_track_helpers;
     let may_have_pytest_hook = content.contains("pytest_");
+    // Imported libraries often have thousands of statements with no
+    // pytest configuration or conftest references. Avoid lexing each
+    // statement again for those two checks. Keep the full checks for
+    // line continuations and the case-insensitive conftest comparison.
+    let continued = site_plugin_mode && (content.contains("\\\n") || content.contains("\\\r"));
+    let check_site_config = site_plugin_mode
+        && (continued
+            || [
+                "addinivalue_line",
+                "usefixtures",
+                "_inicache",
+                "override_ini",
+                "inicfg",
+            ]
+            .iter()
+            .any(|token| content.contains(token)));
+    let check_site_conftest =
+        site_plugin_mode && (continued || content.to_ascii_lowercase().contains("conftest"));
     let track_conftest_reg = ctx.track_conftest_registration;
     // Do not expand parallel execution for xdist-only suites using a shared fallback ID.
     // Only direct package conftests can opt in. Startup hooks and plugins retain their checks.
@@ -16065,14 +16076,14 @@ fn scan_module_level_fixture_bindings(
         // or any helper/hook body, so detect it everywhere outside `if TYPE_CHECKING:`.
         if contains_pluginmanager_register(code)
             || contains_non_readonly_pluginmanager_access_with_bool(code, allow_bool_pm_getter)
-            || (site_plugin_mode && site_plugin_config_mutation_is_dynamic(code))
+            || (check_site_config && site_plugin_config_mutation_is_dynamic(code))
         {
             summary.dynamic_module_scope = true;
             summary.has_unresolved_wildcard_or_plugin = true;
         }
         if strict_conftest_mode
             && (contains_conftest_pluginmanager_access(code, allow_bool_pm_getter)
-                || (site_plugin_mode && stmt_imports_or_accesses_conftest(code)))
+                || (check_site_conftest && stmt_imports_or_accesses_conftest(code)))
         {
             summary.has_unresolved_package_fixture = true;
             summary.has_conftest_plugin_registration = true;
@@ -19482,10 +19493,16 @@ fn parse_module_fixtures_recursive_inner(
         });
     active_stack.insert(canon.clone());
     let mut outcome = FixtureScanOutcome::default();
-    let summary = if ctx.recorder.is_none()
-        && let Some(shared) = ctx.shared
-    {
-        let Some(cached_mod) = shared.get_or_parse_module(file_path, &canon) else {
+    let summary = if let Some(shared) = ctx.shared {
+        // Retain proof for every spelling of a path, including symlinks.
+        let key = if ctx.recorder.is_some() {
+            file_path
+        } else {
+            &canon
+        };
+        let Some(cached_mod) =
+            shared.get_or_parse_module(file_path, key, || ctx.read_source(file_path))
+        else {
             active_stack.remove(&canon);
             return (
                 ConftestFixtureSummary::default(),
@@ -21890,8 +21907,14 @@ fn resolve_cli_plugins_fixture_summary_cached(
                     let mut rec = entry_rec.unwrap_or_default();
                     let mut plug_stack = HashSet::new();
                     let mut plug_memo = LocalFixtureMemo::new();
+                    // A cyclic import can visit the same module under many
+                    // different ancestor stacks. Reuse its syntax and probes,
+                    // but never borrow another plugin's recording: each
+                    // persisted summary needs its own complete proof.
+                    let scan =
+                        use_shared_cache.then(|| SharedDiscoveryCache::new(root_canon, pythonpath));
                     let mut ctx = FixtureScanCtx {
-                        shared: None,
+                        shared: scan.as_ref(),
                         package_config: None,
                         plugin_pythonpath: None,
                         recorder: Some(&mut rec),

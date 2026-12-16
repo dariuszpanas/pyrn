@@ -164,6 +164,14 @@ install a fixture, so unknown bases can also cause grouping.
 
 ### Django startup and package scope
 
+When a package's fixture lifetime is uncertain, PyRN starts one real worker
+first. Its loaded conftests determine whether the remaining files can run in
+parallel. Peers using the same bytecode directory reuse that pool's initial
+checkout scan. Each new run rechecks the checkout. While inspecting installed
+plugins, PyRN can reuse syntax and file lookups across cyclic imports within
+one plugin. Each plugin keeps its own record of sources and missing files so
+that changing a shared helper invalidates every affected plugin.
+
 PyRN can schedule independent test files on separate workers with this
 `conftest.py` in the project root or in a Python package. No PyRN setting is needed.
 

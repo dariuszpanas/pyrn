@@ -1361,9 +1361,17 @@ fn launch_worker_processes(
     spec: &WorkerSpawnSpec,
     lanes: &[ResourceLane],
     first_slot: usize,
+    prepared_prefix: Option<&Path>,
 ) -> Result<Vec<LaunchedWorker>> {
+    if lanes.is_empty() {
+        return Ok(Vec::new());
+    }
     let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
-    if let Some(ref prefix) = pycache_prefix {
+    // A real worker may have already swept this checkout for this cold
+    // pool. Never carry this hint across requests, roots or prefixes.
+    if let Some(ref prefix) = pycache_prefix
+        && Some(prefix.as_path()) != prepared_prefix
+    {
         let _ = invalidate_stale_pycache(prefix, &spec.project_root);
     }
     let use_selective_pycache = pycache_prefix.is_some()
@@ -1387,7 +1395,7 @@ pub async fn spawn_worker_pool(
     lanes: &[ResourceLane],
 ) -> Result<Vec<LiveWorker>> {
     let expected_count = lanes.len();
-    let mut launched = launch_worker_processes(spec, lanes, 0)?;
+    let mut launched = launch_worker_processes(spec, lanes, 0, None)?;
 
     let expected_ids: HashSet<String> = launched.iter().map(|lw| lw.worker_id.clone()).collect();
     let max_inflight = expected_count.saturating_mul(4).max(32);
@@ -3617,7 +3625,11 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     respawn_spec.port = respawn_port;
 
     let first_slot = usize::from(primed.is_some());
-    let launched_vec = launch_worker_processes(&boot_spec, &lanes[first_slot..], first_slot)?;
+    let prepared = primed
+        .as_ref()
+        .and_then(|worker| worker.sandbox.pycache_prefix.as_deref());
+    let launched_vec =
+        launch_worker_processes(&boot_spec, &lanes[first_slot..], first_slot, prepared)?;
     let mut booting: HashMap<String, LaunchedWorker> = HashMap::with_capacity(expected_count);
     for lw in launched_vec {
         booting.insert(lw.worker_id.clone(), lw);

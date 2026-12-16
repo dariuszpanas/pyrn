@@ -416,8 +416,21 @@ fn d2_plugin_summary_cache_hits_and_invalidates_fail_closed() {
     assert_eq!(r2.cache_counters.plugin_misses, 0);
     assert!(!is_mod(&r2.files, "tests/test_use.py"));
 
+    // Two cold recordings can share the same import graph. Each must retain
+    // both the source proof and the missing higher-precedence candidates.
+    let separate = tmp.path().join("paired");
+    fs::write(
+        site_b.join("otherplug.py"),
+        "from myplug_helper import fx_ext as other_fx\n",
+    )
+    .unwrap();
+    let pair = || run(&pp_ab, &[], Some("otherplug"), false, &separate, false);
+    assert_eq!(pair().cache_counters.plugin_misses, 2);
+    assert_eq!(pair().cache_counters.plugin_hits, 2);
+
     // 3. Same-length edit to transitive imported `site_c/myplug_helper.py` invalidates plugin cache.
     fs::write(site_c.join("myplug_helper.py"), helper_mod_src).unwrap();
+    assert_eq!(pair().cache_counters.plugin_misses, 2);
     let r3 = run(&pp_ab, &[], None, false, &cache_dir, false);
     assert_eq!(r3.cache_counters.ep_hits, 1);
     assert_eq!(r3.cache_counters.plugin_misses, 1);
@@ -427,6 +440,7 @@ fn d2_plugin_summary_cache_hits_and_invalidates_fail_closed() {
     // 4. Shadowing transitive helper appearing earlier on search path (`site_a/myplug_helper.py`)
     //    invalidates cached negative probe immediately.
     fs::write(site_a.join("myplug_helper.py"), helper_fn_src).unwrap();
+    assert_eq!(pair().cache_counters.plugin_misses, 2);
     let r4 = run(&pp_ab, &[], None, false, &cache_dir, false);
     assert_eq!(r4.cache_counters.plugin_misses, 1);
     assert!(!is_mod(&r4.files, "tests/test_use.py"));
