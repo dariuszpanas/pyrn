@@ -160,7 +160,7 @@ readable; old entries can be pruned normally and are never reused as v3 evidence
 ### What is and isn't in the cache key (`pyrn-core` vs `pyrn-runner`)
 
 - **Embedded `pyrn-core` (`TestPlan.env_fingerprint` -> `pyrn.env-fp.v1`)**: pure in-memory digest embedded inside component 2 of `cache_key` (`pyrn.test-key.v3`), covering `platform_tag`, `python_version`, `django_settings_module`, and raw repository config/lockfile blobs (`uv.lock`, `pyproject.toml`, `.python-version`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini`, `setup.cfg`, `.pyrn.toml`, `pyrn.toml`, `tests/conftest.py`). Because `pyrn-core` is filesystem- and subprocess-free by default, `pyrn.env-fp.v1` does not walk installed `site-packages` or CLI `-m`/`-k` filters.
-- **CLI / runner storage partition (`test_cache.env_fingerprint` -> `pyrn.cas-env.v5`)**: computed by `pyrn-runner` when querying or seeding `CasTestCache`, combining `pyrn.env-fp.v1` with `pyrn.runtime-env.v2` (resolved Python binary, stdlib, `site-packages` modules/extensions/metadata/package data, `[pytest11]` entry points, `.pth`/editable targets, `PYTHONPATH`, runtime Python/pytest/coverage env vars, explicit or authoritative `--base` pytest config files, sanitized `PYTEST_ADDOPTS`, and `--` extra pytest args), authoritative `--base` configuration digests (`pyrn.auth-root-cfg.v1`), plus `-m <markers>` and `-k <keyword>`.
+- **CLI / runner storage partition (`test_cache.env_fingerprint` -> `pyrn.cas-env.v6`)**: computed by `pyrn-runner` when querying or seeding `CasTestCache`, combining `pyrn.env-fp.v1` with `pyrn.runtime-env.v2` (resolved Python binary, stdlib, `site-packages` modules/extensions/metadata/package data, `[pytest11]` entry points, `.pth`/editable targets, `PYTHONPATH`, runtime Python/pytest/coverage env vars, explicit or authoritative `--base` pytest config files, sanitized `PYTEST_ADDOPTS`, and `--` extra pytest args), authoritative `--base` configuration digests (`pyrn.auth-root-cfg.v1`), plus `-m <markers>` and `-k <keyword>`.
 - **Outside the cache key (rely on taint rules or explicit configuration)**: live external databases or network services (unless caught by static `network:*` calls, PEP 578 `socket.connect` / `subprocess.Popen` taints, or `[tia].tainted_markers` / `tainted_fixtures`), wall-clock time and unseeded randomness, OS shared libraries outside Python `site-packages` (unless tracked via `uv.lock`/container image), and native C-extension `getenv()` calls that bypass Python's `os.environ` mapping (declare custom prefixes in `[tia].env_allowlist_prefixes`).
 
 ### Workspace dependency keys
@@ -272,6 +272,23 @@ helper can cause additional tests to run even on an unchanged checkout.
 Check the affected tests and cache counts after editing a dependency. When
 behavior depends on unobservable state, use `no_cache` or run without caching.
 
+### Plugin inputs and bytecode
+
+An installed plugin can read a setting before collection. When a plugin can
+load and no matching local runtime baseline exists, `pyrn run --tia` runs the
+suite even with an empty Git diff. A complete successful `--cache` run can
+establish that baseline. A static `pyrn plan --base HEAD` has no runtime
+baseline. It selects the full suite when Django settings, explicit plugins
+or an inspected environment indicate possible hooks. Use `--python` to
+identify the environment for a plan. PyRN inspects it without starting it.
+An explicit `--changed` list describes source changes only.
+
+The new cache partition discards passes recorded before these checks.
+PyRN checks source hashes before reusing its mirrored installed-package
+bytecode. This protects against replacing a module with one of the same
+size and timestamp. The interpreter's own bytecode caches follow Python's
+normal rules. Set `PYTHONDONTWRITEBYTECODE=1` to disable bytecode writes.
+
 ### Workspace edits during execution
 
 !!! note "Edits during a cached run in 0.6.0"
@@ -306,7 +323,7 @@ the policy are skipped when first running the updated version.
 The worker grouping rules in 0.6.0 also change the runtime fingerprint. The first run
 after upgrading computes fresh results for the new schedule.
 
-When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v2` covering the resolved interpreter binary, stdlib, `site-packages` code/extensions/metadata and non-`.py` package data files up to `4 MiB`, `[pytest11]` entry points, user-site, `.pth`/editable targets and their non-`.py` package data files up to `4 MiB` including `<venv>/src/`, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active or authoritative `--base` pytest config files including `-c` / `-o pythonpath=...` from sanitized `PYTEST_ADDOPTS`, sanitized `PYTEST_ADDOPTS` tokens, and extra pytest arguments) and folds it with `env_fingerprint`, authoritative `--base` configuration digests (`pyrn.auth-root-cfg.v1`), `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v5`):
+When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and runtime fingerprint (`pyrn.runtime-env.v2` covering the resolved interpreter binary, stdlib, `site-packages` code/extensions/metadata and non-`.py` package data files up to `4 MiB`, `[pytest11]` entry points, user-site, `.pth`/editable targets and their non-`.py` package data files up to `4 MiB` including `<venv>/src/`, `PYTHONPATH`, unregistered `pythonpath`/`PYTHONPATH`/`.pth` subdirectories, active or authoritative `--base` pytest config files including `-c` / `-o pythonpath=...` from sanitized `PYTEST_ADDOPTS`, sanitized `PYTEST_ADDOPTS` tokens, and extra pytest arguments) and folds it with `env_fingerprint`, authoritative `--base` configuration digests (`pyrn.auth-root-cfg.v1`), `-m <markers>`, and `-k <keyword>` into `cas_env_fp` (`pyrn.cas-env.v6`):
 
 - **Python startup imports** can read project inputs before tracing starts. When the
   interpreter can load `sitecustomize` or `usercustomize`, pyrn includes all indexed project
@@ -336,7 +353,7 @@ When `pyrn run --cache` runs, `pyrn-runner` computes a portable interpreter and 
 Custom startup code and import hooks can require broader invalidation.
 
 - **Zero-subprocess fast path + WindowsApps / `uv venv` fallback**: Normal interpreters are fingerprinted purely via filesystem inspection (and Python version metadata is resolved without spawning a subprocess via `pyvenv.cfg` + cached probes). When the interpreter or `pyvenv.cfg` `home` is a Windows Store `WindowsApps` `AppExecAlias` stub or lacks a static stdlib directory (such as `uv venv`), `pyrn` falls back to a cached isolated UTF-8 probe (`-I -S -X utf8`) to resolve real `base_prefix`, stdlib, binaries/DLLs, and user-site while remaining fail-closed if no valid stdlib or real base binary can be fingerprinted.
-- **Environment file hashes** use an atomic, BLAKE3-verified table (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`). Reuse requires matching size, modification time, change time and file identity. Both timestamps must be at least two seconds old. Unix uses the device and inode. On a fixed local NTFS volume, PyRN checks the volume and file ID and reads the change time from the open file. Files of at least 2 KiB can qualify individually. Smaller files and files with unverifiable metadata use content hashing.
+- **Environment file hashes** use an atomic, BLAKE3-verified table (`PYRNFP02`, overridable via `PYRN_ENV_FP_CACHE_DIR`). Reuse requires matching size, modification time, change time and file identity. Both timestamps must be at least two seconds old. Unix uses the device and inode. On a fixed local NTFS volume, PyRN checks the volume and file ID and reads the change time from the open file. On Windows, files of at least 64 KiB can qualify individually. Smaller files and files with unverifiable metadata use content hashing.
 - **Fail-closed diagnostics**: Unresolvable environments fail closed by emitting a diagnostic warning on `stderr` and disabling CAS reads and seeding.
 
 ### Monotonic cross-tier dual-seeding

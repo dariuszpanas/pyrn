@@ -13,8 +13,8 @@ Before changing CI jobs, inspect where your suite currently spends wall time:
    and memory limits.
 2. Run `pyrn run --repo . -w auto` once. Check the timing breakdown and any
    **Optimization Hints**. Look for
-   - high `sum_collect` time (redundant collection across workers),
-   - high `setup` percentage or `sum_db_setup` (repeated Django/SQLite migrations),
+   - high `collect` time (redundant collection across workers),
+   - high `setup` percentage or `db` (repeated Django/SQLite migrations),
    - high `tail_skew` (straggler test files not sharded cleanly),
    - low `efficiency` (SMT or container CPU throttling).
 3. **Historical TIA accuracy:** run a read-only Git history replay over your recent commits:

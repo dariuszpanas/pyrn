@@ -77,10 +77,18 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Explain when pytest plugins or session hooks prevent result reuse.
   Skip further cache-only tracing once the session cannot save results,
   and keep explicit traces complete (#530).
-- Keep unchanged daemon workers warm with common conftest constants, loggers,
-  clients and engines. Recheck their state before reuse (#514).
-- Reduce call tracing overhead in hot loops and reuse hashes for large
-  environment files on eligible Windows NTFS volumes (#514, #515).
+- Reuse workers when PyRN can verify that conftest constants, regular
+  expressions and logger state are unchanged. Live resources or opaque
+  objects can still require a new worker (#514).
+- Avoid repeated tracing for some simple functions. Call-heavy tests can
+  still run slower with tracing enabled (#515).
+- Hash small Windows modules directly and share NTFS volume checks during
+  an environment scan (#547).
+- Validate mirrored bytecode for installed packages against source content
+  and honor `PYTHONDONTWRITEBYTECODE` (#549).
+- Keep inputs observed through callbacks and concurrent helper changes.
+  Require a runtime baseline for plugin-dependent impact runs (#550, #551,
+  #552).
 - Respect inherited Python encoding and Django live server settings. Honor
   package parametrization through aliases and let pytest run fixtures that
   plugins register after scheduling (#512).
