@@ -381,6 +381,9 @@ An ordinary run with neither option leaves it off.
      ordinary Python dependencies from the stack when an input is read. A
      cached or native callable can bypass a Python body, so PyRN keeps watching
      those call sites. Repeated calls in third-party code can still add overhead.
+     A cached property can return a value without another call. PyRN shares
+     its observed inputs across the capture when it cannot identify individual
+     readers. This may rerun other tests after an input changes.
      A daemon can restart the worker to clear retained state between requests.
    - The worker does not inspect interpreter bytecode or verify individual
      source lines. A call alone cannot establish which branch ran or which

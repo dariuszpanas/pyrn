@@ -489,6 +489,10 @@ def _repo_caller_rel(
                         helper_callers.append((frame, external_helper))
                     if cached is not None:
                         if via_dependency and not (external_body or external_helper):
+                            # A dependency can cache a callback supplied by the
+                            # checkout. Let the call observer inspect its caller.
+                            if helper_callers is not None:
+                                helper_callers.append((frame, None))
                             return None
                         # Subsequent imports can reuse this module via sys.modules
                         # without repeating the observed read. Keep the input in
@@ -509,7 +513,7 @@ def _repo_caller_rel(
                         external_body = True
                     elif via_dependency and (type(mod_name) is not str or
                             mod_name.partition(".")[0] not in sys.stdlib_module_names):
-                        external_helper = frame.f_code
+                        external_helper = frame
         frame = frame.f_back
     return None
 

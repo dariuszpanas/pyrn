@@ -101,6 +101,48 @@ def _project_needs_calls(code, frame):
     return False
 
 
+def _plain_property(frame):
+    # An exact builtin property invokes its Python getter on every access.
+    # Use builtin type descriptors even for classes with custom metaclasses.
+    code = frame.f_code
+    if code.co_argcount == 1 and "." in code.co_qualname:
+        receiver = frame.f_locals.get(code.co_varnames[0])
+        for cls in type.__dict__["__mro__"].__get__(type(receiver)):
+            descriptor = type.__dict__["__dict__"].__get__(cls).get(code.co_name)
+            if descriptor is not None:
+                return (type(descriptor) is property and type(descriptor.fget) is FunctionType
+                        and descriptor.fget.__code__ is code)
+    return False
+
+
+def _descriptor_read(frame, getters):
+    # A cached attribute can be served without entering any callable, even
+    # when the initializing Python getter is visible. Check native property
+    # getters without resolving descriptors or calling application objects.
+    code = frame.f_code
+    if code.co_name in {"__get__", "__getattr__", "__getattribute__"}:
+        return True
+    if id(code) in getters and _plain_property(frame):
+        return False
+    if code.co_argcount and "." in code.co_qualname:
+        receiver = frame.f_locals.get(code.co_varnames[0])
+        for cls in type.__dict__["__mro__"].__get__(type(receiver)):
+            namespace = type.__dict__["__dict__"].__get__(cls)
+            descriptor = namespace.get(code.co_name)
+            if descriptor is None:
+                continue
+            if issubclass(type(descriptor), property):
+                return True
+            # Also recognize a separate getter, e.g. mode = property(get_mode).
+            if len(namespace) > 512:
+                return True
+            for member in namespace.values():
+                if (issubclass(type(member), property)
+                        and property.fget.__get__(member) is descriptor):
+                    return True
+    return False
+
+
 class _DependencyCalls:
     """Carry inputs through repeated calls, including native memoizing wrappers.
 
@@ -116,6 +158,7 @@ class _DependencyCalls:
         self.excluded_globals = excluded_globals
         self.armed = weakref.WeakValueDictionary()
         self.dependencies = weakref.WeakValueDictionary()
+        self.getters = weakref.WeakValueDictionary()
         self.deferred = weakref.WeakValueDictionary()
         self.pending = {}
         self.pending_names = set()
@@ -127,6 +170,9 @@ class _DependencyCalls:
 
     def observe_start(self, code, frame, dependency) -> bool:
         """True if this entry must stay observable on subsequent calls."""
+        if id(code) in self.getters:
+            self._replay(code)
+            return True
         if id(code) in _METADATA_CODE_IDS:
             # Native code can invoke a Python callback passed as a keyword or
             # a non-leading argument. Its entry still has the Python caller.
@@ -152,6 +198,11 @@ class _DependencyCalls:
         self.armed[id(code)] = code
         if dependency:
             self.dependencies[id(code)] = code
+            if _plain_property(frame):
+                # Attribute reads do not emit CALL. Keep the entry point of
+                # a plain Python getter observable for manual cache hits.
+                self.getters[id(code)] = code
+                return True
         return False
 
     def close(self, slot):
@@ -160,6 +211,7 @@ class _DependencyCalls:
             mon.set_local_events(slot, code, 0)
         self.armed.clear()
         self.dependencies.clear()
+        self.getters.clear()
         self.deferred.clear()
         self.reset_pending()
         mon.register_callback(slot, mon.events.CALL, None)
@@ -173,7 +225,31 @@ class _DependencyCalls:
     def remember(self, field, value):
         callers = []
         owner = self.tracer._dependency_owner(callers)
-        if owner is None:
+        if callers and callers[-1][1] is None:
+            # The read occurred inside project code. Walk back through local
+            # callbacks until reaching an external helper or native wrapper.
+            reader = frame = callers.pop()[0]
+            helper = None
+            while frame is not None:
+                if _descriptor_read(frame, self.getters):
+                    callers.append((frame, None))
+                    break
+                key = id(frame.f_code)
+                if key not in self.armed and key not in self.deferred:
+                    break
+                if helper is not None or (
+                    frame is not reader and self.pending
+                    and (frame.f_code.co_qualname, id(frame)) in self.pending
+                ):
+                    callers.append((frame, helper))
+                    if helper is not None and key not in self.dependencies:
+                        break
+                if key in self.dependencies:
+                    helper = frame
+                frame = frame.f_back
+            if not callers:
+                return False
+        elif owner is None:
             return False
         if field != "env_vars_read" or (
             self.temporary_env is not None and self.temporary_env(value)
@@ -194,11 +270,19 @@ class _DependencyCalls:
                 self.armed[key] = code
             self.deferred.clear()
         for frame, helper in callers:
+            if _descriptor_read(frame, self.getters) or (
+                helper is not None and _descriptor_read(helper, self.getters)
+            ):
+                # No future CALL is guaranteed. Share this input as we do
+                # when an imported module can retain it.
+                return True
             if id(frame.f_code) not in self.armed:
                 continue
             # The invoked Python body is available from the stack on an
             # actual read. Native wrappers can bypass that body on a hit.
-            if id(helper) in self.armed and not self._retain(helper, field, value):
+            if helper is not None and id(helper.f_code) in self.armed and not self._retain(
+                helper.f_code, field, value
+            ):
                 return True
             name = frame.f_code.co_qualname
             if name in self.factories:

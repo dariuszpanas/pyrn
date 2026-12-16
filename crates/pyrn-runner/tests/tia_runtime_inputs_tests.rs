@@ -447,6 +447,21 @@ def mode():
     return os.getenv("DEMO_SETTING")
 
 @lru_cache
+def through(callback):
+    return callback("DEMO_CALLBACK")
+
+def memoize(callback):
+    return lru_cache(callback)
+
+class Settings:
+    @property
+    def value(self):
+        if not hasattr(self, "_value"):
+            self._value = os.getenv("DEMO_PROPERTY")
+        return self._value
+settings = Settings()
+
+@lru_cache
 def entries():
     return os.listdir("data")
 
@@ -461,17 +476,29 @@ def stable():
     write(
         &root,
         "test_config.py",
-        r#"from vendor_settings import entries, flag, mode, stable, text
+        r#"import os
+from vendor_settings import entries, flag, memoize, mode, settings, stable, text, through
+
+def load(key): return os.getenv(key)
+def read(): return through(load)
+cached_load = memoize(load)
+def local(): return cached_load("DEMO_LOCAL")
 
 def test_prime():
     flag()
     mode()
+    read()
+    local()
+    os.path.basename(settings.value)
     entries()
     text()
+def test_callback(): assert read() == "good"
 def test_entries(): assert "added.txt" not in entries()
 def test_text(): assert text() == "good"
 def test_flag(): assert not flag()
+def test_local(): assert local() == "good"
 def test_mode(): assert mode() == "good"
+def test_property(): assert os.path.basename(settings.value) == "good"
 def test_stable(): assert stable()
 "#,
     );
@@ -481,9 +508,15 @@ def test_stable(): assert stable()
         "PYTHONPATH".into(),
         tmp.path().join("packages").to_string_lossy().into_owned(),
     );
-    opts.run
-        .env_overrides
-        .insert("DEMO_SETTING".into(), "good".into());
+    let settings = [
+        "DEMO_SETTING",
+        "DEMO_CALLBACK",
+        "DEMO_LOCAL",
+        "DEMO_PROPERTY",
+    ];
+    for setting in settings {
+        opts.run.env_overrides.insert(setting.into(), "good".into());
+    }
     // Exercise the self-contained plugin with no worker helpers on sys.path.
     write(
         tmp.path(),
@@ -514,11 +547,18 @@ def test_stable(): assert stable()
             .taint_reasons
             .contains("dynamic:external_file_read")
     );
-    assert!(
-        traces["test_config.py::test_mode"]
-            .env_vars_read
-            .contains("DEMO_SETTING")
-    );
+    for (name, setting) in ["mode", "callback", "local", "property"]
+        .into_iter()
+        .zip(settings)
+    {
+        let test = format!("test_config.py::test_{name}");
+        assert!(traces[&test].env_vars_read.contains(setting), "{test}");
+        assert!(
+            !traces["test_config.py::test_stable"]
+                .env_vars_read
+                .contains(setting)
+        );
+    }
     assert!(
         traces["test_config.py::test_entries"]
             .listed_dirs
@@ -530,18 +570,17 @@ def test_stable(): assert stable()
             .contains("data/value.txt")
     );
     let stable = &traces["test_config.py::test_stable"];
-    assert!(!stable.env_vars_read.contains("DEMO_SETTING"));
     assert!(!stable.taint_reasons.contains("dynamic:external_file_read"));
     // Metadata and ordinary directory listings must run. The environment
     // reader, tracked file reader and unrelated helper can reuse their passes.
-    seed_and_check_reuse(&opts, 6, 3).await;
+    seed_and_check_reuse(&opts, 9, 6).await;
     write(&root, "flag", "");
-    opts.run
-        .env_overrides
-        .insert("DEMO_SETTING".into(), "bad".into());
+    for setting in settings {
+        opts.run.env_overrides.insert(setting.into(), "bad".into());
+    }
     opts.cache = true;
     let after = execute_unified_run(&opts).await.unwrap();
-    assert_eq!(after.report.failed, 2, "{:?}", after.report.results);
+    assert_eq!(after.report.failed, 5, "{:?}", after.report.results);
     assert!(after.report.results.iter().any(|row| {
         row.nodeid == "test_config.py::test_stable" && row.outcome == TestOutcome::Cached
     }));
@@ -551,15 +590,96 @@ def test_stable(): assert stable()
     compare_failures(
         &opts,
         &[
+            "test_config.py::test_callback",
             "test_config.py::test_entries",
             "test_config.py::test_flag",
+            "test_config.py::test_local",
             "test_config.py::test_mode",
+            "test_config.py::test_property",
             "test_config.py::test_text",
         ],
-        6,
-        6,
+        9,
+        9,
     )
     .await;
+}
+
+#[tokio::test]
+async fn cached_descriptors_keep_inputs_when_later_reads_have_no_call_event() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        tmp.path(),
+        "packages/vendor_settings.py",
+        r#"import os
+from functools import cached_property, lru_cache
+
+class Settings:
+    @cached_property
+    def mode(self): return os.getenv("DEMO_SETTING")
+
+    @property
+    @lru_cache
+    def region(self): return os.getenv("DEMO_REGION")
+
+    @lru_cache
+    def get_zone(self): return os.getenv("DEMO_ZONE")
+    zone = property(get_zone)
+
+settings = Settings()
+"#,
+    );
+    write(
+        &root,
+        "test_config.py",
+        r#"import os
+from functools import cached_property
+from vendor_settings import settings
+
+class Local:
+    @cached_property
+    def mode(self): return os.getenv("DEMO_LOCAL")
+local = Local()
+
+def test_prime():
+    os.path.basename(settings.mode)
+    os.path.basename(settings.region)
+    os.path.basename(settings.zone)
+    os.path.basename(local.mode)
+def test_local(): assert os.path.basename(local.mode) == "good"
+def test_mode(): assert os.path.basename(settings.mode) == "good"
+def test_region(): assert os.path.basename(settings.region) == "good"
+def test_zone(): assert os.path.basename(settings.zone) == "good"
+"#,
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    let cases = [
+        ("DEMO_LOCAL", "test_config.py::test_local"),
+        ("DEMO_SETTING", "test_config.py::test_mode"),
+        ("DEMO_REGION", "test_config.py::test_region"),
+        ("DEMO_ZONE", "test_config.py::test_zone"),
+    ];
+    for (key, _) in cases {
+        opts.run.env_overrides.insert(key.into(), "good".into());
+    }
+    opts.trace_out = Some(tmp.path().join("baseline.json"));
+    seed_and_check_reuse(&opts, 5, 5).await;
+    // Check each input independently so that a shared fallback on one
+    // descriptor cannot mask a missing dependency on another.
+    let index = DynamicTraceIndex::load_json(&opts.trace_out.take().unwrap()).unwrap();
+    for (key, case) in cases {
+        assert!(
+            index.by_base_nodeid[case].env_vars_read.contains(key),
+            "{case}"
+        );
+        opts.run.env_overrides.insert(key.into(), "bad".into());
+    }
+    compare_failures(&opts, &cases.map(|(_, case)| case), 5, 5).await;
 }
 
 #[tokio::test]
