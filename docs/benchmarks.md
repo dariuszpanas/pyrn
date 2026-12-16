@@ -1,5 +1,108 @@
 # Benchmarks
 
+## Unreleased PyRN 0.8.0
+
+On 12 physical cores, [PyRN at `a75b306`](https://github.com/dariuszpanas/pyrn/commit/a75b3063fa4ae4e0665cb4f370364dbf0de15bb5)
+ran **32,945 cases in 189.85 seconds with result caching off**.
+Serial pytest took 494.62 seconds and pytest-xdist took 141.39 seconds.
+With `--cache`, PyRN took 197.65 seconds cold and 188.81 seconds warm.
+**No warm run reused a result** in these five suites.
+
+Without result caching, PyRN finished sooner than serial pytest on every
+suite. It beat xdist on Flask and Rich. FastAPI and django-ray accounted
+for most of the extra time relative to xdist.
+
+### One worker per core
+
+Times include startup, collection, execution and report writing. Each suite
+used 12 workers except for serial pytest. We measured serial pytest and
+uncached PyRN once each. The last three columns give the median of two
+runs. Totals use unrounded times.
+
+| Suite | Cases | Serial pytest | PyRN without cache | pytest-xdist | PyRN cold | PyRN warm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flask | 494 | 2.32 s | 1.27 s | 2.90 s | 3.72 s | 2.42 s |
+| Rich | 981 | 6.58 s | 3.52 s | 5.33 s | 7.33 s | 7.23 s |
+| Pydantic | 13,573 | 60.54 s | 36.54 s | 31.98 s | 37.11 s | 30.90 s |
+| FastAPI | 5,222 | 111.94 s | 51.12 s | 27.87 s | 51.24 s | 49.89 s |
+| django-ray | 12,675 | 313.24 s | 97.41 s | 73.32 s | 98.24 s | 98.36 s |
+| **Total** | **32,945** | **494.62 s** | **189.85 s** | **141.39 s** | **197.65 s** | **188.81 s** |
+
+### Two workers per core
+
+Using both hardware threads per core gave each tool 24 workers. All five
+suites used the requested worker count in both configurations. No worker
+restarted. The extra workers increased total time for both runners.
+
+| Suite | pytest-xdist | PyRN cold | PyRN warm |
+| --- | ---: | ---: | ---: |
+| Flask | 4.18 s | 3.93 s | 3.05 s |
+| Rich | 6.43 s | 7.94 s | 8.16 s |
+| Pydantic | 40.48 s | 41.28 s | 40.30 s |
+| FastAPI | 32.33 s | 61.92 s | 61.49 s |
+| django-ray | 87.77 s | 111.12 s | 110.79 s |
+| **Total** | **171.19 s** | **226.19 s** | **223.80 s** |
+
+### Why warm runs repeated the tests
+
+A warm run starts a new process with the previous result cache and no edits.
+Check the [cache diagnostics](caching.md) before attributing a faster
+second run to reuse.
+
+- Flask changed the pytest plugin registry during the run. PyRN could
+  not establish that the next run would use the same hooks.
+- Rich used the working directory at import time and accessed attributes
+  dynamically. PyRN could not verify all those inputs.
+- FastAPI, Pydantic and django-ray used hooks that inspected or changed
+  the collected suite. Each worker collected the full selection before
+  executing its share. Serving a subset from cache could change the
+  collection seen by those hooks.
+
+### Small suites and startup
+
+With plugin autoload disabled, we alternated four runs of
+`python -m pytest -q` and `pyrn run --quiet --json-out report.json` on the 12 cores.
+The medians include the first run. PyRN chose the worker count automatically
+and wrote a JSON report. Both commands ran without result caching.
+
+| Cases | pytest | PyRN | PyRN worker budget by run |
+| ---: | ---: | ---: | --- |
+| 3 | 371 ms | 470 ms | 1, 1, 1, 1 |
+| 240 | 629 ms | 783 ms | 2, 1, 1, 1 |
+
+The three assertions shared one module. The larger sample had 24 modules
+with ten tests each. Each generated test ran one short assertion.
+These timings include process startup and plugin initialization.
+
+### Development build and controls
+
+- We built the CLI with `cargo build --release --locked -p pyrn-cli`.
+  Its manifest still reported 0.7.0. We measured the
+  [released binary](#released-pyrn-070) on a different VM. Use the xdist controls
+  from the same run for comparisons.
+- On December 16, 2026 (UTC), one dedicated Google Colab v5e1 TPU
+  instance supplied 12 AMD EPYC 7B13 host cores with 24 hardware threads
+  and no CPU quota. The TPU did no test computation. We pinned the
+  processes to the same CPUs and ran one command at a time.
+- We used the [same suite revisions](#results-by-suite) and
+  [suite settings](#suite-settings) as the released benchmark, with
+  CPython 3.12.15, pytest 9.1.1 or 9.2.0 and pytest-xdist 3.8.0.
+  For this comparison both runners loaded the Pydantic profile that
+  normalizes unstable parameter IDs and rejects collisions. The serial
+  control ran pytest with the same recorder and `-n 0`.
+- For each suite and worker count we ran xdist, two independent pairs
+  of cold and warm PyRN runs, then xdist again. The paired PyRN runs used
+  `--role verify --tier strict --cache --trace-granularity symbol`.
+  Each cold run started with an empty result cache. The separate uncached
+  pass used the same role and tier without `--cache`.
+- One 12-worker Rich run failed its [broken pipe test](https://github.com/Textualize/rich/blob/3a109ccdffe5b2d0e30684a304fbd388e99ce57b/tests/test_console.py#L1005-L1022).
+  We excluded that incomplete series and reran all six commands on a fresh
+  checkout of the same revision, including both xdist controls.
+- The 60 paired measurements and 10 single-pass controls agreed on
+  normalized test IDs and outcomes. Each full run had **32,362 passes,
+  545 skips and 38 expected failures**. PyRN also recorded nine skipped
+  FastAPI modules and three skipped Pydantic modules separately.
+
 ## Released PyRN 0.7.0
 
 With one worker per physical core, [PyRN 0.7.0](https://github.com/dariuszpanas/pyrn/releases/tag/v0.7.0)
