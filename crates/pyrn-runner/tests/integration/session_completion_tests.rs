@@ -160,6 +160,201 @@ def test_after():
 }
 
 #[tokio::test]
+async fn cache_only_boot_enumeration_retains_opaque_items_and_rechecks_them() {
+    let Some(python) = test_python() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    fixture(
+        &repo,
+        "import os\ndef pytest_configure(config):\n    config.snapshot = dict(os.environ)\n",
+        "import os\ndef test_setting(pytestconfig):\n    assert pytestconfig.snapshot.get('TEST_APP_BOOT_INPUT') != 'bad'\n    os.getenv('TEST_APP_ITEM_INPUT')\n",
+    );
+    fs::write(repo.join("tests/test_more.py"), "def test_more(): pass\n").unwrap();
+    let mut opts = options(&repo, &cache, &python, false);
+    opts.run.trace_granularity = "symbol".into();
+    for _ in 0..2 {
+        let out = execute_unified_run(&opts).await.unwrap();
+        let report = &out.report;
+        assert_eq!(
+            (
+                report.exit_code,
+                report.passed,
+                report.tests_cached,
+                out.cache_seeded
+            ),
+            (0, 2, 0, 0)
+        );
+        assert_eq!(report.traces.len(), 2);
+        for tr in &report.traces {
+            assert!(tr.taint_reasons.iter().any(|s| s == "dynamic:environ_iter"));
+            assert!(
+                tr.taint_reasons
+                    .iter()
+                    .any(|s| s == "dynamic:seed_trace_omitted"),
+                "{tr:?}"
+            );
+            assert!(tr.executed_symbols.is_empty());
+        }
+        assert!(!report.trace_symbols_verified);
+    }
+    opts.tia = true;
+    opts.changed_files = vec!["README.md".to_owned()];
+    opts.run
+        .env_overrides
+        .insert("TEST_APP_BOOT_INPUT".into(), "bad".into());
+    let run = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(
+        (
+            run.report.exit_code,
+            run.report.failed,
+            run.report.tests_cached
+        ),
+        (1, 1, 0)
+    );
+    opts.tia = false;
+    opts.run.env_overrides.remove("TEST_APP_BOOT_INPUT");
+    opts.trace_out = Some(temp.path().join("observed.json"));
+    let explicit = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(explicit.report.exit_code, 0);
+    assert!(
+        explicit
+            .report
+            .traces
+            .iter()
+            .any(|tr| tr.env_vars_read.contains("TEST_APP_ITEM_INPUT"))
+    );
+}
+
+#[tokio::test]
+async fn cache_only_trace_stops_peer_items_and_keeps_requested_order_and_observations() {
+    let Some(python) = test_python() else { return };
+    for mode in ["cache", "trace", "tia"] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let cache = temp.path().join("cache");
+        fixture(
+            &repo,
+            "",
+            r#"from arrivals import arrive, directory
+
+def test_register(pytestconfig):
+    arrive('registration')
+    plugin = object()
+    pytestconfig.pluginmanager.register(plugin, 'temporary')
+    pytestconfig.pluginmanager.unregister(plugin)
+    (directory / 'registered').touch()
+"#,
+        );
+        // Record the first two assignments without relying on relative boot
+        // times. Keep the first peer in its unit until registration occurs.
+        fs::write(
+            repo.join("arrivals.py"),
+            r#"from pathlib import Path
+from time import monotonic, sleep
+
+directory = Path(__file__).resolve().parent.parent
+def arrive(name):
+    for i in range(3):
+        try:
+            with (directory / str(i)).open('x') as f:
+                f.write(name)
+            break
+        except FileExistsError:
+            continue
+    end = monotonic() + 10
+    ready = 'registered' if name != 'registration' and (directory / 'sync').exists() else '1'
+    while not (directory / ready).exists():
+        assert monotonic() < end
+        sleep(0.01)
+"#,
+        )
+        .unwrap();
+        for name in ["first", "second"] {
+            let mut tests =
+                format!("from arrivals import arrive\ndef test_start(): arrive('{name}')\n");
+            for i in 0..20 {
+                tests.push_str(&format!("def test_{i}(): assert sum(range(10)) == 45\n"));
+            }
+            fs::write(repo.join(format!("tests/test_{name}.py")), tests).unwrap();
+        }
+        let mut opts = options(&repo, &cache, &python, false);
+        opts.run.workers = Some(2);
+        opts.run.shard_heavy = false;
+        opts.run.trace_granularity = "symbol".into();
+        if mode == "trace" {
+            opts.trace_out = Some(temp.path().join("observed.json"));
+        } else if mode == "tia" {
+            opts.tia = true;
+            opts.changed_files = vec!["arrivals.py".to_owned()];
+        } else {
+            fs::write(temp.path().join("sync"), "").unwrap();
+        }
+        let out = execute_unified_run(&opts).await.unwrap();
+        let report = &out.report;
+        assert_eq!(
+            (report.exit_code, report.passed),
+            (0, 43),
+            "{mode}: {report:?}"
+        );
+        assert!(report.dynamic_plugin_registered);
+        assert_eq!((report.tests_cached, out.cache_seeded), (0, 0));
+        let first_wave = ["0", "1"].map(|p| fs::read_to_string(temp.path().join(p)).unwrap());
+        assert_eq!(
+            first_wave.iter().any(|s| s == "registration"),
+            mode == "cache",
+            "{mode}: {first_wave:?}"
+        );
+        if mode == "cache" {
+            assert!(
+                report
+                    .traces
+                    .iter()
+                    .any(|t| t.nodeid.ends_with("::test_start"))
+            );
+            assert!(
+                !report
+                    .traces
+                    .iter()
+                    .any(|t| t.nodeid.ends_with("::test_19"))
+            );
+            assert!(!report.trace_symbols_verified);
+        } else {
+            assert_eq!(report.traces.len(), 43);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cache_only_trace_keeps_clean_peers_when_registration_is_never_called() {
+    let Some(python) = test_python() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let cache = temp.path().join("cache");
+    fixture(
+        &repo,
+        "",
+        "def optional(config): config.pluginmanager.register(object())\ndef test_unused(): pass\n",
+    );
+    for name in ["first", "second"] {
+        fs::write(
+            repo.join(format!("tests/test_{name}.py")),
+            "def test_clean(): assert True\n",
+        )
+        .unwrap();
+    }
+    let mut opts = options(&repo, &cache, &python, false);
+    opts.run.workers = Some(2);
+    let cold = execute_unified_run(&opts).await.unwrap();
+    assert!(!cold.report.dynamic_plugin_registered);
+    assert_eq!((cold.report.passed, cold.report.traces.len()), (3, 3));
+    assert!(cold.report.trace_symbols_verified);
+    let warm = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(warm.report.exit_code, 0);
+    assert!(warm.report.tests_cached >= 2, "{:?}", warm.report.results);
+}
+
+#[tokio::test]
 async fn cache_only_trace_stops_during_collection_without_skipping_failures() {
     let Some(python) = test_python() else { return };
     let temp = tempfile::tempdir().unwrap();

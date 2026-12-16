@@ -256,6 +256,11 @@ the session contains a specific number of items requires the full selection.
 When PyRN cannot establish that a hook works independently, it keeps
 the complete inventory.
 
+Check `schedule_diagnostics.collection_hook_scope` in the JSON report.
+The values `independent`, `per_worker` and `serial` distinguish incremental
+collection from a full selection on each worker or a single shared session.
+Fixture ownership and the worker budget can further limit parallelism.
+
 For a parallel run that needs this inventory, each worker collects once.
 PyRN passes pytest directory roots when they cover the selected files
 and preserve ignore rules. Explicit file selections and ambiguous directory

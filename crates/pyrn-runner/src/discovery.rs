@@ -28,6 +28,7 @@ pub(crate) mod collection_hooks;
 mod grouping;
 mod scalar_bindings;
 mod stdlib_digest;
+mod subprocess;
 
 pub(crate) use grouping::PackageGrouping;
 
@@ -336,6 +337,8 @@ pub(crate) struct FileHints {
     pub has_strict_module_hook: bool,
     pub has_stateful_class: bool,
     pub has_blocking_io: bool,
+    subprocess_tests: usize,
+    check_inventory_scope: bool,
     has_shared_parametrization_scope: bool,
     may_parametrize_package_fixture: bool,
 }
@@ -546,30 +549,34 @@ impl<'ast> Visitor<'ast> for ParametrizationScopes {
     }
 }
 
-#[derive(Default)]
-struct AsyncFunctionFinder {
+struct AsyncFunctionFinder<'a> {
+    python_functions: &'a [String],
     found: bool,
 }
 
-impl<'a> Visitor<'a> for AsyncFunctionFinder {
+impl<'a> Visitor<'a> for AsyncFunctionFinder<'_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         if self.found {
             return;
         }
-        if matches!(stmt, Stmt::FunctionDef(definition) if definition.is_async) {
-            self.found = true;
-        } else {
-            visitor::walk_stmt(self, stmt);
+        if let Stmt::FunctionDef(definition) = stmt {
+            if definition.is_async {
+                self.found = true;
+                return;
+            }
+            // A synchronous test can define local async application callbacks.
+            // They are not collected by pytest or given the plugin's test loop.
+            // Still walk non-test factories that can return an async test.
+            if matches_pytest_name_pattern(definition.name.as_str(), self.python_functions, "test_")
+            {
+                return;
+            }
         }
+        visitor::walk_stmt(self, stmt);
     }
 }
 
-fn mentions_async_function(content: &str) -> bool {
-    // Preserve the existing conservative signal for ordinary spelling. Parse the less common
-    // token layouts, including tabs and explicit line continuations, using Python's grammar.
-    if content.contains("async def ") {
-        return true;
-    }
+fn mentions_async_function(content: &str, python_functions: &[String]) -> bool {
     if !identifier_in_source(content, "async") {
         return false;
     }
@@ -577,7 +584,10 @@ fn mentions_async_function(content: &str) -> bool {
         // Unsupported syntax cannot prove that a potential async definition is absent.
         return true;
     };
-    let mut finder = AsyncFunctionFinder::default();
+    let mut finder = AsyncFunctionFinder {
+        python_functions,
+        found: false,
+    };
     finder.visit_body(&parsed.syntax().body);
     finder.found
 }
@@ -617,6 +627,8 @@ fn detect_file_hints(content: &str) -> FileHints {
         has_strict_module_hook,
         has_stateful_class,
         has_blocking_io,
+        subprocess_tests: 0,
+        check_inventory_scope: false,
         has_shared_parametrization_scope: overrides.module || parametrization_requires_whole_file,
         may_parametrize_package_fixture: overrides.package_or_unknown,
     }
@@ -785,6 +797,20 @@ pub fn has_stateful_class(path: &Path) -> bool {
 
 pub(crate) fn file_has_blocking_io(path: &Path) -> bool {
     lookup_file_hints(path).has_blocking_io
+}
+
+/// Only discovery knows the active plugin set and import roots. A missing
+/// entry must not authorize a speculative split or require another file read.
+pub(crate) fn recorded_sharding_hints(path: &Path) -> (usize, bool) {
+    file_hints_cache()
+        .read()
+        .ok()
+        .and_then(|hints| {
+            hints
+                .get(path)
+                .map(|h| (h.subprocess_tests, h.check_inventory_scope))
+        })
+        .unwrap_or_default()
 }
 
 /// Normalize path to forward-slash repository-relative string.
@@ -8693,7 +8719,7 @@ fn advance_py_string_or_comment(
 
 /// Return `true` if `code` invokes `callee` (either bare `ident(` or dotted `a.b(`) outside string
 /// literals and comments with identifier-boundary matching.
-fn contains_py_call_outside_strings(code: &str, callee: &str) -> bool {
+pub(crate) fn contains_py_call_outside_strings(code: &str, callee: &str) -> bool {
     if !code.contains('(') || !code.contains(callee) {
         return false;
     }
@@ -21925,10 +21951,11 @@ fn resolve_cli_plugins_fixture_summary_cached(
     cache_dir: Option<&Path>,
     use_shared_cache: bool,
     counters: &mut PluginCacheCounters,
-) -> ConftestFixtureSummary {
+) -> (ConftestFixtureSummary, bool) {
     if active_plugins.is_empty() {
-        return ConftestFixtureSummary::default();
+        return Default::default();
     }
+    let mut check_inventory_scope = false;
     let mut combined = ConftestFixtureSummary::default();
     let shared_plugin_cache =
         use_shared_cache.then(|| SharedDiscoveryCache::new(root_canon, pythonpath));
@@ -21968,11 +21995,15 @@ fn resolve_cli_plugins_fixture_summary_cached(
                 .or_insert_with(|| is_installed_external_plugin_path(root_canon, &target_canon));
             let is_cacheable_plugin =
                 is_ext_plugin || !crate::isolation::path_is_within(&target_canon, root_canon);
-            let sub = if let Some(known) = if is_ext_plugin {
+            let sub = if let Some(mut known) = if is_ext_plugin {
                 known_installed_pytest11_summary(root_canon, plug, &target_canon)
             } else {
                 None
             } {
+                // Keep an audited external provider's speculative module flag
+                // separate. Ordinary workers still pin it. A full inventory
+                // can check the final fixture closures on every worker.
+                check_inventory_scope |= std::mem::take(&mut known.dynamic_module_scope);
                 known
             } else if let Some(cd) = cache_dir
                 && is_cacheable_plugin
@@ -22102,7 +22133,7 @@ fn resolve_cli_plugins_fixture_summary_cached(
             combined.has_dynamic_startup_hook = true;
         }
     }
-    combined
+    (combined, check_inventory_scope)
 }
 
 /// Per-file ancestor `conftest.py` isolation metadata used by the scheduler and warm daemon to
@@ -25696,7 +25727,7 @@ fn discover_test_files_inner(
         &plugin_pythonpath,
     );
     let use_shared_cache = !env_with_cache.disable_shared_discovery_cache;
-    let cli_plugin_summary = resolve_cli_plugins_fixture_summary_cached(
+    let (cli_plugin_summary, check_inventory_scope) = resolve_cli_plugins_fixture_summary_cached(
         &root_canon,
         &all_active_plugins,
         &plugin_pythonpath,
@@ -25915,7 +25946,14 @@ fn discover_test_files_inner(
                 && (content.contains("mark.anyio") || content.contains("anyio_backend")))
             || (is_py
                 && (has_asyncio_loop || has_anyio_loop)
-                && mentions_async_function(&content));
+                && mentions_async_function(&content, &cfg.python_functions));
+        // Every other blocker (including unresolved requests and local
+        // dynamic registrations) wins over speculative external scope.
+        file_hints.check_inventory_scope = check_inventory_scope
+            && is_py
+            && !has_module_fixture
+            && !file_hints.has_strict_module_hook;
+        let has_module_fixture = has_module_fixture || check_inventory_scope;
         if uses_conftest_package || direct_pkg || !package_fixture_roots.is_empty() {
             file_hints.has_strict_module_hook = true;
         }
@@ -25954,6 +25992,18 @@ fn discover_test_files_inner(
         } else {
             ResourceLane::Hermetic
         };
+
+        if lane == ResourceLane::Hermetic
+            && is_py
+            && !file_hints.has_strict_module_hook
+            && !file_hints.has_stateful_class
+            && estimated_tests >= 2
+        {
+            file_hints.subprocess_tests = subprocess::decorated_tests(
+                &root_canon, abs_path, &content, &cfg.python_functions, &search_pythonpath,
+                shared_discovery_cache.as_ref(),
+            );
+        }
 
         let (is_io_heavy, work_ms) = if lane != ResourceLane::SerialExternal {
             let ms = if lane == ResourceLane::SqliteDjango {
@@ -29839,6 +29889,16 @@ mod tests {
             .map(|i| format!("async def test_async_{i:02}():\n    assert {i} >= 0\n"))
             .collect();
         fs::write(root.join("tests/test_async.py"), &async_32).unwrap();
+        fs::write(
+            root.join("tests/test_application.py"),
+            "def test_sync():\n    async def lifespan(app): yield\n    assert lifespan\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_generated.py"),
+            "def factory():\n    async def case(): pass\n    return case\ntest_async = factory()\n",
+        )
+        .unwrap();
         let async_header_variants = [
             ("spaces", "async  def "),
             ("tabs", "async\tdef\t"),
@@ -29914,6 +29974,8 @@ mod tests {
             find("tests/test_async.py").has_module_fixture,
             "async test file must pin when pytest_asyncio is active"
         );
+        assert!(!find("tests/test_application.py").has_module_fixture);
+        assert!(find("tests/test_generated.py").has_module_fixture);
         for (variant, _) in async_header_variants {
             assert!(
                 find(&format!("tests/test_async_{variant}.py")).has_module_fixture,

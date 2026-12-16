@@ -17,7 +17,8 @@ WORKER = Path(__file__).resolve().parents[1] / "python" / "pyrn_worker.py"
 
 
 @contextlib.contextmanager
-def inventory(root, paths, *, static=None, splits=None, invocation_dir=None, finish_error=None, **options):
+def inventory(root, paths, *, static=None, splits=None, invocation_dir=None, finish_error=None,
+              late_seed_veto=False, **options):
     env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONWARNINGS"):
         env.pop(name, None)
@@ -45,6 +46,8 @@ def inventory(root, paths, *, static=None, splits=None, invocation_dir=None, fin
                         return data
 
                     receive("hello")
+                    if late_seed_veto:
+                        client.sendall(b'{"cmd":"stop_seed_trace"}\n')
                     send(
                         "run_unit", paths=paths, full_inventory=True, shard_index=0, shard_total=2,
                         shard_positions=static or list(range(len(paths))),
@@ -74,6 +77,37 @@ def inventory(root, paths, *, static=None, splits=None, invocation_dir=None, fin
             finally:
                 if process.poll() is None:
                     process.kill()
+
+
+def test_late_seed_veto_does_not_cancel_the_next_traced_unit_or_its_assignments(tmp_path):
+    (tmp_path / "test_a.py").write_text("def test_a(): pass\n")
+    with inventory(tmp_path, ["test_a.py"], late_seed_veto=True, trace=True) as (_, assign):
+        _, results = assign([[0, 0]], final=True)
+        assert results[0]["outcome"] == "passed" and "trace" in results[0]
+
+
+def test_seed_veto_probe_only_peeks_at_complete_commands(monkeypatch):
+    cls = runpy.run_path(str(WORKER))["_JsonChannel"]
+    channel = cls.__new__(cls)
+    for data, veto in [
+        (b'{"cmd":"stop_seed_trace"}\n', True),
+        (b'{"cmd":"stop_seed_trace"}', False),
+        (b'{"cmd":"shutdown"}\n', False),
+        (b'{"cmd":"assign_inventory","jobs":[]}\n', False),
+    ]:
+        with contextlib.ExitStack() as stack:
+            reader, writer = (stack.enter_context(s) for s in socket.socketpair())
+            channel._sock = reader
+            writer.sendall(data)
+            writer.shutdown(socket.SHUT_WR)
+            assert channel.seed_veto_pending() is veto
+            assert reader.recv(256) == data
+
+    def unavailable(*args):
+        raise ValueError("descriptor exceeds select limit")
+
+    monkeypatch.setitem(cls.seed_veto_pending.__globals__, "_socket_ready", unavailable)
+    assert not channel.seed_veto_pending()
 
 
 def test_directory_inventory_keeps_transitive_owners_without_joining_other_jobs(tmp_path):

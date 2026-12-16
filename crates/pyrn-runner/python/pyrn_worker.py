@@ -36,6 +36,8 @@ import sys
 import time
 import warnings
 from pathlib import Path
+from select import select as _socket_ready
+from socket import MSG_PEEK as _peek
 from types import ModuleType
 from typing import Any, Iterator
 
@@ -135,6 +137,8 @@ def _matches_nodeid(nid: str, selectors: set[str]) -> bool:
 class _JsonChannel:
     """Line-delimited JSON channel over a dedicated loopback TCP socket."""
 
+    _SEED_VETO = b'{"cmd":"stop_seed_trace"}\n'
+
     def __init__(self, host: str, port: int) -> None:
         self._sock = socket.create_connection((host, port), timeout=30.0)
         self._sock.settimeout(None)
@@ -164,6 +168,16 @@ class _JsonChannel:
         if not line:
             return None
         return json.loads(line)
+
+    def seed_veto_pending(self) -> bool:
+        # No blocking round trip. Peek only; ordinary command processing
+        # retains ownership of partial frames, inventory replies and shutdown.
+        try:
+            return bool(_socket_ready([self._sock], [], [], 0)[0]) and (
+                self._sock.recv(len(self._SEED_VETO), _peek) == self._SEED_VETO
+            )
+        except (OSError, ValueError):
+            return False
 
     def close(self) -> None:
         for handle in (self._wfile, self._rfile, self._sock):
@@ -916,21 +930,29 @@ def main() -> int:
     baseline_plugins: set[int] = {id(p) for p in plugin_manager.get_plugins()}
     saw_dynamic_plugin_register = False
     trace_for_seed_only = False
+    boot_enumerated_env = (
+        tracer is not None and tracer.tool_id is not None and _TRACE._AUDIT_HOOK_INSTALLED
+        and "dynamic:environ_iter" in tracer._boot_collect_cap.taint_reasons
+    )
     trace_enabled = False
     orig_pm_register = plugin_manager.register
     orig_pm_unregister = plugin_manager.unregister
 
+    def _stop_seed_trace() -> None:
+        nonlocal trace_enabled
+        trace_enabled = False
+        tracer.untraced_imports_occurred = True
+        tracer.uninstall()
+
     def _plugin_changed() -> None:
-        nonlocal saw_dynamic_plugin_register, trace_enabled
+        nonlocal saw_dynamic_plugin_register
         saw_dynamic_plugin_register = True
         if (trace_for_seed_only and trace_enabled and tracer is not None
                 and _TRACE._ACTIVE_TRACER is tracer):
             # A restored plugin cannot undo the veto. Tell the supervisor
             # before dropping any evidence, even if the current item crashes.
             chan.send({"event": "dynamic_plugin_registered"})
-            trace_enabled = False
-            tracer.untraced_imports_occurred = True
-            tracer.uninstall()
+            _stop_seed_trace()
 
     def _tracked_pm_unregister(plugin: Any = None, name: str | None = None) -> Any:
         removed = orig_pm_unregister(plugin=plugin, name=name)
@@ -1058,6 +1080,10 @@ def main() -> int:
             if msg is None:
                 break
             cmd = msg.get("cmd")
+            if cmd == "stop_seed_trace":
+                # The previous unit either peeked at this command or finished
+                # first. Never apply a late veto to a subsequent unit.
+                continue
             if cmd == "ping":
                 chan.send({
                     "event": "pong",
@@ -1170,6 +1196,10 @@ def main() -> int:
             changed_paths: list[str] = msg.get("changed_paths") or []
             trace_enabled = bool(msg.get("trace", False))
             trace_for_seed_only = msg.get("trace_for_seed_only") is True
+            poll_seed_veto = (
+                trace_for_seed_only and msg.get("poll_seed_veto") is True
+                and not msg.get("inventory_splits")
+            )
             trace_granularity: str = str(msg.get("trace_granularity") or "file")
             trace_symbols: bool = bool(msg.get("trace_symbols", True))
             unit_reflect_lines: Any = msg.get("reflect_symbol_lines")
@@ -1337,6 +1367,16 @@ def main() -> int:
             _session._prepare_fixturemanager_for_unit(session, py_config, saved_session_fdefs)
             db_before_ms = float(db_stats["db_setup_ms"])
             hits_before = int(db_stats["db_template_hits"])
+
+            # A startup enumeration is inherited by every test here. No
+            # individual test on this worker can produce a reusable result.
+            # Keep an explicit opaque record for each item so later impact
+            # selection still checks it, including on a clean Git diff.
+            omit_seed_observations = (
+                trace_enabled and trace_for_seed_only and boot_enumerated_env and not collect_only
+            )
+            if omit_seed_observations:
+                trace_enabled = False
 
             if trace_enabled:
                 if tracer is None:
@@ -1697,6 +1737,7 @@ def main() -> int:
             empty_files: list[dict[str, Any]] = []
             if (
                 explicit_nodeids is None
+                and not omit_seed_observations
                 and _TRACE._AUDIT_HOOK_INSTALLED
                 and not _TRACE._UNVERIFIED_AUDIT_CALLBACK
                 and shard_index == 0
@@ -1874,6 +1915,8 @@ def main() -> int:
                         }
                     )
 
+                    if trace_enabled and poll_seed_veto and chan.seed_veto_pending():
+                        _stop_seed_trace()
                     observe_item = trace_enabled and not closed_output
                     if observe_item:
                         tracer.begin_test(item)
@@ -1937,6 +1980,16 @@ def main() -> int:
                             tracer, tracer.active, tracer.collect_cap, "dynamic:late_package_scope"
                         )
                     trace_rec = tracer.end_test(res["outcome"]) if observe_item else None
+                    if omit_seed_observations:
+                        boot = tracer._boot_collect_cap
+                        trace_rec = {
+                            "nodeid": item.nodeid,
+                            "file_path": _normalize_repo_rel(item.path, root_str, root_lower)
+                            or str(item.path).replace("\\", "/"),
+                            "outcome": res["outcome"],
+                            "duration_ms": res["setup_ms"] + res["call_ms"] + res["teardown_ms"],
+                            "taint_reasons": sorted(boot.taint_reasons | {"dynamic:seed_trace_omitted"}),
+                        }
                     if interrupted is not None:
                         trace_rec = None
 

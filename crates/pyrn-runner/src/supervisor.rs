@@ -1724,6 +1724,7 @@ pub async fn execute_cold_run_with_exclusions(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ColdCache<'a> {
     pub(crate) item_checks: Option<&'a BTreeMap<String, String>>,
+    pub(crate) seed_sources: Option<&'a dyn pyrn_core::TreeSource>,
     pub(crate) trace_for_seed_only: bool,
 }
 
@@ -2321,6 +2322,22 @@ async fn execute_cold_run_inner(
         lanes.push(ResourceLane::Hermetic);
     }
 
+    if cold_cache.trace_for_seed_only
+        && cfg.trace
+        && !cfg.collect_only
+        && !cfg.failed_first
+        && !cfg.last_failed
+        && cfg.maxfail.is_none_or(|limit| limit == 0)
+        && cfg.markers.is_none()
+        && cfg.keyword.is_none()
+        && cfg.explicit_nodeids_by_file.is_none()
+        && resolved_targets.explicit_nodeids_by_file.is_empty()
+        && resolved_targets.whole_files.is_empty()
+        && resolved_targets.whole_dirs.len() <= 1
+        && let Some(tree) = cold_cache.seed_sources
+    {
+        queue.prefer_plugin_registration(tree, herm_w, &spawn_spec.extra_pytest_args);
+    }
     if let (Some(graph), Some(hints)) = (graph, reflection_hints.as_ref())
         && cfg.markers.is_none()
         && cfg.keyword.is_none()
@@ -2604,6 +2621,7 @@ struct PoolExecState {
     testrun_uid: String,
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
     trace_for_seed_only: bool,
+    poll_seed_veto: bool,
     item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
     shared_collected: Arc<Mutex<Vec<String>>>,
@@ -2713,6 +2731,7 @@ impl PoolExecState {
             shared_queue: Arc::new(Mutex::new(queue)),
             item_checks: None,
             trace_for_seed_only: false,
+            poll_seed_veto: false,
             shared_results: Arc::new(Mutex::new(Vec::new())),
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
@@ -2789,6 +2808,7 @@ impl PoolExecState {
         let ndjson = cfg.ndjson;
         let trace = cfg.trace;
         let trace_for_seed_only = self.trace_for_seed_only;
+        let poll_seed_veto = self.poll_seed_veto;
         let trace_granularity = cfg.trace_granularity.clone();
         let trace_symbols = cfg.trace_symbols;
         let reflect_symbol_lines = cfg.reflect_symbol_lines.clone().map(Arc::new);
@@ -2841,6 +2861,7 @@ impl PoolExecState {
                 ndjson,
                 trace,
                 trace_for_seed_only,
+                poll_seed_veto,
                 trace_granularity,
                 trace_symbols,
                 reflect_symbol_lines,
@@ -3729,6 +3750,8 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
             .prepare_second_turns(lanes.len(), Arc::clone(&state.boot_notify));
     }
     state.trace_for_seed_only = cold_cache.trace_for_seed_only;
+    state.poll_seed_veto =
+        cold_cache.trace_for_seed_only && expected_count > 1 && !cfg.collect_only;
     state.item_checks = cold_cache
         .item_checks
         .and_then(|checks| PendingItemChecks::prepare(cfg, checks))
@@ -4369,6 +4392,7 @@ async fn run_worker_loop(
     ndjson: bool,
     mut trace: bool,
     trace_for_seed_only: bool,
+    poll_seed_veto: bool,
     trace_granularity: String,
     trace_symbols: bool,
     reflect_symbol_lines: Option<Arc<crate::protocol::ReflectSymbolLinesMap>>,
@@ -4595,11 +4619,13 @@ async fn run_worker_loop(
             _ => BTreeMap::new(),
         };
         let inventory_session = !collection.inventory_splits.is_empty();
+        let mut poll_seed_veto = trace && poll_seed_veto && !inventory_session;
         let mut dispatch = crate::scheduler::InventorySession::default();
         let wire = CheckedRunUnit {
             testrun_uid: &testrun_uid,
             command: &cmd,
             trace_for_seed_only,
+            poll_seed_veto,
             item_checks: &checks,
             collection,
         };
@@ -5062,6 +5088,19 @@ async fn run_worker_loop(
                     };
                     fault_kind = Some(("timed_out", msg));
                     break;
+                }
+            }
+            if poll_seed_veto
+                && !unit_finished
+                && !worker.tainted_dynamic_plugin
+                && !collected_nodeids.is_empty()
+                && dynamic_plugin_flag.load(Ordering::Acquire)
+            {
+                // Give a peer already running a long unit the same veto as
+                // the next dispatch. No acknowledgement or per-test wait.
+                poll_seed_veto = false;
+                if worker.send_cmd(&WorkerCommand::StopSeedTrace).await.is_ok() {
+                    trace_backend_tracker.record(None);
                 }
             }
         }
@@ -5803,6 +5842,7 @@ async fn run_single_unit_for_flake(
         testrun_uid,
         command: &cmd,
         trace_for_seed_only: false,
+        poll_seed_veto: false,
         item_checks: &BTreeMap::new(),
         collection,
     };

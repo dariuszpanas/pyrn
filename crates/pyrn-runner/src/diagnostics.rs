@@ -490,6 +490,16 @@ fn detect_session_cache_block(
         _ => "",
     }
     .to_owned();
+    if report
+        .schedule_diagnostics
+        .as_ref()
+        .is_some_and(|d| d.collection_hook_scope != crate::protocol::CollectionScope::Independent)
+    {
+        if !cause.is_empty() {
+            cause.push(' ');
+        }
+        cause.push_str("A pytest hook requires the complete selection. Cache hits would hide items from that hook.");
+    }
     if report.unverified_audit_callback {
         if !cause.is_empty() {
             cause.push(' ');

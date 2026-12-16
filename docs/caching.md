@@ -75,7 +75,13 @@ groups during full collection, workers agree on group membership before
 sharing work. Stepwise runs still need one worker.
 
 When PyRN traces only to populate the cache, it stops tracing as soon as
-a plugin change rules out storing results. It can also skip tracing on
+a plugin change rules out storing results. A change on one worker also
+stops tracing on its peers as they reach test boundaries. If startup code
+iterates the entire environment, only that worker skips detailed tracing.
+It records `dynamic:environ_iter` and `dynamic:seed_trace_omitted` for
+each executed item, so impact selection rechecks it even on a clean diff.
+
+PyRN can also skip tracing on
 a fresh run if every selected test depends directly on a module-level
 working-directory lookup that prevents reuse. Mixed selections still
 capture inputs for eligible tests. Explicit trace requests and impact

@@ -8,24 +8,52 @@ use std::collections::{HashMap, HashSet};
 /// A session finalizer can decide the exit status from the full inventory,
 /// even when collection itself has no finish hook.
 pub(super) fn finalizer_needs_inventory(body: &[Stmt]) -> bool {
-    struct Finalizer(bool);
+    #[derive(Default)]
+    struct Finalizer {
+        inventory: bool,
+        reported_count: bool,
+        controls_result: bool,
+    }
     impl<'a> Visitor<'a> for Finalizer {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            if !matches!(stmt, Stmt::FunctionDef(f) if f.name.as_str() != "pytest_sessionfinish") {
-                visitor::walk_stmt(self, stmt);
+            if let Stmt::FunctionDef(f) = stmt
+                && f.name.as_str() != "pytest_sessionfinish"
+            {
+                // A local implementation need not be a telemetry sink.
+                self.controls_result |= f.name.as_str() == "set_attribute";
+                return;
             }
+            // Only the standalone, write-only telemetry operation. A count in
+            // a condition, assertion, callback, or computed argument is still
+            // a suite input, as is any access to the actual items.
+            if let Stmt::Expr(e) = stmt
+                && let Expr::Call(c) = e.value.as_ref()
+                && matches!(c.func.as_ref(), Expr::Attribute(a) if a.attr.as_str() == "set_attribute"
+                    && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() != "session"))
+                && c.arguments.keywords.is_empty()
+                && matches!(&c.arguments.args[..], [Expr::StringLiteral(_), count] if path(count,"session.testscollected"))
+            {
+                self.reported_count = true;
+                return;
+            }
+            self.controls_result |= matches!(stmt, Stmt::Assert(_) | Stmt::Raise(_));
+            visitor::walk_stmt(self, stmt);
         }
 
         fn visit_expr(&mut self, expr: &'a Expr) {
-            self.0 |= is_items(expr) || path(expr, "session.testscollected");
+            self.inventory |= is_items(expr) || path(expr, "session.testscollected");
+            self.controls_result |= path(expr, "session.exitstatus")
+                || str_is(expr, "set_attribute")
+                || matches!(expr, Expr::Attribute(a) if a.attr.as_str() == "set_attribute"
+                    && a.ctx != ruff_python_ast::ExprContext::Load);
             visitor::walk_expr(self, expr);
         }
     }
-    let mut reader = Finalizer(false);
+    let mut reader = Finalizer::default();
     for stmt in body {
         reader.visit_stmt(stmt);
     }
-    reader.0
+    reader.inventory || (reader.reported_count && reader.controls_result)
 }
 
 pub(super) fn consumes_reporter(stmt: &Stmt) -> bool {

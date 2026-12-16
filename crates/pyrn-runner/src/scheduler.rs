@@ -943,6 +943,7 @@ impl AffinityWorkQueue {
                                 median_tests,
                                 worker_test_share,
                                 allow_module_fixture_sharding,
+                                true,
                             )
                         } else {
                             1
@@ -1003,6 +1004,7 @@ impl AffinityWorkQueue {
                         median_tests,
                         worker_test_share,
                         allow_module_fixture_sharding,
+                        false,
                     )
                     .min(nids.len() / 4)
                     .max(1)
@@ -1091,6 +1093,7 @@ impl AffinityWorkQueue {
                         median_tests,
                         worker_test_share,
                         allow_module_fixture_sharding,
+                        false,
                     )
                 } else {
                     1
@@ -1199,6 +1202,7 @@ impl AffinityWorkQueue {
             },
         );
         let schedule_diagnostics = ScheduleDiagnostics {
+            collection_hook_scope: Default::default(),
             worker_budget: workers.max(1),
             auto_recommended_workers: auto_workers,
             files_scheduled: files.len(),
@@ -1275,6 +1279,54 @@ impl AffinityWorkQueue {
             allow_module_fixture_sharding,
         };
         (queue, total_hermetic, total_sqlite)
+    }
+
+    /// Give one possible session-wide veto an early opportunity to run. A
+    /// source match is a scheduling hint only. A call in an untaken branch
+    /// or on an unrelated object must never disable tracing or caching.
+    pub(crate) fn prefer_plugin_registration(
+        &mut self,
+        tree: &dyn pyrn_core::TreeSource,
+        workers: usize,
+        worker_args: &[String],
+    ) {
+        if workers < 2
+            || self.hermetic.len() <= workers
+            || self.hermetic.front().is_some_and(|u| u.priority)
+            || !self.package_fixture_files.is_empty()
+            || !self.worker_group_files.is_empty()
+            || worker_pytest_args_have_item_filter(worker_args)
+            || worker_pytest_args_maxfail(worker_args).is_some()
+            || worker_args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--ff" | "--failed-first"))
+        {
+            return;
+        }
+        let units = self.hermetic.make_contiguous();
+        let position = units.iter().position(|unit| {
+            let [file] = unit.paths.as_slice() else {
+                return false;
+            };
+            unit.shard_total == 1
+                && unit.explicit_nodeids.is_none()
+                && unit.exclude_nodeids.is_none()
+                && unit.speculative_custom_paths.is_empty()
+                && tree
+                    .get(file)
+                    .and_then(|data| std::str::from_utf8(data).ok())
+                    .is_some_and(|code| {
+                        ["pluginmanager.unregister", "pluginmanager.register"]
+                            .iter()
+                            .any(|name| {
+                                crate::discovery::contains_py_call_outside_strings(code, name)
+                            })
+                    })
+        });
+        if let Some(i) = position {
+            units[..=i].rotate_right(1);
+            units[0].priority = true;
+        }
     }
 
     /// Start at most one intact unit early, before unrelated imports can taint
@@ -1500,7 +1552,8 @@ impl AffinityWorkQueue {
     ) {
         self.collection_wrappers
             .clone_from(&grouping.collection_wrappers);
-        if grouping.collection != crate::discovery::collection_hooks::CollectionScope::Independent {
+        self.schedule_diagnostics.collection_hook_scope = grouping.collection;
+        if grouping.collection != crate::protocol::CollectionScope::Independent {
             self.inventory_unit = self
                 .hermetic
                 .front()
@@ -2627,7 +2680,10 @@ fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
         ResourceLane::SerialExternal => 500.0,
     };
     let import_prior = (f.line_count as f64) * 0.08;
-    (f.estimated_tests as f64 * per_test + import_prior).max(15.0)
+    // Apply the blocking-I/O prior only to observed decorated cases, without
+    // assuming every parameter in a mixed file starts an interpreter.
+    let (subprocess_tests, _) = crate::discovery::recorded_sharding_hints(&f.abs_path);
+    (f.estimated_tests as f64 * per_test + import_prior + subprocess_tests as f64 * 120.).max(15.0)
 }
 
 fn unit_non_isolated_conftests<'a>(
@@ -3023,6 +3079,7 @@ fn compute_file_shard_count(
     median_tests: usize,
     worker_test_share: f64,
     allow_module_fixture_sharding: bool,
+    full_inventory: bool,
 ) -> usize {
     if crate::discovery::has_stateful_class(&f.abs_path) {
         // Keep files with stateful class lifecycle hooks (`setup_class`/`setUpClass`/
@@ -3034,7 +3091,10 @@ fn compute_file_shard_count(
     }
 
     let has_history = history.file_ms.contains_key(&f.rel_path);
-    if f.has_module_fixture {
+    let (subprocess_tests, check_scope) = crate::discovery::recorded_sharding_hints(&f.abs_path);
+    // A speculative provider scope may be disambiguated only after *all*
+    // items and fixture closures have been indexed on each worker.
+    if f.has_module_fixture && !(full_inventory && check_scope) {
         // Sound default (R2-15): keep files using `scope="module"` or `scope="package"` fixtures
         // (inline OR inherited from ancestor `conftest.py`) unsharded so stateful module/package
         // fixtures execute exactly once per file. Opt in via `PYRN_SHARD_MODULE_FIXTURES=1` only
@@ -3055,7 +3115,7 @@ fn compute_file_shard_count(
         );
     }
 
-    compute_shard_count(
+    let shards = compute_shard_count(
         f,
         est_ms,
         has_history,
@@ -3065,7 +3125,15 @@ fn compute_file_shard_count(
         file_count,
         median_tests,
         worker_test_share,
-    )
+    );
+    if !has_history && subprocess_tests >= 2 && f.estimated_tests >= 4 {
+        // Amortize each extra module import over roughly three launches.
+        // A handful of slow parameter cases can outweigh a much larger file.
+        let target = subprocess_tests.div_ceil(3).clamp(2, 32).min(workers);
+        shards.max(target.min((f.estimated_tests / 4).max(3)))
+    } else {
+        shards
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3267,6 +3335,47 @@ mod tests {
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         }
+    }
+
+    #[test]
+    fn plugin_priority_requires_an_eligible_direct_call_and_respects_ordering() {
+        let files = ["large", "medium", "small"].map(|name| {
+            let count = if name == "small" { 1 } else { 20 };
+            progress_file(&format!("test_{name}.py"), ResourceLane::Hermetic, count)
+        });
+        let tree = pyrn_core::InMemoryTree::from_map(BTreeMap::from([
+            (
+                "test_large.py".into(),
+                b"# pluginmanager.register(x)".to_vec(),
+            ),
+            (
+                "test_medium.py".into(),
+                b"s = 'pluginmanager.register(x)'".to_vec(),
+            ),
+            (
+                "test_small.py".into(),
+                b"config.pluginmanager.unregister(name='demo')".to_vec(),
+            ),
+        ]));
+        let build =
+            || AffinityWorkQueue::build(&files, &TimingHistory::default(), 2, false, None, None).0;
+        let mut queue = build();
+        queue.prefer_plugin_registration(&tree, 2, &[]);
+        assert_eq!(queue.hermetic[0].paths, ["test_small.py"]);
+        assert!(queue.hermetic[0].priority);
+        for args in ["--maxfail=1", "-x", "-k", "--ff"] {
+            let mut queue = build();
+            queue.prefer_plugin_registration(&tree, 2, &[args.into()]);
+            assert_eq!(queue.hermetic[0].paths, ["test_large.py"]);
+        }
+        let mut queue = build();
+        queue.hermetic[0].priority = true;
+        queue.prefer_plugin_registration(&tree, 2, &[]);
+        assert_eq!(queue.hermetic[0].paths, ["test_large.py"]);
+        let mut queue = build();
+        queue.worker_group_files.insert("test_small.py".into());
+        queue.prefer_plugin_registration(&tree, 2, &[]);
+        assert_eq!(queue.hermetic[0].paths, ["test_large.py"]);
     }
 
     #[test]
@@ -3964,6 +4073,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ) >= 2,
             "stateless module-fixture outlier should shard when opt-in is enabled"
         );
@@ -3978,6 +4088,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ),
             1,
             "stateful class (setup_class) + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
@@ -3993,6 +4104,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ),
             1,
             "class-scoped fixture + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
@@ -4024,6 +4136,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ) >= 2,
             "warm stateless module-fixture outlier should shard when opt-in is enabled"
         );
@@ -4038,6 +4151,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ),
             1,
             "warm stateful class (setup_class) + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
@@ -4053,6 +4167,7 @@ mod tests {
                 1,
                 10.0,
                 true,
+                false,
             ),
             1,
             "warm class-scoped fixture + module fixture must stay unsharded even with PYRN_SHARD_MODULE_FIXTURES=1"
@@ -4304,6 +4419,124 @@ mod tests {
             order(&history),
             [&failed, &large, &schema, &plain, &other].map(String::as_str)
         );
+    }
+
+    #[test]
+    fn subprocess_decorators_schedule_early_without_overriding_fixture_ownership() {
+        use crate::discovery::{
+            DiscoveryOptions, ExplicitDiscoveryEnv, discover_test_files_with_cache_report,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let tests = repo.join("tests");
+        fs::create_dir_all(&tests).unwrap();
+        fs::write(tests.join("__init__.py"), "").unwrap();
+        fs::write(
+            tests.join("helper.py"),
+            r#"import subprocess as child
+def isolated(fn):
+    def wrap():
+        child.run(["python", "-V"])
+    return wrap
+def ordinary(fn):
+    def wrap():
+        return "child.run([])"
+    return wrap
+"#,
+        )
+        .unwrap();
+        let content = "from .helper import isolated as run\n".to_owned()
+            + &(0..12)
+                .map(|i| format!("@run\ndef test_case_{i}(): pass\n"))
+                .collect::<String>();
+        fs::write(tests.join("test_children.py"), &content).unwrap();
+        for (name, cases) in [
+            ("literal", "[1, 2, 3, 4, 5, 6, 7]"),
+            ("dynamic", "make_cases()"),
+            ("indirect", "[1, 2, 3, 4, 5, 6, 7], indirect=True"),
+            ("scoped", "[1, 2, 3, 4, 5, 6, 7], scope='module'"),
+        ] {
+            fs::write(
+                tests.join(format!("test_{name}.py")),
+                format!("import pytest\nfrom .helper import isolated as run\n@pytest.mark.parametrize('mode', {cases})\n@run\ndef test_one(mode): pass\n"),
+            ).unwrap();
+        }
+        fs::write(
+            tests.join("test_text.py"),
+            content.replace("isolated", "ordinary"),
+        )
+        .unwrap();
+        fs::write(tests.join("test_state.py"), format!(
+            "import pytest\n@pytest.fixture(scope='module', autouse=True)\ndef setup(): pass\n{content}"
+        )).unwrap();
+        fs::write(
+            tests.join("test_late.py"),
+            format!("def test_lookup(request): request.getfixturevalue(name)\n{content}"),
+        )
+        .unwrap();
+        // A recognized provider whose startup can register additional fixtures.
+        let site = tmp.path().join("venv/Lib/site-packages");
+        fs::create_dir_all(site.join("pytest_codspeed")).unwrap();
+        fs::write(site.join("pytest_codspeed/plugin.py"), "").unwrap();
+        let search = site.to_string_lossy();
+        for plugins in [None, Some("pytest_codspeed.plugin")] {
+            let report = discover_test_files_with_cache_report(
+                &repo,
+                &[],
+                None,
+                &Default::default(),
+                &DiscoveryOptions::default(),
+                &ExplicitDiscoveryEnv {
+                    disable_plugin_autoload: true,
+                    plugins,
+                    pythonpath: Some(&search),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let cold = TimingHistory::default();
+            let file = |path: &str| report.files.iter().find(|f| f.rel_path == path).unwrap();
+            let count = |f: &DiscoveredFile, inventory| {
+                compute_file_shard_count(
+                    f,
+                    estimate_file_ms(f, &cold),
+                    &cold,
+                    8,
+                    20_000.,
+                    300,
+                    5,
+                    200.,
+                    false,
+                    inventory,
+                )
+            };
+            let children = file("tests/test_children.py");
+            let text = file("tests/test_text.py");
+            assert!(estimate_file_ms(children, &cold) > estimate_file_ms(text, &cold));
+            assert_eq!(
+                count(children, false),
+                if plugins.is_some() { 1 } else { 3 }
+            );
+            assert_eq!(count(children, true), 3);
+            let literal = file("tests/test_literal.py");
+            assert_eq!(
+                crate::discovery::recorded_sharding_hints(&literal.abs_path).0,
+                7
+            );
+            assert_eq!(count(literal, false), if plugins.is_some() { 1 } else { 3 });
+            assert_eq!(count(literal, true), 3);
+            for name in ["dynamic", "indirect", "scoped"] {
+                let control = file(&format!("tests/test_{name}.py"));
+                assert_eq!(
+                    crate::discovery::recorded_sharding_hints(&control.abs_path).0,
+                    0
+                );
+                assert_eq!(count(control, true), 1);
+            }
+            assert_eq!(count(text, true), 1);
+            assert_eq!(count(file("tests/test_state.py"), true), 1);
+            assert_eq!(count(file("tests/test_late.py"), true), 1);
+        }
     }
 
     #[test]

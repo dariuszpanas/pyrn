@@ -257,15 +257,7 @@ fn item_expansion(f: &ruff_python_ast::StmtFunctionDef) -> bool {
     uses.writes && !uses.shared
 }
 
-/// A cross-inventory hook needs a complete session in each process.
-/// Workers can agree on dynamically created groups once collection finishes.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum CollectionScope {
-    #[default]
-    Independent,
-    PerWorker,
-    Serial,
-}
+pub(crate) use crate::protocol::CollectionScope;
 
 /// A reporting plugin's counters are ordinarily UI state. If a test or its
 /// fixtures consume one, the count becomes an observable suite-wide input.

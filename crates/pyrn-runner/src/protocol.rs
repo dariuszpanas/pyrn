@@ -138,6 +138,8 @@ pub enum WorkerCommand {
     Invalidate {
         changed_paths: Vec<String>,
     },
+    /// Advisory, one-way veto for independently executing cold cache misses.
+    StopSeedTrace,
     Ping,
     Shutdown,
 }
@@ -152,6 +154,8 @@ pub(crate) struct CheckedRunUnit<'a> {
     /// Cold cache misses only. A plugin veto can end observation even inside a unit.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub trace_for_seed_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub poll_seed_veto: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub item_checks: &'a BTreeMap<String, String>,
     #[serde(flatten)]
@@ -422,11 +426,25 @@ pub struct BottleneckHint {
     pub suggestion: String,
 }
 
+/// A cross-inventory hook needs a complete session in each process.
+/// Workers can agree on dynamically created groups once collection finishes.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionScope {
+    #[default]
+    Independent,
+    PerWorker,
+    Serial,
+}
+
 /// Lightweight, bounded scheduling metadata captured when building an `AffinityWorkQueue` so
 /// post-run bottleneck analysis can explain why files collapsed into few units or remained
 /// unsharded without leaking local absolute paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleDiagnostics {
+    /// Collection policy required by the active pytest hooks, before worker limits.
+    #[serde(default)]
+    pub collection_hook_scope: CollectionScope,
     /// Worker budget available before capping by `scheduled_units`.
     #[serde(default)]
     pub worker_budget: usize,
@@ -696,6 +714,11 @@ mod tests {
 
     #[test]
     fn item_checks_extend_run_unit_only_when_requested() {
+        // The worker peeks for exactly this frame without draining the command stream.
+        assert_eq!(
+            serde_json::to_string(&WorkerCommand::StopSeedTrace).unwrap(),
+            r#"{"cmd":"stop_seed_trace"}"#
+        );
         let command: WorkerCommand = serde_json::from_value(serde_json::json!({
             "cmd": "run_unit",
             "unit_id": "u",
@@ -711,6 +734,7 @@ mod tests {
                 command: &command,
                 testrun_uid: "run-id",
                 trace_for_seed_only: false,
+                poll_seed_veto: false,
                 item_checks,
                 collection: UnitCollection {
                     full_inventory: false,

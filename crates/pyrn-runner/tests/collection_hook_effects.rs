@@ -92,6 +92,97 @@ async fn check_independent(run: &RunConfig) {
 }
 
 #[tokio::test]
+async fn telemetry_finalizer_allows_independent_collection_and_selection() {
+    let Some((_tmp, run)) = project() else { return };
+    let root = &run.project_root;
+    fs::write(
+        root.join("metrics.py"),
+        r#"class Span:
+    def set_attribute(self, key, value):
+        self.last = (key, value)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        r#"import pytest
+from metrics import Span
+key = pytest.StashKey()
+
+def pytest_sessionstart(session):
+    session.stash[key] = Span()
+
+def pytest_sessionfinish(session, exitstatus):
+    trace = session.stash.get(key, None)
+    if trace:
+        trace.set_attribute("suite.count", session.testscollected)
+"#,
+    )
+    .unwrap();
+    let report = pyrn_runner::execute_cold_run(&run).await.unwrap();
+    let schedule = report.schedule_diagnostics.as_ref().unwrap();
+    assert_eq!(
+        (report.exit_code, report.passed, schedule.largest_unit_files),
+        (0, 4, 1),
+        "{report:?}"
+    );
+    // Even when session completion prevents result reuse, the finalizer
+    // does not require collecting unrelated files for a targeted change.
+    let result = execute_unified_run(&UnifiedRunOptions {
+        run,
+        cache: true,
+        tia: true,
+        changed_files: vec!["tests/test_0.py".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .report;
+    assert_eq!((result.exit_code, result.passed), (0, 1), "{result:?}");
+}
+
+#[tokio::test]
+async fn finalizer_deciding_exit_from_the_count_still_observes_all_items() {
+    for hook in [
+        r#"def pytest_sessionfinish(session, exitstatus):
+    if session.testscollected == 4:
+        session.exitstatus = 1
+"#,
+        r#"class Gate:
+    def set_attribute(self, name, count):
+        if count == 4:
+            self.owner.exitstatus = 1
+
+def pytest_sessionfinish(session, exitstatus):
+    gate = Gate()
+    gate.owner = session
+    gate.set_attribute("count", session.testscollected)
+"#,
+        r#"from metrics import meter
+def pytest_sessionfinish(session, exitstatus):
+    if meter.set_attribute("count", session.testscollected):
+        session.exitstatus = 1
+"#,
+    ] {
+        let Some((_tmp, run)) = project() else { return };
+        fs::write(run.project_root.join("metrics.py"),"class Meter:\n    def set_attribute(self, name, count): return count == 4\nmeter = Meter()\n").unwrap();
+        fs::write(run.project_root.join("conftest.py"), hook).unwrap();
+        let result = execute_unified_run(&UnifiedRunOptions {
+            run,
+            cache: true,
+            tia: true,
+            changed_files: vec!["tests/test_0.py".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .report;
+        assert_eq!((result.passed, result.tests_cached), (4, 0), "{result:?}");
+        assert_ne!(result.exit_code, 0, "{result:?}");
+    }
+}
+
+#[tokio::test]
 async fn installed_terminal_counter_and_read_only_conftest_allow_selection_and_hits() {
     let Some((_tmp, mut run)) = project() else {
         return;

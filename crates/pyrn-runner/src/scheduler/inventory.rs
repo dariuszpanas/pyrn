@@ -112,11 +112,10 @@ impl Inventory {
     /// belong to the next available worker, never a predetermined bucket.
     fn pull(&mut self) -> (Vec<Job>, bool) {
         let ready = self.ready.as_mut().expect("worker announced collection");
-        let reserve = (self.replicas - self.started).min(ready.pending.len().saturating_sub(1));
-        let available = ready.pending.len().saturating_sub(reserve);
-        let count = (available / (self.replicas * 8)).clamp(1, 4).min(available);
-        let jobs = ready.pending.drain(..count).collect();
-        (jobs, ready.pending.len() <= reserve)
+        // The queue is sorted by descending cost. Giving even the first
+        // two jobs to one worker can serialize most of a skewed suite.
+        let jobs = ready.pending.pop_front().into_iter().collect();
+        (jobs, ready.pending.len() <= self.replicas - self.started)
     }
 
     pub(crate) fn unclaimed(&self) -> usize {
@@ -278,6 +277,25 @@ mod tests {
         assert!(!plan.accept("a".into(), groups, vec![1, 0, 1, 1, 1]));
         assert_eq!(plan.unclaimed(), 5);
         assert_eq!(plan.started, 1);
+    }
+
+    #[test]
+    fn a_long_tail_of_tiny_files_keeps_the_most_expensive_groups_separate() {
+        let groups: Vec<_> = (0..550).collect();
+        let mut plan = Inventory {
+            roots: groups.clone(),
+            splits: vec![1; groups.len()],
+            costs: vec![1.; groups.len()],
+            replicas: 12,
+            started: 0,
+            ready: None,
+        };
+        plan.costs[..4].copy_from_slice(&[31_000., 17_000., 17_000., 12_000.]);
+        for i in 0..4 {
+            assert!(plan.accept("a".into(), groups.clone(), vec![1; groups.len()]));
+            assert_eq!(plan.pull(), (vec![(i, 0)], false));
+        }
+        assert_eq!(plan.unclaimed(), groups.len() - 4);
     }
 
     #[test]

@@ -772,6 +772,26 @@ def pytest_collection_finish(session):
         fs::write(root.join(format!("tests/test_{i}.py")), body).unwrap();
     }
     let report = pyrn_runner::execute_cold_run(&run).await.unwrap();
+    assert_eq!(
+        report
+            .schedule_diagnostics
+            .as_ref()
+            .unwrap()
+            .collection_hook_scope,
+        pyrn_runner::protocol::CollectionScope::PerWorker
+    );
+    let hints = pyrn_runner::diagnostics::analyze_run_bottlenecks(
+        &report,
+        &pyrn_runner::diagnostics::RunBottleneckContext {
+            cache_enabled: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        hints.iter().any(|hint| hint.code == "cache_session_blocked"
+            && hint.cause.contains("complete selection")),
+        "{hints:?}"
+    );
     assert_eq!((report.exit_code, report.passed), (0, 8), "{report:?}");
     let workers: std::collections::BTreeSet<_> =
         report.results.iter().map(|r| &r.worker_id).collect();

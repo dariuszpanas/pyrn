@@ -2158,6 +2158,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         } else {
             let cache = supervisor::ColdCache {
                 item_checks: (!item_permits.is_empty()).then_some(&item_permits),
+                seed_sources: Some(&tree),
                 trace_for_seed_only: trace_for_seed_only
                     && item_permits.values().all(|permit| permit == "capture"),
             };
