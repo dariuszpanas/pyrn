@@ -62,6 +62,107 @@ fn pyrn_bin() -> &'static str {
 }
 
 #[test]
+fn nested_alternate_config_owns_coverage_gate_and_junit_across_option_sources() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let unit = root.join("unit");
+    fs::create_dir_all(unit.join("lib")).unwrap();
+    fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    // A same-named file in the inferred parent must never lower the gate.
+    fs::write(
+        root.join("alternate.ini"),
+        "[pytest]\naddopts=--junitxml=parent.xml\n",
+    )
+    .unwrap();
+    let coverage = python_has_coverage(&python);
+    let options = if coverage {
+        "--cov=lib --cov-report= --cov-fail-under=99"
+    } else {
+        ""
+    };
+    fs::write(
+        unit.join("alternate.ini"),
+        format!("[pytest]\naddopts=--junitxml=local.xml {options}\n"),
+    )
+    .unwrap();
+    fs::write(
+        unit.join("lib/__init__.py"),
+        "VALUE = 1\ndef missed():\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(
+        unit.join("test_local.py"),
+        "import lib\ndef test_local(): assert lib.VALUE == 1\n",
+    )
+    .unwrap();
+    let run = |env: &str, flags: &[&str]| {
+        Command::new(pyrn_bin())
+            .current_dir(&unit)
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .env("PYTEST_ADDOPTS", env)
+            .env_remove("COVERAGE_FILE")
+            .args([
+                "run",
+                "--json",
+                "-w",
+                "1",
+                "--python",
+                &python,
+                "--cache-dir",
+            ])
+            .arg(tmp.path().join("cache"))
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    for (env, flags) in [
+        ("-c alternate.ini", &[][..]),
+        ("", &["--", "-c", "alternate.ini"]),
+        ("-c ../alternate.ini", &["-c", "alternate.ini"]),
+        (
+            "",
+            &[
+                "-c",
+                "../alternate.ini",
+                "--",
+                "--config-file=alternate.ini",
+            ],
+        ),
+    ] {
+        let output = run(env, flags);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(coverage)),
+            "{output:?}"
+        );
+        let result = parse_json_stdout(&output.stdout);
+        assert_eq!(result["receipt"]["tests_passed"], 1, "{result}");
+        assert_eq!(
+            result["coverage_threshold_error"].is_string(),
+            coverage,
+            "{result}"
+        );
+        assert!(!unit.join("parent.xml").exists() && !root.join("parent.xml").exists());
+        let report = unit.join("local.xml");
+        assert!(fs::read_to_string(&report).unwrap().contains("test_local"));
+        fs::remove_file(report).unwrap();
+    }
+
+    // An explicit --repo instead makes its directory the invocation base.
+    fs::write(root.join("test_root.py"), "def test_root(): pass\n").unwrap();
+    let out = run("-c alternate.ini", &["--repo", "..", "test_root.py"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        fs::read_to_string(root.join("parent.xml"))
+            .unwrap()
+            .contains("test_root")
+    );
+}
+
+#[test]
 fn cli_reporting_merges_worker_results_and_appends_coverage_sources() {
     let Some(python) = find_test_python() else {
         return;

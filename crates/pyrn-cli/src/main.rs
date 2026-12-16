@@ -1120,6 +1120,12 @@ fn load_file_durations_csv(path: &Path) -> Result<BTreeMap<String, f64>> {
 }
 
 async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
+    let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    pyrn_runner::discovery::normalize_run_config_file(
+        &mut args.config_file,
+        &mut args.extra_pytest_args,
+        env_addopts.as_deref(),
+    )?;
     let (project_root, invocation_dir) = run_location::resolve(&mut args)?;
     let report_dir = invocation_dir
         .as_ref()
@@ -1128,7 +1134,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         &mut args,
         &project_root,
         &report_dir,
-        std::env::var("PYTEST_ADDOPTS").ok().as_deref(),
+        env_addopts.as_deref(),
     )?;
     let role = SlotRole::parse(&args.role)?;
     let tier = ConfidenceTier::parse(&args.tier)?;

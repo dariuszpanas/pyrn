@@ -1974,6 +1974,23 @@ fn inspect_project_pytest_configs(
     }
 }
 
+/// Return flags preceding a clustered `-c` and any attached filename.
+/// Stop at value-taking flags such as `-kcase`, where the 'c' is data.
+fn config_file_option(token: &str) -> Option<(&str, Option<&str>)> {
+    if token == "--config-file" {
+        return Some(("", None));
+    }
+    if let Some(value) = token.strip_prefix("--config-file=") {
+        return Some(("", Some(value)));
+    }
+    let short = token.strip_prefix('-')?;
+    let tail = short.trim_start_matches(['v', 'q', 'x', 's', 'l', 'f', 'd']);
+    let value = tail.strip_prefix('c')?;
+    let prefix = &short[..short.len() - tail.len()];
+    let inline = (!value.is_empty()).then(|| value.strip_prefix('=').unwrap_or(value));
+    Some((prefix, inline))
+}
+
 fn parse_pytest_override_args(
     args: &[String],
     out_config_file: &mut Option<PathBuf>,
@@ -2009,18 +2026,11 @@ fn parse_pytest_override_args(
             i += 1;
             continue;
         }
-        if tok == "-c" || tok == "--config-file" {
-            if let Some(val) = args.get(i + 1) {
-                *out_config_file = Some(PathBuf::from(val));
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = tok
-            .strip_prefix("--config-file=")
-            .or_else(|| tok.strip_prefix("-c").filter(|s| !s.is_empty()))
+        if let Some((_, inline)) = config_file_option(tok)
+            && let Some(val) = inline.or_else(|| args.get(i + 1).map(String::as_str))
         {
-            *out_config_file = Some(PathBuf::from(rest));
-            i += 1;
+            *out_config_file = Some(PathBuf::from(val));
+            i += if inline.is_some() { 1 } else { 2 };
             continue;
         }
         if tok == "-o" || tok == "--override-ini" {
@@ -2566,6 +2576,51 @@ fn resolve_effective_discovery_config_with_env(
     }
 }
 
+/// Promote the winning pytest config to a single explicit option before the
+/// CLI infers its project root. A relative `-c` belongs to the caller, even
+/// when supplied by PYTEST_ADDOPTS or the pytest passthrough. Worker startup
+/// already removes shadowed config options from PYTEST_ADDOPTS.
+pub fn normalize_run_config_file(
+    config: &mut Option<PathBuf>,
+    passthrough: &mut Vec<String>,
+    env_addopts: Option<&str>,
+) -> Result<()> {
+    fn take_config(args: &mut Vec<String>) -> Result<Option<PathBuf>> {
+        let mut found = None;
+        let mut tokens = std::mem::take(args).into_iter();
+        while let Some(token) = tokens.next() {
+            if token == "--" {
+                args.push(token);
+                args.extend(tokens);
+                break;
+            }
+            let Some((prefix, inline)) = config_file_option(&token) else {
+                args.push(token);
+                continue;
+            };
+            if !prefix.is_empty() {
+                args.push(format!("-{prefix}"));
+            }
+            let file = inline
+                .map(str::to_owned)
+                .or_else(|| tokens.next().filter(|s| !s.starts_with('-')))
+                .filter(|s| !s.is_empty())
+                .context("missing value for -c/--config-file in pytest arguments")?;
+            found = Some(PathBuf::from(file));
+        }
+        Ok(found)
+    }
+
+    if let Some(file) = take_config(passthrough)? {
+        *config = Some(file);
+    } else if config.is_none()
+        && let Some(raw) = env_addopts
+    {
+        *config = take_config(&mut split_shell_tokens(raw))?;
+    }
+    Ok(())
+}
+
 /// Return configured pytest arguments in precedence order, before worker-only
 /// sanitization strips options that the supervisor must handle once per run.
 /// Keep the two sources separate so a trailing optional value cannot consume
@@ -2796,22 +2851,9 @@ pub fn effective_worker_pytest_args(
 }
 
 pub(crate) fn has_explicit_config_file_arg(args: &[String]) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        if tok == "--" {
-            break;
-        }
-        if tok == "-c"
-            || tok == "--config-file"
-            || tok.starts_with("--config-file=")
-            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    args.iter()
+        .take_while(|s| *s != "--")
+        .any(|s| config_file_option(s).is_some())
 }
 
 pub(crate) fn strip_conflicting_short_cluster(
@@ -28527,6 +28569,23 @@ mod tests {
             fp_v1.core_epoch, fp_v2.core_epoch,
             "scan_repo_fingerprint must include src/demo/target/models.py"
         );
+    }
+
+    #[test]
+    fn run_config_file_preserves_other_flags_and_stops_at_pytest_delimiter() {
+        let mut config = None;
+        let mut args = split_shell_tokens("-kcase -- -c ignored.ini");
+        normalize_run_config_file(&mut config, &mut args, Some("-c 'env file.ini'")).unwrap();
+        assert_eq!(config, Some(PathBuf::from("env file.ini")));
+        assert_eq!(args, ["-kcase", "--", "-c", "ignored.ini"]);
+        let mut args = split_shell_tokens("-cfirst.ini -qvc=last.ini -x");
+        normalize_run_config_file(&mut config, &mut args, None).unwrap();
+        assert_eq!(config, Some(PathBuf::from("last.ini")));
+        assert_eq!(args, ["-qv", "-x"]);
+        for invalid in ["-c", "--config-file=", "-c --cov"] {
+            let mut args = split_shell_tokens(invalid);
+            assert!(normalize_run_config_file(&mut config, &mut args, None).is_err());
+        }
     }
 
     #[test]
