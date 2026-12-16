@@ -287,7 +287,7 @@ pub struct ParsedPyFile {
     pub pkgutil_package_refs: Vec<String>,
     pub django_call_commands: Vec<String>,
     pub asset_path_refs: Vec<String>,
-    /// Literal presence and file-kind probes do not emit a Python open event.
+    /// Literal presence, file-kind and size probes do not emit a Python open event.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) existence_probes: BTreeSet<String>,
     /// Only an explicit directory scan can turn a broad source root into a watcher.
@@ -5202,6 +5202,18 @@ fn is_safe_getattr_ctx_aux_attr(attr: &str) -> bool {
 #[must_use]
 pub(crate) fn is_reflect_taint_reason(reason: &str) -> bool {
     reason.starts_with("call:reflect.") || reason.starts_with("network:reflect.")
+}
+
+/// An unobserved metadata probe can change without a Git edit or a Python open event.
+/// A reflected callee may retain its module prefix, e.g. call:reflect.fs.os.stat.
+pub(crate) fn is_fs_probe_taint(reason: &str) -> bool {
+    let Some(callee) = reason.strip_prefix("call:reflect.fs.") else {
+        return false;
+    };
+    let attr = callee.rsplit('.').next().unwrap_or(callee);
+    attr == "getsize"
+        || is_existence_or_kind_only_fs_attr(attr)
+        || is_non_content_fs_metadata_attr(attr)
 }
 
 pub(crate) fn merge_line_spans(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
@@ -12393,7 +12405,10 @@ impl ExtractCtx<'_> {
                 let mut paths = BTreeSet::new();
                 let (matched, all_lit) =
                     extract_io_call_asset_paths_status(cand, call, None, &mut paths);
-                if matches!(attr, "exists" | "lexists" | "isfile" | "isdir" | "islink") {
+                if matches!(
+                    attr,
+                    "exists" | "lexists" | "isfile" | "isdir" | "islink" | "getsize"
+                ) {
                     self.existence_probes.extend(paths.iter().cloned());
                 }
                 self.asset_path_refs.extend(paths);

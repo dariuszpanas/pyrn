@@ -1441,6 +1441,101 @@ async fn ignored_existence_checks_and_listings_cannot_replay_absence() {
 }
 
 #[tokio::test]
+async fn ignored_metadata_probes_in_tests_and_helpers_survive_a_clean_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", ".env\n*.flag\n");
+    write(&root, ".env", "ok");
+    write(&root, "tracked.txt", "ok");
+    write(&root, "old.flag", "");
+    write(
+        &root,
+        "helpers.py",
+        r#"from pathlib import Path
+def enabled(name): return Path(name + ".flag").exists()
+def size(name): return Path(name).stat().st_size
+def unrelated(): return True
+"#,
+    );
+    write(
+        &root,
+        "test_missing.py",
+        r#"from pathlib import Path
+def test_missing():
+    name = "new.flag"
+    assert not Path(name).exists()
+"#,
+    );
+    write(
+        &root,
+        "test_size.py",
+        "from pathlib import Path\ndef test_size(): assert Path('.env').stat().st_size == 2\n",
+    );
+    write(
+        &root,
+        "test_getsize.py",
+        "import os\ndef test_size(): assert os.path.getsize('.env') == 2\n",
+    );
+    write(
+        &root,
+        "test_helper_exists.py",
+        "from helpers import enabled\ndef test_present(): assert enabled('old')\n",
+    );
+    write(
+        &root,
+        "test_helper_stat.py",
+        "from helpers import size\ndef test_size(): assert size('.env') == 2\n",
+    );
+    write(
+        &root,
+        "test_other.py",
+        "from helpers import unrelated\ndef test_other(): assert unrelated()\n",
+    );
+    write(
+        &root,
+        "test_indexed.py",
+        "import os\ndef test_indexed(): assert os.path.getsize('tracked.txt') == 2\n",
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.trace_out = Some(tmp.path().join("seed.json"));
+    seed_and_check_reuse(&opts, 7, 2).await;
+    write(&root, ".env", "longer");
+    write(&root, "new.flag", "");
+    fs::remove_file(root.join("old.flag")).unwrap();
+    let failures = [
+        "test_getsize.py::test_size",
+        "test_helper_exists.py::test_present",
+        "test_helper_stat.py::test_size",
+        "test_missing.py::test_missing",
+        "test_size.py::test_size",
+    ];
+    let trace = opts.trace_out.take().unwrap();
+    let tree = InMemoryTree::load_from_fs(&root).unwrap();
+    let plan_opts = PlanOptions {
+        explicit_changed: Some(Vec::new()),
+        ..PlanOptions::default()
+    };
+    // Without a trace, a dynamic read in the imported helper module can
+    // retain its other importers. The seed identifies the actual readers.
+    let cold = plan_python_tests(None, &tree, None, &plan_opts);
+    for id in failures {
+        assert!(cold.selected_nodeids.iter().any(|n| n == id), "{id}");
+    }
+    let index = DynamicTraceIndex::load_json(&trace).unwrap();
+    let seeded = plan_python_tests(None, &tree, Some(&index), &plan_opts);
+    assert_eq!(seeded.selected_nodeids, failures);
+    compare_failures(&opts, &failures, 7, 5).await;
+    opts.tia = true;
+    opts.trace_in = Some(trace);
+    let report = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(
+        (report.exit_code, report.tests_selected, report.failed),
+        (1, 5, 5)
+    );
+}
+
+#[tokio::test]
 async fn git_diff_considers_only_importable_sibling_roots() {
     for from_pytest_config in [false, true] {
         let tmp = tempfile::tempdir().unwrap();

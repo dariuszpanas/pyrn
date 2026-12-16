@@ -4550,7 +4550,7 @@ impl DependencyGraph {
             .collect();
 
         // An unindexed path can be absent or ignored. Neither Git nor an open
-        // trace observes a successful existence check. Follow only executable
+        // trace observes a successful existence or size check. Follow only executable
         // edges from those probes and prevent hits from the opposite state.
         let mut unindexed_probes = BTreeSet::new();
         let mut probes: Vec<_> = py_files
@@ -5965,6 +5965,16 @@ impl DependencyGraph {
                 reasons.dedup();
                 *slot = CacheSafety::TaintedAlwaysRun { reasons };
             });
+        // An open trace cannot establish the result of a stat or dynamic
+        // existence probe. Use the per-test reasons after symbol and fixture
+        // filtering so importing an unrelated helper does not force selection.
+        for (test, safety) in graph.tests.iter().zip(&graph.test_safety) {
+            if let CacheSafety::TaintedAlwaysRun { reasons } = safety
+                && reasons.iter().any(|r| crate::parser::is_fs_probe_taint(r))
+            {
+                graph.unversioned_input_files.insert(test.file_path.clone());
+            }
+        }
         if let Some(index) = dynamic {
             graph.index_passive_providers(
                 index,
