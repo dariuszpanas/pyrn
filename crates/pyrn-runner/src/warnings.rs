@@ -44,6 +44,16 @@ impl WarningSummary {
     }
 
     pub fn record(&mut self, warnings: Vec<WarningRecord>, dropped: usize, suppressed: bool) {
+        self.record_unit(warnings, dropped, suppressed, false);
+    }
+
+    pub(crate) fn record_unit(
+        &mut self,
+        warnings: Vec<WarningRecord>,
+        dropped: usize,
+        suppressed: bool,
+        shared_inventory: bool,
+    ) {
         self.suppressed |= suppressed && (!warnings.is_empty() || dropped > 0);
         self.dropped = self.dropped.saturating_add(dropped);
         for warning in warnings {
@@ -70,7 +80,9 @@ impl WarningSummary {
                     let count = &mut self.records[index].count;
                     // Every worker runs the same configuration hooks. Preserve
                     // repeated emissions in a batch without multiplying by jobs.
-                    *count = if warning.when == "config" {
+                    *count = if warning.when == "config"
+                        || (shared_inventory && warning.when == "collect")
+                    {
                         (*count).max(warning.count)
                     } else {
                         count.saturating_add(warning.count)

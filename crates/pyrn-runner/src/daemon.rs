@@ -2363,12 +2363,13 @@ async fn execute_daemon_run_locked(
         &mut file_conftest_scopes,
     );
 
-    let worker_groups = crate::supervisor::worker_groups_for_run(
+    let (worker_groups, inventory_groups) = crate::supervisor::worker_groups_for_run(
         &rt.canon_root,
         &files,
         &conftest_pythonpath,
         &rt.spawn_spec.extra_pytest_args,
-        grouping.joint_collection,
+        grouping.collection,
+        params.collect_only,
     );
     grouping.verify(&mut files, &rt.pool);
     let (mut queue, _, _) = AffinityWorkQueue::build_with_worker_groups(
@@ -2382,6 +2383,7 @@ async fn execute_daemon_run_locked(
         None,
         file_conftest_scopes,
         &worker_groups,
+        inventory_groups.as_ref(),
         allow_module_fixture_sharding,
         None,
     );

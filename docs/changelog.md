@@ -54,6 +54,9 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 - Collect custom Python and data files through local and installed plugins.
   Keep a single inventory for session collection hooks and dynamically
   assigned worker groups. Count import-time skips in reports (#559).
+- Run independent files in parallel when a pytest finish hook needs the
+  complete collection. Report a collection error when workers disagree on
+  the tests or their assigned worker (#564).
 - Check installed plugin behavior at startup and avoid redundant work for
   empty package initializers (#554, #558).
 - Preserve live session patches and verify retained application state before

@@ -4482,12 +4482,9 @@ fn discover_test_paths_without_reread(
             }
         }
     }
-    let joint_collection = discovery::collection_hooks::needs_joint_collection(
-        &root_canon,
-        &conftests,
-        &plugins,
-        &search,
-    );
+    let joint_collection =
+        discovery::collection_hooks::collection_scope(&root_canon, &conftests, &plugins, &search)
+            != discovery::collection_hooks::CollectionScope::Independent;
     (
         paths,
         spec_custom,

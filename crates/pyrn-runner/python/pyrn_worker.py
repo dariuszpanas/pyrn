@@ -1652,12 +1652,37 @@ def main() -> int:
                     else 0
                 )
             else:
-                if shard_total > 1:
-                    items = _session._select_shard(items, shard_index, shard_total, msg.get("shard_positions"))
                 reported_deselected = worker_plugin.deselected_count if shard_index == 0 else 0
+
+            inventory_digest = None
+            if shard_total > 1 and len(paths) > 1:
+                # Finish hooks see the complete pytest session. Only the execution
+                # list is partitioned, after explicit selectors and exclusions.
+                owners = dict(zip(norm_unit_paths, msg["shard_positions"], strict=True))
+
+                def _item_owner(item: Any) -> int:
+                    rel = _normalize_repo_rel(getattr(item, "path", None), root_str, root_lower)
+                    if rel is not None and rel in owners:
+                        return owners[rel]
+                    # Synthetic items may have no backing file. Assign those to a
+                    # single owner even if the plugin rewrites their node IDs.
+                    return owners.get(item.nodeid.partition("::")[0], 0)
+
+                import hashlib
+
+                # A process-dependent hook can remove precisely the item its
+                # worker owns. Compare the multiset before dropping other shards.
+                assignments = [(_item_owner(it), it.nodeid) for it in items]
+                inventory_digest = hashlib.sha256(
+                    json.dumps(sorted(assignments), separators=(",", ":")).encode()
+                ).hexdigest()
+                items = [it for it, (owner, _) in zip(items, assignments, strict=True) if owner == shard_index]
+            elif shard_total > 1 and explicit_nodeids is None:
+                items = _session._select_shard(items, shard_index, shard_total, msg.get("shard_positions"))
 
             unit_collected_payload: dict[str, Any] = {
                 "event": "unit_collected",
+                "inventory_digest": inventory_digest,
                 "unverified_audit_callback": _TRACE._UNVERIFIED_AUDIT_CALLBACK,
                 "unit_id": unit_id,
                 "nodeids": [it.nodeid for it in items],

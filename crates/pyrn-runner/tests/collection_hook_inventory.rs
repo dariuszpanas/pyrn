@@ -201,3 +201,255 @@ async fn item_expansion_keeps_independent_files_parallel() {
         "{report:?}"
     );
 }
+
+async fn run_finish(run: RunConfig, bodies: [&str; 4]) -> pyrn_runner::protocol::RunReport {
+    for (i, body) in bodies.into_iter().enumerate() {
+        fs::write(
+            run.project_root.join(format!("tests/test_hook_{i}.py")),
+            body,
+        )
+        .unwrap();
+    }
+    execute_unified_run(&UnifiedRunOptions {
+        run,
+        cache: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .report
+}
+
+async fn assert_finish_workers(run: RunConfig, bodies: [&str; 4]) {
+    let report = run_finish(run, bodies).await;
+    assert_eq!((report.exit_code, report.passed), (0, 4), "{report:?}");
+    assert_eq!(
+        (report.workers_requested, report.worker_stats.len()),
+        (2, 2),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn installed_finish_hook_updating_only_the_terminal_reporter_stays_parallel() {
+    let Some((tmp, mut run)) = project() else {
+        return;
+    };
+    let site = tmp.path().join("site-packages");
+    let dist = site.join("inventory_report-1.dist-info");
+    fs::create_dir_all(&dist).unwrap();
+    fs::write(
+        dist.join("METADATA"),
+        "Name: inventory-report\nVersion: 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dist.join("entry_points.txt"),
+        "[pytest11]\ninventory_report = inventory_report\n",
+    )
+    .unwrap();
+    fs::write(
+        site.join("inventory_report.py"),
+        r#"def pytest_collection_finish(session):
+    reporter = session.config.pluginmanager.getplugin("terminalreporter")
+    if reporter:
+        reporter.tests_count = len(session.items)
+"#,
+    )
+    .unwrap();
+    run.env_overrides
+        .insert("PYTHONPATH".into(), site.to_string_lossy().into_owned());
+    run.env_overrides.insert(
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(),
+        ENV_REMOVE_SENTINEL.into(),
+    );
+    assert_finish_workers(
+        run,
+        [r#"def test_report(pytestconfig):
+    assert pytestconfig.pluginmanager.hasplugin("inventory_report")
+    reporter = pytestconfig.pluginmanager.getplugin("terminalreporter")
+    assert reporter.tests_count == 4
+"#; 4],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn nested_finish_hook_replacing_each_modules_own_import_stays_parallel() {
+    let Some((_tmp, run)) = project() else { return };
+    fs::write(run.project_root.join("colors.py"), "class Paint: pass\n").unwrap();
+    fs::write(
+        run.project_root.join("tests/conftest.py"),
+        r#"import sys
+from pathlib import Path
+from colors import Paint
+
+_HERE = str(Path(__file__).parent)
+
+class Checked:
+    def __init__(self, target):
+        self.target = target
+
+def pytest_collection_finish(session):
+    replacements = [("Paint", Paint, Checked(Paint))]
+    for mod in list(sys.modules.values()):
+        path = getattr(mod, "__file__", None)
+        if path is not None and path.startswith(_HERE):
+            for name, original, new in replacements:
+                if getattr(mod, name, None) is original:
+                    setattr(mod, name, new)
+"#,
+    )
+    .unwrap();
+    assert_finish_workers(
+        run,
+        ["import colors\nfrom colors import Paint\ndef test_checked(): assert Paint.target is colors.Paint\n"; 4],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn each_worker_observes_one_complete_inventory_and_each_item_runs_once() {
+    check_inventory(false).await;
+}
+
+#[tokio::test]
+async fn full_inventory_shards_keep_static_worker_groups_together() {
+    check_inventory(true).await;
+}
+
+#[tokio::test]
+async fn workers_disagreeing_on_the_final_inventory_cannot_report_success() {
+    let Some((_tmp, run)) = project() else { return };
+    fs::write(
+        run.project_root.join("tests/conftest.py"),
+        r#"def pytest_collection_finish(session):
+    try:
+        (session.config.rootpath / "first-collector").touch(exist_ok=False)
+    except FileExistsError:
+        return
+    session.items.pop()
+"#,
+    )
+    .unwrap();
+    let report = run_finish(run, ["def test_ok(): pass\n"; 4]).await;
+    assert_ne!(report.exit_code, 0, "{report:?}");
+    assert!(
+        report
+            .collection_errors
+            .iter()
+            .any(|message| message.contains("different test inventories")),
+        "{report:?}"
+    );
+}
+
+async fn check_inventory(group_first_and_last: bool) {
+    let Some((_tmp, run)) = project() else { return };
+    let root = run.project_root.clone();
+    fs::write(
+        root.join("tests/conftest.py"),
+        r#"import os
+
+def pytest_collection_finish(session):
+    reporter = session.config.pluginmanager.getplugin("terminalreporter")
+    if reporter:
+        reporter.tests_count = len(session.items)
+    session.total = len(session.items)
+    path = session.config.rootpath / f"inventory-{os.getpid()}"
+    with path.open("x") as out:
+        out.write("\n".join(sorted(item.nodeid for item in session.items)))
+"#,
+    )
+    .unwrap();
+    let body = r#"def test_inventory(request):
+    import os
+    assert request.session.total == 4
+    path = request.config.rootpath / f"ran-{request.node.path.stem}"
+    with path.open("x") as out:
+        out.write(str(os.getpid()))
+"#;
+    // Separate the two marked files so neither contiguous slicing nor
+    // round-robin dispatch can accidentally keep the pair together.
+    let grouped = format!("import pytest\n@pytest.mark.xdist_group('pair')\n{body}");
+    let edge = if group_first_and_last { &grouped } else { body };
+    assert_finish_workers(run, [edge, body, body, edge]).await;
+    let expected = (0..4)
+        .map(|i| format!("tests/test_hook_{i}.py::test_inventory"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let runs: Vec<_> = (0..4)
+        .map(|i| fs::read_to_string(root.join(format!("ran-test_hook_{i}"))).unwrap())
+        .collect();
+    if group_first_and_last {
+        assert_eq!(runs[0], runs[3], "shared group split across {runs:?}");
+    }
+    let pids: std::collections::BTreeSet<_> = runs.into_iter().collect();
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    for pid in pids {
+        let inventory = fs::read_to_string(root.join(format!("inventory-{pid}"))).unwrap();
+        assert_eq!(inventory.replace("\r\n", "\n"), expected, "worker {pid}");
+    }
+}
+
+#[tokio::test]
+async fn finish_hook_counting_loaded_modules_sees_all_tests_on_each_worker() {
+    let Some((_tmp, run)) = project() else { return };
+    fs::write(
+        run.project_root.join("tests/conftest.py"),
+        r#"import sys
+from pathlib import Path
+
+_HERE = str(Path(__file__).parent)
+
+def pytest_collection_finish(session):
+    cases = []
+    for mod in list(sys.modules.values()):
+        path = getattr(mod, "__file__", None)
+        if path is not None and path.startswith(_HERE):
+            if getattr(mod, "case_count", None) is not None:
+                cases.append(mod)
+    for mod in cases:
+        mod.case_count = len(cases)
+"#,
+    )
+    .unwrap();
+    assert_finish_workers(
+        run,
+        ["case_count = 0\ndef test_inventory(): assert case_count == 4\n"; 4],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn full_inventory_counts_shared_collection_warnings_once_and_preserves_selectors() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    fs::write(
+        run.project_root.join("tests/conftest.py"),
+        "def pytest_collection_finish(session): assert len(session.items) == 8\n",
+    )
+    .unwrap();
+    run.targets = (0..4)
+        .map(|i| format!("tests/test_hook_{i}.py::test_one"))
+        .collect();
+    let report = run_finish(
+        run,
+        [r#"import warnings
+warnings.warn("collection warning")
+def test_one(): warnings.warn("executed warning")
+def test_two(): assert False
+"#; 4],
+    )
+    .await;
+    assert_eq!((report.exit_code, report.passed), (0, 4), "{report:?}");
+    for message in ["collection warning", "executed warning"] {
+        let count = report
+            .warnings
+            .iter()
+            .filter(|w| w.message == message)
+            .map(|w| w.count)
+            .sum::<usize>();
+        assert_eq!(count, 4, "{report:?}");
+    }
+}

@@ -241,15 +241,24 @@ fn item_expansion(f: &ruff_python_ast::StmtFunctionDef) -> bool {
     uses.writes && !uses.shared
 }
 
-/// Hooks observing the finished inventory and groups assigned during
-/// collection require a single collection, before any item is dispatched.
-pub(crate) fn needs_joint_collection(
+/// A finish hook needs a complete session in each process. Only groups
+/// created during collection lack a static ownership plan.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum CollectionScope {
+    #[default]
+    Independent,
+    PerWorker,
+    Serial,
+}
+
+pub(crate) fn collection_scope(
     root: &Path,
     conftests: &std::collections::BTreeSet<String>,
     plugins: &[String],
     search: &[String],
-) -> bool {
-    let mut joint = false;
+) -> CollectionScope {
+    use CollectionScope::{Independent, PerWorker, Serial};
+    let mut scope = Independent;
     // Inspect global providers once, including when there is no root conftest.
     let root_hook = root.join("conftest.py");
     let paths = std::iter::once((root_hook, plugins)).chain(
@@ -277,30 +286,43 @@ pub(crate) fn needs_joint_collection(
                 && ["add_marker", "own_markers", "marks=", "marks ="]
                     .iter()
                     .any(|s| source.contains(s));
-            joint |= module.syntax().body.iter().any(|stmt| match stmt {
-                Stmt::FunctionDef(f) => match f.name.as_str() {
-                    "pytest_collection_finish" => assigns_groups || !item_expansion(f),
-                    "pytest_collection_modifyitems"
-                    | "pytest_itemcollected"
-                    | "pytest_generate_tests" => assigns_groups,
-                    _ => false,
-                },
-                Stmt::ImportFrom(import) => import.names.iter().any(|alias| {
-                    let name = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
-                    matches!(
-                        name,
-                        "pytest_collection_finish"
-                            | "pytest_collection_modifyitems"
-                            | "pytest_itemcollected"
-                            | "pytest_generate_tests"
-                    )
-                }),
-                _ => false,
-            });
+            for stmt in &module.syntax().body {
+                let required = match stmt {
+                    Stmt::FunctionDef(f) => match f.name.as_str() {
+                        "pytest_collection_finish" if assigns_groups => Serial,
+                        "pytest_collection_finish" if !item_expansion(f) => PerWorker,
+                        "pytest_collection_modifyitems"
+                        | "pytest_itemcollected"
+                        | "pytest_generate_tests"
+                            if assigns_groups =>
+                        {
+                            Serial
+                        }
+                        _ => Independent,
+                    },
+                    // Imported hook implementations may set groups in another module.
+                    Stmt::ImportFrom(import)
+                        if import.names.iter().any(|alias| {
+                            let name = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                            matches!(
+                                name,
+                                "pytest_collection_finish"
+                                    | "pytest_collection_modifyitems"
+                                    | "pytest_itemcollected"
+                                    | "pytest_generate_tests"
+                            )
+                        }) =>
+                    {
+                        Serial
+                    }
+                    _ => Independent,
+                };
+                scope = scope.max(required);
+            }
         });
-        if joint {
-            return true;
+        if scope == Serial {
+            break;
         }
     }
-    false
+    scope
 }

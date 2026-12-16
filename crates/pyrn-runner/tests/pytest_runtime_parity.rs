@@ -331,18 +331,14 @@ async fn session_collection_hooks_see_the_complete_inventory_once() {
             fs::write(root.join("conftest.py"), source).unwrap();
         }
         for n in 0..3 {
-            fs::write(root.join(format!("tests/test_{n}.py")), "from pathlib import Path\nimport os\ndef test_it():\n    with Path('pids').open('a') as f: print(os.getpid(), file=f)\n").unwrap();
+            fs::write(root.join(format!("tests/test_{n}.py")), "from pathlib import Path\nimport os\ndef test_it():\n    with Path(__file__).with_suffix('.pid').open('x') as f: print(os.getpid(), file=f)\n").unwrap();
         }
         let report = execute_cold_run(&run).await.unwrap();
         assert_eq!((report.exit_code, report.passed), (0, 3), "{report:?}");
-        let pids = fs::read_to_string(root.join("pids")).unwrap();
-        assert_eq!(pids.lines().count(), 3);
-        assert_eq!(
-            pids.lines()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            1
-        );
+        let pids: std::collections::BTreeSet<_> = (0..3)
+            .map(|n| fs::read_to_string(root.join(format!("tests/test_{n}.pid"))).unwrap())
+            .collect();
+        assert_eq!(pids.len(), if hook.ends_with("finish") { 2 } else { 1 });
     }
 }
 

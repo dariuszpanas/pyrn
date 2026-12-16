@@ -596,6 +596,9 @@ pub struct AffinityWorkQueue {
     // Files already admitted by the fixture/lifecycle gates. Explicit subsets
     // and cold shards have no worker-side timing hints.
     sharded_files: HashMap<String, Vec<usize>>,
+    inventory_positions: Vec<usize>,
+    inventory_unit: Option<WorkUnit>,
+    inventory_digest: Option<String>,
     package_fixture_files: HashMap<String, Vec<String>>,
     worker_group_files: HashSet<String>,
     module_fixture_files: HashSet<String>,
@@ -748,6 +751,7 @@ impl AffinityWorkQueue {
             empty_candidates,
             file_conftest_scopes,
             &WorkerGroups::new(),
+            None,
             std::env::var(MODULE_FIXTURE_SHARDING_ENV)
                 .as_deref()
                 .is_ok_and(module_fixture_sharding_enabled),
@@ -767,6 +771,7 @@ impl AffinityWorkQueue {
         empty_candidates: Option<&BTreeSet<String>>,
         file_conftest_scopes: HashMap<String, FileConftestScope>,
         worker_groups: &WorkerGroups,
+        inventory_groups: Option<&WorkerGroups>,
         allow_module_fixture_sharding: bool,
         reflection_hints: Option<&BTreeSet<String>>,
     ) -> (Self, usize, usize) {
@@ -810,6 +815,7 @@ impl AffinityWorkQueue {
         let mut package_grouped_files = 0usize;
         let mut package_root_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut sharded_files = HashMap::new();
+        let mut inventory_positions = Vec::new();
         let mut package_fixture_files = HashMap::new();
         let mut module_fixture_files = HashSet::new();
         let mut serial_files = HashSet::new();
@@ -891,7 +897,7 @@ impl AffinityWorkQueue {
                     combined_exclude.extend(ex.iter().cloned());
                 }
             }
-            let unit = WorkUnit {
+            let mut unit = WorkUnit {
                 unit_id: format!("u{next_id:04}"),
                 lane,
                 paths,
@@ -904,11 +910,32 @@ impl AffinityWorkQueue {
                 priority: group_priority,
                 speculative_custom_paths: group_speculative,
             };
-            next_id += 1;
-            match lane {
-                ResourceLane::Hermetic => package_hermetic_units.push(unit),
-                ResourceLane::SqliteDjango => package_sqlite_units.push(unit),
-                ResourceLane::SerialExternal => package_serial_units.push(unit),
+            let units = match lane {
+                ResourceLane::Hermetic => &mut package_hermetic_units,
+                ResourceLane::SqliteDjango => &mut package_sqlite_units,
+                ResourceLane::SerialExternal => &mut package_serial_units,
+            };
+            if let Some(groups) = inventory_groups
+                && lane != ResourceLane::SerialExternal
+                && planning_workers > 1
+                && !(is_auto && files.len() <= 2)
+                && unit.paths.len() > 1
+            {
+                debug_assert_eq!(unit.paths.len(), files.len());
+                let (positions, loads) =
+                    inventory_shards(files, groups, history, planning_workers, &unit.paths);
+                inventory_positions = positions;
+                unit.shard_total = loads.len();
+                for (index, load) in loads.into_iter().enumerate() {
+                    unit.unit_id = format!("u{next_id:04}");
+                    unit.shard_index = index;
+                    unit.estimated_ms = load;
+                    units.push(unit.clone());
+                    next_id += 1;
+                }
+            } else {
+                units.push(unit);
+                next_id += 1;
             }
         }
 
@@ -1210,6 +1237,9 @@ impl AffinityWorkQueue {
             second_turns: None,
             schedule_diagnostics,
             sharded_files,
+            inventory_positions,
+            inventory_unit: None,
+            inventory_digest: None,
             package_fixture_files,
             worker_group_files: worker_groups.keys().cloned().collect(),
             module_fixture_files,
@@ -1440,6 +1470,14 @@ impl AffinityWorkQueue {
         files: &[DiscoveredFile],
         grouping: &crate::discovery::PackageGrouping,
     ) {
+        if grouping.collection != crate::discovery::collection_hooks::CollectionScope::Independent {
+            self.inventory_unit = self
+                .hermetic
+                .front()
+                .or(self.sqlite_django.front())
+                .or(self.serial_external.front())
+                .cloned();
+        }
         self.schedule_diagnostics.package_grouping_causes =
             grouping.causes_for(files, &self.schedule_diagnostics.package_fixture_roots);
     }
@@ -1493,14 +1531,49 @@ impl AffinityWorkQueue {
         let roots: BTreeSet<_> = unit
             .paths
             .iter()
-            .filter_map(|path| self.package_fixture_files.get(path))
+            .enumerate()
+            .filter(|(i, _)| {
+                unit.shard_total == 1
+                    || self
+                        .inventory_positions
+                        .get(*i)
+                        .is_none_or(|&owner| owner == unit.shard_index)
+            })
+            .filter_map(|(_, path)| self.package_fixture_files.get(path))
             .flatten()
             .map(|root| if root.is_empty() { "." } else { root.as_str() })
             .collect();
         Some(roots.into_iter().map(str::to_owned).collect())
     }
 
+    pub(crate) fn collection_inventory(&self) -> Option<&WorkUnit> {
+        self.inventory_unit.as_ref()
+    }
+
+    pub(crate) fn inventory_agrees(&mut self, digest: Option<String>) -> bool {
+        let Some(digest) = digest.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if let Some(first) = &self.inventory_digest {
+            return first == &digest;
+        }
+        self.inventory_digest = Some(digest);
+        true
+    }
+
+    pub(crate) fn pending_inventory_shard(&self) -> bool {
+        !self.inventory_positions.is_empty()
+            && self
+                .hermetic
+                .front()
+                .or(self.sqlite_django.front())
+                .is_some_and(|unit| unit.retry_attempt == 0)
+    }
+
     pub(crate) fn shard_positions(&self, unit: &WorkUnit) -> Vec<usize> {
+        if unit.shard_total > 1 && unit.paths.len() > 1 {
+            return self.inventory_positions.clone();
+        }
         if let [path] = unit.paths.as_slice()
             && unit.shard_total > 1
             && let Some(positions) = self.sharded_files.get(path)
@@ -1595,6 +1668,18 @@ impl AffinityWorkQueue {
         &self,
         workers: &[(ResourceLane, BTreeSet<PathBuf>, bool)],
     ) -> usize {
+        // Each full collection needs its own pytest session. Having a single
+        // compatible worker for this scope cannot serve all the replicas.
+        if self.pending_inventory_shard() {
+            let available = workers
+                .iter()
+                .filter(|(lane, loaded, tainted)| {
+                    *lane != ResourceLane::SerialExternal
+                        && self.general_worker_has_compatible_work(loaded, *tainted)
+                })
+                .count();
+            return self.remaining().saturating_sub(available);
+        }
         let mut uncovered_keys: BTreeSet<Vec<PathBuf>> = BTreeSet::new();
         let mut needs_clean_root = false;
         for u in self.hermetic.iter().chain(self.sqlite_django.iter()) {
@@ -2095,7 +2180,7 @@ fn estimate_unit_tests(unit: &WorkUnit, counts: &HashMap<&str, usize>) -> usize 
                 *skipped.entry(path).or_default() += 1;
             }
         }
-        return selectors
+        let selected: usize = selectors
             .iter()
             .map(|id| {
                 if !id.contains("::") {
@@ -2109,6 +2194,11 @@ fn estimate_unit_tests(unit: &WorkUnit, counts: &HashMap<&str, usize>) -> usize 
                 usize::from(!hidden)
             })
             .sum();
+        if unit.paths.len() > 1 && unit.shard_total > 1 {
+            return selected / unit.shard_total
+                + usize::from(unit.shard_index < selected % unit.shard_total);
+        }
+        return selected;
     }
 
     // The worker excludes cache hits before distributing the remaining items.
@@ -2305,6 +2395,49 @@ pub(crate) fn fixture_affinity_groups<'a>(
         components.entry(rep).or_default().push(file);
     }
     components.into_values().collect()
+}
+
+/// Balance whole ownership components, never item ordinals. The assignment
+/// follows the actual collection path order, including priority reordering.
+fn inventory_shards(
+    files: &[DiscoveredFile],
+    groups: &WorkerGroups,
+    history: &TimingHistory,
+    workers: usize,
+    paths: &[String],
+) -> (Vec<usize>, Vec<f64>) {
+    let mut components = fixture_affinity_groups(files, groups);
+    components.extend(
+        files
+            .iter()
+            .filter(|f| !needs_fixture_affinity(f, groups))
+            .map(|f| vec![f]),
+    );
+    let mut jobs: Vec<_> = components
+        .into_iter()
+        .map(|group| {
+            let cost = group
+                .iter()
+                .map(|file| estimate_file_ms(file, history).max(1.0))
+                .sum::<f64>();
+            (cost, group)
+        })
+        .collect();
+    jobs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut loads = vec![0.0_f64; workers.min(jobs.len())];
+    let mut owners = HashMap::with_capacity(files.len());
+    for (cost, group) in jobs {
+        let (index, load) = loads
+            .iter_mut()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .expect("at least one inventory worker");
+        *load += cost;
+        for file in group {
+            owners.insert(file.rel_path.as_str(), index);
+        }
+    }
+    (paths.iter().map(|p| owners[p.as_str()]).collect(), loads)
 }
 
 fn needs_fixture_affinity(file: &DiscoveredFile, worker_groups: &WorkerGroups) -> bool {
@@ -3411,6 +3544,7 @@ mod tests {
                 None,
                 HashMap::new(),
                 groups,
+                None,
                 false,
                 None,
             )
@@ -4145,6 +4279,7 @@ mod tests {
                 None,
                 HashMap::new(),
                 &WorkerGroups::new(),
+                None,
                 false,
                 Some(&fresh),
             )

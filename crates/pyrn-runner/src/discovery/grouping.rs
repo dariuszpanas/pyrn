@@ -136,7 +136,7 @@ impl<'a> Observer<'a> {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PackageGrouping {
-    pub(crate) joint_collection: bool,
+    pub(crate) collection: super::collection_hooks::CollectionScope,
     pub(crate) confirmed_roots: BTreeSet<String>,
     pub(crate) conftest_paths: BTreeSet<String>,
     pub(super) check_global_plugins: bool,

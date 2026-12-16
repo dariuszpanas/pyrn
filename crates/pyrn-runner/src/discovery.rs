@@ -25699,13 +25699,14 @@ fn discover_test_files_inner(
             &mut grouping,
         );
     }
-    grouping.joint_collection = seen_entries.len() > 1
-        && collection_hooks::needs_joint_collection(
+    if seen_entries.len() > 1 {
+        grouping.collection = collection_hooks::collection_scope(
             &root_canon,
             &grouping.conftest_paths,
             &all_active_plugins,
             &plugin_pythonpath,
         );
+    }
     // Static planning stays conservative. At execution, a worker can disprove
     // uncertain conftest imports, but never a lifetime established by test
     // code, a package initializer, a scope override or a real fixture.
