@@ -4446,13 +4446,14 @@ async fn run_worker_loop(
         did_work = true;
         let _busy_guard = progress.worker_busy_guard();
 
-        // The flags only transition to true. Once either is set the
+        // The flags only transition to true. Once any is set the
         // unified runner cannot store any results from this invocation.
         // Finish every test and every hook. A requested trace, a possible
         // cache hit or an impact run always retains full observation.
         if trace
             && trace_for_seed_only
             && (dynamic_plugin_flag.load(Ordering::Acquire)
+                || audit_callback_flag.load(Ordering::Acquire)
                 || session_finalization_flag
                     .needs_results
                     .load(Ordering::Acquire))

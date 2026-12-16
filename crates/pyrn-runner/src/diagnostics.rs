@@ -476,7 +476,7 @@ fn detect_session_cache_block(
     if !ctx.cache_enabled || ctx.collect_only || ctx.cache_seeded > 0 || report.results.is_empty() {
         return None;
     }
-    let cause = match (
+    let mut cause = match (
         report.dynamic_plugin_registered,
         report.session_finalization_required,
     ) {
@@ -487,14 +487,31 @@ fn detect_session_cache_block(
             "A pytest plugin was registered or removed during the run, even if it was later restored."
         }
         (false, Some(true)) => "PyRN had to finalize a worker session before returning results.",
-        _ => return None,
+        _ => "",
+    }
+    .to_owned();
+    if report.unverified_audit_callback {
+        if !cause.is_empty() {
+            cause.push(' ');
+        }
+        cause.push_str("PyRN could not verify Python audit callbacks in a worker.");
+    }
+    if cause.is_empty() {
+        return None;
+    }
+    let check = if report.unverified_audit_callback {
+        "Check worker startup and sys.addaudithook registrations."
+    } else {
+        "Check pytest plugins and session hooks."
     };
     Some(BottleneckHint {
         code: "cache_session_blocked".to_owned(),
         severity: BottleneckSeverity::Info,
         summary: "PyRN could not save test results for reuse in this session".to_owned(),
-        cause: cause.to_owned(),
-        suggestion: "Check pytest plugins and session hooks. Explicit --trace keeps dependency tracking active even when caching is unavailable.".to_owned(),
+        cause,
+        suggestion: format!(
+            "{check} Explicit --trace keeps dependency tracking active even when caching is unavailable."
+        ),
     })
 }
 

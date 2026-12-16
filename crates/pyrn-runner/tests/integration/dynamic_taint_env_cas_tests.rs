@@ -4883,7 +4883,7 @@ async fn fork_audit_filter_blocks_reuse_and_reruns_fork_and_edited_reader() {
     env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
     env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
     env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
-    let options = UnifiedRunOptions {
+    let mut options = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo,
             python_exe: python,
@@ -4898,6 +4898,21 @@ async fn fork_audit_filter_blocks_reuse_and_reruns_fork_and_edited_reader() {
         cache: true,
         ..UnifiedRunOptions::default()
     };
+    // All three modules import fork_guard. Its callback becomes visible
+    // during collection of the first unit, before the other units start.
+    let implicit = execute_unified_run_with_env(&options, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!((implicit.report.exit_code, implicit.report.passed), (0, 3));
+    assert_eq!(
+        (implicit.report.tests_cached, implicit.cache_seeded),
+        (0, 0)
+    );
+    assert!(implicit.report.unverified_audit_callback);
+    assert_eq!(implicit.report.traces.len(), 1);
+    assert!(!implicit.report.trace_symbols_verified);
+
+    options.run.trace = true;
     let run = || execute_unified_run_with_env(&options, Some(&env));
     let cold = run().await.expect("cold run with a fork filter");
     assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
@@ -5072,7 +5087,7 @@ def test_emitted_source_origin():
     env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
     env.insert("PYTEST_PLUGINS".to_owned(), ENV_REMOVE_SENTINEL.to_owned());
     env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
-    let opts = UnifiedRunOptions {
+    let mut opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo,
             python_exe: python,
@@ -5088,6 +5103,27 @@ def test_emitted_source_origin():
         ..UnifiedRunOptions::default()
     };
 
+    // A callback registered in pytest_configure is already known at Hello.
+    // Both tests still run, including the one that relies on the callback.
+    let implicit = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!((implicit.report.exit_code, implicit.report.passed), (0, 2));
+    assert_eq!(
+        (implicit.report.tests_cached, implicit.cache_seeded),
+        (0, 0)
+    );
+    assert!(implicit.report.unverified_audit_callback);
+    assert!(implicit.report.traces.is_empty());
+    assert!(
+        implicit
+            .report
+            .bottlenecks
+            .iter()
+            .any(|hint| { hint.code == "cache_session_blocked" && hint.cause.contains("audit") })
+    );
+
+    opts.run.trace = true;
     let run = || execute_unified_run_with_env(&opts, Some(&env));
     let cold = run()
         .await
@@ -5111,6 +5147,16 @@ def test_emitted_source_origin():
     );
     assert_eq!(warm.report.passed, 2, "{:?}", warm.report.results);
     assert_eq!(edited.report.passed, 1, "{:?}", edited.report.results);
+
+    // Stopping cache-only tracing must neither suppress the callback nor
+    // turn the changed line into a cached pass.
+    opts.run.trace = false;
+    let repeated = execute_unified_run_with_env(&opts, Some(&env))
+        .await
+        .unwrap();
+    assert_eq!((repeated.report.exit_code, repeated.report.failed), (1, 1));
+    assert_eq!(repeated.report.tests_cached, 0);
+    assert!(repeated.report.traces.is_empty());
 
     for (phase, output) in [("cold", cold), ("warm", warm), ("edited", edited)] {
         assert_eq!(output.report.tests_cached, 0, "{phase}");
