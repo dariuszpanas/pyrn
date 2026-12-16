@@ -218,8 +218,10 @@ once smoke checks finish.
    open issue list again and verify the final `main` tree and CI results.
 5. For 0.8.0 only, publish the new `pyrn-win32` crate from that clean,
    approved commit before tagging. Verify the published package and configure
-   trusted publishing for the Release workflow. The tag workflow checks the
-   crate's source commit and excludes this first upload from its workspace
+   trusted publishing for the Release workflow. Use the same stable Cargo
+   version and a clean checkout. The tag workflow builds the package again
+   and compares the complete crate archive byte for byte with the registry
+   copy. It excludes this first upload from its workspace
    publish. Subsequent versions of every crate go through Actions.
 6. Pushing a `v*` tag starts publication to GitHub, PyPI and crates.io.
 

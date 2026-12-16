@@ -50,9 +50,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 --max-time 60 https://static.crates.io/crates/pyrn-win32/pyrn-win32-0.8.0.crate |
-            tar -xzO pyrn-win32-0.8.0/.cargo_vcs_info.json |
-            uv run --no-project --python 3.12 python scripts/check_release_versions.py --published-commit "$GITHUB_SHA"
+          cargo package --locked --no-verify -p pyrn-win32 --target-dir "$RUNNER_TEMP/expected"
+          crate=pyrn-win32-0.8.0.crate
+          curl -fsSL --retry 3 --max-time 60 -o "$RUNNER_TEMP/$crate" "https://static.crates.io/crates/pyrn-win32/$crate"
+          cmp "$RUNNER_TEMP/expected/package/$crate" "$RUNNER_TEMP/$crate"
 
       - name: Format, clippy, and pure-core checks
         run: |

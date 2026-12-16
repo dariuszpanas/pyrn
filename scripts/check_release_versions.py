@@ -2,9 +2,7 @@
 
 import argparse
 import ast
-import json
 from pathlib import Path
-import sys
 import tomllib
 
 
@@ -43,17 +41,8 @@ def check_versions(root: Path, tag: str | None = None) -> str:
     return expected
 
 
-def check_first_publication(info: dict, commit: str) -> None:
-    git = info["git"]
-    if git["sha1"] != commit or git.get("dirty") or info["path_in_vcs"] != "crates/pyrn-win32":
-        raise SystemExit("The first pyrn-win32 publication must come from the clean tagged commit")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag")
-    parser.add_argument("--published-commit", help="Verify .cargo_vcs_info.json from stdin")
     args = parser.parse_args()
     print("Verified package versions", check_versions(Path(__file__).resolve().parents[1], args.tag))
-    if args.published_commit:
-        check_first_publication(json.load(sys.stdin), args.published_commit)
