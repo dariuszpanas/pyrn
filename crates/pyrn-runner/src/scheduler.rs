@@ -948,7 +948,16 @@ impl AffinityWorkQueue {
                         } else {
                             1
                         };
-                        (cost, splits)
+                        // Schedule known waits early. Never use a timeout
+                        // budget to split fixtures or resize the worker pool.
+                        let priority = if history.file_ms.contains_key(&f.rel_path) {
+                            cost
+                        } else {
+                            let (_, _, wait_ms) =
+                                crate::discovery::recorded_sharding_hints(&f.abs_path);
+                            cost.max(f64::from(wait_ms))
+                        };
+                        (priority, splits)
                     });
                 if plan.replicas() > 1 && !(is_auto && files.len() <= 2 && plan.replicas() <= 2) {
                     unit.shard_total = plan.replicas();
@@ -2682,7 +2691,7 @@ fn estimate_file_ms(f: &DiscoveredFile, history: &TimingHistory) -> f64 {
     let import_prior = (f.line_count as f64) * 0.08;
     // Apply the blocking-I/O prior only to observed decorated cases, without
     // assuming every parameter in a mixed file starts an interpreter.
-    let (subprocess_tests, _) = crate::discovery::recorded_sharding_hints(&f.abs_path);
+    let (subprocess_tests, _, _) = crate::discovery::recorded_sharding_hints(&f.abs_path);
     (f.estimated_tests as f64 * per_test + import_prior + subprocess_tests as f64 * 120.).max(15.0)
 }
 
@@ -3091,7 +3100,7 @@ fn compute_file_shard_count(
     }
 
     let has_history = history.file_ms.contains_key(&f.rel_path);
-    let (subprocess_tests, check_scope) = crate::discovery::recorded_sharding_hints(&f.abs_path);
+    let (subprocess_tests, check_scope, _) = crate::discovery::recorded_sharding_hints(&f.abs_path);
     // A speculative provider scope may be disambiguated only after *all*
     // items and fixture closures have been indexed on each worker.
     if f.has_module_fixture && !(full_inventory && check_scope) {

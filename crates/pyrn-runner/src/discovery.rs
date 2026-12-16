@@ -338,6 +338,7 @@ pub(crate) struct FileHints {
     pub has_stateful_class: bool,
     pub has_blocking_io: bool,
     subprocess_tests: usize,
+    wait_ms: u32,
     check_inventory_scope: bool,
     has_shared_parametrization_scope: bool,
     may_parametrize_package_fixture: bool,
@@ -608,6 +609,53 @@ fn parametrization_scopes(content: &str) -> ParametrizationScopes {
     overrides
 }
 
+/// Cold scheduling priority for explicit waits, including helpers which
+/// take a deadline from the caller. Timeouts are upper bounds, so only
+/// count them in files with timers and cap the effect on the cost model.
+fn estimated_wait_ms(content: &str) -> u32 {
+    if !["sleep", "move_on_after", "fail_after"]
+        .iter()
+        .any(|s| content.contains(s))
+    {
+        return 0;
+    }
+    let Ok(module) = ruff_python_parser::parse_module(content) else {
+        return 0;
+    };
+    struct Timers(f64);
+    impl<'a> Visitor<'a> for Timers {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Call(c) = expr {
+                let name = match c.func.as_ref() {
+                    Expr::Name(n) => n.id.as_str(),
+                    Expr::Attribute(a) => a.attr.as_str(),
+                    _ => "",
+                };
+                let budget = if matches!(name, "sleep" | "move_on_after" | "fail_after") {
+                    c.arguments.args.first()
+                } else {
+                    c.arguments
+                        .keywords
+                        .iter()
+                        .find(|k| k.arg.as_deref() == Some("timeout"))
+                        .map(|k| &k.value)
+                };
+                if let Some(Expr::NumberLiteral(n)) = budget {
+                    self.0 += match &n.value {
+                        ruff_python_ast::Number::Int(v) => f64::from(v.as_i32().unwrap_or(0)),
+                        ruff_python_ast::Number::Float(v) => *v,
+                        _ => 0.,
+                    };
+                }
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut timers = Timers(0.);
+    timers.visit_body(&module.syntax().body);
+    (timers.0.min(10.) * 1000.) as u32
+}
+
 fn detect_file_hints(content: &str) -> FileHints {
     let parsed_scopes = classify_parsed_fixture_scopes(content);
     let overrides = parametrization_scopes(content);
@@ -628,6 +676,7 @@ fn detect_file_hints(content: &str) -> FileHints {
         has_stateful_class,
         has_blocking_io,
         subprocess_tests: 0,
+        wait_ms: estimated_wait_ms(content),
         check_inventory_scope: false,
         has_shared_parametrization_scope: overrides.module || parametrization_requires_whole_file,
         may_parametrize_package_fixture: overrides.package_or_unknown,
@@ -801,14 +850,14 @@ pub(crate) fn file_has_blocking_io(path: &Path) -> bool {
 
 /// Only discovery knows the active plugin set and import roots. A missing
 /// entry must not authorize a speculative split or require another file read.
-pub(crate) fn recorded_sharding_hints(path: &Path) -> (usize, bool) {
+pub(crate) fn recorded_sharding_hints(path: &Path) -> (usize, bool, u32) {
     file_hints_cache()
         .read()
         .ok()
         .and_then(|hints| {
             hints
                 .get(path)
-                .map(|h| (h.subprocess_tests, h.check_inventory_scope))
+                .map(|h| (h.subprocess_tests, h.check_inventory_scope, h.wait_ms))
         })
         .unwrap_or_default()
 }
@@ -28114,6 +28163,25 @@ pub fn diff_changed_test_files(prev: &RepoFingerprint, curr: &RepoFingerprint) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimate_literal_timer_budgets_only_as_a_bounded_cold_hint() {
+        assert_eq!(
+            estimated_wait_ms("async def check(): await clock.sleep(0.25)"),
+            250
+        );
+        assert_eq!(
+            estimated_wait_ms("def check(delay): sleep(delay)\ncheck(0, timeout=2)"),
+            2000
+        );
+        assert_eq!(
+            estimated_wait_ms("with clock.move_on_after(300): pass"),
+            10000
+        );
+        assert_eq!(estimated_wait_ms("f(timeout=300)"), 0);
+        assert_eq!(estimated_wait_ms("# sleep(8)\nprint('sleep(8)')"), 0);
+        assert_eq!(estimated_wait_ms("sleep("), 0);
+    }
 
     #[test]
     #[cfg(unix)]
