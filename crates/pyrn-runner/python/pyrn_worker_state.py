@@ -5,17 +5,27 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+from abc import ABCMeta
 from pathlib import Path
-from types import GetSetDescriptorType, MemberDescriptorType, ModuleType
+from types import (
+    BuiltinFunctionType,
+    FunctionType,
+    GenericAlias,
+    GetSetDescriptorType,
+    MemberDescriptorType,
+    ModuleType,
+    SimpleNamespace,
+    UnionType,
+)
 from typing import Any
 
 
 def _conftest_state(plugin: Any) -> dict[str, Any] | None:
     """Check retained conftest bindings without copying or calling user objects.
 
-    Follow exact built-in containers and ordinary conftest-local instances.
-    Keep opaque values by identity. Avoid user equality, iteration and copy
-    hooks, and recycle rather than walk arbitrary-sized graphs.
+    Follow data owned by the conftest, including functions and their captured
+    arguments. Imported modules and code are not traversed. Decline reuse for
+    unknown data instead of trusting the identity of a mutable object.
     """
     if type(plugin) is not ModuleType:
         return None
@@ -30,9 +40,19 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
 
     seen: set[int] = set()
     remaining = 4096
+    buffer_budget = 65536
+    path_type = type(Path())
+    fixtures = sys.modules.get("_pytest.fixtures")
+    fixture_definition = getattr(fixtures, "FixtureFunctionDefinition", None)
+    fixture_marker = getattr(fixtures, "FixtureFunctionMarker", None)
+    marks = sys.modules.get("_pytest.mark.structures")
+    parameter_set = getattr(marks, "ParameterSet", None)
+    mark = getattr(marks, "Mark", None)
+    mark_decorator = getattr(marks, "MarkDecorator", None)
+    future_feature = getattr(sys.modules.get("__future__"), "_Feature", None)
 
     def binding(value: Any, depth: int = 0) -> Any:
-        nonlocal remaining
+        nonlocal remaining, buffer_budget
         remaining -= 1
         if remaining < 0 or depth > 16:
             raise OverflowError("conftest state exceeds snapshot budget")
@@ -44,33 +64,73 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
         cls = type(value)
         if cls is str or cls is bytes or cls is int or cls is float:
             return key, value
-        if cls is list or cls is tuple or cls is set or cls is frozenset:
+        if cls is bytearray:
+            buffer_budget -= len(value)
+            if buffer_budget < 0:
+                raise OverflowError("conftest buffer exceeds snapshot budget")
+            return key, bytes(value)
+        if cls is list or cls is tuple or cls is set or cls is frozenset or cls is parameter_set:
             return key, tuple(binding(item, depth + 1) for item in value)
         if cls is dict:
             return key, tuple(
                 (binding(k, depth + 1), binding(v, depth + 1)) for k, v in value.items()
             )
-        if cls is type and declared_here(value):
+        if cls is FunctionType:
+            if type(value.__module__) is not str or value.__module__ != owner:
+                return key
+            fields = [value.__defaults__, value.__kwdefaults__, vars(value)]
+            for cell in value.__closure__ or ():
+                with contextlib.suppress(ValueError):
+                    fields.append(cell.cell_contents)
+            return key, id(value.__code__), tuple(binding(v, depth + 1) for v in fields)
+        if cls is staticmethod or cls is classmethod:
+            return key, binding(value.__func__, depth + 1)
+        if cls is property:
+            return key, tuple(binding(v, depth + 1) for v in (value.fget, value.fset, value.fdel))
+        if (
+            cls is fixture_definition or cls is fixture_marker or cls is SimpleNamespace
+            or cls is mark or cls is mark_decorator
+        ):
+            return key, binding(vars(value), depth + 1)
+        if cls is type or cls is ABCMeta or cls is type(Any):
+            if not declared_here(value):
+                return key
             return key, tuple((id(k), binding(v, depth + 1)) for k, v in vars(value).items())
-        if type(cls) is not type or not declared_here(cls):
+        if (
+            value is None or value is Ellipsis or cls is bool or cls is object
+            or cls is complex or cls is range or cls is path_type
+            or cls is GenericAlias or cls is UnionType
+            or cls is ModuleType or cls is future_feature
+            or cls is MemberDescriptorType or cls is GetSetDescriptorType
+        ):
             return key
+        if cls is BuiltinFunctionType:
+            return key, binding(value.__self__, depth + 1)
+        if type(cls) is not type or not declared_here(cls):
+            raise TypeError("opaque conftest data")
         fields = []
+        inspected_dict = False
         for base in cls.__mro__:
             if base is object:
                 break
+            if not declared_here(base):
+                raise TypeError("opaque conftest base")
             descriptor = vars(base).get("__dict__")
             if type(descriptor) is GetSetDescriptorType and descriptor.__objclass__ is base:
                 fields.append(binding(descriptor.__get__(value, cls), depth + 1))
+                inspected_dict = True
             for slot in vars(base).values():
                 if type(slot) is MemberDescriptorType and slot.__objclass__ is base:
                     with contextlib.suppress(AttributeError):
                         fields.append((id(slot), binding(slot.__get__(value, cls), depth + 1)))
+        if cls.__dictoffset__ and not inspected_dict:
+            raise TypeError("instance data hidden by a custom descriptor")
         return key, tuple(fields)
 
     try:
         return {
             k: binding(v) for k, v in namespace.items()
-            if type(k) is str and not k.startswith("__")
+            if type(k) is str and k not in {"__builtins__", "__loader__", "__spec__"}
         }
     except Exception:
         # Concurrent changes or unusual modules cannot establish a clean state.

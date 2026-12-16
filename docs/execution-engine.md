@@ -107,10 +107,12 @@ hook installed. PyRN still finalizes those sessions and skips result reuse.
 
 Between daemon requests PyRN checks for imports under temporary environment
 changes and mutations of retained conftest objects. A worker with a detected
-change is replaced before the next request. These checks cover built-in
-containers and ordinary instances defined in the conftest. They cannot inspect
-arbitrary state inside imported libraries. Run without `--daemon` when a
-fresh process is required.
+change is replaced before the next request. Checks include private conftest
+variables, mutable buffers, ordinary local instances, and the defaults and
+closure variables of local functions. If the worker encounters an opaque
+data object or exceeds its inspection budget, it starts a fresh process for
+the next request. The check does not follow arbitrary state inside imported
+modules. Run without `--daemon` when a fresh process is required.
 
 ## Affinity lanes and worker pool sizing
 

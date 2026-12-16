@@ -588,6 +588,69 @@ async fn explicit_build_target_cannot_retain_an_unindexed_import() {
     assert_eq!((edited.exit_code, edited.failed), (1, 1));
 }
 
+#[test]
+fn retained_data_checks_skip_opaque_hooks_and_bound_buffer_copies() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let result = std::process::Command::new(python)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("python"))
+        .args([
+            "-B",
+            "-c",
+            r#"
+from types import ModuleType
+from pyrn_worker_state import _conftest_state as snapshot
+
+plugin = ModuleType('conftest')
+exec('''
+def make_reader():
+    history = []
+    def reader(*, flags={}):
+        return history, flags
+    return reader
+reader = make_reader()
+''', vars(plugin))
+before = snapshot(plugin)
+assert before is not None and snapshot(plugin) == before
+history, flags = plugin.reader()
+history.append(1)
+assert snapshot(plugin) != before
+history.clear()
+assert snapshot(plugin) == before
+flags['changed'] = True
+assert snapshot(plugin) != before
+
+class Payload:
+    def hook(self, *args):
+        raise SystemExit("unexpected user callback")
+    __getattribute__ = __eq__ = __iter__ = __copy__ = hook
+
+plugin.payload = Payload()
+assert snapshot(plugin) is None
+plugin.payload = [bytearray(40000), bytearray(40000)]
+assert snapshot(plugin) is None
+plugin.payload = bytearray(32)
+assert snapshot(plugin) is not None
+exec('''
+class Hidden:
+    @property
+    def __dict__(self):
+        raise SystemExit("unexpected property access")
+payload = Hidden()
+''', vars(plugin))
+assert snapshot(plugin) is None
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[tokio::test]
 async fn warm_daemon_discards_imports_from_patched_env_and_mutated_conftest_instances() {
     let Some(python) = test_python() else {
@@ -614,6 +677,11 @@ class Slotted:
 SLOTTED = Slotted()
 NESTED = {"x": {"enabled": False}}
 NESTED["self"] = NESTED
+BUFFER = {"data": bytearray(b"n")}
+__state = {"enabled": False}
+
+def current(cache={}):
+    return cache
 
 @pytest.fixture
 def config():
@@ -626,6 +694,18 @@ def slotted():
 @pytest.fixture
 def nested():
     return NESTED
+
+@pytest.fixture
+def buffer_state(request: pytest.FixtureRequest) -> dict[str, bytearray]:
+    return BUFFER
+
+@pytest.fixture
+def private_state():
+    return __state
+
+@pytest.fixture
+def defaults():
+    return current()
 
 @pytest.fixture(autouse=True)
 def record_worker():
@@ -663,6 +743,15 @@ def test_mutate_slot(slotted):
 def test_mutate_nested(nested):
     nested["self"]["x"]["enabled"] = True
 
+def test_mutate_buffer(buffer_state):
+    buffer_state["data"][0] = ord("y")
+
+def test_mutate_private(private_state):
+    private_state["enabled"] = True
+
+def test_mutate_default(defaults):
+    defaults["enabled"] = True
+
 def test_env():
     import settings, os
     assert "PYRN_TEST_TEMPORARY_MODE" not in os.environ
@@ -680,6 +769,15 @@ def test_slot(slotted):
 
 def test_nested(nested):
     assert nested["x"]["enabled"]
+
+def test_buffer(buffer_state):
+    assert buffer_state["data"] == b"y"
+
+def test_private(private_state):
+    assert private_state["enabled"]
+
+def test_default(defaults):
+    assert defaults.get("enabled")
 "#,
     );
     let handle = start_daemon(&repo, &cache, &python, 1).await;
@@ -706,6 +804,9 @@ def test_nested(nested):
         ("test_mutate", "test_object"),
         ("test_mutate_slot", "test_slot"),
         ("test_mutate_nested", "test_nested"),
+        ("test_mutate_buffer", "test_buffer"),
+        ("test_mutate_private", "test_private"),
+        ("test_mutate_default", "test_default"),
     ] {
         let read = format!("test_mutate.py::{read}");
         // The second case sees the first case's change inside one invocation.
@@ -717,14 +818,14 @@ def test_nested(nested):
         let fresh = read_pid_set(&pids);
         let repeat = execute_via_daemon(&cfg).await.unwrap();
         let warm = read_pid_set(&pids);
-        checks.push((same, dirty, next, fresh, repeat, warm));
+        checks.push((mutate, same, dirty, next, fresh, repeat, warm));
     }
     stop_daemon(&repo, &cache, &python, handle).await;
-    for (same, dirty, next, fresh, repeat, warm) in checks {
+    for (mutate, same, dirty, next, fresh, repeat, warm) in checks {
         assert_eq!(same.passed, 2, "{same:?}");
         assert_eq!(dirty.len(), 1);
         assert_eq!(fresh.len(), 1);
-        assert_ne!(fresh, dirty, "dirty worker was reused");
+        assert_ne!(fresh, dirty, "dirty worker was reused after {mutate}");
         assert_eq!(warm, fresh, "unchanged request replaced a healthy worker");
         for report in [next, repeat] {
             assert_eq!((report.exit_code, report.failed), (1, 1), "{report:?}");
