@@ -640,6 +640,50 @@ class Hidden:
 payload = Hidden()
 ''', vars(plugin))
 assert snapshot(plugin) is None
+
+import logging
+from enum import Enum
+from importlib.util import find_spec
+from io import BytesIO
+
+class Mode(Enum):
+    TEST = "test"
+
+resources = ModuleType('conftest')
+resources.log = logging.getLogger("app")
+before = snapshot(resources)
+assert before is not None
+logging.disable(logging.CRITICAL)
+assert snapshot(resources) != before
+logging.disable(logging.NOTSET)
+resources.Mode = Mode
+before = snapshot(resources)
+assert before is not None
+resources.Mode.TEST.dirty = True
+assert snapshot(resources) != before
+resources.opaque = BytesIO(b"hidden mutable cursor")
+assert snapshot(resources) is None
+del resources.opaque
+
+if find_spec("sqlalchemy"):
+    from sqlalchemy import create_engine
+    resources.engine = create_engine("sqlite://")
+    before = snapshot(resources)
+    assert before is not None
+    resources.engine.hide_parameters = True
+    assert snapshot(resources) != before
+    with resources.engine.connect() as conn:
+        assert snapshot(resources) is None
+
+if find_spec("starlette") and (find_spec("httpx") or find_spec("httpx2")):
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+    resources = ModuleType('conftest')
+    resources.client = TestClient(Starlette())
+    before = snapshot(resources)
+    assert before is not None
+    resources.client.headers["changed"] = "yes"
+    assert snapshot(resources) != before
 "#,
         ])
         .output()
@@ -649,6 +693,85 @@ assert snapshot(plugin) is None
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[tokio::test]
+async fn warm_daemon_reuses_unchanged_conftest_resources_and_discards_mutations() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import logging, os, re, pytest
+from datetime import timezone
+from decimal import Decimal
+from enum import Enum
+from importlib.util import find_spec
+from pathlib import Path
+from uuid import UUID
+
+class Mode(Enum):
+    NORMAL = 1
+
+LOG = logging.getLogger(__name__)
+CONSTANTS = (re.compile("abc"), timezone.utc, Decimal("1.5"), UUID(int=1))
+RESOURCES = {"logger": LOG, "mode": Mode.NORMAL}
+if find_spec("sqlalchemy"):
+    from sqlalchemy import create_engine
+    RESOURCES["engine"] = create_engine("sqlite:///unused.db")
+if find_spec("starlette") and (find_spec("httpx") or find_spec("httpx2")):
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+    RESOURCES["client"] = TestClient(Starlette())
+
+@pytest.fixture
+def resources():
+    (Path(__file__).parent.parent / "pid").write_text(str(os.getpid()))
+    LOG.info("read")
+    return RESOURCES
+"#,
+    );
+    write_rel(
+        &repo,
+        "test_resources.py",
+        r#"def test_clean(resources):
+    assert not resources["logger"].disabled
+    assert not hasattr(resources["mode"], "dirty")
+    if "engine" in resources:
+        assert not resources["engine"].hide_parameters
+    if "client" in resources:
+        assert "changed" not in resources["client"].headers
+
+def test_change(resources):
+    resources["logger"].disabled = True
+"#,
+    );
+    let mut cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        cache_dir: Some(cache.clone()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned())].into(),
+        ..RunConfig::default()
+    };
+    let handle = start_daemon(&repo, &cache, &python, 1).await;
+    let mut checks = Vec::new();
+    for name in ["clean", "clean", "change", "clean"] {
+        cfg.targets = vec![format!("test_resources.py::test_{name}")];
+        let report = execute_via_daemon(&cfg).await.unwrap();
+        checks.push((report, fs::read_to_string(tmp.path().join("pid")).unwrap()));
+    }
+    stop_daemon(&repo, &cache, &python, handle).await;
+    for (report, _) in &checks {
+        assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+    }
+    assert_eq!(checks[0].1, checks[1].1);
+    assert_eq!(checks[1].1, checks[2].1);
+    assert_ne!(checks[2].1, checks[3].1);
 }
 
 #[tokio::test]

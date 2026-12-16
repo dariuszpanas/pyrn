@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+import _thread
 import contextlib
 import os
 import sys
 from abc import ABCMeta
+from collections import deque
+from enum import EnumType
 from pathlib import Path
+from re import Pattern
 from types import (
     BuiltinFunctionType,
     FunctionType,
     GenericAlias,
     GetSetDescriptorType,
     MemberDescriptorType,
+    MethodDescriptorType,
+    MethodType,
     ModuleType,
     SimpleNamespace,
     UnionType,
+    WrapperDescriptorType,
 )
 from typing import Any
 
@@ -34,6 +41,11 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
     if type(owner) is not str:
         return None
 
+    def loaded_type(module: str, name: str) -> Any:
+        # Avoid importing optional libraries or invoking a module's __getattr__.
+        mod = sys.modules.get(module)
+        return vars(mod).get(name) if type(mod) is ModuleType else None
+
     def declared_here(cls: type) -> bool:
         module = vars(cls).get("__module__")
         return type(module) is str and module == owner
@@ -42,17 +54,32 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
     remaining = 4096
     buffer_budget = 65536
     path_type = type(Path())
-    fixtures = sys.modules.get("_pytest.fixtures")
-    fixture_definition = getattr(fixtures, "FixtureFunctionDefinition", None)
-    fixture_marker = getattr(fixtures, "FixtureFunctionMarker", None)
-    marks = sys.modules.get("_pytest.mark.structures")
-    parameter_set = getattr(marks, "ParameterSet", None)
-    mark = getattr(marks, "Mark", None)
-    mark_decorator = getattr(marks, "MarkDecorator", None)
-    future_feature = getattr(sys.modules.get("__future__"), "_Feature", None)
+    fixture_definition = loaded_type("_pytest.fixtures", "FixtureFunctionDefinition")
+    fixture_marker = loaded_type("_pytest.fixtures", "FixtureFunctionMarker")
+    parameter_set = loaded_type("_pytest.mark.structures", "ParameterSet")
+    mark = loaded_type("_pytest.mark.structures", "Mark")
+    mark_decorator = loaded_type("_pytest.mark.structures", "MarkDecorator")
+    future_feature = loaded_type("__future__", "_Feature")
+    decimal = loaded_type("decimal", "Decimal")
+    timezone = loaded_type("datetime", "timezone")
+    uuid = loaded_type("uuid", "UUID")
+    logger = loaded_type("logging", "Logger")
+    root_logger = loaded_type("logging", "RootLogger")
+    log_manager = loaded_type("logging", "Manager")
+    weak_ref = loaded_type("weakref", "ReferenceType")
+    weak_keys = loaded_type("weakref", "WeakKeyDictionary")
+    condition = loaded_type("threading", "Condition")
+    immutable_dict = loaded_type("sqlalchemy.util", "immutabledict")
+    app_types = (
+        loaded_type("starlette.testclient", "TestClient"),
+        loaded_type("starlette.applications", "Starlette"),
+        loaded_type("fastapi.applications", "FastAPI"),
+        loaded_type("sqlalchemy.engine.base", "Engine"),
+    )
+    in_app = False
 
     def binding(value: Any, depth: int = 0) -> Any:
-        nonlocal remaining, buffer_budget
+        nonlocal remaining, buffer_budget, in_app
         remaining -= 1
         if remaining < 0 or depth > 16:
             raise OverflowError("conftest state exceeds snapshot budget")
@@ -62,8 +89,14 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
         seen.add(key)
 
         cls = type(value)
-        if cls is str or cls is bytes or cls is int or cls is float:
+        if (
+            cls is str or cls is bytes or cls is int or cls is float
+            or cls is Pattern or cls is decimal or cls is timezone
+        ):
+            # Hold the immutable object so its identity cannot be reused.
             return key, value
+        if cls is uuid:
+            return key, binding(value.int, depth + 1), binding(value.is_safe, depth + 1)
         if cls is bytearray:
             buffer_budget -= len(value)
             if buffer_budget < 0:
@@ -92,8 +125,10 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
             or cls is mark or cls is mark_decorator
         ):
             return key, binding(vars(value), depth + 1)
-        if cls is type or cls is ABCMeta or cls is type(Any):
+        if cls is type or cls is ABCMeta or cls is type(Any) or cls is EnumType:
             if not declared_here(value):
+                if cls is EnumType:
+                    return key, binding(vars(value).get("_member_map_"), depth + 1)
                 return key
             return key, tuple((id(k), binding(v, depth + 1)) for k, v in vars(value).items())
         if (
@@ -102,21 +137,90 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
             or cls is GenericAlias or cls is UnionType
             or cls is ModuleType or cls is future_feature
             or cls is MemberDescriptorType or cls is GetSetDescriptorType
+            or cls is WrapperDescriptorType or cls is MethodDescriptorType
         ):
             return key
         if cls is BuiltinFunctionType:
             return key, binding(value.__self__, depth + 1)
-        if type(cls) is not type or not declared_here(cls):
-            raise TypeError("opaque conftest data")
+        if cls is logger or cls is root_logger:
+            # Logging memoizes level checks in _cache and shares a process-wide
+            # registry. Inspect configuration without walking the registry.
+            manager = vars(value).get("manager", vars(logger).get("manager"))
+            if type(manager) is not log_manager:
+                raise TypeError("opaque logger manager")
+            settings = []
+            for k, v in vars(value).items():
+                if type(k) is str and k in {"_cache", "manager"}:
+                    field = id(v)
+                elif type(k) is str and k == "handlers" and type(v) is list and not v:
+                    # CPython 3.15 replaces the list as pytest removes its capture handler.
+                    field = ()
+                else:
+                    field = binding(v, depth + 1)
+                settings.append((binding(k, depth + 1), field))
+            return key, id(manager), binding(vars(manager).get("_disable"), depth + 1), tuple(settings)
+        # Only follow framework internals below an actual client, app or
+        # engine. Keep the same depth, object and byte limits across cycles.
+        if not in_app and any(cls is typ for typ in app_types):
+            in_app = True
+            try:
+                return key, fields_of(value, cls, depth)
+            finally:
+                in_app = False
+        if in_app:
+            if cls is MethodType:
+                return key, binding(value.__func__, depth + 1), binding(value.__self__, depth + 1)
+            if cls is deque:
+                return key, tuple(binding(v, depth + 1) for v in value)
+            if cls is weak_ref:
+                return key, binding(value(), depth + 1)
+            if cls is _thread._local:
+                return key, binding(vars(value), depth + 1)
+            if cls is _thread.LockType:
+                return key, value.locked()
+            if cls is _thread.RLock:
+                return key, value._recursion_count()
+        return key, fields_of(value, cls, depth)
+
+    def fields_of(value: Any, cls: type, depth: int) -> Any:
+        # Inspect instance storage through the actual descriptors, never a
+        # client's properties, equality, iterators or serialization hooks.
+        if type(cls) is not type and type(cls) is not EnumType and type(cls) is not ABCMeta:
+            raise TypeError("opaque conftest class")
         fields = []
         inspected_dict = False
         for base in cls.__mro__:
             if base is object:
                 break
-            if not declared_here(base):
-                raise TypeError("opaque conftest base")
+            if type(cls) is EnumType and (base is int or base is str):
+                continue
+            if in_app and base is tuple:
+                fields.append(tuple(binding(v, depth + 1) for v in tuple.__iter__(value)))
+                continue
+            if in_app and base is dict:
+                fields.append(tuple(
+                    (binding(k, depth + 1), binding(v, depth + 1)) for k, v in dict.items(value)
+                ))
+                continue
+            if type(base) is not EnumType and not declared_here(base):
+                module = vars(base).get("__module__")
+                if not in_app or not (
+                    base is weak_keys or base is immutable_dict or base is condition
+                    or type(module) is str and (
+                        module in {"http.cookiejar", "typing", "collections.abc"}
+                        or module.partition(".")[0] in {
+                            "starlette", "fastapi", "httpx", "httpx2", "sqlalchemy"
+                        }
+                    )
+                ):
+                    raise TypeError("opaque conftest base")
             descriptor = vars(base).get("__dict__")
-            if type(descriptor) is GetSetDescriptorType and descriptor.__objclass__ is base:
+            # CPython 3.15 shares a single object-owned __dict__ descriptor.
+            if (
+                type(descriptor) is GetSetDescriptorType
+                and descriptor.__name__ == "__dict__"
+                and (descriptor.__objclass__ is base or descriptor.__objclass__ is object)
+            ):
                 fields.append(binding(descriptor.__get__(value, cls), depth + 1))
                 inspected_dict = True
             for slot in vars(base).values():
@@ -125,7 +229,7 @@ def _conftest_state(plugin: Any) -> dict[str, Any] | None:
                         fields.append((id(slot), binding(slot.__get__(value, cls), depth + 1)))
         if cls.__dictoffset__ and not inspected_dict:
             raise TypeError("instance data hidden by a custom descriptor")
-        return key, tuple(fields)
+        return tuple(fields)
 
     try:
         return {

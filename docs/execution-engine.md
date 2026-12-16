@@ -109,10 +109,20 @@ Between daemon requests PyRN checks for imports under temporary environment
 changes and mutations of retained conftest objects. A worker with a detected
 change is replaced before the next request. Checks include private conftest
 variables, mutable buffers, ordinary local instances, and the defaults and
-closure variables of local functions. If the worker encounters an opaque
-data object or exceeds its inspection budget, it starts a fresh process for
-the next request. The check does not follow arbitrary state inside imported
-modules. Run without `--daemon` when a fresh process is required.
+closure variables of local functions.
+
+Compiled regular expressions, fixed time zones, `Decimal`, `UUID` and enum
+constants can stay warm. PyRN checks logger settings while ignoring routine
+level-cache updates. It also checks the Python fields of Starlette and FastAPI
+test clients and SQLAlchemy engines. For example, an idle SQLite engine can
+stay warm. A change to client headers or a pool holding a live SQLite connection
+causes the worker to restart before the next request.
+
+Inspection stops at an unsupported object or when a conftest exceeds its
+budget of 4,096 visits, 16 levels or 64 KiB of mutable buffers. In those cases
+PyRN starts a fresh worker for the next request. These checks do not inspect
+arbitrary state inside imported modules or external services. Run without
+`--daemon` when a fresh process is required.
 
 ## Affinity lanes and worker pool sizing
 
