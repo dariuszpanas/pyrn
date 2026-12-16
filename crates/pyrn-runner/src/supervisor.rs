@@ -29,7 +29,7 @@ use crate::progress::{LiveProgress, LogProgress};
 use crate::protocol::{
     CheckedRunUnit, ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile,
     ExecVerdict, LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome,
-    TestRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    TestRecord, UnitCollection, WorkerCommand, WorkerEvent, WorkerStats,
 };
 use crate::resources::detect_worker_budget;
 use crate::scheduler::{
@@ -2282,6 +2282,7 @@ async fn execute_cold_run_inner(
         primed = first.pop();
     }
     queue.set_package_grouping(&files, &grouping);
+    queue.collection_nodeids = resolved_targets.explicit_nodeids_by_file.clone();
     // Re-resolve budget with exact scheduled unit cap so we never spawn idle interpreters.
     let parallel_units = herm_units + sqlite_units;
     let budget = detect_worker_budget(
@@ -3223,15 +3224,14 @@ impl PoolExecState {
                                 .explicit_init_paths
                                 .as_ref()
                                 .map(|s| s.iter().cloned().collect());
-                            let check_package_scope =
-                                self.shared_queue.lock().await.check_package_scope(&unit);
+                            let collection = self.shared_queue.lock().await.unit_collection(&unit);
                             let rerun = if let Some(ref mut watcher) = interrupt {
                                 tokio::select! {
                                     res = run_single_unit_for_flake(
                                         &self.testrun_uid,
                                         &mut w,
                                         &unit,
-                                        check_package_scope,
+                                        collection,
                                         cfg.markers.as_deref(),
                                         cfg.keyword.as_deref(),
                                         cfg.test_timeout_secs.max(1),
@@ -3261,7 +3261,7 @@ impl PoolExecState {
                                     &self.testrun_uid,
                                     &mut w,
                                     &unit,
-                                    check_package_scope,
+                                    collection,
                                     cfg.markers.as_deref(),
                                     cfg.keyword.as_deref(),
                                     cfg.test_timeout_secs.max(1),
@@ -4475,14 +4475,14 @@ async fn run_worker_loop(
             boot_guard.release();
             break decision;
         };
-        let (unit, shard_positions, check_package_scope) = match pop_decision {
+        let (unit, shard_positions, collection) = match pop_decision {
             PopDecision::Run(u) => {
                 let q = queue.lock().await;
                 let adopted = q.non_isolated_conftests_for_paths(&u.paths);
                 worker.loaded_subdir_conftests.extend(adopted);
                 let positions = q.shard_positions(&u);
-                let check_package_scope = q.check_package_scope(&u);
-                (u, positions, check_package_scope)
+                let collection = q.unit_collection(&u);
+                (u, positions, collection)
             }
             PopDecision::RecycleWorker => {
                 let Some(fresh_w) = recycle_slot_worker(
@@ -4594,7 +4594,7 @@ async fn run_worker_loop(
             testrun_uid: &testrun_uid,
             command: &cmd,
             item_checks: &checks,
-            check_package_scope,
+            collection,
         };
         if let Err(send_err) = worker.send_wire(&wire).await {
             queue.lock().await.push_front(unit);
@@ -5269,7 +5269,7 @@ async fn run_worker_loop(
                                 .map(|u| u.speculative_custom_paths.clone())
                                 .unwrap_or_default(),
                         };
-                        let (is_compat, adopted_conftests, check_package_scope) = {
+                        let (is_compat, adopted_conftests, collection) = {
                             let q = queue.lock().await;
                             let compat = worker_compatible_with_paths(
                                 &worker.loaded_subdir_conftests,
@@ -5278,7 +5278,7 @@ async fn run_worker_loop(
                                 q.file_conftest_scopes(),
                             );
                             let adopted = q.non_isolated_conftests_for_paths(&rerun_unit.paths);
-                            (compat, adopted, q.check_package_scope(&rerun_unit))
+                            (compat, adopted, q.unit_collection(&rerun_unit))
                         };
                         if !is_compat {
                             let Some(fresh_w) = recycle_slot_worker(
@@ -5324,7 +5324,7 @@ async fn run_worker_loop(
                             &testrun_uid,
                             &mut worker,
                             &rerun_unit,
-                            check_package_scope,
+                            collection,
                             markers.as_deref(),
                             keyword.as_deref(),
                             timeout_secs,
@@ -5666,7 +5666,7 @@ async fn run_single_unit_for_flake(
     testrun_uid: &str,
     worker: &mut LiveWorker,
     unit: &WorkUnit,
-    check_package_scope: Option<Vec<String>>,
+    collection: UnitCollection,
     markers: Option<&str>,
     keyword: Option<&str>,
     timeout_secs: u64,
@@ -5720,7 +5720,7 @@ async fn run_single_unit_for_flake(
         testrun_uid,
         command: &cmd,
         item_checks: &BTreeMap::new(),
-        check_package_scope,
+        collection,
     };
     if worker.send_wire(&wire).await.is_err() {
         res.worker_faulted = true;

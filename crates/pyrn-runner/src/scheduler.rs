@@ -599,6 +599,7 @@ pub struct AffinityWorkQueue {
     inventory_positions: Vec<usize>,
     inventory_unit: Option<WorkUnit>,
     inventory_digest: Option<String>,
+    pub(crate) collection_nodeids: BTreeMap<String, Vec<String>>,
     package_fixture_files: HashMap<String, Vec<String>>,
     worker_group_files: HashSet<String>,
     module_fixture_files: HashSet<String>,
@@ -1240,6 +1241,7 @@ impl AffinityWorkQueue {
             inventory_positions,
             inventory_unit: None,
             inventory_digest: None,
+            collection_nodeids: BTreeMap::new(),
             package_fixture_files,
             worker_group_files: worker_groups.keys().cloned().collect(),
             module_fixture_files,
@@ -1522,9 +1524,24 @@ impl AffinityWorkQueue {
         None
     }
 
+    pub(crate) fn unit_collection(&self, unit: &WorkUnit) -> crate::protocol::UnitCollection {
+        let mut collection_nodeids = BTreeMap::new();
+        if !self.collection_nodeids.is_empty() {
+            for path in &unit.paths {
+                if let Some(targets) = self.collection_nodeids.get(path) {
+                    collection_nodeids.insert(path.clone(), targets.clone());
+                }
+            }
+        }
+        crate::protocol::UnitCollection {
+            collection_nodeids,
+            check_package_scope: self.check_package_scope(unit),
+        }
+    }
+
     /// Only the owners used to group this unit can safely host package fixtures.
     /// A known child package must not exempt a newly registered parent fixture.
-    pub(crate) fn check_package_scope(&self, unit: &WorkUnit) -> Option<Vec<String>> {
+    fn check_package_scope(&self, unit: &WorkUnit) -> Option<Vec<String>> {
         if self.schedule_diagnostics.scheduled_units <= 1 {
             return None;
         }

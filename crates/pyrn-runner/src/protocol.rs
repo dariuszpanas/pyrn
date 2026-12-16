@@ -151,6 +151,15 @@ pub(crate) struct CheckedRunUnit<'a> {
     pub testrun_uid: &'a str,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub item_checks: &'a BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub collection: UnitCollection,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UnitCollection {
+    /// Only selectors supplied by the user, even when retrying a subset of failures.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub collection_nodeids: BTreeMap<String, Vec<String>>,
     /// An empty list requires session fallback for every package fixture.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_package_scope: Option<Vec<String>>,
@@ -675,7 +684,10 @@ mod tests {
                 command: &command,
                 testrun_uid: "run-id",
                 item_checks,
-                check_package_scope,
+                collection: UnitCollection {
+                    collection_nodeids: BTreeMap::new(),
+                    check_package_scope,
+                },
             })
             .unwrap()
         };

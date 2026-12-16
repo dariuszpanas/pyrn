@@ -2388,6 +2388,7 @@ async fn execute_daemon_run_locked(
         None,
     );
     queue.set_package_grouping(&files, &grouping);
+    queue.collection_nodeids = resolved_targets.explicit_nodeids_by_file.clone();
 
     if queue.remaining() == 0 {
         let mut rep = build_empty_cov_append_report(rt, discovery_ms);

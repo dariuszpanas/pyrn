@@ -115,6 +115,22 @@ def _sanitize_surrogates(obj: Any) -> Any:
     return obj
 
 
+def _matches_nodeid(nid: str, selectors: set[str]) -> bool:
+    """Match an exact node, a parametrized function, or any enclosing class/file."""
+    if nid in selectors:
+        return True
+    # A literal path can contain brackets, and a parameter ID can contain '::'.
+    owner, _, case = nid.partition("::")
+    if owner in selectors:
+        return True
+    case = case.partition("[")[0]
+    while case:
+        if f"{owner}::{case}" in selectors:
+            return True
+        case = case.rpartition("::")[0]
+    return False
+
+
 class _JsonChannel:
     """Line-delimited JSON channel over a dedicated loopback TCP socket."""
 
@@ -497,7 +513,18 @@ def main() -> int:
         root_s = root_s + os.sep
     root_str = root_s
     root_lower = root_s.lower()
-    worker_plugin = _session._WorkerPlugin(root_str, root_lower, pytest.Module)
+    class _CollectionPlugin(_session._WorkerPlugin):
+        literal_selectors: set[str] | None = None
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_collection_modifyitems(self, items: list[Any]) -> Any:
+            # A literal directory scan cannot encode node selectors in pytest's
+            # arguments. Restrict the list before ordinary collection hooks.
+            if self.literal_selectors is not None:
+                items[:] = [it for it in items if _matches_nodeid(it.nodeid, self.literal_selectors)]
+            return (yield)
+
+    worker_plugin = _CollectionPlugin(root_str, root_lower, pytest.Module)
     extra_benign: list[str] = []
     if sqlite_template_path:
         extra_benign.append(os.path.dirname(os.path.abspath(sqlite_template_path)))
@@ -1094,6 +1121,7 @@ def main() -> int:
             keyword: str | None = msg.get("keyword")
             shard_index: int = int(msg.get("shard_index", 0))
             shard_total: int = int(msg.get("shard_total", 1))
+            collection_nodeids: dict[str, list[str]] = msg.get("collection_nodeids") or {}
             explicit_nodeids: list[str] | None = msg.get("explicit_nodeids")
             exclude_nodeids: list[str] | None = msg.get("exclude_nodeids")
             changed_paths: list[str] = msg.get("changed_paths") or []
@@ -1355,6 +1383,7 @@ def main() -> int:
                             # The scheduler always sends project-relative paths.
                             # Pytest resolves relative arguments from invocation_params.dir.
                             collect_args = current_paths
+                            worker_plugin.literal_selectors = None
                             if invocation_dir != project_root:
                                 collect_args = [str(project_root / p) for p in current_paths]
                             if any("[" in p for p in collect_args) or any(
@@ -1367,6 +1396,22 @@ def main() -> int:
                                 # Start at a literal ancestor. The ignore hook
                                 # above still restricts traversal to this unit.
                                 collect_args = [os.path.relpath(project_root, invocation_dir)]
+                                if collection_nodeids:
+                                    worker_plugin.literal_selectors = {
+                                        target
+                                        for rel in current_paths
+                                        for target in collection_nodeids.get(rel, (rel,))
+                                    }
+                            elif collection_nodeids:
+                                # Let pytest select the requested items before collection
+                                # hooks run. Execution filters (including individual
+                                # retries) must not shrink the original hook inventory.
+                                # Rewrite only the file part of a parametrized selector.
+                                collect_args = [
+                                    path + target[len(rel):]
+                                    for rel, path in zip(current_paths, collect_args, strict=True)
+                                    for target in collection_nodeids.get(rel, (rel,))
+                                ]
                             collected = list(
                                 session.perform_collect(args=collect_args, genitems=True)
                             )
@@ -1425,6 +1470,7 @@ def main() -> int:
                     )
                 collect_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
             finally:
+                worker_plugin.literal_selectors = None
                 worker_plugin.clear_collect_targets()
                 if trace_enabled:
                     tracer.end_collect()
@@ -1637,22 +1683,12 @@ def main() -> int:
 
             if explicit_nodeids is not None:
                 wanted = set(explicit_nodeids)
-                wanted_prefixes = tuple(f"{w}::" for w in wanted)
-
-                def _matches_wanted(nid: str) -> bool:
-                    if nid in wanted:
-                        return True
-                    bracket = nid.find("[")
-                    if bracket != -1 and nid[:bracket] in wanted:
-                        return True
-                    return nid.startswith(wanted_prefixes)
-
-                items = [it for it in items if _matches_wanted(it.nodeid)]
+                items = [it for it in items if _matches_nodeid(it.nodeid, wanted)]
                 reported_deselected = (
                     sum(
                         1
                         for nid in worker_plugin.deselected_nodeids
-                        if _matches_wanted(nid) and not (exclude_nodeids and _is_excluded(nid))
+                        if _matches_nodeid(nid, wanted) and not (exclude_nodeids and _is_excluded(nid))
                     )
                     if shard_index == 0
                     else 0

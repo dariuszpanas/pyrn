@@ -48,6 +48,7 @@ async fn assert_inventory(run: RunConfig, failed: usize) {
         .env_remove("PYTEST_ADDOPTS")
         .env_remove("PYTEST_PLUGINS")
         .args(["-B", "-m", "pytest", "-q"])
+        .args(&run.targets)
         .output()
         .unwrap();
     assert_eq!(native.status.code(), Some(1), "{native:?}");
@@ -427,7 +428,7 @@ async fn full_inventory_counts_shared_collection_warnings_once_and_preserves_sel
     };
     fs::write(
         run.project_root.join("tests/conftest.py"),
-        "def pytest_collection_finish(session): assert len(session.items) == 8\n",
+        "def pytest_collection_finish(session): assert len(session.items) == 4\n",
     )
     .unwrap();
     run.targets = (0..4)
@@ -451,6 +452,128 @@ def test_two(): assert False
             .map(|w| w.count)
             .sum::<usize>();
         assert_eq!(count, 4, "{report:?}");
+    }
+}
+
+#[tokio::test]
+async fn unselected_siblings_cannot_turn_a_collection_dependent_failure_green() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    fs::write(
+        run.project_root.join("conftest.py"),
+        "def pytest_collection_finish(session): session.total = len(session.items)\n",
+    )
+    .unwrap();
+    fs::write(
+        run.project_root.join("tests/test_selected.py"),
+        "def test_count(request): assert request.session.total == 3\ndef test_hidden(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        run.project_root.join("tests/test_peer.py"),
+        "def test_peer(): pass\n",
+    )
+    .unwrap();
+    run.targets = vec![
+        "tests/test_selected.py::test_count".into(),
+        "tests/test_peer.py".into(),
+    ];
+    assert_inventory(run, 1).await;
+}
+
+#[tokio::test]
+async fn literal_directory_scan_filters_ids_before_collection_hooks() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = &run.project_root;
+    let directory = root.join("tests/peers/[generated]");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("test_peer.py"), "def test_peer(): pass\n").unwrap();
+    fs::write(
+        root.join("tests/test_selected.py"),
+        r#"import pytest
+@pytest.mark.parametrize("case", ["selected::value", "hidden"])
+def test_one(case):
+    assert case == "selected::value"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        r#"import pytest
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items):
+    assert all(item.name != "test_one[hidden]" for item in items)
+
+def pytest_collection_finish(session):
+    assert all(item.name != "test_one[hidden]" for item in session.items)
+"#,
+    )
+    .unwrap();
+    for (case, exit) in [("selected::value", 0), ("missing", 4)] {
+        run.targets = vec![
+            format!("tests/test_selected.py::test_one[{case}]"),
+            "tests/peers".into(),
+        ];
+        let report = execute_unified_run(&UnifiedRunOptions {
+            run: run.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .report;
+        assert_eq!(report.exit_code, exit, "{report:?}");
+        if exit == 0 {
+            assert_eq!(report.passed, 2, "{report:?}");
+            assert!(report.warnings.is_empty(), "{report:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn retries_recollect_the_user_selection_but_run_only_the_failure() {
+    for maxfail in [None, Some(1)] {
+        let Some((_tmp, mut run)) = project() else {
+            return;
+        };
+        fs::write(
+            run.project_root.join("conftest.py"),
+            r#"def pytest_collection_modifyitems(items):
+    assert sorted(item.name for item in items) == ["test_one[ok]", "test_one[try::again]"]
+
+def pytest_collection_finish(session):
+    assert len(session.items) == 2
+"#,
+        )
+        .unwrap();
+        fs::write(
+            run.project_root.join("tests/test_cases.py"),
+            r#"import pytest
+@pytest.mark.parametrize("case", ["ok", "try::again", "hidden"])
+def test_one(case, pytestconfig):
+    path = pytestconfig.rootpath / "attempts"
+    with path.open("a") as log:
+        print(case, file=log)
+    assert case == "ok" or path.read_text().count("try::again") == 2
+"#,
+        )
+        .unwrap();
+        run.targets = vec![
+            "tests/test_cases.py::test_one[ok]".into(),
+            "tests/test_cases.py::test_one[try::again]".into(),
+        ];
+        run.reruns = 1;
+        run.maxfail = maxfail;
+        let report = pyrn_runner::execute_cold_run(&run).await.unwrap();
+        assert_eq!((report.exit_code, report.flaky), (0, 1), "{report:?}");
+        let attempts = fs::read_to_string(run.project_root.join("attempts")).unwrap();
+        assert_eq!(
+            attempts.lines().collect::<Vec<_>>(),
+            ["ok", "try::again", "try::again"],
+            "{report:?}"
+        );
     }
 }
 
