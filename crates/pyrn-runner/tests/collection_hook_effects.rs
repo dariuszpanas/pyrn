@@ -354,6 +354,39 @@ async fn module_local_wrappers_allow_selection_and_hits() {
 }
 
 #[tokio::test]
+async fn repeated_collection_preserves_shared_adapter_identity() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    with_module_adapter(&run);
+    let root = &run.project_root;
+    fs::write(
+        root.join("tests/shared.py"),
+        "from values import Original\n",
+    )
+    .unwrap();
+    for i in 0..4 {
+        fs::write(
+            root.join(format!("tests/test_{i}.py")),
+            "import shared, conftest, values\nfrom values import Original\ndef test_same():\n    assert Original is shared.Original is conftest.Original\n    assert Original.original is values.Original\n",
+        ).unwrap();
+    }
+    let reference = Command::new(&run.python_exe)
+        .args(["-m", "pytest", "-q"])
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .env_remove("PYTEST_ADDOPTS")
+        .env_remove("PYTEST_PLUGINS")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    run.workers = Some(1);
+    let report = pyrn_runner::execute_cold_run(&run).await.unwrap();
+    assert_eq!((report.exit_code, report.passed), (0, 4), "{report:?}");
+    assert!(report.worker_stats[0].units_run > 1);
+}
+
+#[tokio::test]
 async fn a_test_rebinding_the_wrapped_import_keeps_its_own_value() {
     let Some((_tmp, mut run)) = project() else {
         return;

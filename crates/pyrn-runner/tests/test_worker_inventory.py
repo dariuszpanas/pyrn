@@ -275,7 +275,8 @@ class Thing: pass
 class Checked:
     def __init__(self, value): self.target = value
     def __getattr__(self, name): raise AssertionError("must not inspect user attributes")
-def pytest_collection_finish(session): pass
+def pytest_collection_finish(session):
+    setattr(session, "Thing", Checked(Thing))
 """
     exec(compile(source, str(tmp_path / "conftest.py"), "exec"), vars(module))
     handlers = [
@@ -285,21 +286,31 @@ def pytest_collection_finish(session): pass
     hook = SimpleNamespace(pytest_collection_finish=SimpleNamespace(get_hookimpls=lambda: handlers))
     session = SimpleNamespace(config=SimpleNamespace(hook=hook))
     original = module.Thing
+    implementation = handlers[0]
     with plugin.collection_imports(session):
-        first = module.Thing = module.Checked(original)
+        implementation.function(module)
+        first = module.Thing
+    assert implementation.function is module.pytest_collection_finish
+    assert first.target is original
     handlers.reverse()
+    helper = ModuleType("helper")
     with pytest.raises(RuntimeError), plugin.collection_imports(session):
-        assert module.Thing is original
-        module.Thing = module.Checked(original)
+        assert module.Thing is first
+        implementation.function(helper)
+        assert helper.Thing is first
+        assert "setattr" not in vars(module)
         raise RuntimeError("a later plugin failed")
+    assert implementation.function is module.pytest_collection_finish
     assert module.Thing is first
     first.target = object()
     with plugin.collection_imports(session):
         assert module.Thing is first
+        assert implementation.function is module.pytest_collection_finish
     first.target = original
     rebound = module.Thing = module.Checked(original)
     with plugin.collection_imports(session):
         assert module.Thing is rebound
+        assert implementation.function is module.pytest_collection_finish
 
 
 def test_limited_inventory_uses_only_relevant_testpaths_from_the_callers_directory(tmp_path):

@@ -377,16 +377,55 @@ class _WorkerPlugin:
             if warnings.showwarning is show:
                 warnings.showwarning = original
 
+    def _collection_impl(self, fn: FunctionType, entries: Any) -> FunctionType:
+        """Give one verified substitution loop a worker-local set of replacements.
+
+        The hook may patch its own imports as well as a shared helper. Reuse
+        the exact object already in that helper for each newly collected
+        module. Keep the hook's globals private so other hooks, fixtures and
+        module readers still see the real conftest and ordinary setattr.
+        """
+        namespace = fn.__globals__
+        if "setattr" in namespace:
+            return fn
+        scope = namespace.copy()
+        targets = {}
+        for name, class_name, field in entries:
+            wrapper = namespace.get(class_name)
+            if type(wrapper) is not type or name not in namespace:
+                continue
+            key = (fn, name)
+            original = namespace[name]
+            previous = self._wrapped_imports.get(key)
+            if previous is not None:
+                original, bound = previous
+                if ((namespace[name] is not bound and namespace[name] is not original)
+                        or not _wraps_import(bound, wrapper, field, original)):
+                    # A test changed the binding or the wrapper itself.
+                    continue
+                scope[name] = original
+            targets[name] = (key, wrapper, field, original, previous)
+        if not targets:
+            return fn
+
+        def assign(module: Any, name: str, value: Any) -> None:
+            target = targets.get(name)
+            if target is not None:
+                key, wrapper, field, original, previous = target
+                if _wraps_import(value, wrapper, field, original):
+                    if previous is not None:
+                        value = previous[1]
+                    setattr(module, name, value)
+                    self._wrapped_imports[key] = (original, value)
+                    return
+            setattr(module, name, value)
+
+        scope["setattr"] = assign
+        return FunctionType(fn.__code__, scope, fn.__name__, fn.__defaults__, fn.__closure__)
+
     @contextlib.contextmanager
     def collection_imports(self, session: Any) -> Any:
-        """Supply a finish hook's original inputs when it wrapped its own imports.
-
-        Only statically verified substitutions participate. Identify the live
-        implementation by function, never by plugin order. A change to either
-        the binding or the wrapper's contents belongs to the user.
-        """
         pending = []
-        completed = False
         try:
             for impl in session.config.hook.pytest_collection_finish.get_hookimpls():
                 fn = impl.function
@@ -396,32 +435,15 @@ class _WorkerPlugin:
                 if fn.__globals__ is not namespace or namespace.get("pytest_collection_finish") is not fn:
                     continue
                 source = _normalize_repo_rel(fn.__code__.co_filename, self._root_str, self._root_lower)
-                for name, class_name, field in self.collection_wrappers.get(source, ()):
-                    wrapper = namespace.get(class_name)
-                    if type(wrapper) is not type or name not in namespace:
-                        continue
-                    key = (fn, name)
-                    previous = self._wrapped_imports.get(key)
-                    original = namespace[name]
-                    if previous is not None:
-                        original, bound = previous
-                        if namespace[name] is not bound or not _wraps_import(bound, wrapper, field, original):
-                            continue
-                    pending.append((key, original, previous, wrapper, field))
-                    if previous is not None:
-                        namespace[name] = original
+                if entries := self.collection_wrappers.get(source):
+                    adapted = self._collection_impl(fn, entries)
+                    pending.append((impl, fn, adapted))
+                    impl.function = adapted
             yield
-            completed = True
         finally:
-            for key, original, previous, wrapper, field in pending:
-                fn, name = key
-                namespace = fn.__globals__
-                value = namespace.get(name)
-                verified = _wraps_import(value, wrapper, field, original)
-                if not completed and previous is not None and (value is original or verified):
-                    namespace[name] = previous[1]
-                elif verified:
-                    self._wrapped_imports[key] = original, value
+            for impl, fn, adapted in pending:
+                if impl.function is adapted:
+                    impl.function = fn
 
     def reset_unit(self) -> None:
         self.deselected_count = 0
