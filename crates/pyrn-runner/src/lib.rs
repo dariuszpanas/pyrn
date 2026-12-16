@@ -1186,16 +1186,20 @@ pub async fn execute_unified_run_with_empty_exit_code(
     // 1. Determine selected files (either via TIA impact analysis or full discovery).
     // Include ALL discovered test files when `!opts.tia` so files with 0 static `def test_*`
     // functions (e.g. inherited `unittest.TestCase` subclasses or `pytest_generate_tests`) are NEVER dropped!
-    let (mut discovered_paths, discovered_speculative_custom, unindexed_alias_targets) =
-        discover_test_paths_without_reread(
-            &project_root,
-            &resolved_targets,
-            &effective_discovery,
-            &tree,
-            &installed,
-            &run_cfg.python_exe,
-            &env_map,
-        );
+    let (
+        mut discovered_paths,
+        discovered_speculative_custom,
+        unindexed_alias_targets,
+        joint_collection,
+    ) = discover_test_paths_without_reread(
+        &project_root,
+        &resolved_targets,
+        &effective_discovery,
+        &tree,
+        &installed,
+        &run_cfg.python_exe,
+        &env_map,
+    );
     let file_selected = |file: &str| {
         resolved_targets.matches_file(file)
             && run_cfg
@@ -1223,7 +1227,16 @@ pub async fn execute_unified_run_with_empty_exit_code(
                     .next()
                     .is_some()
             });
-        if include_module_fixtures
+        // Include declarations imported from helpers as well as decorators
+        // in the tests themselves. Use the already loaded source tree.
+        let has_worker_groups = tree.paths().iter().any(|path| {
+            path.ends_with(".py")
+                && tree.get(path).is_some_and(|bytes| {
+                    std::str::from_utf8(bytes).is_ok_and(|s| s.contains("xdist_group"))
+                })
+        });
+        if has_worker_groups
+            || include_module_fixtures
             || fixture_lifecycle::may_have_package_fixtures(&project_root, candidates())
         {
             let python =
@@ -1238,7 +1251,14 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 &python,
             )?;
             files.retain(|file| file_selected(&file.rel_path));
-            lifecycles.add_package_fixtures(&project_root, &files, &tree);
+            let groups = if has_worker_groups {
+                let mut search = effective_discovery.config.source_roots.clone();
+                search.extend_from_slice(&effective_discovery.extra_pythonpath);
+                worker_groups::collect_worker_groups(&project_root, &files, &search)
+            } else {
+                worker_groups::WorkerGroups::new()
+            };
+            lifecycles.add_package_fixtures(&project_root, &files, &tree, &groups);
             if include_module_fixtures {
                 lifecycles.add_module_fixtures(&files, &graph);
             }
@@ -1247,7 +1267,11 @@ pub async fn execute_unified_run_with_empty_exit_code(
     };
     let (impact_opt, selected_files) = if opts.tia {
         let precomputed_tia_diff =
-            if ambient_changed && !matches!(precomputed_tia_diff, Some(Err(_))) {
+            if joint_collection && !matches!(precomputed_tia_diff, Some(Err(_))) {
+                Some(Err(
+                    "pytest collection hook requires the complete selection".to_owned(),
+                ))
+            } else if ambient_changed && !matches!(precomputed_tia_diff, Some(Err(_))) {
                 Some(Err(
                     "ambient runtime environment changed or could not be verified".to_owned(),
                 ))
@@ -1644,7 +1668,10 @@ pub async fn execute_unified_run_with_empty_exit_code(
     let mut key_by_base_nodeid: BTreeMap<String, TestCacheKeyRecord> = BTreeMap::new();
     let mut lifecycle_hit_records = Vec::new();
 
-    let mut cas_opt = if cas_env_fp_opt.is_some() {
+    // Running a subset changes session.items and can separate tests that
+    // share state through a group assigned during collection. Do not seed or
+    // use partial results even if the passing file appears independent.
+    let mut cas_opt = if cas_env_fp_opt.is_some() && !joint_collection {
         match open_cas_cache_recovering(&layout.cas_db_path) {
             Ok(cas) => Some(cas),
             Err(err) => {
@@ -4320,6 +4347,7 @@ type DiscoveredPathsWithProvenance = (
     BTreeSet<String>,
     BTreeSet<String>,
     BTreeMap<String, Option<String>>,
+    bool,
 );
 
 fn lexical_alias_context_impacted(
@@ -4444,7 +4472,28 @@ fn discover_test_paths_without_reread(
         }
         paths.insert(norm_rel);
     }
-    (paths, spec_custom, unindexed_alias_targets)
+    let mut conftests = BTreeSet::new();
+    for path in &paths {
+        for parent in Path::new(path).ancestors().skip(1) {
+            if !conftests.insert(normalize_rel_path(
+                &parent.join("conftest.py").to_string_lossy(),
+            )) {
+                break;
+            }
+        }
+    }
+    let joint_collection = discovery::collection_hooks::needs_joint_collection(
+        &root_canon,
+        &conftests,
+        &plugins,
+        &search,
+    );
+    (
+        paths,
+        spec_custom,
+        unindexed_alias_targets,
+        joint_collection,
+    )
 }
 
 fn trace_graph_inputs_changed(

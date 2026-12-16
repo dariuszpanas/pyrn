@@ -3964,7 +3964,8 @@ enum BlockOutcome {
     Unknown,
 }
 
-struct CandidatePath {
+struct CandidatePath<'a> {
+    path: &'a Path,
     name: String,
     stem: String,
     suffix: String,
@@ -3973,8 +3974,8 @@ struct CandidatePath {
     parent_name: String,
 }
 
-impl CandidatePath {
-    fn from_path(path: &Path) -> Option<Self> {
+impl<'a> CandidatePath<'a> {
+    fn from_path(path: &'a Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?.to_owned();
         let suffix = py_path_suffix(&name).to_owned();
         let stem = name[..name.len() - suffix.len()].to_owned();
@@ -3987,6 +3988,7 @@ impl CandidatePath {
             .unwrap_or("")
             .to_owned();
         Some(Self {
+            path,
             name,
             stem,
             suffix,
@@ -5905,9 +5907,9 @@ impl CustomCollectorHook {
         env.insert(self.path_param.clone(), EvalVal::PathObj);
         match eval_collector_block(&self.body, self, cand, &mut env, 0) {
             BlockOutcome::ReturnsCollector => true,
-            // Avoid scheduling collection machinery as extra test files on
-            // an ambiguous filter. Explicitly accepted paths still work.
-            BlockOutcome::Unknown => !matches!(cand.name.as_str(), "conftest.py" | "__init__.py"),
+            // Only speculative candidates need size and file-type limits.
+            // A collector can explicitly target large data or binary assets.
+            BlockOutcome::Unknown => is_candidate_custom_collector_file(cand.path),
             _ => false,
         }
     }
@@ -5936,6 +5938,8 @@ fn is_candidate_custom_collector_file(path: &Path) -> bool {
         "7z", "whl", "egg", "sqlite", "sqlite3", "db", "lock",
     ];
     const SKIPPED_NAMES: &[&str] = &[
+        "conftest.py",
+        "__init__.py",
         "pyproject.toml",
         "pytest.toml",
         "pytest.ini",
@@ -25147,10 +25151,8 @@ pub(crate) fn collect_matching_test_paths_with_provenance(
                         let matches_doctest = !matches_py
                             && !rel.ends_with(".py")
                             && matches_doctest_globs(entry.path(), &rel, file_name, doctest_globs);
-                        let matches_custom = !matches_py
-                            && !matches_doctest
-                            && hooks.accepts(entry.path())
-                            && is_candidate_custom_collector_file(entry.path());
+                        let matches_custom =
+                            !matches_py && !matches_doctest && hooks.accepts(entry.path());
                         if (matches_py || matches_doctest || matches_custom)
                             && !cfg.is_ignored(&rel)
                             && !cfg.is_pytest_ignored_below(&rel, pytest_ignore_root)

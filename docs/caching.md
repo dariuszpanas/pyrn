@@ -57,6 +57,11 @@ registration and completion hooks that need the selected test bodies to run prev
 When a worker detects either condition, the runner also reruns the selection with its provisional
 cache exclusions removed.
 
+When a collection hook needs the complete inventory, PyRN runs that
+selection together and bypasses cached results. A partial hit could change
+the items that pytest passes to the hook. Tests in a named worker group
+also share a lifetime. A miss can require other members to run again.
+
 If you see `dynamic:opaque_native_import_callback`, a native callback during
 an import could have read an input PyRN cannot verify. The affected tests
 run again. An unchanged working tree alone cannot establish a cache hit.

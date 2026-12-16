@@ -1107,7 +1107,12 @@ fn build_worker_boot_json(
     // junction. A relative path supplied via configuration alone cannot.
     let invocation_alias = cfg!(windows)
         && invocation_dir.is_some_and(|dir| {
-            std::env::current_dir().is_ok_and(|cwd| cwd == spec.project_root.join(dir))
+            // The root may already have a long path or normalized drive
+            // spelling even when the caller used an 8.3 alias.
+            let Ok(cwd) = std::env::current_dir().and_then(std::fs::canonicalize) else {
+                return false;
+            };
+            std::fs::canonicalize(spec.project_root.join(dir)).is_ok_and(|path| path == cwd)
         });
     Ok(json!({
         "host": spec.host,

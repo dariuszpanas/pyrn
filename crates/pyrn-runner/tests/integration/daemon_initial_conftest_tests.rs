@@ -714,7 +714,11 @@ async fn retained_conftest_metadata_and_imports_match_fresh_pytest() {
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
     write_rel(&repo, "pkg/__init__.py", "");
-    write_rel(&repo, "shared.py", "class Box:\n    items = []\n");
+    write_rel(
+        &repo,
+        "shared.py",
+        "class Box:\n    items = []\nlog = []\ndef history(): return log\n",
+    );
     write_rel(
         &repo,
         "pkg/helpers.py",
@@ -726,7 +730,7 @@ async fn retained_conftest_metadata_and_imports_match_fresh_pytest() {
         r#"import functools, json, logging, os, pytest
 from pathlib import Path
 import pkg.helpers
-from shared import Box
+from shared import Box, history
 
 log = logging.getLogger("service")
 def make():
@@ -757,6 +761,7 @@ def test_clean(state):
     assert not state["helper"].__annotations__
     assert not hasattr(state["method"], "changed")
     assert not state["Box"].items
+    assert not state["history"]()
     assert not state["pkg"].helpers.twice.cache_info().currsize
     assert "unrelated" not in state["log"].manager.loggerDict
     logging.getLogger("unrelated").info("unrelated")
@@ -766,6 +771,7 @@ def test_doc(state): state["helper"].__doc__ = "changed"
 def test_annotations(state): state["helper"].__annotations__["changed"] = str
 def test_method(state): state["method"].changed = True
 def test_class(state): state["Box"].items.append(1)
+def test_import(state): state["history"]().append(1)
 def test_cached(state): assert state["pkg"].helpers.twice(3) == 6
 def test_logger(state): logging.getLogger("unrelated").disabled = True
 "#,
@@ -780,6 +786,7 @@ def test_logger(state): logging.getLogger("unrelated").disabled = True
             "annotations",
             "method",
             "class",
+            "import",
             "cached",
             "logger",
         ],
@@ -805,7 +812,7 @@ async fn warm_daemon_reuses_stateless_app_and_schema_but_retires_connections() {
     let mut changes = Vec::new();
     for package in String::from_utf8(packages.stdout).unwrap().lines() {
         match package {
-            "web" => changes.extend(["header", "cookie", "application"]),
+            "web" => changes.extend(["header", "cookie", "application", "endpoint"]),
             "db" => changes.extend(["schema", "pool"]),
             _ => {}
         }
@@ -816,6 +823,22 @@ async fn warm_daemon_reuses_stateless_app_and_schema_but_retires_connections() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
+    // Only the app crosses the import boundary. The retained route still
+    // reads its defining module's mutable records on every request.
+    write_rel(
+        &repo,
+        "service.py",
+        r#"from fastapi import FastAPI
+app = FastAPI()
+records = []
+@app.get("/ping")
+def ping(): return {"ok": True}
+@app.get("/items")
+def items(): return records
+@app.post("/items")
+def add(): records.append("dirty")
+"#,
+    );
     write_rel(
         &repo,
         "conftest.py",
@@ -825,13 +848,8 @@ from importlib.util import find_spec
 
 client = engine = None
 if find_spec("fastapi") and (find_spec("httpx") or find_spec("httpx2")):
-    from fastapi import FastAPI
+    from service import app
     from starlette.testclient import TestClient
-    app = FastAPI()
-    @app.get("/ping")
-    def ping(): return {"ok": True}
-    @app.get("/items")
-    def items(): return []
     client = TestClient(app)
     unopened = client._state
 
@@ -875,6 +893,7 @@ def state():
 def test_header(state): state["client"].headers["dirty"] = "yes"
 def test_cookie(state): state["client"].cookies.set("dirty", "yes")
 def test_application(state): state["client"].app.state.changed = True
+def test_endpoint(state): assert state["client"].post("/items").status_code == 200
 def test_schema(state): state["Table"]("dirty", state["metadata"])
 def test_pool(state):
     with state["pooled"].begin() as conn:

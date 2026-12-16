@@ -6,6 +6,7 @@ import heapq
 import itertools
 import json
 import os
+import stat
 import sys
 import weakref
 from functools import lru_cache, partial
@@ -23,8 +24,11 @@ from types import (
 _getframe = getattr(sys, "_getframe", None)
 _thread_count = getattr(_thread, "_count", None)
 _PATH_TYPE = type(Path())
+_STAT = os.stat
 _WORKER_TMP = os.getenv("TMPDIR") if os.getenv("PYRN_WORKER_ID") else None
-_BASE_TEMP = Path(_WORKER_TMP) / "t" if _WORKER_TMP else None
+# Pytest resolves its base directory. On macOS the system temporary root
+# commonly starts with /var, which resolves to /private/var.
+_BASE_TEMP = Path(os.path.realpath(_WORKER_TMP)) / "t" if _WORKER_TMP else None
 
 # Optional CPython digest implementations. Keep strong references to
 # exact native operations, so rebinding a public hashlib name immediately
@@ -191,10 +195,15 @@ def _simple_dependency(code, frame):
         return False
     for name in names:
         value = dict.get(frame.f_globals, name, dict.get(frame.f_builtins, name))
-        if name == "append" and value is None:
-            # The only containers in scope are constructed by this body.
+        if name in ("append", "digest", "hexdigest") and value is None:
+            # The only containers and digest objects in scope are
+            # constructed by this body.
             continue
         if name in _SIMPLE_BUILTINS and value is _SIMPLE_BUILTINS[name]:
+            continue
+        if id(value) in _HASH_BUILDERS:
+            # Only here are all inputs proven scalar. An ordinary hash
+            # constructor can invoke a hidden usedforsecurity.__bool__.
             continue
         if (type(value) is not FunctionType
                 or value.__defaults__ is not None or value.__kwdefaults__ is not None
@@ -267,10 +276,12 @@ def _test_output(tracer, path):
         state = tracer._item_dict.__get__(tracer._active_item)
         args = dict.get(state, "funcargs")
         directory = dict.get(args, "tmp_path") if type(args) is dict else None
-        return (type(directory) is _PATH_TYPE and directory.parent == _BASE_TEMP
-                and path.parent == directory and not path.is_symlink()
-                and path.resolve(strict=True) == path
-                and path.is_file())
+        if (type(directory) is not _PATH_TYPE or directory.parent != _BASE_TEMP
+                or path.parent != directory or path.resolve(strict=True) != path):
+            return False
+        # A staged hard link still depends on its external source existing.
+        info = _STAT(path, follow_symlinks=False)
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
     except (OSError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -785,11 +796,10 @@ class _DependencyCalls:
         if tracer.active is None and tracer.collect_cap is None:
             return
         kind = type(function)
-        # These operations take no callback. Avoid repeated metadata and
-        # factory checks, but keep pending native-wrapper state accurate.
-        if ((kind is BuiltinFunctionType and (
-                (function is isinstance or function is len) and not callable(first_arg)
-                or type(first_arg) is bytes and id(function) in _HASH_BUILDERS))
+        # Keep isinstance/issubclass on the normal native path. The hidden
+        # class argument can dispatch __instancecheck__ or __subclasscheck__
+        # even when the first argument is an ordinary string.
+        if ((kind is BuiltinFunctionType and function is len and not callable(first_arg))
                 or (kind is MethodDescriptorType and type(first_arg) is _HASH_TYPE
                     and function.__name__ in ("digest", "hexdigest"))):
             if self.pending and code.co_qualname in self.pending_names:
@@ -811,7 +821,6 @@ class _DependencyCalls:
                       or function.__name__ == "sort")
             if function in _NATIVE_CALLABLES or (
                 function is not __build_class__ and function is not len
-                and function is not isinstance and function is not issubclass
                 and id(code) in self.dependencies and (
                     # An unpacked keyword mapping can forward a hidden key
                     # callback. Check the actual consumer without inspecting

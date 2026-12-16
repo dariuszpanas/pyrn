@@ -97,7 +97,12 @@ def _conftest_state(
         mod = sys.modules.get(module)
         return module == owner or type(mod) is ModuleType and local_namespace(vars(mod))
 
+    visited_namespaces: set[int] = set()
+
     def module_data(ns: dict[str, Any], depth: int) -> dict[str, Any]:
+        if id(ns) in visited_namespaces:
+            return {}
+        visited_namespaces.add(id(ns))
         # Compare the original binding without undoing a live session fixture.
         # A later write by a test must still cause a restart.
         original = {}
@@ -203,7 +208,11 @@ def _conftest_state(
             for cell in value.__closure__ or ():
                 with contextlib.suppress(ValueError):
                     fields.append(cell.cell_contents)
-            return key, id(value.__code__), tuple(binding(v, depth + 1) for v in fields)
+            # A from-import or a registered endpoint can retain the defining
+            # checkout namespace without retaining a module binding. Follow
+            # that namespace once, including mutable state outside closures.
+            globals_state = module_data(value.__globals__, depth + 1)
+            return key, id(value.__code__), tuple(binding(v, depth + 1) for v in fields), globals_state
         if cls is staticmethod or cls is classmethod:
             return key, binding(value.__func__, depth + 1), binding(vars(value), depth + 1)
         if cls is lru_wrapper:

@@ -3084,11 +3084,15 @@ def test_label(label):
         .await
         .expect("warm run");
     assert_eq!(warm.report.exit_code, 0, "{:?}", warm.report.results);
-    assert!(
-        warm.report.results.iter().any(|row| {
-            row.nodeid.ends_with("::test_label") && row.outcome == TestOutcome::Cached
-        })
-    );
+    // The two workspace owners rerun. Their grouped consumer has to run
+    // with them while the unrelated file retains its cache entry.
+    assert_eq!(warm.report.tests_cached, 1, "{:?}", warm.report.results);
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid.ends_with("::test_independent") && row.outcome == TestOutcome::Cached
+    }));
+    assert!(warm.report.results.iter().any(|row| {
+        row.nodeid == "tests/test_label.py::test_label[ready]" && row.outcome == TestOutcome::Passed
+    }));
 
     write_text(&dependency, "LABEL = 'changed'\n");
     let changed = execute_unified_run_with_env(&opts, Some(&env))

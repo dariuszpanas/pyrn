@@ -54,14 +54,18 @@ impl FixtureLifecycles {
         project_root: &Path,
         files: &[DiscoveredFile],
         tree: &InMemoryTree,
+        worker_groups: &WorkerGroups,
     ) {
         let mut owner_inputs = HashMap::new();
-        for group in fixture_affinity_groups(files, &WorkerGroups::new()) {
+        for group in fixture_affinity_groups(files, worker_groups) {
             let root = group
                 .iter()
                 .flat_map(|file| &file.package_fixture_roots)
                 .min()
-                .expect("package fixture group has an owner");
+                .cloned()
+                // A named xdist group can span several packages with no
+                // package fixture. Its sorted membership is keyed below.
+                .unwrap_or_else(|| format!("worker-group:{}", group[0].rel_path));
             for file in &group {
                 let scope = self
                     .by_file
@@ -72,7 +76,7 @@ impl FixtureLifecycles {
                         sources: Vec::new(),
                         tracked: true,
                     });
-                scope.root.clone_from(root);
+                scope.root.clone_from(&root);
                 for owner in &file.package_fixture_roots {
                     let (digest, tracked) = owner_inputs
                         .entry(owner.as_str())

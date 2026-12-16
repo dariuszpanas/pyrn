@@ -1670,6 +1670,7 @@ def synchronized_loop():
 async fn dependency_metadata_distinguishes_unused_names_and_test_outputs_from_inputs() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
+    write(tmp.path(), "artifact", "source");
     write(
         tmp.path(),
         "packages/queries.py",
@@ -1678,7 +1679,7 @@ async fn dependency_metadata_distinguishes_unused_names_and_test_outputs_from_in
 def unused(value):
     if False:
         os.path.exists("not-used")
-    return isinstance(value, int)
+    return len((value,)) == 1
 
 class Query:
     path = os.sep
@@ -1686,7 +1687,7 @@ class Query:
         return True
 
 def unrelated(q):
-    return isinstance(q.path, str) and q.exists() and q.path == os.sep
+    return len(q.path) == 1 and q.exists() and q.path == os.sep
 
 class Settings:
     value = None
@@ -1725,6 +1726,10 @@ def test_output(tmp_path):
     assert queries.exists(path)
 def test_input(tmp_path):
     assert not queries.exists(Path("../external"))
+def test_staged(tmp_path):
+    path = tmp_path / "staged"
+    path.hardlink_to("../artifact")
+    assert queries.exists(path)
 "#,
     );
     commit_baseline(&root);
@@ -1736,14 +1741,21 @@ def test_input(tmp_path):
     opts.run
         .env_overrides
         .insert("DEMO_FEATURE".into(), "off".into());
-    seed_and_check_reuse(&opts, 6, 5).await;
+    seed_and_check_reuse(&opts, 7, 5).await;
     opts.run
         .env_overrides
         .insert("DEMO_FEATURE".into(), "on".into());
     write(tmp.path(), "external", "now present");
+    fs::remove_file(tmp.path().join("artifact")).unwrap();
     opts.cache = true;
     let report = execute_unified_run(&opts).await.unwrap().report;
-    assert_eq!((report.failed, report.tests_cached), (2, 3), "{report:?}");
+    assert_eq!((report.failed, report.tests_cached), (3, 3), "{report:?}");
+    assert!(
+        report
+            .results
+            .iter()
+            .any(|r| { r.nodeid.ends_with("::test_staged") && r.outcome == TestOutcome::Failed })
+    );
 }
 
 #[cfg(windows)]
@@ -1762,6 +1774,89 @@ async fn project_native_windows_path_probe_observes_an_ignored_file_appearing() 
     seed_and_check_reuse(&opts, 1, 0).await;
     write(&root, "flag", "new");
     compare_failures(&opts, &["test_native.py::test_flag"], 1, 1).await;
+}
+
+#[tokio::test]
+async fn native_type_checks_and_hash_keywords_can_dispatch_hidden_metadata_callbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", "flag\n");
+    write(
+        tmp.path(),
+        "packages/feature.py",
+        r#"import os
+from hashlib import sha256
+
+class Check(type):
+    __instancecheck__ = os.stat
+    __subclasscheck__ = os.stat
+
+class Feature(metaclass=Check): pass
+
+class Source(type):
+    def __fspath__(cls): return "flag"
+
+class Resource(metaclass=Source): pass
+
+def instance(path):
+    try:
+        return os.stat("flag") if path is None else isinstance(path, Feature)
+    except FileNotFoundError:
+        return False
+
+def subclass(cls):
+    try:
+        return os.stat("flag") if cls is None else issubclass(cls, Feature)
+    except FileNotFoundError:
+        return False
+
+def digest(option):
+    try:
+        if option is None:
+            return os.stat("flag")
+        return sha256(b"", usedforsecurity=option)
+    except FileNotFoundError:
+        return False
+    except TypeError:
+        return True  # stat_result is not a bool
+"#,
+    );
+    write(
+        &root,
+        "test_feature.py",
+        r#"import feature
+from functools import partial
+
+class Option:
+    __bool__ = staticmethod(partial(feature.Check.__instancecheck__, "flag"))
+
+def test_instance(): assert not feature.instance("flag")
+def test_subclass(): assert not feature.subclass(feature.Resource)
+def test_digest(): assert not feature.digest(Option())
+def test_control(): assert True
+"#,
+    );
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").display().to_string(),
+    );
+    seed_and_check_reuse(&opts, 4, 1).await;
+    write(&root, "flag", "");
+    opts.cache = true;
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(
+        (changed.exit_code, changed.failed, changed.tests_cached),
+        (1, 3, 1),
+        "{changed:?}"
+    );
+    assert!(
+        changed
+            .results
+            .iter()
+            .any(|r| { r.nodeid.ends_with("::test_control") && r.outcome == TestOutcome::Cached })
+    );
 }
 
 #[tokio::test]
