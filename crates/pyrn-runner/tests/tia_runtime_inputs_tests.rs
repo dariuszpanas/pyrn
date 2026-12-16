@@ -727,6 +727,163 @@ def test_stable(): assert stable()
 }
 
 #[tokio::test]
+async fn memoized_inputs_survive_python_and_native_cache_hits_across_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, ".gitignore", "setting.txt\n");
+    write(&root, "setting.txt", "good");
+    write(
+        &root,
+        "settings.py",
+        r#"import os
+
+cache = {}
+def setting(key):
+    if key not in cache:
+        cache[key] = os.getenv(key)
+    return cache[key]
+
+def text(path):
+    if path not in cache:
+        with open(path) as stream:
+            cache[path] = stream.read()
+    return cache[path]
+
+def make_reader(key):
+    values = []
+    def read():
+        if not values:
+            values.append(os.getenv(key))
+        return values[0]
+    return read
+read = make_reader("DEMO_CLOSURE")
+
+def generate(key):
+    retained = os.getenv(key)
+    while True:
+        yield retained
+values = generate("DEMO_GENERATOR")
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/vendor.py",
+        r#"import os
+from functools import lru_cache, partial
+
+@lru_cache
+def setting(key):
+    return os.getenv(key)
+bound = partial(setting, "DEMO_BOUND")
+
+@lru_cache
+def reverse(key):
+    return os.getenv(key)
+
+cache = {}
+def lookup(key):
+    if key not in cache:
+        cache[key] = os.getenv(key)
+    return cache[key]
+
+class Config:
+    @lru_cache
+    def value(self, key):
+        return os.getenv(key)
+config = Config()
+"#,
+    );
+    write(
+        &root,
+        "test_a.py",
+        r#"import settings, vendor
+def test_prime():
+    settings.setting("DEMO_" + "DICT")
+    settings.text("setting" + ".txt")
+    settings.read()
+    next(settings.values)
+    vendor.setting("DEMO_BOUND")
+    vendor.config.value("DEMO_METHOD")
+    sorted(["DEMO_REVERSE"], key=vendor.reverse)
+    for key in ("DEMO_REFERENCE", "DEMO_ORDER"):
+        vendor.setting(key)
+    for key in ("DEMO_REFERENCE", "DEMO_LOOKUP"):
+        vendor.lookup(key)
+"#,
+    );
+    write(
+        &root,
+        "test_b.py",
+        r#"import settings, vendor
+from operator import methodcaller
+
+def test_dict(): assert settings.setting("DEMO_" + "DICT") == "good"
+def test_text(): assert settings.text("setting" + ".txt") == "good"
+def test_closure(): assert settings.read() == "good"
+def test_generator(): assert next(settings.values) == "good"
+def test_bound(): assert vendor.bound() == "good"
+def test_method(): assert methodcaller("value", "DEMO_METHOD")(vendor.config) == "good"
+def test_reverse(): assert vendor.reverse("DEMO_REVERSE") == "good"
+def test_sorted():
+    assert sorted(["DEMO_REFERENCE", "DEMO_ORDER"], key=vendor.setting)[0] == "DEMO_ORDER"
+def test_lookup():
+    assert sorted(["DEMO_REFERENCE", "DEMO_LOOKUP"], key=vendor.lookup)[0] == "DEMO_LOOKUP"
+"#,
+    );
+    write(&root, "test_c.py", "def test_stable(): pass\n");
+    commit_baseline(&root);
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.insert(
+        "PYTHONPATH".into(),
+        tmp.path().join("packages").to_string_lossy().into_owned(),
+    );
+    opts.run
+        .env_overrides
+        .insert("DEMO_REFERENCE".into(), "middle".into());
+    let cases = [
+        ("DEMO_BOUND", "test_b.py::test_bound"),
+        ("DEMO_CLOSURE", "test_b.py::test_closure"),
+        ("DEMO_DICT", "test_b.py::test_dict"),
+        ("DEMO_GENERATOR", "test_b.py::test_generator"),
+        ("DEMO_LOOKUP", "test_b.py::test_lookup"),
+        ("DEMO_METHOD", "test_b.py::test_method"),
+        ("DEMO_REVERSE", "test_b.py::test_reverse"),
+        ("DEMO_ORDER", "test_b.py::test_sorted"),
+    ];
+    for (key, _) in cases {
+        opts.run.env_overrides.insert(key.into(), "good".into());
+    }
+    opts.trace_out = Some(tmp.path().join("baseline.json"));
+    seed_and_check_reuse(&opts, 11, 9).await;
+    let index = DynamicTraceIndex::load_json(&opts.trace_out.take().unwrap()).unwrap();
+    let traces = &index.by_base_nodeid;
+    for (key, test) in cases {
+        assert!(traces[test].env_vars_read.contains(key), "{test}");
+        assert!(!traces["test_c.py::test_stable"].env_vars_read.contains(key));
+        opts.run.env_overrides.insert(key.into(), "wrong".into());
+    }
+    assert!(
+        traces["test_b.py::test_text"]
+            .read_assets
+            .contains("setting.txt")
+    );
+    write(&root, "setting.txt", "wrong");
+    let mut expected = cases.map(|(_, test)| test).to_vec();
+    expected.push("test_b.py::test_text");
+    let mut targeted = opts.clone();
+    targeted.cache = true;
+    targeted.run.targets.push("test_b.py".into());
+    let out = execute_unified_run(&targeted).await.unwrap();
+    assert_eq!(
+        out.report.failed,
+        expected.len(),
+        "{:?}",
+        out.report.results
+    );
+    compare_failures(&opts, &expected, 11, 10).await;
+}
+
+#[tokio::test]
 async fn cached_descriptors_keep_inputs_when_later_reads_have_no_call_event() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
@@ -1224,6 +1381,11 @@ def work(n):
     return items[-1]
 """
 project = source(root / "app.py", "app", loop)
+local_read = source(root / "setting_local.py", "setting_local", """
+import os
+def load(): return os.getenv("DEMO_LOOP_SETTING")
+def work(): return load()
+""")
 external = source(root.parent / "vendor.py", "vendor", loop)
 bridge = source(root / "bridge.py", "bridge", "def work(n): return go(n)", go=external)
 dispatch = source(root.parent / "dispatch.py", "dispatch", """
@@ -1289,6 +1451,8 @@ try:
     try:
         for run in (project, bridge):
             run(4)
+            local_read()
+            assert "DEMO_LOOP_SETTING" in tracer.active.env_vars_read
             frames.clear()
             calls.clear()
             assert run(256) == 511
@@ -1344,4 +1508,179 @@ finally:
         .output()
         .unwrap();
     assert!(probe.status.success(), "{probe:?}");
+}
+
+fn trace_with_installed_plugins(tmp: &Path, opts: &UnifiedRunOptions) -> DynamicTraceIndex {
+    write(
+        tmp,
+        "packages/pytest_pyrn_trace.py",
+        pyrn_runner::EMBEDDED_TRACE_PLUGIN_PY,
+    );
+    let trace = tmp.join("standalone.json");
+    let plugin = Command::new(&opts.run.python_exe)
+        .current_dir(&opts.run.project_root)
+        .envs(&opts.run.env_overrides)
+        .env_remove("PYTEST_ADDOPTS")
+        .args([
+            "-m",
+            "pytest",
+            "-p",
+            "pytest_pyrn_trace",
+            "--rootdir=.",
+            "--pyrn-trace-out",
+        ])
+        .arg(&trace)
+        .args(&opts.run.extra_pytest_args)
+        .output()
+        .unwrap();
+    assert!(plugin.status.success(), "{plugin:?}");
+    DynamicTraceIndex::load_json(&trace).unwrap()
+}
+
+#[tokio::test]
+async fn installed_plugin_configuration_inputs_reach_all_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, "pytest.ini", "[pytest]\n");
+    write(tmp.path(), "settings.txt", "good");
+    write(
+        tmp.path(),
+        "packages/demo_settings-1.dist-info/METADATA",
+        "Metadata-Version: 2.1\nName: demo-settings\nVersion: 1\n",
+    );
+    write(
+        tmp.path(),
+        "packages/demo_settings-1.dist-info/entry_points.txt",
+        "[pytest11]\ndemo_settings_plugin = demo_settings\n",
+    );
+    write(
+        tmp.path(),
+        "packages/demo_settings.py",
+        r#"import os
+from pathlib import Path
+
+default = os.getenv("DEMO_DEFAULT")
+
+def pytest_configure(config):
+    config.mode = os.getenv("DEMO_MODE")
+    config.value = default
+    if os.getenv("DEMO_FILE") == "1":
+        config.value = (Path(__file__).parent.parent / "settings.txt").read_text()
+"#,
+    );
+    write(
+        &root,
+        "test_config.py",
+        "def test_mode(pytestconfig): assert pytestconfig.mode == 'good'\n\
+         def test_value(pytestconfig): assert pytestconfig.value == 'good'\n",
+    );
+    let mut opts = options(tmp.path(), &root);
+    opts.run.extra_pytest_args = vec!["-p".into(), "demo_settings_plugin".into()];
+    opts.run.env_overrides.extend([
+        (
+            "PYTHONPATH".into(),
+            tmp.path().join("packages").display().to_string(),
+        ),
+        ("DEMO_DEFAULT".into(), "good".into()),
+        ("DEMO_MODE".into(), "good".into()),
+        ("DEMO_FILE".into(), "0".into()),
+    ]);
+    let worker = tmp.path().join("worker.json");
+    opts.trace_out = Some(worker.clone());
+    seed_and_check_reuse(&opts, 2, 2).await;
+    let index = DynamicTraceIndex::load_json(&worker).unwrap();
+    assert_eq!(index.by_base_nodeid.len(), 2);
+    for trace in index.by_base_nodeid.values() {
+        assert!(trace.env_vars_read.contains("DEMO_DEFAULT"));
+        assert!(trace.env_vars_read.contains("DEMO_MODE"));
+    }
+
+    opts.cache = true;
+    opts.trace_out = None;
+    opts.run
+        .env_overrides
+        .insert("DEMO_MODE".into(), "bad".into());
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(changed.failed, 1, "{:?}", changed.results);
+    assert_eq!(changed.tests_cached, 0);
+
+    opts.run
+        .env_overrides
+        .insert("DEMO_MODE".into(), "good".into());
+    opts.run
+        .env_overrides
+        .insert("DEMO_FILE".into(), "1".into());
+    let standalone = trace_with_installed_plugins(tmp.path(), &opts);
+    assert_eq!(standalone.by_base_nodeid.len(), 2);
+    for trace in standalone.by_base_nodeid.values() {
+        assert!(trace.env_vars_read.contains("DEMO_MODE"));
+        assert!(trace.taint_reasons.contains("dynamic:external_file_read"));
+    }
+    seed_and_check_reuse(&opts, 2, 0).await;
+    write(tmp.path(), "settings.txt", "bad");
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(changed.failed, 1, "{:?}", changed.results);
+    assert_eq!(changed.tests_cached, 0);
+}
+
+#[tokio::test]
+async fn terminal_progress_ignores_only_pytest_dimension_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root, "pytest.ini", "[pytest]\n");
+    // Switching files causes stock pytest to compute the progress padding.
+    for name in ["a", "b", "c"] {
+        write(&root, &format!("test_{name}.py"), "def test_pass(): pass\n");
+    }
+    write(
+        &root,
+        "test_size.py",
+        "import os, shutil\n\
+         def test_columns(): assert shutil.get_terminal_size().columns == 110\n\
+         def test_lines(): assert os.getenv('LINES') == '30'\n",
+    );
+    let mut opts = options(tmp.path(), &root);
+    opts.run.env_overrides.extend([
+        (
+            "PYTHONPATH".into(),
+            tmp.path().join("packages").display().to_string(),
+        ),
+        ("COLUMNS".into(), "110".into()),
+        ("LINES".into(), "30".into()),
+    ]);
+    let standalone = trace_with_installed_plugins(tmp.path(), &opts);
+    opts.run.extra_pytest_args.push("-v".into());
+    let verbose = trace_with_installed_plugins(tmp.path(), &opts);
+    opts.run.extra_pytest_args.clear();
+    let worker = tmp.path().join("worker.json");
+    opts.trace_out = Some(worker.clone());
+    seed_and_check_reuse(&opts, 5, 5).await;
+    for index in [
+        standalone,
+        verbose,
+        DynamicTraceIndex::load_json(&worker).unwrap(),
+    ] {
+        let traces = index.by_base_nodeid;
+        for name in ["a", "b", "c"] {
+            let env = &traces[&format!("test_{name}.py::test_pass")].env_vars_read;
+            assert!(
+                !env.contains("COLUMNS") && !env.contains("LINES"),
+                "{env:?}"
+            );
+        }
+        let env = &traces["test_size.py::test_columns"].env_vars_read;
+        assert!(env.contains("COLUMNS") && env.contains("LINES"), "{env:?}");
+        assert!(
+            traces["test_size.py::test_lines"]
+                .env_vars_read
+                .contains("LINES")
+        );
+    }
+    opts.trace_out = None;
+    opts.cache = true;
+    opts.run.env_overrides.insert("COLUMNS".into(), "90".into());
+    opts.run.env_overrides.insert("LINES".into(), "29".into());
+    let changed = execute_unified_run(&opts).await.unwrap().report;
+    assert_eq!(changed.failed, 2, "{:?}", changed.results);
+    assert_eq!(changed.tests_cached, 3);
 }

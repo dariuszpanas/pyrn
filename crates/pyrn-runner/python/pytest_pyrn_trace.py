@@ -286,12 +286,9 @@ def _build_benign_external_prefixes(root: Path) -> tuple[str, ...]:
         str(root / ".venv"),
         str(root / ".pytest_cache"),
     ]
-    with contextlib.suppress(Exception):
-        candidates.append(tempfile.gettempdir())
-    for env_k in ("TMP", "TEMP", "TMPDIR", "PYTHONPYCACHEPREFIX"):
-        val = os.environ.get(env_k)
-        if val:
-            candidates.append(val)
+    pycache = os.environ.get("PYTHONPYCACHEPREFIX")
+    if pycache:
+        candidates.append(pycache)
     cov_file = os.environ.get("COVERAGE_FILE")
     if cov_file:
         candidates.append(os.path.dirname(os.path.abspath(cov_file)))
@@ -325,6 +322,17 @@ def _build_benign_external_prefixes(root: Path) -> tuple[str, ...]:
                 "/System/Library",
             )
         )
+    return _normalized_prefixes(candidates)
+
+
+def _scratch_prefixes() -> tuple[str, ...]:
+    candidates = [os.environ.get(key, "") for key in ("TMP", "TEMP", "TMPDIR")]
+    with contextlib.suppress(Exception):
+        candidates.append(tempfile.gettempdir())
+    return _normalized_prefixes(candidates)
+
+
+def _normalized_prefixes(candidates: list[str]) -> tuple[str, ...]:
     prefixes: set[str] = set()
     for cand in candidates:
         if not cand:
@@ -969,6 +977,9 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                     tracer.raw_root_str,
                     tracer.raw_root_lower,
                 )
+                plugin_read = caller_rel is None and tracer._calls.plugin_input()
+                if plugin_read:
+                    caller_rel = _EXTERNAL_IMPORT
                 if caller_rel is not None:
                     rel, is_symlink = _normalize_trace_repo_rel(
                         path_arg,
@@ -990,7 +1001,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         path_arg,
                         tracer.root_str,
                         tracer.root_lower,
-                        tracer.benign_external_prefixes,
+                        tracer.plugin_prefixes if plugin_read else tracer.benign_external_prefixes,
                         tracer.non_benign_venv_src_prefixes,
                     ):
                         col_cap.taint_reasons.add("dynamic:external_file_read")
@@ -1164,6 +1175,8 @@ def _install_environ_read_proxy() -> None:
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
             )
+            if caller_rel is None and tracer._calls.plugin_input():
+                caller_rel = _EXTERNAL_IMPORT
             if caller_rel is not None:
                 col_cap.taint_reasons.add(reason)
                 tracer.record_import_taint(caller_rel, reason)
@@ -1189,6 +1202,8 @@ def _install_environ_read_proxy() -> None:
                 tracer.raw_root_str,
                 tracer.raw_root_lower,
             )
+            if caller_rel is None and tracer._calls.plugin_input():
+                caller_rel = _EXTERNAL_IMPORT
             if caller_rel is not None:
                 col_cap.env_vars_read.add(norm_key)
                 tracer.record_import_env(caller_rel, norm_key)
@@ -1203,6 +1218,8 @@ def _install_environ_read_proxy() -> None:
             return orig(self, key)
 
         norm_key, non_utf8_taint = _decode_environ_trace_key(key)
+        if norm_key in ("COLUMNS", "LINES") and tracer._calls.terminal_progress_read():
+            return orig(self, key)
         try:
             val = orig(self, key)
         except KeyError:
@@ -1317,7 +1334,10 @@ class _PyrnTracer:
             raw_root_s = raw_root_s + os.sep
         self.raw_root_str = raw_root_s
         self.raw_root_lower = raw_root_s.lower()
-        self.benign_external_prefixes = _build_benign_external_prefixes(self.root)
+        # Standalone pytest lacks PyRN's isolated worker temp directory.
+        # A plugin can read persistent settings under the system temp root.
+        self.plugin_prefixes = _build_benign_external_prefixes(self.root)
+        self.benign_external_prefixes = self.plugin_prefixes + _scratch_prefixes()
         self.non_benign_venv_src_prefixes = _build_non_benign_venv_src_prefixes(self.root)
         self.out_path = out_path
         self.granularity = granularity
@@ -1653,6 +1673,8 @@ class _PyrnTracer:
                 continue
         if claimed:
             mon.register_callback(claimed[0], mon.events.CALL, self._calls.on_call)
+            mon.register_callback(claimed[0], mon.events.PY_RETURN, self._calls.replay_body)
+            mon.register_callback(claimed[0], mon.events.PY_RESUME, self._calls.replay_body)
         if len(claimed) == 2:
             self.tool_id, self.repo_tool_id = claimed[0], claimed[1]
             mon.register_callback(

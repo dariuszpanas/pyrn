@@ -1462,6 +1462,8 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
                         tracer.raw_root_lower,
                         tracer._caller_filename_cache,
                     )
+                    if caller_rel is None and tracer._calls.plugin_input():
+                        caller_rel = _EXTERNAL_IMPORT
                     if caller_rel is not None:
                         col_cap.taint_reasons.add("dynamic:external_file_read")
                         tracer.record_import_taint(caller_rel, "dynamic:external_file_read")
@@ -1718,6 +1720,8 @@ def _install_environ_read_proxy() -> None:
                 tracer.raw_root_lower,
                 tracer._caller_filename_cache,
             )
+            if caller_rel is None and tracer._calls.plugin_input():
+                caller_rel = _EXTERNAL_IMPORT
             if caller_rel is not None:
                 col_cap.taint_reasons.add(reason)
                 tracer.record_import_taint(caller_rel, reason)
@@ -1744,6 +1748,8 @@ def _install_environ_read_proxy() -> None:
                 tracer.raw_root_lower,
                 tracer._caller_filename_cache,
             )
+            if caller_rel is None and tracer._calls.plugin_input():
+                caller_rel = _EXTERNAL_IMPORT
             if caller_rel is not None:
                 col_cap.env_vars_read.add(norm_key)
                 tracer.record_import_env(caller_rel, norm_key)
@@ -1758,6 +1764,8 @@ def _install_environ_read_proxy() -> None:
             return orig(self, key)
 
         norm_key, non_utf8_taint = _decode_environ_trace_key(key)
+        if norm_key in ("COLUMNS", "LINES") and tracer._calls.terminal_progress_read():
+            return orig(self, key)
 
         try:
             val = orig(self, key)
@@ -2082,6 +2090,8 @@ class _WorkerTracer:
             self.tool_id = slot
             monitor.register_callback(slot, monitor.events.PY_START, self._on_start)
             monitor.register_callback(slot, monitor.events.CALL, self._calls.on_call)
+            monitor.register_callback(slot, monitor.events.PY_RETURN, self._on_py_return)
+            monitor.register_callback(slot, monitor.events.PY_RESUME, self._calls.replay_body)
             monitor.set_events(slot, monitor.events.PY_START)
             break
         self._set_backend()
@@ -2148,7 +2158,6 @@ class _WorkerTracer:
     def watch_child_return(self) -> None:
         if self.tool_id is not None:
             monitor = sys.monitoring
-            monitor.register_callback(self.tool_id, monitor.events.PY_RETURN, self._on_py_return)
             monitor.set_local_events(self.tool_id, _CHILD_RUN, monitor.events.PY_RETURN)
 
     def _on_py_return(self, code: CodeType, offset: int, value: Any) -> None:
@@ -2158,6 +2167,7 @@ class _WorkerTracer:
                 with contextlib.suppress(Exception):
                     cap.child_launch.finish(cap, _getframe(1), value)
             return
+        self._calls.replay_body(code, offset)
 
     def pause(self) -> None:
         global _ACTIVE_TRACER
@@ -2190,7 +2200,6 @@ class _WorkerTracer:
             self._calls.close(slot)
             if _FOLLOW_PYTHON_CHILDREN:
                 monitor.set_local_events(slot, _CHILD_RUN, 0)
-                monitor.register_callback(slot, monitor.events.PY_RETURN, None)
             monitor.free_tool_id(slot)
         self._installed = False
 
