@@ -736,6 +736,14 @@ async fn memoized_inputs_survive_python_and_native_cache_hits_across_files() {
         &root,
         "settings.py",
         r#"import os
+from functools import lru_cache
+
+@lru_cache
+def cached(key):
+    return os.getenv(key)
+
+def pick(items, callback):
+    return sorted(items, key=callback)
 
 cache = {}
 def setting(key):
@@ -779,6 +787,8 @@ bound = partial(setting, "DEMO_BOUND")
 @lru_cache
 def reverse(key):
     return os.getenv(key)
+bound_sort = partial(sorted, key=reverse)
+options = dict(key=reverse)
 
 cache = {}
 def lookup(key):
@@ -798,6 +808,10 @@ config = Config()
         "test_a.py",
         r#"import settings, vendor
 def test_prime():
+    # First input in the worker, before any direct cache wrapper is seen.
+    settings.pick(["DEMO_FORWARD"], settings.cached)
+    vendor.bound_sort(["DEMO_PARTIAL_SORT"])
+    min(["DEMO_OPTIONS"], **vendor.options)
     settings.setting("DEMO_" + "DICT")
     settings.text("setting" + ".txt")
     settings.read()
@@ -822,6 +836,9 @@ def test_text(): assert settings.text("setting" + ".txt") == "good"
 def test_closure(): assert settings.read() == "good"
 def test_generator(): assert next(settings.values) == "good"
 def test_bound(): assert vendor.bound() == "good"
+def test_forward(): assert settings.cached("DEMO_FORWARD") == "good"
+def test_partial_sort(): assert vendor.reverse("DEMO_PARTIAL_SORT") == "good"
+def test_options(): assert vendor.reverse("DEMO_OPTIONS") == "good"
 def test_method(): assert methodcaller("value", "DEMO_METHOD")(vendor.config) == "good"
 def test_reverse(): assert vendor.reverse("DEMO_REVERSE") == "good"
 def test_sorted():
@@ -844,9 +861,12 @@ def test_lookup():
         ("DEMO_BOUND", "test_b.py::test_bound"),
         ("DEMO_CLOSURE", "test_b.py::test_closure"),
         ("DEMO_DICT", "test_b.py::test_dict"),
+        ("DEMO_FORWARD", "test_b.py::test_forward"),
         ("DEMO_GENERATOR", "test_b.py::test_generator"),
         ("DEMO_LOOKUP", "test_b.py::test_lookup"),
         ("DEMO_METHOD", "test_b.py::test_method"),
+        ("DEMO_OPTIONS", "test_b.py::test_options"),
+        ("DEMO_PARTIAL_SORT", "test_b.py::test_partial_sort"),
         ("DEMO_REVERSE", "test_b.py::test_reverse"),
         ("DEMO_ORDER", "test_b.py::test_sorted"),
     ];
@@ -854,7 +874,7 @@ def test_lookup():
         opts.run.env_overrides.insert(key.into(), "good".into());
     }
     opts.trace_out = Some(tmp.path().join("baseline.json"));
-    seed_and_check_reuse(&opts, 11, 9).await;
+    seed_and_check_reuse(&opts, 14, 12).await;
     let index = DynamicTraceIndex::load_json(&opts.trace_out.take().unwrap()).unwrap();
     let traces = &index.by_base_nodeid;
     for (key, test) in cases {
@@ -880,7 +900,7 @@ def test_lookup():
         "{:?}",
         out.report.results
     );
-    compare_failures(&opts, &expected, 11, 10).await;
+    compare_failures(&opts, &expected, 14, 13).await;
 }
 
 #[tokio::test]
@@ -1377,7 +1397,7 @@ def plus(i):
 def work(n):
     items = []
     for i in range(n):
-        items.append(plus(i) + len(items))
+        items.append(plus(i) + max(0, len(items)))
     return items[-1]
 """
 project = source(root / "app.py", "app", loop)
@@ -1621,6 +1641,83 @@ def pytest_configure(config):
     let changed = execute_unified_run(&opts).await.unwrap().report;
     assert_eq!(changed.failed, 1, "{:?}", changed.results);
     assert_eq!(changed.tests_cached, 0);
+}
+
+#[tokio::test]
+async fn installed_plugin_import_listings_reach_workers_and_standalone() {
+    for external in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let registry = if external { tmp.path() } else { root.as_path() };
+        write(registry, "settings/keep", "");
+        write(&root, ".gitignore", "settings/extra\n");
+        write(&root, "pytest.ini", "[pytest]\n");
+        write(
+            &root,
+            "conftest.py",
+            "pytest_plugins = ('demo_registry',)\n",
+        );
+        write(
+            tmp.path(),
+            "packages/demo_registry/__init__.py",
+            "from .store import entries\n\ndef pytest_configure(config): config.entries = entries\n",
+        );
+        write(
+            tmp.path(),
+            "packages/demo_registry/store.py",
+            r#"import os
+from pathlib import Path
+
+directory = Path(__file__).parents[2] / "settings" if os.getenv("EXTERNAL") == "1" else "settings"
+entries = sorted(os.listdir(directory))
+"#,
+        );
+        write(
+            &root,
+            "test_registry.py",
+            "def test_entries(pytestconfig): assert pytestconfig.entries == ['keep']\n",
+        );
+        let mut opts = options(tmp.path(), &root);
+        opts.run.env_overrides.extend([
+            (
+                "PYTHONPATH".into(),
+                tmp.path().join("packages").display().to_string(),
+            ),
+            ("EXTERNAL".into(), u8::from(external).to_string()),
+        ]);
+        // Standalone capture starts before conftests. The embedded worker
+        // also sees earlier imports requested directly with -p.
+        let standalone = trace_with_installed_plugins(tmp.path(), &opts);
+        opts.run.extra_pytest_args = vec!["-p".into(), "demo_registry".into()];
+        let worker = tmp.path().join("worker.json");
+        opts.trace_out = Some(worker.clone());
+        opts.cache = true;
+        // The first execution discovers the listing. Only the next one can
+        // compare a pre-run inventory to its post-run counterpart.
+        seed_and_check_reuse(&opts, 1, 0).await;
+        for index in [standalone, DynamicTraceIndex::load_json(&worker).unwrap()] {
+            let trace = &index.by_base_nodeid["test_registry.py::test_entries"];
+            if external {
+                assert!(
+                    trace.taint_reasons.contains("dynamic:external_file_read"),
+                    "{trace:?}"
+                );
+            } else {
+                assert!(trace.listed_dirs.contains("settings"), "{trace:?}");
+                assert!(!trace.taint_reasons.contains("dynamic:external_file_read"));
+            }
+        }
+        opts.trace_out = None;
+        let warm = execute_unified_run(&opts).await.unwrap().report;
+        assert_eq!(warm.tests_cached, usize::from(!external), "{warm:?}");
+        write(registry, "settings/extra", "");
+        let changed = execute_unified_run(&opts).await.unwrap().report;
+        assert_eq!(
+            (changed.failed, changed.tests_cached),
+            (1, 0),
+            "{changed:?}"
+        );
+    }
 }
 
 #[tokio::test]

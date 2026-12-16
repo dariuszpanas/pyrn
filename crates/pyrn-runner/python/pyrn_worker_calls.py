@@ -57,6 +57,7 @@ _NATIVE_CALLABLES = frozenset(
 _LIMIT = 4096
 _LRU_TYPE = type(lru_cache(len))
 _HIDDEN_CALLBACK = object()
+_KEY_CONSUMERS = frozenset(("sorted", "sort", "min", "max"))
 _SUSPENDS = CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR
 
 
@@ -197,7 +198,10 @@ def _call_target(target):
 def _project_needs_calls(code, frame):
     # Only a hint for early arming. If an unexpected helper reads an input,
     # remember() below keeps the input shared and turns on further observations.
-    if len(code.co_names) > 512:
+    # A native consumer may be the first call to a wrapped project helper.
+    # Its key may be a parameter or unpacked mapping, absent from globals.
+    if (len(code.co_names) > 512 or _forwards_key(code)
+            or code.co_flags & CO_VARKEYWORDS and not _KEY_CONSUMERS.isdisjoint(code.co_names)):
         return True
     namespace = frame.f_globals
     for name in code.co_names:
@@ -389,7 +393,13 @@ class _DependencyCalls:
                 if (frame.f_code.co_flags & _SUSPENDS or parent is not None and (
                         id(parent.f_code) in self.armed or id(parent.f_code) in self.deferred)):
                     bodies.append(frame.f_code)
-                if helper is not None or (
+                # An unpacked mapping can hide a cache wrapper even in a
+                # deferred project loop. Share only on an actual read via
+                # this unresolved caller. Ordinary scalar min/max loops
+                # need no extra monitoring.
+                opaque = (frame is not reader and key in self.deferred
+                          and not _KEY_CONSUMERS.isdisjoint(frame.f_code.co_names))
+                if helper is not None or opaque or (
                     frame is not reader and self.pending
                     and (frame.f_code.co_qualname, id(frame)) in self.pending
                 ):
@@ -566,6 +576,12 @@ class _DependencyCalls:
             name = frame.f_globals.get("__name__")
             module = name if type(name) is str else ""
             code = frame.f_code.co_name
+            # A plugin importing another module is not itself reading the
+            # loader's source or directory. Once that module's body runs,
+            # its own reads must still be attributed to the importing plugin.
+            if (not importing and code in ("_find_spec", "_load_unlocked")
+                    and module in ("importlib._bootstrap", "_frozen_importlib")):
+                return False
             if code == "_multicall" and module in ("pluggy._callers", "pluggy._execution"):
                 return external
             if ((code == "import_plugin" and module == "_pytest.config")
@@ -626,9 +642,10 @@ class _DependencyCalls:
         if kind is BuiltinFunctionType:
             module = function.__module__
             ordinary = type(module) is str and module.partition(".")[0] in sys.stdlib_module_names
-            hidden = (function is sorted or function.__name__ == "sort"
-                      or ((function is min or function is max) and
-                          (code.co_flags & CO_VARKEYWORDS or _forwards_key(code))))
+            # min(items, **options) has neither an explicit keyword tuple
+            # nor necessarily a **kwargs parameter in its caller.
+            hidden = (function is sorted or function is min or function is max
+                      or function.__name__ == "sort")
             if function in _NATIVE_CALLABLES or (
                 function is not __build_class__ and function is not len
                 and id(code) in self.dependencies and (
@@ -653,6 +670,10 @@ class _DependencyCalls:
             factory = True
         elif kind is partial:
             metadata = _probe(function)
+            target = function.func
+            hidden = (target is sorted or target is min or target is max or target is list.sort
+                      or type(target) is methodcaller
+                      or type(target) is BuiltinFunctionType and target.__name__ == "sort")
         elif kind is methodcaller:
             hidden = True
 

@@ -727,6 +727,8 @@ def _record_audit_taint(
             tracer.raw_root_str,
             tracer.raw_root_lower,
         )
+        if caller_rel is None and tracer._calls.plugin_input():
+            caller_rel = _EXTERNAL_IMPORT
         if caller_rel is not None:
             col_cap.taint_reasons.add(reason)
             tracer.record_import_taint(caller_rel, reason)
@@ -779,6 +781,9 @@ def _record_audit_asset_path(
             tracer.raw_root_str,
             tracer.raw_root_lower,
         )
+        plugin_read = caller_rel is None and tracer._calls.plugin_input()
+        if plugin_read:
+            caller_rel = _EXTERNAL_IMPORT
         if caller_rel is not None:
             rel, is_symlink = _normalize_trace_repo_rel(
                 path_arg,
@@ -801,7 +806,7 @@ def _record_audit_asset_path(
                 path_arg,
                 tracer.root_str,
                 tracer.root_lower,
-                tracer.benign_external_prefixes,
+                tracer.plugin_prefixes if plugin_read else tracer.benign_external_prefixes,
                 tracer.non_benign_venv_src_prefixes,
             ):
                 col_cap.taint_reasons.add("dynamic:external_file_read")
@@ -847,6 +852,9 @@ def _record_audit_dir_path(
             tracer.raw_root_str,
             tracer.raw_root_lower,
         )
+        plugin_read = caller_rel is None and tracer._calls.plugin_input()
+        if plugin_read:
+            caller_rel = _EXTERNAL_IMPORT
         if caller_rel is not None:
             rel, is_symlink = _normalize_trace_repo_rel(
                 path_arg,
@@ -868,7 +876,7 @@ def _record_audit_dir_path(
                 path_arg,
                 tracer.root_str,
                 tracer.root_lower,
-                tracer.benign_external_prefixes,
+                tracer.plugin_prefixes if plugin_read else tracer.benign_external_prefixes,
                 tracer.non_benign_venv_src_prefixes,
             ):
                 col_cap.taint_reasons.add("dynamic:external_file_read")

@@ -894,6 +894,8 @@ def _record_audit_taint(
             tracer.raw_root_lower,
             tracer._caller_filename_cache,
         )
+        if caller_rel is None and tracer._calls.plugin_input():
+            caller_rel = _EXTERNAL_IMPORT
         if caller_rel is not None:
             col_cap.taint_reasons.add(reason)
             tracer.record_import_taint(caller_rel, reason)
@@ -958,6 +960,8 @@ def _record_audit_asset_path(
                 tracer.raw_root_lower,
                 tracer._caller_filename_cache,
             )
+            if caller_rel is None and tracer._calls.plugin_input():
+                caller_rel = _EXTERNAL_IMPORT
             if caller_rel is not None:
                 if not rel.endswith(".pyc"):
                     col_cap.read_assets.add(rel)
@@ -1055,6 +1059,10 @@ def _record_audit_dir_path(
             tracer.raw_root_lower,
             tracer._caller_filename_cache,
         )
+        # A plugin can build a directory-based registry before its hooks
+        # are even registered. Retain this input for every later consumer.
+        if caller_rel is None and tracer._calls.plugin_input():
+            caller_rel = _EXTERNAL_IMPORT
         if caller_rel is not None:
             if rel is not None:
                 col_cap.listed_dirs.add(rel)
