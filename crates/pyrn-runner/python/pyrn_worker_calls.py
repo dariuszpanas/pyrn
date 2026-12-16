@@ -5,7 +5,7 @@ import sys
 import weakref
 from functools import partial
 from pathlib import Path
-from types import BuiltinFunctionType, FunctionType, MethodType
+from types import BuiltinFunctionType, FunctionType, MethodDescriptorType, MethodType, ModuleType
 
 # os.stat and related metadata probes have no Python audit event. Match the
 # real functions by identity, including C implementations of os.path on Windows.
@@ -44,6 +44,9 @@ _NATIVE_PATH_NAMES = frozenset(
     name for owner, name, probe in _METADATA_MEMBERS
     if owner is os.path and id(probe) in _NATIVE_PROBES
 )
+_NATIVE_CALLABLES = frozenset(
+    probe for probe in _METADATA_PROBES if type(probe) is BuiltinFunctionType
+)
 _LIMIT = 4096
 
 
@@ -66,7 +69,8 @@ def _native_probe_reference(frame):
         return True
     for name in names:
         binding = dict.get(namespace, name)
-        if (id(binding) in _NATIVE_PROBES or (path_probe and binding is os.path)
+        if ((type(binding) is BuiltinFunctionType and binding in _NATIVE_CALLABLES)
+                or (path_probe and binding is os.path)
                 or (os_probe and binding is os)):
             return True
     return False
@@ -78,7 +82,23 @@ def _probe(value):
         value = value.func
     if type(value) is MethodType:
         value = value.__func__
-    return id(value) in _METADATA_CALL_IDS
+    kind = type(value)
+    return (kind is BuiltinFunctionType or kind is FunctionType) and id(value) in _METADATA_CALL_IDS
+
+
+def _project_needs_calls(code, frame):
+    # Only a hint for early arming. If an unexpected helper reads an input,
+    # remember() below keeps the input shared and turns on further observations.
+    if len(code.co_names) > 512:
+        return True
+    namespace = frame.f_globals
+    for name in code.co_names:
+        binding = dict.get(namespace, name)
+        if type(binding) is FunctionType and binding.__globals__ is namespace:
+            continue
+        if type(binding) is ModuleType or callable(binding):
+            return True
+    return False
 
 
 class _DependencyCalls:
@@ -90,12 +110,17 @@ class _DependencyCalls:
     and attributing earlier observations to a recycled identity.
     """
 
-    def __init__(self, tracer, excluded_globals):
+    def __init__(self, tracer, excluded_globals, temporary_env=None):
         self.tracer = tracer
+        self.temporary_env = temporary_env
         self.excluded_globals = excluded_globals
         self.armed = weakref.WeakValueDictionary()
         self.dependencies = weakref.WeakValueDictionary()
+        self.deferred = weakref.WeakValueDictionary()
         self.pending = {}
+        self.pending_names = set()
+        self.factories = {}
+        self.overflow = False
         self.retained = {}
         self.size = 0
         self.requires_restart = False
@@ -109,7 +134,8 @@ class _DependencyCalls:
             if parent is not None and id(parent.f_code) in self.armed:
                 self._metadata()
             return True
-        if id(code) in self.armed or id(frame.f_globals) in self.excluded_globals:
+        if (id(code) in self.armed or id(code) in self.deferred
+                or id(frame.f_globals) in self.excluded_globals):
             return False
         name = frame.f_globals.get("__name__")
         if type(name) is str:
@@ -118,6 +144,9 @@ class _DependencyCalls:
                 "_pytest", "pytest", "iniconfig", "pluggy",
             }:
                 return False
+        if not dependency and not self.retained and not _project_needs_calls(code, frame):
+            self.deferred[id(code)] = code
+            return False
         mon = sys.monitoring
         mon.set_local_events(self.tracer.tool_id, code, mon.events.CALL)
         self.armed[id(code)] = code
@@ -131,44 +160,72 @@ class _DependencyCalls:
             mon.set_local_events(slot, code, 0)
         self.armed.clear()
         self.dependencies.clear()
-        self.pending.clear()
+        self.deferred.clear()
+        self.reset_pending()
         mon.register_callback(slot, mon.events.CALL, None)
+
+    def reset_pending(self):
+        self.pending.clear()
+        self.pending_names.clear()
+        self.factories.clear()
+        self.overflow = False
 
     def remember(self, field, value):
         callers = []
         owner = self.tracer._dependency_owner(callers)
         if owner is None:
             return False
-        self.requires_restart = True
-        if owner == "<external import>":
+        if field != "env_vars_read" or (
+            self.temporary_env is not None and self.temporary_env(value)
+        ):
+            self.requires_restart = True
+        if owner == "<external import>" or self.overflow:
             return True
-        for frame in callers:
+        if self.deferred:
+            if any(id(frame.f_code) in self.deferred for frame, _ in callers):
+                # Dispatch changed after the initial namespace check. The
+                # wrapper cannot be identified retrospectively.
+                return True
+            # An already suspended caller may invoke the same native wrapper
+            # on resume without a new function entry.
+            mon = sys.monitoring
+            for key, code in self.deferred.items():
+                mon.set_local_events(self.tracer.tool_id, code, mon.events.CALL)
+                self.armed[key] = code
+            self.deferred.clear()
+        for frame, helper in callers:
             if id(frame.f_code) not in self.armed:
                 continue
-            ref = self.pending.get(id(frame))
-            function = ref() if ref is not None else None
-            # A standard-library operation can invoke an application's path
-            # protocol or descriptor. Do not attach that instance's reads to
-            # unrelated callers of the same operation.
-            if type(function) is FunctionType and id(function.__code__) not in self.armed:
-                continue
-            if type(function) is BuiltinFunctionType:
-                module = function.__module__
-                if type(module) is str and module.partition(".")[0] in sys.stdlib_module_names:
-                    continue
-            if function is None or self.size >= _LIMIT:
-                # A native callback, a suspended generator or too many retained
-                # inputs can prevent precise attribution. Keep the shared input.
+            # The invoked Python body is available from the stack on an
+            # actual read. Native wrappers can bypass that body on a hit.
+            if id(helper) in self.armed and not self._retain(helper, field, value):
                 return True
-            key = id(function)
-            entry = self.retained.get(key)
-            if entry is None or entry[0]() is not function:
-                entry = self.retained[key] = (ref, set())
-            inputs = entry[1]
-            before = len(inputs)
-            inputs.add((field, value))
-            self.size += len(inputs) - before
+            name = frame.f_code.co_qualname
+            if name in self.factories:
+                ref = self.factories[name]
+                target = ref() if ref is not None else None
+                if target is None or not self._retain(target, field, value):
+                    return True
+            if self.pending:
+                ref = self.pending.get((name, id(frame)), False)
+                if ref is not False:
+                    target = ref() if ref is not None else None
+                    if target is None or not self._retain(target, field, value):
+                        return True
         return False
+
+    def _retain(self, target, field, value):
+        if self.size >= _LIMIT:
+            return False
+        key = id(target)
+        entry = self.retained.get(key)
+        if entry is None or entry[0]() is not target:
+            entry = self.retained[key] = (weakref.ref(target), set())
+        inputs = entry[1]
+        before = len(inputs)
+        inputs.add((field, value))
+        self.size += len(inputs) - before
+        return True
 
     def _apply(self, field, value):
         tracer = self.tracer
@@ -204,26 +261,79 @@ class _DependencyCalls:
         tracer = self.tracer
         if tracer.active is None and tracer.collect_cap is None:
             return
-        if type(function) is MethodType:
+        kind = type(function)
+        if kind is MethodType:
             function = function.__func__
-        frame = sys._getframe(1)
-        frame_id = id(frame)
-        if len(self.pending) < _LIMIT or frame_id in self.pending:
-            try:
-                self.pending[frame_id] = weakref.ref(function)
-            except TypeError:
-                self.pending[frame_id] = None
+            kind = type(function)
+        ordinary = kind is FunctionType
+        metadata = False
+        factory = False
+        if kind is BuiltinFunctionType:
+            module = function.__module__
+            ordinary = type(module) is str and module.partition(".")[0] in sys.stdlib_module_names
+            if function in _NATIVE_CALLABLES or (
+                function is not __build_class__ and function is not len
+                and id(code) in self.dependencies and _native_probe_reference(sys._getframe(1))
+            ):
+                metadata = True
+        elif kind is MethodDescriptorType:
+            owner = function.__objclass__
+            ordinary = owner is list or owner is dict or owner is str or owner is set
+            factory = not ordinary
+        elif kind is type or issubclass(kind, type):
+            factory = True
+        elif kind is partial:
+            metadata = _probe(function)
 
-        # C callables can run a Python callback without a second CALL event
-        # at the Python call site. The first argument can be the probe itself.
-        if _probe(function) or _probe(first_arg) or (
-            type(function) is BuiltinFunctionType and function is not __build_class__
-            and id(code) in self.dependencies and _native_probe_reference(frame)
-        ):
+        if factory and not self.overflow:
+            # Constructors and native method descriptors can be called in
+            # tight loops. Keep one candidate per body instead of obtaining
+            # the frame on each iteration. If identity is ambiguous, share
+            # any inputs observed through this body for the current worker.
+            name = code.co_qualname
+            if name in self.factories:
+                ref = self.factories[name]
+                if ref is not None and ref() is not function:
+                    self.factories[name] = None
+            elif len(self.factories) >= _LIMIT:
+                self.overflow = True
+            else:
+                try:
+                    self.factories[name] = weakref.ref(function)
+                except TypeError:
+                    self.factories[name] = None
+        if ordinary or factory:
+            # Do not fetch a frame for ordinary calls unless this body
+            # previously invoked an opaque wrapper in the same capture.
+            if self.pending and code.co_qualname in self.pending_names:
+                self.pending.pop((code.co_qualname, id(sys._getframe(1))), None)
+        elif not self.overflow:
+            # A native wrapper can return a previous value without entering
+            # Python. Only these calls need to record the delegating frame.
+            frame_id = (code.co_qualname, id(sys._getframe(1)))
+            if len(self.pending) >= _LIMIT or len(self.pending_names) >= _LIMIT:
+                self.overflow = True
+            else:
+                self.pending_names.add(code.co_qualname)
+                try:
+                    self.pending[frame_id] = weakref.ref(function)
+                except TypeError:
+                    self.pending[frame_id] = None
+
+        if metadata or (callable(first_arg) and _probe(first_arg)):
             self._metadata()
         if self.retained:
-            for target in (function, first_arg):
-                entry = self.retained.get(id(target))
-                if entry is not None and entry[0]() is target:
-                    for field, value in tuple(entry[1]):
-                        self._apply(field, value)
+            if not ordinary or kind is FunctionType:
+                self._replay(function)
+            if callable(first_arg):
+                self._replay(first_arg)
+
+    def _replay(self, target):
+        if type(target) is MethodType:
+            target = target.__func__
+        if type(target) is FunctionType:
+            target = target.__code__
+        entry = self.retained.get(id(target))
+        if entry is not None and entry[0]() is target:
+            for field, value in tuple(entry[1]):
+                self._apply(field, value)

@@ -377,6 +377,10 @@ An ordinary run with neither option leaves it off.
      checks passed as callbacks. When a helper can return a cached value,
      later calls inherit its observed environment, file, and directory inputs.
      This can rerun callers with different arguments to the same helper.
+   - PyRN defers local call events in simple project functions. It records
+     ordinary Python dependencies from the stack when an input is read. A
+     cached or native callable can bypass a Python body, so PyRN keeps watching
+     those call sites. Repeated calls in third-party code can still add overhead.
      A daemon can restart the worker to clear retained state between requests.
    - The worker does not inspect interpreter bytecode or verify individual
      source lines. A call alone cannot establish which branch ran or which

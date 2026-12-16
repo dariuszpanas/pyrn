@@ -445,7 +445,7 @@ def _repo_caller_rel(
     rr_str = real_root_str or root_str
     rr_lower = real_root_lower or root_lower
     external_body = False
-    external_helper = False
+    external_helper = None
     while frame is not None:
         # The observer may be embedded under a checkout-local cache directory.
         if id(frame.f_globals) in _WORKER_GLOBALS:
@@ -486,7 +486,7 @@ def _repo_caller_rel(
                         caller_cache[fname] = cached
                 if cached != "":
                     if helper_callers is not None and external_helper:
-                        helper_callers.append(frame)
+                        helper_callers.append((frame, external_helper))
                     if cached is not None:
                         if via_dependency and not (external_body or external_helper):
                             return None
@@ -509,7 +509,7 @@ def _repo_caller_rel(
                         external_body = True
                     elif via_dependency and (type(mod_name) is not str or
                             mod_name.partition(".")[0] not in sys.stdlib_module_names):
-                        external_helper = True
+                        external_helper = frame.f_code
         frame = frame.f_back
     return None
 
@@ -1809,6 +1809,18 @@ def _looks_like_test_rel(rel_path: str) -> bool:
 
 
 
+def _temporary_env_value(key):
+    # A helper can memoize a patched value even after monkeypatch restores
+    # the mapping. Stable reads are covered by the daemon's environment key.
+    if _BOOT_ENV is None:
+        return False
+    environ, environb, current, baseline = _BOOT_ENV
+    if os.environ is not environ or getattr(os, "environb", None) is not environb:
+        return True
+    raw = key if os.name == "nt" else os.fsencode(key)
+    return current.get(raw) != baseline.get(raw)
+
+
 class _WorkerTracer:
     """Record runtime inputs without assumptions about the interpreter's instruction layout."""
 
@@ -1894,7 +1906,8 @@ class _WorkerTracer:
         self.file_sym_accum: set[str] = set()
         self.file_taint_accum: set[str] = set()
         self.tool_id: int | None = None
-        self._calls = _DependencyCalls(self, _WORKER_GLOBALS)
+        self._calls = _DependencyCalls(self, _WORKER_GLOBALS, _temporary_env_value)
+        self._recent_code = None
         self.backend = "none"
         self._filename_cache: dict[str, tuple[str | None, bool]] = {}
         self._worker_code_ids: set[int] | None = None
@@ -2028,7 +2041,7 @@ class _WorkerTracer:
 
     def begin_collect(self) -> None:
         self.active = None
-        self._calls.pending.clear()
+        self._calls.reset_pending()
         self.collect_cap = self._unit_collect_cap = _CollectionCapture()
         self.collection_reflections = 0
 
@@ -2096,6 +2109,8 @@ class _WorkerTracer:
     def _on_start(self, code: CodeType, offset: int):
         if _ACTIVE_TRACER is not self:
             return None
+        if self.active is not None and self._recent_code is code and code.co_name != "find_distributions":
+            return None
         if code.co_name == "find_distributions":
             self._observe_metadata_lookup(sys._getframe(1))
             # This call needs observing again for the next consumer.
@@ -2109,6 +2124,7 @@ class _WorkerTracer:
             # every test and every fixture records its own dependencies.
             return sys.monitoring.DISABLE
         if self.active is not None:
+            self._recent_code = code
             self._record_repo_hit(self.active, rel, code, symlink)
         elif self.collect_cap is not None:
             self._record_import_code_hit(rel, code, symlink)
@@ -2246,6 +2262,7 @@ class _WorkerTracer:
             "dirs": set(),
             "env": set(),
         }
+        self._recent_code = None
         self._fixture_capture_stack.append(frame)
         return frame
 
@@ -2425,8 +2442,9 @@ class _WorkerTracer:
             self.last_file_path = rel_file
             self.file_taint_accum.clear()
 
+        self._recent_code = None
         self._active_item = item
-        self._calls.pending.clear()
+        self._calls.reset_pending()
         self.active = _ActiveTestCapture(
             nodeid=item.nodeid,
             file_path=rel_file,
@@ -2437,6 +2455,7 @@ class _WorkerTracer:
         )
 
     def end_test(self, outcome: str) -> dict[str, Any] | None:
+        self._recent_code = None
         cap = self.active
         self.active = None
         if cap is None:

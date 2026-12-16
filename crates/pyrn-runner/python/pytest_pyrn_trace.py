@@ -484,7 +484,7 @@ def _repo_caller_rel(
     rr_str = real_root_str or root_str
     rr_lower = real_root_lower or root_lower
     external_body = False
-    external_helper = False
+    external_helper = None
     while frame is not None:
         if frame.f_globals is _DependencyCalls.on_call.__globals__:
             frame = frame.f_back
@@ -509,7 +509,7 @@ def _repo_caller_rel(
                         raw_root_lower,
                     )
                     if helper_callers is not None and external_helper:
-                        helper_callers.append(frame)
+                        helper_callers.append((frame, external_helper))
                     if rel is not None:
                         if via_dependency and not (external_body or external_helper):
                             return None
@@ -532,7 +532,7 @@ def _repo_caller_rel(
                         external_body = True
                     elif via_dependency and (type(mod_name) is not str or
                             mod_name.partition(".")[0] not in sys.stdlib_module_names):
-                        external_helper = True
+                        external_helper = frame.f_code
         frame = frame.f_back
     return None
 
@@ -1960,7 +1960,7 @@ class _PyrnTracer:
             self.file_taint_accum.clear()
 
         self._active_item = item
-        self._calls.pending.clear()
+        self._calls.reset_pending()
         self.active = _ActiveTestCapture(
             nodeid=item.nodeid,
             file_path=rel_file,

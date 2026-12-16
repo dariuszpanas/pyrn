@@ -42,6 +42,13 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ### Fixed
 
+- Keep unchanged daemon workers warm with common conftest constants, loggers,
+  clients and engines. Recheck their state before reuse (#514).
+- Reduce call tracing overhead in hot loops and reuse hashes for large
+  environment files on eligible Windows NTFS volumes (#514, #515).
+- Respect inherited Python encoding and Django live server settings. Honor
+  package parametrization through aliases and let pytest run fixtures that
+  plugins register after scheduling (#512).
 - Include positional test targets from project and environment `addopts`
   when resolving the scope of a run (#510).
 - Invalidate impacted tests and cached results when indirect filesystem

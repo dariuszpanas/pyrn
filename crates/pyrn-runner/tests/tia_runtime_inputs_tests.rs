@@ -834,3 +834,88 @@ async fn git_diff_considers_only_importable_sibling_roots() {
         assert!(out.cas_reads_bypassed);
     }
 }
+
+#[test]
+fn ordinary_loops_avoid_per_call_frame_lookups_without_losing_dynamic_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    write(tmp.path(), "worker.py", pyrn_runner::EMBEDDED_WORKER_PY);
+    write(
+        tmp.path(),
+        "probe.py",
+        r#"import os
+from pathlib import Path
+import sys
+import worker
+
+root = Path.cwd() / "repo"
+def source(path, name, text, **values):
+    values["__name__"] = name
+    exec(compile(text, str(path), "exec"), values)
+    return values["work"]
+
+loop = """
+def plus(i):
+    return i + 1
+
+def work(n):
+    items = []
+    for i in range(n):
+        items.append(plus(i) + len(items))
+    return items[-1]
+"""
+project = source(root / "app.py", "app", loop)
+external = source(root.parent / "vendor.py", "vendor", loop)
+bridge = source(root / "bridge.py", "bridge", "def work(n): return go(n)", go=external)
+dispatch = source(root.parent / "dispatch.py", "dispatch", """
+def work(callback):
+    return callback("flag")
+""")
+caller = source(root / "caller.py", "caller", "def work(callback): return go(callback)", go=dispatch)
+
+frames = []
+def audit(event, args):
+    if event == "sys._getframe":
+        frames.append(1)
+sys.addaudithook(audit)
+m = worker._trace_support()
+tracer = m._WorkerTracer(root, "symbol")
+tracer.install()
+assert tracer.tool_id is not None
+try:
+    tracer.active = m._ActiveTestCapture("case", "case.py", [], [], set(), 0)
+    for run in (project, bridge):
+        run(4)
+        frames.clear()
+        assert run(256) == 511
+        assert len(frames) < 32, (run.__module__, len(frames))
+    assert "app.py::plus" in tracer.active.executed_symbols
+    env = source(root.parent / "config.py", "config", "import os; work = lambda: os.getenv('DEMO_SETTING')")
+    setting = source(root / "setting.py", "setting", "def work(): return env()", env=env)
+    os.environ["DEMO_SETTING"] = "stable"
+    data = os.environ._data
+    m._BOOT_ENV = os.environ, getattr(os, "environb", None), data, data.copy()
+    assert setting() == "stable"
+    assert not tracer._calls.requires_restart
+    os.environ["DEMO_SETTING"] = "temporary"
+    assert setting() == "temporary"
+    os.environ["DEMO_SETTING"] = "stable"
+    assert tracer._calls.requires_restart
+
+    assert caller(bool)
+    assert "dynamic:external_file_read" not in tracer.active.taint_reasons
+    assert not caller(os.path.exists)
+    assert "dynamic:external_file_read" in tracer.active.taint_reasons
+finally:
+    tracer.uninstall()
+"#,
+    );
+    let probe = Command::new(options(tmp.path(), &root).run.python_exe)
+        .current_dir(tmp.path())
+        .env_remove("PYTHONPATH")
+        .args(["-B", "probe.py"])
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{probe:?}");
+}
