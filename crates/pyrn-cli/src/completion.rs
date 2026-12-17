@@ -504,6 +504,105 @@ fn fpath_contains_dir(env: &CompletionEnv, dir: &Path) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16LeBom,
+    Utf16BeBom,
+}
+
+fn decode_powershell_profile(bytes: &[u8], profile: &Path) -> Result<(String, ProfileEncoding)> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        let text = std::str::from_utf8(rest).with_context(|| {
+            format!(
+                "PowerShell profile '{}' has invalid UTF-8 after BOM",
+                profile.display()
+            )
+        })?;
+        return Ok((text.to_owned(), ProfileEncoding::Utf8Bom));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if !rest.len().is_multiple_of(2) {
+            bail!(
+                "PowerShell profile '{}' has truncated UTF-16LE data",
+                profile.display()
+            );
+        }
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let text = String::from_utf16(&units).with_context(|| {
+            format!(
+                "PowerShell profile '{}' contains invalid UTF-16LE code units",
+                profile.display()
+            )
+        })?;
+        return Ok((text, ProfileEncoding::Utf16LeBom));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        if !rest.len().is_multiple_of(2) {
+            bail!(
+                "PowerShell profile '{}' has truncated UTF-16BE data",
+                profile.display()
+            );
+        }
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        let text = String::from_utf16(&units).with_context(|| {
+            format!(
+                "PowerShell profile '{}' contains invalid UTF-16BE code units",
+                profile.display()
+            )
+        })?;
+        return Ok((text, ProfileEncoding::Utf16BeBom));
+    }
+    let text = std::str::from_utf8(bytes).with_context(|| {
+        format!(
+            "PowerShell profile '{}' is not valid UTF-8 or BOM-prefixed UTF-16",
+            profile.display()
+        )
+    })?;
+    Ok((text.to_owned(), ProfileEncoding::Utf8))
+}
+
+fn encode_powershell_profile(text: &str, encoding: ProfileEncoding) -> Vec<u8> {
+    match encoding {
+        ProfileEncoding::Utf8 => text.as_bytes().to_vec(),
+        ProfileEncoding::Utf8Bom => {
+            let mut out = Vec::with_capacity(3 + text.len());
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(text.as_bytes());
+            out
+        }
+        ProfileEncoding::Utf16LeBom => {
+            let mut out = Vec::with_capacity(2 + text.len() * 2);
+            out.extend_from_slice(&[0xFF, 0xFE]);
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        }
+        ProfileEncoding::Utf16BeBom => {
+            let mut out = Vec::with_capacity(2 + text.len() * 2);
+            out.extend_from_slice(&[0xFE, 0xFF]);
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            out
+        }
+    }
+}
+
+fn read_powershell_profile(profile: &Path) -> Result<(String, ProfileEncoding)> {
+    let bytes = fs::read(profile)
+        .with_context(|| format!("read PowerShell profile '{}'", profile.display()))?;
+    decode_powershell_profile(&bytes, profile)
+}
+
 /// Idempotently install user-level completions for `shell`.
 pub fn install_completion(
     shell: Shell,
@@ -521,15 +620,15 @@ pub fn install_completion(
         Shell::PowerShell => {
             let profile = powershell_install_profile(env)?;
             let existed = ensure_regular_or_absent(&profile)?;
-            let existing = if existed {
-                fs::read_to_string(&profile)
-                    .with_context(|| format!("read PowerShell profile '{}'", profile.display()))?
+            let (existing, encoding) = if existed {
+                read_powershell_profile(&profile)?
             } else {
-                String::new()
+                (String::new(), ProfileEncoding::Utf8)
             };
             let block = format_powershell_block(&script_path)?;
             let updated = upsert_powershell_block(&existing, &block, &profile)?;
-            write_file_safely(&profile, updated.as_bytes())?;
+            let encoded = encode_powershell_profile(&updated, encoding);
+            write_file_safely(&profile, &encoded)?;
             profile_path = Some(profile);
         }
         Shell::Zsh => {
@@ -565,8 +664,7 @@ pub fn uninstall_completion(shell: Shell, env: &CompletionEnv) -> Result<Uninsta
             if !ensure_regular_or_absent(&profile)? {
                 continue;
             }
-            let existing = fs::read_to_string(&profile)
-                .with_context(|| format!("read PowerShell profile '{}'", profile.display()))?;
+            let (existing, encoding) = read_powershell_profile(&profile)?;
             let Some(updated) = remove_powershell_block(&existing, &profile)? else {
                 continue;
             };
@@ -576,7 +674,8 @@ pub fn uninstall_completion(shell: Shell, env: &CompletionEnv) -> Result<Uninsta
                 fs::remove_file(&profile)
                     .with_context(|| format!("remove empty profile '{}'", profile.display()))?;
             } else {
-                write_file_safely(&profile, updated.as_bytes())?;
+                let encoded = encode_powershell_profile(&updated, encoding);
+                write_file_safely(&profile, &encoded)?;
             }
             updated_profiles.push(profile);
         }
@@ -607,8 +706,9 @@ pub fn detect_installed_shells(env: &CompletionEnv) -> Vec<Shell> {
                     profiles.iter().any(|profile| {
                         fs::symlink_metadata(profile)
                             .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-                            && fs::read_to_string(profile)
-                                .is_ok_and(|raw| raw.lines().any(|l| l.trim() == PS_BLOCK_START))
+                            && read_powershell_profile(profile).is_ok_and(|(raw, _)| {
+                                raw.lines().any(|l| l.trim() == PS_BLOCK_START)
+                            })
                     })
                 });
         if has_script || has_ps_profile {
@@ -932,6 +1032,72 @@ mod tests {
             powershell_install_profile(&active_core_env).unwrap(),
             pwsh_profile
         );
+    }
+
+    #[test]
+    fn powershell_profile_preserves_utf16le_utf16be_and_utf8_bom_encodings() {
+        let cases: [(&str, ProfileEncoding, &[u8]); 3] = [
+            ("utf16le", ProfileEncoding::Utf16LeBom, &[0xFF, 0xFE]),
+            ("utf16be", ProfileEncoding::Utf16BeBom, &[0xFE, 0xFF]),
+            ("utf8bom", ProfileEncoding::Utf8Bom, &[0xEF, 0xBB, 0xBF]),
+        ];
+
+        for (label, encoding, expected_bom) in cases {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let profile = root.path().join(format!("{label}_profile.ps1"));
+            let original_text = "# PowerShell profile — café\r\nSet-Alias ll Get-ChildItem\r\n";
+            let original_bytes = encode_powershell_profile(original_text, encoding);
+            assert!(original_bytes.starts_with(expected_bom));
+            fs::write(&profile, &original_bytes).unwrap();
+
+            let env = CompletionEnv {
+                is_windows: true,
+                home: Some(home),
+                completion_profile: Some(profile.clone()),
+                ..CompletionEnv::default()
+            };
+            let mut cmd = sample_cmd();
+
+            // Install preserves BOM, encoding, CRLF line endings, and non-ASCII user lines.
+            let outcome = install_completion(Shell::PowerShell, &mut cmd, &env).unwrap();
+            let after_install_bytes = fs::read(&profile).unwrap();
+            assert!(
+                after_install_bytes.starts_with(expected_bom),
+                "{label}: BOM must be preserved after install"
+            );
+            let (decoded, detected_enc) =
+                decode_powershell_profile(&after_install_bytes, &profile).unwrap();
+            assert_eq!(detected_enc, encoding, "{label}: encoding mismatch");
+            assert!(decoded.starts_with(original_text));
+            assert_eq!(decoded.matches(PS_BLOCK_START).count(), 1);
+            assert!(decoded.contains("\r\n"));
+
+            // Re-install is byte-for-byte idempotent.
+            install_completion(Shell::PowerShell, &mut cmd, &env).unwrap();
+            assert_eq!(
+                fs::read(&profile).unwrap(),
+                after_install_bytes,
+                "{label}: second install must be byte-for-byte idempotent"
+            );
+
+            // Profile-only detection still recognizes BOM-encoded profiles.
+            fs::remove_file(&outcome.script_path).unwrap();
+            assert_eq!(
+                detect_installed_shells(&env),
+                vec![Shell::PowerShell],
+                "{label}: detect_installed_shells must decode BOM profile"
+            );
+
+            // Uninstall restores original bytes verbatim (including BOM and non-ASCII text).
+            let removed = uninstall_completion(Shell::PowerShell, &env).unwrap();
+            assert_eq!(removed.updated_profiles, vec![profile.clone()]);
+            assert_eq!(
+                fs::read(&profile).unwrap(),
+                original_bytes,
+                "{label}: uninstall must restore exact original encoded bytes"
+            );
+        }
     }
 
     #[test]
