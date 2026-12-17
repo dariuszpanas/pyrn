@@ -932,3 +932,90 @@ async fn session_finish_can_reject_an_item_in_the_complete_selection() {
     assert_eq!(report.passed, 4, "{report:?}");
     assert_ne!(report.exit_code, 0, "{report:?}");
 }
+
+#[tokio::test]
+async fn per_worker_inventory_runs_independent_files_in_parallel_while_serializing_serial_markers()
+{
+    let Some((_tmp, run)) = project() else { return };
+    let root = &run.project_root;
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\nmarkers =\n    xdist_group(name)\n    postgresql\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".pyrn.toml"),
+        "[runner]\nserial_markers = [\"postgresql\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        "def pytest_collection_finish(session):\n    session.total = len(session.items)\n",
+    )
+    .unwrap();
+    for i in 0..2 {
+        let wait_for_peer = if i == 0 {
+            r#"        deadline = time.monotonic() + 10
+        while not list(root.glob('hermetic-ran-*')) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert list(root.glob('hermetic-ran-*')), 'hermetic files did not run in parallel'"#
+        } else {
+            "        pass"
+        };
+        fs::write(
+            root.join(format!("tests/test_pg_{i}.py")),
+            format!(
+                r#"import pytest, time
+
+@pytest.mark.postgresql
+def test_pg(request):
+    assert request.session.total == 6
+    root = request.config.rootpath
+    lock = root / 'pg.lock'
+    with lock.open('x'):
+        pass
+    try:
+{wait_for_peer}
+    finally:
+        lock.unlink()
+"#
+            ),
+        )
+        .unwrap();
+    }
+    for i in 0..4 {
+        fs::write(
+            root.join(format!("tests/test_fast_{i}.py")),
+            r#"def test_fast(request):
+    assert request.session.total == 6
+    (request.config.rootpath / f'hermetic-ran-{request.node.path.stem}').touch(exist_ok=False)
+"#,
+        )
+        .unwrap();
+    }
+    let report = pyrn_runner::execute_cold_run(&run).await.unwrap();
+    assert_eq!(
+        report
+            .schedule_diagnostics
+            .as_ref()
+            .unwrap()
+            .collection_hook_scope,
+        pyrn_runner::protocol::CollectionScope::PerWorker,
+        "{report:?}"
+    );
+    assert_eq!((report.exit_code, report.passed), (0, 6), "{report:?}");
+    let workers: std::collections::BTreeSet<_> =
+        report.results.iter().map(|r| &r.worker_id).collect();
+    assert_eq!(workers.len(), 2, "expected 2 active workers: {report:?}");
+    let pg_workers: std::collections::BTreeSet<_> = report
+        .results
+        .iter()
+        .filter(|r| r.nodeid.contains("test_pg_"))
+        .map(|r| &r.worker_id)
+        .collect();
+    assert_eq!(
+        pg_workers.len(),
+        1,
+        "all SerialExternal files must share one worker: {report:?}"
+    );
+}

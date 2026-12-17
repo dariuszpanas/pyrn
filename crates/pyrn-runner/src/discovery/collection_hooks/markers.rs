@@ -6,24 +6,96 @@ use ruff_python_ast::{Expr, Stmt, StmtFunctionDef};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub(super) fn may_delegate(
+pub(super) fn collect_delegated_writes(
     root: &Path,
     file: &Path,
     search: &[String],
     body: &[Stmt],
-    filter: &str,
-) -> bool {
-    body.iter().any(|s| match s {
-        Stmt::ClassDef(c) => c.body.iter().any(|stmt| {
-            matches!(stmt, Stmt::FunctionDef(f) if late(f) && escapes(f,body,root,file,search,filter))
-        }),
-        Stmt::FunctionDef(f) if late(f) => escapes(f,body,root,file,search,filter),
-        _ => false,
-    })
+    writes: &mut effects::MarkerWrites,
+) {
+    struct HookScan<'a> {
+        module_body: &'a [Stmt],
+        root: &'a Path,
+        file: &'a Path,
+        search: &'a [String],
+        writes: &'a mut effects::MarkerWrites,
+    }
+    impl HookScan<'_> {
+        fn scan(&mut self, stmts: &[Stmt], pytest_unshadowed: bool, modifyitems_rebound: bool) {
+            for s in stmts {
+                if self.writes.restores_any {
+                    return;
+                }
+                match s {
+                    Stmt::ClassDef(c) => {
+                        let class_scope = effects::ScopeNames::inspect(&c.body);
+                        self.scan(
+                            &c.body,
+                            pytest_unshadowed && !class_scope.pytest_shadowed,
+                            modifyitems_rebound || class_scope.modifyitems_rebound,
+                        );
+                    }
+                    Stmt::FunctionDef(f) if late(f, pytest_unshadowed, modifyitems_rebound) => {
+                        escapes(
+                            f,
+                            self.module_body,
+                            self.root,
+                            self.file,
+                            self.search,
+                            self.writes,
+                        );
+                    }
+                    Stmt::If(i) => {
+                        self.scan(&i.body, pytest_unshadowed, modifyitems_rebound);
+                        for clause in &i.elif_else_clauses {
+                            self.scan(&clause.body, pytest_unshadowed, modifyitems_rebound);
+                        }
+                    }
+                    Stmt::Try(t) => {
+                        self.scan(&t.body, pytest_unshadowed, modifyitems_rebound);
+                        for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &t.handlers {
+                            self.scan(&h.body, pytest_unshadowed, modifyitems_rebound);
+                        }
+                        self.scan(&t.orelse, pytest_unshadowed, modifyitems_rebound);
+                        self.scan(&t.finalbody, pytest_unshadowed, modifyitems_rebound);
+                    }
+                    Stmt::With(w) => self.scan(&w.body, pytest_unshadowed, modifyitems_rebound),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let scope = effects::ScopeNames::inspect(body);
+    HookScan {
+        module_body: body,
+        root,
+        file,
+        search,
+        writes,
+    }
+    .scan(body, scope.pytest_unshadowed(), scope.modifyitems_rebound);
 }
 
-fn late(f: &StmtFunctionDef) -> bool {
-    if f.name.as_str() == "pytest_deselected" {
+fn late(f: &StmtFunctionDef, pytest_unshadowed: bool, modifyitems_rebound: bool) -> bool {
+    if f.name.as_str() == "pytest_deselected"
+        || f.decorator_list.iter().any(|d| {
+            matches!(
+                &d.expression,
+                Expr::Call(c)
+                    if c.arguments.keywords.iter().any(|kw| {
+                        kw.arg.as_deref() == Some("specname")
+                            && matches!(
+                                &kw.value,
+                                Expr::StringLiteral(s)
+                                    if matches!(
+                                        s.value.to_str(),
+                                        "pytest_collection_modifyitems" | "pytest_deselected"
+                                    )
+                            )
+                    })
+            )
+        })
+    {
         return true;
     }
     if f.name.as_str() != "pytest_collection_modifyitems" {
@@ -31,11 +103,7 @@ fn late(f: &StmtFunctionDef) -> bool {
     }
     // A plain tryfirst hook runs before pytest's mark filter. A wrapper
     // can still run arbitrary code after the yield.
-    !matches!(&f.decorator_list[..], [d] if matches!(&d.expression, Expr::Call(c)
-        if matches!(c.func.as_ref(), Expr::Attribute(a) if a.attr.as_str()=="hookimpl"
-            && matches!(a.value.as_ref(),Expr::Name(n) if n.id.as_str()=="pytest"))
-        && matches!(&c.arguments.keywords[..], [k] if k.arg.as_deref()==Some("tryfirst")
-            && matches!(&k.value,Expr::BooleanLiteral(b) if b.value))))
+    !effects::is_plain_tryfirst_modifyitems(f, pytest_unshadowed, modifyitems_rebound)
 }
 
 fn escapes(
@@ -44,63 +112,85 @@ fn escapes(
     root: &Path,
     file: &Path,
     search: &[String],
-    filter: &str,
-) -> bool {
+    writes: &mut effects::MarkerWrites,
+) {
     let mut calls = Calls::new(["items", "session"]);
     calls.visit_body(&f.body);
-    calls.opaque
-        || shadowed(body, &calls)
-        || shadowed(&f.body, &calls)
-        || calls.targets.iter().any(|(name, method)| {
-            // Inspect one level of direct helpers. Nested delegation, unresolved
-            // imports and ambiguous targets require the complete selection.
-            let mut checked = definition(body, name, method.as_deref())
-                .map(|h| reader(h, method.is_some(), filter, body));
-            for stmt in body {
-                let Stmt::ImportFrom(i) = stmt else { continue };
-                for alias in &i.names {
-                    if alias.asname.as_ref().unwrap_or(&alias.name).as_str() != name {
-                        continue;
-                    }
-                    if checked.is_some() {
-                        return true;
-                    }
-                    let Some(source) = i
-                        .module
-                        .as_ref()
-                        .and_then(|m| {
-                            resolve_module_file_in_repo(
-                                root,
-                                file,
-                                i.level as usize,
-                                m.as_str(),
-                                search,
-                            )
-                        })
-                        .and_then(|p| std::fs::read_to_string(p).ok())
-                    else {
-                        return true;
-                    };
-                    let Ok(module) = ruff_python_parser::parse_module(&source) else {
-                        return true;
-                    };
-                    let Some(helper) = definition(
-                        &module.syntax().body,
-                        alias.name.as_str(),
-                        method.as_deref(),
-                    ) else {
-                        return true;
-                    };
-                    checked = Some(reader(
-                        helper,
-                        method.is_some(),
-                        filter,
-                        &module.syntax().body,
-                    ));
+    if calls.opaque || shadowed(body, &calls) || shadowed(&f.body, &calls) {
+        writes.restores_any = true;
+        return;
+    }
+    for (name, method) in &calls.targets {
+        // Inspect one level of direct helpers. Nested delegation, unresolved
+        // imports and ambiguous targets require the complete selection.
+        let mut checked = None;
+        if let Some(h) = definition(body, name, method.as_deref()) {
+            let mut local = effects::MarkerWrites::default();
+            if reader(h, method.is_some(), body, &mut local) {
+                checked = Some(local);
+            } else {
+                writes.restores_any = true;
+                return;
+            }
+        }
+        for stmt in body {
+            let Stmt::ImportFrom(i) = stmt else { continue };
+            for alias in &i.names {
+                if alias.asname.as_ref().unwrap_or(&alias.name).as_str() != name {
+                    continue;
+                }
+                if checked.is_some() {
+                    writes.restores_any = true;
+                    return;
+                }
+                let Some(source) = i
+                    .module
+                    .as_ref()
+                    .and_then(|m| {
+                        resolve_module_file_in_repo(
+                            root,
+                            file,
+                            i.level as usize,
+                            m.as_str(),
+                            search,
+                        )
+                    })
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                else {
+                    writes.restores_any = true;
+                    return;
+                };
+                let Ok(module) = ruff_python_parser::parse_module(&source) else {
+                    writes.restores_any = true;
+                    return;
+                };
+                let Some(helper) = definition(
+                    &module.syntax().body,
+                    alias.name.as_str(),
+                    method.as_deref(),
+                ) else {
+                    writes.restores_any = true;
+                    return;
+                };
+                let mut local = effects::MarkerWrites::default();
+                if reader(helper, method.is_some(), &module.syntax().body, &mut local) {
+                    checked = Some(local);
+                } else {
+                    writes.restores_any = true;
+                    return;
                 }
             }
-            checked != Some(true)
-        })
+        }
+        if let Some(local) = checked {
+            writes.extend(local);
+            if writes.restores_any {
+                return;
+            }
+        } else {
+            writes.restores_any = true;
+            return;
+        }
+    }
 }
 
 fn definition<'a>(
@@ -117,7 +207,12 @@ fn definition<'a>(
     candidates.next().is_none().then_some(first)
 }
 
-fn reader(f: &StmtFunctionDef, method: bool, filter: &str, module: &[Stmt]) -> bool {
+fn reader(
+    f: &StmtFunctionDef,
+    method: bool,
+    module: &[Stmt],
+    writes: &mut effects::MarkerWrites,
+) -> bool {
     // The caller passes the item as the sole exposed argument, in the
     // first position. Other values such as a path need no such restriction.
     if method {
@@ -128,7 +223,7 @@ fn reader(f: &StmtFunctionDef, method: bool, filter: &str, module: &[Stmt]) -> b
     } else if !f.decorator_list.is_empty() {
         return false;
     }
-    if !f.parameters.posonlyargs.is_empty() || effects::may_restore_markers(&f.body, filter) {
+    if !f.parameters.posonlyargs.is_empty() {
         return false;
     }
     let Some(param) = f.parameters.args.get(usize::from(method)) else {
@@ -136,10 +231,15 @@ fn reader(f: &StmtFunctionDef, method: bool, filter: &str, module: &[Stmt]) -> b
     };
     let mut calls = Calls::new([param.parameter.name.as_str()]);
     calls.visit_body(&f.body);
-    !calls.opaque
-        && calls.targets.is_empty()
-        && !shadowed(module, &calls)
-        && !shadowed(&f.body, &calls)
+    if calls.opaque
+        || !calls.targets.is_empty()
+        || shadowed(module, &calls)
+        || shadowed(&f.body, &calls)
+    {
+        return false;
+    }
+    effects::collect_function_marker_writes(f, module, writes);
+    !writes.restores_any
 }
 
 // If any of the names treated as reads have been rebound, require the
@@ -314,6 +414,18 @@ impl<'a> Visitor<'a> for Calls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn may_delegate(
+        root: &Path,
+        file: &Path,
+        search: &[String],
+        body: &[Stmt],
+        filter: &str,
+    ) -> bool {
+        let mut writes = effects::MarkerWrites::default();
+        collect_delegated_writes(root, file, search, body, &mut writes);
+        writes.restores_excluded_by(filter)
+    }
 
     #[test]
     fn late_hooks_cannot_hide_marker_writes_by_repackaging_items() {

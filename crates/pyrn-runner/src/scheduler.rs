@@ -873,6 +873,7 @@ impl AffinityWorkQueue {
             });
 
             let mut lane = ResourceLane::Hermetic;
+            let mut parallel_lane = ResourceLane::Hermetic;
             let mut est_ms = 0.0f64;
             let mut paths = Vec::with_capacity(group.len());
             let any_explicit = group.iter().any(|f| {
@@ -885,6 +886,9 @@ impl AffinityWorkQueue {
             let mut group_speculative = Vec::new();
             for f in &group {
                 lane = strictest_lane(lane, f.lane);
+                if f.lane != ResourceLane::SerialExternal {
+                    parallel_lane = strictest_lane(parallel_lane, f.lane);
+                }
                 est_ms += estimate_file_ms(f, history);
                 paths.push(f.rel_path.clone());
                 if f.speculative_custom_file {
@@ -923,13 +927,7 @@ impl AffinityWorkQueue {
                 priority: group_priority,
                 speculative_custom_paths: group_speculative,
             };
-            let units = match lane {
-                ResourceLane::Hermetic => &mut package_hermetic_units,
-                ResourceLane::SqliteDjango => &mut package_sqlite_units,
-                ResourceLane::SerialExternal => &mut package_serial_units,
-            };
             if let Some(groups) = inventory_groups
-                && lane != ResourceLane::SerialExternal
                 && planning_workers > 1
             {
                 debug_assert_eq!(unit.paths.len(), files.len());
@@ -968,11 +966,18 @@ impl AffinityWorkQueue {
                         (priority, splits)
                     });
                 if plan.replicas() > 1 && !(is_auto && files.len() <= 2 && plan.replicas() <= 2) {
+                    debug_assert!(files.iter().any(|f| f.lane != ResourceLane::SerialExternal));
+                    unit.lane = parallel_lane;
                     unit.shard_total = plan.replicas();
                     unit.estimated_ms /= unit.shard_total as f64;
                     inventory = Some(plan);
                 }
             }
+            let units = match unit.lane {
+                ResourceLane::Hermetic => &mut package_hermetic_units,
+                ResourceLane::SqliteDjango => &mut package_sqlite_units,
+                ResourceLane::SerialExternal => &mut package_serial_units,
+            };
             // One collection session per worker. Which tests it executes is
             // decided only after the worker reports its final pytest inventory.
             for index in 0..unit.shard_total {
@@ -5187,5 +5192,83 @@ def ordinary(fn):
             queue.unsharded_reason_for_file("test_hook.py", dir.path(), true),
             Some("strict_module_hook")
         );
+    }
+
+    #[test]
+    fn per_worker_inventory_keeps_parallel_units_when_mixed_with_serial_external() {
+        let make = |name: &str, lane: ResourceLane| DiscoveredFile {
+            rel_path: name.to_owned(),
+            abs_path: PathBuf::from(name),
+            lane,
+            estimated_tests: 4,
+            line_count: 25,
+            has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        };
+        let files = vec![
+            make("tests/test_pg_0.py", ResourceLane::SerialExternal),
+            make("tests/test_pg_1.py", ResourceLane::SerialExternal),
+            make("tests/test_fast_0.py", ResourceLane::Hermetic),
+            make("tests/test_fast_1.py", ResourceLane::Hermetic),
+        ];
+        let worker_groups: WorkerGroups = files
+            .iter()
+            .map(|f| {
+                (
+                    f.rel_path.clone(),
+                    BTreeSet::from(["collection hook".to_owned()]),
+                )
+            })
+            .collect();
+        let inventory_groups = WorkerGroups::new();
+        let (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
+            &files,
+            &TimingHistory::default(),
+            2,
+            true,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            HashMap::new(),
+            &worker_groups,
+            Some(&inventory_groups),
+            false,
+            None,
+        );
+        assert_eq!((herm_units, sqlite_units), (2, 0));
+        assert!(!queue.has_serial_external());
+        assert!(queue.pending_inventory_session());
+
+        // Serial-only PerWorker suites still stay on the single serial_external lane.
+        let serial_only = files[..2].to_vec();
+        let serial_groups: WorkerGroups = serial_only
+            .iter()
+            .map(|f| {
+                (
+                    f.rel_path.clone(),
+                    BTreeSet::from(["collection hook".to_owned()]),
+                )
+            })
+            .collect();
+        let (serial_q, s_herm, s_sqlite) = AffinityWorkQueue::build_with_worker_groups(
+            &serial_only,
+            &TimingHistory::default(),
+            2,
+            true,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            HashMap::new(),
+            &serial_groups,
+            Some(&inventory_groups),
+            false,
+            None,
+        );
+        assert_eq!((s_herm, s_sqlite), (0, 0));
+        assert!(serial_q.has_serial_external());
+        assert!(!serial_q.pending_inventory_session());
     }
 }

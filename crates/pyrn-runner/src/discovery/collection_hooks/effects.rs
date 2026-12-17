@@ -2,8 +2,8 @@
 //! can be split across independent file collections.
 use super::is_items;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{CmpOp, Expr, Stmt, StmtFunctionDef};
-use std::collections::{HashMap, HashSet};
+use ruff_python_ast::{CmpOp, Expr, ExprContext, Pattern, Stmt, StmtFunctionDef};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The visible body need not be the implementation pluggy calls. Only
 /// pytest's own registration metadata preserves the function identity.
@@ -174,51 +174,447 @@ pub(super) fn consumes_reporter(stmt: &Stmt, project: bool) -> bool {
     reads.found
 }
 
-/// A filter proves absence only while subsequent hooks cannot add the
-/// excluded marks back. Marker setup before pytest's deselection is fine.
-pub(super) fn may_restore_markers(body: &[Stmt], filter: &str) -> bool {
-    struct Writes<'a> {
-        filter: &'a str,
-        changed: bool,
-    }
-    impl<'a> Visitor<'a> for Writes<'_> {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            if matches!(stmt, Stmt::FunctionDef(f)
-                if matches!(f.name.as_str(),"pytest_collectstart"|"pytest_itemcollected"))
-            {
-                return;
-            }
-            visitor::walk_stmt(self, stmt);
-        }
+/// Marker writes observed in post-deselection hooks or helper functions.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct MarkerWrites {
+    /// Any dynamic/unresolvable `add_marker`, `own_markers`, `markexpr`,
+    /// or opaque delegation that could restore any excluded marker.
+    pub(super) restores_any: bool,
+    /// Specific literal/static marker names written by post-deselection code.
+    pub(super) restored_markers: BTreeSet<String>,
+}
 
-        fn visit_expr(&mut self, expr: &'a Expr) {
-            if let Expr::Call(c) = expr
-                && matches!(c.func.as_ref(), Expr::Attribute(a) if a.attr.as_str()=="add_marker")
-                && let Some(first) = c.arguments.args.first()
-            {
-                let mark = match first {
-                    Expr::StringLiteral(s) => Some(s.value.to_str()),
-                    Expr::Attribute(a) if path(&a.value, "pytest.mark") => Some(a.attr.as_str()),
-                    _ => None,
-                };
-                if mark.is_some_and(|m| !super::super::marker_excluded_by_expr(self.filter, m)) {
-                    return;
+impl MarkerWrites {
+    pub(super) fn extend(&mut self, other: Self) {
+        self.restores_any |= other.restores_any;
+        if !self.restores_any {
+            self.restored_markers.extend(other.restored_markers);
+        }
+    }
+
+    pub(super) fn restores_any_of(&self, guarded: &BTreeSet<String>) -> bool {
+        self.restores_any || guarded.iter().any(|m| self.restored_markers.contains(m))
+    }
+
+    #[cfg(test)]
+    pub(super) fn restores_excluded_by(&self, filter: &str) -> bool {
+        self.restores_any
+            || self
+                .restored_markers
+                .iter()
+                .any(|m| super::super::marker_excluded_by_expr(filter, m))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ScopeNames {
+    pub(super) pytest_imported: bool,
+    pub(super) pytest_shadowed: bool,
+    pub(super) modifyitems_rebound: bool,
+    depth: usize,
+}
+
+impl ScopeNames {
+    pub(super) fn inspect(body: &[Stmt]) -> Self {
+        let mut state = Self::default();
+        for stmt in body {
+            state.visit_stmt(stmt);
+        }
+        state
+    }
+
+    pub(super) fn pytest_unshadowed(&self) -> bool {
+        self.pytest_imported && !self.pytest_shadowed
+    }
+
+    fn record_binding(&mut self, name: &str) {
+        if name == "pytest" {
+            self.pytest_shadowed = true;
+        } else if name == "pytest_collection_modifyitems" {
+            self.modifyitems_rebound = true;
+        } else if name == "*" {
+            self.pytest_shadowed = true;
+            self.modifyitems_rebound = true;
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for ScopeNames {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::FunctionDef(f) => {
+                if self.depth == 0 && f.name.as_str() == "pytest" {
+                    self.pytest_shadowed = true;
+                }
+                for d in &f.decorator_list {
+                    self.visit_decorator(d);
+                }
+                self.depth += 1;
+                for inner in &f.body {
+                    self.visit_stmt(inner);
+                }
+                self.depth -= 1;
+            }
+            Stmt::ClassDef(c) => {
+                if self.depth == 0 {
+                    self.record_binding(c.name.as_str());
+                }
+                for d in &c.decorator_list {
+                    self.visit_decorator(d);
+                }
+                if let Some(args) = &c.arguments {
+                    self.visit_arguments(args);
+                }
+                self.depth += 1;
+                for inner in &c.body {
+                    self.visit_stmt(inner);
+                }
+                self.depth -= 1;
+            }
+            Stmt::Global(g) => {
+                for name in &g.names {
+                    self.record_binding(name.as_str());
                 }
             }
-            self.changed |= matches!(expr, Expr::Attribute(a) if matches!(a.attr.as_str(),
-                "add_marker" | "own_markers" | "markexpr"))
-                || str_is(expr, "markexpr");
+            Stmt::Import(i) if self.depth == 0 => {
+                for alias in &i.names {
+                    let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                    if alias.asname.is_none()
+                        && (alias.name.as_str() == "pytest"
+                            || alias.name.as_str().starts_with("pytest."))
+                    {
+                        self.pytest_imported = true;
+                    } else {
+                        self.record_binding(bound);
+                    }
+                }
+            }
+            Stmt::ImportFrom(i) if self.depth == 0 => {
+                for alias in &i.names {
+                    self.record_binding(alias.asname.as_ref().unwrap_or(&alias.name).as_str());
+                }
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_except_handler(&mut self, handler: &'a ruff_python_ast::ExceptHandler) {
+        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
+        if self.depth == 0
+            && let Some(name) = &h.name
+        {
+            self.record_binding(name.as_str());
+        }
+        visitor::walk_except_handler(self, handler);
+    }
+
+    fn visit_pattern(&mut self, pattern: &'a Pattern) {
+        if self.depth == 0 {
+            let name = match pattern {
+                Pattern::MatchAs(p) => p.name.as_deref(),
+                Pattern::MatchStar(p) => p.name.as_deref(),
+                Pattern::MatchMapping(p) => p.rest.as_deref(),
+                _ => None,
+            };
+            if let Some(name) = name {
+                self.record_binding(name);
+            }
+        }
+        visitor::walk_pattern(self, pattern);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.depth == 0
+            && let Expr::Name(n) = expr
+            && n.ctx != ExprContext::Load
+        {
+            self.record_binding(n.id.as_str());
+        }
+        if let Expr::Attribute(a) = expr
+            && a.ctx != ExprContext::Load
+        {
+            if path(&a.value, "pytest") {
+                self.pytest_shadowed = true;
+            } else if path(&a.value, "pytest_collection_modifyitems")
+                || a.attr.as_str() == "pytest_collection_modifyitems"
+                || matches!(
+                    a.value.as_ref(),
+                    Expr::Attribute(inner) if inner.attr.as_str() == "pytest_collection_modifyitems"
+                )
+            {
+                self.modifyitems_rebound = true;
+            }
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+fn function_shadows_pytest(f: &StmtFunctionDef) -> bool {
+    let param_is_pytest = f
+        .parameters
+        .posonlyargs
+        .iter()
+        .chain(&f.parameters.args)
+        .chain(&f.parameters.kwonlyargs)
+        .any(|p| p.parameter.name.as_str() == "pytest")
+        || f.parameters
+            .vararg
+            .as_deref()
+            .is_some_and(|p| p.name.as_str() == "pytest")
+        || f.parameters
+            .kwarg
+            .as_deref()
+            .is_some_and(|p| p.name.as_str() == "pytest");
+    param_is_pytest || ScopeNames::inspect(&f.body).pytest_shadowed
+}
+
+/// True iff `f` is a plain (non-wrapper) `@pytest.hookimpl(tryfirst=True)`
+/// `pytest_collection_modifyitems` hook with an unshadowed `pytest` binding.
+/// Such hooks run before pytest's `-m` deselection; wrappers (`hookwrapper=True` /
+/// `wrapper=True`) can still execute code after `yield` and remain conservative.
+pub(super) fn is_plain_tryfirst_modifyitems(
+    f: &StmtFunctionDef,
+    pytest_unshadowed: bool,
+    modifyitems_rebound: bool,
+) -> bool {
+    pytest_unshadowed
+        && !modifyitems_rebound
+        && !f.is_async
+        && f.name.as_str() == "pytest_collection_modifyitems"
+        && matches!(
+            &f.decorator_list[..],
+            [d] if matches!(
+                &d.expression,
+                Expr::Call(c)
+                    if path(&c.func, "pytest.hookimpl")
+                        && c.arguments.args.is_empty()
+                        && matches!(
+                            &c.arguments.keywords[..],
+                            [k] if k.arg.as_deref() == Some("tryfirst")
+                                && matches!(&k.value, Expr::BooleanLiteral(b) if b.value)
+                        )
+            )
+        )
+}
+
+fn has_specname_decorator(f: &StmtFunctionDef) -> bool {
+    f.decorator_list.iter().any(|d| {
+        matches!(
+            &d.expression,
+            Expr::Call(c)
+                if c.arguments
+                    .keywords
+                    .iter()
+                    .any(|kw| kw.arg.as_deref() == Some("specname"))
+        )
+    })
+}
+
+fn mutates_markexpr(body: &[Stmt]) -> bool {
+    #[derive(Default)]
+    struct Mutates(bool);
+    impl<'a> Visitor<'a> for Mutates {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.0 {
+                return;
+            }
+            match expr {
+                Expr::Attribute(a)
+                    if a.attr.as_str() == "markexpr" && a.ctx != ExprContext::Load =>
+                {
+                    self.0 = true;
+                    return;
+                }
+                Expr::Subscript(s)
+                    if s.ctx != ExprContext::Load && str_is(&s.slice, "markexpr") =>
+                {
+                    self.0 = true;
+                    return;
+                }
+                Expr::Call(c)
+                    if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "setattr" | "delattr"))
+                        && c.arguments.args.iter().any(|arg| str_is(arg, "markexpr")) =>
+                {
+                    self.0 = true;
+                    return;
+                }
+                _ => {}
+            }
             visitor::walk_expr(self, expr);
         }
     }
-    let mut writes = Writes {
-        filter,
-        changed: false,
+    let mut check = Mutates::default();
+    for stmt in body {
+        check.visit_stmt(stmt);
+    }
+    check.0
+}
+
+fn static_marker_name(args: &ruff_python_ast::Arguments, pytest_unshadowed: bool) -> Option<&str> {
+    let first = if let Some(arg) = args.args.first() {
+        if matches!(arg, Expr::Starred(_)) {
+            return None;
+        }
+        arg
+    } else {
+        if args.keywords.iter().any(|kw| kw.arg.is_none()) {
+            return None;
+        }
+        &args
+            .keywords
+            .iter()
+            .find(|kw| kw.arg.as_deref() == Some("marker"))?
+            .value
+    };
+    match first {
+        Expr::StringLiteral(s) => Some(s.value.to_str()),
+        Expr::Attribute(a) if pytest_unshadowed && path(&a.value, "pytest.mark") => {
+            Some(a.attr.as_str())
+        }
+        Expr::Call(inner)
+            if pytest_unshadowed
+                && matches!(inner.func.as_ref(), Expr::Attribute(a) if path(&a.value, "pytest.mark")) =>
+        {
+            match inner.func.as_ref() {
+                Expr::Attribute(a) => Some(a.attr.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+struct Writes<'a> {
+    writes: &'a mut MarkerWrites,
+    pytest_unshadowed: bool,
+    modifyitems_rebound: bool,
+    in_function: bool,
+}
+
+impl<'a> Visitor<'a> for Writes<'_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.writes.restores_any {
+            return;
+        }
+        match stmt {
+            Stmt::ClassDef(c) if !self.in_function => {
+                for d in &c.decorator_list {
+                    self.visit_decorator(d);
+                }
+                if let Some(args) = &c.arguments {
+                    self.visit_arguments(args);
+                }
+                let prev_pytest = self.pytest_unshadowed;
+                let prev_rebound = self.modifyitems_rebound;
+                let class_scope = ScopeNames::inspect(&c.body);
+                self.pytest_unshadowed = prev_pytest && !class_scope.pytest_shadowed;
+                self.modifyitems_rebound = prev_rebound || class_scope.modifyitems_rebound;
+                for inner in &c.body {
+                    self.visit_stmt(inner);
+                }
+                self.pytest_unshadowed = prev_pytest;
+                self.modifyitems_rebound = prev_rebound;
+            }
+            Stmt::FunctionDef(f) => {
+                for d in &f.decorator_list {
+                    self.visit_decorator(d);
+                }
+                if !self.in_function
+                    && ((matches!(
+                        f.name.as_str(),
+                        "pytest_collectstart" | "pytest_itemcollected"
+                    ) && !has_specname_decorator(f))
+                        || is_plain_tryfirst_modifyitems(
+                            f,
+                            self.pytest_unshadowed,
+                            self.modifyitems_rebound,
+                        ))
+                {
+                    if mutates_markexpr(&f.body) {
+                        self.writes.restores_any = true;
+                    }
+                    return;
+                }
+                let prev_in_fn = self.in_function;
+                let prev_pytest = self.pytest_unshadowed;
+                self.in_function = true;
+                self.pytest_unshadowed = prev_pytest && !function_shadows_pytest(f);
+                self.visit_parameters(&f.parameters);
+                if let Some(ret) = &f.returns {
+                    self.visit_expr(ret);
+                }
+                for inner in &f.body {
+                    self.visit_stmt(inner);
+                }
+                self.in_function = prev_in_fn;
+                self.pytest_unshadowed = prev_pytest;
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.writes.restores_any {
+            return;
+        }
+        if let Expr::Call(c) = expr
+            && let Expr::Attribute(a) = c.func.as_ref()
+            && a.attr.as_str() == "add_marker"
+        {
+            if let Some(mark) = static_marker_name(&c.arguments, self.pytest_unshadowed) {
+                self.writes.restored_markers.insert(mark.to_owned());
+                // Still inspect receiver and arguments for nested marker/markexpr operations.
+                self.visit_expr(&a.value);
+                self.visit_arguments(&c.arguments);
+            } else {
+                self.writes.restores_any = true;
+            }
+            return;
+        }
+        if matches!(
+            expr,
+            Expr::Attribute(a)
+                if matches!(a.attr.as_str(), "add_marker" | "own_markers" | "markexpr")
+        ) || str_is(expr, "markexpr")
+        {
+            self.writes.restores_any = true;
+            return;
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+/// A filter proves absence only while subsequent hooks cannot add the
+/// excluded marks back. Marker setup before pytest's deselection is fine.
+pub(super) fn collect_marker_writes(body: &[Stmt], writes: &mut MarkerWrites) {
+    let scope = ScopeNames::inspect(body);
+    let mut visitor = Writes {
+        writes,
+        pytest_unshadowed: scope.pytest_unshadowed(),
+        modifyitems_rebound: scope.modifyitems_rebound,
+        in_function: false,
     };
     for stmt in body {
-        writes.visit_stmt(stmt);
+        visitor.visit_stmt(stmt);
     }
-    writes.changed
+}
+
+/// Collect marker writes inside a direct helper function invoked by a late hook.
+pub(super) fn collect_function_marker_writes(
+    f: &StmtFunctionDef,
+    module: &[Stmt],
+    writes: &mut MarkerWrites,
+) {
+    let mut visitor = Writes {
+        writes,
+        pytest_unshadowed: ScopeNames::inspect(module).pytest_unshadowed()
+            && !function_shadows_pytest(f),
+        modifyitems_rebound: true,
+        in_function: true,
+    };
+    for stmt in &f.body {
+        visitor.visit_stmt(stmt);
+    }
 }
 
 fn path(expr: &Expr, dotted: &str) -> bool {
@@ -248,29 +644,31 @@ fn simple_return(stmt: &Stmt) -> bool {
 
 /// A boolean reduction can guard an effect which is unreachable under the
 /// effective pytest filter. Do not assume that an arbitrary count is zero.
-fn absent_count(value: &Expr, markers: &str) -> bool {
-    let Some([Expr::Generator(g)]) = args(value, "sum") else {
-        return false;
+fn absent_count<'a>(value: &'a Expr, markers: &str) -> Option<&'a str> {
+    let [Expr::Generator(g)] = args(value, "sum")? else {
+        return None;
     };
     let [iter] = &g.generators[..] else {
-        return false;
+        return None;
     };
     let (Expr::Name(item), Expr::Compare(c)) = (&iter.target, g.elt.as_ref()) else {
-        return false;
+        return None;
     };
     let [Expr::Call(call), Expr::NoneLiteral(_)] = &c.operands[..] else {
-        return false;
+        return None;
     };
     let [Expr::StringLiteral(marker)] = &call.arguments.args[..] else {
-        return false;
+        return None;
     };
-    !iter.is_async
+    let name = marker.value.to_str();
+    (!iter.is_async
         && is_items(&iter.iter)
         && iter.ifs.is_empty()
         && c.ops.as_ref() == [CmpOp::IsNot]
         && call.arguments.keywords.is_empty()
         && matches!(call.func.as_ref(), Expr::Attribute(a) if a.attr.as_str()=="get_closest_marker" && path(&a.value, item.id.as_str()))
-        && super::super::marker_excluded_by_expr(markers, marker.value.to_str())
+        && super::super::marker_excluded_by_expr(markers, name))
+    .then_some(name)
 }
 
 // Effects accepted by the proof depend on ordinary builtins and the genuine
@@ -589,6 +987,7 @@ fn block(
     b: &Bindings,
     markers: Option<&str>,
     fields: &mut HashSet<String>,
+    guarded: &mut BTreeSet<String>,
 ) -> bool {
     for stmt in body {
         match stmt {
@@ -613,7 +1012,8 @@ fn block(
                     let kind = if ["getplugin", "get_plugin"].iter().any(|method|
                         matches!(args(&a.value, &format!("session.config.pluginmanager.{method}")), Some([x]) if str_is(x,"terminalreporter"))) {
                         Local::Reporter
-                    } else if markers.is_some_and(|m| absent_count(&a.value, m)) {
+                    } else if let Some(marker) = markers.and_then(|m| absent_count(&a.value, m)) {
+                        guarded.insert(marker.to_owned());
                         Local::Zero
                     } else if read(&a.value, &vars, b) {
                         Local::Read
@@ -638,7 +1038,9 @@ fn block(
                 {
                     return true;
                 }
-                if !read(&i.test, &vars, b) || !block(&i.body, vars.clone(), b, markers, fields) {
+                if !read(&i.test, &vars, b)
+                    || !block(&i.body, vars.clone(), b, markers, fields, guarded)
+                {
                     return false;
                 }
             }
@@ -649,7 +1051,7 @@ fn block(
                 let mut inner = vars.clone();
                 if n.id.as_str() == "session"
                     || inner.insert(n.id.to_string(), Local::Item).is_some()
-                    || !block(&f.body, inner, b, markers, fields)
+                    || !block(&f.body, inner, b, markers, fields, guarded)
                 {
                     return false;
                 }
@@ -665,6 +1067,7 @@ pub(super) fn independent(
     f: &StmtFunctionDef,
     markers: Option<&str>,
     fields: &mut HashSet<String>,
+    guarded: &mut BTreeSet<String>,
 ) -> bool {
     let mut bindings = Bindings::default();
     for stmt in body.iter().chain(&f.body) {
@@ -676,5 +1079,20 @@ pub(super) fn independent(
         }
         other => other,
     };
-    !bindings.shadow && block(code, Locals::new(), &bindings, markers, fields)
+    let mut local_fields = HashSet::new();
+    let mut local_guarded = BTreeSet::new();
+    let ok = !bindings.shadow
+        && block(
+            code,
+            Locals::new(),
+            &bindings,
+            markers,
+            &mut local_fields,
+            &mut local_guarded,
+        );
+    if ok {
+        fields.extend(local_fields);
+        guarded.extend(local_guarded);
+    }
+    ok
 }

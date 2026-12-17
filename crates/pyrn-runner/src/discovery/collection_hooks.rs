@@ -319,7 +319,8 @@ pub(crate) fn collection_requirements(
     let mut result = CollectionRequirements::default();
     let mut reporter_used = false;
     let mut requires_filter = false;
-    let mut may_restore_markers = false;
+    let mut guarded_markers = std::collections::BTreeSet::new();
+    let mut marker_writes = effects::MarkerWrites::default();
     // Inspect global providers once, including when there is no root conftest.
     let root_hook = root.join("conftest.py");
     let paths = std::iter::once((root_hook, plugins)).chain(
@@ -367,9 +368,17 @@ pub(crate) fn collection_requirements(
             {
                 result.scope = result.scope.max(PerWorker);
             }
-            if check_markers && let Some(filter) = markers {
-                may_restore_markers |= effects::may_restore_markers(body, filter)
-                    || markers::may_delegate(root, provider, search, body, filter);
+            if check_markers && markers.is_some() && !marker_writes.restores_any {
+                effects::collect_marker_writes(body, &mut marker_writes);
+                if !marker_writes.restores_any {
+                    markers::collect_delegated_writes(
+                        root,
+                        provider,
+                        search,
+                        body,
+                        &mut marker_writes,
+                    );
+                }
             }
             // Marker creation can be delegated to a helper in this provider.
             // A consumer which only reads a mark should not force one worker.
@@ -393,10 +402,22 @@ pub(crate) fn collection_requirements(
                     Stmt::FunctionDef(f) => match f.name.as_str() {
                         "pytest_collection_finish" if assigns_groups => PerWorker,
                         "pytest_collection_finish" if !item_expansion(f) => {
-                            if effects::independent(body, f, None, &mut result.report_fields) {
+                            if effects::independent(
+                                body,
+                                f,
+                                None,
+                                &mut result.report_fields,
+                                &mut std::collections::BTreeSet::new(),
+                            ) {
                                 Independent
                             } else if markers.is_some()
-                                && effects::independent(body, f, markers, &mut result.report_fields)
+                                && effects::independent(
+                                    body,
+                                    f,
+                                    markers,
+                                    &mut result.report_fields,
+                                    &mut guarded_markers,
+                                )
                             {
                                 requires_filter = true;
                                 Independent
@@ -445,8 +466,209 @@ pub(crate) fn collection_requirements(
             break;
         }
     }
-    if reporter_used && result.check_report_consumers() || requires_filter && may_restore_markers {
+    let may_restore_markers = requires_filter
+        && (guarded_markers.is_empty() || marker_writes.restores_any_of(&guarded_markers));
+    if reporter_used && result.check_report_consumers() || may_restore_markers {
         result.scope = result.scope.max(PerWorker);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    const GUARDED_FINISH: &str = r#"
+def pytest_collection_finish(session):
+    count = sum(case.get_closest_marker("real_ray") is not None for case in session.items)
+    if count == 0:
+        return
+    session.total = len(session.items)
+"#;
+
+    fn scope_for(
+        files: &[(&str, &str)],
+        conftests: &[&str],
+        plugins: &[&str],
+        markers: &str,
+    ) -> CollectionScope {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (rel, body) in files {
+            let full = root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(full, body).unwrap();
+        }
+        let conftests: BTreeSet<String> = conftests.iter().map(|s| (*s).to_owned()).collect();
+        let plugins: Vec<String> = plugins.iter().map(|s| (*s).to_owned()).collect();
+        collection_requirements(root, &conftests, &plugins, &[], Some(markers)).scope()
+    }
+
+    #[test]
+    fn plain_tryfirst_modifyitems_is_exempt_including_class_plugins() {
+        let filter = "not real_ray and not tooling";
+        for hook in [
+            r#"import pytest
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    if config.option.markexpr:
+        pass
+    for item in items:
+        item.add_marker(pytest.mark.tooling)
+        item.add_marker(pytest.mark.real_ray)
+"#,
+            r#"import pytest
+class ToolingPlugin:
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection_modifyitems(self, config, items):
+        for item in items:
+            item.add_marker(pytest.mark.tooling)
+"#,
+        ] {
+            let source = format!("{hook}\n{GUARDED_FINISH}");
+            assert_eq!(
+                scope_for(&[("conftest.py", &source)], &["conftest.py"], &[], filter),
+                CollectionScope::Independent,
+                "{hook}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrappers_shadowed_pytest_rebound_hook_and_markexpr_mutation_stay_conservative() {
+        let filter = "not real_ray and not tooling";
+        for hook in [
+            r#"import pytest
+@pytest.hookimpl(tryfirst=True, hookwrapper=True)
+def pytest_collection_modifyitems(items):
+    yield
+    for item in items:
+        item.add_marker(pytest.mark.real_ray)
+"#,
+            r#"import pytest
+@pytest.hookimpl(tryfirst=True, wrapper=True)
+def pytest_collection_modifyitems(items):
+    yield
+    for item in items:
+        item.add_marker(pytest.mark.real_ray)
+"#,
+            r#"import fake as pytest
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        item.add_marker(pytest.mark.tooling)
+"#,
+            r#"import pytest
+class ShadowPlugin:
+    pytest = object()
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection_modifyitems(self, items):
+        for item in items:
+            item.add_marker(pytest.mark.tooling)
+"#,
+            r#"import pytest
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        item.add_marker(pytest.mark.real_ray)
+pytest_collection_modifyitems.tryfirst = False
+"#,
+            r#"import pytest
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    config.option.markexpr = ""
+"#,
+        ] {
+            let source = format!("{hook}\n{GUARDED_FINISH}");
+            assert_eq!(
+                scope_for(&[("conftest.py", &source)], &["conftest.py"], &[], filter),
+                CollectionScope::PerWorker,
+                "{hook}"
+            );
+        }
+    }
+
+    #[test]
+    fn late_modifyitems_scopes_restoration_to_guarded_markers_independent_of_provider_order() {
+        let filter = "not real_ray and not tooling and not repo_policy";
+        let finish_mod = format!("import pytest\n{GUARDED_FINISH}");
+
+        // Unrelated excluded markers (direct, parametrized mark call, string, or helper) stay Independent.
+        let unrelated = r#"import pytest
+from helpers import mark_policy
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        item.add_marker(pytest.mark.tooling)
+        item.add_marker(pytest.mark.tooling(reason="static"))
+        item.add_marker("repo_policy")
+        mark_policy(item)
+"#;
+        let helper_unrelated =
+            "import pytest\ndef mark_policy(item):\n    item.add_marker(pytest.mark.repo_policy)\n";
+        for (conftest, plugin) in [
+            (finish_mod.as_str(), unrelated),
+            (unrelated, finish_mod.as_str()),
+        ] {
+            assert_eq!(
+                scope_for(
+                    &[
+                        ("conftest.py", conftest),
+                        ("late_plugin.py", plugin),
+                        ("helpers.py", helper_unrelated),
+                    ],
+                    &["conftest.py"],
+                    &["late_plugin"],
+                    filter,
+                ),
+                CollectionScope::Independent,
+            );
+        }
+
+        // Restoring the actual guarded marker (directly, dynamically, or via helper) escalates in either order.
+        let restores_guarded = r#"import pytest
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        item.add_marker(pytest.mark.real_ray)
+"#;
+        let restores_dynamic = r#"import pytest
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    mark = pytest.mark.real_ray
+    for item in items:
+        item.add_marker(mark)
+"#;
+        let restores_via_helper = r#"import pytest
+from helpers import mark_ray
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        mark_ray(item)
+"#;
+        let helper_ray =
+            "import pytest\ndef mark_ray(item):\n    item.add_marker(pytest.mark.real_ray)\n";
+        for late in [restores_guarded, restores_dynamic, restores_via_helper] {
+            for (conftest, plugin) in [(finish_mod.as_str(), late), (late, finish_mod.as_str())] {
+                assert_eq!(
+                    scope_for(
+                        &[
+                            ("conftest.py", conftest),
+                            ("late_plugin.py", plugin),
+                            ("helpers.py", helper_ray),
+                        ],
+                        &["conftest.py"],
+                        &["late_plugin"],
+                        filter,
+                    ),
+                    CollectionScope::PerWorker,
+                    "{late}"
+                );
+            }
+        }
+    }
 }

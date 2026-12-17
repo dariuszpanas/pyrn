@@ -666,3 +666,179 @@ async fn finish_replacements_cannot_hide_a_dependency_on_the_inventory() {
         );
     }
 }
+
+#[tokio::test]
+async fn tryfirst_modifyitems_adding_excluded_marker_stays_independent_and_parallel() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = &run.project_root;
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\nmarkers =\n    real_ray\n    tooling\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_tooling.py"),
+        "def test_excluded(): assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        r#"import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if item.path.stem == "test_tooling":
+            item.add_marker(pytest.mark.tooling)
+
+def pytest_collection_finish(session):
+    count = sum(case.get_closest_marker("real_ray") is not None for case in session.items)
+    if count == 0:
+        return
+    session.total = len(session.items)
+"#,
+    )
+    .unwrap();
+    run.markers = Some("not real_ray and not tooling".into());
+    let cold = pyrn_runner::execute_cold_run(&run).await.unwrap();
+    let sched = cold.schedule_diagnostics.as_ref().unwrap();
+    assert_eq!(
+        sched.collection_hook_scope,
+        pyrn_runner::protocol::CollectionScope::Independent,
+        "{cold:?}"
+    );
+    assert_eq!(
+        (cold.exit_code, cold.passed, cold.worker_stats.len()),
+        (0, 4, 2),
+        "{cold:?}"
+    );
+    check_independent(&run).await;
+}
+
+#[tokio::test]
+async fn late_modifyitems_unrelated_excluded_marker_stays_independent_while_guarded_and_wrapper_escalate()
+ {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = &run.project_root;
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\nmarkers =\n    real_ray\n    tooling\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        r#"import pytest
+pytest_plugins = ["late"]
+
+def pytest_collection_finish(session):
+    count = sum(case.get_closest_marker("real_ray") is not None for case in session.items)
+    if count == 0:
+        return
+    session.total = len(session.items)
+"#,
+    )
+    .unwrap();
+    run.markers = Some("not real_ray and not tooling".into());
+
+    // 1. Late modifyitems adding an unrelated excluded marker (`tooling`) cannot restore `real_ray`.
+    fs::write(
+        root.join("late.py"),
+        r#"import pytest
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        item.add_marker(pytest.mark.tooling)
+"#,
+    )
+    .unwrap();
+    let cold = execute_unified_run(&UnifiedRunOptions {
+        run: run.clone(),
+        cache: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        cold.report
+            .schedule_diagnostics
+            .as_ref()
+            .unwrap()
+            .collection_hook_scope,
+        pyrn_runner::protocol::CollectionScope::Independent,
+        "{cold:?}"
+    );
+    assert_eq!(
+        (
+            cold.report.exit_code,
+            cold.report.passed,
+            cold.report.worker_stats.len()
+        ),
+        (0, 4, 2),
+        "{cold:?}"
+    );
+
+    // 2. Late modifyitems adding the guarded marker (`real_ray`) OR a `tryfirst=True, hookwrapper=True`
+    //    hook restoring `real_ray` after yield must conservatively escalate to PerWorker.
+    fs::write(
+        root.join("tests/test_1.py"),
+        "def test_inventory(request): assert request.session.total == 4\n",
+    )
+    .unwrap();
+    for (idx, late_src) in [
+        r#"import pytest
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        item.add_marker(pytest.mark.real_ray)
+"#,
+        r#"import pytest
+
+@pytest.hookimpl(tryfirst=True, hookwrapper=True)
+def pytest_collection_modifyitems(items):
+    yield
+    for item in items:
+        item.add_marker(pytest.mark.real_ray)
+"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(root.join("late.py"), late_src).unwrap();
+        let mut case_run = run.clone();
+        case_run.cache_dir = Some(root.parent().unwrap().join(format!("cache-esc-{idx}")));
+        let outcome = execute_unified_run(&UnifiedRunOptions {
+            run: case_run,
+            cache: true,
+            tia: true,
+            changed_files: vec!["tests/test_1.py".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome
+                .report
+                .schedule_diagnostics
+                .as_ref()
+                .unwrap()
+                .collection_hook_scope,
+            pyrn_runner::protocol::CollectionScope::PerWorker,
+            "{late_src}: {outcome:?}"
+        );
+        assert_eq!(
+            (
+                outcome.report.exit_code,
+                outcome.report.passed,
+                outcome.report.tests_cached
+            ),
+            (0, 4, 0),
+            "{late_src}: {outcome:?}"
+        );
+    }
+}

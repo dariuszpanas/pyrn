@@ -1,5 +1,7 @@
 //! Dynamic execution after pytest has seen the full selection on each worker.
-use super::{DiscoveredFile, WorkerGroups, fixture_affinity_groups, needs_fixture_affinity};
+use super::{
+    DiscoveredFile, ResourceLane, WorkerGroups, fixture_affinity_groups, needs_fixture_affinity,
+};
 use std::collections::{HashMap, VecDeque};
 
 /// A file index (the root of an affinity group) and a shard within that file.
@@ -33,17 +35,58 @@ impl Inventory {
     ) -> Self {
         let indices: HashMap<_, _> = paths.iter().enumerate().map(|(i, p)| (p, i)).collect();
         let mut roots: Vec<_> = (0..paths.len()).collect();
-        for group in fixture_affinity_groups(files, groups) {
-            let root = group.iter().map(|f| indices[&f.rel_path]).min().unwrap();
-            for file in group {
-                roots[indices[&file.rel_path]] = root;
+        fn find(roots: &mut [usize], mut i: usize) -> usize {
+            while roots[i] != i {
+                roots[i] = roots[roots[i]];
+                i = roots[i];
             }
+            i
+        }
+        let union = |roots: &mut [usize], a: usize, b: usize| {
+            let ra = find(roots, a);
+            let rb = find(roots, b);
+            if ra != rb {
+                roots[ra.max(rb)] = ra.min(rb);
+            }
+        };
+        for group in fixture_affinity_groups(files, groups) {
+            if let Some((first, rest)) = group.split_first() {
+                let first_idx = indices[&first.rel_path];
+                for file in rest {
+                    union(&mut roots, first_idx, indices[&file.rel_path]);
+                }
+            }
+        }
+        // Pin all SerialExternal files into a single unsharded component so
+        // exclusive external resources never run concurrently across replicas
+        // while independent files still execute in parallel.
+        let mut serial_leader = None;
+        for f in files {
+            if f.lane == ResourceLane::SerialExternal {
+                let i = indices[&f.rel_path];
+                if let Some(leader) = serial_leader {
+                    union(&mut roots, leader, i);
+                } else {
+                    serial_leader = Some(i);
+                }
+            }
+        }
+        for i in 0..roots.len() {
+            roots[i] = find(&mut roots, i);
         }
         let mut costs = vec![0.; paths.len()];
         let mut splits = vec![1; paths.len()];
         for f in files {
             let i = indices[&f.rel_path];
-            (costs[i], splits[i]) = estimate(f, needs_fixture_affinity(f, groups));
+            let pinned =
+                needs_fixture_affinity(f, groups) || f.lane == ResourceLane::SerialExternal;
+            (costs[i], splits[i]) = estimate(f, pinned);
+        }
+        for (i, &root) in roots.iter().enumerate() {
+            if i != root {
+                splits[root] = 1;
+                splits[i] = 1;
+            }
         }
         let capacity: usize = roots
             .iter()
@@ -305,5 +348,50 @@ mod tests {
             assert!(plan.accept("a".into(), vec![0; 5], vec![1, 0, 0, 0, 0]));
             assert_eq!(plan.pull(), (expected, true));
         }
+    }
+
+    #[test]
+    fn serial_external_files_pin_into_one_unsharded_component_while_others_stay_parallel() {
+        let make = |name: &str, lane: ResourceLane| DiscoveredFile {
+            rel_path: name.to_owned(),
+            abs_path: std::path::PathBuf::from(name),
+            lane,
+            estimated_tests: 10,
+            line_count: 50,
+            has_module_fixture: false,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        };
+        let files = vec![
+            make("tests/test_a.py", ResourceLane::Hermetic),
+            make("tests/test_pg_1.py", ResourceLane::SerialExternal),
+            make("tests/test_b.py", ResourceLane::Hermetic),
+            make("tests/test_pg_2.py", ResourceLane::SerialExternal),
+        ];
+        let paths: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
+        let groups = WorkerGroups::new();
+        let mut plan = Inventory::plan(&files, &groups, &paths, 4, |_, pinned| {
+            (10.0, if pinned { 1 } else { 2 })
+        });
+        assert_eq!(plan.roots, vec![0, 1, 2, 1]);
+        assert_eq!(plan.splits, vec![2, 1, 2, 1]);
+        assert_eq!(plan.replicas(), 4);
+        // Attempting to split the two SerialExternal files across groups must fail closed.
+        assert!(!plan.accept("d".into(), vec![0, 1, 2, 3], vec![2, 1, 2, 1]));
+        // Keeping SerialExternal files together in root 1 is accepted.
+        assert!(plan.accept("d".into(), vec![0, 1, 2, 1], vec![2, 1, 2, 0]));
+
+        // All-SerialExternal suites collapse to 1 replica so no extra workers are spawned.
+        let serial_only = vec![
+            make("tests/test_pg_1.py", ResourceLane::SerialExternal),
+            make("tests/test_pg_2.py", ResourceLane::SerialExternal),
+        ];
+        let serial_paths: Vec<String> = serial_only.iter().map(|f| f.rel_path.clone()).collect();
+        let serial_plan = Inventory::plan(&serial_only, &groups, &serial_paths, 4, |_, pinned| {
+            (10.0, if pinned { 1 } else { 2 })
+        });
+        assert_eq!(serial_plan.roots, vec![0, 0]);
+        assert_eq!(serial_plan.splits, vec![1, 1]);
+        assert_eq!(serial_plan.replicas(), 1);
     }
 }
