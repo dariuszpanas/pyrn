@@ -1899,3 +1899,106 @@ async fn auto_native_pytest_enforces_runtime_floor_before_collection_and_spawns_
         assert!(!repo.join("conftest_loaded").exists());
     }
 }
+
+#[tokio::test]
+async fn auto_native_pytest_preserves_existing_coverage_on_unsupported_runtime() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("pkg/__init__.py"),
+        "def inc(n: int) -> int:\n    return n + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_cov_guard.py"),
+        "from pkg import inc\n\ndef test_inc():\n    assert inc(1) == 2\n",
+    )
+    .unwrap();
+
+    let existing_cov = tmp.path().join("existing.coverage");
+    let sentinel = b"existing-coverage-sentinel";
+    fs::write(&existing_cov, sentinel).unwrap();
+
+    // 1. Unsupported pytest version must preserve pre-existing coverage data.
+    let old_pytest_dir = tmp.path().join("old_pytest_cov");
+    fs::create_dir_all(&old_pytest_dir).unwrap();
+    fs::write(
+        old_pytest_dir.join("sitecustomize.py"),
+        "import pytest\npytest.__version__ = '8.3.5'\n",
+    )
+    .unwrap();
+
+    let mut old_cfg = base_run_config(&repo, &cache, &python);
+    old_cfg.cov_sysmon = true;
+    old_cfg.cov_out = Some(existing_cov.clone());
+    old_cfg.cov_source = vec!["pkg".to_owned()];
+    old_cfg.env_overrides.insert(
+        "PYTHONPATH".to_owned(),
+        old_pytest_dir.to_string_lossy().into_owned(),
+    );
+    let err = execute_unified_run(&UnifiedRunOptions {
+        run: old_cfg,
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .expect_err("pytest 8.3.5 must fail under BackendMode::Auto");
+    assert!(err.is::<pyrn_runner::diagnostics::UnsupportedRuntime>());
+    assert_eq!(
+        fs::read(&existing_cov).unwrap(),
+        sentinel,
+        "rejected auto run must preserve pre-existing coverage file"
+    );
+
+    // 2. Unexecutable Python binary must neither erase existing coverage nor create new parent dirs.
+    let uncreated_parent = tmp.path().join("never_created_cov_dir");
+    let mut bad_py_cfg = base_run_config(
+        &repo,
+        &cache,
+        &tmp.path().join("no_such_python_cov_589").to_string_lossy(),
+    );
+    bad_py_cfg.cov_sysmon = true;
+    bad_py_cfg.cov_out = Some(uncreated_parent.join(".coverage"));
+    let bad_err = execute_unified_run(&UnifiedRunOptions {
+        run: bad_py_cfg,
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .expect_err("missing Python must fail under BackendMode::Auto");
+    assert!(bad_err.is::<pyrn_runner::diagnostics::UnsupportedRuntime>());
+    assert!(
+        !uncreated_parent.exists(),
+        "rejected startup must not create coverage parent directory"
+    );
+    assert_eq!(fs::read(&existing_cov).unwrap(), sentinel);
+
+    // 3. Supported run replaces the sentinel file with fresh coverage data.
+    if python_has_coverage(&python) {
+        let mut ok_cfg = base_run_config(&repo, &cache, &python);
+        ok_cfg.cov_sysmon = true;
+        ok_cfg.cov_out = Some(existing_cov.clone());
+        ok_cfg.cov_source = vec!["pkg".to_owned()];
+        let ok_out = execute_unified_run(&UnifiedRunOptions {
+            run: ok_cfg,
+            backend: Some(BackendMode::Auto),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok_out.backend, BackendMode::Pytest);
+        assert_eq!((ok_out.report.exit_code, ok_out.report.passed), (0, 1));
+        let fresh = fs::read(&existing_cov).unwrap();
+        assert_ne!(fresh, sentinel, "supported run must replace stale coverage");
+        assert!(
+            fresh.starts_with(b"SQLite format 3\0"),
+            "expected valid coverage SQLite database"
+        );
+    }
+}

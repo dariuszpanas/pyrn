@@ -745,4 +745,54 @@ fn cli_auto_tiny_run_spawns_single_python_process_and_enforces_runtime_floor() {
     assert!(!repo.join("collected_2").exists());
     assert!(!repo.join("collected_3").exists());
     assert!(!repo.join("conftest_loaded").exists());
+
+    // 7. Tiny `--backend=auto --cov-sysmon` rejected on unsupported runtime preserves existing
+    //    `--cov-out` data intact, while a supported run replaces it.
+    let _ = fs::remove_file(repo.join("test_two.py"));
+    let _ = fs::remove_file(repo.join("test_three.py"));
+    let cov_file = tmp.path().join("cli_existing.coverage");
+    let cov_sentinel = b"cli-existing-coverage-sentinel";
+    fs::write(&cov_file, cov_sentinel).unwrap();
+    let bad_cov_auto = pyrn_cmd(&repo, &cache, &wrapper)
+        .env("PYTHONPATH", &old_pytest_dir)
+        .args([
+            "run",
+            "--cov-sysmon",
+            "--cov-out",
+            cov_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_cov_auto.status.code(), Some(2), "{bad_cov_auto:?}");
+    let bad_cov_doc: Value = serde_json::from_slice(&bad_cov_auto.stdout).unwrap();
+    assert_eq!(bad_cov_doc["ok"], false, "{bad_cov_doc}");
+    assert_eq!(bad_cov_doc["exit_code"], 2, "{bad_cov_doc}");
+    assert_eq!(
+        fs::read(&cov_file).unwrap(),
+        cov_sentinel,
+        "rejected auto --cov-sysmon run must preserve existing coverage file"
+    );
+    if Command::new(&python)
+        .args(["-c", "import coverage"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let ok_cov_auto = pyrn_cmd(&repo, &cache, &python)
+            .args([
+                "run",
+                "--cov-sysmon",
+                "--cov-out",
+                cov_file.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(ok_cov_auto.status.success(), "{ok_cov_auto:?}");
+        assert_ne!(
+            fs::read(&cov_file).unwrap(),
+            cov_sentinel,
+            "supported auto --cov-sysmon run must replace stale coverage file"
+        );
+    }
 }

@@ -362,7 +362,11 @@ def _start_coverage(cfg: dict[str, Any], runner_file: str) -> Any:
         return None
     import coverage
 
-    Path(cov_data_file).parent.mkdir(parents=True, exist_ok=True)
+    cov_path = Path(cov_data_file)
+    cov_path.parent.mkdir(parents=True, exist_ok=True)
+    if cfg.get("cov_clear_existing"):
+        with contextlib.suppress(OSError):
+            cov_path.unlink()
     cov_source = [s.strip() for s in cfg.get("cov_source") or () if isinstance(s, str) and s.strip()]
     cov_include = [s.strip() for s in cfg.get("cov_include") or () if isinstance(s, str) and s.strip()]
     cov_omit = [s.strip() for s in cfg.get("cov_omit") or () if isinstance(s, str) and s.strip()]
@@ -2850,12 +2854,9 @@ async fn execute_native_pytest_run_inner(
             let shard_file = shard_dir.join(".coverage.pytest");
             (Some(shard_file), Some(shard_dir), Some(resolved_target))
         } else {
-            if let Some(parent) = resolved_target.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)?;
-            }
-            let _ = fs::remove_file(&resolved_target);
+            // Defer parent-dir creation and stale-file removal to `NATIVE_PYTEST_RUNNER_PY`
+            // (after runtime-floor validation and `import coverage`) so a rejected startup
+            // never erases pre-existing coverage data.
             (Some(resolved_target.clone()), None, Some(resolved_target))
         }
     } else {
@@ -3123,6 +3124,7 @@ async fn execute_native_pytest_run_inner(
         "stream_port": stream_port,
         "stream_token": stream_token,
         "cov_data_file": cov_data_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "cov_clear_existing": effective_cov && !cfg.cov_append,
         "cov_source": cfg.cov_source,
         "cov_include": cfg.cov_include,
         "cov_omit": cfg.cov_omit,
