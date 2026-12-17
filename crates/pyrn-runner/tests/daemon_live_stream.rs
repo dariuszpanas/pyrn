@@ -9,8 +9,8 @@ use pyrn_runner::facade::{
     execute_with_events,
 };
 use pyrn_runner::protocol::{
-    CoverageFilterOptions, DaemonRequest, DaemonResponse, DaemonRunOverrides, DaemonStreamEvent,
-    IgnoreFilterOptions, LastFailedNoFailures,
+    CoverageFilterOptions, DaemonOutputStream, DaemonRequest, DaemonResponse, DaemonRunOverrides,
+    DaemonStreamEvent, IgnoreFilterOptions, LastFailedNoFailures,
 };
 use pyrn_runner::{CacheLayout, RunConfig, SlotRole};
 use std::fs;
@@ -38,17 +38,30 @@ fn test_python() -> Option<String> {
     None
 }
 
-async fn wait_for_daemon_ready(root: &Path, python: &str, cache_dir: &Path) {
-    for _ in 0..200 {
-        if matches!(
-            daemon_status(root, python, SlotRole::Agent, Some(cache_dir)).await,
-            Ok(DaemonResponse::Status { .. })
-        ) {
-            return;
+async fn wait_for_daemon_ready(
+    root: &Path,
+    python: &str,
+    cache_dir: &Path,
+    state_path: &Path,
+    daemon: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_err = String::new();
+    while Instant::now() < deadline {
+        if daemon.is_finished() {
+            let outcome = daemon.await;
+            panic!("warm daemon exited before becoming ready: {outcome:?}");
         }
-        tokio::time::sleep(Duration::from_millis(75)).await;
+        if state_path.is_file() {
+            match daemon_status(root, python, SlotRole::Agent, Some(cache_dir)).await {
+                Ok(DaemonResponse::Status { .. }) => return,
+                Ok(other) => last_err = format!("unexpected status: {other:?}"),
+                Err(err) => last_err = format!("{err:#}"),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("warm daemon did not become ready within timeout");
+    panic!("warm daemon did not become ready within 60s (last status error: {last_err})");
 }
 
 fn build_run_request(auth_token: String, stream_events: bool) -> DaemonRequest {
@@ -147,6 +160,7 @@ def test_gate():
     )
     .unwrap();
 
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Agent, &root, &python, "").unwrap();
     let server = DaemonServeConfig {
         project_root: root.clone(),
         python_exe: python.clone(),
@@ -158,10 +172,15 @@ def test_gate():
         extra_pytest_args: Vec::new(),
         sqlite_template: false,
     };
-    let daemon_handle = tokio::spawn(serve_daemon(server));
-    wait_for_daemon_ready(&root, &python, &cache).await;
-
-    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Agent, &root, &python, "").unwrap();
+    let mut daemon_handle = tokio::spawn(serve_daemon(server));
+    wait_for_daemon_ready(
+        &root,
+        &python,
+        &cache,
+        &layout.daemon_state_path,
+        &mut daemon_handle,
+    )
+    .await;
     let state: DaemonStateFile =
         serde_json::from_str(&fs::read_to_string(&layout.daemon_state_path).unwrap()).unwrap();
 
@@ -355,6 +374,152 @@ def test_gate():
             })
         ));
     }
+
+    daemon_stop(&root, &python, SlotRole::Agent, Some(&cache))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), daemon_handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn daemon_global_rerun_worker_replacement_preserves_passthrough_stdout_sink() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        root.join("tests/test_rerun_stdout.py"),
+        r#"import os
+from pathlib import Path
+
+def test_crash_then_recover_stdout():
+    counter_path = Path(__file__).resolve().parents[2] / "attempt_count.txt"
+    attempt = int(counter_path.read_text(encoding="utf-8")) if counter_path.exists() else 0
+    counter_path.write_text(str(attempt + 1), encoding="utf-8")
+    if attempt == 0:
+        assert False, "initial failure triggers global rerun"
+    if attempt == 1:
+        os._exit(1)
+    print(f"REPLACED_WORKER_PASSTHROUGH_ATTEMPT_{attempt}", flush=True)
+    assert True
+"#,
+    )
+    .unwrap();
+
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Agent, &root, &python, "").unwrap();
+    let mut daemon_handle = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: root.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        config_file: None,
+        markers: None,
+        extra_pytest_args: Vec::new(),
+        sqlite_template: false,
+    }));
+    wait_for_daemon_ready(
+        &root,
+        &python,
+        &cache,
+        &layout.daemon_state_path,
+        &mut daemon_handle,
+    )
+    .await;
+    let state: DaemonStateFile =
+        serde_json::from_str(&fs::read_to_string(&layout.daemon_state_path).unwrap()).unwrap();
+
+    let run_streaming_passthrough = |reruns: u32| {
+        let host = state.host.clone();
+        let port = state.port;
+        let auth_token = state.auth_token.clone();
+        async move {
+            let mut sock = TcpStream::connect((host.as_str(), port)).await.unwrap();
+            let req = DaemonRequest::Run {
+                auth_token,
+                paths: vec!["tests/test_rerun_stdout.py".to_owned()],
+                markers: None,
+                keyword: None,
+                test_timeout_secs: 30,
+                reruns,
+                fast_path: true,
+                shard_heavy: true,
+                trace: false,
+                trace_granularity: "file".to_owned(),
+                trace_symbols: true,
+                cov_sysmon: false,
+                cov_out: None,
+                cov_filters: Box::new(CoverageFilterOptions::default()),
+                explicit_nodeids_by_file: None,
+                exclude_nodeids_by_file: None,
+                maxfail: None,
+                last_failed: false,
+                last_failed_no_failures: LastFailedNoFailures::All,
+                failed_first: false,
+                ignore_filters: Box::new(IgnoreFilterOptions::default()),
+                collect_only: false,
+                run_overrides: Box::new(DaemonRunOverrides {
+                    extra_pytest_args: vec!["-s".to_owned()],
+                    passthrough_stdout: true,
+                    stream_events: true,
+                    ..DaemonRunOverrides::default()
+                }),
+            };
+            let mut wire = serde_json::to_string(&req).unwrap();
+            wire.push('\n');
+            sock.write_all(wire.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let mut reader = BufReader::new(sock);
+            let mut streamed_stdout = String::new();
+            let mut saw_resolved_flaky = false;
+            let report = loop {
+                match read_next_response(&mut reader).await {
+                    DaemonResponse::Event { event } => match event {
+                        DaemonStreamEvent::OutputChunk {
+                            stream: DaemonOutputStream::Stdout,
+                            text,
+                        } => streamed_stdout.push_str(&text),
+                        DaemonStreamEvent::TestFinished {
+                            outcome: TestOutcome::Flaky,
+                            resolved_retry: true,
+                            ..
+                        } => saw_resolved_flaky = true,
+                        _ => {}
+                    },
+                    DaemonResponse::RunResult { report } => break *report,
+                    other => panic!("unexpected daemon response: {other:?}"),
+                }
+            };
+            (report, streamed_stdout, saw_resolved_flaky)
+        }
+    };
+
+    // Run 1: attempt 0 fails, attempt 1 crashes the global-rerun worker (forcing replacement),
+    // attempt 2 runs on the replaced worker and must still stream `-s` stdout chunks.
+    let (r1, out1, saw_flaky) = run_streaming_passthrough(2).await;
+    assert_eq!((r1.exit_code, r1.flaky), (0, 1), "{r1:?}");
+    assert!(saw_flaky, "expected resolved_retry Flaky event");
+    assert!(
+        out1.contains("REPLACED_WORKER_PASSTHROUGH_ATTEMPT_2"),
+        "replaced global-rerun worker dropped stdout sink: {out1:?}"
+    );
+
+    // Run 2: warm reuse of that surviving replacement worker must continue forwarding `-s` stdout.
+    let (r2, out2, _) = run_streaming_passthrough(0).await;
+    assert_eq!((r2.exit_code, r2.passed), (0, 1), "{r2:?}");
+    assert!(
+        out2.contains("REPLACED_WORKER_PASSTHROUGH_ATTEMPT_3"),
+        "surviving replacement worker dropped stdout sink on follow-up run: {out2:?}"
+    );
 
     daemon_stop(&root, &python, SlotRole::Agent, Some(&cache))
         .await

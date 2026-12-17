@@ -1,7 +1,8 @@
 //! End-to-end CLI tests for `--daemon` live progress, `-v --progress log`, `--ndjson`, and `-s`.
 
 use pyrn_runner::{
-    DaemonResponse, DaemonServeConfig, SlotRole, daemon_status, daemon_stop, serve_daemon,
+    CacheLayout, DaemonResponse, DaemonServeConfig, SlotRole, daemon_status, daemon_stop,
+    serve_daemon,
 };
 use serde_json::Value;
 use std::fs;
@@ -29,20 +30,33 @@ fn test_python() -> Option<String> {
     None
 }
 
-async fn wait_for_daemon_ready(root: &Path, python: &str, cache_dir: &Path) {
-    for _ in 0..200 {
-        if matches!(
-            daemon_status(root, python, SlotRole::Agent, Some(cache_dir)).await,
-            Ok(DaemonResponse::Status { .. })
-        ) {
-            return;
+async fn wait_for_daemon_ready(
+    root: &Path,
+    python: &str,
+    cache_dir: &Path,
+    state_path: &Path,
+    daemon: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_err = String::new();
+    while Instant::now() < deadline {
+        if daemon.is_finished() {
+            let outcome = daemon.await;
+            panic!("warm daemon exited before becoming ready: {outcome:?}");
         }
-        tokio::time::sleep(Duration::from_millis(75)).await;
+        if state_path.is_file() {
+            match daemon_status(root, python, SlotRole::Agent, Some(cache_dir)).await {
+                Ok(DaemonResponse::Status { .. }) => return,
+                Ok(other) => last_err = format!("unexpected status: {other:?}"),
+                Err(err) => last_err = format!("{err:#}"),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("warm daemon did not become ready within timeout");
+    panic!("warm daemon did not become ready within 60s (last status error: {last_err})");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_daemon_streams_verbose_log_ndjson_and_passthrough_stdout_live() {
     let Some(python) = test_python() else {
         return;
@@ -80,7 +94,8 @@ def test_gate():
     )
     .unwrap();
 
-    let daemon = tokio::spawn(serve_daemon(DaemonServeConfig {
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Agent, &repo, &python, "").unwrap();
+    let mut daemon = tokio::spawn(serve_daemon(DaemonServeConfig {
         project_root: repo.clone(),
         python_exe: python.clone(),
         config_file: None,
@@ -91,7 +106,14 @@ def test_gate():
         sqlite_template: false,
         extra_pytest_args: Vec::new(),
     }));
-    wait_for_daemon_ready(&repo, &python, &cache).await;
+    wait_for_daemon_ready(
+        &repo,
+        &python,
+        &cache,
+        &layout.daemon_state_path,
+        &mut daemon,
+    )
+    .await;
 
     let bin = env!("CARGO_BIN_EXE_pyrn");
 

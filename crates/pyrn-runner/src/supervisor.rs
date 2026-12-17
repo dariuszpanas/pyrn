@@ -3559,6 +3559,7 @@ impl PoolExecState {
                                     } else {
                                         format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid_tag}#{idx}>")
                                     };
+                                    self.progress.emit_teardown_error(&nodeid, &raw_wid);
                                     if cfg.ndjson {
                                         self.ndjson_emitted.lock().await.insert(nodeid.clone());
                                         emit_stream(&StreamEvent::TestFinished {
@@ -3594,13 +3595,14 @@ impl PoolExecState {
                                     },
                                     Err(_) => (spawn_spec.clone(), Arc::clone(listener)),
                                 };
-                                let Ok(fresh_w) = spawn_worker_with_generation(
+                                let Ok(fresh_w) = spawn_worker_with_generation_and_sink(
                                     &rspec,
                                     &rlst,
                                     slot,
                                     lane,
                                     prev_restarts,
                                     next_gen,
+                                    self.stdout_sink.clone(),
                                 )
                                 .await
                                 else {
@@ -3727,6 +3729,12 @@ impl PoolExecState {
                                 if cfg.trace {
                                     self.shared_audit_callback.store(true, Ordering::Release);
                                 }
+                                self.progress.emit_worker_fault(
+                                    &w.worker_id,
+                                    rerun.fault_kind.unwrap_or("crashed"),
+                                    rerun.blamed_nodeid.clone(),
+                                    0,
+                                );
                                 if cfg.ndjson {
                                     emit_stream(&StreamEvent::WorkerFault {
                                         worker_id: w.worker_id.clone(),
@@ -3757,13 +3765,14 @@ impl PoolExecState {
                                 let wid = w.worker_id.clone();
                                 w.hard_kill().await;
                                 if prev_restarts < MAX_RESTARTS_PER_SLOT
-                                    && let Ok(new_w) = spawn_worker_with_generation(
+                                    && let Ok(new_w) = spawn_worker_with_generation_and_sink(
                                         spawn_spec,
                                         listener,
                                         slot,
                                         lane,
                                         prev_restarts + 1,
                                         next_gen,
+                                        self.stdout_sink.clone(),
                                     )
                                     .await
                                 {
@@ -3788,17 +3797,22 @@ impl PoolExecState {
                 // Only the global pass's deferred cases need publishing. Inline retries
                 // and TTY progress have already counted their outcomes. If a worker
                 // never returned a verdict, leave that record for the final report.
-                if cfg.log_progress.is_some() && self.progress.is_enabled() {
+                if (cfg.log_progress.is_some() && self.progress.is_enabled())
+                    || self.progress.is_daemon_streaming()
+                {
                     for &index in rerun_map.values().flatten() {
                         let record = &all_results[index];
                         if record.attempts > cfg.reruns
                             || matches!(record.outcome, TestOutcome::Flaky | TestOutcome::TimedOut)
                         {
-                            self.progress.on_worker_result(
+                            self.progress.on_worker_result_event(
                                 record.outcome,
                                 &record.nodeid,
                                 record.total_ms,
+                                &record.worker_id,
+                                record.fast_path,
                                 false,
+                                true,
                             );
                         }
                     }

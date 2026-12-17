@@ -625,6 +625,10 @@ impl LiveProgress {
         self.enabled || self.daemon_stream.is_some()
     }
 
+    pub(crate) fn is_daemon_streaming(&self) -> bool {
+        self.daemon_stream.is_some()
+    }
+
     /// Mark a worker active until the returned guard is dropped.
     pub fn worker_busy_guard(self: &Arc<Self>) -> WorkerBusyGuard {
         if self.enabled {
