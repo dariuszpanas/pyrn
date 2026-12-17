@@ -31,12 +31,13 @@ use pyrn_core::{
 };
 use pyrn_runner::{
     BackendMode, CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures,
-    NativePytestPassthroughConfig, RunConfig, RunReport, TimingHistory, UnifiedRunOptions,
-    UnifiedRunOutcome, analyze_plan_bottlenecks, build_compact_receipt, clean_canonical_path,
-    collect_doctor_report, daemon_status, daemon_stop, detect_live_progress_enabled,
-    emit_metrics_kv, execute_native_pytest_passthrough, execute_unified_run_with_empty_exit_code,
-    format_metrics_kv, normalize_ignore_entries, open_cas_cache_recovering, remove_cas_db_files,
-    resolve_python_exe_for_project, serve_daemon, write_junit_xml,
+    LastFailedStore, NativePytestPassthroughConfig, RunConfig, RunReport, TimingHistory,
+    UnifiedRunOptions, UnifiedRunOutcome, analyze_plan_bottlenecks, build_compact_receipt,
+    clean_canonical_path, collect_doctor_report, daemon_status, daemon_stop,
+    detect_live_progress_enabled, emit_metrics_kv, execute_native_pytest_passthrough,
+    execute_unified_run_with_empty_exit_code, format_metrics_kv, normalize_ignore_entries,
+    open_cas_cache_recovering, remove_cas_db_files, resolve_python_exe_for_project, serve_daemon,
+    write_junit_xml,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -1330,16 +1331,64 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         } else if let Some(maxfail) = args.maxfail.filter(|&n| n > 0) {
             passthrough_args.push(format!("--maxfail={maxfail}"));
         }
+        let mut last_failed_nodeids: Option<Vec<String>> = None;
         if wants_debug {
-            if args.last_failed {
-                passthrough_args.push("--lf".to_owned());
-                passthrough_args.push(match args.lfnf {
-                    LfnfArg::All => "--lfnf=all".to_owned(),
-                    LfnfArg::None => "--lfnf=none".to_owned(),
-                });
-            }
-            if args.failed_first {
-                passthrough_args.push("--ff".to_owned());
+            if args.last_failed || args.failed_first {
+                let cacheprovider_disabled =
+                    args.plugins.iter().any(|p| p.trim() == "no:cacheprovider")
+                        || args
+                            .extra_pytest_args
+                            .iter()
+                            .take_while(|a| a.as_str() != "--")
+                            .any(|a| a == "no:cacheprovider" || a == "-pno:cacheprovider");
+                if cacheprovider_disabled {
+                    bail!(
+                        "interactive debugging with --lf / --ff cannot be combined with -p no:cacheprovider"
+                    );
+                }
+                let role = SlotRole::parse(&args.role)?;
+                let layout = CacheLayout::prepare(
+                    args.cache_dir.as_deref(),
+                    role,
+                    &project_root,
+                    &python,
+                    "",
+                )?;
+                let lf_store =
+                    LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+                if args.last_failed {
+                    if lf_store.is_empty() {
+                        if matches!(args.lfnf, LfnfArg::None) {
+                            return Ok(0);
+                        }
+                    } else {
+                        let mut nids: Vec<String> = lf_store
+                            .failed_by_file
+                            .values()
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        nids.sort();
+                        nids.dedup();
+                        last_failed_nodeids = Some(nids);
+                        passthrough_args.push("--lf".to_owned());
+                        passthrough_args.push(match args.lfnf {
+                            LfnfArg::All => "--lfnf=all".to_owned(),
+                            LfnfArg::None => "--lfnf=none".to_owned(),
+                        });
+                    }
+                } else if args.failed_first && !lf_store.is_empty() {
+                    let mut nids: Vec<String> = lf_store
+                        .failed_by_file
+                        .values()
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    nids.sort();
+                    nids.dedup();
+                    last_failed_nodeids = Some(nids);
+                    passthrough_args.push("--ff".to_owned());
+                }
             }
             if let Some(junit_path) = args.junitxml
                 && !args
@@ -1447,6 +1496,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             env_overrides: BTreeMap::new(),
             interactive_tty: wants_debug,
             pin_rootdir: invocation_dir.is_none(),
+            last_failed_nodeids,
         })
         .await;
     }

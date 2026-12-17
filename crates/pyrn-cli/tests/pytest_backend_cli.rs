@@ -327,6 +327,35 @@ fn cli_interactive_and_inspection_flags_preserve_pytest_parity() {
     assert!(pdb_with_ini.status.success(), "{pdb_with_ini:?}");
     let ini_junit = fs::read_to_string(repo.join("from-ini.xml")).expect("addopts junit written");
     assert!(ini_junit.contains("test_ok"), "{ini_junit}");
+
+    // 8. Interactive `--pdb --lf --lfnf=none` shares PyRN's `LastFailedStore` after a failing
+    // `--backend=pyrn` run.
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    let pyrn_fail = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--backend=pyrn"])
+        .output()
+        .unwrap();
+    assert_eq!(pyrn_fail.status.code(), Some(1), "{pyrn_fail:?}");
+    let mut pdb_lf_child = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--pdb", "--lf", "--lfnf=none"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pdb_lf_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"c\n")
+        .unwrap();
+    let pdb_lf_out = pdb_lf_child.wait_with_output().unwrap();
+    assert_eq!(pdb_lf_out.status.code(), Some(1), "{pdb_lf_out:?}");
+    let pdb_lf_stdout = String::from_utf8_lossy(&pdb_lf_out.stdout);
+    assert!(
+        pdb_lf_stdout.contains("1 failed") && !pdb_lf_stdout.contains("1 passed"),
+        "expected --pdb --lf to run only test_fail from PyRN LastFailedStore: {pdb_lf_stdout}"
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Integration tests for `pyrn_runner::pytest_backend` (`--backend=auto|pyrn|pytest`).
 
-use pyrn_runner::protocol::{ExecVerdict, TestOutcome};
+use pyrn_runner::protocol::{ExecVerdict, LastFailedNoFailures, TestOutcome};
 use pyrn_runner::{
     BackendMode, NativePytestPassthroughConfig, RunConfig, UnifiedRunOptions,
     execute_native_pytest_passthrough, execute_unified_run,
@@ -429,6 +429,7 @@ async fn native_pytest_passthrough_executes_inspection_flags_cleanly() {
         )]),
         interactive_tty: false,
         pin_rootdir: true,
+        last_failed_nodeids: None,
     })
     .await
     .unwrap();
@@ -754,4 +755,169 @@ def test_covered():
         !missing.contains(&6),
         "expected covered line 6 (`return 3`) to be executed, got {missing:?}"
     );
+}
+
+#[tokio::test]
+async fn native_pytest_isolates_config_less_project_from_parent_pytest_ini() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    // Parent directory has a restrictive `pytest.ini` that must NOT leak into the config-less child repo.
+    fs::write(
+        tmp.path().join("pytest.ini"),
+        "[pytest]\npython_functions = check_*\n",
+    )
+    .unwrap();
+    let repo = tmp.path().join("child_repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("test_isolated.py"),
+        "def test_must_run_and_fail():\n    assert False\n\ndef check_parent_only():\n    assert True\n",
+    )
+    .unwrap();
+
+    for mode in [BackendMode::Auto, BackendMode::Pytest] {
+        let out = execute_unified_run(&UnifiedRunOptions {
+            run: base_run_config(&repo, &cache, &python),
+            backend: Some(mode),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.backend, BackendMode::Pytest);
+        assert_eq!(out.report.exit_code, 1, "mode={mode:?}: {:?}", out.report);
+        assert_eq!(out.report.failed, 1, "mode={mode:?}: {:?}", out.report);
+        assert_eq!(
+            out.report.collected_nodeids,
+            vec!["test_isolated.py::test_must_run_and_fail"],
+            "parent pytest.ini must not leak into config-less project ({mode:?})"
+        );
+    }
+
+    // Passthrough (`--pdb` / `--markers`) also pins config and isolates from parent `pytest.ini`.
+    let pass_code = execute_native_pytest_passthrough(&NativePytestPassthroughConfig {
+        project_root: repo.clone(),
+        cwd: repo,
+        python_exe: python,
+        config_file: None,
+        args: vec!["-q".to_owned(), "test_isolated.py".to_owned()],
+        env_overrides: BTreeMap::new(),
+        interactive_tty: false,
+        pin_rootdir: true,
+        last_failed_nodeids: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pass_code, 1,
+        "passthrough must execute test_must_run_and_fail and ignore parent pytest.ini"
+    );
+}
+
+#[tokio::test]
+async fn native_pytest_lf_and_ff_share_last_failed_store_with_pyrn_workers() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    let flag_file = repo.join("fail_second.flag");
+    fs::write(&flag_file, "1").unwrap();
+    fs::write(
+        repo.join("test_shared_lf.py"),
+        r#"from pathlib import Path
+
+def test_alpha_passes():
+    assert True
+
+def test_beta_flips():
+    assert not Path("fail_second.flag").exists()
+"#,
+    )
+    .unwrap();
+
+    // 1. Run on PyRN workers first so failure is recorded ONLY in PyRN's shared `LastFailedStore`
+    // (never in pytest's `.pytest_cache`).
+    let pyrn_fail = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pyrn),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(pyrn_fail.backend, BackendMode::Pyrn);
+    assert_eq!(pyrn_fail.report.failed, 1, "{:?}", pyrn_fail.report);
+    assert!(
+        !repo.join(".pytest_cache").exists(),
+        "PyRN worker run must not rely on .pytest_cache"
+    );
+
+    // 2. `--backend=pytest --ff` prioritizes the PyRN-recorded failure first (even with `-p no:cacheprovider`).
+    let mut ff_cfg = base_run_config(&repo, &cache, &python);
+    ff_cfg.failed_first = true;
+    ff_cfg.extra_pytest_args = vec!["-p".to_owned(), "no:cacheprovider".to_owned()];
+    let ff_out = execute_unified_run(&UnifiedRunOptions {
+        run: ff_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(ff_out.backend, BackendMode::Pytest);
+    assert_eq!(
+        ff_out.report.collected_nodeids,
+        vec![
+            "test_shared_lf.py::test_beta_flips",
+            "test_shared_lf.py::test_alpha_passes"
+        ],
+        "expected --ff to run PyRN-recorded failure first"
+    );
+
+    // 3. `--backend=pytest --lf --lfnf=none` selects ONLY the failed test recorded by PyRN.
+    let mut lf_cfg = base_run_config(&repo, &cache, &python);
+    lf_cfg.last_failed = true;
+    lf_cfg.last_failed_no_failures = LastFailedNoFailures::None;
+    lf_cfg.extra_pytest_args = vec!["-p".to_owned(), "no:cacheprovider".to_owned()];
+    let lf_fail = execute_unified_run(&UnifiedRunOptions {
+        run: lf_cfg.clone(),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(lf_fail.backend, BackendMode::Pytest);
+    assert_eq!(lf_fail.report.exit_code, 1, "{:?}", lf_fail.report);
+    assert_eq!(
+        lf_fail.report.collected_nodeids,
+        vec!["test_shared_lf.py::test_beta_flips"]
+    );
+
+    // 4. Fix the failing test, re-run `--backend=pytest --lf --lfnf=none` -> passes and clears store.
+    fs::remove_file(&flag_file).unwrap();
+    let lf_pass = execute_unified_run(&UnifiedRunOptions {
+        run: lf_cfg.clone(),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(lf_pass.report.exit_code, 0, "{:?}", lf_pass.report);
+    assert_eq!(lf_pass.report.passed, 1, "{:?}", lf_pass.report);
+
+    // 5. Subsequent `--backend=pytest --lf --lfnf=none` runs 0 tests and exits 0 (`last_failed_none`).
+    let lf_empty = execute_unified_run(&UnifiedRunOptions {
+        run: lf_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(lf_empty.report.exit_code, 0, "{:?}", lf_empty.report);
+    assert_eq!(lf_empty.report.total_collected, 0, "{:?}", lf_empty.report);
+    assert_eq!(lf_empty.report.worker_limit_reason, "last_failed_none");
 }

@@ -529,6 +529,40 @@ def _main() -> int:
                     cov.start()
 
         plugins.append(_NoCoverHook())
+    lf_mode = str(cfg.get("last_failed_mode") or "")
+    lf_by_file_raw = cfg.get("last_failed_by_file") or {}
+    lf_by_file: dict[str, set[str]] = {
+        str(k).replace("\\", "/"): {str(v).replace("\\", "/") for v in vals}
+        for k, vals in lf_by_file_raw.items()
+        if isinstance(vals, list) and vals
+    }
+    lf_no_failures = str(cfg.get("last_failed_no_failures") or "all")
+    if lf_mode in ("filter", "first") and lf_by_file:
+
+        def _matches_lf(nodeid: str) -> bool:
+            norm = nodeid.replace("\\", "/")
+            rel_file = norm.split("::", 1)[0]
+            entries = lf_by_file.get(rel_file)
+            return bool(entries) and (norm in entries or rel_file in entries)
+
+        class _LastFailedHook:
+            @pytest.hookimpl(trylast=True)
+            def pytest_collection_modifyitems(self, config: Any, items: list[Any]) -> None:
+                matched = [item for item in items if _matches_lf(item.nodeid)]
+                if lf_mode == "filter":
+                    if matched:
+                        deselected = [item for item in items if not _matches_lf(item.nodeid)]
+                        if deselected:
+                            config.hook.pytest_deselected(items=deselected)
+                        items[:] = matched
+                    elif lf_no_failures == "none" and items:
+                        config.hook.pytest_deselected(items=list(items))
+                        items[:] = []
+                elif lf_mode == "first" and matched:
+                    others = [item for item in items if not _matches_lf(item.nodeid)]
+                    items[:] = matched + others
+
+        plugins.append(_LastFailedHook())
     exit_code = 2
     if cov_error is None:
         try:
@@ -862,9 +896,12 @@ pub struct NativePytestPassthroughConfig {
     /// True when the invocation is interactive (`--pdb`, `-- --trace`) so Unix leaves the child
     /// in the foreground process group for controlling-TTY access.
     pub interactive_tty: bool,
-    /// Pin `--rootdir=<project_root>` when no explicit `-c`/`--rootdir` was supplied so `--repo`
-    /// invocations cannot climb into a parent directory's `pyproject.toml`/`pytest.ini`.
+    /// Pin `--rootdir=<project_root>` and authoritative project config when no explicit
+    /// `-c`/`--rootdir` was supplied so invocations cannot inherit a parent directory's config.
     pub pin_rootdir: bool,
+    /// Optional failed nodeids from PyRN's shared `LastFailedStore` to seed a temporary pytest
+    /// cache for interactive `--lf`/`--ff` debugger invocations.
+    pub last_failed_nodeids: Option<Vec<String>>,
 }
 
 /// RAII process-tree guard ensuring Windows Job Objects or Unix process groups terminate any
@@ -1331,6 +1368,26 @@ fn append_pyrn_discovery_overrides(
     }
 }
 
+/// Resolve the authoritative pytest config file strictly within `project_root` (never walking
+/// above `project_root`). When the project has no pytest config file, writes a minimal
+/// `empty_pytest.ini` inside `temp_dir` so pytest cannot inherit a parent directory's config.
+fn resolve_pinned_pytest_config(
+    project_root: &Path,
+    pyrn_cfg: &PyrnConfig,
+    temp_dir: &Path,
+) -> Result<PathBuf> {
+    if let Some(ref src) = pyrn_cfg.pytest_config_source {
+        let candidate = project_root.join(src);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let empty_ini = temp_dir.join("empty_pytest.ini");
+    fs::write(&empty_ini, "[pytest]\n")
+        .context("write empty fallback pytest.ini to isolate project config")?;
+    Ok(empty_ini)
+}
+
 /// Execute `python -m pytest` directly with inherited TTY stdio for interactive/inspection flags
 /// (`--pdb`, `--markers`, `--fixtures`, `-- --trace`).
 pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConfig) -> Result<i32> {
@@ -1345,6 +1402,20 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
             &cfg.args,
             &cfg.env_overrides,
         );
+    let pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root).unwrap_or_default();
+    let needs_temp_dir = (cfg.config_file.is_none()
+        && !extra_args_set_rootdir_or_config(&cfg.args))
+        || cfg.last_failed_nodeids.is_some();
+    let temp_dir = if needs_temp_dir {
+        Some(
+            tempfile::Builder::new()
+                .prefix("pyrn-pytest-pass-")
+                .tempdir()
+                .context("create temporary directory for native pytest passthrough")?,
+        )
+    } else {
+        None
+    };
 
     let mut cmd = Command::new(&python_exe);
     cmd.current_dir(&cfg.cwd)
@@ -1356,24 +1427,51 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
 
     if let Some(ref file) = cfg.config_file {
         cmd.arg("-c").arg(file);
-    } else if cfg.pin_rootdir && !extra_args_set_rootdir_or_config(&cfg.args) {
+    } else if !extra_args_set_rootdir_or_config(&cfg.args) {
+        let pinned_cfg = resolve_pinned_pytest_config(
+            &project_root,
+            &pyrn_cfg,
+            temp_dir.as_ref().expect("temp_dir created").path(),
+        )?;
         cmd.arg(format!("--rootdir={}", project_root.display()));
+        cmd.arg("-c").arg(&pinned_cfg);
     }
     if let Some(ref sanitized_addopts) = config_addopts_override {
         cmd.arg("-o").arg(format!("addopts={sanitized_addopts}"));
     }
-    if let Ok(pyrn_cfg) = PyrnConfig::try_load_from_dir(&project_root) {
-        let mut discovery_args = Vec::new();
-        append_pyrn_discovery_overrides(
-            &mut discovery_args,
-            &pyrn_cfg,
-            cfg.config_file.as_deref(),
-            &cfg.args,
-            &env_addopts_tokens,
-            cfg.pin_rootdir,
-        );
-        cmd.args(&discovery_args);
+    if let Some(ref nodeids) = cfg.last_failed_nodeids
+        && !args_override_ini_key(&cfg.args, "cache_dir")
+        && !args_override_ini_key(&env_addopts_tokens, "cache_dir")
+    {
+        let cache_root = temp_dir
+            .as_ref()
+            .expect("temp_dir created")
+            .path()
+            .join("pytest-cache");
+        let lf_dir = cache_root.join("v").join("cache");
+        fs::create_dir_all(&lf_dir).context("create seeded pytest lastfailed cache dir")?;
+        let mut map = serde_json::Map::with_capacity(nodeids.len());
+        for nid in nodeids {
+            map.insert(nid.replace('\\', "/"), serde_json::Value::Bool(true));
+        }
+        fs::write(
+            lf_dir.join("lastfailed"),
+            serde_json::to_vec(&serde_json::Value::Object(map))?,
+        )
+        .context("write seeded pytest lastfailed cache")?;
+        cmd.arg("-o")
+            .arg(format!("cache_dir={}", cache_root.display()));
     }
+    let mut discovery_args = Vec::new();
+    append_pyrn_discovery_overrides(
+        &mut discovery_args,
+        &pyrn_cfg,
+        cfg.config_file.as_deref(),
+        &cfg.args,
+        &env_addopts_tokens,
+        cfg.pin_rootdir,
+    );
+    cmd.args(&discovery_args);
     cmd.args(&cfg.args);
 
     #[cfg(unix)]
@@ -1517,6 +1615,7 @@ fn extra_args_set_rootdir_or_config(args: &[String]) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_native_pytest_args(
     cfg: &RunConfig,
     project_root: &Path,
@@ -1525,16 +1624,21 @@ fn build_native_pytest_args(
     invocation_dir: Option<&str>,
     config_addopts_override: Option<&str>,
     env_addopts_tokens: &[String],
+    pinned_config_file: Option<&Path>,
 ) -> Vec<String> {
     let mut argv = Vec::new();
     if let Some(ref file) = cfg.config_file {
         argv.push("-c".to_owned());
         argv.push(file.to_string_lossy().into_owned());
-    } else if invocation_dir.is_none() && !extra_args_set_rootdir_or_config(&cfg.extra_pytest_args)
-    {
-        // Explicit `--repo` (or root invocation) pins pytest's rootpath to `project_root` so it
-        // cannot climb into a parent directory's `pyproject.toml`/`pytest.ini`.
+    } else if !extra_args_set_rootdir_or_config(&cfg.extra_pytest_args) {
+        // Pin BOTH `--rootdir` and `-c` to the authoritative project config (or an empty
+        // fallback ini when none exists) so pytest can never climb into a parent directory's
+        // `pytest.ini` / `pyproject.toml`.
         argv.push(format!("--rootdir={}", project_root.display()));
+        if let Some(pinned) = pinned_config_file {
+            argv.push("-c".to_owned());
+            argv.push(pinned.to_string_lossy().into_owned());
+        }
     }
     if let Some(sanitized) = config_addopts_override {
         argv.push("-o".to_owned());
@@ -1558,16 +1662,6 @@ fn build_native_pytest_args(
     }
     if let Some(maxfail) = cfg.maxfail.filter(|&n| n > 0) {
         argv.push(format!("--maxfail={maxfail}"));
-    }
-    if cfg.last_failed {
-        argv.push("--lf".to_owned());
-        argv.push(match cfg.last_failed_no_failures {
-            LastFailedNoFailures::All => "--lfnf=all".to_owned(),
-            LastFailedNoFailures::None => "--lfnf=none".to_owned(),
-        });
-    }
-    if cfg.failed_first {
-        argv.push("--ff".to_owned());
     }
     if cfg.collect_only {
         argv.push("--collect-only".to_owned());
@@ -1727,6 +1821,33 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         _ => project_root.clone(),
     };
 
+    // Consult PyRN's shared `LastFailedStore` before spawning pytest so `--lf` / `--ff` honor
+    // failures recorded by PyRN workers (and work even when `-p no:cacheprovider` is set).
+    let preloaded_lf = if cfg.last_failed || cfg.failed_first {
+        Some(LastFailedStore::load_existing(
+            &layout.last_failed_path,
+            &project_root,
+        ))
+    } else {
+        None
+    };
+    if cfg.last_failed
+        && cfg.last_failed_no_failures == LastFailedNoFailures::None
+        && preloaded_lf.as_ref().is_none_or(LastFailedStore::is_empty)
+    {
+        let wall_ms = t_start.elapsed().as_millis() as u64;
+        let report = empty_report(
+            "pytest",
+            cfg.role,
+            cfg.tier,
+            1,
+            "last_failed_none",
+            wall_ms,
+            discovery_ms,
+        );
+        return Ok((report, false));
+    }
+
     let python_exe = resolve_effective_python(&project_root, &cfg.python_exe, &cfg.env_overrides);
     let (config_addopts_override, sanitized_env_addopts, env_modified, env_addopts_tokens) =
         compute_sanitized_addopts(
@@ -1744,6 +1865,16 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     let report_path = temp_dir.path().join("report.json");
     fs::write(&runner_script, NATIVE_PYTEST_RUNNER_PY)
         .context("write native pytest runner script")?;
+    let pinned_config_file =
+        if cfg.config_file.is_none() && !extra_args_set_rootdir_or_config(&cfg.extra_pytest_args) {
+            Some(resolve_pinned_pytest_config(
+                &project_root,
+                pyrn_cfg,
+                temp_dir.path(),
+            )?)
+        } else {
+            None
+        };
 
     let (cov_data_file, cov_shard_dir, resolved_cov_target) = if effective_cov {
         let target_cov = cfg
@@ -1987,6 +2118,23 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         None
     };
 
+    let lf_mode = if let Some(ref lf) = preloaded_lf
+        && !lf.is_empty()
+    {
+        if cfg.last_failed {
+            "filter"
+        } else if cfg.failed_first {
+            "first"
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    let lf_no_failures = match cfg.last_failed_no_failures {
+        LastFailedNoFailures::All => "all",
+        LastFailedNoFailures::None => "none",
+    };
     let runner_cfg = serde_json::json!({
         "project_root": project_root.to_string_lossy(),
         "silence_terminal": cfg.passthrough_stdout,
@@ -1998,6 +2146,13 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         "cov_omit": cfg.cov_omit,
         "cov_config": resolved_cov_config.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "cov_branch": cfg.cov_branch,
+        "last_failed_mode": lf_mode,
+        "last_failed_no_failures": lf_no_failures,
+        "last_failed_by_file": if lf_mode.is_empty() {
+            None
+        } else {
+            preloaded_lf.as_ref().map(|lf| &lf.failed_by_file)
+        },
     });
 
     let argv = build_native_pytest_args(
@@ -2008,6 +2163,7 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         invocation_dir,
         config_addopts_override.as_deref(),
         &env_addopts_tokens,
+        pinned_config_file.as_deref(),
     );
 
     let mut cmd = Command::new(&python_exe);
@@ -2268,6 +2424,16 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
                 ..Default::default()
             });
             drop(wd);
+            if !cfg.collect_only {
+                let mut lf_store =
+                    LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+                lf_store.update_from_results_and_collection_errors(
+                    &report.results,
+                    &report.collection_errors,
+                    true,
+                );
+                lf_store.save(&layout.last_failed_path);
+            }
             progress.on_unit_finished();
             progress.finish();
             return Ok((report, streamed_ndjson.load(Ordering::Acquire)));
@@ -2414,7 +2580,14 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         report.verdict = ExecVerdict::ConfigError;
         report.exit_code = 2;
     } else if raw_exit == 5 {
-        if empty_exit_code == 0 {
+        if cfg.last_failed
+            && cfg.last_failed_no_failures == LastFailedNoFailures::None
+            && report.collection_errors.is_empty()
+        {
+            report.verdict = ExecVerdict::Pass;
+            report.exit_code = 0;
+            report.worker_limit_reason = "last_failed_none".to_owned();
+        } else if empty_exit_code == 0 {
             report.verdict = ExecVerdict::Pass;
             report.exit_code = 0;
         } else {
@@ -2526,8 +2699,11 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     // Best-effort update of `LastFailedStore` so subsequent `--lf` runs see failures from tiny runs.
     if !cfg.collect_only {
         let mut lf_store = LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
-        let ran_partial =
-            !original_targets.is_empty() || cfg.markers.is_some() || cfg.keyword.is_some();
+        let ran_partial = !original_targets.is_empty()
+            || cfg.markers.is_some()
+            || cfg.keyword.is_some()
+            || cfg.last_failed
+            || cfg.maxfail.is_some_and(|n| n > 0);
         lf_store.update_from_results_and_collection_errors(
             &report.results,
             &report.collection_errors,
