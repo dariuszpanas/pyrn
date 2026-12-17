@@ -2,9 +2,9 @@
 
 use crate::protocol::{DaemonOutputStream, DaemonStreamEvent, TestOutcome, TestRecord};
 use crate::terminal::output_width;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -378,27 +378,391 @@ fn truncate_nodeid(nodeid: &str, width: usize) -> String {
 pub(crate) const DAEMON_STREAM_CHANNEL_CAPACITY: usize = 2048;
 /// Reserve headroom for authoritative state transitions when a client lags behind.
 const DAEMON_STREAM_COSMETIC_RESERVE: usize = 512;
+/// Target maximum payload size per coalesced `OutputChunk` wire frame.
+const OUTPUT_CHUNK_TARGET_BYTES: usize = 32 * 1024;
+/// In-memory budget for lossless `-s` output before spilling overflow to an anonymous temp file.
+const OUTPUT_MEM_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+const SPOOL_STREAM_STDOUT: u8 = 0;
+const SPOOL_STREAM_STDERR: u8 = 1;
 
-/// Non-blocking sender forwarding live pool progress events over a warm daemon connection.
+fn for_each_utf8_chunk(mut text: &str, max_bytes: usize, mut f: impl FnMut(&str)) {
+    let limit = max_bytes.max(4);
+    while !text.is_empty() {
+        if text.len() <= limit {
+            f(text);
+            break;
+        }
+        let mut end = limit;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (head, tail) = text.split_at(end);
+        f(head);
+        text = tail;
+    }
+}
+
+struct SpoolFile {
+    file: std::fs::File,
+    read_pos: u64,
+    write_pos: u64,
+}
+
+impl SpoolFile {
+    fn create() -> std::io::Result<Self> {
+        Ok(Self {
+            file: tempfile::tempfile()?,
+            read_pos: 0,
+            write_pos: 0,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.read_pos >= self.write_pos
+    }
+
+    fn append(&mut self, stream: DaemonOutputStream, text: &str) -> std::io::Result<()> {
+        let len = u32::try_from(text.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "spool chunk too large")
+        })?;
+        let tag = match stream {
+            DaemonOutputStream::Stdout => SPOOL_STREAM_STDOUT,
+            DaemonOutputStream::Stderr => SPOOL_STREAM_STDERR,
+        };
+        let mut header = [0u8; 5];
+        header[0] = tag;
+        header[1..5].copy_from_slice(&len.to_le_bytes());
+        self.file.seek(SeekFrom::Start(self.write_pos))?;
+        self.file.write_all(&header)?;
+        self.file.write_all(text.as_bytes())?;
+        self.write_pos += 5 + u64::from(len);
+        Ok(())
+    }
+
+    fn pop(&mut self) -> std::io::Result<Option<(DaemonOutputStream, String)>> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        self.file.seek(SeekFrom::Start(self.read_pos))?;
+        let mut header = [0u8; 5];
+        self.file.read_exact(&mut header)?;
+        let stream = match header[0] {
+            SPOOL_STREAM_STDOUT => DaemonOutputStream::Stdout,
+            _ => DaemonOutputStream::Stderr,
+        };
+        let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let mut buf = vec![0u8; len];
+        self.file.read_exact(&mut buf)?;
+        self.read_pos += 5 + len as u64;
+        let text = String::from_utf8(buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Some((stream, text)))
+    }
+}
+
+struct OutputSpoolState {
+    mem_queue: VecDeque<(DaemonOutputStream, String)>,
+    mem_bytes: usize,
+    spool: Option<SpoolFile>,
+    senders_closed: bool,
+    receiver_closed: bool,
+}
+
+enum OutputPop {
+    Chunk(DaemonOutputStream, String),
+    Empty,
+    Closed,
+}
+
+struct OutputSpool {
+    state: Mutex<OutputSpoolState>,
+    notify: tokio::sync::Notify,
+    mem_limit_bytes: usize,
+}
+
+impl std::fmt::Debug for OutputSpool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputSpool")
+            .field("mem_limit_bytes", &self.mem_limit_bytes)
+            .finish()
+    }
+}
+
+impl OutputSpool {
+    fn new(mem_limit_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(OutputSpoolState {
+                mem_queue: VecDeque::new(),
+                mem_bytes: 0,
+                spool: None,
+                senders_closed: false,
+                receiver_closed: false,
+            }),
+            notify: tokio::sync::Notify::new(),
+            mem_limit_bytes,
+        }
+    }
+
+    fn push(&self, stream: DaemonOutputStream, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.receiver_closed {
+            return;
+        }
+        let mut pushed = false;
+        for_each_utf8_chunk(text, OUTPUT_CHUNK_TARGET_BYTES, |slice| {
+            if state.spool.is_none() && state.mem_bytes + slice.len() <= self.mem_limit_bytes {
+                if let Some((last_stream, last_text)) = state.mem_queue.back_mut()
+                    && *last_stream == stream
+                    && last_text.len() + slice.len() <= OUTPUT_CHUNK_TARGET_BYTES
+                {
+                    last_text.push_str(slice);
+                } else {
+                    state.mem_queue.push_back((stream, slice.to_owned()));
+                }
+                state.mem_bytes += slice.len();
+                pushed = true;
+                return;
+            }
+            if state.spool.is_none() {
+                match SpoolFile::create() {
+                    Ok(spool) => state.spool = Some(spool),
+                    Err(_) => {
+                        state.mem_queue.push_back((stream, slice.to_owned()));
+                        state.mem_bytes += slice.len();
+                        pushed = true;
+                        return;
+                    }
+                }
+            }
+            if let Some(spool) = state.spool.as_mut()
+                && spool.append(stream, slice).is_ok()
+            {
+                pushed = true;
+            }
+        });
+        drop(state);
+        if pushed {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn try_pop(&self) -> OutputPop {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.receiver_closed {
+            return OutputPop::Closed;
+        }
+        if let Some((stream, text)) = state.mem_queue.pop_front() {
+            state.mem_bytes = state.mem_bytes.saturating_sub(text.len());
+            return OutputPop::Chunk(stream, text);
+        }
+        if let Some(spool) = state.spool.as_mut() {
+            match spool.pop() {
+                Ok(Some((stream, text))) => {
+                    if spool.is_empty() {
+                        state.spool = None;
+                    }
+                    return OutputPop::Chunk(stream, text);
+                }
+                Ok(None) | Err(_) => {
+                    state.spool = None;
+                }
+            }
+        }
+        if state.senders_closed {
+            OutputPop::Closed
+        } else {
+            OutputPop::Empty
+        }
+    }
+
+    async fn pop_async(&self) -> Option<DaemonStreamEvent> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.try_pop() {
+                OutputPop::Chunk(stream, text) => {
+                    return Some(DaemonStreamEvent::OutputChunk { stream, text });
+                }
+                OutputPop::Empty => notified.await,
+                OutputPop::Closed => return None,
+            }
+        }
+    }
+
+    fn close_senders(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.senders_closed = true;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    fn close_receiver(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.receiver_closed = true;
+        state.mem_queue.clear();
+        state.mem_bytes = 0;
+        state.spool = None;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn debug_stats(&self) -> (usize, bool) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.mem_bytes, state.spool.is_some())
+    }
+}
+
+#[derive(Debug)]
+struct DaemonStreamSenderInner {
+    tx: tokio::sync::mpsc::Sender<DaemonStreamEvent>,
+    output: Arc<OutputSpool>,
+}
+
+impl Drop for DaemonStreamSenderInner {
+    fn drop(&mut self) {
+        self.output.close_senders();
+    }
+}
+
+/// Non-blocking sender forwarding live pool progress events (bounded/lossy) and `-s` output
+/// chunks (lossless with bounded-RAM disk spillover) over a warm daemon connection.
 #[derive(Clone, Debug)]
 pub(crate) struct DaemonStreamSender {
-    tx: tokio::sync::mpsc::Sender<DaemonStreamEvent>,
+    inner: Arc<DaemonStreamSenderInner>,
 }
 
 impl DaemonStreamSender {
-    #[must_use]
-    pub(crate) fn new(tx: tokio::sync::mpsc::Sender<DaemonStreamEvent>) -> Self {
-        Self { tx }
-    }
-
     pub(crate) fn emit(&self, event: DaemonStreamEvent) {
+        if let DaemonStreamEvent::OutputChunk { stream, text } = event {
+            self.emit_output(stream, &text);
+            return;
+        }
         if matches!(event, DaemonStreamEvent::TestStarted { .. })
-            && self.tx.capacity() < DAEMON_STREAM_COSMETIC_RESERVE
+            && self.inner.tx.capacity() < DAEMON_STREAM_COSMETIC_RESERVE
         {
             return;
         }
-        let _ = self.tx.try_send(event);
+        let _ = self.inner.tx.try_send(event);
     }
+
+    pub(crate) fn emit_output(&self, stream: DaemonOutputStream, text: &str) {
+        self.inner.output.push(stream, text);
+    }
+
+    #[cfg(test)]
+    fn output_debug_stats(&self) -> (usize, bool) {
+        self.inner.output.debug_stats()
+    }
+}
+
+pub(crate) struct DaemonStreamReceiver {
+    ev_rx: tokio::sync::mpsc::Receiver<DaemonStreamEvent>,
+    output: Arc<OutputSpool>,
+    ev_closed: bool,
+    out_closed: bool,
+    prefer_output: bool,
+}
+
+impl DaemonStreamReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<DaemonStreamEvent> {
+        loop {
+            if self.ev_closed && self.out_closed {
+                return None;
+            }
+            if self.ev_closed {
+                match self.output.pop_async().await {
+                    Some(ev) => return Some(ev),
+                    None => {
+                        self.out_closed = true;
+                        return None;
+                    }
+                }
+            }
+            if self.out_closed {
+                match self.ev_rx.recv().await {
+                    Some(ev) => return Some(ev),
+                    None => {
+                        self.ev_closed = true;
+                        return None;
+                    }
+                }
+            }
+            self.prefer_output = !self.prefer_output;
+            if self.prefer_output {
+                if let OutputPop::Chunk(stream, text) = self.output.try_pop() {
+                    return Some(DaemonStreamEvent::OutputChunk { stream, text });
+                }
+                if let Ok(ev) = self.ev_rx.try_recv() {
+                    return Some(ev);
+                }
+            } else {
+                if let Ok(ev) = self.ev_rx.try_recv() {
+                    return Some(ev);
+                }
+                if let OutputPop::Chunk(stream, text) = self.output.try_pop() {
+                    return Some(DaemonStreamEvent::OutputChunk { stream, text });
+                }
+            }
+            tokio::select! {
+                ev = self.ev_rx.recv() => match ev {
+                    Some(ev) => return Some(ev),
+                    None => self.ev_closed = true,
+                },
+                out = self.output.pop_async() => match out {
+                    Some(ev) => return Some(ev),
+                    None => self.out_closed = true,
+                },
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn try_recv(&mut self) -> Option<DaemonStreamEvent> {
+        if let Ok(ev) = self.ev_rx.try_recv() {
+            return Some(ev);
+        }
+        if let OutputPop::Chunk(stream, text) = self.output.try_pop() {
+            return Some(DaemonStreamEvent::OutputChunk { stream, text });
+        }
+        None
+    }
+}
+
+impl Drop for DaemonStreamReceiver {
+    fn drop(&mut self) {
+        self.output.close_receiver();
+    }
+}
+
+pub(crate) fn daemon_stream_channel(capacity: usize) -> (DaemonStreamSender, DaemonStreamReceiver) {
+    daemon_stream_channel_with_output_mem_limit(capacity, OUTPUT_MEM_LIMIT_BYTES)
+}
+
+fn daemon_stream_channel_with_output_mem_limit(
+    capacity: usize,
+    mem_limit_bytes: usize,
+) -> (DaemonStreamSender, DaemonStreamReceiver) {
+    let (tx, ev_rx) = tokio::sync::mpsc::channel::<DaemonStreamEvent>(capacity);
+    let output = Arc::new(OutputSpool::new(mem_limit_bytes));
+    let sender = DaemonStreamSender {
+        inner: Arc::new(DaemonStreamSenderInner {
+            tx,
+            output: Arc::clone(&output),
+        }),
+    };
+    let receiver = DaemonStreamReceiver {
+        ev_rx,
+        output,
+        ev_closed: false,
+        out_closed: false,
+        prefer_output: false,
+    };
+    (sender, receiver)
 }
 
 /// Format a single-line interactive spinner for coarse daemon lifecycle phases
@@ -2102,14 +2466,8 @@ mod tests {
 
     #[test]
     fn daemon_server_progress_forwards_events_and_never_blocks_when_full() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let mut progress = LiveProgress::for_daemon_server(
-            2,
-            2,
-            false,
-            Instant::now(),
-            DaemonStreamSender::new(tx),
-        );
+        let (tx, mut rx) = daemon_stream_channel(4);
+        let mut progress = LiveProgress::for_daemon_server(2, 2, false, Instant::now(), tx);
         assert!(!progress.is_enabled());
         assert!(progress.tracks_collection());
         progress.set_estimates(HashMap::from([("u0".into(), 2), ("u1".into(), 2)]));
@@ -2131,7 +2489,7 @@ mod tests {
         }
 
         let mut received = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
+        while let Some(ev) = rx.try_recv() {
             received.push(ev);
         }
         assert!(matches!(
@@ -2169,5 +2527,104 @@ mod tests {
                 false,
             );
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_output_spool_preserves_all_chunks_when_event_channel_is_full_and_spills_to_disk()
+     {
+        let (tx, mut rx) = daemon_stream_channel_with_output_mem_limit(4, 256);
+
+        // Saturate the bounded progress event channel completely.
+        for i in 0..64 {
+            tx.emit(DaemonStreamEvent::TestFinished {
+                nodeid: format!("tests/test_burst.py::test_{i}"),
+                outcome: TestOutcome::Passed,
+                duration_ms: 0.1,
+                worker_id: "w0".to_owned(),
+                fast_path: false,
+                deferred: false,
+                resolved_retry: false,
+            });
+        }
+
+        // Now push a large burst of stdout/stderr chunks (including multibyte UTF-8 and a
+        // >32 KiB single chunk) while the progress channel is full and well past the 256-byte
+        // in-memory budget so the spool overflows to disk.
+        let mut expected_stdout = String::new();
+        let mut expected_stderr = String::new();
+        for i in 0..120 {
+            let line = format!("out-{i:04}-🔥café\n");
+            expected_stdout.push_str(&line);
+            if i % 2 == 0 {
+                tx.emit_output(DaemonOutputStream::Stdout, &line);
+            } else {
+                tx.emit(DaemonStreamEvent::OutputChunk {
+                    stream: DaemonOutputStream::Stdout,
+                    text: line,
+                });
+            }
+            if i % 10 == 0 {
+                let err_line = format!("err-{i:04}-é\n");
+                expected_stderr.push_str(&err_line);
+                tx.emit_output(DaemonOutputStream::Stderr, &err_line);
+            }
+        }
+        let oversized = "αβγδε".repeat(8000); // > 70 KiB multibyte UTF-8
+        expected_stdout.push_str(&oversized);
+        tx.emit_output(DaemonOutputStream::Stdout, &oversized);
+
+        let (mem_bytes, has_spool) = tx.output_debug_stats();
+        assert!(
+            mem_bytes <= 256,
+            "in-memory output buffer exceeded budget: {mem_bytes}"
+        );
+        assert!(
+            has_spool,
+            "expected overflow chunks to spill to temp spool file"
+        );
+
+        let stats_probe = tx.clone();
+        drop(tx);
+
+        let mut got_stdout = String::new();
+        let mut got_stderr = String::new();
+        let mut got_progress = 0usize;
+        // Drop the last sender after probing so receiver can observe EOF.
+        drop(stats_probe);
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                DaemonStreamEvent::OutputChunk {
+                    stream: DaemonOutputStream::Stdout,
+                    text,
+                } => {
+                    assert!(text.len() <= OUTPUT_CHUNK_TARGET_BYTES);
+                    got_stdout.push_str(&text);
+                }
+                DaemonStreamEvent::OutputChunk {
+                    stream: DaemonOutputStream::Stderr,
+                    text,
+                } => {
+                    assert!(text.len() <= OUTPUT_CHUNK_TARGET_BYTES);
+                    got_stderr.push_str(&text);
+                }
+                _ => got_progress += 1,
+            }
+        }
+        assert_eq!(got_progress, 4);
+        assert_eq!(got_stdout, expected_stdout);
+        assert_eq!(got_stderr, expected_stderr);
+
+        // Dropping receiver mid-stream must immediately clear memory/spool and stop accepting data.
+        let (tx2, rx2) = daemon_stream_channel_with_output_mem_limit(4, 128);
+        for i in 0..40 {
+            tx2.emit_output(DaemonOutputStream::Stdout, &format!("before-drop-{i:04}\n"));
+        }
+        assert!(tx2.output_debug_stats().1);
+        drop(rx2);
+        assert_eq!(tx2.output_debug_stats(), (0, false));
+        for i in 0..40 {
+            tx2.emit_output(DaemonOutputStream::Stdout, &format!("after-drop-{i:04}\n"));
+        }
+        assert_eq!(tx2.output_debug_stats(), (0, false));
     }
 }

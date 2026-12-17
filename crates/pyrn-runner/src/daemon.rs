@@ -29,7 +29,9 @@ use crate::isolation::{
     prepare_short_sandbox_root, resolve_cov_config, short_sandbox_root, validate_cov_fail_under,
     validate_cov_filters, validate_cov_report_specs, write_private_file_atomic,
 };
-use crate::progress::{DAEMON_STREAM_CHANNEL_CAPACITY, DaemonStreamSender, LiveProgress};
+use crate::progress::{
+    DAEMON_STREAM_CHANNEL_CAPACITY, DaemonStreamSender, LiveProgress, daemon_stream_channel,
+};
 use crate::protocol::{
     ConfidenceTier, CoverageFilterOptions, DaemonOutputStream, DaemonRequest, DaemonResponse,
     DaemonRunOverrides, DaemonStreamEvent, ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures,
@@ -284,10 +286,7 @@ impl StdoutSinkGuard {
     fn install(slot: &SharedStdoutSink, emitter: &DaemonStreamSender) -> Self {
         let tx = emitter.clone();
         let cb: crate::supervisor::StdoutChunkFn = Arc::new(move |text: &str| {
-            tx.emit(DaemonStreamEvent::OutputChunk {
-                stream: DaemonOutputStream::Stdout,
-                text: text.to_owned(),
-            });
+            tx.emit_output(DaemonOutputStream::Stdout, text);
         });
         if let Ok(mut guard) = slot.write() {
             *guard = Some(cb);
@@ -323,11 +322,10 @@ impl RunReplyChannel {
         if !stream_events {
             return Self::Direct(w_half);
         }
-        let (ev_tx, mut ev_rx) =
-            tokio::sync::mpsc::channel::<DaemonStreamEvent>(DAEMON_STREAM_CHANNEL_CAPACITY);
+        let (emitter, mut rx) = daemon_stream_channel(DAEMON_STREAM_CHANNEL_CAPACITY);
         let writer = tokio::spawn(async move {
             let mut w = w_half;
-            while let Some(event) = ev_rx.recv().await {
+            while let Some(event) = rx.recv().await {
                 match tokio::time::timeout(
                     DAEMON_STREAM_WRITE_TIMEOUT,
                     write_daemon_resp(&mut w, &DaemonResponse::Event { event }),
@@ -336,7 +334,7 @@ impl RunReplyChannel {
                 {
                     Ok(Ok(())) => {}
                     _ => {
-                        drop(ev_rx);
+                        drop(rx);
                         return None;
                     }
                 }
@@ -344,7 +342,7 @@ impl RunReplyChannel {
             Some(w)
         });
         Self::Streaming {
-            emitter: Some(DaemonStreamSender::new(ev_tx)),
+            emitter: Some(emitter),
             writer,
         }
     }
@@ -4078,5 +4076,128 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn run_reply_channel_drains_burst_stdout_before_run_result_and_survives_disconnect() {
+        // 1. Burst far beyond `DAEMON_STREAM_CHANNEL_CAPACITY` (both progress events and `-s`
+        //    stdout chunks): 100% of stdout bytes must arrive intact before `RunResult`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let expected_stdout: String = (0..3000)
+            .map(|i| format!("STDOUT_BURST_LINE_{i:04}\n"))
+            .collect();
+        let expected_for_server = expected_stdout.clone();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (_r, w) = sock.into_split();
+            let reply = RunReplyChannel::start(w, true);
+            let em = reply.emitter().unwrap();
+            for i in 0..(DAEMON_STREAM_CHANNEL_CAPACITY + 512) {
+                em.emit(DaemonStreamEvent::TestStarted {
+                    worker_id: "w0".to_owned(),
+                    nodeid: format!("tests/test_burst.py::test_{i}"),
+                });
+                em.emit(DaemonStreamEvent::TestFinished {
+                    nodeid: format!("tests/test_burst.py::test_{i}"),
+                    outcome: crate::protocol::TestOutcome::Passed,
+                    duration_ms: 0.1,
+                    worker_id: "w0".to_owned(),
+                    fast_path: false,
+                    deferred: false,
+                    resolved_retry: false,
+                });
+            }
+            for line in expected_for_server.split_inclusive('\n') {
+                em.emit_output(DaemonOutputStream::Stdout, line);
+            }
+            drop(em);
+            let report = empty_report(
+                "warm-daemon",
+                SlotRole::Agent,
+                ConfidenceTier::StrictImpacted,
+                1,
+                "explicit",
+                0,
+                0,
+            );
+            reply
+                .finish_and_send(&DaemonResponse::RunResult {
+                    report: Box::new(report),
+                })
+                .await;
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        // Delay reading briefly so the server's bounded progress channel saturates under burst.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut reader = BufReader::new(client);
+        let mut received_stdout = String::new();
+        let mut saw_run_result = false;
+        let mut raw = Vec::new();
+        loop {
+            let n = read_bounded_daemon_line(&mut reader, MAX_DAEMON_RESPONSE_BYTES, &mut raw)
+                .await
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            let resp: DaemonResponse = serde_json::from_slice(&raw).unwrap();
+            match resp {
+                DaemonResponse::Event {
+                    event:
+                        DaemonStreamEvent::OutputChunk {
+                            stream: DaemonOutputStream::Stdout,
+                            text,
+                        },
+                } => received_stdout.push_str(&text),
+                DaemonResponse::Event { .. } => {}
+                DaemonResponse::RunResult { .. } => {
+                    saw_run_result = true;
+                    break;
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        server.await.unwrap();
+        assert!(saw_run_result, "expected RunResult after stdout burst");
+        assert_eq!(received_stdout, expected_stdout);
+
+        // 2. Client disconnecting mid-burst must let `finish_and_send` complete promptly without
+        //    blocking or panicking.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let client2 = TcpStream::connect(addr2).await.unwrap();
+        let (sock2, _) = listener2.accept().await.unwrap();
+        drop(client2);
+        let (_r2, w2) = sock2.into_split();
+        let reply2 = RunReplyChannel::start(w2, true);
+        let em2 = reply2.emitter().unwrap();
+        for i in 0..4000 {
+            em2.emit_output(
+                DaemonOutputStream::Stdout,
+                &format!("DISCONNECTED_CLIENT_LINE_{i:04}_payload_padding_0123456789\n"),
+            );
+        }
+        drop(em2);
+        let report2 = empty_report(
+            "warm-daemon",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "explicit",
+            0,
+            0,
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            reply2.finish_and_send(&DaemonResponse::RunResult {
+                report: Box::new(report2),
+            }),
+        )
+        .await
+        .expect("finish_and_send must not hang when client disconnects mid-burst");
     }
 }
