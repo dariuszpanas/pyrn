@@ -283,13 +283,35 @@ _DJANGO_SUPPORT: ModuleType | None = None
 
 @contextlib.contextmanager
 def _without_active_tracer() -> Any:
-    """Temporarily suspend `_TRACE._ACTIVE_TRACER` so internal template inspection leaves traces clean."""
+    """Temporarily suspend `_TRACE._ACTIVE_TRACER` and `sys.monitoring` callbacks."""
     saved = _TRACE._ACTIVE_TRACER
     _TRACE._ACTIVE_TRACER = None
+    suspend = getattr(saved, "suspend_monitoring", None)
+    resume = getattr(saved, "resume_monitoring", None)
+    if callable(suspend):
+        suspend()
     try:
         yield
     finally:
-        _TRACE._ACTIVE_TRACER = saved
+        if saved is None or getattr(saved, "_installed", True):
+            _TRACE._ACTIVE_TRACER = saved
+        if callable(resume):
+            resume()
+
+
+@contextlib.contextmanager
+def _without_call_monitoring() -> Any:
+    """Suspend per-call `sys.monitoring` callbacks while preserving audit, env, and repo-code tracking."""
+    active = _TRACE._ACTIVE_TRACER
+    suspend = getattr(active, "suspend_call_monitoring", None)
+    resume = getattr(active, "resume_call_monitoring", None)
+    if callable(suspend):
+        suspend()
+    try:
+        yield
+    finally:
+        if callable(resume):
+            resume()
 
 
 def _untraced_env_get(key: str) -> str | None:
@@ -327,6 +349,7 @@ def _django_support() -> ModuleType:
         module = _load_worker_module("django")
         module.worker = module.WorkerServices(
             without_active_tracer=_without_active_tracer,
+            without_call_monitoring=_without_call_monitoring,
             env_get=_untraced_env_get,
             environment=_untraced_environment,
             is_under_dir=_session._is_under_dir,
@@ -1904,6 +1927,24 @@ def main() -> int:
             interrupted = None
             unit_teardown_error: str | None = None
             closed_output = False
+            last_maybe_cacheable_idx = -1
+            can_suspend_tainted_tail = (
+                trace_enabled
+                and inventory is None
+                and tracer is not None
+                and (trace_for_seed_only or tracer._suspend_tainted_tail)
+            )
+            if can_suspend_tainted_tail:
+                t_markers = tracer.tainted_markers
+                t_fixtures = tracer.tainted_fixtures
+                for j in range(total_items - 1, -1, -1):
+                    cand = items[j]
+                    if not (
+                        any(m.name in t_markers for m in cand.iter_markers())
+                        or any(f in t_fixtures for f in getattr(cand, "fixturenames", ()))
+                    ):
+                        last_maybe_cacheable_idx = j
+                        break
             try:
                 for idx, item in enumerate(items):
                     worker_executed_any_test = True
@@ -1917,9 +1958,16 @@ def main() -> int:
 
                     if trace_enabled and poll_seed_veto and chan.seed_veto_pending():
                         _stop_seed_trace()
-                    observe_item = trace_enabled and not closed_output
+                    observe_item = (
+                        trace_enabled
+                        and not closed_output
+                        and not (tracer is not None and tracer._skip_monitoring)
+                    )
                     if observe_item:
-                        tracer.begin_test(item)
+                        allow_taint_suspend = (
+                            can_suspend_tainted_tail and idx >= last_maybe_cacheable_idx
+                        )
+                        tracer.begin_test(item, allow_taint_suspend=allow_taint_suspend)
 
                     aborted_by_exit = False
                     prev_testsfailed = getattr(session, "testsfailed", 0)
@@ -2162,13 +2210,15 @@ def main() -> int:
                 "db_template_hits": hits_delta,
                 "output_closed": closed_output,
             }
-            if trace_enabled:
+            if trace_enabled and not tracer._skip_monitoring:
                 done_payload["trace_backend"] = tracer.backend
                 if tracer.collection_reflections:
                     done_payload["collected_shared_reflection"] = True
                     owners = worker_plugin.reflection_owners(tracer.collection_reflections)
                     if owners:
                         done_payload["collection_reflection_paths"] = owners
+            if tracer is not None and tracer._unit_suspended_monitoring:
+                done_payload["untraced_monitoring_suspended"] = True
             if _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
             send_completion(done_payload)

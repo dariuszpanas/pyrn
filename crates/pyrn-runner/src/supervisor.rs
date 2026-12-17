@@ -339,6 +339,9 @@ pub struct LiveWorker {
     pub tainted_dynamic_plugin: bool,
     /// A test closed an output stream needed by subsequent collection or capture.
     pub output_closed: bool,
+    /// True once this worker ran an untraced permanently-tainted unit or suspended monitoring
+    /// on a tainted tail item; must recycle before executing any traced cacheable unit.
+    pub ran_untraced_unit: bool,
     /// True when this worker confirmed loading its boot `reflect_symbol_lines` table in `Hello`.
     pub reflect_lines_loaded: bool,
     /// Complete boot absence manifest, or `None` if the worker could not send it in `Hello`.
@@ -1084,6 +1087,7 @@ pub(crate) async fn spawn_worker_with_generation_and_sink(
         loaded_subdir_conftests: BTreeSet::new(),
         tainted_dynamic_plugin: false,
         output_closed: false,
+        ran_untraced_unit: false,
         reflect_lines_loaded: hello.reflect_lines_loaded,
         boot_absent_assets: hello.boot_absent_assets,
         independent_conftests: hello.independent_conftests,
@@ -1706,6 +1710,7 @@ pub(crate) async fn spawn_worker_pool_with_sink(
             loaded_subdir_conftests: BTreeSet::new(),
             tainted_dynamic_plugin: false,
             output_closed: false,
+            ran_untraced_unit: false,
             reflect_lines_loaded: hello.reflect_lines_loaded,
             boot_absent_assets: hello.boot_absent_assets,
             independent_conftests: hello.independent_conftests,
@@ -1849,6 +1854,7 @@ pub(crate) struct ColdCache<'a> {
     pub(crate) item_checks: Option<&'a BTreeMap<String, String>>,
     pub(crate) seed_sources: Option<&'a dyn pyrn_core::TreeSource>,
     pub(crate) trace_for_seed_only: bool,
+    pub(crate) untraced_tainted_files: Option<&'a BTreeSet<String>>,
     /// Defer coverage report generation and `--cov-fail-under` enforcement to a caller that
     /// combines this run's `.coverage` output with another lane (used by hybrid quarantine mode).
     pub(crate) skip_cov_reports: bool,
@@ -2741,6 +2747,15 @@ async fn execute_prepared_cold_run(
             queue.prefer_item_checks(checks, herm_w, &spawn_spec.extra_pytest_args);
         }
     }
+    if let Some(tainted_files) = cold_cache.untraced_tainted_files
+        && cfg.trace
+        && !cfg.collect_only
+        && !cfg.failed_first
+        && !cfg.last_failed
+        && cfg.maxfail.is_none_or(|limit| limit == 0)
+    {
+        queue.prefer_cacheable_before_tainted(tainted_files);
+    }
 
     if !cfg.collect_only && !cfg.ndjson && (cfg.live_progress || cfg.log_progress.is_some()) {
         queue.prepare_progress_estimates(&files);
@@ -3023,6 +3038,7 @@ struct PoolExecState {
     shared_queue: Arc<Mutex<AffinityWorkQueue>>,
     trace_for_seed_only: bool,
     poll_seed_veto: bool,
+    untraced_tainted_files: Option<Arc<BTreeSet<String>>>,
     item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
     shared_results: Arc<Mutex<Vec<TestRecord>>>,
     shared_collected: Arc<Mutex<Vec<String>>>,
@@ -3177,6 +3193,7 @@ impl PoolExecState {
             item_checks: None,
             trace_for_seed_only: false,
             poll_seed_veto: false,
+            untraced_tainted_files: None,
             shared_results: Arc::new(Mutex::new(Vec::new())),
             shared_collected: Arc::new(Mutex::new(Vec::new())),
             shared_traces: Arc::new(Mutex::new(Vec::new())),
@@ -3256,6 +3273,7 @@ impl PoolExecState {
         let trace = cfg.trace;
         let trace_for_seed_only = self.trace_for_seed_only;
         let poll_seed_veto = self.poll_seed_veto;
+        let untraced_tainted_files = self.untraced_tainted_files.clone();
         let trace_granularity = cfg.trace_granularity.clone();
         let trace_symbols = cfg.trace_symbols;
         let reflect_symbol_lines = cfg.reflect_symbol_lines.clone().map(Arc::new);
@@ -3311,6 +3329,7 @@ impl PoolExecState {
                 trace,
                 trace_for_seed_only,
                 poll_seed_veto,
+                untraced_tainted_files,
                 trace_granularity,
                 trace_symbols,
                 reflect_symbol_lines,
@@ -3594,7 +3613,7 @@ impl PoolExecState {
                             let chosen_idx = worker_pool.iter().rposition(|cand| {
                                 worker_compatible_with_paths(
                                     &cand.loaded_subdir_conftests,
-                                    cand.needs_recycle(),
+                                    cand.needs_recycle() || (cfg.trace && cand.ran_untraced_unit),
                                     paths,
                                     &conftest_scopes_snap,
                                 )
@@ -4240,6 +4259,10 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     state.trace_for_seed_only = cold_cache.trace_for_seed_only;
     state.poll_seed_veto =
         cold_cache.trace_for_seed_only && expected_count > 1 && !cfg.collect_only;
+    state.untraced_tainted_files = cold_cache
+        .untraced_tainted_files
+        .filter(|s| !s.is_empty())
+        .map(|s| Arc::new(s.clone()));
     state.item_checks = cold_cache
         .item_checks
         .and_then(|checks| PendingItemChecks::prepare(cfg, checks))
@@ -4388,6 +4411,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         loaded_subdir_conftests: BTreeSet::new(),
                         tainted_dynamic_plugin: false,
                         output_closed: false,
+                        ran_untraced_unit: false,
                         reflect_lines_loaded: hello.reflect_lines_loaded,
                         boot_absent_assets: hello.boot_absent_assets,
                         independent_conftests: hello.independent_conftests,
@@ -4447,6 +4471,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
                     output_closed: false,
+                    ran_untraced_unit: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -4512,6 +4537,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     loaded_subdir_conftests: BTreeSet::new(),
                     tainted_dynamic_plugin: false,
                     output_closed: false,
+                    ran_untraced_unit: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -4924,6 +4950,7 @@ async fn run_worker_loop(
     mut trace: bool,
     trace_for_seed_only: bool,
     poll_seed_veto: bool,
+    untraced_tainted_files: Option<Arc<BTreeSet<String>>>,
     trace_granularity: String,
     trace_symbols: bool,
     reflect_symbol_lines: Option<Arc<crate::protocol::ReflectSymbolLinesMap>>,
@@ -5094,6 +5121,48 @@ async fn run_worker_loop(
             trace = false;
             trace_backend_tracker.record(None);
         }
+        let inventory_session = !collection.inventory_splits.is_empty();
+        let unit_all_tainted = trace
+            && !inventory_session
+            && untraced_tainted_files.as_ref().is_some_and(|set| {
+                !unit.paths.is_empty() && unit.paths.iter().all(|p| set.contains(p))
+            });
+        // Never execute a traced cacheable unit on a worker that previously ran
+        // untraced code (which could have populated memoized dependency caches).
+        if trace && !unit_all_tainted && worker.ran_untraced_unit {
+            queue.lock().await.push_front(unit);
+            let Some(fresh_w) = recycle_slot_worker(
+                worker,
+                &spawn_spec,
+                &listener,
+                &queue,
+                &results,
+                &collect_errors,
+                &warning_store,
+                &failure_count,
+                maxfail,
+                &maxfail_notify,
+                ndjson,
+                &ndjson_emitted,
+                &audit_callback_flag,
+                trace,
+                &progress,
+                stdout_sink.clone(),
+            )
+            .await
+            else {
+                return (None, stats);
+            };
+            worker = fresh_w;
+            pending_changed_paths.clear();
+            sent_reflect_lines =
+                boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
+            continue;
+        }
+        let unit_trace = trace && !unit_all_tainted;
+        if trace && !unit_trace {
+            worker.ran_untraced_unit = true;
+        }
         let changed_to_send = std::mem::take(&mut pending_changed_paths);
         for p in &changed_to_send {
             worker.warm_files.remove(p);
@@ -5127,7 +5196,7 @@ async fn run_worker_loop(
             exclude_nodeids: unit.exclude_nodeids.clone().map(Box::new),
             fast_path,
             changed_paths: changed_to_send,
-            trace,
+            trace: unit_trace,
             trace_granularity: trace_granularity.clone(),
             trace_symbols,
             reflect_symbol_lines: unit_reflect_lines,
@@ -5146,7 +5215,7 @@ async fn run_worker_loop(
 
         let mut checks = match &item_checks {
             Some(pending)
-                if trace
+                if unit_trace
                     && stats.restarts == 0
                     && !worker.tainted_dynamic_plugin
                     && worker.unverified_audit_callback == Some(false) =>
@@ -5155,8 +5224,7 @@ async fn run_worker_loop(
             }
             _ => BTreeMap::new(),
         };
-        let inventory_session = !collection.inventory_splits.is_empty();
-        let mut poll_seed_veto = trace && poll_seed_veto && !inventory_session;
+        let mut poll_seed_veto = unit_trace && poll_seed_veto && !inventory_session;
         let mut dispatch = crate::scheduler::InventorySession::default();
         let wire = CheckedRunUnit {
             testrun_uid: &testrun_uid,
@@ -5523,6 +5591,7 @@ async fn run_worker_loop(
                         trace_backend,
                         collected_shared_reflection,
                         collection_reflection_paths,
+                        untraced_monitoring_suspended,
                         ..
                     } => {
                         if dispatch.awaiting_ack() {
@@ -5530,7 +5599,10 @@ async fn run_worker_loop(
                                 Some(("crashed", "unacknowledged inventory assignment".to_owned()));
                             break;
                         }
-                        if trace && unit_needs_backend {
+                        if untraced_monitoring_suspended {
+                            worker.ran_untraced_unit = true;
+                        }
+                        if unit_trace && unit_needs_backend {
                             trace_backend_tracker.record(if unit_id == unit.unit_id {
                                 trace_backend.as_deref()
                             } else {
@@ -5640,7 +5712,11 @@ async fn run_worker_loop(
                 && !unit_finished
                 && !worker.tainted_dynamic_plugin
                 && !collected_nodeids.is_empty()
-                && dynamic_plugin_flag.load(Ordering::Acquire)
+                && (dynamic_plugin_flag.load(Ordering::Acquire)
+                    || audit_callback_flag.load(Ordering::Acquire)
+                    || session_finalization_flag
+                        .needs_results
+                        .load(Ordering::Acquire))
             {
                 // Give a peer already running a long unit the same veto as
                 // the next dispatch. No acknowledgement or per-test wait.
@@ -5651,7 +5727,7 @@ async fn run_worker_loop(
             }
         }
 
-        if trace && unit_needs_backend && !unit_finished {
+        if unit_trace && unit_needs_backend && !unit_finished {
             trace_backend_tracker.record(None);
         }
 

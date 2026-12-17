@@ -1185,7 +1185,7 @@ pub(crate) fn parse_python_file_with_registry_scan(
             t.uses_django_db = true;
         }
         for m in &t.markers {
-            if config.tainted_markers.iter().any(|tm| tm == m) {
+            if config.is_tainted_marker(m) {
                 let tag = format!("marker:{m}");
                 if !t.taint_reasons.contains(&tag) {
                     t.taint_reasons.push(tag);

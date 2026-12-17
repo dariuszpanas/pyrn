@@ -2497,14 +2497,31 @@ pub async fn execute_unified_run_with_empty_exit_code(
             && opts.trace_out.is_none()
             && cached_count == 0
             && empty_cached_count == 0;
+        let cache_only_no_explicit_trace =
+            cas_opt.is_some() && !use_daemon && !run_cfg.trace && opts.trace_out.is_none();
+        let has_empty_candidate = has_empty_collection_candidate(&graph, &exec_cfg);
+        let permanently_tainted_files =
+            if cache_only_no_explicit_trace && !run_cfg.collect_only && opts.trace_in.is_none() {
+                collect_permanently_tainted_files(
+                    &graph,
+                    &files_to_run,
+                    &key_by_base_nodeid,
+                    exec_cfg.pure_static_collection_files.as_ref(),
+                    has_empty_candidate,
+                )
+            } else {
+                BTreeSet::new()
+            };
+        let all_remaining_permanently_tainted = !files_to_run.is_empty()
+            && !key_by_base_nodeid.is_empty()
+            && permanently_tainted_files.len() == files_to_run.len()
+            && !has_empty_candidate;
         // An existing trace may carry stronger backend guarantees, and a
         // pure collection candidate can still seed a verified empty result.
         let skip_seed_trace = trace_for_seed_only
             && !run_cfg.collect_only
             && opts.trace_in.is_none()
-            && dynamic_idx.is_empty()
-            && exec_cfg.pure_static_collection_files.is_none()
-            && static_cwd_blocks_all_results(&graph, &files_to_run, &key_by_base_nodeid);
+            && all_remaining_permanently_tainted;
         if cas_opt.is_some() && !skip_seed_trace {
             exec_cfg.trace = true;
             exec_cfg.trace_symbols = true;
@@ -2512,6 +2529,20 @@ pub async fn execute_unified_run_with_empty_exit_code(
         }
         if exec_cfg.trace {
             extend_trace_plan(&mut exec_cfg, &graph, use_daemon, cold_project.is_some());
+            if all_remaining_permanently_tainted && cache_only_no_explicit_trace {
+                // Warm `--cache` runs with speculative hits still verify audit callbacks
+                // without arming sys.monitoring; `--tia --cache` runs still emit dynamic
+                // TIA traces via repo-only PY_START + audit + env without CALL overhead.
+                let directive = if opts.tia {
+                    "\0skip-call-monitoring:v1"
+                } else {
+                    "\0skip-monitoring:v1"
+                };
+                exec_cfg
+                    .reflect_symbol_lines
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(directive.to_owned(), Vec::new());
+            }
         }
         let can_stream_live = emit_ndjson_after && cached_count == 0 && empty_cached_count == 0;
         exec_cfg.ndjson = can_stream_live;
@@ -2535,6 +2566,18 @@ pub async fn execute_unified_run_with_empty_exit_code(
             {
                 lines.insert("\0item-inputs:v1".to_owned(), Vec::new());
             }
+        }
+        if exec_cfg.trace
+            && cache_only_no_explicit_trace
+            && !opts.tia
+            && !skip_seed_trace
+            && !all_remaining_permanently_tainted
+            && !run_cfg.collect_only
+            && opts.trace_in.is_none()
+            && item_permits.values().all(|permit| permit == "capture")
+            && let Some(lines) = exec_cfg.reflect_symbol_lines.as_mut()
+        {
+            lines.insert("\0suspend-tainted-tail:v1".to_owned(), Vec::new());
         }
         let mut rep = if use_daemon {
             let (r, streamed) = daemon::execute_via_daemon_with_cache_hits_defer_finish(
@@ -2567,6 +2610,13 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 seed_sources: Some(&tree),
                 trace_for_seed_only: trace_for_seed_only
                     && item_permits.values().all(|permit| permit == "capture"),
+                untraced_tainted_files: (cache_only_no_explicit_trace
+                    && !opts.tia
+                    && !skip_seed_trace
+                    && !all_remaining_permanently_tainted
+                    && !permanently_tainted_files.is_empty()
+                    && item_permits.values().all(|permit| permit == "capture"))
+                .then_some(&permanently_tainted_files),
                 skip_cov_reports: false,
             };
             supervisor::execute_cold_run_with_exclusions_and_auth_config(
@@ -2626,6 +2676,9 @@ pub async fn execute_unified_run_with_empty_exit_code(
             let mut fallback_cfg = exec_cfg.clone();
             if let Some(lines) = fallback_cfg.reflect_symbol_lines.as_mut() {
                 lines.remove("\0item-inputs:v1");
+                lines.remove("\0skip-monitoring:v1");
+                lines.remove("\0skip-call-monitoring:v1");
+                lines.remove("\0suspend-tainted-tail:v1");
             }
             fallback_cfg.ndjson = false;
             fallback_cfg.pure_static_collection_files = None;
@@ -3705,39 +3758,186 @@ fn has_explicit_pytest_config_arg(
         .is_some_and(|s| discovery::has_explicit_config_file_arg(&discovery::split_shell_tokens(s)))
 }
 
-/// The worker cannot attest to the historical `+cwd_abspath` guarantee.
-/// Only rely on a module-level reason on the test itself or a direct static
-/// import. A taint from a fixture, an indirect edge or a conditional call
-/// can disappear when the graph is rebuilt with observations.
-fn static_cwd_blocks_all_results(
+fn is_pep578_audited_static_taint_reason(reason: &str) -> bool {
+    let Some(callee) = reason.strip_prefix("call:") else {
+        return false;
+    };
+    matches!(
+        callee,
+        "subprocess.run"
+            | "subprocess.Popen"
+            | "subprocess.call"
+            | "subprocess.check_output"
+            | "subprocess.check_call"
+            | "Popen"
+            | "os.popen"
+            | "create_subprocess_exec"
+            | "create_subprocess_shell"
+    ) || callee.ends_with(".Popen")
+        || callee.ends_with(".create_subprocess_exec")
+        || callee.ends_with(".create_subprocess_shell")
+}
+
+/// True iff a static taint tag can never be discharged by worker-emitted dynamic traces.
+fn is_worker_unclearable_static_taint(reason: &str) -> bool {
+    !reason.starts_with("call:reflect.")
+        && !reason.starts_with("network:reflect.")
+        && !reason.starts_with("unresolved_namespace:")
+        && !reason.starts_with("dynamic:")
+        && !reason.starts_with("runtime:")
+        && reason != "network:getattr.request.ctx"
+        && !is_pep578_audited_static_taint_reason(reason)
+}
+
+fn has_empty_collection_candidate(graph: &DependencyGraph, exec_cfg: &RunConfig) -> bool {
+    let Some(pure) = exec_cfg.pure_static_collection_files.as_ref() else {
+        return false;
+    };
+    if pure.is_empty() {
+        return false;
+    }
+    if exec_cfg.markers.is_some()
+        || exec_cfg.keyword.is_some()
+        || exec_cfg.priority_empty_candidates.is_some()
+    {
+        return true;
+    }
+    let has_mk_token = collect_effective_pytest_option_tokens(exec_cfg)
+        .iter()
+        .any(|t| {
+            t == "-m"
+                || t == "-k"
+                || t.starts_with("-m=")
+                || t.starts_with("-k=")
+                || (t.starts_with("-m") && !t.starts_with("--") && t.len() > 2)
+                || (t.starts_with("-k") && !t.starts_with("--") && t.len() > 2)
+        });
+    if has_mk_token {
+        return true;
+    }
+    pure.iter()
+        .any(|f| graph.tests_by_file.get(f).is_none_or(Vec::is_empty))
+}
+
+/// Collect permanent module-level static taints reachable from `file` solely through
+/// module-scoped static imports, package inits, conftests, and Django category hubs.
+/// A taint from an indirect symbol-scoped edge or conditional call can disappear when
+/// the graph is rebuilt with observations, so only unconditional module taints qualify.
+fn permanent_module_taints_for_file<'a>(
+    graph: &'a DependencyGraph,
+    file: &'a str,
+) -> BTreeSet<&'a str> {
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<&'a str> = std::collections::VecDeque::new();
+    let mut out: BTreeSet<&'a str> = BTreeSet::new();
+    visited.insert(file);
+    queue.push_back(file);
+    while let Some(curr) = queue.pop_front() {
+        if let Some(parsed) = graph.py_files.get(curr) {
+            for r in &parsed.module_taint_reasons {
+                if is_worker_unclearable_static_taint(r) {
+                    out.insert(r.as_str());
+                }
+            }
+        }
+        if let Some(edges) = graph.forward_deps.get(curr) {
+            for (target, edge) in edges {
+                if edge.caller_symbols.is_none()
+                    && (edge.kinds.contains(&EdgeKind::StaticImport)
+                        || edge.kinds.contains(&EdgeKind::PackageInit)
+                        || edge.kinds.contains(&EdgeKind::ConftestFile)
+                        || edge.kinds.contains(&EdgeKind::DjangoDbModels)
+                        || edge.kinds.contains(&EdgeKind::DjangoDbMigrations)
+                        || edge.kinds.contains(&EdgeKind::DjangoSettings))
+                    && visited.insert(target.as_str())
+                {
+                    queue.push_back(target.as_str());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn test_is_permanently_statically_tainted(
+    graph: &DependencyGraph,
+    record: &TestCacheKeyRecord,
+    module_taints: &BTreeSet<&str>,
+) -> bool {
+    let pyrn_core::CacheSafety::TaintedAlwaysRun { reasons } = &record.safety else {
+        return false;
+    };
+    if reasons.iter().any(|r| {
+        r.starts_with("marker:")
+            || r.starts_with("fixture:")
+            || r == "parse_fallback"
+            || r.starts_with("parse_fallback:")
+            || r == "config_error"
+            || r == "duplicate_test_definition"
+            || r == "unindexed_existence_probe"
+            || r.starts_with("unindexed_closure_dep:")
+    }) {
+        return true;
+    }
+    if reasons.iter().any(|r| module_taints.contains(r.as_str())) {
+        return true;
+    }
+    graph
+        .tests_by_file
+        .get(&record.file_path)
+        .is_some_and(|idxs| {
+            idxs.iter().any(|&i| {
+                graph.tests[i].nodeid == record.nodeid
+                    && graph.tests[i].taint_reasons.iter().any(|r| {
+                        is_worker_unclearable_static_taint(r)
+                            && reasons.iter().any(|rec_r| rec_r == r)
+                    })
+            })
+        })
+}
+
+/// Return files in `files_to_run` whose every remaining static test in `keys` is
+/// permanently statically `TaintedAlwaysRun` and cannot be cleared by worker tracing
+/// or seed an empty-collection cache entry.
+fn collect_permanently_tainted_files(
     graph: &DependencyGraph,
     files: &[String],
     keys: &BTreeMap<String, TestCacheKeyRecord>,
-) -> bool {
-    let cwd_assignment = |path: &str| {
-        graph.py_files.get(path).is_some_and(|p| {
-            !p.cwd_abspath_lines.is_empty()
-                && p.module_taint_reasons
-                    .iter()
-                    .any(|r| r == "call:cwd_abspath")
-        })
-    };
-    !keys.is_empty()
-        && keys.values().all(|record| {
-            matches!(&record.safety, pyrn_core::CacheSafety::TaintedAlwaysRun { reasons }
-                if reasons.iter().any(|r| r == "call:cwd_abspath"))
-        })
-        && files.iter().all(|file| {
-            cwd_assignment(file)
-                || graph.forward_deps.get(file).is_some_and(|edges| {
-                    edges.iter().any(|(target, edge)| {
-                        edge.caller_symbols.is_none()
-                            && (edge.kinds.contains(&EdgeKind::StaticImport)
-                                || edge.kinds.contains(&EdgeKind::PackageInit))
-                            && cwd_assignment(target)
-                    })
-                })
-        })
+    pure_static_collection_files: Option<&BTreeSet<String>>,
+    has_empty_candidate: bool,
+) -> BTreeSet<String> {
+    if keys.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut keys_by_file: BTreeMap<&str, Vec<&TestCacheKeyRecord>> = BTreeMap::new();
+    for rec in keys.values() {
+        keys_by_file
+            .entry(rec.file_path.as_str())
+            .or_default()
+            .push(rec);
+    }
+    let mut result = BTreeSet::new();
+    for file in files {
+        if has_empty_candidate
+            && pure_static_collection_files.is_some_and(|pure| pure.contains(file))
+        {
+            continue;
+        }
+        let Some(file_keys) = keys_by_file.get(file.as_str()) else {
+            continue;
+        };
+        if file_keys.is_empty() {
+            continue;
+        }
+        let module_taints = permanent_module_taints_for_file(graph, file);
+        if file_keys
+            .iter()
+            .all(|rec| test_is_permanently_statically_tainted(graph, rec, &module_taints))
+        {
+            result.insert(file.clone());
+        }
+    }
+    result
 }
 
 fn lower_tiers_to_dual_seed(effective_tier: ConfidenceTier) -> &'static [ConfidenceTier] {

@@ -1836,6 +1836,9 @@ def _top_sym_from_qualname(qualname: str) -> str:
     return qualname.split(".", 1)[0]
 
 _FIXTURE_IMPORT_PREFIX = "\x00fixture-import:"
+_SKIP_CALL_MONITORING_KEY = "\x00skip-call-monitoring:v1"
+_SKIP_MONITORING_KEY = "\x00skip-monitoring:v1"
+_SUSPEND_TAINTED_TAIL_KEY = "\x00suspend-tainted-tail:v1"
 
 def _looks_like_test_rel(rel_path: str) -> bool:
     base = rel_path.rsplit("/", 1)[-1]
@@ -1924,6 +1927,15 @@ class _WorkerTracer:
         self._fixture_sources: set[str] = set()
         self._fixture_modules: set[str] = set()
         self._reflective = self._reflective_symbols(reflect_symbol_lines)
+        self._skip_call_monitoring = self._has_plan_directive(
+            reflect_symbol_lines, _SKIP_CALL_MONITORING_KEY
+        )
+        self._skip_monitoring = self._has_plan_directive(
+            reflect_symbol_lines, _SKIP_MONITORING_KEY
+        )
+        self._suspend_tainted_tail = self._has_plan_directive(
+            reflect_symbol_lines, _SUSPEND_TAINTED_TAIL_KEY
+        )
         if type(reflect_symbol_lines) is dict:
             for key, spans in reflect_symbol_lines.items():
                 if type(key) is str and key.startswith(_FIXTURE_IMPORT_PREFIX) and spans == []:
@@ -1953,6 +1965,15 @@ class _WorkerTracer:
             _rn if _rn.endswith(os.sep) else _rn + os.sep,
         )
         self._installed = False
+        self._full_suspend_depth: int = 0
+        self._call_suspend_depth: int = 0
+        self._item_suspended: bool = False
+        self._item_was_suspended: bool = False
+        self._allow_item_taint_suspend: bool = False
+        self._unit_suspended_monitoring: bool = False
+        self._paused: bool = False
+        self._monitoring_mode: str = "off"
+        self._repo_only_disabled_any: bool = False
 
     @property
     def benign_external_prefixes(self) -> tuple[str, ...]:
@@ -2068,7 +2089,88 @@ class _WorkerTracer:
         if self._fixture_capture_stack:
             for frame in self._fixture_capture_stack:
                 frame["taint"].add(reason)
+        if (
+            self._allow_item_taint_suspend
+            and not self._item_suspended
+            and cap is self.active
+            and cap.child_launch is None
+        ):
+            self._suspend_active_item()
 
+    def _desired_monitoring_mode(self) -> str:
+        if (
+            self.tool_id is None
+            or not self._installed
+            or self._paused
+            or self._skip_monitoring
+            or self._full_suspend_depth > 0
+            or self._item_suspended
+        ):
+            return "off"
+        if self._skip_call_monitoring or self._call_suspend_depth > 0:
+            return "repo_only"
+        return "full"
+
+    def _sync_monitoring_mode(self) -> None:
+        desired = self._desired_monitoring_mode()
+        prev = self._monitoring_mode
+        if desired == prev:
+            return
+        if self.tool_id is None:
+            self._monitoring_mode = "off"
+            return
+        monitor = sys.monitoring
+        slot = self.tool_id
+        if desired == "off":
+            monitor.set_events(slot, 0)
+            monitor.register_callback(slot, monitor.events.PY_START, None)
+            monitor.register_callback(slot, monitor.events.CALL, None)
+            monitor.register_callback(slot, monitor.events.PY_RETURN, None)
+            monitor.register_callback(slot, monitor.events.PY_RESUME, None)
+        elif desired == "repo_only":
+            monitor.register_callback(slot, monitor.events.CALL, None)
+            monitor.register_callback(slot, monitor.events.PY_RETURN, None)
+            monitor.register_callback(slot, monitor.events.PY_RESUME, None)
+            monitor.register_callback(slot, monitor.events.PY_START, self._on_start_repo_only)
+            monitor.set_events(slot, monitor.events.PY_START)
+        else:
+            self._recent_code = None
+            self._calls.last_return = None
+            monitor.register_callback(slot, monitor.events.PY_START, self._on_start)
+            monitor.register_callback(slot, monitor.events.CALL, self._calls.on_call)
+            monitor.register_callback(slot, monitor.events.PY_RETURN, self._on_py_return)
+            monitor.register_callback(slot, monitor.events.PY_RESUME, self._calls.replay_body)
+            monitor.set_events(slot, monitor.events.PY_START)
+            if self._repo_only_disabled_any:
+                # Clear DISABLE bits recorded on non-project code during repo_only so
+                # dependency CALL observation works cleanly afterward.
+                self._repo_only_disabled_any = False
+                monitor.restart_events()
+        self._monitoring_mode = desired
+
+    def suspend_monitoring(self) -> None:
+        self._full_suspend_depth += 1
+        self._sync_monitoring_mode()
+
+    def resume_monitoring(self) -> None:
+        if self._full_suspend_depth > 0:
+            self._full_suspend_depth -= 1
+        self._sync_monitoring_mode()
+
+    def suspend_call_monitoring(self) -> None:
+        self._call_suspend_depth += 1
+        self._sync_monitoring_mode()
+
+    def resume_call_monitoring(self) -> None:
+        if self._call_suspend_depth > 0:
+            self._call_suspend_depth -= 1
+        self._sync_monitoring_mode()
+
+    def _suspend_active_item(self) -> None:
+        self._item_suspended = True
+        self._item_was_suspended = True
+        self._unit_suspended_monitoring = True
+        self._sync_monitoring_mode()
 
     def begin_boot_capture(self) -> None:
         self.install()
@@ -2082,6 +2184,7 @@ class _WorkerTracer:
         self._calls.reset_pending()
         self.collect_cap = self._unit_collect_cap = _CollectionCapture()
         self.collection_reflections = 0
+        self._unit_suspended_monitoring = False
 
     def end_collect(self) -> None:
         self.collect_cap = None
@@ -2090,8 +2193,13 @@ class _WorkerTracer:
         global _ACTIVE_TRACER
         _ACTIVE_TRACER = self
         if self._installed:
+            self._paused = False
+            self._item_suspended = False
+            self._sync_monitoring_mode()
             return
         self._installed = True
+        self._paused = False
+        self._item_suspended = False
         if _getframe is None:
             self._set_backend()
             return
@@ -2106,18 +2214,17 @@ class _WorkerTracer:
             except ValueError:
                 continue
             self.tool_id = slot
-            monitor.register_callback(slot, monitor.events.PY_START, self._on_start)
-            monitor.register_callback(slot, monitor.events.CALL, self._calls.on_call)
-            monitor.register_callback(slot, monitor.events.PY_RETURN, self._on_py_return)
-            monitor.register_callback(slot, monitor.events.PY_RESUME, self._calls.replay_body)
-            monitor.set_events(slot, monitor.events.PY_START)
+            self._sync_monitoring_mode()
             break
         self._set_backend()
 
     def _set_backend(self) -> None:
-        mode = "sys.monitoring.PY_START" if self.tool_id is not None else "no-sys-monitoring"
+        if self._skip_monitoring or self._skip_call_monitoring:
+            mode = "no-call-monitoring"
+        else:
+            mode = "sys.monitoring.PY_START" if self.tool_id is not None else "no-sys-monitoring"
         self.backend = f"{mode}({self.granularity})+audit+environ"
-        if self.capture_symbols:
+        if self.capture_symbols and not (self._skip_monitoring or self._skip_call_monitoring):
             self.backend += "+symbols"
 
     def _observe_metadata_lookup(self, frame):
@@ -2188,6 +2295,35 @@ class _WorkerTracer:
             self._record_import_code_hit(rel, code, symlink)
         return None
 
+    def _on_start_repo_only(self, code: CodeType, offset: int):
+        if _ACTIVE_TRACER is not self:
+            return None
+        cap = self.active
+        if cap is not None and code.co_name != "find_distributions":
+            if self._recent_code is code:
+                return None
+            ref = cap.seen_entries.get(id(code))
+            if ref is not None and ref() is code:
+                self._recent_code = code
+                return None
+        if code.co_name == "find_distributions":
+            self._observe_metadata_lookup(_getframe(1))
+            if self._repo_code_path(code)[0] is None:
+                return None
+        rel, symlink = self._repo_code_path(code)
+        if rel is None:
+            self._repo_only_disabled_any = True
+            return sys.monitoring.DISABLE
+        if cap is not None:
+            self._recent_code = code
+            self._record_repo_hit(cap, rel, code, symlink)
+            key = id(code)
+            if self._skip_call_monitoring or key in self._calls.armed or key in self._calls.deferred:
+                cap.seen_entries[key] = weakref.ref(code)
+        elif self.collect_cap is not None:
+            self._record_import_code_hit(rel, code, symlink)
+        return None
+
     def watch_child_return(self) -> None:
         if self.tool_id is not None:
             monitor = sys.monitoring
@@ -2204,6 +2340,12 @@ class _WorkerTracer:
 
     def pause(self) -> None:
         global _ACTIVE_TRACER
+        self._paused = True
+        self._item_suspended = False
+        self._allow_item_taint_suspend = False
+        if self._unit_suspended_monitoring:
+            self.untraced_imports_occurred = True
+        self._sync_monitoring_mode()
         self.active = None
         self.collect_cap = None
         self._active_item = None
@@ -2216,11 +2358,24 @@ class _WorkerTracer:
             return set()
         return {name for name in plan if type(name) is str and not name.startswith("\0")}
 
+    @staticmethod
+    def _has_plan_directive(plan, key: str) -> bool:
+        return type(plan) is dict and key in plan
+
     def resume(self, granularity: str, capture_symbols: bool, reflect_symbol_lines=None) -> None:
         self.granularity = granularity
         self.capture_symbols = capture_symbols or granularity == "symbol"
         if reflect_symbol_lines is not None:
             self._reflective = self._reflective_symbols(reflect_symbol_lines)
+            self._skip_call_monitoring = self._has_plan_directive(
+                reflect_symbol_lines, _SKIP_CALL_MONITORING_KEY
+            )
+            self._skip_monitoring = self._has_plan_directive(
+                reflect_symbol_lines, _SKIP_MONITORING_KEY
+            )
+            self._suspend_tainted_tail = self._has_plan_directive(
+                reflect_symbol_lines, _SUSPEND_TAINTED_TAIL_KEY
+            )
         self.install()
         self._set_backend()
 
@@ -2236,6 +2391,13 @@ class _WorkerTracer:
                 monitor.set_local_events(slot, _CHILD_RUN, 0)
             monitor.free_tool_id(slot)
         self._installed = False
+        self._monitoring_mode = "off"
+        self._repo_only_disabled_any = False
+        self._full_suspend_depth = 0
+        self._call_suspend_depth = 0
+        self._item_suspended = False
+        self._item_was_suspended = False
+        self._allow_item_taint_suspend = False
 
     def on_invalidate(self, changed_paths: list[str]) -> None:
         """Drop stale per-file import captures and reloaded repo code objects on daemon invalidation."""
@@ -2474,7 +2636,7 @@ class _WorkerTracer:
             return "dynamic:hypothesis_marker_unverified"
         return None
 
-    def begin_test(self, item: Any) -> None:
+    def begin_test(self, item: Any, *, allow_taint_suspend: bool = False) -> None:
         rel_file = _normalize_repo_rel(getattr(item, "path", ""), self.root_str, self.root_lower)
         if rel_file is None:
             rel_file = str(getattr(item, "path", "")).replace("\\", "/")
@@ -2505,6 +2667,9 @@ class _WorkerTracer:
         self._recent_code = None
         self._active_item = item
         self._calls.reset_pending()
+        self._allow_item_taint_suspend = allow_taint_suspend
+        self._item_suspended = False
+        self._item_was_suspended = False
         self.active = _ActiveTestCapture(
             nodeid=item.nodeid,
             file_path=rel_file,
@@ -2513,13 +2678,22 @@ class _WorkerTracer:
             taint_reasons=taints,
             start_ns=time.perf_counter_ns(),
         )
+        if allow_taint_suspend and taints:
+            self._suspend_active_item()
+        else:
+            self._sync_monitoring_mode()
 
     def end_test(self, outcome: str) -> dict[str, Any] | None:
         self._recent_code = None
+        was_suspended = self._item_was_suspended
+        self._item_suspended = False
+        self._item_was_suspended = False
+        self._allow_item_taint_suspend = False
         cap = self.active
         self.active = None
         if cap is None:
             self._active_item = None
+            self._sync_monitoring_mode()
             return None
         # An inherited launch and this one may have the same set-valued
         # process taint. Check inherited observations separately before union.
@@ -2535,6 +2709,9 @@ class _WorkerTracer:
                 - cap.executed_py_files - cap.read_assets
             )
         self._merge_collection_capture(cap)
+        if was_suspended:
+            cap.taint_reasons.add("dynamic:seed_trace_omitted")
+        self._sync_monitoring_mode()
         if own_taints is not None:
             if cap.taint_reasons:
                 cap.child_launch = None

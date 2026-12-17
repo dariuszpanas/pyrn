@@ -1417,6 +1417,42 @@ impl AffinityWorkQueue {
         }
     }
 
+    /// Place units that still need cache-seed tracing ahead of 100%-permanently-tainted units
+    /// so workers finish traced units before disarming monitoring, avoiding unnecessary recycles.
+    /// Preserves explicit `priority` units and relative order within each group.
+    pub(crate) fn prefer_cacheable_before_tainted(
+        &mut self,
+        untraced_tainted_files: &BTreeSet<String>,
+    ) {
+        if untraced_tainted_files.is_empty() {
+            return;
+        }
+        let reorder = |lane: &mut VecDeque<WorkUnit>| {
+            if lane.len() < 2 {
+                return;
+            }
+            let is_all_tainted = |u: &WorkUnit| {
+                !u.priority
+                    && !u.paths.is_empty()
+                    && u.paths.iter().all(|p| untraced_tainted_files.contains(p))
+            };
+            let mut front = VecDeque::with_capacity(lane.len());
+            let mut back = VecDeque::new();
+            while let Some(u) = lane.pop_front() {
+                if is_all_tainted(&u) {
+                    back.push_back(u);
+                } else {
+                    front.push_back(u);
+                }
+            }
+            front.extend(back);
+            *lane = front;
+        };
+        reorder(&mut self.hermetic);
+        reorder(&mut self.sqlite_django);
+        reorder(&mut self.serial_external);
+    }
+
     /// Start at most one intact unit early, before unrelated imports can taint
     /// its live assertion checks. An existing offer takes precedence over learning
     /// inputs for a later run. Never split a batch or displace explicit priority.
@@ -5274,5 +5310,55 @@ def ordinary(fn):
         assert_eq!((s_herm, s_sqlite), (0, 0));
         assert!(serial_q.has_serial_external());
         assert!(!serial_q.pending_inventory_session());
+    }
+
+    #[test]
+    fn prefer_cacheable_before_tainted_preserves_priority_and_relative_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mk_file = |name: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, "def test_x():\n    assert True\n").unwrap();
+            DiscoveredFile {
+                rel_path: name.to_owned(),
+                abs_path: p,
+                lane: ResourceLane::Hermetic,
+                estimated_tests: 1,
+                line_count: 2,
+                has_module_fixture: false,
+                package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
+            }
+        };
+        let files = vec![
+            mk_file("test_a_tainted.py"),
+            mk_file("test_b_clean.py"),
+            mk_file("test_c_tainted.py"),
+            mk_file("test_d_clean.py"),
+        ];
+        let history = TimingHistory::default();
+        let (mut queue, _, _) = AffinityWorkQueue::build(&files, &history, 1, false, None, None);
+        // Mark the first tainted file as priority to verify priority stays ahead of everything.
+        if let Some(u) = queue
+            .hermetic
+            .iter_mut()
+            .find(|u| u.paths == vec!["test_a_tainted.py".to_owned()])
+        {
+            u.priority = true;
+        }
+        let tainted: BTreeSet<String> = ["test_a_tainted.py", "test_c_tainted.py"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        queue.prefer_cacheable_before_tainted(&tainted);
+        let order: Vec<&str> = queue.hermetic.iter().map(|u| u.paths[0].as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "test_a_tainted.py",
+                "test_b_clean.py",
+                "test_d_clean.py",
+                "test_c_tainted.py",
+            ]
+        );
     }
 }

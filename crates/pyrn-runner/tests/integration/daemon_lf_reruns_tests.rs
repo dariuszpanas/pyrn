@@ -1620,6 +1620,7 @@ async fn reruns_preserves_daemon_coverage_skips_timeouts_and_breaks_on_worker_er
         loaded_subdir_conftests: std::collections::BTreeSet::new(),
         tainted_dynamic_plugin: false,
         output_closed: false,
+        ran_untraced_unit: false,
         reflect_lines_loaded: false,
         boot_absent_assets: Some(Vec::new()),
         independent_conftests: None,

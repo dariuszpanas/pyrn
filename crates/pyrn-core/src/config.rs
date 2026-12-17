@@ -310,6 +310,14 @@ impl Default for PyrnConfig {
     }
 }
 
+impl PyrnConfig {
+    /// True when `marker` statically taints a test from CAS result reuse.
+    /// The built-in `no_cache` marker is always tainted even when not listed in `pyrn.toml`.
+    pub fn is_tainted_marker(&self, marker: &str) -> bool {
+        marker == "no_cache" || self.tainted_markers.iter().any(|tm| tm == marker)
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PyrnTomlFile {

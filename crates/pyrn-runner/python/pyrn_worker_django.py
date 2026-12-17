@@ -16,6 +16,7 @@ class WorkerServices(NamedTuple):
     """Worker-owned trace and import state shared with this module."""
 
     without_active_tracer: Callable[[], Any]
+    without_call_monitoring: Callable[[], Any]
     env_get: Callable[[str], str | None]
     environment: Callable[[frozenset[str]], dict[str, str]]
     is_under_dir: Callable[[str, str], bool]
@@ -869,13 +870,14 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
             previous_build = in_template_build[0]
             in_template_build[0] = True
             try:
-                return original_create_test_db(
-                    self,
-                    verbosity=verbosity,
-                    autoclobber=autoclobber,
-                    serialize=serialize,
-                    keepdb=keepdb,
-                )
+                with worker.without_call_monitoring():
+                    return original_create_test_db(
+                        self,
+                        verbosity=verbosity,
+                        autoclobber=autoclobber,
+                        serialize=serialize,
+                        keepdb=keepdb,
+                    )
             finally:
                 in_template_build[0] = previous_build
 
@@ -1108,7 +1110,8 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
 
             in_template_build[0] = True
             try:
-                res = original_migrate_handle(self, *args, **options)
+                with worker.without_call_monitoring():
+                    res = original_migrate_handle(self, *args, **options)
             finally:
                 in_template_build[0] = False
 

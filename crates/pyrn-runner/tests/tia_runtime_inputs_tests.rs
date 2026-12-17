@@ -147,7 +147,15 @@ def test_narrow():
     let mixed = execute_unified_run(&opts).await.unwrap();
     assert_eq!((mixed.report.failed, mixed.report.passed), (1, 1));
     assert_eq!(mixed.report.tests_tainted, 2);
-    assert_eq!(mixed.report.traces.len(), 2);
+    assert_eq!(
+        mixed
+            .report
+            .traces
+            .iter()
+            .map(|t| t.nodeid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["test_narrow.py::test_narrow"]
+    );
     let warm = execute_unified_run(&opts).await.unwrap();
     assert_eq!(
         (warm.report.failed, warm.report.tests_cached),

@@ -329,6 +329,9 @@ pub enum WorkerEvent {
         collection_reflection_paths: Vec<String>,
         #[serde(default)]
         unverified_audit_callback: bool,
+        /// True when a seed-only unit suspended monitoring on a tainted tail item.
+        #[serde(default)]
+        untraced_monitoring_suspended: bool,
     },
     SessionClosed {
         unverified_audit_callback: bool,

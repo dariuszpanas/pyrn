@@ -3474,7 +3474,7 @@ impl DependencyGraph {
                             if mk == "django_db" {
                                 t_uses_db = true;
                             }
-                            if config.project.tainted_markers.iter().any(|tm| tm == mk) {
+                            if config.project.is_tainted_marker(mk) {
                                 let tag = format!("marker:{mk}");
                                 if !t_node.taint_reasons.contains(&tag) {
                                     t_node.taint_reasons.push(tag);
@@ -3564,7 +3564,7 @@ impl DependencyGraph {
                                     t_uses_db = true;
                                 }
                                 for m in &local_fx.markers {
-                                    if config.project.tainted_markers.iter().any(|tm| tm == m) {
+                                    if config.project.is_tainted_marker(m) {
                                         let tag = format!("marker:{m}");
                                         if !t_node.taint_reasons.contains(&tag) {
                                             t_node.taint_reasons.push(tag);
@@ -3639,7 +3639,7 @@ impl DependencyGraph {
                                     t_uses_db = true;
                                 }
                                 for m in &provider.markers {
-                                    if config.project.tainted_markers.iter().any(|tm| tm == m) {
+                                    if config.project.is_tainted_marker(m) {
                                         let tag = format!("marker:{m}");
                                         if !t_node.taint_reasons.contains(&tag) {
                                             t_node.taint_reasons.push(tag);
@@ -3780,12 +3780,7 @@ impl DependencyGraph {
                                             t_uses_db = true;
                                         }
                                         for m in &tgt_fx.markers {
-                                            if config
-                                                .project
-                                                .tainted_markers
-                                                .iter()
-                                                .any(|tm| tm == m)
-                                            {
+                                            if config.project.is_tainted_marker(m) {
                                                 let tag = format!("marker:{m}");
                                                 if !t_node.taint_reasons.contains(&tag) {
                                                     t_node.taint_reasons.push(tag);
@@ -11687,7 +11682,7 @@ fn propagate_indirect_testcase_traits(
                 if !t.markers.contains(m) {
                     t.markers.push(m.clone());
                 }
-                if project.tainted_markers.iter().any(|tm| tm == m) {
+                if project.is_tainted_marker(m) {
                     let tag = format!("marker:{m}");
                     if !t.taint_reasons.contains(&tag) {
                         t.taint_reasons.push(tag);

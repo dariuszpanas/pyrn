@@ -3639,7 +3639,22 @@ finally:
             .await
             .expect("run with rebound Windows path function");
         assert_eq!(rebound.report.exit_code, 0, "{:?}", rebound.report.results);
-        let version_trace = rebound
+        assert!(
+            rebound.report.traces.is_empty(),
+            "cache-only warm run skips monitoring on permanently tainted remaining unit: {:?}",
+            rebound.report.traces
+        );
+        let mut traced_opts = opts.clone();
+        traced_opts.run.trace = true;
+        let rebound_traced = execute_unified_run_with_env(&traced_opts, Some(&env))
+            .await
+            .expect("explicit trace run with rebound Windows path function");
+        assert_eq!(
+            rebound_traced.report.exit_code, 0,
+            "{:?}",
+            rebound_traced.report.results
+        );
+        let version_trace = rebound_traced
             .report
             .traces
             .iter()
@@ -3649,7 +3664,7 @@ finally:
             version_trace.read_assets.iter().any(|p| p == "VERSION"),
             "{version_trace:?}"
         );
-        assert!(!rebound.report.trace_cwd_abspath_verified);
+        assert!(!rebound_traced.report.trace_cwd_abspath_verified);
         let rebound_warm = execute_unified_run_with_env(&opts, Some(&env))
             .await
             .expect("repeat with rebound Windows path function");
