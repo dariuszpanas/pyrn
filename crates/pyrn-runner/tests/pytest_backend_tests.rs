@@ -2819,7 +2819,74 @@ def test_pass_then_teardown_crash(crash_in_teardown):
         crash_out.report.results
     );
 
-    // 7. `--backend=auto` tiny suite strips `-n 2` and runs serially without PYTEST_XDIST_WORKER.
+    // 7. Module-level collection skips (`pytest.skip(..., allow_module_level=True)` and
+    //    `pytest.importorskip(...)`) under `-n 2` are forwarded from xdist workers and
+    //    deduplicated cleanly into `collection_skips` and `report.skipped`.
+    let skip_repo = tmp.path().join("skip_xdist_repo");
+    let skip_cache = tmp.path().join("skip_xdist_cache");
+    fs::create_dir_all(skip_repo.join("tests")).unwrap();
+    fs::write(
+        skip_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = -n 2\n",
+    )
+    .unwrap();
+    fs::write(
+        skip_repo.join("tests/test_mod_skip.py"),
+        "import pytest\npytest.skip('optional dep', allow_module_level=True)\n",
+    )
+    .unwrap();
+    fs::write(
+        skip_repo.join("tests/test_importorskip.py"),
+        "import pytest\npytest.importorskip('definitely_missing_pyrn_dep_xyz')\n",
+    )
+    .unwrap();
+    fs::write(
+        skip_repo.join("tests/test_present.py"),
+        "import os\ndef test_present():\n    assert os.environ.get('PYTEST_XDIST_WORKER', '').startswith('gw')\n",
+    )
+    .unwrap();
+    let mut skip_cfg = base_run_config(&skip_repo, &skip_cache, &python);
+    skip_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    let skip_out = execute_unified_run(&UnifiedRunOptions {
+        run: skip_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(skip_out.report.exit_code, 0, "{:?}", skip_out.report);
+    assert_eq!(skip_out.report.total_collected, 1, "{:?}", skip_out.report);
+    assert_eq!(skip_out.report.passed, 1, "{:?}", skip_out.report);
+    assert_eq!(
+        skip_out.report.collection_skips.len(),
+        2,
+        "both skipped modules must be reported once across 2 workers: {:?}",
+        skip_out.report.collection_skips
+    );
+    assert_eq!(
+        skip_out
+            .report
+            .collection_skips
+            .get("tests/test_mod_skip.py")
+            .map(String::as_str),
+        Some("optional dep")
+    );
+    assert!(
+        skip_out
+            .report
+            .collection_skips
+            .get("tests/test_importorskip.py")
+            .is_some_and(|r| r.contains("definitely_missing_pyrn_dep_xyz")),
+        "{:?}",
+        skip_out.report.collection_skips
+    );
+    assert_eq!(
+        skip_out.report.skipped, 2,
+        "report.skipped must count deduplicated module skips: {:?}",
+        skip_out.report
+    );
+
+    // 8. `--backend=auto` tiny suite strips `-n 2` and runs serially without PYTEST_XDIST_WORKER.
     let tiny_repo = tmp.path().join("tiny_repo");
     fs::create_dir_all(tiny_repo.join("tests")).unwrap();
     fs::write(

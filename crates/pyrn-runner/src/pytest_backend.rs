@@ -477,6 +477,35 @@ def _save_cov() -> None:
             cov.stop()
             cov.save()
 
+def _extract_skip_reason(longrepr: Any) -> str:
+    if isinstance(longrepr, tuple) and len(longrepr) >= 3:
+        msg = str(longrepr[2]).strip()
+        if msg.startswith("Skipped:"):
+            msg = msg[len("Skipped:") :].strip()
+        return msg or "skipped"
+    text = str(longrepr or "").strip()
+    if text.startswith("Skipped:"):
+        text = text[len("Skipped:") :].strip()
+    return text or "skipped"
+
+def _flush_collection_skips(config: Any) -> None:
+    skips = _STATE.get("collection_skips")
+    if not skips:
+        return
+    wo = getattr(config, "workeroutput", None)
+    if isinstance(wo, dict):
+        wo["_pyrn_collection_skips"] = dict(skips)
+    skips_dir = _STATE.get("skips_dir")
+    if not skips_dir:
+        return
+    wid = _STATE.get("workerid", "gw")
+    Path(skips_dir).mkdir(parents=True, exist_ok=True)
+    final_p = os.path.join(skips_dir, f"skips.{wid}.{os.getpid()}.json")
+    tmp_p = f"{final_p}.tmp"
+    with contextlib.suppress(OSError):
+        with open(tmp_p, "w", encoding="utf-8") as fh:
+            json.dump(skips, fh)
+        os.replace(tmp_p, final_p)
 def _discard_cov() -> None:
     cov = _STATE.pop("cov", None)
     if cov is not None:
@@ -590,6 +619,11 @@ def pytest_configure(config: Any) -> None:
     cfg = json.loads(raw_cfg)
     _STATE["root_str"] = str(cfg.get("root_str") or "")
     _STATE["root_lower"] = str(cfg.get("root_lower") or "")
+    _STATE["workerid"] = "".join(
+        c if (c.isalnum() or c in "-_") else "_" for c in str(workerinput.get("workerid", "gw"))
+    )
+    _STATE["skips_dir"] = str(cfg.get("skips_dir") or "")
+    _STATE["collection_skips"] = {}
     rp = getattr(config, "rootpath", None)
     if rp is not None:
         try:
@@ -661,8 +695,19 @@ def pytest_runtest_call(item: Any) -> Any:
     finally:
         cov.start()
 
+def pytest_collectreport(report: Any) -> None:
+    if not getattr(report, "skipped", False) or "collection_skips" not in _STATE:
+        return
+    nodeid = _norm_nodeid(str(getattr(report, "nodeid", "") or ""))
+    if nodeid:
+        _STATE["collection_skips"][nodeid] = _extract_skip_reason(getattr(report, "longrepr", None))
+
+def pytest_collection_finish(session: Any) -> None:
+    _flush_collection_skips(session.config)
+
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: Any, exitstatus: Any) -> None:
+    _flush_collection_skips(session.config)
     _save_cov()
 '''
 
@@ -693,6 +738,7 @@ class _PyrnNativePlugin:
         self.is_xdist_worker = False
         self.is_xdist_controller = False
         self.xdist_cov_active = False
+        self._xdist_skips_dir: str = ""
         self._saved_env: dict[str, str | None] = {}
         self._patched_sys_paths: list[tuple[list[str], str]] = []
         self.collect_start = time.perf_counter()
@@ -725,9 +771,11 @@ class _PyrnNativePlugin:
         use_cov = bool(self.cov is not None and self.cov_cfg and self.cov_cfg.get("cov_shard_dir"))
         if use_cov:
             Path(str(self.cov_cfg["cov_shard_dir"])).mkdir(parents=True, exist_ok=True)
+        self._xdist_skips_dir = os.path.join(base_dir, "xdist-skips")
         worker_cfg: dict[str, Any] = {
             "root_str": self.root_str,
             "root_lower": self.root_lower,
+            "skips_dir": self._xdist_skips_dir,
             "lf": self.lf_cfg,
             "cov": self.cov_cfg if use_cov else None,
         }
@@ -940,8 +988,31 @@ class _PyrnNativePlugin:
         if self.live_stream is not None:
             self.live_stream.send({"type": "test_started", "nodeid": norm_nid})
 
+    def _merge_collection_skips(self, skips: Any) -> None:
+        if not isinstance(skips, dict):
+            return
+        for raw_nid, reason in skips.items():
+            nid = self._norm_nodeid(str(raw_nid or ""))
+            if nid:
+                self.collection_skips.setdefault(nid, str(reason or "skipped"))
+
+    def _load_xdist_collection_skips(self) -> None:
+        if not self._xdist_skips_dir or not os.path.isdir(self._xdist_skips_dir):
+            return
+        for name in sorted(os.listdir(self._xdist_skips_dir)):
+            if not (name.startswith("skips.") and name.endswith(".json")):
+                continue
+            with contextlib.suppress(Exception):
+                with open(os.path.join(self._xdist_skips_dir, name), encoding="utf-8") as fh:
+                    self._merge_collection_skips(json.load(fh))
+
     def _on_xdist_node_down(self, node: Any, error: Any) -> None:
-        if self.is_xdist_worker or not error:
+        if self.is_xdist_worker:
+            return
+        wo = getattr(node, "workeroutput", None)
+        if isinstance(wo, dict):
+            self._merge_collection_skips(wo.get("_pyrn_collection_skips"))
+        if not error:
             return
         wid = str(getattr(getattr(node, "gateway", None), "id", "") or "")
         if wid:
@@ -1009,6 +1080,7 @@ class _PyrnNativePlugin:
     def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
         if self.is_xdist_worker:
             return
+        self._load_xdist_collection_skips()
         for key in list(self.active_reports):
             reports = self.active_reports.pop(key, None)
             if reports:
