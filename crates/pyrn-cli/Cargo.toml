@@ -31,3 +31,6 @@ unicode-width = "0.2"
 
 [target.'cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))'.dependencies]
 mimalloc = "0.1.52"
+
+[target.'cfg(windows)'.dependencies]
+pyrn-win32.workspace = true

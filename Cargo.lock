@@ -815,6 +815,7 @@ dependencies = [
  "mimalloc",
  "pyrn-core",
  "pyrn-runner",
+ "pyrn-win32",
  "serde",
  "serde_json",
  "tempfile",

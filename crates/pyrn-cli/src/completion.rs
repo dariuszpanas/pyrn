@@ -34,6 +34,7 @@ const LAUNCHER_ENV_KEYS: [&str; 4] = [
 pub struct CompletionEnv {
     pub is_windows: bool,
     pub home: Option<PathBuf>,
+    pub documents_dir: Option<PathBuf>,
     pub xdg_data_home: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
     pub shell: Option<String>,
@@ -58,9 +59,14 @@ impl CompletionEnv {
                 }
             })
             .map(PathBuf::from);
+        #[cfg(windows)]
+        let documents_dir = detect_windows_documents_dir(home.as_deref());
+        #[cfg(not(windows))]
+        let documents_dir = None;
         Self {
             is_windows: cfg!(windows),
             home,
+            documents_dir,
             xdg_data_home: non_empty_os_var("XDG_DATA_HOME").map(PathBuf::from),
             xdg_config_home: non_empty_os_var("XDG_CONFIG_HOME").map(PathBuf::from),
             shell: non_empty_var("SHELL"),
@@ -72,6 +78,32 @@ impl CompletionEnv {
             no_completions: non_empty_var(NO_COMPLETIONS_ENV),
         }
     }
+}
+
+#[cfg(windows)]
+fn normalize_windows_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");
+    let trimmed = if stripped.len() > 3 {
+        stripped.trim_end_matches('/')
+    } else {
+        &stripped
+    };
+    trimmed.to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn detect_windows_documents_dir(home: Option<&Path>) -> Option<PathBuf> {
+    let docs = pyrn_win32::documents_dir()?;
+    if let Some(home_dir) = home {
+        let real_profile = pyrn_win32::user_profile_dir()?;
+        if normalize_windows_path_key(home_dir) != normalize_windows_path_key(&real_profile) {
+            // Respect overridden HOME/USERPROFILE (e.g. tests) instead of reaching into the host user's Documents.
+            return None;
+        }
+    }
+    Some(docs)
 }
 
 fn non_empty_os_var(key: &str) -> Option<OsString> {
@@ -247,19 +279,26 @@ fn detect_active_powershell_edition(env: &CompletionEnv) -> Option<PowerShellEdi
     }
 }
 
+fn windows_documents_dir(env: &CompletionEnv) -> Result<PathBuf> {
+    if let Some(docs) = env.documents_dir.as_deref()
+        && !docs.as_os_str().is_empty()
+    {
+        return Ok(docs.to_path_buf());
+    }
+    Ok(require_home(env)?.join("Documents"))
+}
+
 /// Resolve the PowerShell profile file used when installing completions.
 pub fn powershell_install_profile(env: &CompletionEnv) -> Result<PathBuf> {
     if let Some(explicit) = env.completion_profile.as_deref() {
         return Ok(explicit.to_path_buf());
     }
     if env.is_windows {
-        let home = require_home(env)?;
-        let pwsh = home
-            .join("Documents")
+        let docs = windows_documents_dir(env)?;
+        let pwsh = docs
             .join("PowerShell")
             .join("Microsoft.PowerShell_profile.ps1");
-        let winps = home
-            .join("Documents")
+        let winps = docs
             .join("WindowsPowerShell")
             .join("Microsoft.PowerShell_profile.ps1");
         match detect_active_powershell_edition(env) {
@@ -285,15 +324,29 @@ fn powershell_candidate_profiles(env: &CompletionEnv) -> Result<Vec<PathBuf>> {
         return Ok(vec![explicit.to_path_buf()]);
     }
     if env.is_windows {
-        let home = require_home(env)?;
-        Ok(vec![
-            home.join("Documents")
-                .join("PowerShell")
+        let docs = windows_documents_dir(env)?;
+        let mut profiles = vec![
+            docs.join("PowerShell")
                 .join("Microsoft.PowerShell_profile.ps1"),
-            home.join("Documents")
-                .join("WindowsPowerShell")
+            docs.join("WindowsPowerShell")
                 .join("Microsoft.PowerShell_profile.ps1"),
-        ])
+        ];
+        if let Some(home) = env.home.as_deref() {
+            let home_docs = home.join("Documents");
+            if home_docs != docs {
+                profiles.push(
+                    home_docs
+                        .join("PowerShell")
+                        .join("Microsoft.PowerShell_profile.ps1"),
+                );
+                profiles.push(
+                    home_docs
+                        .join("WindowsPowerShell")
+                        .join("Microsoft.PowerShell_profile.ps1"),
+                );
+            }
+        }
+        Ok(profiles)
     } else {
         Ok(vec![
             xdg_config_home(env)?
@@ -523,16 +576,14 @@ fn decode_powershell_profile(bytes: &[u8], profile: &Path) -> Result<(String, Pr
         return Ok((text.to_owned(), ProfileEncoding::Utf8Bom));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        if !rest.len().is_multiple_of(2) {
+        let (pairs, rem) = rest.as_chunks::<2>();
+        if !rem.is_empty() {
             bail!(
                 "PowerShell profile '{}' has truncated UTF-16LE data",
                 profile.display()
             );
         }
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
         let text = String::from_utf16(&units).with_context(|| {
             format!(
                 "PowerShell profile '{}' contains invalid UTF-16LE code units",
@@ -542,16 +593,14 @@ fn decode_powershell_profile(bytes: &[u8], profile: &Path) -> Result<(String, Pr
         return Ok((text, ProfileEncoding::Utf16LeBom));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        if !rest.len().is_multiple_of(2) {
+        let (pairs, rem) = rest.as_chunks::<2>();
+        if !rem.is_empty() {
             bail!(
                 "PowerShell profile '{}' has truncated UTF-16BE data",
                 profile.display()
             );
         }
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
+        let units: Vec<u16> = pairs.iter().copied().map(u16::from_be_bytes).collect();
         let text = String::from_utf16(&units).with_context(|| {
             format!(
                 "PowerShell profile '{}' contains invalid UTF-16BE code units",
@@ -603,6 +652,20 @@ fn read_powershell_profile(profile: &Path) -> Result<(String, ProfileEncoding)> 
     decode_powershell_profile(&bytes, profile)
 }
 
+fn effective_powershell_write_encoding(
+    text: &str,
+    encoding: ProfileEncoding,
+    is_windows: bool,
+) -> ProfileEncoding {
+    if is_windows && encoding == ProfileEncoding::Utf8 && !text.is_ascii() {
+        // Windows PowerShell 5.1 reads BOM-less scripts using the system ANSI code page;
+        // add a UTF-8 BOM whenever non-ASCII text (such as a user path) is written.
+        ProfileEncoding::Utf8Bom
+    } else {
+        encoding
+    }
+}
+
 /// Idempotently install user-level completions for `shell`.
 pub fn install_completion(
     shell: Shell,
@@ -610,7 +673,17 @@ pub fn install_completion(
     env: &CompletionEnv,
 ) -> Result<InstallOutcome> {
     let script_path = completion_script_path(shell, env)?;
-    let script_bytes = generate_script(shell, cmd);
+    let mut script_bytes = generate_script(shell, cmd);
+    if shell == Shell::PowerShell
+        && env.is_windows
+        && !script_bytes.is_ascii()
+        && !script_bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        let mut with_bom = Vec::with_capacity(3 + script_bytes.len());
+        with_bom.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        with_bom.extend_from_slice(&script_bytes);
+        script_bytes = with_bom;
+    }
     write_file_safely(&script_path, &script_bytes)?;
 
     let mut profile_path = None;
@@ -627,7 +700,9 @@ pub fn install_completion(
             };
             let block = format_powershell_block(&script_path)?;
             let updated = upsert_powershell_block(&existing, &block, &profile)?;
-            let encoded = encode_powershell_profile(&updated, encoding);
+            let target_encoding =
+                effective_powershell_write_encoding(&updated, encoding, env.is_windows);
+            let encoded = encode_powershell_profile(&updated, target_encoding);
             write_file_safely(&profile, &encoded)?;
             profile_path = Some(profile);
         }
@@ -674,7 +749,9 @@ pub fn uninstall_completion(shell: Shell, env: &CompletionEnv) -> Result<Uninsta
                 fs::remove_file(&profile)
                     .with_context(|| format!("remove empty profile '{}'", profile.display()))?;
             } else {
-                let encoded = encode_powershell_profile(&updated, encoding);
+                let target_encoding =
+                    effective_powershell_write_encoding(&updated, encoding, env.is_windows);
+                let encoded = encode_powershell_profile(&updated, target_encoding);
                 write_file_safely(&profile, &encoded)?;
             }
             updated_profiles.push(profile);
@@ -1097,6 +1174,110 @@ mod tests {
                 original_bytes,
                 "{label}: uninstall must restore exact original encoded bytes"
             );
+        }
+    }
+
+    #[test]
+    fn windows_powershell_adds_utf8_bom_when_introducing_non_ascii_paths() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let non_ascii_home = root.path().join("Józef");
+        let profile = root.path().join("profile.ps1");
+        let env = CompletionEnv {
+            is_windows: true,
+            home: Some(non_ascii_home.clone()),
+            completion_profile: Some(profile.clone()),
+            ..CompletionEnv::default()
+        };
+        let mut cmd = sample_cmd();
+
+        // 1. New profile with non-ASCII completion path is written with UTF-8 BOM.
+        let outcome = install_completion(Shell::PowerShell, &mut cmd, &env).unwrap();
+        let created_bytes = fs::read(&profile).unwrap();
+        assert!(
+            created_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "new Windows PowerShell profile with non-ASCII path must start with UTF-8 BOM"
+        );
+        let (decoded, enc) = decode_powershell_profile(&created_bytes, &profile).unwrap();
+        assert_eq!(enc, ProfileEncoding::Utf8Bom);
+        assert!(decoded.contains("Józef"));
+
+        // Re-install stays idempotent and uninstall removes the created profile.
+        install_completion(Shell::PowerShell, &mut cmd, &env).unwrap();
+        assert_eq!(fs::read(&profile).unwrap(), created_bytes);
+        uninstall_completion(Shell::PowerShell, &env).unwrap();
+        assert!(!profile.exists());
+        assert!(!outcome.script_path.exists());
+
+        // 2. Existing ASCII-only BOM-less profile upgrades to UTF-8 BOM when appending a non-ASCII path.
+        let ascii_existing = "Set-Alias ll Get-ChildItem\r\n";
+        fs::write(&profile, ascii_existing.as_bytes()).unwrap();
+
+        install_completion(Shell::PowerShell, &mut cmd, &env).unwrap();
+        let upgraded_bytes = fs::read(&profile).unwrap();
+        assert!(
+            upgraded_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "existing BOM-less profile upgraded with non-ASCII path must gain UTF-8 BOM"
+        );
+        let (decoded_upgraded, enc_upgraded) =
+            decode_powershell_profile(&upgraded_bytes, &profile).unwrap();
+        assert_eq!(enc_upgraded, ProfileEncoding::Utf8Bom);
+        assert!(decoded_upgraded.starts_with(ascii_existing));
+        assert!(decoded_upgraded.contains("Józef"));
+
+        // Re-install is idempotent and uninstall cleanly strips the completion block.
+        install_completion(Shell::PowerShell, &mut cmd, &env).unwrap();
+        assert_eq!(fs::read(&profile).unwrap(), upgraded_bytes);
+        uninstall_completion(Shell::PowerShell, &env).unwrap();
+        let (after_uninstall, _) = read_powershell_profile(&profile).unwrap();
+        assert_eq!(after_uninstall, ascii_existing);
+    }
+
+    #[test]
+    fn windows_redirected_documents_dir_is_used_for_install_and_uninstall() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        let redirected_docs = root.path().join("OneDrive").join("Documents");
+        let expected_profile = redirected_docs
+            .join("WindowsPowerShell")
+            .join("Microsoft.PowerShell_profile.ps1");
+        let env = CompletionEnv {
+            is_windows: true,
+            home: Some(home.clone()),
+            documents_dir: Some(redirected_docs),
+            ..CompletionEnv::default()
+        };
+        let mut cmd = sample_cmd();
+
+        let outcome = install_completion(Shell::PowerShell, &mut cmd, &env).unwrap();
+        assert_eq!(
+            outcome.profile_path.as_deref(),
+            Some(expected_profile.as_path())
+        );
+        assert!(expected_profile.is_file());
+        assert!(
+            !home
+                .join("Documents")
+                .join("WindowsPowerShell")
+                .join("Microsoft.PowerShell_profile.ps1")
+                .exists()
+        );
+        assert_eq!(detect_installed_shells(&env), vec![Shell::PowerShell]);
+
+        let removed = uninstall_completion(Shell::PowerShell, &env).unwrap();
+        assert!(removed.removed_script);
+        assert_eq!(removed.updated_profiles, vec![expected_profile.clone()]);
+        assert!(!expected_profile.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_documents_known_folder_respects_overridden_home_isolation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        // Overridden temp HOME must NOT resolve the real host user's Documents folder.
+        assert!(detect_windows_documents_dir(Some(temp.path())).is_none());
+        // Matching the real user profile resolves FOLDERID_Documents cleanly.
+        if let Some(real_profile) = pyrn_win32::user_profile_dir() {
+            assert!(detect_windows_documents_dir(Some(&real_profile)).is_some());
         }
     }
 

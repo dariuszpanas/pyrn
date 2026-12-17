@@ -1,13 +1,14 @@
 //! Small Windows-only boundary for PyRN's cache and worker supervisor.
 #![cfg(windows)]
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows_sys::Win32::Storage::FileSystem::{
@@ -16,12 +17,15 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileStandardInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeInformationW,
     GetVolumePathNameW,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
+use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, FOLDERID_Profile, SHGetKnownFolderPath};
+use windows_sys::core::{GUID, PWSTR};
 
 /// A directory without a mount point, junction or other reparse tag.
 pub fn plain_directory(directory: &Path) -> bool {
@@ -157,4 +161,44 @@ pub fn worker_job(child: &tokio::process::Child) -> io::Result<OwnedHandle> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
+    let mut raw: PWSTR = ptr::null_mut();
+    // SAFETY: `folder_id` points to a valid KNOWNFOLDERID GUID, flags=0 and null
+    // token query the current user's known folder, and `raw` receives a
+    // CoTaskMem-allocated NUL-terminated UTF-16 string.
+    let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, ptr::null_mut(), &mut raw) };
+    if hr != 0 || raw.is_null() {
+        if !raw.is_null() {
+            // SAFETY: Microsoft docs require freeing `raw` with `CoTaskMemFree`
+            // whenever `SHGetKnownFolderPath` populates it, even on error.
+            unsafe { CoTaskMemFree(raw.cast()) };
+        }
+        return None;
+    }
+    // SAFETY: On S_OK (`hr == 0`), `raw` is a valid NUL-terminated UTF-16 buffer
+    // allocated by `SHGetKnownFolderPath` that remains valid until `CoTaskMemFree`.
+    let path = unsafe {
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let wide = std::slice::from_raw_parts(raw, len);
+        let os = OsString::from_wide(wide);
+        CoTaskMemFree(raw.cast());
+        PathBuf::from(os)
+    };
+    (!path.as_os_str().is_empty()).then_some(path)
+}
+
+/// Resolve the current Windows user's Documents known folder (`FOLDERID_Documents`),
+/// accounting for folder redirection such as OneDrive.
+pub fn documents_dir() -> Option<PathBuf> {
+    known_folder_path(&FOLDERID_Documents)
+}
+
+/// Resolve the current Windows user's profile known folder (`FOLDERID_Profile`).
+pub fn user_profile_dir() -> Option<PathBuf> {
+    known_folder_path(&FOLDERID_Profile)
 }
