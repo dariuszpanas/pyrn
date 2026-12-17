@@ -874,7 +874,10 @@ fn env_override_lookup<'a>(overrides: &'a BTreeMap<String, String>, key: &str) -
     })
 }
 
-fn build_merged_normalized_env(overrides: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+/// Build the normalized environment map for a run by overlaying `overrides` on the process env.
+pub(crate) fn build_merged_normalized_env(
+    overrides: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     let mut merged = crate::collect_normalized_env();
     for (k, v) in overrides {
         #[cfg(windows)]
@@ -1726,6 +1729,9 @@ pub(crate) struct ColdCache<'a> {
     pub(crate) item_checks: Option<&'a BTreeMap<String, String>>,
     pub(crate) seed_sources: Option<&'a dyn pyrn_core::TreeSource>,
     pub(crate) trace_for_seed_only: bool,
+    /// Defer coverage report generation and `--cov-fail-under` enforcement to a caller that
+    /// combines this run's `.coverage` output with another lane (used by hybrid quarantine mode).
+    pub(crate) skip_cov_reports: bool,
 }
 
 /// Execute a cold one-shot test run using an explicit authoritative `PyrnConfig` (e.g. from `--base`).
@@ -1773,6 +1779,28 @@ pub(crate) async fn execute_cold_run_with_exclusions_defer_finish(
     ))
     .await?;
     Ok((report, streamed_live))
+}
+
+/// Execute the PyRN worker lane of a hybrid run, optionally deferring coverage report generation
+/// and threshold enforcement until both lanes' coverage shards are combined.
+pub(crate) async fn execute_cold_run_for_hybrid_lane(
+    cfg: &RunConfig,
+    skip_cov_reports: bool,
+) -> Result<RunReport> {
+    Box::pin(execute_cold_run_inner(
+        cfg,
+        None,
+        None,
+        None,
+        None,
+        ColdCache {
+            skip_cov_reports,
+            ..ColdCache::default()
+        },
+        false,
+        None,
+    ))
+    .await
 }
 
 pub(crate) fn worker_groups_for_run(
@@ -2406,7 +2434,7 @@ async fn execute_cold_run_inner(
             &cfg.cov_omit,
             &parsed_cov_reports,
             validated_fail_under,
-            cfg.collect_only,
+            cfg.collect_only || cold_cache.skip_cov_reports,
             &cfg.env_overrides,
         )
         .await?;
@@ -2424,6 +2452,7 @@ async fn execute_cold_run_inner(
                 }
             }
         } else if !cfg.collect_only
+            && !cold_cache.skip_cov_reports
             && let Some(pct) = validated_fail_under
             && report.total_collected > 0
         {
@@ -3644,6 +3673,7 @@ impl PoolExecState {
             ),
             schedule_diagnostics: Some(schedule_diagnostics),
             bottlenecks: Vec::new(),
+            hybrid_lane: None,
         };
 
         Ok((report, surviving_workers))
@@ -6206,6 +6236,7 @@ pub fn empty_report(
         session_finalization_required: Some(false),
         schedule_diagnostics: None,
         bottlenecks: Vec::new(),
+        hybrid_lane: None,
     }
 }
 

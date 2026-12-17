@@ -481,6 +481,64 @@ pub struct ScheduleDiagnostics {
     pub slowest_file_unsharded_reason: Option<String>,
 }
 
+/// Summary of per-file hybrid `pytest` quarantine lane routing for a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridLaneSummary {
+    /// Number of discovered test files executed via PyRN's parallel worker pool.
+    pub pyrn_files: usize,
+    /// Number of discovered test files executed via the native `pytest` quarantine lane.
+    pub pytest_files: usize,
+    /// Non-empty when `pytest_files` rules were configured but hybrid splitting was skipped or
+    /// refused fail-closed (for example `CollectionScope::PerWorker`, `--daemon`, `--cache`,
+    /// `--tia`, `--backend=pytest`, or cross-lane nodeid selectors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+}
+
+impl HybridLaneSummary {
+    /// Construct an active hybrid lane summary (`pyrn_files` + `pytest_files`).
+    #[must_use]
+    pub const fn active(pyrn_files: usize, pytest_files: usize) -> Self {
+        Self {
+            pyrn_files,
+            pytest_files,
+            skipped_reason: None,
+        }
+    }
+
+    /// Construct a fail-closed skipped hybrid summary with a human-readable diagnostic reason.
+    #[must_use]
+    pub fn skipped(reason: impl Into<String>) -> Self {
+        Self {
+            pyrn_files: 0,
+            pytest_files: 0,
+            skipped_reason: Some(reason.into()),
+        }
+    }
+
+    /// Format a concise 1-line summary (e.g. `"3 files via pyrn, 1 file via pytest lane"`).
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        if let Some(ref reason) = self.skipped_reason {
+            return format!("skipped ({reason})");
+        }
+        let pyrn_word = if self.pyrn_files == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        let pytest_word = if self.pytest_files == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        format!(
+            "{} {pyrn_word} via pyrn, {} {pytest_word} via pytest lane",
+            self.pyrn_files, self.pytest_files
+        )
+    }
+}
+
 /// Complete run report returned by cold execution, warm daemon execution, and unified TIA+CAS runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunReport {
@@ -607,6 +665,9 @@ pub struct RunReport {
     /// Actionable, deduplicated bottleneck and refactoring hints (omitted when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bottlenecks: Vec<BottleneckHint>,
+    /// Per-file hybrid `pytest` quarantine lane summary (omitted when `pytest_files` is unused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_lane: Option<HybridLaneSummary>,
 }
 
 /// Client -> Warm Daemon RPC requests.

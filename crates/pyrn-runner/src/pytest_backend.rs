@@ -845,6 +845,11 @@ pub enum NativePytestReason {
     AutoTinyCold { discovered_files: usize },
     /// `Auto` mode routed an interactive or inspection flag (`--pdb`, `--markers`, `--fixtures`, `-- --trace`).
     AutoInteractive,
+    /// Every discovered test file matched `pytest_files`, so the entire run delegated directly to
+    /// native `pytest` without spawning an empty PyRN worker pool.
+    HybridAllQuarantined { quarantined_files: usize },
+    /// Quarantined file subset executing as the native `pytest` lane of a hybrid split run.
+    HybridLane { quarantined_files: usize },
 }
 
 impl NativePytestReason {
@@ -855,6 +860,8 @@ impl NativePytestReason {
             Self::Explicit => "explicit_pytest_backend",
             Self::AutoTinyCold { .. } => "auto_native_pytest",
             Self::AutoInteractive => "auto_interactive_pytest",
+            Self::HybridAllQuarantined { .. } => "hybrid_pytest_quarantine",
+            Self::HybridLane { .. } => "hybrid_pytest_lane",
         }
     }
 }
@@ -1510,7 +1517,7 @@ fn apply_child_env(
     }
 }
 
-fn resolve_effective_python(
+pub(crate) fn resolve_effective_python(
     project_root: &Path,
     python_exe: &str,
     env_overrides: &BTreeMap<String, String>,
@@ -1538,16 +1545,16 @@ fn resolve_effective_python(
         .unwrap_or_else(|| python_exe.to_owned())
 }
 
-struct SanitizedAddopts {
-    config_override: Option<String>,
-    sanitized_env: Option<String>,
-    env_modified: bool,
-    config_tokens: Vec<String>,
-    env_tokens: Vec<String>,
-    raw_env_addopts: Option<String>,
+pub(crate) struct SanitizedAddopts {
+    pub(crate) config_override: Option<String>,
+    pub(crate) sanitized_env: Option<String>,
+    pub(crate) env_modified: bool,
+    pub(crate) config_tokens: Vec<String>,
+    pub(crate) env_tokens: Vec<String>,
+    pub(crate) raw_env_addopts: Option<String>,
 }
 
-fn compute_sanitized_addopts(
+pub(crate) fn compute_sanitized_addopts(
     project_root: &Path,
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
@@ -1643,7 +1650,7 @@ fn append_effective_doctest_globs(
 
 /// Return `true` when pytest argument tokens contain a selection filter or early-stop flag
 /// (`-k`, `-m`, `--deselect`, `-x`, `--maxfail`, `--lf`, `--sw`, `--ignore*`) before `--`.
-fn tokens_have_partial_selection_flag(tokens: &[String]) -> bool {
+pub(crate) fn tokens_have_partial_selection_flag(tokens: &[String]) -> bool {
     let mut i = 0usize;
     while i < tokens.len() {
         let s = tokens[i].as_str();
@@ -2432,6 +2439,61 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     reason: NativePytestReason,
     empty_exit_code: u8,
     discovery_ms: u64,
+) -> Result<(RunReport, bool)> {
+    execute_native_pytest_run_inner(
+        cfg,
+        pyrn_cfg,
+        original_targets,
+        layout,
+        resource_budget,
+        reason,
+        empty_exit_code,
+        discovery_ms,
+        false,
+    )
+    .await
+}
+
+/// Execute the native `pytest` quarantine lane of a hybrid run, optionally deferring coverage
+/// reporting and `--cov-fail-under` enforcement until both lanes' shards are combined.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_native_pytest_run_for_hybrid_lane(
+    cfg: &RunConfig,
+    pyrn_cfg: &PyrnConfig,
+    lane_targets: &[String],
+    layout: &CacheLayout,
+    resource_budget: &ResourceBudget,
+    reason: NativePytestReason,
+    empty_exit_code: u8,
+    discovery_ms: u64,
+    skip_cov_reports: bool,
+) -> Result<RunReport> {
+    let (report, _) = execute_native_pytest_run_inner(
+        cfg,
+        pyrn_cfg,
+        lane_targets,
+        layout,
+        resource_budget,
+        reason,
+        empty_exit_code,
+        discovery_ms,
+        skip_cov_reports,
+    )
+    .await?;
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_native_pytest_run_inner(
+    cfg: &RunConfig,
+    pyrn_cfg: &PyrnConfig,
+    original_targets: &[String],
+    layout: &CacheLayout,
+    resource_budget: &ResourceBudget,
+    reason: NativePytestReason,
+    empty_exit_code: u8,
+    discovery_ms: u64,
+    skip_cov_reports: bool,
 ) -> Result<(RunReport, bool)> {
     let t_start = Instant::now();
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
@@ -3316,6 +3378,10 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         NativePytestReason::AutoTinyCold { discovered_files } => {
             discovered_files.max(executed_files.len())
         }
+        NativePytestReason::HybridAllQuarantined { quarantined_files }
+        | NativePytestReason::HybridLane { quarantined_files } => {
+            quarantined_files.max(executed_files.len())
+        }
         _ => {
             if !executed_files.is_empty() {
                 executed_files.len()
@@ -3387,14 +3453,16 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
             if payload.cov_saved && resolved_target.is_file() {
                 report.coverage_file = Some(resolved_target.to_string_lossy().into_owned());
             }
-            apply_coverage_reports(
-                cfg,
-                &mut report,
-                resolved_cov_config.as_deref(),
-                &parsed_cov_reports,
-                validated_fail_under,
-            )
-            .await?;
+            if !skip_cov_reports {
+                apply_coverage_reports(
+                    cfg,
+                    &mut report,
+                    resolved_cov_config.as_deref(),
+                    &parsed_cov_reports,
+                    validated_fail_under,
+                )
+                .await?;
+            }
         }
     }
 

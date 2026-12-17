@@ -97,6 +97,17 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
             *ignore = format!("{prefix}/{ignore}");
         }
     }
+    for pat in &mut args.pytest_files {
+        let trimmed = pat.trim();
+        if !trimmed.is_empty()
+            && Path::new(trimmed).is_relative()
+            && !trimmed.starts_with("**/")
+            && !trimmed.starts_with("**\\")
+            && (trimmed.contains(['/', '\\']) || !trimmed.contains(['*', '?', '[']))
+        {
+            *pat = format!("{prefix}/{trimmed}");
+        }
+    }
     Ok((resolve_repo_root(&root)?, Some(prefix)))
 }
 

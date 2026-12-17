@@ -1452,6 +1452,9 @@ pub fn print_human_summary(report: &RunReport, top_slow: usize, show_failures: u
         },
         report.worker_restarts,
     );
+    if let Some(ref hybrid) = report.hybrid_lane {
+        println!("Hybrid:   {}", hybrid.format_summary());
+    }
     if let Some(ref cov) = report.coverage_file {
         println!("Coverage: merged sysmon data -> {cov}");
     }

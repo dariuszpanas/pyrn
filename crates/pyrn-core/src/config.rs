@@ -223,6 +223,10 @@ pub struct PyrnConfig {
     /// Execution backend for `pyrn run` (`auto`, `pyrn`, or `pytest`, configured via `[runner].backend`).
     #[serde(default)]
     pub backend: BackendMode,
+    /// Repository-relative test file paths or glob patterns quarantined to execute via native
+    /// `pytest` while remaining files run in PyRN's parallel worker pool (`[runner].pytest_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_files: Vec<String>,
     /// Tracks pytest discovery settings explicitly overridden by `.pyrn.toml` / `[tool.pyrn]`.
     #[serde(skip)]
     pub pyrn_discovery_overrides: PyrnDiscoveryOverrides,
@@ -293,6 +297,7 @@ impl Default for PyrnConfig {
             xdist_worker_id: false,
             follow_python_children: false,
             backend: BackendMode::Auto,
+            pytest_files: Vec::new(),
             pyrn_discovery_overrides: PyrnDiscoveryOverrides::default(),
             max_workers: None,
             worker_mem_mb: None,
@@ -371,6 +376,8 @@ struct PyrnTomlFile {
 struct PyrnRunnerSection {
     #[serde(default)]
     backend: Option<BackendMode>,
+    #[serde(default)]
+    pytest_files: Option<Vec<String>>,
     #[serde(default)]
     non_fixture_imports: Option<Vec<String>>,
     #[serde(default)]
@@ -1139,6 +1146,9 @@ impl PyrnConfig {
             if let Some(v) = runner.backend {
                 self.backend = v;
             }
+            if let Some(v) = runner.pytest_files {
+                self.pytest_files = v;
+            }
             if let Some(names) = runner.non_fixture_imports {
                 if let Some(invalid) = names.iter().find(|name| {
                     !name.contains('.') || !name.split('.').all(crate::parser::is_valid_py_ident)
@@ -1371,6 +1381,16 @@ impl PyrnConfig {
             let trimmed = raw.trim();
             if !trimmed.is_empty() && !self.ignore_globs.iter().any(|x| x == trimmed) {
                 self.ignore_globs.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    /// Append CLI or caller-supplied `pytest_files` quarantine patterns without duplicates.
+    pub fn extend_pytest_files(&mut self, patterns: &[String]) {
+        for raw in patterns {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !self.pytest_files.iter().any(|x| x == trimmed) {
+                self.pytest_files.push(trimmed.to_owned());
             }
         }
     }
@@ -3926,5 +3946,50 @@ mod backend_config_tests {
         assert!(!cfg.pyrn_discovery_overrides.python_classes);
         assert!(cfg.pyrn_discovery_overrides.python_functions);
         assert!(cfg.pyrn_discovery_overrides.norecursedirs);
+    }
+
+    #[test]
+    fn loads_and_extends_runner_pytest_files_in_pure_core() {
+        let empty = InMemoryTree::default();
+        let cfg = PyrnConfig::try_from_tree(&empty).unwrap();
+        assert!(cfg.pytest_files.is_empty());
+
+        let mut pyproj = InMemoryTree::default();
+        pyproj.insert(
+            "pyproject.toml",
+            b"[tool.pyrn.runner]\npytest_files = [\"tests/legacy/*.py\", \"tests/test_old.py\"]\n"
+                .to_vec(),
+        );
+        let cfg = PyrnConfig::try_from_tree(&pyproj).unwrap();
+        assert_eq!(
+            cfg.pytest_files,
+            vec!["tests/legacy/*.py", "tests/test_old.py"]
+        );
+
+        let mut override_tree = pyproj.clone();
+        override_tree.insert(
+            ".pyrn.toml",
+            b"[runner]\npytest_files = [\"tests/quarantine/**/*.py\"]\n".to_vec(),
+        );
+        let mut cfg = PyrnConfig::try_from_tree(&override_tree).unwrap();
+        assert_eq!(cfg.pytest_files, vec!["tests/quarantine/**/*.py"]);
+
+        cfg.extend_pytest_files(&[
+            "  ".to_owned(),
+            "tests/quarantine/**/*.py".to_owned(),
+            "tests/test_flaky_env.py".to_owned(),
+        ]);
+        assert_eq!(
+            cfg.pytest_files,
+            vec!["tests/quarantine/**/*.py", "tests/test_flaky_env.py"]
+        );
+
+        // Reject unknown keys in [runner] while accepting valid pytest_files.
+        let mut bad_type = InMemoryTree::default();
+        bad_type.insert(
+            ".pyrn.toml",
+            b"[runner]\npytest_files = \"not-a-list\"\n".to_vec(),
+        );
+        assert!(PyrnConfig::try_from_tree(&bad_type).is_err());
     }
 }

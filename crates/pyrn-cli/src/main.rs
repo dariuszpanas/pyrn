@@ -169,6 +169,10 @@ struct RunArgs {
     #[arg(long, value_enum)]
     backend: Option<BackendArg>,
 
+    /// Test file path or glob pattern quarantined to native `pytest` while remaining files run in PyRN (repeatable).
+    #[arg(long = "pytest-files", value_name = "PATTERN")]
+    pytest_files: Vec<String>,
+
     /// Cache & daemon isolation role (`agent` or `verify`).
     #[arg(long, default_value = "agent")]
     role: String,
@@ -1795,6 +1799,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         commit_sha: args.commit_sha,
         tia_exclude: args.tia_exclude,
         exempt_dynamic_imports: args.exempt_dynamic_import,
+        pytest_files: args.pytest_files,
     };
 
     let mut outcome = Box::pin(execute_unified_run_with_empty_exit_code(
@@ -1849,6 +1854,9 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             );
         }
         if let Some(obj) = envelope.as_object_mut() {
+            if let Some(ref hybrid) = outcome.report.hybrid_lane {
+                obj.insert("hybrid_lane".to_owned(), json!(hybrid));
+            }
             if outcome.cas_reads_bypassed {
                 obj.insert("cas_reads_bypassed".to_owned(), json!(true));
             }
@@ -2521,6 +2529,7 @@ tainted_fixtures = [\"live_server\"]\n\
 \n\
 [runner]\n\
 # backend = \"auto\"  # Execution backend: \"auto\", \"pyrn\", or \"pytest\"\n\
+# pytest_files = []  # Test file paths or globs quarantined to native pytest lane\n\
 worker_mem_mb = 300\n\
 # xdist_worker_id = true  # Export PYTEST_XDIST_WORKER=gw<slot> for per-worker resources\n\
 # follow_python_children = true  # Verify inputs from supported pyrn.child calls\n\
@@ -3824,5 +3833,22 @@ mod tests {
         };
         assert!(run.list_pytest_fixtures);
         assert!(run.pdb);
+
+        let hybrid = Cli::try_parse_from([
+            "pyrn",
+            "run",
+            "--pytest-files",
+            "tests/legacy/*.py",
+            "--pytest-files",
+            "tests/test_old.py",
+        ])
+        .expect("parse repeatable --pytest-files");
+        let Commands::Run(run) = hybrid.command else {
+            unreachable!();
+        };
+        assert_eq!(
+            run.pytest_files,
+            vec!["tests/legacy/*.py", "tests/test_old.py"]
+        );
     }
 }

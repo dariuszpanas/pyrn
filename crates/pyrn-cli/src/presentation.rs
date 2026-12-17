@@ -632,6 +632,17 @@ impl RichOutput {
             ("Timing", timing_text),
         ];
 
+        if let Some(ref hybrid) = report.hybrid_lane {
+            let style = if hybrid.skipped_reason.is_some() {
+                Style::new().foreground(Color::Yellow)
+            } else {
+                Style::new().foreground(Color::Cyan)
+            };
+            rows.push((
+                "Hybrid",
+                Text::from_spans([Span::styled(hybrid.format_summary(), style)]),
+            ));
+        }
         if let Some(ref cov) = report.coverage_file {
             rows.push((
                 "Coverage",
@@ -1480,6 +1491,17 @@ impl RichOutput {
                 )),
             ),
         ];
+        if let Some(ref hybrid) = report.hybrid_lane {
+            let style = if hybrid.skipped_reason.is_some() {
+                Style::new().foreground(Color::Yellow)
+            } else {
+                Style::new().foreground(Color::Cyan)
+            };
+            rows.push((
+                "Hybrid",
+                Text::from_spans([Span::styled(hybrid.format_summary(), style)]),
+            ));
+        }
         if !report.collection_skips.is_empty() {
             rows.push((
                 "Collection skips",
@@ -1594,6 +1616,10 @@ impl RichOutput {
             (
                 "serial_markers",
                 Text::from(format!("{:?}", cfg.serial_markers)),
+            ),
+            (
+                "pytest_files",
+                Text::from(format!("{:?}", cfg.pytest_files)),
             ),
             (
                 "xdist_worker_id",
