@@ -518,18 +518,80 @@ fn install_ps1_auto_installs_completions_and_respects_no_completions_and_best_ef
     let cfg2 = dir2.path().join("cfg");
     let prof2 = dir2.path().join("profile.ps1");
     let out2 = run_install(&dir2.path().join("bin"), &home2, &cfg2, &prof2, false);
+    let out2_stdout = String::from_utf8_lossy(&out2.stdout);
     assert!(
         out2.status.success(),
-        "install.ps1 failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out2.stdout),
+        "install.ps1 failed:\nstdout: {out2_stdout}\nstderr: {}",
         String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        out2_stdout.contains("Installed powershell completions to")
+            && out2_stdout.contains("Updated PowerShell profile at"),
+        "install.ps1 must preserve completion output hints, got:\n{out2_stdout}"
     );
     assert!(cfg2.join("pyrn/completions/pyrn.ps1").is_file());
     let prof2_text = fs::read_to_string(&prof2).unwrap();
     assert!(prof2_text.contains(PS_BLOCK_START));
     assert!(prof2_text.contains(PS_BLOCK_END));
 
-    // 3. Unwritable profile (directory at profile path) never fails installation.
+    // 3. When PYRN_COMPLETION_PROFILE is unset, install.ps1 targets the invoking host's $PROFILE
+    //    (even if another PowerShell edition's profile exists) and does not leak the env var.
+    let dir_host = tempfile::tempdir().unwrap();
+    let home_host = dir_host.path().join("home");
+    let cfg_host = dir_host.path().join("cfg");
+    let other_edition_profile = home_host
+        .join("Documents")
+        .join("PowerShell")
+        .join("Microsoft.PowerShell_profile.ps1");
+    fs::create_dir_all(other_edition_profile.parent().unwrap()).unwrap();
+    fs::write(&other_edition_profile, "# ps7 profile\n").unwrap();
+    let host_profile = dir_host
+        .path()
+        .join("invoking-host")
+        .join("Microsoft.PowerShell_profile.ps1");
+    let host_out = Command::new("powershell")
+        .env_remove("PSModulePath")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$PROFILE = $env:TEST_HOST_PROFILE; & $env:TEST_INSTALL_PS1; \
+             if (Test-Path Env:PYRN_COMPLETION_PROFILE) { throw 'leaked PYRN_COMPLETION_PROFILE' }",
+        ])
+        .env("TEST_HOST_PROFILE", &host_profile)
+        .env("TEST_INSTALL_PS1", &install_ps1)
+        .env("PYRN_RELEASE_BASE_URL", &server.base_url)
+        .env("PYRN_VERSION", version)
+        .env("PYRN_INSTALL_DIR", dir_host.path().join("bin"))
+        .env("PYRN_NO_MODIFY_PATH", "1")
+        .env("HOME", &home_host)
+        .env("USERPROFILE", &home_host)
+        .env("XDG_CONFIG_HOME", &cfg_host)
+        .env_remove("PYRN_COMPLETION_PROFILE")
+        .env_remove("PYRN_NO_COMPLETIONS")
+        .env_remove("SHELL")
+        .output()
+        .expect("run install.ps1 with invoking host $PROFILE");
+    assert!(
+        host_out.status.success(),
+        "install.ps1 host $PROFILE test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&host_out.stdout),
+        String::from_utf8_lossy(&host_out.stderr)
+    );
+    assert!(
+        fs::read_to_string(&host_profile)
+            .unwrap()
+            .contains(PS_BLOCK_START),
+        "expected completion block in invoking host $PROFILE"
+    );
+    assert_eq!(
+        fs::read_to_string(&other_edition_profile).unwrap(),
+        "# ps7 profile\n",
+        "other PowerShell edition profile must remain untouched"
+    );
+
+    // 4. Unwritable profile (directory at profile path) never fails installation.
     let dir3 = tempfile::tempdir().unwrap();
     let home3 = dir3.path().join("home");
     let cfg3 = dir3.path().join("cfg");
@@ -634,7 +696,7 @@ fn install_sh_auto_installs_completions_and_respects_no_completions_and_best_eff
             .exists()
     );
 
-    // 2. Default install auto-installs bash completion under XDG_DATA_HOME.
+    // 2. Default install auto-installs bash completion under XDG_DATA_HOME and prints confirmation.
     let dir2 = tempfile::tempdir().unwrap();
     let out2 = run_install(
         &dir2.path().join("bin"),
@@ -643,11 +705,15 @@ fn install_sh_auto_installs_completions_and_respects_no_completions_and_best_eff
         "/bin/bash",
         false,
     );
+    let out2_stdout = String::from_utf8_lossy(&out2.stdout);
     assert!(
         out2.status.success(),
-        "install.sh failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out2.stdout),
+        "install.sh failed:\nstdout: {out2_stdout}\nstderr: {}",
         String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        out2_stdout.contains("Installed bash completions to"),
+        "install.sh must preserve completion confirmation, got:\n{out2_stdout}"
     );
     let comp2 = dir2
         .path()
@@ -655,7 +721,33 @@ fn install_sh_auto_installs_completions_and_respects_no_completions_and_best_eff
     assert!(comp2.is_file());
     assert!(fs::read_to_string(&comp2).unwrap().contains("_pyrn()"));
 
-    // 3. Unknown SHELL never fails installation (best-effort).
+    // 3. Zsh install preserves the $fpath activation hint on stdout when not on FPATH.
+    let dir_zsh = tempfile::tempdir().unwrap();
+    let out_zsh = run_install(
+        &dir_zsh.path().join("bin"),
+        &dir_zsh.path().join("home"),
+        &dir_zsh.path().join("xdg-data"),
+        "/bin/zsh",
+        false,
+    );
+    let out_zsh_stdout = String::from_utf8_lossy(&out_zsh.stdout);
+    assert!(
+        out_zsh.status.success(),
+        "install.sh for zsh failed:\nstdout: {out_zsh_stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out_zsh.stderr)
+    );
+    assert!(
+        out_zsh_stdout.contains("Installed zsh completions to") && out_zsh_stdout.contains("fpath"),
+        "install.sh must preserve zsh $fpath activation hint, got:\n{out_zsh_stdout}"
+    );
+    assert!(
+        dir_zsh
+            .path()
+            .join("xdg-data/zsh/site-functions/_pyrn")
+            .is_file()
+    );
+
+    // 4. Unknown SHELL never fails installation (best-effort) and stays quiet on stderr/stdout errors.
     let dir3 = tempfile::tempdir().unwrap();
     let out3 = run_install(
         &dir3.path().join("bin"),

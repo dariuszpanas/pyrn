@@ -37,6 +37,7 @@ pub struct CompletionEnv {
     pub xdg_data_home: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
     pub shell: Option<String>,
+    pub ps_edition: Option<String>,
     pub ps_module_path: Option<String>,
     pub wt_session: Option<String>,
     pub fpath: Option<String>,
@@ -63,6 +64,7 @@ impl CompletionEnv {
             xdg_data_home: non_empty_os_var("XDG_DATA_HOME").map(PathBuf::from),
             xdg_config_home: non_empty_os_var("XDG_CONFIG_HOME").map(PathBuf::from),
             shell: non_empty_var("SHELL"),
+            ps_edition: non_empty_var("PSEdition"),
             ps_module_path: non_empty_var("PSModulePath"),
             wt_session: non_empty_var("WT_SESSION"),
             fpath: non_empty_var("FPATH"),
@@ -196,13 +198,53 @@ fn xdg_config_home(env: &CompletionEnv) -> Result<PathBuf> {
     Ok(require_home(env)?.join(".config"))
 }
 
-fn powershell_prefers_pwsh(env: &CompletionEnv) -> bool {
-    env.ps_module_path.as_deref().is_some_and(|raw| {
-        let norm = raw.replace('\\', "/").to_ascii_lowercase();
-        norm.contains("/powershell/7")
-            || norm.contains("/documents/powershell")
-            || norm.contains("/powershell/modules")
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerShellEdition {
+    /// PowerShell 7+ (`pwsh`), using `Documents\PowerShell\Microsoft.PowerShell_profile.ps1`.
+    Core,
+    /// Windows PowerShell 5.1 (`powershell.exe`), using `Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1`.
+    Desktop,
+}
+
+fn detect_active_powershell_edition(env: &CompletionEnv) -> Option<PowerShellEdition> {
+    if let Some(edition) = env.ps_edition.as_deref() {
+        match edition.trim().to_ascii_lowercase().as_str() {
+            "core" => return Some(PowerShellEdition::Core),
+            "desktop" => return Some(PowerShellEdition::Desktop),
+            _ => {}
+        }
+    }
+    let raw = env.ps_module_path.as_deref()?;
+    let sep = if env.is_windows { ';' } else { ':' };
+    let mut has_core = false;
+    let mut has_desktop = false;
+    for entry in raw.split(sep) {
+        let norm = entry.trim().replace('\\', "/").to_ascii_lowercase();
+        let trimmed = norm.trim_end_matches('/');
+        if trimmed.contains("/documents/powershell/modules")
+            || trimmed.contains("/program files/powershell/")
+            || trimmed.contains("/powershell/7")
+            || trimmed.ends_with("/powershell/modules")
+        {
+            has_core = true;
+        }
+        if trimmed.contains("/documents/windowspowershell/modules")
+            || trimmed.contains("/windowspowershell/v1.0/modules")
+            || trimmed.contains("/program files/windowspowershell/modules")
+            || trimmed.ends_with("/windowspowershell/modules")
+        {
+            has_desktop = true;
+        }
+    }
+    if has_core {
+        // PowerShell 7 appends WindowsPowerShell system module directories for compatibility,
+        // so Core markers take precedence over Desktop entries when both appear in PSModulePath.
+        Some(PowerShellEdition::Core)
+    } else if has_desktop {
+        Some(PowerShellEdition::Desktop)
+    } else {
+        None
+    }
 }
 
 /// Resolve the PowerShell profile file used when installing completions.
@@ -220,16 +262,16 @@ pub fn powershell_install_profile(env: &CompletionEnv) -> Result<PathBuf> {
             .join("Documents")
             .join("WindowsPowerShell")
             .join("Microsoft.PowerShell_profile.ps1");
-        if pwsh.exists() {
-            return Ok(pwsh);
-        }
-        if winps.exists() {
-            return Ok(winps);
-        }
-        if powershell_prefers_pwsh(env) {
-            Ok(pwsh)
-        } else {
-            Ok(winps)
+        match detect_active_powershell_edition(env) {
+            Some(PowerShellEdition::Core) => Ok(pwsh),
+            Some(PowerShellEdition::Desktop) => Ok(winps),
+            None => {
+                if pwsh.exists() {
+                    Ok(pwsh)
+                } else {
+                    Ok(winps)
+                }
+            }
         }
     } else {
         Ok(xdg_config_home(env)?
@@ -826,6 +868,69 @@ mod tests {
                 .join("cfg")
                 .join("powershell")
                 .join("Microsoft.PowerShell_profile.ps1")
+        );
+    }
+
+    #[test]
+    fn active_powershell_edition_takes_precedence_over_other_editions_existing_profile() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        let pwsh_profile = home
+            .join("Documents")
+            .join("PowerShell")
+            .join("Microsoft.PowerShell_profile.ps1");
+        let winps_profile = home
+            .join("Documents")
+            .join("WindowsPowerShell")
+            .join("Microsoft.PowerShell_profile.ps1");
+
+        // 1. Existing PowerShell 7 profile must NOT override an active Windows PowerShell 5.1 session.
+        fs::create_dir_all(pwsh_profile.parent().unwrap()).unwrap();
+        fs::write(&pwsh_profile, "# ps7 profile\n").unwrap();
+
+        let mut active_winps = windows_env(&home);
+        active_winps.ps_module_path = Some(format!(
+            r"{}\Documents\WindowsPowerShell\Modules;C:\Program Files\WindowsPowerShell\Modules;C:\Windows\system32\WindowsPowerShell\v1.0\Modules",
+            home.display()
+        ));
+        assert_eq!(
+            powershell_install_profile(&active_winps).unwrap(),
+            winps_profile
+        );
+
+        let mut active_desktop_env = windows_env(&home);
+        active_desktop_env.ps_edition = Some("Desktop".to_owned());
+        assert_eq!(
+            powershell_install_profile(&active_desktop_env).unwrap(),
+            winps_profile
+        );
+
+        // When no active edition signal is present, fall back to the existing PS 7 profile.
+        assert_eq!(
+            powershell_install_profile(&windows_env(&home)).unwrap(),
+            pwsh_profile
+        );
+
+        // 2. Existing Windows PowerShell 5.1 profile must NOT override an active PowerShell 7 session.
+        fs::remove_file(&pwsh_profile).unwrap();
+        fs::create_dir_all(winps_profile.parent().unwrap()).unwrap();
+        fs::write(&winps_profile, "# winps 5.1 profile\n").unwrap();
+
+        let mut active_pwsh7 = windows_env(&home);
+        active_pwsh7.ps_module_path = Some(format!(
+            r"{}\Documents\PowerShell\Modules;C:\Program Files\PowerShell\Modules;C:\Program Files\PowerShell\7\Modules;C:\Windows\system32\WindowsPowerShell\v1.0\Modules",
+            home.display()
+        ));
+        assert_eq!(
+            powershell_install_profile(&active_pwsh7).unwrap(),
+            pwsh_profile
+        );
+
+        let mut active_core_env = windows_env(&home);
+        active_core_env.ps_edition = Some("Core".to_owned());
+        assert_eq!(
+            powershell_install_profile(&active_core_env).unwrap(),
+            pwsh_profile
         );
     }
 

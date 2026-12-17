@@ -6,7 +6,10 @@ die() { printf 'pyrn installer: %s\n' "$*" >&2; exit 2; }
 
 install_completions() {
     if [ "${PYRN_NO_COMPLETIONS:-0}" != 1 ] && [ -n "${1:-}" ] && [ -x "$1" ]; then
-        "$1" completion --install >/dev/null 2>&1 || :
+        comp_out=$("$1" completion --install 2>/dev/null) || return 0
+        if [ -n "$comp_out" ]; then
+            printf '%s\n' "$comp_out"
+        fi
     fi
 }
 

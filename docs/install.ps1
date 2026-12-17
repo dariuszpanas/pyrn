@@ -7,11 +7,21 @@
         if ($env:PYRN_NO_COMPLETIONS -eq '1' -or [string]::IsNullOrWhiteSpace($binaryPath)) { return }
         if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) { return }
         $prevExit = $global:LASTEXITCODE
+        $prevProfile = $env:PYRN_COMPLETION_PROFILE
+        $setProfile = [string]::IsNullOrEmpty($prevProfile) -and -not [string]::IsNullOrWhiteSpace([string]$PROFILE)
         try {
-            $null = & $binaryPath completion --install 2>&1
+            if ($setProfile) { $env:PYRN_COMPLETION_PROFILE = [string]$PROFILE }
+            $compOut = & $binaryPath completion --install 2>$null
+            if ($LASTEXITCODE -eq 0 -and $compOut) {
+                $compOut | ForEach-Object { Write-Output $_ }
+            }
         } catch {
             # Completion setup is best-effort and must never fail installation.
         } finally {
+            if ($setProfile) {
+                if ($null -eq $prevProfile) { Remove-Item Env:PYRN_COMPLETION_PROFILE -ErrorAction SilentlyContinue }
+                else { $env:PYRN_COMPLETION_PROFILE = $prevProfile }
+            }
             $global:LASTEXITCODE = $prevExit
         }
     }
