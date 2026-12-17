@@ -23,6 +23,29 @@ pub enum ConftestPolicy {
     StrictAllImports,
 }
 
+/// Tracks which pytest discovery settings were explicitly overridden by `.pyrn.toml` / `[tool.pyrn]`
+/// (as opposed to pytest's own config files), so native `pytest` runs can forward them via `-o`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PyrnDiscoveryOverrides {
+    pub testpaths: bool,
+    pub python_files: bool,
+    pub python_classes: bool,
+    pub python_functions: bool,
+    pub norecursedirs: bool,
+}
+
+impl PyrnDiscoveryOverrides {
+    /// Return `true` when any pytest discovery setting was overridden by PyRN configuration.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.testpaths
+            || self.python_files
+            || self.python_classes
+            || self.python_functions
+            || self.norecursedirs
+    }
+}
+
 /// Execution backend selection for `pyrn run`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,6 +223,9 @@ pub struct PyrnConfig {
     /// Execution backend for `pyrn run` (`auto`, `pyrn`, or `pytest`, configured via `[runner].backend`).
     #[serde(default)]
     pub backend: BackendMode,
+    /// Tracks pytest discovery settings explicitly overridden by `.pyrn.toml` / `[tool.pyrn]`.
+    #[serde(skip)]
+    pub pyrn_discovery_overrides: PyrnDiscoveryOverrides,
     /// Optional hard cap on worker count (`[runner].max_workers` or top-level `max_workers`).
     pub max_workers: Option<usize>,
     /// Estimated per-worker memory budget in MiB for container OOM protection (default 300 MiB).
@@ -267,6 +293,7 @@ impl Default for PyrnConfig {
             xdist_worker_id: false,
             follow_python_children: false,
             backend: BackendMode::Auto,
+            pyrn_discovery_overrides: PyrnDiscoveryOverrides::default(),
             max_workers: None,
             worker_mem_mb: None,
             env_allowlist_prefixes: vec!["DJANGO_".to_string()],
@@ -1026,18 +1053,23 @@ impl PyrnConfig {
         }
         if let Some(v) = parsed.testpaths {
             self.testpaths = v;
+            self.pyrn_discovery_overrides.testpaths = true;
         }
         if let Some(v) = parsed.python_files {
             self.python_files = v;
+            self.pyrn_discovery_overrides.python_files = true;
         }
         if let Some(v) = parsed.python_classes {
             self.python_classes = v;
+            self.pyrn_discovery_overrides.python_classes = true;
         }
         if let Some(v) = parsed.python_functions {
             self.python_functions = v;
+            self.pyrn_discovery_overrides.python_functions = true;
         }
         if let Some(v) = parsed.norecursedirs {
             self.norecursedirs = v;
+            self.pyrn_discovery_overrides.norecursedirs = true;
         }
         if let Some(v) = parsed
             .django_settings_module
@@ -3868,5 +3900,31 @@ mod backend_config_tests {
         assert_eq!(BackendMode::parse("pyrn").unwrap(), BackendMode::Pyrn);
         assert_eq!(BackendMode::parse("Pytest").unwrap(), BackendMode::Pytest);
         assert!(BackendMode::parse("other").is_err());
+    }
+
+    #[test]
+    fn tracks_pyrn_discovery_overrides_separately_from_pytest_ini() {
+        let mut pytest_only = InMemoryTree::default();
+        pytest_only.insert(
+            "pytest.ini",
+            b"[pytest]\ntestpaths = suites\npython_files = check_*.py\n".to_vec(),
+        );
+        let cfg = PyrnConfig::try_from_tree(&pytest_only).unwrap();
+        assert!(!cfg.pyrn_discovery_overrides.any());
+        assert_eq!(cfg.python_files, vec!["check_*.py"]);
+
+        let mut with_pyrn = pytest_only.clone();
+        with_pyrn.insert(
+            ".pyrn.toml",
+            b"python_files = [\"spec_*.py\"]\npython_functions = [\"check_*\"]\nnorecursedirs = [\"vendor\"]\n"
+                .to_vec(),
+        );
+        let cfg = PyrnConfig::try_from_tree(&with_pyrn).unwrap();
+        assert!(cfg.pyrn_discovery_overrides.any());
+        assert!(!cfg.pyrn_discovery_overrides.testpaths);
+        assert!(cfg.pyrn_discovery_overrides.python_files);
+        assert!(!cfg.pyrn_discovery_overrides.python_classes);
+        assert!(cfg.pyrn_discovery_overrides.python_functions);
+        assert!(cfg.pyrn_discovery_overrides.norecursedirs);
     }
 }

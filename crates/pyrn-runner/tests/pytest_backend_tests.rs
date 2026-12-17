@@ -1,5 +1,6 @@
 //! Integration tests for `pyrn_runner::pytest_backend` (`--backend=auto|pyrn|pytest`).
 
+use pyrn_runner::protocol::{ExecVerdict, TestOutcome};
 use pyrn_runner::{
     BackendMode, NativePytestPassthroughConfig, RunConfig, UnifiedRunOptions,
     execute_native_pytest_passthrough, execute_unified_run,
@@ -8,6 +9,7 @@ use pyrn_runner::{
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
+use std::time::Instant;
 
 fn test_python() -> Option<String> {
     if let Ok(p) = std::env::var("PYRN_TEST_PYTHON")
@@ -485,5 +487,271 @@ def test_spawns_background_sleeper():
     assert!(
         !alive,
         "expected pyrn-win32 Job Object to terminate surviving grandchild PID {pid}"
+    );
+}
+
+#[tokio::test]
+async fn native_pytest_preserves_pyrn_toml_discovery_overrides() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("specs/ignored_vendor")).unwrap();
+    fs::write(
+        repo.join(".pyrn.toml"),
+        r#"testpaths = ["specs"]
+python_files = ["check_*.py"]
+python_classes = ["Check*"]
+python_functions = ["verify_*"]
+norecursedirs = ["ignored_vendor"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("specs/check_alpha.py"),
+        "class CheckMath:\n    def verify_add(self):\n        assert 2 + 2 == 4\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("specs/ignored_vendor/check_skip.py"),
+        "def verify_should_not_run():\n    assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_default.py"),
+        "def test_should_not_run():\n    assert False\n",
+    )
+    .unwrap();
+
+    // Auto mode selects native pytest for the single discovered file and preserves all 5 overrides.
+    let auto_out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(auto_out.backend, BackendMode::Pytest);
+    assert_eq!(auto_out.report.exit_code, 0, "{:?}", auto_out.report);
+    assert_eq!(auto_out.report.passed, 1, "{:?}", auto_out.report);
+    assert_eq!(
+        auto_out.report.collected_nodeids,
+        vec!["specs/check_alpha.py::CheckMath::verify_add"]
+    );
+
+    // Explicit `--backend=pytest` honors the same overrides, and CLI `-o` still wins over `.pyrn.toml`.
+    let mut cli_override_cfg = base_run_config(&repo, &cache, &python);
+    cli_override_cfg.extra_pytest_args = vec![
+        "-o".to_owned(),
+        "testpaths=.".to_owned(),
+        "-o".to_owned(),
+        "python_files=test_*.py".to_owned(),
+        "-o".to_owned(),
+        "python_functions=test_*".to_owned(),
+    ];
+    let overridden = execute_unified_run(&UnifiedRunOptions {
+        run: cli_override_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(overridden.backend, BackendMode::Pytest);
+    assert_eq!(overridden.report.failed, 1, "{:?}", overridden.report);
+    assert_eq!(
+        overridden.report.collected_nodeids,
+        vec!["test_default.py::test_should_not_run"]
+    );
+}
+
+#[tokio::test]
+async fn native_pytest_enforces_test_timeout_watchdog() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("test_hang.py"),
+        r#"import time
+
+def test_fast_ok():
+    assert True
+
+def test_hangs_forever():
+    time.sleep(30)
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = base_run_config(&repo, &cache, &python);
+    cfg.test_timeout_secs = 1;
+
+    let started = Instant::now();
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: cfg,
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_secs() < 12,
+        "watchdog should terminate hanging test promptly (took {elapsed:?})"
+    );
+    assert_eq!(out.backend, BackendMode::Pytest);
+    assert_eq!(out.report.exit_code, 1, "{:?}", out.report);
+    assert_eq!(out.report.verdict, ExecVerdict::Failed, "{:?}", out.report);
+    assert_eq!(out.report.passed, 1, "{:?}", out.report);
+    assert_eq!(out.report.timed_out, 1, "{:?}", out.report);
+    let timed_out_rec = out
+        .report
+        .results
+        .iter()
+        .find(|r| r.outcome == TestOutcome::TimedOut)
+        .expect("timed out test record");
+    assert!(
+        timed_out_rec.nodeid.ends_with("::test_hangs_forever"),
+        "{timed_out_rec:?}"
+    );
+    assert!(
+        timed_out_rec
+            .longrepr
+            .as_deref()
+            .is_some_and(|m| m.contains("watchdog timeout")),
+        "{timed_out_rec:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_pytest_terminates_descendant_holding_inherited_pipes() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("test_pipe_holder.py"),
+        r#"import subprocess, sys
+
+def test_spawns_descendant_inheriting_pipes():
+    subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; sys.stderr.write('bg\\n'); sys.stderr.flush(); time.sleep(60)"]
+    )
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = base_run_config(&repo, &cache, &python);
+    cfg.extra_pytest_args = vec!["--capture=tee-sys".to_owned()];
+
+    let started = Instant::now();
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(out.report.exit_code, 0, "{:?}", out.report);
+    assert_eq!(out.report.passed, 1, "{:?}", out.report);
+    assert!(
+        elapsed.as_secs() < 12,
+        "run should not stall waiting for descendant pipe EOF (took {elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn native_pytest_supports_strict_markers_no_cache_and_no_cover() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !python_has_coverage(&python) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\naddopts = --strict-markers\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("target_mod.py"),
+        r#"def branch(mode):
+    if mode == "mark":
+        return 1
+    if mode == "fixture":
+        return 2
+    return 3
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_markers.py"),
+        r#"import pytest
+from target_mod import branch
+
+@pytest.mark.no_cache
+@pytest.mark.no_cover
+def test_mark_excluded():
+    assert branch("mark") == 1
+
+def test_fixture_excluded(no_cover):
+    assert branch("fixture") == 2
+
+def test_covered():
+    assert branch("covered") == 3
+"#,
+    )
+    .unwrap();
+
+    // Coverage run under `--strict-markers` accepts `no_cache` and pauses coverage for `no_cover`.
+    let cov_json = repo.join("cov.json");
+    let mut cfg = base_run_config(&repo, &cache, &python);
+    cfg.cov_sysmon = true;
+    cfg.cov_source = vec!["target_mod".to_owned()];
+    cfg.cov_out = Some(repo.join(".coverage"));
+    cfg.cov_report = vec![format!("json:{}", cov_json.display())];
+
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: cfg,
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.backend, BackendMode::Pytest);
+    assert_eq!(out.report.exit_code, 0, "{:?}", out.report);
+    assert_eq!(out.report.passed, 3, "{:?}", out.report);
+
+    let cov_data: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cov_json).unwrap()).unwrap();
+    let missing: Vec<i64> = cov_data["files"]["target_mod.py"]["missing_lines"]
+        .as_array()
+        .expect("missing_lines array")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    // Lines 3 (`return 1`) and 5 (`return 2`) ran only under `no_cover` and must remain uncovered.
+    assert!(
+        missing.contains(&3) && missing.contains(&5),
+        "expected no_cover lines 3 and 5 to remain missing, got {missing:?}"
+    );
+    assert!(
+        !missing.contains(&6),
+        "expected covered line 6 (`return 3`) to be executed, got {missing:?}"
     );
 }

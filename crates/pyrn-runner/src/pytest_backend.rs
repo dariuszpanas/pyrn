@@ -37,12 +37,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
 use walkdir::WalkDir;
 
 /// Maximum number of discovered test files automatically routed to native `pytest` in `Auto` mode.
@@ -121,6 +122,7 @@ import json
 import os
 import sys
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -289,11 +291,13 @@ class _PyrnNativePlugin:
         root_lower: str,
         silence_terminal: bool,
         live_stream: _LiveStream | None = None,
+        cov: Any = None,
     ) -> None:
         self.root_str = root_str
         self.root_lower = root_lower
         self.silence_terminal = silence_terminal
         self.live_stream = live_stream
+        self.cov = cov
         self.collect_start = time.perf_counter()
         self.collect_ms = 0.0
         self.collected_nodeids: list[str] = []
@@ -307,6 +311,25 @@ class _PyrnNativePlugin:
         self.warnings_suppressed = False
 
     def pytest_configure(self, config: Any) -> None:
+        config.addinivalue_line(
+            "markers", "no_cache: always execute this test without result reuse"
+        )
+        if self.cov is not None:
+            has_pytest_cov = any(
+                getattr(config.pluginmanager.getplugin(name), "__name__", None) == "pytest_cov.plugin"
+                for name in ("pytest_cov", "pytest_cov.plugin", "cov")
+            )
+            if not has_pytest_cov:
+                config.addinivalue_line("markers", "no_cover: disable coverage for this test.")
+                import pytest
+
+                @pytest.fixture
+                def no_cover() -> None:
+                    """Request the same call-phase exclusion as pytest.mark.no_cover."""
+
+                cover_mod = types.ModuleType("_pyrn_native_no_cover")
+                cover_mod.no_cover = no_cover
+                config.pluginmanager.register(cover_mod, "pyrn-native-no-cover")
         self.warnings_suppressed = bool(getattr(config.option, "disable_warnings", False))
         if self.silence_terminal:
             tr = config.pluginmanager.get_plugin("terminalreporter")
@@ -484,11 +507,32 @@ def _main() -> int:
         root_lower=root_lower,
         silence_terminal=bool(cfg.get("silence_terminal", False)),
         live_stream=live_stream,
+        cov=cov,
     )
+    plugins: list[Any] = [plugin]
+    if cov is not None:
+
+        class _NoCoverHook:
+            @pytest.hookimpl(hookwrapper=True)
+            def pytest_runtest_call(self, item: Any) -> Any:
+                # Mirror pytest-cov: leave fixture setup/teardown covered and pause only the call phase.
+                if not (
+                    item.get_closest_marker("no_cover")
+                    or "no_cover" in getattr(item, "fixturenames", ())
+                ):
+                    yield
+                    return
+                cov.stop()
+                try:
+                    yield
+                finally:
+                    cov.start()
+
+        plugins.append(_NoCoverHook())
     exit_code = 2
     if cov_error is None:
         try:
-            raw_code = pytest.main(argv, plugins=[plugin])
+            raw_code = pytest.main(argv, plugins=plugins)
             exit_code = int(raw_code)
         except SystemExit as exc:
             if isinstance(exc.code, int):
@@ -824,13 +868,12 @@ pub struct NativePytestPassthroughConfig {
 }
 
 /// RAII process-tree guard ensuring Windows Job Objects or Unix process groups terminate any
-/// lingering child/grandchild processes on cancellation or drop.
+/// lingering child/grandchild processes on completion, cancellation, or drop.
 struct ChildProcessGuard {
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
     #[cfg(unix)]
     process_group_pid: Option<u32>,
-    reaped: bool,
 }
 
 impl ChildProcessGuard {
@@ -844,29 +887,31 @@ impl ChildProcessGuard {
             job,
             #[cfg(unix)]
             process_group_pid,
-            reaped: false,
         }
     }
 
-    fn mark_reaped(&mut self) {
-        self.reaped = true;
-    }
-}
-
-impl Drop for ChildProcessGuard {
-    fn drop(&mut self) {
+    /// Terminate any surviving child/grandchild processes immediately.
+    ///
+    /// Called immediately after `child.wait()` (and before draining pipes) so descendants that
+    /// inherited stdout/stderr handles cannot keep pipes open after pytest exits.
+    fn terminate_tree(&mut self) {
         #[cfg(windows)]
         {
             drop(self.job.take());
         }
         #[cfg(unix)]
-        if !self.reaped
-            && let Some(pid) = self.process_group_pid
+        if let Some(pid) = self.process_group_pid.take()
             && let Ok(raw) = i32::try_from(pid)
             && let Some(pgid) = rustix::process::Pid::from_raw(raw).filter(|p| !p.is_init())
         {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
         }
+    }
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        self.terminate_tree();
     }
 }
 
@@ -1149,7 +1194,7 @@ fn compute_sanitized_addopts(
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
     env_overrides: &BTreeMap<String, String>,
-) -> (Option<String>, Option<String>, bool) {
+) -> (Option<String>, Option<String>, bool, Vec<String>) {
     let ambient_addopts = std::env::var("PYTEST_ADDOPTS").ok();
     let raw_env_addopts = env_get(env_overrides, "PYTEST_ADDOPTS")
         .or(ambient_addopts.as_deref())
@@ -1171,7 +1216,7 @@ fn compute_sanitized_addopts(
     } else {
         None
     };
-    let (sanitized_env, env_modified) = match raw_env_addopts {
+    let (sanitized_env, env_modified, env_tokens) = match raw_env_addopts {
         Some(raw) => {
             let tokens = split_shell_tokens(raw);
             let (kept, modified) = strip_managed_pytest_addopts(&tokens);
@@ -1181,14 +1226,109 @@ fn compute_sanitized_addopts(
                     .map(|t| shlex_quote_ini_token(t))
                     .collect::<Vec<_>>()
                     .join(" ");
-                (Some(joined), true)
+                (Some(joined), true, kept)
             } else {
-                (None, false)
+                (None, false, tokens)
             }
         }
-        None => (None, false),
+        None => (None, false, Vec::new()),
     };
-    (config_override, sanitized_env, env_modified)
+    (config_override, sanitized_env, env_modified, env_tokens)
+}
+
+fn extra_args_set_config_file(args: &[String]) -> bool {
+    for tok in args.iter().take_while(|a| a.as_str() != "--") {
+        if matches!(tok.as_str(), "-c" | "--config-file")
+            || tok.starts_with("--config-file=")
+            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn args_override_ini_key(args: &[String], key: &str) -> bool {
+    let prefix = format!("{key}=");
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if matches!(tok, "-o" | "--override-ini") {
+            if args
+                .get(i + 1)
+                .is_some_and(|v| v.trim_start().starts_with(&prefix))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("--override-ini=")
+            && rest.trim_start().starts_with(&prefix)
+        {
+            return true;
+        }
+        if let Some(rest) = tok.strip_prefix("-o")
+            && !tok.starts_with("--")
+            && rest.trim_start().starts_with(&prefix)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Forward discovery overrides explicitly configured in `.pyrn.toml` / `[tool.pyrn]` via `-o`
+/// so native `pytest` collects the exact same suite as PyRN discovery.
+///
+/// Precedence matches PyRN: explicit `-c` config > CLI `-o` (emitted later) > `PYTEST_ADDOPTS` `-o`
+/// > `.pyrn.toml` / `[tool.pyrn]` > `pytest.ini` / `[tool.pytest]`.
+fn append_pyrn_discovery_overrides(
+    argv: &mut Vec<String>,
+    pyrn_cfg: &PyrnConfig,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_addopts_tokens: &[String],
+    include_testpaths: bool,
+) {
+    if !pyrn_cfg.pyrn_discovery_overrides.any()
+        || config_file.is_some()
+        || extra_args_set_config_file(extra_pytest_args)
+    {
+        return;
+    }
+    let mut emit = |key: &str, values: &[String]| {
+        if args_override_ini_key(env_addopts_tokens, key) {
+            return;
+        }
+        let joined = values
+            .iter()
+            .map(|t| shlex_quote_ini_token(t))
+            .collect::<Vec<_>>()
+            .join(" ");
+        argv.push("-o".to_owned());
+        argv.push(format!("{key}={joined}"));
+    };
+    let ov = pyrn_cfg.pyrn_discovery_overrides;
+    if ov.testpaths && include_testpaths {
+        emit("testpaths", &pyrn_cfg.testpaths);
+    }
+    if ov.python_files {
+        emit("python_files", &pyrn_cfg.python_files);
+    }
+    if ov.python_classes {
+        emit("python_classes", &pyrn_cfg.python_classes);
+    }
+    if ov.python_functions {
+        emit("python_functions", &pyrn_cfg.python_functions);
+    }
+    if ov.norecursedirs {
+        emit("norecursedirs", &pyrn_cfg.norecursedirs);
+    }
 }
 
 /// Execute `python -m pytest` directly with inherited TTY stdio for interactive/inspection flags
@@ -1198,12 +1338,13 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
         fs::canonicalize(&cfg.project_root).unwrap_or_else(|_| cfg.project_root.clone()),
     );
     let python_exe = resolve_effective_python(&project_root, &cfg.python_exe, &cfg.env_overrides);
-    let (config_addopts_override, sanitized_env_addopts, env_modified) = compute_sanitized_addopts(
-        &project_root,
-        cfg.config_file.as_deref(),
-        &cfg.args,
-        &cfg.env_overrides,
-    );
+    let (config_addopts_override, sanitized_env_addopts, env_modified, env_addopts_tokens) =
+        compute_sanitized_addopts(
+            &project_root,
+            cfg.config_file.as_deref(),
+            &cfg.args,
+            &cfg.env_overrides,
+        );
 
     let mut cmd = Command::new(&python_exe);
     cmd.current_dir(&cfg.cwd)
@@ -1220,6 +1361,18 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
     }
     if let Some(ref sanitized_addopts) = config_addopts_override {
         cmd.arg("-o").arg(format!("addopts={sanitized_addopts}"));
+    }
+    if let Ok(pyrn_cfg) = PyrnConfig::try_load_from_dir(&project_root) {
+        let mut discovery_args = Vec::new();
+        append_pyrn_discovery_overrides(
+            &mut discovery_args,
+            &pyrn_cfg,
+            cfg.config_file.as_deref(),
+            &cfg.args,
+            &env_addopts_tokens,
+            cfg.pin_rootdir,
+        );
+        cmd.args(&discovery_args);
     }
     cmd.args(&cfg.args);
 
@@ -1248,12 +1401,12 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
             res = child.wait() => res.context("wait for native pytest")?,
             () = interrupt.recv() => {
                 kill_process_tree(child_pid, &mut child).await;
-                guard.mark_reaped();
+                guard.terminate_tree();
                 bail!("test run interrupted by signal");
             }
         }
     };
-    guard.mark_reaped();
+    guard.terminate_tree();
     Ok(status.code().unwrap_or(2))
 }
 
@@ -1371,6 +1524,7 @@ fn build_native_pytest_args(
     original_targets: &[String],
     invocation_dir: Option<&str>,
     config_addopts_override: Option<&str>,
+    env_addopts_tokens: &[String],
 ) -> Vec<String> {
     let mut argv = Vec::new();
     if let Some(ref file) = cfg.config_file {
@@ -1386,6 +1540,14 @@ fn build_native_pytest_args(
         argv.push("-o".to_owned());
         argv.push(format!("addopts={sanitized}"));
     }
+    append_pyrn_discovery_overrides(
+        &mut argv,
+        pyrn_cfg,
+        cfg.config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        env_addopts_tokens,
+        invocation_dir.is_none(),
+    );
     if let Some(ref markers) = cfg.markers {
         argv.push("-m".to_owned());
         argv.push(markers.clone());
@@ -1416,7 +1578,7 @@ fn build_native_pytest_args(
         if trimmed.is_empty() {
             continue;
         }
-        let adjusted = adjust_path_for_exec_cwd(trimmed, &cfg.project_root, invocation_dir);
+        let adjusted = adjust_path_for_exec_cwd(trimmed, project_root, invocation_dir);
         if seen_ignores.insert(adjusted.clone()) {
             argv.push(format!("--ignore={adjusted}"));
         }
@@ -1434,7 +1596,7 @@ fn build_native_pytest_args(
     }
     argv.extend(cfg.extra_pytest_args.iter().cloned());
     for target in original_targets {
-        let adjusted = adjust_path_for_exec_cwd(target, &cfg.project_root, invocation_dir);
+        let adjusted = adjust_path_for_exec_cwd(target, project_root, invocation_dir);
         argv.push(adjusted);
     }
     argv
@@ -1498,6 +1660,44 @@ pub async fn execute_native_pytest_run(
     Ok(report)
 }
 
+struct NativeWatchdogState {
+    in_collection: bool,
+    current_nodeid: Option<String>,
+    last_activity: Instant,
+    collected_count: usize,
+    collected_files: usize,
+    finished_results: Vec<TestRecord>,
+}
+
+enum NativeChildWaitOutcome {
+    Exited(std::io::Result<std::process::ExitStatus>),
+    Interrupted,
+    TimedOut {
+        nodeid: Option<String>,
+        in_collection: bool,
+    },
+}
+
+async fn await_bounded_pipe_handle(
+    handle: Option<tokio::task::JoinHandle<String>>,
+    interrupt: &mut ColdInterruptWatcher,
+) -> Result<String> {
+    let Some(mut h) = handle else {
+        return Ok(String::new());
+    };
+    tokio::select! {
+        res = &mut h => Ok(res.unwrap_or_default()),
+        () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+            h.abort();
+            Ok(String::new())
+        }
+        () = interrupt.recv() => {
+            h.abort();
+            bail!("test run interrupted by signal");
+        }
+    }
+}
+
 /// Like [`execute_native_pytest_run`], returning whether live NDJSON events were already streamed
 /// so the caller (`execute_unified_run_with_empty_exit_code`) can emit the final `run_finished`.
 #[allow(clippy::too_many_arguments)]
@@ -1515,12 +1715,12 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
     let parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
     let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
-    let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
     let effective_cov = cfg.coverage_enabled() && !cfg.collect_only;
 
     let project_root = clean_canonical_path(
         fs::canonicalize(&cfg.project_root).unwrap_or_else(|_| cfg.project_root.clone()),
     );
+    let resolved_cov_config = resolve_cov_config(&project_root, cfg.cov_config.as_deref())?;
     let invocation_dir = env_get(&cfg.env_overrides, INVOCATION_DIR_KEY);
     let exec_cwd = match invocation_dir {
         Some(rel) if !rel.is_empty() => project_root.join(rel),
@@ -1528,12 +1728,13 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     };
 
     let python_exe = resolve_effective_python(&project_root, &cfg.python_exe, &cfg.env_overrides);
-    let (config_addopts_override, sanitized_env_addopts, env_modified) = compute_sanitized_addopts(
-        &project_root,
-        cfg.config_file.as_deref(),
-        &cfg.extra_pytest_args,
-        &cfg.env_overrides,
-    );
+    let (config_addopts_override, sanitized_env_addopts, env_modified, env_addopts_tokens) =
+        compute_sanitized_addopts(
+            &project_root,
+            cfg.config_file.as_deref(),
+            &cfg.extra_pytest_args,
+            &cfg.env_overrides,
+        );
 
     let temp_dir = tempfile::Builder::new()
         .prefix("pyrn-pytest-")
@@ -1552,7 +1753,7 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         let resolved_target = if target_cov.is_absolute() {
             target_cov
         } else {
-            project_root.join(target_cov)
+            exec_cwd.join(target_cov)
         };
         if cfg.cov_append {
             let shard_dir = temp_dir.path().join("cov-shards");
@@ -1573,9 +1774,19 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     };
 
     let progress = Arc::new(LiveProgress::for_run(cfg, 1, 1, t_start));
-    let needs_live_stream = cfg.ndjson || progress.is_enabled();
+    let watchdog_timeout_secs = (cfg.test_timeout_secs > 0).then_some(cfg.test_timeout_secs);
+    let needs_live_stream = cfg.ndjson || progress.is_enabled() || watchdog_timeout_secs.is_some();
     let streamed_ndjson = Arc::new(AtomicBool::new(false));
     let streamed_progress = Arc::new(AtomicBool::new(false));
+    let watchdog_state = Arc::new(Mutex::new(NativeWatchdogState {
+        in_collection: true,
+        current_nodeid: None,
+        last_activity: Instant::now(),
+        collected_count: 0,
+        collected_files: 0,
+        finished_results: Vec::new(),
+    }));
+    let watchdog_notify = Arc::new(Notify::new());
 
     let (stream_port, stream_token, stream_task) = if needs_live_stream {
         if let Ok(listener) = TcpListener::bind("127.0.0.1:0").await {
@@ -1585,6 +1796,8 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
             let progress_clone = Arc::clone(&progress);
             let streamed_ndjson_clone = Arc::clone(&streamed_ndjson);
             let streamed_progress_clone = Arc::clone(&streamed_progress);
+            let watchdog_state_clone = Arc::clone(&watchdog_state);
+            let watchdog_notify_clone = Arc::clone(&watchdog_notify);
             let emit_ndjson = cfg.ndjson;
             let role = cfg.role;
             let tier = cfg.tier;
@@ -1639,6 +1852,16 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
                             match ev {
                                 NativeLiveEvent::Auth { .. } => {}
                                 NativeLiveEvent::Collected { count, files } => {
+                                    {
+                                        let mut wd = watchdog_state_clone
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        wd.in_collection = false;
+                                        wd.last_activity = Instant::now();
+                                        wd.collected_count = count;
+                                        wd.collected_files = files;
+                                    }
+                                    watchdog_notify_clone.notify_one();
                                     streamed_progress_clone.store(true, Ordering::Release);
                                     progress_clone.collected("pytest", count);
                                     if emit_ndjson
@@ -1657,10 +1880,26 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
                                     }
                                 }
                                 NativeLiveEvent::CollectError => {
+                                    {
+                                        let mut wd = watchdog_state_clone
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        wd.last_activity = Instant::now();
+                                    }
+                                    watchdog_notify_clone.notify_one();
                                     streamed_progress_clone.store(true, Ordering::Release);
                                     progress_clone.on_collection_error();
                                 }
                                 NativeLiveEvent::TestStarted { nodeid } => {
+                                    {
+                                        let mut wd = watchdog_state_clone
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        wd.in_collection = false;
+                                        wd.current_nodeid = Some(nodeid.clone());
+                                        wd.last_activity = Instant::now();
+                                    }
+                                    watchdog_notify_clone.notify_one();
                                     progress_clone.on_test_started(&nodeid);
                                 }
                                 NativeLiveEvent::TestFinished {
@@ -1668,8 +1907,30 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
                                     outcome,
                                     duration_ms,
                                 } => {
-                                    streamed_progress_clone.store(true, Ordering::Release);
                                     let parsed = parse_test_outcome(&outcome);
+                                    {
+                                        let mut wd = watchdog_state_clone
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        wd.in_collection = false;
+                                        wd.current_nodeid = None;
+                                        wd.last_activity = Instant::now();
+                                        wd.finished_results.push(TestRecord {
+                                            nodeid: nodeid.clone(),
+                                            outcome: parsed,
+                                            setup_ms: 0.0,
+                                            call_ms: duration_ms,
+                                            teardown_ms: 0.0,
+                                            total_ms: duration_ms,
+                                            worker_id: "pytest".to_owned(),
+                                            lane: ResourceLane::Hermetic,
+                                            fast_path: false,
+                                            attempts: 1,
+                                            longrepr: None,
+                                        });
+                                    }
+                                    watchdog_notify_clone.notify_one();
+                                    streamed_progress_clone.store(true, Ordering::Release);
                                     progress_clone.on_worker_result(
                                         parsed,
                                         &nodeid,
@@ -1746,6 +2007,7 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         original_targets,
         invocation_dir,
         config_addopts_override.as_deref(),
+        &env_addopts_tokens,
     );
 
     let mut cmd = Command::new(&python_exe);
@@ -1792,56 +2054,240 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
 
     let child_pid = child.id().unwrap_or(0);
     let mut interrupt = ColdInterruptWatcher::register(None);
-    let wait_res = tokio::select! {
-        res = child.wait() => Some(res),
-        () = interrupt.recv() => None,
+    let wd_state_for_wait = Arc::clone(&watchdog_state);
+    let wd_notify_for_wait = Arc::clone(&watchdog_notify);
+    let watchdog_fut = async move {
+        let Some(timeout_secs) = watchdog_timeout_secs else {
+            std::future::pending::<(Option<String>, bool)>().await;
+            unreachable!()
+        };
+        loop {
+            let deadline = {
+                let state = wd_state_for_wait.lock().unwrap_or_else(|e| e.into_inner());
+                let budget = if state.in_collection {
+                    std::time::Duration::from_secs(timeout_secs.saturating_mul(2).max(2))
+                } else {
+                    std::time::Duration::from_secs(timeout_secs)
+                };
+                state.last_activity + budget
+            };
+            tokio::select! {
+                () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    let state = wd_state_for_wait.lock().unwrap_or_else(|e| e.into_inner());
+                    let budget = if state.in_collection {
+                        std::time::Duration::from_secs(timeout_secs.saturating_mul(2).max(2))
+                    } else {
+                        std::time::Duration::from_secs(timeout_secs)
+                    };
+                    if state.last_activity + budget <= Instant::now() {
+                        return (state.current_nodeid.clone(), state.in_collection);
+                    }
+                }
+                () = wd_notify_for_wait.notified() => {}
+            }
+        }
     };
-    let status = match wait_res {
-        Some(Ok(status)) => {
-            guard.mark_reaped();
+
+    let wait_outcome = tokio::select! {
+        res = child.wait() => NativeChildWaitOutcome::Exited(res),
+        () = interrupt.recv() => NativeChildWaitOutcome::Interrupted,
+        (nodeid, in_collection) = watchdog_fut => NativeChildWaitOutcome::TimedOut { nodeid, in_collection },
+    };
+
+    let status = match wait_outcome {
+        NativeChildWaitOutcome::Exited(Ok(status)) => {
+            // Terminate any surviving descendants BEFORE draining pipes so grandchildren that
+            // inherited stdout/stderr handles cannot block pipe EOF on Unix or Windows.
+            guard.terminate_tree();
             status
         }
-        Some(Err(err)) => {
+        NativeChildWaitOutcome::Exited(Err(err)) => {
             kill_process_tree(child_pid, &mut child).await;
-            guard.mark_reaped();
+            guard.terminate_tree();
             if let Some(t) = ticker_task {
                 t.abort();
             }
             if let Some(t) = stream_task {
                 t.abort();
+            }
+            if let Some(h) = stdout_handle {
+                h.abort();
+            }
+            if let Some(h) = stderr_handle {
+                h.abort();
             }
             progress.finish();
             return Err(err).context("wait for native pytest process");
         }
-        None => {
+        NativeChildWaitOutcome::Interrupted => {
             kill_process_tree(child_pid, &mut child).await;
-            guard.mark_reaped();
+            guard.terminate_tree();
             if let Some(t) = ticker_task {
                 t.abort();
             }
             if let Some(t) = stream_task {
                 t.abort();
             }
+            if let Some(h) = stdout_handle {
+                h.abort();
+            }
+            if let Some(h) = stderr_handle {
+                h.abort();
+            }
             progress.finish();
             bail!("test run interrupted by signal");
+        }
+        NativeChildWaitOutcome::TimedOut {
+            nodeid,
+            in_collection,
+        } => {
+            kill_process_tree(child_pid, &mut child).await;
+            guard.terminate_tree();
+            if let Some(t) = ticker_task {
+                t.abort();
+            }
+            if let Some(t) = stream_task {
+                t.abort();
+            }
+            if let Some(h) = stdout_handle {
+                h.abort();
+            }
+            if let Some(h) = stderr_handle {
+                h.abort();
+            }
+            let wall_ms = t_start.elapsed().as_millis() as u64;
+            let mut report = empty_report(
+                "pytest",
+                cfg.role,
+                cfg.tier,
+                1,
+                reason.limit_reason(),
+                wall_ms,
+                discovery_ms,
+            );
+            let timeout_secs = cfg.test_timeout_secs.max(1);
+            let budget_secs = if in_collection {
+                timeout_secs.saturating_mul(2).max(2)
+            } else {
+                timeout_secs
+            };
+            let wd = watchdog_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut total_exec_ms = 0.0f64;
+            let mut executed_files: BTreeSet<String> = BTreeSet::new();
+            for rec in &wd.finished_results {
+                total_exec_ms += rec.total_ms;
+                if let Some(file) = rec.nodeid.split("::").next()
+                    && !file.is_empty()
+                {
+                    executed_files.insert(file.replace('\\', "/"));
+                }
+                match rec.outcome {
+                    TestOutcome::Passed => report.passed += 1,
+                    TestOutcome::Failed => report.failed += 1,
+                    TestOutcome::Skipped => report.skipped += 1,
+                    TestOutcome::Xfailed => report.xfailed += 1,
+                    TestOutcome::Xpassed => report.xpassed += 1,
+                    TestOutcome::Error => report.errors += 1,
+                    TestOutcome::TimedOut => report.timed_out += 1,
+                    TestOutcome::Crashed => report.crashed += 1,
+                    TestOutcome::Flaky => report.flaky += 1,
+                    TestOutcome::Cached => report.tests_cached += 1,
+                }
+                report.results.push(rec.clone());
+            }
+            let timeout_ms = (budget_secs as f64) * 1000.0;
+            if in_collection {
+                report.collection_errors.push(format!(
+                    "native pytest collection exceeded hard watchdog timeout of {budget_secs}s"
+                ));
+                report.timed_out += 1;
+                progress.on_collection_error();
+            } else {
+                let nid = nodeid.unwrap_or_else(|| "<unknown>".to_owned());
+                if let Some(file) = nid.split("::").next()
+                    && !file.is_empty()
+                    && file != "<unknown>"
+                {
+                    executed_files.insert(file.replace('\\', "/"));
+                }
+                let msg = format!(
+                    "test `{nid}` exceeded hard watchdog timeout of {budget_secs}s on native pytest"
+                );
+                total_exec_ms += timeout_ms;
+                report.timed_out += 1;
+                report.results.push(TestRecord {
+                    nodeid: nid.clone(),
+                    outcome: TestOutcome::TimedOut,
+                    setup_ms: 0.0,
+                    call_ms: timeout_ms,
+                    teardown_ms: 0.0,
+                    total_ms: timeout_ms,
+                    worker_id: "pytest".to_owned(),
+                    lane: ResourceLane::Hermetic,
+                    fast_path: false,
+                    attempts: 1,
+                    longrepr: Some(msg),
+                });
+                progress.on_worker_result(TestOutcome::TimedOut, &nid, timeout_ms, false);
+                if cfg.ndjson && streamed_ndjson.load(Ordering::Acquire) {
+                    emit_stream(&StreamEvent::TestFinished {
+                        nodeid: nid,
+                        outcome: TestOutcome::TimedOut,
+                        duration_ms: timeout_ms,
+                        worker_id: "pytest".to_owned(),
+                        fast_path: false,
+                    });
+                }
+            }
+            report.total_collected = wd.collected_count.max(report.results.len());
+            report.tests_selected = report.total_collected;
+            report.full_pytest_tests = report.results.len();
+            report.verdict = ExecVerdict::Failed;
+            report.exit_code = 1;
+            let files_scheduled = wd.collected_files.max(executed_files.len());
+            let units_run = usize::from(files_scheduled > 0 || !report.results.is_empty());
+            report.worker_stats = vec![WorkerStats {
+                worker_id: "pytest".to_owned(),
+                lane: ResourceLane::Hermetic.as_str().to_owned(),
+                boot_ms: 0.0,
+                collect_ms: 0.0,
+                db_setup_ms: 0.0,
+                db_template_hits: 0,
+                exec_ms: total_exec_ms,
+                wall_active_ms: wall_ms as f64,
+                tests_run: report.results.len(),
+                fast_path_tests: 0,
+                units_run,
+                restarts: 0,
+            }];
+            report.schedule_diagnostics = Some(ScheduleDiagnostics {
+                worker_budget: resource_budget.selected_workers,
+                auto_recommended_workers: cfg.workers.is_none().then_some(1),
+                files_scheduled,
+                scheduled_units: units_run,
+                ..Default::default()
+            });
+            drop(wd);
+            progress.on_unit_finished();
+            progress.finish();
+            return Ok((report, streamed_ndjson.load(Ordering::Acquire)));
         }
     };
 
     if let Some(t) = ticker_task {
         t.abort();
     }
-    if let Some(t) = stream_task {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
+    if let Some(mut t) = stream_task {
+        tokio::select! {
+            _ = &mut t => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                t.abort();
+            }
+        }
     }
 
-    let captured_stdout = match stdout_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => String::new(),
-    };
-    let captured_stderr = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => String::new(),
-    };
+    let captured_stdout = await_bounded_pipe_handle(stdout_handle, &mut interrupt).await?;
+    let captured_stderr = await_bounded_pipe_handle(stderr_handle, &mut interrupt).await?;
 
     let wall_ms = t_start.elapsed().as_millis() as u64;
     let mut report = empty_report(
