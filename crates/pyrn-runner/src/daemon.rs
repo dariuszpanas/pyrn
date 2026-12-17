@@ -30,7 +30,8 @@ use crate::isolation::{
     validate_cov_filters, validate_cov_report_specs, write_private_file_atomic,
 };
 use crate::progress::{
-    DAEMON_STREAM_CHANNEL_CAPACITY, DaemonStreamSender, LiveProgress, daemon_stream_channel,
+    DAEMON_STREAM_CHANNEL_CAPACITY, DaemonStreamSender, LiveProgress, ProgressTickerGuard,
+    daemon_stream_channel,
 };
 use crate::protocol::{
     ConfidenceTier, CoverageFilterOptions, DaemonOutputStream, DaemonRequest, DaemonResponse,
@@ -372,45 +373,6 @@ impl RunReplyChannel {
                 }
             }
         }
-    }
-}
-
-struct ProgressTickerGuard {
-    progress: Arc<LiveProgress>,
-    ticker: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl ProgressTickerGuard {
-    fn start(progress: Arc<LiveProgress>) -> Self {
-        let ticker = if progress.is_enabled() {
-            let interval = progress.tick_interval();
-            let weak = Arc::downgrade(&progress);
-            Some(tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(interval).await;
-                    let Some(p) = weak.upgrade() else {
-                        break;
-                    };
-                    p.tick_render();
-                }
-            }))
-        } else {
-            None
-        };
-        Self { progress, ticker }
-    }
-
-    fn finish(&mut self) {
-        if let Some(handle) = self.ticker.take() {
-            handle.abort();
-        }
-        self.progress.finish();
-    }
-}
-
-impl Drop for ProgressTickerGuard {
-    fn drop(&mut self) {
-        self.finish();
     }
 }
 

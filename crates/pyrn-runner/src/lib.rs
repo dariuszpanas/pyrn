@@ -82,8 +82,8 @@ pub use isolation::{
     validate_cov_fail_under, validate_cov_filters, validate_cov_report_specs,
 };
 pub use progress::{
-    DaemonProgressGuard, LiveProgress, LogProgress, ProgressDecisionInputs, ProgressSnapshot,
-    detect_live_progress_enabled, detect_log_progress_enabled, format_phase_line,
+    ActiveStraggler, DaemonProgressGuard, LiveProgress, LogProgress, ProgressDecisionInputs,
+    ProgressSnapshot, detect_live_progress_enabled, detect_log_progress_enabled, format_phase_line,
     format_progress_line, should_enable_live_progress,
 };
 pub use protocol::{
@@ -1036,6 +1036,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
                     discovered_files: plan.files_count(),
                 };
                 let discovery_ms = plan.discovery_ms();
+                drop(outcome);
                 return execute_native_pytest_unified(
                     &project_root,
                     &run_cfg,

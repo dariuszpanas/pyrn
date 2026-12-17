@@ -198,6 +198,13 @@ fn test_percent(completed: usize, total: usize, estimated: bool) -> Option<usize
     Some(percent as usize)
 }
 
+/// Longest-running active unit surfaced during the tail of a run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveStraggler {
+    pub file: String,
+    pub elapsed_secs: f64,
+}
+
 /// Immutable snapshot formatted into a single live progress line.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProgressSnapshot {
@@ -217,8 +224,48 @@ pub struct ProgressSnapshot {
     pub active_workers: usize,
     pub total_workers: usize,
     pub latest_nodeid: Option<String>,
+    /// Active post-test lifecycle phase (e.g. `"finalizing sessions"`, `"merging coverage"`).
+    pub phase: Option<String>,
+    /// Longest-running active unit when few workers remain or the run is in its tail.
+    pub straggler: Option<ActiveStraggler>,
     pub collect_only: bool,
     pub spinner_frame: usize,
+}
+
+fn straggler_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(path)
+}
+
+fn format_straggler_plain(straggler: &ActiveStraggler) -> String {
+    let name = safe_nodeid(straggler_basename(&straggler.file));
+    format!("{name} {:.1}s", straggler.elapsed_secs.max(0.0))
+}
+
+fn format_straggler_fitted(straggler: &ActiveStraggler, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let name = safe_nodeid(straggler_basename(&straggler.file));
+    let suffix = format!(" {:.1}s", straggler.elapsed_secs.max(0.0));
+    let full = format!("{name}{suffix}");
+    if full.width() <= width {
+        return full;
+    }
+    let suffix_w = suffix.width();
+    if width >= suffix_w + 4 {
+        format!("{}{suffix}", truncate_right(&name, width - suffix_w))
+    } else {
+        truncate_right(&full, width)
+    }
+}
+
+enum TailSlot<'a> {
+    Phase(&'a str),
+    Straggler(&'a ActiveStraggler),
+    NodeId(&'a str),
+    None,
 }
 
 /// Format one interactive redraw, measuring display cells before applying any styles.
@@ -227,10 +274,43 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
     const CYAN: &str = "\x1b[1;36m";
     const DIM: &str = "\x1b[2m";
     const RED: &str = "\x1b[1;31m";
+    const YELLOW: &str = "\x1b[33m";
 
     if max_width == 0 {
         return String::new();
     }
+    let phase = snap.phase.as_deref().filter(|s| !s.is_empty());
+    if let Some(label) = phase
+        && !snap.collect_only
+        && snap.completed == 0
+        && snap.total_collected == 0
+    {
+        return format_phase_line(
+            label,
+            snap.elapsed_secs,
+            snap.spinner_frame,
+            max_width,
+            use_color,
+        );
+    }
+    let tail = if let Some(label) = phase {
+        TailSlot::Phase(label)
+    } else if let Some(straggler) = snap
+        .straggler
+        .as_ref()
+        .filter(|s| !snap.collect_only && !s.file.is_empty())
+    {
+        TailSlot::Straggler(straggler)
+    } else if let Some(id) = snap
+        .latest_nodeid
+        .as_deref()
+        .filter(|s| !snap.collect_only && !s.is_empty())
+    {
+        TailSlot::NodeId(id)
+    } else {
+        TailSlot::None
+    };
+
     let spin = SPINNER_FRAMES[snap.spinner_frame % SPINNER_FRAMES.len()];
     let percent = if snap.collect_only {
         None
@@ -264,8 +344,8 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
         fields.push((format!(" {} failed", snap.failed), failed_style));
         for (count, name, style) in [
             (snap.errors, "errors", RED),
-            (snap.skipped, "skipped", "\x1b[33m"),
-            (snap.xfailed, "xfailed", "\x1b[33m"),
+            (snap.skipped, "skipped", YELLOW),
+            (snap.xfailed, "xfailed", YELLOW),
             (snap.xpassed, "xpassed", "\x1b[1;33m"),
         ] {
             if count > 0 {
@@ -286,6 +366,15 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
     let counts_width = fields.iter().map(|(text, _)| text.width()).sum::<usize>();
     let head_width = lead.width() + 1 + counts_width + 2 + elapsed.width();
     if head_width > max_width {
+        if let TailSlot::Phase(label) = tail {
+            return format_phase_line(
+                label,
+                snap.elapsed_secs,
+                snap.spinner_frame,
+                max_width,
+                use_color,
+            );
+        }
         // Keep the percentage at the front even when only a compact status fits.
         let mut compact = format!("{lead} {}", fields[0].0);
         if snap.failed > 0 {
@@ -307,21 +396,37 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
         return line;
     }
 
-    let nodeid = snap
-        .latest_nodeid
-        .as_deref()
-        .filter(|s| !snap.collect_only && !s.is_empty());
     let mut spare = max_width - head_width;
+    if let TailSlot::Phase(label) = tail
+        && spare < 5
+    {
+        return format_phase_line(
+            label,
+            snap.elapsed_secs,
+            snap.spinner_frame,
+            max_width,
+            use_color,
+        );
+    }
     let workers = format!("  w:{}/{}", snap.active_workers, snap.total_workers);
-    if workers.width() <= spare {
+    let workers_min_leftover = match tail {
+        TailSlot::Phase(_) => 5,
+        _ => 0,
+    };
+    if workers.width() + workers_min_leftover <= spare {
         spare -= workers.width();
         fields.push((workers, DIM));
     }
     span(&lead, CYAN);
     span(" ", "");
-    // Reserve part of the test name before sizing the optional bar. Both the
+    // Reserve part of the trailing label before sizing the optional bar. Both the
     // bar and the headline use test progress, including the cap for estimates.
-    let reserve = if nodeid.is_some() { 12 } else { 0 };
+    let reserve = match tail {
+        TailSlot::Phase(label) => safe_nodeid(label).width().saturating_add(1).min(24),
+        TailSlot::Straggler(_) => 24,
+        TailSlot::NodeId(_) => 12,
+        TailSlot::None => 0,
+    };
     let bar_width = spare.saturating_sub(reserve + 2).min(16);
     if let Some(percent) = percent
         && bar_width >= 8
@@ -336,11 +441,21 @@ pub fn format_progress_line(snap: &ProgressSnapshot, max_width: usize, use_color
         span(&text, style);
     }
     span(&format!("  {elapsed}"), DIM);
-    if let Some(id) = nodeid
-        && spare >= 5
-    {
-        span("  ", "");
-        span(&truncate_nodeid(&safe_nodeid(id), spare - 2), DIM);
+    match tail {
+        TailSlot::Phase(label) if spare >= 5 => {
+            let text = format!("{}…", safe_nodeid(label));
+            span("  ", "");
+            span(&truncate_right(&text, spare - 2), CYAN);
+        }
+        TailSlot::Straggler(straggler) if spare >= 5 => {
+            span("  ", "");
+            span(&format_straggler_fitted(straggler, spare - 2), YELLOW);
+        }
+        TailSlot::NodeId(id) if spare >= 5 => {
+            span("  ", "");
+            span(&truncate_nodeid(&safe_nodeid(id), spare - 2), DIM);
+        }
+        _ => {}
     }
     line
 }
@@ -807,6 +922,12 @@ struct Collection {
     estimated_override: Option<bool>,
 }
 
+#[derive(Clone, Debug)]
+struct ActiveUnit {
+    file: String,
+    started: Instant,
+}
+
 /// Thread-safe live stderr progress tracker shared across worker tasks.
 pub struct LiveProgress {
     enabled: bool,
@@ -831,6 +952,7 @@ pub struct LiveProgress {
     xfailed: AtomicUsize,
     xpassed: AtomicUsize,
     active_workers: AtomicUsize,
+    active_units: Mutex<HashMap<String, ActiveUnit>>,
     spinner_tick: AtomicUsize,
     last_render_ms: AtomicU64,
     rendered_any: AtomicBool,
@@ -850,6 +972,13 @@ pub struct WorkerBusyGuard {
 impl Drop for WorkerBusyGuard {
     fn drop(&mut self) {
         if self.progress.enabled || self.progress.daemon_stream.is_some() {
+            let worker_id = self.worker_id.take();
+            if self.progress.enabled
+                && let Some(ref wid) = worker_id
+                && let Ok(mut units) = self.progress.active_units.lock()
+            {
+                units.remove(wid);
+            }
             let active = self
                 .progress
                 .active_workers
@@ -860,13 +989,57 @@ impl Drop for WorkerBusyGuard {
             }
             if let Some(tx) = &self.progress.daemon_stream {
                 tx.emit(DaemonStreamEvent::UnitFinished {
-                    worker_id: self.worker_id.take().unwrap_or_default(),
+                    worker_id: worker_id.unwrap_or_default(),
                     units_done: self.progress.units_done.load(Ordering::Relaxed),
                     units_total: self.progress.units_total.load(Ordering::Relaxed),
                     active_workers: active,
                 });
             }
         }
+    }
+}
+
+/// RAII guard owning the background progress tick task and clearing stderr on drop.
+pub(crate) struct ProgressTickerGuard {
+    progress: Arc<LiveProgress>,
+    ticker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ProgressTickerGuard {
+    pub(crate) fn start(progress: Arc<LiveProgress>) -> Self {
+        let ticker = if progress.is_enabled() {
+            let interval = progress.tick_interval();
+            let weak = Arc::downgrade(&progress);
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    let Some(p) = weak.upgrade() else {
+                        break;
+                    };
+                    p.tick_render();
+                }
+            }))
+        } else {
+            None
+        };
+        Self { progress, ticker }
+    }
+
+    pub(crate) fn progress(&self) -> &Arc<LiveProgress> {
+        &self.progress
+    }
+
+    pub(crate) fn finish(&mut self) {
+        if let Some(handle) = self.ticker.take() {
+            handle.abort();
+        }
+        self.progress.finish();
+    }
+}
+
+impl Drop for ProgressTickerGuard {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -901,6 +1074,7 @@ impl LiveProgress {
             xfailed: AtomicUsize::new(0),
             xpassed: AtomicUsize::new(0),
             active_workers: AtomicUsize::new(0),
+            active_units: Mutex::new(HashMap::new()),
             spinner_tick: AtomicUsize::new(0),
             last_render_ms: AtomicU64::new(0),
             rendered_any: AtomicBool::new(false),
@@ -949,6 +1123,159 @@ impl LiveProgress {
         let mut progress = Self::new(false, workers, units, collect_only, start);
         progress.daemon_stream = Some(sender);
         progress
+    }
+
+    /// Construct a cold-run progress tracker that renders coarse lifecycle phases
+    /// (`discovering`, `verifying fixtures`, `booting N workers`, `finalizing sessions`,
+    /// `merging coverage`) around active test execution.
+    pub(crate) fn for_cold_run(cfg: &crate::RunConfig, start: Instant) -> Self {
+        let enabled =
+            !cfg.collect_only && !cfg.ndjson && (cfg.live_progress || cfg.log_progress.is_some());
+        let mut progress = Self::new(enabled, 0, 0, cfg.collect_only, start);
+        progress.plan_received.store(false, Ordering::Relaxed);
+        if let Ok(mut phase) = progress.phase.lock() {
+            *phase = Some("discovering".to_owned());
+        }
+        if enabled {
+            if cfg.live_progress {
+                if let Some(log) = &cfg.log_progress {
+                    progress.tty_verbose = Some(log.clone());
+                }
+                progress.render(true);
+            } else if let Some(log) = &cfg.log_progress {
+                progress.log = Some(log.clone());
+            }
+        }
+        progress
+    }
+
+    /// Start a cold-run progress tracker + background tick guard when interactive TTY or
+    /// `--progress log` is enabled (returns `None` for `--collect-only`, `--ndjson`, or disabled).
+    pub(crate) fn start_cold_run(
+        cfg: &crate::RunConfig,
+        start: Instant,
+    ) -> Option<ProgressTickerGuard> {
+        if cfg.collect_only || cfg.ndjson || (!cfg.live_progress && cfg.log_progress.is_none()) {
+            return None;
+        }
+        let progress = Arc::new(Self::for_cold_run(cfg, start));
+        Some(ProgressTickerGuard::start(progress))
+    }
+
+    /// Update the coarse lifecycle phase shown before workers are running or during
+    /// post-test finalization and coverage merge.
+    pub(crate) fn set_phase(&self, label: &str) {
+        if !self.enabled || self.finished.load(Ordering::Relaxed) {
+            return;
+        }
+        let changed = if let Ok(mut phase) = self.phase.lock() {
+            if phase.as_deref() == Some(label) {
+                false
+            } else {
+                *phase = Some(label.to_owned());
+                true
+            }
+        } else {
+            false
+        };
+        if !changed {
+            return;
+        }
+        if let Some(log) = &self.log {
+            if label != "discovering"
+                && let Ok(_guard) = self.write_lock.lock()
+                && !self.finished.load(Ordering::Relaxed)
+            {
+                log.status(label);
+                self.last_render_ms.store(
+                    self.start.elapsed().as_millis() as u64 + 1,
+                    Ordering::Relaxed,
+                );
+            }
+        } else {
+            self.render(true);
+        }
+    }
+
+    /// Store worker count, unit count, and per-unit test estimates ahead of activating
+    /// the running progress bar once the first worker becomes ready.
+    pub(crate) fn prepare_run_plan(
+        &self,
+        workers: usize,
+        units: usize,
+        estimates: HashMap<String, usize>,
+    ) {
+        self.total_workers.store(workers, Ordering::Relaxed);
+        self.units_total.store(units, Ordering::Relaxed);
+        if !estimates.is_empty()
+            && let Ok(mut counts) = self.collection.lock()
+        {
+            *counts = Collection {
+                total: estimates.values().sum(),
+                pending: Some(estimates),
+                estimated_override: None,
+            };
+        }
+    }
+
+    /// Transition from pre-run phase spinner (`discovering` / `verifying fixtures` / `booting`)
+    /// into active test execution progress. Idempotent after the first worker activates it.
+    pub(crate) fn activate_run_plan(&self) {
+        if !self.enabled || self.finished.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.plan_received.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(mut phase) = self.phase.lock() {
+            *phase = None;
+        }
+        if let Some(log) = &self.log {
+            if let Ok(_guard) = self.write_lock.lock()
+                && !self.finished.load(Ordering::Relaxed)
+            {
+                let action = if self.collect_only {
+                    "collecting"
+                } else {
+                    "running"
+                };
+                let units = self.units_total.load(Ordering::Relaxed);
+                let workers = self.total_workers.load(Ordering::Relaxed);
+                log.status(&format!("{action} | units {units} | workers {workers}"));
+                self.last_render_ms.store(
+                    self.start.elapsed().as_millis() as u64 + 1,
+                    Ordering::Relaxed,
+                );
+            }
+        } else {
+            self.render(true);
+        }
+    }
+
+    fn current_phase(&self) -> Option<String> {
+        self.phase.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn active_straggler(&self, completion: Completion) -> Option<ActiveStraggler> {
+        if self.collect_only || !self.plan_received.load(Ordering::Acquire) {
+            return None;
+        }
+        let units = self.active_units.lock().ok()?;
+        if units.is_empty() {
+            return None;
+        }
+        let active = self.active_workers.load(Ordering::Relaxed).max(units.len());
+        let percent = test_percent(completion.completed, completion.total, completion.estimated);
+        if active > 2 && !percent.is_some_and(|p| p >= 75) {
+            return None;
+        }
+        let longest = units
+            .values()
+            .min_by(|a, b| a.started.cmp(&b.started).then_with(|| a.file.cmp(&b.file)))?;
+        Some(ActiveStraggler {
+            file: longest.file.clone(),
+            elapsed_secs: longest.started.elapsed().as_secs_f64(),
+        })
     }
 
     /// Construct a client-side live progress renderer driven by streamed `DaemonStreamEvent`s.
@@ -1012,6 +1339,19 @@ impl LiveProgress {
         file: &str,
     ) -> WorkerBusyGuard {
         if self.enabled || self.daemon_stream.is_some() {
+            if self.enabled
+                && !worker_id.is_empty()
+                && !file.is_empty()
+                && let Ok(mut units) = self.active_units.lock()
+            {
+                units.insert(
+                    worker_id.to_owned(),
+                    ActiveUnit {
+                        file: file.to_owned(),
+                        started: Instant::now(),
+                    },
+                );
+            }
             let active = self.active_workers.fetch_add(1, Ordering::AcqRel) + 1;
             if self.enabled {
                 self.render(false);
@@ -1381,33 +1721,8 @@ impl LiveProgress {
         }
         match event {
             DaemonStreamEvent::Phase { label } => {
-                if !self.plan_received.load(Ordering::Acquire) {
-                    if let Ok(mut p) = self.phase.lock() {
-                        *p = Some(label.clone());
-                    }
-                    if let Some(log) = &self.log {
-                        if label != "discovering"
-                            && let Ok(_guard) = self.write_lock.lock()
-                            && !self.finished.load(Ordering::Relaxed)
-                        {
-                            log.status(label);
-                        }
-                    } else {
-                        self.render(true);
-                    }
-                } else if label == "finalizing" {
-                    if let Some(log) = &self.log {
-                        if let Ok(_guard) = self.write_lock.lock()
-                            && !self.finished.load(Ordering::Relaxed)
-                        {
-                            log.status(label);
-                        }
-                    } else {
-                        if let Ok(mut g) = self.latest_nodeid.lock() {
-                            *g = Some("finalizing…".to_owned());
-                        }
-                        self.render(true);
-                    }
+                if !self.plan_received.load(Ordering::Acquire) || label == "finalizing" {
+                    self.set_phase(label);
                 }
             }
             DaemonStreamEvent::RunPlan {
@@ -1439,16 +1754,32 @@ impl LiveProgress {
                         log.status(&format!(
                             "{action} | units {total_units} | workers {workers}"
                         ));
+                        self.last_render_ms.store(
+                            self.start.elapsed().as_millis() as u64 + 1,
+                            Ordering::Relaxed,
+                        );
                     }
                 } else {
                     self.render(true);
                 }
             }
             DaemonStreamEvent::UnitStarted {
+                worker_id,
                 file,
                 active_workers,
-                ..
             } => {
+                if !worker_id.is_empty()
+                    && !file.is_empty()
+                    && let Ok(mut units) = self.active_units.lock()
+                {
+                    units.insert(
+                        worker_id.clone(),
+                        ActiveUnit {
+                            file: file.clone(),
+                            started: Instant::now(),
+                        },
+                    );
+                }
                 self.active_workers
                     .store(*active_workers, Ordering::Relaxed);
                 if !file.is_empty()
@@ -1500,11 +1831,19 @@ impl LiveProgress {
                 }
             }
             DaemonStreamEvent::UnitFinished {
+                worker_id,
                 units_done,
                 units_total,
                 active_workers,
-                ..
             } => {
+                if let Ok(mut units) = self.active_units.lock() {
+                    if !worker_id.is_empty() {
+                        units.remove(worker_id);
+                    }
+                    if *active_workers == 0 {
+                        units.clear();
+                    }
+                }
                 self.units_done.store(*units_done, Ordering::Relaxed);
                 self.units_total.store(*units_total, Ordering::Relaxed);
                 self.active_workers
@@ -1548,6 +1887,12 @@ impl LiveProgress {
     #[must_use]
     pub fn snapshot(&self) -> ProgressSnapshot {
         let counts = self.completion();
+        let phase = self.current_phase();
+        let straggler = if phase.is_none() {
+            self.active_straggler(counts)
+        } else {
+            None
+        };
         ProgressSnapshot {
             elapsed_secs: self.start.elapsed().as_secs_f64(),
             completed: counts.completed,
@@ -1564,6 +1909,8 @@ impl LiveProgress {
             active_workers: self.active_workers.load(Ordering::Relaxed),
             total_workers: self.total_workers.load(Ordering::Relaxed),
             latest_nodeid: self.latest_nodeid.lock().ok().and_then(|g| g.clone()),
+            phase,
+            straggler,
             collect_only: self.collect_only,
             spinner_frame: self.spinner_tick.load(Ordering::Relaxed),
         }
@@ -1598,7 +1945,7 @@ impl LiveProgress {
         }
     }
 
-    fn log_status(&self, log: &LogProgress) {
+    fn format_log_status(&self) -> (String, Option<Completion>) {
         let done = self.units_done.load(Ordering::Relaxed);
         let units = self.units_total.load(Ordering::Relaxed).max(done);
         let active = self.active_workers.load(Ordering::Relaxed);
@@ -1612,12 +1959,19 @@ impl LiveProgress {
             let failed = self.failed.load(Ordering::Relaxed);
             format!("{completed} completed, {failed} failed")
         };
-        log.update(
-            &format!(
-                "{counts}, {errors} errors | units {done}/{units} | workers {active}/{workers}"
-            ),
-            (!self.collect_only).then_some(completion),
+        let mut message = format!(
+            "{counts}, {errors} errors | units {done}/{units} | workers {active}/{workers}"
         );
+        if let Some(straggler) = self.active_straggler(completion) {
+            message.push_str(" | ");
+            message.push_str(&format_straggler_plain(&straggler));
+        }
+        (message, (!self.collect_only).then_some(completion))
+    }
+
+    fn log_status(&self, log: &LogProgress) {
+        let (message, completion) = self.format_log_status();
+        log.update(&message, completion);
     }
 
     pub fn on_unit_finished(&self) {
@@ -1670,10 +2024,7 @@ impl LiveProgress {
 
         let line = if !self.plan_received.load(Ordering::Acquire) {
             let label = self
-                .phase
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
+                .current_phase()
                 .unwrap_or_else(|| "connecting to warm daemon".to_owned());
             format_phase_line(
                 &label,
@@ -1704,17 +2055,17 @@ impl LiveProgress {
                 if last > 0 && self.start.elapsed().as_millis() < u128::from(last) + 1000 {
                     return;
                 }
-                if !self.plan_received.load(Ordering::Acquire) {
-                    let label = self
-                        .phase
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone())
-                        .unwrap_or_else(|| "connecting to warm daemon".to_owned());
+                if let Some(label) = self.current_phase() {
                     log.status(&label);
+                } else if !self.plan_received.load(Ordering::Acquire) {
+                    log.status("connecting to warm daemon");
                 } else {
                     self.log_status(log);
                 }
+                self.last_render_ms.store(
+                    self.start.elapsed().as_millis() as u64 + 1,
+                    Ordering::Relaxed,
+                );
             }
             return;
         }
@@ -2273,6 +2624,8 @@ mod tests {
             latest_nodeid: Some(
                 "tests/deeply/nested/integration/test_super_long_module_name.py::TestSuite::test_long_case_name[param-alpha]".to_owned(),
             ),
+            phase: None,
+            straggler: None,
             collect_only: false,
             spinner_frame: 2,
         };
@@ -2626,5 +2979,216 @@ mod tests {
             tx2.emit_output(DaemonOutputStream::Stdout, &format!("after-drop-{i:04}\n"));
         }
         assert_eq!(tx2.output_debug_stats(), (0, false));
+    }
+
+    #[test]
+    fn cold_run_phase_transitions_cover_priming_booting_running_finalizing_and_merging() {
+        let disabled_ndjson = crate::RunConfig {
+            ndjson: true,
+            live_progress: true,
+            log_progress: Some(LogProgress::new(false)),
+            ..crate::RunConfig::default()
+        };
+        assert!(!LiveProgress::for_cold_run(&disabled_ndjson, Instant::now()).is_enabled());
+
+        let disabled_collect = crate::RunConfig {
+            collect_only: true,
+            live_progress: true,
+            log_progress: Some(LogProgress::new(false)),
+            ..crate::RunConfig::default()
+        };
+        assert!(!LiveProgress::for_cold_run(&disabled_collect, Instant::now()).is_enabled());
+
+        let cfg = crate::RunConfig {
+            live_progress: true,
+            ..crate::RunConfig::default()
+        };
+        let progress = LiveProgress::for_cold_run(&cfg, Instant::now());
+        assert!(progress.is_enabled());
+        assert!(!progress.plan_received.load(Ordering::Relaxed));
+        assert_eq!(progress.current_phase().as_deref(), Some("discovering"));
+
+        progress.set_phase("verifying fixtures");
+        assert_eq!(
+            progress.current_phase().as_deref(),
+            Some("verifying fixtures")
+        );
+        assert!(!progress.plan_received.load(Ordering::Relaxed));
+
+        progress.set_phase("booting 4 workers");
+        assert_eq!(
+            progress.current_phase().as_deref(),
+            Some("booting 4 workers")
+        );
+        progress.prepare_run_plan(4, 2, HashMap::from([("u0".into(), 2), ("u1".into(), 2)]));
+        // Preparing estimates ahead of the first worker Hello keeps the booting phase visible.
+        assert!(!progress.plan_received.load(Ordering::Relaxed));
+        assert_eq!(
+            progress.current_phase().as_deref(),
+            Some("booting 4 workers")
+        );
+
+        progress.activate_run_plan();
+        assert!(progress.plan_received.load(Ordering::Relaxed));
+        assert_eq!(progress.current_phase(), None);
+        let running = progress.snapshot();
+        assert_eq!(running.total_workers, 4);
+        assert_eq!(running.units_total, 2);
+        assert_eq!(running.total_collected, 4);
+        assert!(running.estimated);
+
+        progress.collected("u0", 2);
+        progress.collected("u1", 2);
+        for i in 0..4 {
+            progress.on_test_finished(TestOutcome::Passed, &format!("tests/test_a.py::test_{i}"));
+        }
+
+        for phase in ["finalizing sessions", "merging coverage"] {
+            progress.set_phase(phase);
+            let mut snap = progress.snapshot();
+            assert_eq!(snap.phase.as_deref(), Some(phase));
+            assert_eq!(snap.straggler, None);
+            snap.elapsed_secs = 12.4;
+
+            let wide_plain = format_progress_line(&snap, 110, false);
+            let wide_color = format_progress_line(&snap, 110, true);
+            assert_eq!(strip_ansi(&wide_color), wide_plain);
+            assert!(!wide_plain.contains(['\x1b', '\r', '\n']), "{wide_plain:?}");
+            assert!(wide_plain.contains("4/4"), "{wide_plain}");
+            assert!(wide_plain.contains(&format!("{phase}…")), "{wide_plain}");
+
+            let narrow_plain = format_progress_line(&snap, 32, false);
+            assert!(narrow_plain.width() <= 32, "{narrow_plain}");
+            assert!(
+                narrow_plain.contains(&format!("{phase}…")),
+                "{narrow_plain}"
+            );
+
+            for width in 0..=140 {
+                let plain = format_progress_line(&snap, width, false);
+                let styled = format_progress_line(&snap, width, true);
+                assert_eq!(strip_ansi(&styled), plain);
+                assert!(plain.width() <= width, "{width}: {plain}");
+                assert!(!plain.contains(['\x1b', '\r', '\n']));
+            }
+        }
+        progress.finish();
+    }
+
+    #[test]
+    fn straggler_tracking_and_formatting_respect_tail_threshold_width_and_zero_escapes() {
+        let mut raw = LiveProgress::new(true, 4, 4, false, Instant::now());
+        raw.set_estimates(HashMap::from([
+            ("u0".into(), 10),
+            ("u1".into(), 10),
+            ("u2".into(), 10),
+            ("u3".into(), 10),
+        ]));
+        let progress = Arc::new(raw);
+
+        let g0 = progress.worker_busy_guard_for_unit("w0", "tests/test_fast.py");
+        let g1 = progress.worker_busy_guard_for_unit("w1", "tests/integration/test_slow_cli.py");
+        let g2 = progress.worker_busy_guard_for_unit("w2", "tests/test_mid.py");
+
+        // Backdate w1 so it is deterministically the longest-running unit without sleeping.
+        let now = Instant::now();
+        if let Ok(mut units) = progress.active_units.lock() {
+            if let Some(u0) = units.get_mut("w0") {
+                u0.started = now.checked_sub(Duration::from_millis(500)).unwrap_or(now);
+            }
+            if let Some(u1) = units.get_mut("w1") {
+                u1.started = now
+                    .checked_sub(Duration::from_millis(14_240))
+                    .unwrap_or(now);
+            }
+            if let Some(u2) = units.get_mut("w2") {
+                u2.started = now.checked_sub(Duration::from_millis(3_100)).unwrap_or(now);
+            }
+        }
+
+        // 3/4 active workers at 25% progress -> not in the tail yet.
+        progress.completed.store(10, Ordering::Relaxed);
+        assert_eq!(progress.snapshot().straggler, None);
+
+        // 3/4 active workers at 75% progress -> surfaces the longest-running active straggler.
+        progress.completed.store(30, Ordering::Relaxed);
+        let tail_at_75 = progress
+            .snapshot()
+            .straggler
+            .expect("expected straggler at 75% progress");
+        assert_eq!(tail_at_75.file, "tests/integration/test_slow_cli.py");
+        assert!(tail_at_75.elapsed_secs >= 14.0);
+
+        // Drop two workers so only 1/4 remains active -> surfaces straggler even below 75%.
+        progress.completed.store(10, Ordering::Relaxed);
+        drop(g0);
+        drop(g2);
+        let lone = progress
+            .snapshot()
+            .straggler
+            .expect("expected straggler when 1/4 workers active");
+        assert_eq!(lone.file, "tests/integration/test_slow_cli.py");
+
+        // Verify `--progress log` periodic status line includes straggler with zero ANSI escapes.
+        let (log_msg, completion) = progress.format_log_status();
+        let log_line = Layout::Stream { wrap: false }.status(18.4, &log_msg, completion);
+        assert!(log_line.contains("workers 1/4"), "{log_line}");
+        assert!(log_line.contains("test_slow_cli.py 14."), "{log_line}");
+        assert!(!log_line.contains(['\x1b', '\r']), "{log_line:?}");
+
+        drop(g1);
+        assert_eq!(progress.snapshot().straggler, None);
+
+        // Verify interactive progress line formatting, truncation, and zero escapes in plain mode.
+        let snap = ProgressSnapshot {
+            elapsed_secs: 18.4,
+            completed: 92,
+            total_collected: 100,
+            passed: 92,
+            active_workers: 1,
+            total_workers: 8,
+            latest_nodeid: Some("tests/test_fast_unrelated.py::test_last_fast".to_owned()),
+            straggler: Some(ActiveStraggler {
+                file: "tests/integration/test_slow_cli.py".to_owned(),
+                elapsed_secs: 14.24,
+            }),
+            ..ProgressSnapshot::default()
+        };
+        let wide_plain = format_progress_line(&snap, 100, false);
+        let wide_color = format_progress_line(&snap, 100, true);
+        assert_eq!(strip_ansi(&wide_color), wide_plain);
+        assert!(
+            wide_plain.contains("test_slow_cli.py 14.2s"),
+            "{wide_plain}"
+        );
+        assert!(
+            !wide_plain.contains("test_fast_unrelated"),
+            "straggler must replace stale latest_nodeid in tail: {wide_plain}"
+        );
+        assert!(!wide_plain.contains(['\x1b', '\r', '\n']));
+
+        let long_straggler = ActiveStraggler {
+            file: "tests/deep/test_extremely_long_integration_straggler_module.py".to_owned(),
+            elapsed_secs: 14.24,
+        };
+        let fitted = format_straggler_fitted(&long_straggler, 18);
+        assert!(fitted.width() <= 18, "{fitted}");
+        assert!(fitted.ends_with("… 14.2s"), "{fitted}");
+
+        let hostile_snap = ProgressSnapshot {
+            straggler: Some(ActiveStraggler {
+                file: format!("dir/bad\r\n\x1b[2K{}test_界👩‍💻.py", "界".repeat(16)),
+                elapsed_secs: 9.8,
+            }),
+            ..snap
+        };
+        for width in 0..=180 {
+            let plain = format_progress_line(&hostile_snap, width, false);
+            let styled = format_progress_line(&hostile_snap, width, true);
+            assert_eq!(strip_ansi(&styled), plain);
+            assert!(plain.width() <= width, "{width}: {plain}");
+            assert!(!plain.contains(['\x1b', '\r', '\n']));
+        }
+        progress.finish();
     }
 }

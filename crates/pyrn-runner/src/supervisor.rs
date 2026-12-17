@@ -25,7 +25,7 @@ use crate::isolation::{
     should_use_selective_pycache_bootstrap, spawn_stale_sandbox_sweep, validate_cov_fail_under,
     validate_cov_filters, validate_cov_report_specs,
 };
-use crate::progress::{DaemonStreamSender, LiveProgress, LogProgress};
+use crate::progress::{DaemonStreamSender, LiveProgress, LogProgress, ProgressTickerGuard};
 use crate::protocol::{
     CheckedRunUnit, ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile,
     ExecVerdict, LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome,
@@ -67,6 +67,10 @@ const MAX_HELLO_FRAME_BYTES: usize = 64 * 1024;
 
 /// Per-socket timeout for an unauthenticated connection to deliver a valid `Hello` frame.
 const HELLO_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Grace period for the worker OS process to exit once `SessionClosed` has already confirmed
+/// pytest teardown, warnings, stdio flushes, and coverage shard save completed cleanly.
+const POST_SESSION_CLOSED_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Maximum byte length for authenticated worker NDJSON event frames (64 MiB).
 const MAX_WORKER_EVENT_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -629,6 +633,7 @@ impl LiveWorker {
                     }
                     Ok(Ok(Some(WorkerEvent::SessionClosed { .. }))) => {
                         session_closed = true;
+                        break;
                     }
                     Ok(Ok(Some(_))) => {}
                     Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
@@ -636,13 +641,17 @@ impl LiveWorker {
             }
         }
 
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .unwrap_or_default();
-        let wait_res = if remaining.is_zero() {
+        let wait_budget = if session_closed {
+            POST_SESSION_CLOSED_EXIT_GRACE
+        } else {
+            deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_default()
+        };
+        let wait_res = if wait_budget.is_zero() {
             Err(())
         } else {
-            tokio::time::timeout(remaining, self.child.wait())
+            tokio::time::timeout(wait_budget, self.child.wait())
                 .await
                 .map_err(|_| ())
         };
@@ -669,10 +678,14 @@ impl LiveWorker {
                 self.hard_kill().await;
             }
             Err(()) => {
-                errors.push(format!(
-                    "worker {} session shutdown timed out before completion",
-                    self.worker_id
-                ));
+                // Once `SessionClosed` arrived, pytest session teardown and coverage flush
+                // already completed; a lingering non-daemon thread only stalls OS exit.
+                if !session_closed {
+                    errors.push(format!(
+                        "worker {} session shutdown timed out before completion",
+                        self.worker_id
+                    ));
+                }
                 self.hard_kill().await;
             }
         }
@@ -2044,6 +2057,7 @@ pub(crate) struct PreparedColdRun {
     herm_units: usize,
     sqlite_units: usize,
     has_serial: bool,
+    cold_progress: Option<ProgressTickerGuard>,
 }
 
 impl PreparedColdRun {
@@ -2117,6 +2131,7 @@ pub(crate) async fn prepare_cold_run_plan(
     let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
     let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
     let effective_cov_sysmon = cfg.coverage_enabled();
+    let cold_progress = LiveProgress::start_cold_run(cfg, t_start);
 
     let t_disc = Instant::now();
     let mut pyrn_cfg = match auth_pyrn_cfg {
@@ -2396,6 +2411,7 @@ pub(crate) async fn prepare_cold_run_plan(
         herm_units,
         sqlite_units,
         has_serial,
+        cold_progress,
     })))
 }
 
@@ -2444,6 +2460,7 @@ async fn execute_prepared_cold_run(
         mut herm_units,
         mut sqlite_units,
         mut has_serial,
+        mut cold_progress,
     } = plan;
     if needs_sqlite_template {
         let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
@@ -2599,6 +2616,9 @@ async fn execute_prepared_cold_run(
     let t_pool = Instant::now();
     let mut primed = None;
     if let Some(scopes) = scopes {
+        if let Some(ref cp) = cold_progress {
+            cp.progress().set_phase("verifying fixtures");
+        }
         let lane = if sqlite_units > 0
             || files
                 .iter()
@@ -2749,14 +2769,23 @@ async fn execute_prepared_cold_run(
             t_start,
             cov_shard_dir.as_deref(),
             cold_cache,
+            cold_progress.as_ref().map(|cp| Arc::clone(cp.progress())),
         ))
         .await?;
 
+    if !surviving_workers.is_empty()
+        && let Some(ref cp) = cold_progress
+    {
+        cp.progress().set_phase("finalizing sessions");
+    }
     finalize_worker_sessions(surviving_workers, &mut report, cfg).await;
 
     // Merge isolated per-worker sysmon coverage shards AND generate all requested reports +
     // enforce CLI/config `fail_under` inside ONE single Python subprocess.
     if let Some(ref shard_dir) = cov_shard_dir {
+        if let Some(ref cp) = cold_progress {
+            cp.progress().set_phase("merging coverage");
+        }
         let target_cov = cfg
             .cov_out
             .clone()
@@ -2878,6 +2907,10 @@ async fn execute_prepared_cold_run(
 
     if cfg.ndjson && emit_run_finished {
         crate::diagnostics::emit_ndjson_run_finished(&report);
+    }
+
+    if let Some(ref mut cp) = cold_progress {
+        cp.finish();
     }
 
     Ok(report)
@@ -3013,6 +3046,7 @@ struct PoolExecState {
     effective_maxfail: Option<usize>,
     collect_only: bool,
     progress: Arc<LiveProgress>,
+    owns_progress: bool,
     progress_ticker: Option<tokio::task::JoinHandle<()>>,
     cov_filters: CoverageFilterOptions,
     run_cov_shard_dir: Option<PathBuf>,
@@ -3054,31 +3088,61 @@ impl PoolExecState {
         run_cov_shard_dir: Option<&Path>,
         daemon_stream: Option<DaemonStreamSender>,
         stdout_sink: Option<SharedStdoutSink>,
+        cold_progress: Option<Arc<LiveProgress>>,
     ) -> Self {
         let total_units = queue.remaining();
         let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
         let collect_only = cfg.collect_only;
-        let mut progress = match daemon_stream {
-            Some(sender) => LiveProgress::for_daemon_server(
-                workers_requested,
-                total_units,
-                collect_only,
-                t_start,
-                sender,
-            ),
-            None => LiveProgress::for_run(cfg, workers_requested, total_units, t_start),
-        };
-        if progress.tracks_collection() && !collect_only {
-            let mut estimates = queue.take_progress_estimates();
-            if estimates.is_empty() && total_units > 0 {
-                // Direct execute_on_pool callers can supply a queue without discovery data.
-                queue.prepare_progress_estimates(&[]);
-                estimates = queue.take_progress_estimates();
+        let (progress, owns_progress) = match (daemon_stream, cold_progress) {
+            (Some(sender), _) => {
+                let mut progress = LiveProgress::for_daemon_server(
+                    workers_requested,
+                    total_units,
+                    collect_only,
+                    t_start,
+                    sender,
+                );
+                if progress.tracks_collection() && !collect_only {
+                    let mut estimates = queue.take_progress_estimates();
+                    if estimates.is_empty() && total_units > 0 {
+                        // Direct execute_on_pool callers can supply a queue without discovery data.
+                        queue.prepare_progress_estimates(&[]);
+                        estimates = queue.take_progress_estimates();
+                    }
+                    progress.set_estimates(estimates);
+                }
+                (Arc::new(progress), true)
             }
-            progress.set_estimates(estimates);
-        }
-        let progress = Arc::new(progress);
-        let progress_ticker = if progress.is_enabled() {
+            (None, Some(progress)) => {
+                let estimates = if progress.tracks_collection() && !collect_only {
+                    let mut estimates = queue.take_progress_estimates();
+                    if estimates.is_empty() && total_units > 0 {
+                        queue.prepare_progress_estimates(&[]);
+                        estimates = queue.take_progress_estimates();
+                    }
+                    estimates
+                } else {
+                    HashMap::new()
+                };
+                progress.prepare_run_plan(workers_requested, total_units, estimates);
+                (progress, false)
+            }
+            (None, None) => {
+                let mut progress =
+                    LiveProgress::for_run(cfg, workers_requested, total_units, t_start);
+                if progress.tracks_collection() && !collect_only {
+                    let mut estimates = queue.take_progress_estimates();
+                    if estimates.is_empty() && total_units > 0 {
+                        // Direct execute_on_pool callers can supply a queue without discovery data.
+                        queue.prepare_progress_estimates(&[]);
+                        estimates = queue.take_progress_estimates();
+                    }
+                    progress.set_estimates(estimates);
+                }
+                (Arc::new(progress), true)
+            }
+        };
+        let progress_ticker = if owns_progress && progress.is_enabled() {
             let interval = progress.tick_interval();
             let progress = Arc::downgrade(&progress);
             Some(tokio::spawn(async move {
@@ -3135,6 +3199,7 @@ impl PoolExecState {
             effective_maxfail,
             collect_only,
             progress,
+            owns_progress,
             progress_ticker,
             cov_filters,
             run_cov_shard_dir: run_cov_shard_dir.map(Path::to_path_buf),
@@ -3839,7 +3904,9 @@ impl PoolExecState {
         if let Some(ticker) = self.progress_ticker {
             ticker.abort();
         }
-        self.progress.finish();
+        if self.owns_progress {
+            self.progress.finish();
+        }
 
         // Build deterministic final report.
         all_results.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
@@ -4071,6 +4138,7 @@ async fn spawn_and_execute_cold_streaming(
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
     cold_cache: ColdCache<'_>,
+    cold_progress: Option<Arc<LiveProgress>>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     spawn_and_execute_cold_streaming_with_cancel(
         base_spec,
@@ -4086,6 +4154,7 @@ async fn spawn_and_execute_cold_streaming(
         run_cov_shard_dir,
         cold_cache,
         None,
+        cold_progress,
     )
     .await
 }
@@ -4105,6 +4174,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     run_cov_shard_dir: Option<&Path>,
     cold_cache: ColdCache<'_>,
     cancel_notify: Option<Arc<Notify>>,
+    cold_progress: Option<Arc<LiveProgress>>,
 ) -> Result<(RunReport, Vec<LiveWorker>, BTreeSet<String>)> {
     let expected_count = lanes.len();
     let total_units = queue.remaining();
@@ -4124,6 +4194,17 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
     respawn_spec.port = respawn_port;
 
     let first_slot = usize::from(primed.is_some());
+    let boot_count = expected_count.saturating_sub(first_slot);
+    if boot_count > 0
+        && let Some(ref progress) = cold_progress
+    {
+        let label = if boot_count == 1 {
+            "booting 1 worker".to_owned()
+        } else {
+            format!("booting {boot_count} workers")
+        };
+        progress.set_phase(&label);
+    }
     let prepared = primed
         .as_ref()
         .and_then(|worker| worker.sandbox.pycache_prefix.as_deref());
@@ -4147,6 +4228,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         run_cov_shard_dir,
         None,
         None,
+        cold_progress,
     );
     if !cfg.collect_only && cfg.maxfail.is_none() {
         state
@@ -4184,6 +4266,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                 tests_cached: 0,
             });
         }
+        state.progress.activate_run_plan();
         handles.push(state.spawn_worker_task(
             worker,
             &respawn_spec,
@@ -4310,6 +4393,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         independent_conftests: hello.independent_conftests,
                         unverified_audit_callback: hello.unverified_audit_callback,
                     };
+                    state.progress.activate_run_plan();
                     handles.push(state.spawn_worker_task(
                         live,
                         &respawn_spec,
@@ -4368,6 +4452,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     independent_conftests: hello.independent_conftests,
                     unverified_audit_callback: hello.unverified_audit_callback,
                 };
+                state.progress.activate_run_plan();
                 handles.push(state.spawn_worker_task(
                     live,
                     &respawn_spec,
@@ -4432,6 +4517,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     independent_conftests: hello.independent_conftests,
                     unverified_audit_callback: hello.unverified_audit_callback,
                 };
+                state.progress.activate_run_plan();
                 handles.push(state.spawn_worker_task(
                     live,
                     &respawn_spec,
@@ -4607,6 +4693,7 @@ pub(crate) async fn execute_on_pool_with_daemon_stream(
         run_cov_shard_dir,
         daemon_stream,
         stdout_sink,
+        None,
     );
     let mut handles = Vec::with_capacity(workers.len());
     for worker in workers {
@@ -7197,6 +7284,7 @@ mod tests {
             None,
             ColdCache::default(),
             Some(cancel),
+            None,
         )
         .await;
         let _ = trigger_task.await;

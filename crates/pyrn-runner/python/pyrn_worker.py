@@ -2266,6 +2266,10 @@ def main() -> int:
         if recycle_reason is not None:
             with contextlib.suppress(Exception):
                 chan.send({"event": "worker_error", "message": recycle_reason})
+        for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.flush()
         with contextlib.suppress(OSError):
             chan.send({
                 "event": "session_closed",
