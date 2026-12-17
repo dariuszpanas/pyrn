@@ -10,7 +10,7 @@ use crate::diagnostics::{
     RunBottleneckContext, analyze_run_bottlenecks, emit_ndjson_from_report,
     emit_ndjson_run_finished,
 };
-use crate::discovery::{DiscoveredFile, ResolvedTargets, normalize_ignore_entries, to_rel_posix};
+use crate::discovery::{DiscoveredFile, ResolvedTargets, normalize_ignore_entries};
 use crate::env_fp::{INVOCATION_DIR_KEY, env_get, resolve_python_exe_for_project};
 use crate::isolation::{
     CacheLayout, clean_canonical_path, merge_and_report_coverage_shards_with_env,
@@ -36,7 +36,7 @@ use anyhow::{Context, Result};
 use pyrn_core::config::{BackendMode, PyrnConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 /// Diagnostic message when `--backend=pytest` is active alongside `pytest_files`.
@@ -69,8 +69,259 @@ pub fn normalize_posix_rel_path(raw: &str) -> String {
     segs.join("/")
 }
 
-/// Merge configured `[runner].pytest_files` and CLI `--pytest-files` patterns, normalizing
-/// in-repo absolute paths and path separators while deduplicating entries in order.
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn paths_equal_portable(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let a_str = a
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let b_str = b
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        a_str == b_str
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn strip_repo_root_posix(root_canon: &Path, candidate: &Path) -> Option<String> {
+    if let Ok(rel) = candidate.strip_prefix(root_canon) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let clean = normalize_posix_rel_path(&rel_str);
+        return (!clean.is_empty()).then_some(clean);
+    }
+    #[cfg(windows)]
+    {
+        let root_str = root_canon
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned();
+        let cand_str = candidate
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned();
+        let root_low = root_str.to_ascii_lowercase();
+        let cand_low = cand_str.to_ascii_lowercase();
+        if cand_low.len() > root_low.len()
+            && cand_low.starts_with(&root_low)
+            && cand_str.as_bytes()[root_str.len()] == b'/'
+        {
+            let tail = normalize_posix_rel_path(&cand_str[root_str.len() + 1..]);
+            if !tail.is_empty() {
+                return Some(tail);
+            }
+        }
+    }
+    None
+}
+
+enum RepoPathResolution {
+    Root,
+    Subpath(String),
+    Outside,
+}
+
+fn resolve_existing_path_preserving_symlinks(
+    root_canon: &Path,
+    raw_path: &Path,
+    full: &Path,
+    deref_canon: &Path,
+) -> PathBuf {
+    let same_target = |cand: &Path| {
+        fs::canonicalize(cand)
+            .map(clean_canonical_path)
+            .is_ok_and(|c| c == deref_canon)
+    };
+    let lexical = if raw_path.is_absolute() {
+        lexically_normalize_path(&clean_canonical_path(raw_path.to_path_buf()))
+    } else {
+        lexically_normalize_path(&root_canon.join(raw_path))
+    };
+    if (paths_equal_portable(&lexical, root_canon)
+        || strip_repo_root_posix(root_canon, &lexical).is_some())
+        && same_target(&lexical)
+    {
+        return lexical;
+    }
+    if raw_path.is_absolute()
+        && fs::symlink_metadata(full).is_ok_and(|m| m.file_type().is_symlink())
+        && let (Some(parent), Some(name)) = (full.parent(), full.file_name())
+        && let Ok(parent_canon) = fs::canonicalize(parent)
+    {
+        let joined = clean_canonical_path(parent_canon).join(name);
+        if strip_repo_root_posix(root_canon, &joined).is_some() {
+            return joined;
+        }
+    }
+    deref_canon.to_path_buf()
+}
+
+fn classify_repo_path(root_canon: &Path, resolved: &Path) -> RepoPathResolution {
+    if paths_equal_portable(resolved, root_canon) {
+        RepoPathResolution::Root
+    } else if let Some(rel) = strip_repo_root_posix(root_canon, resolved) {
+        RepoPathResolution::Subpath(rel)
+    } else {
+        RepoPathResolution::Outside
+    }
+}
+
+/// Resolve a concrete (non-glob) path relative to `root_canon`, collapsing `..` while preserving
+/// filesystem symlink semantics for existing paths and existing ancestor prefixes.
+fn resolve_concrete_repo_path(root_canon: &Path, raw_path: &Path) -> RepoPathResolution {
+    let full = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        root_canon.join(raw_path)
+    };
+    if let Ok(canon) = fs::canonicalize(&full) {
+        let deref_canon = clean_canonical_path(canon);
+        let resolved =
+            resolve_existing_path_preserving_symlinks(root_canon, raw_path, &full, &deref_canon);
+        return classify_repo_path(root_canon, &resolved);
+    }
+
+    // Target does not exist on disk: resolve the deepest existing ancestor so `..` after an
+    // existing directory symlink still follows real filesystem semantics, then lexically apply
+    // the remaining non-existent tail.
+    let mut cur = full.clone();
+    let mut tail_rev: Vec<std::ffi::OsString> = Vec::new();
+    let mut resolved_base: Option<PathBuf> = None;
+    while let Some(last) = cur.components().next_back() {
+        let piece = match last {
+            Component::Normal(seg) => seg.to_os_string(),
+            Component::ParentDir => std::ffi::OsString::from(".."),
+            Component::CurDir => {
+                if !cur.pop() {
+                    break;
+                }
+                continue;
+            }
+            Component::RootDir | Component::Prefix(_) => break,
+        };
+        if !cur.pop() {
+            break;
+        }
+        tail_rev.push(piece);
+        if let Ok(canon) = fs::canonicalize(&cur) {
+            let deref_canon = clean_canonical_path(canon);
+            let rel_cur = cur.strip_prefix(root_canon).unwrap_or(&cur);
+            resolved_base = Some(resolve_existing_path_preserving_symlinks(
+                root_canon,
+                rel_cur,
+                &cur,
+                &deref_canon,
+            ));
+            break;
+        }
+    }
+
+    let rebuilt = match resolved_base {
+        Some(mut base) => {
+            for seg in tail_rev.into_iter().rev() {
+                base.push(seg);
+            }
+            base
+        }
+        None if raw_path.is_absolute() => clean_canonical_path(raw_path.to_path_buf()),
+        None => root_canon.join(raw_path),
+    };
+    let final_path = lexically_normalize_path(&rebuilt);
+    classify_repo_path(root_canon, &final_path)
+}
+
+/// Split a path or glob pattern (with `\` already normalized to `/`) into its static non-glob
+/// prefix path and trailing glob segments starting at the first glob-meta component.
+fn split_glob_static_prefix(posix_raw: &str) -> (PathBuf, Vec<String>) {
+    let mut prefix = PathBuf::new();
+    let mut suffix = Vec::new();
+    let mut in_glob = false;
+    for comp in Path::new(posix_raw).components() {
+        if !in_glob {
+            if let Component::Normal(seg) = comp
+                && has_glob_meta(&seg.to_string_lossy())
+            {
+                in_glob = true;
+                suffix.push(seg.to_string_lossy().into_owned());
+            } else {
+                prefix.push(comp.as_os_str());
+            }
+        } else {
+            match comp {
+                Component::Normal(seg) => suffix.push(seg.to_string_lossy().into_owned()),
+                Component::ParentDir => suffix.push("..".to_owned()),
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+    }
+    (prefix, suffix)
+}
+
+fn normalize_effective_pytest_pattern(root_canon: &Path, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == "./" || trimmed == ".\\" {
+        return None;
+    }
+    let posix_raw = trimmed.replace('\\', "/");
+    if !has_glob_meta(&posix_raw) {
+        return match resolve_concrete_repo_path(root_canon, Path::new(&posix_raw)) {
+            RepoPathResolution::Subpath(rel) => Some(rel),
+            RepoPathResolution::Root => Some("**".to_owned()),
+            RepoPathResolution::Outside => None,
+        };
+    }
+
+    let (prefix, suffix) = split_glob_static_prefix(&posix_raw);
+    if prefix.as_os_str().is_empty() {
+        let norm = normalize_posix_rel_path(&posix_raw);
+        return (!norm.is_empty()).then_some(norm);
+    }
+    let suffix_str = suffix.join("/");
+    if suffix_str.is_empty() {
+        return None;
+    }
+    match resolve_concrete_repo_path(root_canon, &prefix) {
+        RepoPathResolution::Subpath(rel) => Some(format!("{rel}/{suffix_str}")),
+        RepoPathResolution::Root => Some(suffix_str),
+        RepoPathResolution::Outside => None,
+    }
+}
+
+/// Merge configured `[runner].pytest_files` and CLI `--pytest-files` patterns, resolving
+/// relative parent components (`..`), in-repo absolute paths, and static glob prefixes against
+/// `project_root` while preserving filesystem symlink semantics and deduplicating entries in order.
 #[must_use]
 pub fn collect_effective_pytest_files(
     project_root: &Path,
@@ -82,19 +333,9 @@ pub fn collect_effective_pytest_files(
     );
     let mut out = Vec::new();
     for raw in config_patterns.iter().chain(cli_patterns.iter()) {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let p = Path::new(trimmed);
-        let normalized = if p.is_absolute() {
-            let canon =
-                clean_canonical_path(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-            normalize_posix_rel_path(&to_rel_posix(&root_canon, &canon))
-        } else {
-            normalize_posix_rel_path(trimmed)
-        };
-        if !normalized.is_empty() && !out.iter().any(|existing| existing == &normalized) {
+        if let Some(normalized) = normalize_effective_pytest_pattern(&root_canon, raw)
+            && !out.iter().any(|existing| existing == &normalized)
+        {
             out.push(normalized);
         }
     }
@@ -288,6 +529,7 @@ pub(crate) fn check_hybrid_mode_eligibility(
     reruns: u32,
     stepwise: bool,
     interactive_or_inspection: bool,
+    has_caller_explicit_nodeids: bool,
 ) -> Option<String> {
     if requested_backend == BackendMode::Pytest {
         return Some(HYBRID_SKIP_BACKEND_PYTEST.to_owned());
@@ -331,6 +573,12 @@ pub(crate) fn check_hybrid_mode_eligibility(
     if stepwise {
         return Some(
             "--stepwise requires a single session; refusing to split across two runners".to_owned(),
+        );
+    }
+    if has_caller_explicit_nodeids {
+        return Some(
+            "caller explicit nodeid allowlist requires PyRN runtime; skipping hybrid pytest_files splitting"
+                .to_owned(),
         );
     }
     None
@@ -640,6 +888,7 @@ pub(crate) struct HybridDispatchContext<'a> {
 pub(crate) async fn try_execute_hybrid(
     ctx: HybridDispatchContext<'_>,
 ) -> Result<HybridDispatchOutcome> {
+    let has_caller_explicit_nodeids = ctx.run_cfg.explicit_nodeids_by_file.is_some();
     if let Some(reason) = check_hybrid_mode_eligibility(
         ctx.requested_backend,
         ctx.daemon,
@@ -649,11 +898,12 @@ pub(crate) async fn try_execute_hybrid(
         ctx.run_cfg.reruns,
         ctx.wants_stepwise,
         has_interactive_or_inspection_flag(&ctx.run_cfg.extra_pytest_args),
+        has_caller_explicit_nodeids,
     ) {
         eprintln!("pyrn warning: hybrid pytest_files lane skipped: {reason}");
         return Ok(HybridDispatchOutcome::ContinueNormal {
             skipped_reason: Some(reason),
-            force_pyrn: ctx.wants_stepwise,
+            force_pyrn: ctx.wants_stepwise || has_caller_explicit_nodeids,
         });
     }
 
@@ -1379,6 +1629,7 @@ mod tests {
                 0,
                 false,
                 false,
+                false,
             )
             .is_none()
         );
@@ -1390,6 +1641,7 @@ mod tests {
                 false,
                 false,
                 0,
+                false,
                 false,
                 false,
             )
@@ -1405,6 +1657,7 @@ mod tests {
                 0,
                 false,
                 false,
+                false,
             )
             .is_some()
         );
@@ -1418,6 +1671,7 @@ mod tests {
                 0,
                 false,
                 false,
+                false,
             )
             .is_some()
         );
@@ -1431,6 +1685,7 @@ mod tests {
                 0,
                 false,
                 false,
+                false,
             )
             .is_some()
         );
@@ -1444,6 +1699,7 @@ mod tests {
                 0,
                 false,
                 false,
+                false,
             )
             .is_some()
         );
@@ -1455,6 +1711,7 @@ mod tests {
                 false,
                 true,
                 0,
+                false,
                 false,
                 false,
             )
@@ -1470,6 +1727,7 @@ mod tests {
                 1,
                 false,
                 false,
+                false,
             )
             .is_some()
         );
@@ -1481,6 +1739,21 @@ mod tests {
                 false,
                 false,
                 0,
+                true,
+                false,
+                false,
+            )
+            .is_some()
+        );
+        assert!(
+            check_hybrid_mode_eligibility(
+                BackendMode::Auto,
+                false,
+                false,
+                false,
+                false,
+                0,
+                false,
                 true,
                 false,
             )
@@ -1495,9 +1768,11 @@ mod tests {
                 false,
                 0,
                 false,
+                false,
                 true,
             )
-            .is_some()
+            .unwrap()
+            .contains("allowlist")
         );
 
         let clean_targets = ResolvedTargets::default();
@@ -1626,6 +1901,97 @@ mod tests {
         assert_eq!(
             strip_maxfail_flags(&args),
             vec!["-v", "-k", "--maxfail", "--", "--maxfail=9"]
+        );
+    }
+
+    #[test]
+    fn collect_effective_pytest_files_resolves_parent_dirs_globs_and_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("tests/unit")).unwrap();
+        fs::create_dir_all(root.join("tests/legacy")).unwrap();
+        fs::write(
+            root.join("tests/legacy/test_old.py"),
+            "def test_a(): pass\n",
+        )
+        .unwrap();
+
+        let effective = collect_effective_pytest_files(
+            root,
+            &[
+                "tests/unit/../legacy/test_old.py".to_owned(),
+                "tests/unit/../legacy/*.py".to_owned(),
+                "tests/unit/../legacy/**/*.py".to_owned(),
+                "tests/unit/../missing/test_future.py".to_owned(),
+                "tests/unit/../../../outside/test_escape.py".to_owned(),
+                "tests/unit/../../../outside/*.py".to_owned(),
+                "*_legacy.py".to_owned(),
+                "**/test_slow.py".to_owned(),
+            ],
+            &[
+                // Duplicate of first entry via canonical absolute path -> deduplicated.
+                root.join("tests/unit/../legacy/test_old.py")
+                    .to_string_lossy()
+                    .into_owned(),
+                // Directory parent pointing to repo root -> matches all files.
+                "tests/..".to_owned(),
+            ],
+        );
+
+        assert_eq!(
+            effective,
+            vec![
+                "tests/legacy/test_old.py",
+                "tests/legacy/*.py",
+                "tests/legacy/**/*.py",
+                "tests/missing/test_future.py",
+                "*_legacy.py",
+                "**/test_slow.py",
+                "**",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_effective_pytest_files_preserves_symlink_semantics_for_parent_paths() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("tests/other/nested")).unwrap();
+        fs::write(root.join("tests/test_x.py"), "def test_top(): pass\n").unwrap();
+        fs::write(
+            root.join("tests/other/test_x.py"),
+            "def test_other(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/other/nested/test_y.py"),
+            "def test_y(): pass\n",
+        )
+        .unwrap();
+        symlink(root.join("tests/other/nested"), root.join("tests/link")).unwrap();
+
+        let effective = collect_effective_pytest_files(
+            root,
+            &[
+                // Following `tests/link/..` on disk reaches `tests/other`, NOT `tests`.
+                "tests/link/../test_x.py".to_owned(),
+                "tests/link/../*.py".to_owned(),
+                // Direct symlink alias without misleading `..` stays preserved.
+                "tests/link/test_y.py".to_owned(),
+            ],
+            &[],
+        );
+
+        assert_eq!(
+            effective,
+            vec![
+                "tests/other/test_x.py",
+                "tests/other/*.py",
+                "tests/link/test_y.py",
+            ]
         );
     }
 }

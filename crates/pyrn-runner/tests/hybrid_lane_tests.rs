@@ -636,3 +636,143 @@ async fn hybrid_maxfail_stops_before_second_lane_and_preserves_last_failed() {
             .all(|r| r.nodeid.starts_with("tests/test_pyrn.py::"))
     );
 }
+
+#[tokio::test]
+async fn hybrid_preserves_caller_explicit_nodeids_allowlist_on_quarantined_file() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        repo.join("tests/test_fast.py"),
+        "def test_fast_unselected():\n    raise AssertionError('unselected file must not run')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_legacy.py"),
+        "def test_selected():\n    assert True\n\n\
+         def test_unselected_in_legacy():\n    raise AssertionError('unselected item must not run')\n",
+    )
+    .unwrap();
+
+    let mut allowlist = std::collections::BTreeMap::new();
+    allowlist.insert(
+        "tests/test_legacy.py".to_owned(),
+        vec!["tests/test_legacy.py::test_selected".to_owned()],
+    );
+
+    // Case 1: no original targets + allowlist targeting only a quarantined file.
+    let mut cfg = base_run_config(&repo, &cache, &python);
+    cfg.explicit_nodeids_by_file = Some(allowlist.clone());
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: cfg,
+        pytest_files: vec!["tests/test_legacy.py".to_owned()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(out.report.exit_code, 0, "{:?}", out.report.results);
+    assert_eq!(out.backend, BackendMode::Pyrn);
+    assert_eq!(out.report.passed, 1);
+    assert_eq!(out.report.failed, 0);
+    assert_eq!(out.report.results.len(), 1);
+    assert_eq!(
+        out.report.results[0].nodeid,
+        "tests/test_legacy.py::test_selected"
+    );
+    assert!(
+        out.report
+            .hybrid_lane
+            .as_ref()
+            .and_then(|h| h.skipped_reason.as_deref())
+            .is_some_and(|r| r.contains("allowlist")),
+        "expected skipped diagnostic, got: {:?}",
+        out.report.hybrid_lane
+    );
+
+    // Case 2: file target matching the quarantined file + item-level allowlist.
+    let mut cfg2 = base_run_config(&repo, &cache, &python);
+    cfg2.targets = vec!["tests/test_legacy.py".to_owned()];
+    cfg2.explicit_nodeids_by_file = Some(allowlist);
+    let out2 = execute_unified_run(&UnifiedRunOptions {
+        run: cfg2,
+        pytest_files: vec!["tests/test_legacy.py".to_owned()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(out2.report.exit_code, 0, "{:?}", out2.report.results);
+    assert_eq!(out2.backend, BackendMode::Pyrn);
+    assert_eq!(out2.report.passed, 1);
+    assert_eq!(out2.report.results.len(), 1);
+    assert_eq!(
+        out2.report.results[0].nodeid,
+        "tests/test_legacy.py::test_selected"
+    );
+}
+
+#[tokio::test]
+async fn hybrid_resolves_parent_dir_components_in_relative_paths_and_globs() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests/unit")).unwrap();
+    fs::create_dir_all(repo.join("tests/legacy")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        repo.join("tests/unit/test_fast.py"),
+        "def test_fast(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/legacy/test_old.py"),
+        "def test_old(): assert True\n",
+    )
+    .unwrap();
+
+    for pattern in [
+        "tests/unit/../legacy/test_old.py",
+        "tests/unit/../legacy/*.py",
+    ] {
+        let cfg = base_run_config(&repo, &cache, &python);
+        let out = execute_unified_run(&UnifiedRunOptions {
+            run: cfg,
+            backend: Some(BackendMode::Pyrn),
+            pytest_files: vec![pattern.to_owned()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(out.report.mode, "hybrid", "pattern={pattern}");
+        assert_eq!(out.report.exit_code, 0, "pattern={pattern}");
+        assert_eq!(
+            out.report.hybrid_lane,
+            Some(HybridLaneSummary::active(1, 1)),
+            "pattern={pattern}"
+        );
+        let legacy = out
+            .report
+            .results
+            .iter()
+            .find(|r| r.nodeid == "tests/legacy/test_old.py::test_old")
+            .unwrap();
+        assert_eq!(legacy.worker_id, "pytest", "pattern={pattern}");
+        let fast = out
+            .report
+            .results
+            .iter()
+            .find(|r| r.nodeid == "tests/unit/test_fast.py::test_fast")
+            .unwrap();
+        assert_ne!(fast.worker_id, "pytest", "pattern={pattern}");
+    }
+}

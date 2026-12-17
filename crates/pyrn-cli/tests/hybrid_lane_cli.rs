@@ -196,7 +196,8 @@ fn cli_hybrid_lane_prints_summary_and_merges_junit_json_ndjson_and_coverage() {
         assert!(cov_doc.get("coverage_threshold_error").is_none());
     }
 
-    // 6. Nested subdirectory invocation rebases relative `--pytest-files` cleanly.
+    // 6. Nested subdirectory invocation rebases relative `--pytest-files` cleanly,
+    // including parent-relative paths (`../legacy/test_old.py`) and globs (`../legacy/*.py`).
     fs::remove_file(repo.join(".pyrn.toml")).unwrap();
     let nested = pyrn_cmd(&repo.join("tests"), &cache, &python)
         .args(["run", "--pytest-files", "test_legacy.py", "--json"])
@@ -207,4 +208,45 @@ fn cli_hybrid_lane_prints_summary_and_merges_junit_json_ndjson_and_coverage() {
     assert_eq!(nested_doc["ok"], true, "{nested_doc}");
     assert_eq!(nested_doc["hybrid_lane"]["pyrn_files"], 2, "{nested_doc}");
     assert_eq!(nested_doc["hybrid_lane"]["pytest_files"], 1, "{nested_doc}");
+
+    fs::create_dir_all(repo.join("tests/unit")).unwrap();
+    fs::create_dir_all(repo.join("tests/legacy")).unwrap();
+    fs::write(
+        repo.join("tests/unit/test_sub_fast.py"),
+        "def test_sub_fast(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/legacy/test_old.py"),
+        "def test_old(): assert True\n",
+    )
+    .unwrap();
+    for pat in ["../legacy/test_old.py", "../legacy/*.py"] {
+        let parent_rel = pyrn_cmd(&repo.join("tests/unit"), &cache, &python)
+            .args([
+                "run",
+                "--backend=pyrn",
+                "test_sub_fast.py",
+                "../legacy/test_old.py",
+                "--pytest-files",
+                pat,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            parent_rel.status.success(),
+            "pat={pat} failed: {parent_rel:?}"
+        );
+        let parent_doc: Value = serde_json::from_slice(&parent_rel.stdout).unwrap();
+        assert_eq!(parent_doc["ok"], true, "pat={pat} doc={parent_doc}");
+        assert_eq!(
+            parent_doc["hybrid_lane"]["pyrn_files"], 1,
+            "pat={pat} doc={parent_doc}"
+        );
+        assert_eq!(
+            parent_doc["hybrid_lane"]["pytest_files"], 1,
+            "pat={pat} doc={parent_doc}"
+        );
+    }
 }
