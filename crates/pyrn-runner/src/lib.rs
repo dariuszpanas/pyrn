@@ -619,6 +619,8 @@ pub async fn execute_unified_run_with_empty_exit_code(
             || run_cfg.speculative_custom_files.is_some(),
         extra_pytest_args: &run_cfg.extra_pytest_args,
     };
+    let defer_auto_runtime_check =
+        backend_inputs.can_defer_auto_runtime_check(!effective_pytest_files.is_empty());
     let explicit_pytest_selected = if requested_backend == BackendMode::Pytest {
         let selected = pytest_backend::select_execution_backend(&backend_inputs, |_| 0)?;
         match selected {
@@ -959,6 +961,16 @@ pub async fn execute_unified_run_with_empty_exit_code(
             cas_reads_bypassed: false,
             backend: BackendMode::Pytest,
         });
+    }
+    if defer_auto_runtime_check {
+        let effective_python = pytest_backend::resolve_effective_python(
+            &project_root,
+            &run_cfg.python_exe,
+            &combined_overrides,
+        );
+        diagnostics::check_runtime(&project_root, &effective_python)
+            .await
+            .map_err(anyhow::Error::new)?;
     }
     let stepwise = (opts.tia || opts.cache) && wants_stepwise;
 

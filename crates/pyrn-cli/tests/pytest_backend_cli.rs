@@ -531,3 +531,218 @@ def test_c_unreached():
     let lf_doc: Value = serde_json::from_slice(&lf_out.stdout).unwrap();
     assert_eq!(lf_doc["receipt"]["tests_passed"], 2, "{lf_doc}");
 }
+
+fn write_counting_python_wrapper(dir: &Path, real_python: &str, log_path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let shim = dir.join("py_cli_count.cmd");
+        fs::write(
+            &shim,
+            format!(
+                "@echo off\r\necho hit>>\"{}\"\r\n\"{real_python}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        shim.to_string_lossy().into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = dir.join("py_cli_count.sh");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho hit >> \"{}\"\nexec \"{real_python}\" \"$@\"\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        shim.to_string_lossy().into_owned()
+    }
+}
+
+#[test]
+fn cli_auto_tiny_run_spawns_single_python_process_and_enforces_runtime_floor() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let log_path = tmp.path().join("invocations.log");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("conftest.py"),
+        "from pathlib import Path\nPath('conftest_loaded').touch()\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_control.py"),
+        "from pathlib import Path\nPath('collected').touch()\ndef test_pass():\n    assert True\n",
+    )
+    .unwrap();
+
+    let wrapper = write_counting_python_wrapper(tmp.path(), &python, &log_path);
+
+    // 1. Tiny `--backend=auto` run spawns ONLY ONE Python invocation (no upfront probe).
+    let ok_run = pyrn_cmd(&repo, &cache, &wrapper)
+        .args(["run", "--json"])
+        .output()
+        .unwrap();
+    assert!(ok_run.status.success(), "{ok_run:?}");
+    let doc: Value = serde_json::from_slice(&ok_run.stdout).unwrap();
+    assert_eq!(doc["ok"], true, "{doc}");
+    assert_eq!(doc["backend"], "pytest", "{doc}");
+    assert_eq!(doc["receipt"]["tests_passed"], 1, "{doc}");
+    let invocations = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        invocations, 1,
+        "expected tiny --backend=auto run to spawn 1 Python process, got {invocations}"
+    );
+
+    let reset = || {
+        let _ = fs::remove_file(repo.join("collected"));
+        let _ = fs::remove_file(repo.join("conftest_loaded"));
+        let _ = fs::remove_file(&log_path);
+    };
+
+    // 2. Unsupported pytest 8.3.5 in `--backend=auto` fails with exit 2, JSON `ok: false`,
+    //    exact runtime floor message, zero collection, and only 1 Python invocation.
+    reset();
+    let old_pytest_dir = tmp.path().join("old_pytest");
+    fs::create_dir_all(&old_pytest_dir).unwrap();
+    fs::write(
+        old_pytest_dir.join("sitecustomize.py"),
+        "import pytest\npytest.__version__ = '8.3.5'\n",
+    )
+    .unwrap();
+
+    let bad_auto = pyrn_cmd(&repo, &cache, &wrapper)
+        .env("PYTHONPATH", &old_pytest_dir)
+        .args(["run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_auto.status.code(), Some(2), "{bad_auto:?}");
+    let bad_doc: Value = serde_json::from_slice(&bad_auto.stdout).unwrap();
+    assert_eq!(bad_doc["ok"], false, "{bad_doc}");
+    assert_eq!(bad_doc["exit_code"], 2, "{bad_doc}");
+    let err_msg = bad_doc["error"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("Python >= 3.12")
+            && err_msg.contains("pytest >= 8.4")
+            && err_msg.contains("pytest 8.3.5")
+            && err_msg.contains("pip install"),
+        "unexpected error: {bad_doc}"
+    );
+    assert!(!repo.join("collected").exists(), "test file was imported");
+    assert!(
+        !repo.join("conftest_loaded").exists(),
+        "conftest.py was imported"
+    );
+    let invocations = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(invocations, 1, "expected 1 invocation, got {invocations}");
+
+    // 3. Explicit `--backend=pytest` remains free of the PyRN worker floor.
+    let explicit_ok = pyrn_cmd(&repo, &cache, &wrapper)
+        .env("PYTHONPATH", &old_pytest_dir)
+        .args(["run", "--backend=pytest", "--json"])
+        .output()
+        .unwrap();
+    assert!(explicit_ok.status.success(), "{explicit_ok:?}");
+    let explicit_doc: Value = serde_json::from_slice(&explicit_ok.stdout).unwrap();
+    assert_eq!(explicit_doc["ok"], true, "{explicit_doc}");
+    assert_eq!(explicit_doc["backend"], "pytest", "{explicit_doc}");
+
+    // 4. Missing `pytest` package fails with exit 2 and zero collection in `--backend=auto`.
+    reset();
+    let missing_pytest_dir = tmp.path().join("missing_pytest");
+    fs::create_dir_all(&missing_pytest_dir).unwrap();
+    fs::write(
+        missing_pytest_dir.join("pytest.py"),
+        "raise ModuleNotFoundError(\"No module named 'pytest'\")\n",
+    )
+    .unwrap();
+    let missing_out = pyrn_cmd(&repo, &cache, &wrapper)
+        .env("PYTHONPATH", &missing_pytest_dir)
+        .args(["run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_out.status.code(), Some(2), "{missing_out:?}");
+    let missing_doc: Value = serde_json::from_slice(&missing_out.stdout).unwrap();
+    assert_eq!(missing_doc["ok"], false, "{missing_doc}");
+    assert_eq!(missing_doc["exit_code"], 2, "{missing_doc}");
+    assert!(
+        missing_doc["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("pytest unavailable")),
+        "{missing_doc}"
+    );
+    assert!(!repo.join("collected").exists());
+    assert!(!repo.join("conftest_loaded").exists());
+
+    // 5. Broken/nonexistent Python binary in `--backend=auto --json` exits 2 with JSON error.
+    reset();
+    let bad_bin = tmp
+        .path()
+        .join("no_such_python_cli_589")
+        .to_string_lossy()
+        .into_owned();
+    let bad_bin_out = pyrn_cmd(&repo, &cache, &bad_bin)
+        .args(["run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_bin_out.status.code(), Some(2), "{bad_bin_out:?}");
+    let bad_bin_doc: Value = serde_json::from_slice(&bad_bin_out.stdout).unwrap();
+    assert_eq!(bad_bin_doc["ok"], false, "{bad_bin_doc}");
+    assert_eq!(bad_bin_doc["exit_code"], 2, "{bad_bin_doc}");
+    assert!(
+        bad_bin_doc["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("Python unavailable")),
+        "{bad_bin_doc}"
+    );
+
+    // 6. Larger suite (3 files -> `Auto` selects PyRN workers) still enforces the runtime floor
+    //    before spawning workers or importing any test file.
+    reset();
+    fs::write(
+        repo.join("test_two.py"),
+        "from pathlib import Path\nPath('collected_2').touch()\ndef test_two(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_three.py"),
+        "from pathlib import Path\nPath('collected_3').touch()\ndef test_three(): assert True\n",
+    )
+    .unwrap();
+    let bad_pyrn_auto = pyrn_cmd(&repo, &cache, &wrapper)
+        .env("PYTHONPATH", &old_pytest_dir)
+        .args(["run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_pyrn_auto.status.code(), Some(2), "{bad_pyrn_auto:?}");
+    let bad_pyrn_doc: Value = serde_json::from_slice(&bad_pyrn_auto.stdout).unwrap();
+    assert_eq!(bad_pyrn_doc["ok"], false, "{bad_pyrn_doc}");
+    assert_eq!(bad_pyrn_doc["exit_code"], 2, "{bad_pyrn_doc}");
+    assert!(
+        bad_pyrn_doc["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("pytest 8.3.5")),
+        "{bad_pyrn_doc}"
+    );
+    assert!(!repo.join("collected").exists());
+    assert!(!repo.join("collected_2").exists());
+    assert!(!repo.join("collected_3").exists());
+    assert!(!repo.join("conftest_loaded").exists());
+}

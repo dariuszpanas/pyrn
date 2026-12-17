@@ -793,6 +793,27 @@ def _filter_ignored_collect_paths(
     return kept
 
 
+def _parse_major_minor_version(raw: Any) -> tuple[int, int] | None:
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip().strip("'\" ")
+    parts = trimmed.split(".")
+    if len(parts) < 2:
+        return None
+    parsed: list[int] = []
+    for seg in parts[:2]:
+        digits = ""
+        for ch in seg:
+            if "0" <= ch <= "9":
+                digits += ch
+            else:
+                break
+        if not digits:
+            return None
+        parsed.append(int(digits))
+    return (parsed[0], parsed[1])
+
+
 def _main() -> int:
     report_path = os.environ.pop("_PYRN_NATIVE_PYTEST_REPORT_PATH", "")
     raw_cfg = os.environ.pop("_PYRN_NATIVE_PYTEST_CFG", "{}")
@@ -812,7 +833,38 @@ def _main() -> int:
         root_s = root_s + os.sep
     root_lower = root_s.lower()
 
-    import pytest
+    if cfg.get("enforce_runtime_floor"):
+        py_ver = ".".join(map(str, sys.version_info[:3]))
+        pytest_mod: Any = None
+        pytest_ver: str | None = None
+        try:
+            import pytest as _pytest_mod
+
+            pytest_mod = _pytest_mod
+            raw_ver = getattr(_pytest_mod, "__version__", None)
+            if isinstance(raw_ver, str) and raw_ver.strip():
+                pytest_ver = raw_ver
+        except Exception:
+            pytest_ver = None
+        pt_mm = _parse_major_minor_version(pytest_ver)
+        if sys.version_info[:2] < (3, 12) or pt_mm is None or pt_mm < (8, 4):
+            if report_path:
+                with open(report_path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "exit_code": 2,
+                            "collection_finished": False,
+                            "runtime_floor_error": {
+                                "python": py_ver,
+                                "pytest": pytest_ver,
+                            },
+                        },
+                        fh,
+                    )
+            return 2
+        pytest = pytest_mod
+    else:
+        import pytest
 
     cov = None
     cov_error: str | None = None
@@ -1028,6 +1080,13 @@ impl NativePytestReason {
             Self::HybridLane { .. } => "hybrid_pytest_lane",
         }
     }
+
+    /// Whether the embedded native `pytest` runner enforces PyRN's `Python >= 3.12` /
+    /// `pytest >= 8.4` runtime floor in-process before pytest imports or collects user tests.
+    #[must_use]
+    pub const fn enforces_runtime_floor(self) -> bool {
+        matches!(self, Self::AutoTinyCold { .. } | Self::AutoInteractive)
+    }
 }
 
 /// Resolved execution backend selected for a run.
@@ -1068,6 +1127,32 @@ pub struct BackendSelectionInputs<'a> {
     /// that `Auto` mode should conservatively keep on PyRN workers.
     pub requires_pyrn_runtime: bool,
     pub extra_pytest_args: &'a [String],
+}
+
+impl BackendSelectionInputs<'_> {
+    /// Return `true` when `BackendMode::Auto` may route to the structured native `pytest`
+    /// backend (`AutoTinyCold`) depending solely on the discovered test-file count.
+    ///
+    /// In that case, callers can skip the upfront `diagnostics::check_runtime` subprocess:
+    /// `AutoTinyCold` enforces the runtime floor in-process inside `NATIVE_PYTEST_RUNNER_PY`
+    /// before collection, while `SelectedBackend::Pyrn` runs `diagnostics::check_runtime`
+    /// before starting workers.
+    #[must_use]
+    pub fn can_defer_auto_runtime_check(&self, has_hybrid_pytest_files: bool) -> bool {
+        self.requested == BackendMode::Auto
+            && !has_hybrid_pytest_files
+            && !self.interactive_or_inspection
+            && !has_interactive_or_inspection_flag(self.extra_pytest_args)
+            && !self.daemon
+            && !self.cache
+            && !self.tia
+            && !self.trace
+            && self.reruns == 0
+            && !self.last_failed
+            && !self.failed_first
+            && !self.requires_pyrn_runtime
+            && !self.workers.is_some_and(|w| w > 1)
+    }
 }
 
 /// Return `true` when pytest arguments contain an interactive or inspection flag
@@ -1141,15 +1226,7 @@ where
                 }
                 return Ok(SelectedBackend::Pytest(NativePytestReason::AutoInteractive));
             }
-            let eligible_for_tiny_cold = !inputs.daemon
-                && !inputs.cache
-                && !inputs.tia
-                && !inputs.trace
-                && inputs.reruns == 0
-                && !inputs.last_failed
-                && !inputs.failed_first
-                && !inputs.requires_pyrn_runtime
-                && !inputs.workers.is_some_and(|w| w > 1);
+            let eligible_for_tiny_cold = inputs.can_defer_auto_runtime_check(false);
             if !eligible_for_tiny_cold {
                 return Ok(SelectedBackend::Pyrn);
             }
@@ -2260,6 +2337,14 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Deserialize)]
+struct NativeRuntimeFloorError {
+    #[serde(default)]
+    python: Option<String>,
+    #[serde(default)]
+    pytest: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct NativePytestPayload {
     exit_code: i32,
     #[serde(default = "default_true")]
@@ -2286,6 +2371,8 @@ struct NativePytestPayload {
     cov_saved: bool,
     #[serde(default)]
     cov_error: Option<String>,
+    #[serde(default)]
+    runtime_floor_error: Option<NativeRuntimeFloorError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2776,9 +2863,12 @@ async fn execute_native_pytest_run_inner(
     };
 
     let progress = Arc::new(LiveProgress::for_run(cfg, 1, 1, t_start));
+    let enforce_runtime_floor = reason.enforces_runtime_floor();
     let watchdog_timeout_secs = (cfg.test_timeout_secs > 0).then_some(cfg.test_timeout_secs);
     let streamed_ndjson = Arc::new(AtomicBool::new(false));
     let streamed_progress = Arc::new(AtomicBool::new(false));
+    let live_stream_authed = Arc::new(AtomicBool::new(false));
+    let (child_exited_tx, child_exited_rx) = tokio::sync::watch::channel(false);
     let watchdog_state = Arc::new(Mutex::new(NativeWatchdogState {
         in_collection: true,
         current_nodeid: None,
@@ -2801,6 +2891,8 @@ async fn execute_native_pytest_run_inner(
         let progress_clone = Arc::clone(&progress);
         let streamed_ndjson_clone = Arc::clone(&streamed_ndjson);
         let streamed_progress_clone = Arc::clone(&streamed_progress);
+        let live_stream_authed_clone = Arc::clone(&live_stream_authed);
+        let mut child_exited_rx = child_exited_rx;
         let watchdog_state_clone = Arc::clone(&watchdog_state);
         let watchdog_notify_clone = Arc::clone(&watchdog_notify);
         let emit_ndjson = cfg.ndjson;
@@ -2811,7 +2903,24 @@ async fn execute_native_pytest_run_inner(
             let mut authed_reader = None;
             let mut line_buf = Vec::with_capacity(512);
             for _ in 0..MAX_LIVE_AUTH_ATTEMPTS {
-                let Ok((stream, _)) = listener.accept().await else {
+                let accept_res = if *child_exited_rx.borrow() {
+                    tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+                        .await
+                        .ok()
+                } else {
+                    tokio::select! {
+                        res = listener.accept() => Some(res),
+                        _ = child_exited_rx.changed() => {
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(25),
+                                listener.accept(),
+                            )
+                            .await
+                            .ok()
+                        }
+                    }
+                };
+                let Some(Ok((stream, _))) = accept_res else {
                     return;
                 };
                 let mut reader = BufReader::new(stream);
@@ -2832,6 +2941,7 @@ async fn execute_native_pytest_run_inner(
                     continue;
                 };
                 if constant_time_eq(got.as_bytes(), token_clone.as_bytes()) {
+                    live_stream_authed_clone.store(true, Ordering::Release);
                     authed_reader = Some(reader);
                     break;
                 }
@@ -3007,6 +3117,7 @@ async fn execute_native_pytest_run_inner(
     };
     let runner_cfg = serde_json::json!({
         "project_root": project_root.to_string_lossy(),
+        "enforce_runtime_floor": enforce_runtime_floor,
         "silence_terminal": cfg.passthrough_stdout,
         "isolate_missing_config": isolate_missing_config,
         "stream_port": stream_port,
@@ -3072,9 +3183,25 @@ async fn execute_native_pytest_run_inner(
     cmd.env(NATIVE_REPORT_PATH_ENV, &report_path);
     cmd.env(NATIVE_CFG_JSON_ENV, runner_cfg.to_string());
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn native pytest with '{python_exe}'"))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            if let Some(t) = ticker_task {
+                t.abort();
+            }
+            if let Some(t) = stream_task {
+                t.abort();
+            }
+            progress.finish();
+            if enforce_runtime_floor {
+                return Err(anyhow::Error::new(
+                    crate::diagnostics::check_versions(None, None)
+                        .expect_err("unavailable runtime is always unsupported"),
+                ));
+            }
+            return Err(err).with_context(|| format!("spawn native pytest with '{python_exe}'"));
+        }
+    };
     let mut guard = ChildProcessGuard::attach(&child, true);
 
     let stdout_handle = child
@@ -3133,6 +3260,7 @@ async fn execute_native_pytest_run_inner(
             // Terminate any surviving descendants BEFORE draining pipes so grandchildren that
             // inherited stdout/stderr handles cannot block pipe EOF on Unix or Windows.
             guard.terminate_tree();
+            let _ = child_exited_tx.send(true);
             status
         }
         NativeChildWaitOutcome::Exited(Err(err)) => {
@@ -3328,6 +3456,13 @@ async fn execute_native_pytest_run_inner(
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
 
     let Some(payload) = payload_opt else {
+        if enforce_runtime_floor
+            && !live_stream_authed.load(Ordering::Acquire)
+            && let Err(err) = crate::diagnostics::check_runtime(&project_root, &python_exe).await
+        {
+            progress.finish();
+            return Err(anyhow::Error::new(err));
+        }
         let code = status.code().unwrap_or(1);
         let wd = watchdog_state.lock().unwrap_or_else(|e| e.into_inner());
         let (total_exec_ms, mut executed_files) =
@@ -3430,6 +3565,20 @@ async fn execute_native_pytest_run_inner(
         progress.finish();
         return Ok((report, streamed_ndjson.load(Ordering::Acquire)));
     };
+
+    if let Some(floor_err) = payload.runtime_floor_error {
+        progress.finish();
+        let err = crate::diagnostics::check_versions(
+            floor_err.python.as_deref(),
+            floor_err.pytest.as_deref(),
+        )
+        .err()
+        .unwrap_or_else(|| {
+            crate::diagnostics::check_versions(None, None)
+                .expect_err("unavailable runtime is always unsupported")
+        });
+        return Err(anyhow::Error::new(err));
+    }
 
     if let Some(cov_err) = payload.cov_error {
         progress.finish();
@@ -3937,5 +4086,61 @@ mod tests {
             canonicalize_config_file_for_cwd(missing, Path::new("."), Path::new(".")),
             missing
         );
+    }
+
+    #[test]
+    fn runtime_floor_deferral_and_enforcement_cover_auto_native_only() {
+        assert!(
+            NativePytestReason::AutoTinyCold {
+                discovered_files: 1
+            }
+            .enforces_runtime_floor()
+        );
+        assert!(NativePytestReason::AutoInteractive.enforces_runtime_floor());
+        assert!(!NativePytestReason::Explicit.enforces_runtime_floor());
+        assert!(
+            !NativePytestReason::HybridAllQuarantined {
+                quarantined_files: 1
+            }
+            .enforces_runtime_floor()
+        );
+        assert!(
+            !NativePytestReason::HybridLane {
+                quarantined_files: 1
+            }
+            .enforces_runtime_floor()
+        );
+
+        let mut auto = default_inputs(BackendMode::Auto);
+        assert!(auto.can_defer_auto_runtime_check(false));
+        assert!(!auto.can_defer_auto_runtime_check(true));
+
+        auto.workers = Some(1);
+        assert!(auto.can_defer_auto_runtime_check(false));
+        auto.workers = Some(2);
+        assert!(!auto.can_defer_auto_runtime_check(false));
+
+        assert!(!default_inputs(BackendMode::Pyrn).can_defer_auto_runtime_check(false));
+        assert!(!default_inputs(BackendMode::Pytest).can_defer_auto_runtime_check(false));
+
+        let pdb = vec!["--pdb".to_owned()];
+        for mutate in [
+            |i: &mut BackendSelectionInputs<'_>| i.daemon = true,
+            |i: &mut BackendSelectionInputs<'_>| i.cache = true,
+            |i: &mut BackendSelectionInputs<'_>| i.tia = true,
+            |i: &mut BackendSelectionInputs<'_>| i.trace = true,
+            |i: &mut BackendSelectionInputs<'_>| i.reruns = 1,
+            |i: &mut BackendSelectionInputs<'_>| i.last_failed = true,
+            |i: &mut BackendSelectionInputs<'_>| i.failed_first = true,
+            |i: &mut BackendSelectionInputs<'_>| i.requires_pyrn_runtime = true,
+            |i: &mut BackendSelectionInputs<'_>| i.interactive_or_inspection = true,
+        ] {
+            let mut cur = default_inputs(BackendMode::Auto);
+            mutate(&mut cur);
+            assert!(!cur.can_defer_auto_runtime_check(false));
+        }
+        let mut with_pdb = default_inputs(BackendMode::Auto);
+        with_pdb.extra_pytest_args = &pdb;
+        assert!(!with_pdb.can_defer_auto_runtime_check(false));
     }
 }

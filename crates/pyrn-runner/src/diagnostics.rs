@@ -1660,7 +1660,10 @@ fn supported(python: (u32, u32), pytest: (u32, u32)) -> bool {
     python >= (3, 12) && pytest >= (8, 4)
 }
 
-fn check_versions(python: Option<&str>, pytest: Option<&str>) -> Result<(), UnsupportedRuntime> {
+pub(crate) fn check_versions(
+    python: Option<&str>,
+    pytest: Option<&str>,
+) -> Result<(), UnsupportedRuntime> {
     let py = python.and_then(crate::discovery::parse_major_minor_version_str);
     let pt = pytest.and_then(crate::discovery::parse_major_minor_version_str);
     if py.zip(pt).is_some_and(|(py, pt)| supported(py, pt)) {

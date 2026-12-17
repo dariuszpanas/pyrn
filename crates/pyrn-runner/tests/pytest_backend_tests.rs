@@ -1642,3 +1642,260 @@ def test_pytest_subtests_fixture(subtests):
         "expected pytest 9 subtests context and traceback, got:\n{pt_lr}"
     );
 }
+
+fn write_counting_python_wrapper(
+    dir: &std::path::Path,
+    real_python: &str,
+    log_path: &std::path::Path,
+) -> String {
+    #[cfg(windows)]
+    {
+        let shim = dir.join("py_count_shim.cmd");
+        fs::write(
+            &shim,
+            format!(
+                "@echo off\r\necho hit>>\"{}\"\r\n\"{real_python}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        shim.to_string_lossy().into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = dir.join("py_count_shim.sh");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho hit >> \"{}\"\nexec \"{real_python}\" \"$@\"\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        shim.to_string_lossy().into_owned()
+    }
+}
+
+fn write_failing_python_wrapper(dir: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        let shim = dir.join("py_broken_shim.cmd");
+        fs::write(&shim, "@echo off\r\nexit /b 1\r\n").unwrap();
+        shim.to_string_lossy().into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = dir.join("py_broken_shim.sh");
+        fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        shim.to_string_lossy().into_owned()
+    }
+}
+
+#[tokio::test]
+async fn auto_native_pytest_enforces_runtime_floor_before_collection_and_spawns_once() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let log_path = tmp.path().join("python_invocations.log");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("conftest.py"),
+        "from pathlib import Path\nPath('conftest_loaded').touch()\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_control.py"),
+        "from pathlib import Path\nPath('collected').touch()\ndef test_pass():\n    assert True\n",
+    )
+    .unwrap();
+
+    let counting_py = write_counting_python_wrapper(tmp.path(), &python, &log_path);
+
+    // 1. Supported tiny `--backend=auto` run spawns exactly ONE Python invocation.
+    let ok_out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &counting_py),
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(ok_out.backend, BackendMode::Pytest);
+    assert_eq!(ok_out.report.worker_limit_reason, "auto_native_pytest");
+    assert_eq!((ok_out.report.exit_code, ok_out.report.passed), (0, 1));
+    let count = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        count, 1,
+        "expected exactly 1 Python invocation, got {count}"
+    );
+
+    let reset_markers = || {
+        let _ = fs::remove_file(repo.join("collected"));
+        let _ = fs::remove_file(repo.join("conftest_loaded"));
+        let _ = fs::remove_file(&log_path);
+    };
+
+    // 2. Unsupported pytest version (8.3.5) fails with UnsupportedRuntime before collection
+    //    using only 1 Python invocation, while explicit `--backend=pytest` stays exempt.
+    reset_markers();
+    let old_pytest_dir = tmp.path().join("old_pytest_env");
+    fs::create_dir_all(&old_pytest_dir).unwrap();
+    fs::write(
+        old_pytest_dir.join("sitecustomize.py"),
+        "import pytest\npytest.__version__ = '8.3.5'\n",
+    )
+    .unwrap();
+
+    let mut old_auto_cfg = base_run_config(&repo, &cache, &counting_py);
+    old_auto_cfg.env_overrides.insert(
+        "PYTHONPATH".to_owned(),
+        old_pytest_dir.to_string_lossy().into_owned(),
+    );
+    let old_err = execute_unified_run(&UnifiedRunOptions {
+        run: old_auto_cfg,
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .expect_err("pytest 8.3.5 must fail under BackendMode::Auto");
+    assert!(
+        old_err.is::<pyrn_runner::diagnostics::UnsupportedRuntime>(),
+        "expected UnsupportedRuntime, got: {old_err:#}"
+    );
+    let old_msg = old_err.to_string();
+    assert!(
+        old_msg.contains("Python >= 3.12")
+            && old_msg.contains("pytest >= 8.4")
+            && old_msg.contains("pytest 8.3.5")
+            && old_msg.contains("pip install"),
+        "unexpected error message: {old_msg}"
+    );
+    assert!(!repo.join("collected").exists(), "test file was imported");
+    assert!(
+        !repo.join("conftest_loaded").exists(),
+        "conftest.py was imported"
+    );
+    let count = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        count, 1,
+        "expected 1 invocation on floor failure, got {count}"
+    );
+
+    // Explicit `--backend=pytest` stays free of PyRN's worker runtime floor.
+    let mut old_explicit_cfg = base_run_config(&repo, &cache, &counting_py);
+    old_explicit_cfg.env_overrides.insert(
+        "PYTHONPATH".to_owned(),
+        old_pytest_dir.to_string_lossy().into_owned(),
+    );
+    let explicit_ok = execute_unified_run(&UnifiedRunOptions {
+        run: old_explicit_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(explicit_ok.backend, BackendMode::Pytest);
+    assert_eq!(
+        (explicit_ok.report.exit_code, explicit_ok.report.passed),
+        (0, 1)
+    );
+
+    // 3. Pre-release pytest version string (e.g. `9.0.0rc1`) satisfies `>= 8.4`.
+    reset_markers();
+    let prerelease_dir = tmp.path().join("prerelease_pytest_env");
+    fs::create_dir_all(&prerelease_dir).unwrap();
+    fs::write(
+        prerelease_dir.join("sitecustomize.py"),
+        "import pytest\npytest.__version__ = '9.0.0rc1'\n",
+    )
+    .unwrap();
+    let mut pre_cfg = base_run_config(&repo, &cache, &counting_py);
+    pre_cfg.env_overrides.insert(
+        "PYTHONPATH".to_owned(),
+        prerelease_dir.to_string_lossy().into_owned(),
+    );
+    let pre_out = execute_unified_run(&UnifiedRunOptions {
+        run: pre_cfg,
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(pre_out.backend, BackendMode::Pytest);
+    assert_eq!((pre_out.report.exit_code, pre_out.report.passed), (0, 1));
+
+    // 4. Missing `pytest` package (`ImportError`) fails cleanly with UnsupportedRuntime and zero collection.
+    reset_markers();
+    let missing_pytest_dir = tmp.path().join("missing_pytest_env");
+    fs::create_dir_all(&missing_pytest_dir).unwrap();
+    fs::write(
+        missing_pytest_dir.join("pytest.py"),
+        "raise ModuleNotFoundError(\"No module named 'pytest'\")\n",
+    )
+    .unwrap();
+    let mut missing_cfg = base_run_config(&repo, &cache, &counting_py);
+    missing_cfg.env_overrides.insert(
+        "PYTHONPATH".to_owned(),
+        missing_pytest_dir.to_string_lossy().into_owned(),
+    );
+    let missing_err = execute_unified_run(&UnifiedRunOptions {
+        run: missing_cfg,
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .expect_err("missing pytest must fail under BackendMode::Auto");
+    assert!(
+        missing_err.is::<pyrn_runner::diagnostics::UnsupportedRuntime>(),
+        "expected UnsupportedRuntime, got: {missing_err:#}"
+    );
+    assert!(
+        missing_err.to_string().contains("pytest unavailable"),
+        "{missing_err}"
+    );
+    assert!(!repo.join("collected").exists());
+    assert!(!repo.join("conftest_loaded").exists());
+
+    // 5. Broken / unexecutable Python binaries fail cleanly with UnsupportedRuntime.
+    reset_markers();
+    let nonexistent_py = tmp
+        .path()
+        .join("no_such_python_binary_589")
+        .to_string_lossy()
+        .into_owned();
+    let broken_shim = write_failing_python_wrapper(tmp.path());
+    for bad_py in [nonexistent_py, broken_shim] {
+        let bad_err = execute_unified_run(&UnifiedRunOptions {
+            run: base_run_config(&repo, &cache, &bad_py),
+            backend: Some(BackendMode::Auto),
+            ..Default::default()
+        })
+        .await
+        .expect_err("broken Python must fail under BackendMode::Auto");
+        assert!(
+            bad_err.is::<pyrn_runner::diagnostics::UnsupportedRuntime>(),
+            "bad_py={bad_py}: expected UnsupportedRuntime, got: {bad_err:#}"
+        );
+        assert!(
+            bad_err.to_string().contains("Python unavailable"),
+            "bad_py={bad_py}: {bad_err}"
+        );
+        assert!(!repo.join("collected").exists());
+        assert!(!repo.join("conftest_loaded").exists());
+    }
+}

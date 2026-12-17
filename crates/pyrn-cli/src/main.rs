@@ -1756,7 +1756,31 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             return Err(error);
         }
     };
+    let has_hybrid_pytest_files = !pyrn_runner::collect_effective_pytest_files(
+        &project_root,
+        &project_pyrn_cfg.pytest_files,
+        &args.pytest_files,
+    )
+    .is_empty();
+    let defer_auto_runtime_check = pyrn_runner::BackendSelectionInputs {
+        requested: requested_backend,
+        daemon: args.daemon,
+        cache: args.cache,
+        tia: tia_enabled,
+        trace: trace_enabled,
+        reruns: args.reruns,
+        last_failed: args.last_failed,
+        failed_first: args.failed_first,
+        workers,
+        interactive_or_inspection: false,
+        requires_pyrn_runtime: project_pyrn_cfg.xdist_worker_id
+            || project_pyrn_cfg.follow_python_children
+            || project_pyrn_cfg.django_settings_module.is_some(),
+        extra_pytest_args: &extra_pytest_args,
+    }
+    .can_defer_auto_runtime_check(has_hybrid_pytest_files);
     if requested_backend != BackendMode::Pytest
+        && !defer_auto_runtime_check
         && let Err(error) =
             pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await
     {
@@ -1836,12 +1860,19 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         disable_hybrid_lane: false,
     };
 
-    let mut outcome = Box::pin(execute_unified_run_with_empty_exit_code(
+    let mut outcome = match Box::pin(execute_unified_run_with_empty_exit_code(
         &opts,
         None,
         empty_exit_code,
     ))
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) if error.is::<pyrn_runner::diagnostics::UnsupportedRuntime>() => {
+            return Ok(runtime_error("run", args.json || args.ndjson, &error));
+        }
+        Err(error) => return Err(error),
+    };
     // A presentation preference need not restart a warm worker or change its filters.
     if !outcome.report.warnings.is_empty() || outcome.report.warnings_dropped > 0 {
         outcome.report.warnings_suppressed |= args.disable_warnings;
