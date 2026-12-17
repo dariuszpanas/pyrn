@@ -3174,6 +3174,9 @@ pub fn run_self_update(dry_run: bool, version: Option<&str>) -> Result<String> {
         }
     }
 
+    let completion_env = crate::completion::CompletionEnv::from_process();
+    crate::completion::refresh_installed_completions_best_effort(&exe_path, &completion_env);
+
     if owner == "standalone" {
         if let Some(parent) = exe_path.parent() {
             let _ = prune_stale_install_backups(parent);

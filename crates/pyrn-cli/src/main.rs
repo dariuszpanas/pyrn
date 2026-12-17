@@ -9,6 +9,7 @@
 //! - `2`: Configuration, CLI argument, or operational/runtime error.
 //! - `5`: Unexpected empty selection (overridable with `--no-tests-exit-code`).
 
+mod completion;
 mod pre_push;
 mod presentation;
 mod report_options;
@@ -16,7 +17,9 @@ mod run_location;
 mod self_manage;
 
 use anyhow::{Context, Result, bail};
-use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
+use clap::{
+    ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum, ValueHint, error::ErrorKind,
+};
 use clap_complete::Shell;
 use presentation::{RichOutput, TracebackStyle};
 use pyrn_core::git_replay::{
@@ -92,7 +95,7 @@ enum Commands {
     /// Inspect installation channel (`status`) or update `pyrn` in place (`update`).
     #[command(name = "self")]
     SelfCmd(SelfArgs),
-    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
+    /// Generate, install, or uninstall shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
     Completion(CompletionArgs),
 }
 
@@ -140,11 +143,11 @@ impl From<LfnfArg> for LastFailedNoFailures {
 #[derive(Args, Debug)]
 struct RunArgs {
     /// Project root. By default, search upward while selecting tests from the current directory.
-    #[arg(long, aliases = ["project", "rootdir"])]
+    #[arg(long, aliases = ["project", "rootdir"], value_hint = ValueHint::DirPath)]
     repo: Option<PathBuf>,
 
     /// Python interpreter executable. Defaults to an active or project environment with pytest.
-    #[arg(long, env = "PYRN_PYTHON")]
+    #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
     python: Option<String>,
 
     /// Enable symbol-level Test Impact Analysis (`pyrn-core`) to run only impacted tests.
@@ -156,7 +159,7 @@ struct RunArgs {
     base: Option<String>,
 
     /// Explicit changed repository-relative paths for TIA (repeatable or comma-separated). Implies `--tia`.
-    #[arg(long = "changed", value_delimiter = ',')]
+    #[arg(long = "changed", value_delimiter = ',', value_hint = ValueHint::AnyPath)]
     changed: Vec<String>,
 
     /// Enable experimental, best-effort SQLite WAL content-addressed test result caching (`CasTestCache`); declines reuse when suites mutate plugins, read `os.getcwd()`/`os.environ` at startup, or require session finalization.
@@ -213,7 +216,7 @@ struct RunArgs {
     cov_reset: bool,
 
     /// Output path for merged `--cov-sysmon` `.coverage` file (falls back to `COVERAGE_FILE` when coverage is active). Implies `--cov-sysmon`.
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::FilePath)]
     cov_out: Option<PathBuf>,
 
     /// Enable coverage (bare `--cov`, `--cov PKG` or `--cov=PKG[,PKG2]`, repeatable). Use `=` for ambiguous source paths.
@@ -239,7 +242,7 @@ struct RunArgs {
     cov_omit: Vec<String>,
 
     /// Explicit `coverage.py` configuration file (`.coveragerc` / `pyproject.toml`) for `--cov-sysmon`. Implies `--cov-sysmon`.
-    #[arg(long = "cov-config")]
+    #[arg(long = "cov-config", value_hint = ValueHint::FilePath)]
     cov_config: Option<PathBuf>,
 
     /// Post-merge coverage report format (`""`/`none`, `term`, `term-missing`, `xml[:PATH]`, `json[:PATH]`, `html[:DIR]`; repeatable). Implies `--cov-sysmon`.
@@ -263,15 +266,15 @@ struct RunArgs {
     metrics_prefix: String,
 
     /// Write bounded `<= 2,048 B` `CompactReceipt` JSON to this path.
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::FilePath)]
     receipt_out: Option<PathBuf>,
 
     /// Write full `RunReport` JSON to this path.
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::FilePath)]
     json_out: Option<PathBuf>,
 
     /// Write standard JUnit XML test report to this path (creates parent directories).
-    #[arg(long = "junitxml", alias = "junit-xml")]
+    #[arg(long = "junitxml", alias = "junit-xml", value_hint = ValueHint::FilePath)]
     junitxml: Option<PathBuf>,
 
     /// Suite name recorded in `--junitxml` output.
@@ -358,7 +361,7 @@ struct RunArgs {
     deselect: Vec<String>,
 
     /// Exclude a test file or directory from discovery and TIA (repeatable).
-    #[arg(long = "ignore")]
+    #[arg(long = "ignore", value_hint = ValueHint::AnyPath)]
     ignore: Vec<String>,
 
     /// Exclude test paths matching a glob pattern from discovery and TIA (repeatable).
@@ -390,11 +393,11 @@ struct RunArgs {
     no_tests_exit_code: Option<u8>,
 
     /// Explicit pytest config file (`-c`).
-    #[arg(short = 'c', long = "config-file")]
+    #[arg(short = 'c', long = "config-file", value_hint = ValueHint::FilePath)]
     config_file: Option<PathBuf>,
 
     /// Override base cache directory for CAS DB, daemon state, timing history, and SQLite templates.
-    #[arg(long, env = "PYRN_CACHE_DIR")]
+    #[arg(long, env = "PYRN_CACHE_DIR", value_hint = ValueHint::DirPath)]
     cache_dir: Option<PathBuf>,
 
     /// Collect PEP 669 + PEP 578 + `os.environ` dynamic traces inside workers.
@@ -402,11 +405,11 @@ struct RunArgs {
     trace: bool,
 
     /// Pre-existing dynamic trace JSON file to refine TIA edges & cache keys.
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::FilePath)]
     trace_in: Option<PathBuf>,
 
     /// Write collected dynamic trace JSON to this path (implies `--trace`).
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::FilePath)]
     trace_out: Option<PathBuf>,
 
     /// Remove environment variable names from traces in `--trace-out` and `--json-out`.
@@ -487,6 +490,7 @@ struct RunArgs {
     disable_warnings: bool,
 
     /// Target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`).
+    #[arg(value_hint = ValueHint::AnyPath)]
     targets: Vec<String>,
 
     /// Extra pytest arguments after `--`. Coverage and JUnit reports are merged across workers.
@@ -497,11 +501,11 @@ struct RunArgs {
 #[derive(Args, Debug)]
 struct QualifyArgs {
     /// Project root. By default, search upward while selecting tests from the current directory.
-    #[arg(long, aliases = ["project", "rootdir"])]
+    #[arg(long, aliases = ["project", "rootdir"], value_hint = ValueHint::DirPath)]
     repo: Option<PathBuf>,
 
     /// Python interpreter executable. Defaults to an active or project environment with pytest.
-    #[arg(long, env = "PYRN_PYTHON")]
+    #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
     python: Option<String>,
 
     /// Worker count for `pyrn`: `auto` (physical cores + cgroup budget) or explicit integer `N` (short alias `-n`).
@@ -518,6 +522,7 @@ struct QualifyArgs {
     json: bool,
 
     /// Target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`).
+    #[arg(value_hint = ValueHint::AnyPath)]
     targets: Vec<String>,
 
     /// Extra pytest arguments passed identically to both `pytest` and `pyrn` after `--`.
@@ -528,11 +533,11 @@ struct QualifyArgs {
 #[derive(Args, Debug)]
 struct PlanArgs {
     /// Inspect this Python environment for installed pytest plugins without running it.
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::ExecutablePath)]
     python: Option<String>,
 
     /// Target repository root directory.
-    #[arg(long, alias = "project")]
+    #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
     repo: Option<PathBuf>,
 
     /// Git base ref to diff working tree against (e.g., `HEAD`, `main`).
@@ -540,7 +545,7 @@ struct PlanArgs {
     base: Option<String>,
 
     /// Explicit changed repository-relative paths (repeatable or comma-separated).
-    #[arg(long = "changed", value_delimiter = ',')]
+    #[arg(long = "changed", value_delimiter = ',', value_hint = ValueHint::AnyPath)]
     changed: Vec<String>,
 
     /// Confidence tier (`strict`, `transitive`, or `full`).
@@ -552,11 +557,11 @@ struct PlanArgs {
     role: String,
 
     /// Optional dynamic trace JSON file to include runtime asset/import/env edges.
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::FilePath)]
     trace_in: Option<PathBuf>,
 
     /// Exclude a test file or directory from planning (repeatable).
-    #[arg(long = "ignore")]
+    #[arg(long = "ignore", value_hint = ValueHint::AnyPath)]
     ignore: Vec<String>,
 
     /// Exclude test paths matching a glob pattern from planning (repeatable).
@@ -584,7 +589,7 @@ struct PlanArgs {
     metrics_prefix: String,
 
     /// Write bounded `<= 2,048 B` `CompactReceipt` JSON to this path.
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::FilePath)]
     receipt_out: Option<PathBuf>,
 
     /// Print every selected test file in human mode (default prints up to 30).
@@ -602,9 +607,9 @@ struct DaemonArgs {
 enum DaemonAction {
     /// Start the persistent warm worker pool daemon in the foreground (until `pyrn daemon stop` or Ctrl-C).
     Start {
-        #[arg(long, alias = "project")]
+        #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
         repo: Option<PathBuf>,
-        #[arg(long, env = "PYRN_PYTHON")]
+        #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
         python: Option<String>,
         #[arg(
             short = 'w',
@@ -615,11 +620,11 @@ enum DaemonAction {
         workers: String,
         #[arg(long, default_value = "agent")]
         role: String,
-        #[arg(long, env = "PYRN_CACHE_DIR")]
+        #[arg(long, env = "PYRN_CACHE_DIR", value_hint = ValueHint::DirPath)]
         cache_dir: Option<PathBuf>,
         #[arg(short = 'm', long = "markers")]
         markers: Option<String>,
-        #[arg(short = 'c', long = "config-file")]
+        #[arg(short = 'c', long = "config-file", value_hint = ValueHint::FilePath)]
         config_file: Option<PathBuf>,
         #[arg(long)]
         no_sqlite_template: bool,
@@ -628,26 +633,26 @@ enum DaemonAction {
     },
     /// Query status of the active warm daemon for this `(role, repo, python)`.
     Status {
-        #[arg(long, alias = "project")]
+        #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
         repo: Option<PathBuf>,
-        #[arg(long, env = "PYRN_PYTHON")]
+        #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
         role: String,
-        #[arg(long, env = "PYRN_CACHE_DIR")]
+        #[arg(long, env = "PYRN_CACHE_DIR", value_hint = ValueHint::DirPath)]
         cache_dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
     /// Gracefully stop the active warm daemon and terminate all its Python workers.
     Stop {
-        #[arg(long, alias = "project")]
+        #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
         repo: Option<PathBuf>,
-        #[arg(long, env = "PYRN_PYTHON")]
+        #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
         role: String,
-        #[arg(long, env = "PYRN_CACHE_DIR")]
+        #[arg(long, env = "PYRN_CACHE_DIR", value_hint = ValueHint::DirPath)]
         cache_dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
@@ -665,26 +670,26 @@ enum CacheAction {
     /// Show SQLite WAL content-addressed test cache statistics and disk footprint.
     #[command(alias = "stats")]
     Status {
-        #[arg(long, alias = "project")]
+        #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
         repo: Option<PathBuf>,
-        #[arg(long, env = "PYRN_PYTHON")]
+        #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
         role: String,
-        #[arg(long, env = "PYRN_CACHE_DIR")]
+        #[arg(long, env = "PYRN_CACHE_DIR", value_hint = ValueHint::DirPath)]
         cache_dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
     /// Prune stale cache entries older than `--max-age-days` (`0` clears all matching entries).
     Prune {
-        #[arg(long, alias = "project")]
+        #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
         repo: Option<PathBuf>,
-        #[arg(long, env = "PYRN_PYTHON")]
+        #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
         role: String,
-        #[arg(long, env = "PYRN_CACHE_DIR")]
+        #[arg(long, env = "PYRN_CACHE_DIR", value_hint = ValueHint::DirPath)]
         cache_dir: Option<PathBuf>,
         /// Maximum entry age in days (`0` deletes all matching entries).
         #[arg(long, default_value_t = 30)]
@@ -697,13 +702,13 @@ enum CacheAction {
     },
     /// Remove the SQLite CAS cache database (and WAL/SHM sidecars), recovering even corrupt databases.
     Clear {
-        #[arg(long, alias = "project")]
+        #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
         repo: Option<PathBuf>,
-        #[arg(long, env = "PYRN_PYTHON")]
+        #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
         python: Option<String>,
         #[arg(long, default_value = "agent")]
         role: String,
-        #[arg(long, env = "PYRN_CACHE_DIR")]
+        #[arg(long, env = "PYRN_CACHE_DIR", value_hint = ValueHint::DirPath)]
         cache_dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
@@ -713,16 +718,16 @@ enum CacheAction {
 #[derive(Args, Debug)]
 struct DoctorArgs {
     /// Target repository root directory.
-    #[arg(long, alias = "project")]
+    #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
     repo: Option<PathBuf>,
     /// Python interpreter executable (auto-detects `.venv` when omitted).
-    #[arg(long, env = "PYRN_PYTHON")]
+    #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
     python: Option<String>,
     /// Cache & daemon isolation role (`agent` or `verify`).
     #[arg(long, default_value = "agent")]
     role: String,
     /// Override base cache directory.
-    #[arg(long, env = "PYRN_CACHE_DIR")]
+    #[arg(long, env = "PYRN_CACHE_DIR", value_hint = ValueHint::DirPath)]
     cache_dir: Option<PathBuf>,
     /// Number of slowest historical test files to report from timing history.
     #[arg(long, default_value_t = 10)]
@@ -735,7 +740,7 @@ struct DoctorArgs {
 #[derive(Args, Debug)]
 struct ReplayGitArgs {
     /// Target Git repository root directory (strictly read-only).
-    #[arg(long, alias = "project", default_value = ".")]
+    #[arg(long, alias = "project", default_value = ".", value_hint = ValueHint::DirPath)]
     repo: PathBuf,
     /// Number of recent non-merge commits to replay.
     #[arg(long, default_value_t = 30)]
@@ -744,10 +749,10 @@ struct ReplayGitArgs {
     #[arg(long, default_value = "strict")]
     tier: String,
     /// Optional dynamic trace JSON file to enrich static TIA edges.
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::FilePath)]
     trace_in: Option<PathBuf>,
     /// Optional `per_file_timings.csv` (`file_path,duration_s` or `file,total_ms`) for duration-weighted speedup.
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::FilePath)]
     durations_csv: Option<PathBuf>,
     /// Emit full `ReplaySummary` JSON to stdout.
     #[arg(long)]
@@ -765,7 +770,7 @@ enum ConfigAction {
     /// Show effective merged configuration from `pyproject.toml` and `.pyrn.toml`.
     Show {
         /// Target repository root directory.
-        #[arg(long, alias = "project")]
+        #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
         repo: Option<PathBuf>,
         /// Emit structured JSON configuration to stdout.
         #[arg(long)]
@@ -774,7 +779,7 @@ enum ConfigAction {
     /// Scaffold a documented starter `.pyrn.toml` in the repository root.
     Init {
         /// Target repository root directory.
-        #[arg(long, alias = "project")]
+        #[arg(long, alias = "project", value_hint = ValueHint::DirPath)]
         repo: Option<PathBuf>,
         /// Overwrite an existing `.pyrn.toml`.
         #[arg(long)]
@@ -816,8 +821,17 @@ enum SelfAction {
 #[derive(Args, Debug)]
 struct CompletionArgs {
     /// Target shell (`bash`, `zsh`, `fish`, `powershell`, or `elvish`).
-    #[arg(value_enum)]
-    shell: Shell,
+    /// Optional when `--install` or `--uninstall` is set (auto-detected from the environment).
+    #[arg(value_enum, required_unless_present_any = ["install", "uninstall"])]
+    shell: Option<Shell>,
+
+    /// Install completions into the standard user-level directory for the target or detected shell.
+    #[arg(long, conflicts_with = "uninstall")]
+    install: bool,
+
+    /// Uninstall previously installed user-level completions for the target or detected shell.
+    #[arg(long, conflicts_with = "install")]
+    uninstall: bool,
 }
 
 fn resolve_repo_root(repo: &Path) -> Result<PathBuf> {
@@ -2679,8 +2693,51 @@ fn cmd_self(args: SelfArgs, plain: bool) -> Result<i32> {
 
 fn cmd_completion(args: CompletionArgs) -> Result<i32> {
     let mut cmd = Cli::command();
+    if args.install {
+        let env = completion::CompletionEnv::from_process();
+        let shell = completion::resolve_shell(args.shell, &env)?;
+        let outcome = completion::install_completion(shell, &mut cmd, &env)?;
+        println!(
+            "Installed {} completions to {}",
+            completion::shell_cli_name(outcome.shell),
+            outcome.script_path.display()
+        );
+        if let Some(profile) = &outcome.profile_path {
+            println!("Updated PowerShell profile at {}", profile.display());
+        }
+        if let Some(note) = &outcome.note {
+            println!("{note}");
+        }
+        return Ok(0);
+    }
+    if args.uninstall {
+        let env = completion::CompletionEnv::from_process();
+        let shell = completion::resolve_shell(args.shell, &env)?;
+        let outcome = completion::uninstall_completion(shell, &env)?;
+        if outcome.removed_script || !outcome.updated_profiles.is_empty() {
+            println!(
+                "Removed {} completions from {}",
+                completion::shell_cli_name(outcome.shell),
+                outcome.script_path.display()
+            );
+            for profile in &outcome.updated_profiles {
+                println!("Cleaned PowerShell profile at {}", profile.display());
+            }
+        } else {
+            println!(
+                "No {} completions installed at {}",
+                completion::shell_cli_name(outcome.shell),
+                outcome.script_path.display()
+            );
+        }
+        return Ok(0);
+    }
+
+    let shell = args.shell.ok_or_else(|| {
+        anyhow::anyhow!("missing target shell (pass <SHELL> or --install / --uninstall)")
+    })?;
     let mut stdout = std::io::stdout();
-    clap_complete::generate(args.shell, &mut cmd, "pyrn", &mut stdout);
+    clap_complete::generate(shell, &mut cmd, "pyrn", &mut stdout);
     stdout.flush().context("flush completion output")?;
     Ok(0)
 }
@@ -3568,6 +3625,28 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["pyrn", "completion", "bash"]).is_ok());
         assert!(Cli::try_parse_from(["pyrn", "completion", "powershell"]).is_ok());
+        assert!(Cli::try_parse_from(["pyrn", "completion", "--install"]).is_ok());
+        assert!(Cli::try_parse_from(["pyrn", "completion", "--install", "zsh"]).is_ok());
+        assert!(Cli::try_parse_from(["pyrn", "completion", "--uninstall"]).is_ok());
+        assert!(Cli::try_parse_from(["pyrn", "completion", "--uninstall", "fish"]).is_ok());
+        assert!(Cli::try_parse_from(["pyrn", "completion"]).is_err());
+        assert!(Cli::try_parse_from(["pyrn", "completion", "--install", "--uninstall"]).is_err());
+
+        // Verify ValueHint metadata generates smart path/dir/command completions.
+        let mut cmd = Cli::command();
+        let zsh = String::from_utf8(completion::generate_script(Shell::Zsh, &mut cmd)).unwrap();
+        assert!(
+            zsh.contains("_files -/"),
+            "expected directory completion hint in zsh script"
+        );
+        assert!(
+            zsh.contains("_absolute_command_paths"),
+            "expected executable completion hint in zsh script"
+        );
+        assert!(
+            zsh.contains("_files"),
+            "expected file completion hint in zsh script"
+        );
     }
 
     #[test]

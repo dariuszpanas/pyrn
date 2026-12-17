@@ -319,6 +319,8 @@ When `--cache` is enabled, `pyrn-runner` folds the following Python, pytest, and
 | `PYRN_INSTALL_DIR` | `install.sh`, `install.ps1`, `pyrn self status\|update` | `~/.local/bin` | Destination directory for standalone binary installs and `.pyrn-native-receipt` verification. |
 | `PYRN_INSTALL_METHOD` | `install.sh`, `install.ps1` | `standalone` | Set to `python` to delegate installation to `uv tool install`. |
 | `PYRN_NO_MODIFY_PATH` | `install.sh`, `install.ps1` | unset (`false`) | Set to `1` to skip shell profile / Windows `HKCU\Environment` `Path` updates. |
+| `PYRN_NO_COMPLETIONS` | `install.sh`, `install.ps1`, `pyrn self update` | unset (`false`) | Set to `1` to opt out of automatic user-level shell completion installation and refresh. |
+| `PYRN_COMPLETION_PROFILE` | `pyrn completion --install\|--uninstall` | Standard PowerShell profile | Override the PowerShell profile file updated with the `# >>> pyrn completion >>>` fenced block. |
 | `PYRN_RELEASE_BASE_URL` | `install.sh`, `install.ps1`, `pyrn self update` | GitHub Releases URL | Trusted HTTPS release mirror base URL used for binary and SHA-256 manifest downloads. |
 | `UV_PROJECT_ENVIRONMENT` | `pyrn self status\|update` | `.venv` | Custom `uv` project environment path used to classify `uv-project` vs `uv-venv` / `pip` ownership. |
 | `PYRN_BIN` | `src/pyrn/entrypoint.py` | Bundled `pyrn/_bin/pyrn(.exe)` | Overrides the path to the native `pyrn` executable invoked by the Python wheel console script (`pyrn` / `python -m pyrn`). |

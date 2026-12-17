@@ -598,15 +598,20 @@ pyrn self update [--dry-run] [--version <VERSION>] [--json]
 
 ## `pyrn completion`
 
-Generate shell completion scripts to `stdout`:
+Generate shell completion scripts to `stdout`, or install/uninstall them into standard user-level completion directories:
 
 ```sh
-pyrn completion bash       # or zsh, fish, powershell, elvish
+pyrn completion bash              # print script to stdout (bash, zsh, fish, powershell, elvish)
+pyrn completion --install         # auto-detect shell and install user-level completions
+pyrn completion --install zsh     # install for an explicit shell
+pyrn completion --uninstall       # remove installed completions for the detected shell
 ```
 
-| Argument | Values | Description |
+| Argument / Flag | Values | Description |
 | --- | --- | --- |
-| `<SHELL>` | `bash`, `zsh`, `fish`, `powershell`, `elvish` | Target shell syntax written to `stdout`. |
+| `[SHELL]` | `bash`, `zsh`, `fish`, `powershell`, `elvish` | Target shell (required when printing to `stdout`; auto-detected when omitted with `--install` or `--uninstall`). |
+| `--install` | flag | Idempotently install user-level completions for `[SHELL]` or the detected shell (conflicts with `--uninstall`). |
+| `--uninstall` | flag | Remove user-level completions for `[SHELL]` or the detected shell (conflicts with `--install`). |
 
 ---
 

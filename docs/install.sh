@@ -4,6 +4,12 @@ set -eu
 
 die() { printf 'pyrn installer: %s\n' "$*" >&2; exit 2; }
 
+install_completions() {
+    if [ "${PYRN_NO_COMPLETIONS:-0}" != 1 ] && [ -n "${1:-}" ] && [ -x "$1" ]; then
+        "$1" completion --install >/dev/null 2>&1 || :
+    fi
+}
+
 install_python() (
     package=pyrn
     [ -z "$version" ] || package="pyrn==$version"
@@ -27,6 +33,31 @@ install_python() (
         uv_bin="$HOME/.local/bin/uv"
     fi
     "$uv_bin" --no-config tool install --python 3.12 "$package"
+    if [ "${PYRN_NO_COMPLETIONS:-0}" != 1 ]; then
+        comp_bin=''
+        comp_tool_bin=$("$uv_bin" --no-config tool dir --bin 2>/dev/null || :)
+        if [ -n "$comp_tool_bin" ]; then
+            case "$(uname -s)" in
+                MSYS*|MINGW*|CYGWIN*)
+                    if command -v cygpath >/dev/null 2>&1; then
+                        comp_tool_bin=$(cygpath -u "$comp_tool_bin" 2>/dev/null || printf '%s' "$comp_tool_bin")
+                    fi
+                    if [ -x "$comp_tool_bin/pyrn.exe" ]; then
+                        comp_bin="$comp_tool_bin/pyrn.exe"
+                    fi
+                    ;;
+                *)
+                    if [ -x "$comp_tool_bin/pyrn" ]; then
+                        comp_bin="$comp_tool_bin/pyrn"
+                    fi
+                    ;;
+            esac
+        fi
+        if [ -z "$comp_bin" ] && command -v pyrn >/dev/null 2>&1; then
+            comp_bin=$(command -v pyrn)
+        fi
+        install_completions "$comp_bin"
+    fi
     case "$(uname -s)" in
         MSYS*|MINGW*|CYGWIN*)
             tool_bin=$("$uv_bin" --no-config tool dir --bin)
@@ -334,6 +365,7 @@ install_pyrn() (
     mv -f "$tmp/$exe" "$dest" || die 'could not replace installed executable'
     publishing=0
     printf 'Installed pyrn %s at %s\n' "$release" "$dest"
+    install_completions "$dest"
 
     case ":$PATH:" in *":$dir:"*) exit ;; esac
     quoted=$(printf '%s' "$dir" | sed "s/'/'\\\\''/g")

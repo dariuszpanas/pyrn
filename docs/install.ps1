@@ -3,6 +3,19 @@
     $ErrorActionPreference = 'Stop'
     $versionPattern = '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 
+    function Install-PyrnCompletions([string]$binaryPath) {
+        if ($env:PYRN_NO_COMPLETIONS -eq '1' -or [string]::IsNullOrWhiteSpace($binaryPath)) { return }
+        if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) { return }
+        $prevExit = $global:LASTEXITCODE
+        try {
+            $null = & $binaryPath completion --install 2>&1
+        } catch {
+            # Completion setup is best-effort and must never fail installation.
+        } finally {
+            $global:LASTEXITCODE = $prevExit
+        }
+    }
+
     function Install-PythonPyrn {
         $package = 'pyrn'
         if ($version) { $package = "pyrn==$version" }
@@ -28,6 +41,24 @@
         }
         & $uvExecutable --no-config tool install --python 3.12 $package
         if ($LASTEXITCODE -ne 0) { throw "uv tool install failed with exit code $LASTEXITCODE" }
+        if ($env:PYRN_NO_COMPLETIONS -ne '1') {
+            $compBin = $null
+            $prevExit = $global:LASTEXITCODE
+            try {
+                $toolBinDir = (& $uvExecutable --no-config tool dir --bin 2>$null | Select-Object -First 1)
+                if ($toolBinDir) {
+                    $candidate = Join-Path $toolBinDir.Trim() 'pyrn.exe'
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $compBin = $candidate }
+                }
+            } catch { } finally {
+                $global:LASTEXITCODE = $prevExit
+            }
+            if (-not $compBin) {
+                $pyrnCmd = Get-Command pyrn -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($pyrnCmd) { $compBin = $pyrnCmd.Source }
+            }
+            Install-PyrnCompletions $compBin
+        }
         if ($env:PYRN_NO_MODIFY_PATH -ne '1') {
             & $uvExecutable --no-config tool update-shell
             if ($LASTEXITCODE -ne 0) { throw "uv tool update-shell failed with exit code $LASTEXITCODE" }
@@ -337,6 +368,7 @@ public static extern IntPtr SendMessageTimeout(
         Remove-StaleInstallDirs $dir $tmp
 
         Write-Output "Installed pyrn $release at $dest"
+        Install-PyrnCompletions $dest
         if ($env:PYRN_NO_MODIFY_PATH -ne '1') {
             try {
                 $regSubKey = if ($env:PYRN_TEST_USER_ENV_REG_SUBKEY) { $env:PYRN_TEST_USER_ENV_REG_SUBKEY } else { 'Environment' }

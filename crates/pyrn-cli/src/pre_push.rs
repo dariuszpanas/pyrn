@@ -1,7 +1,7 @@
 //! Read-only adapters from outgoing Git revisions to the existing test runner.
 
 use anyhow::{Context, Result, bail};
-use clap::Args;
+use clap::{Args, ValueHint};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Read;
@@ -11,11 +11,11 @@ use std::process::Command;
 #[derive(Args, Debug)]
 pub struct PrePushArgs {
     /// Repository containing the checked-out commit to validate.
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", value_hint = ValueHint::DirPath)]
     repo: PathBuf,
 
     /// Test interpreter (auto-detects the repository environment when omitted).
-    #[arg(long, env = "PYRN_PYTHON")]
+    #[arg(long, env = "PYRN_PYTHON", value_hint = ValueHint::ExecutablePath)]
     python: Option<String>,
 
     /// Worker count: auto or a positive integer.

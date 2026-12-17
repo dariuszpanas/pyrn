@@ -260,6 +260,7 @@ try {
             .env("PYRN_VERSION", version)
             .env("PYRN_INSTALL_DIR", install_dir.path())
             .env("PYRN_NO_MODIFY_PATH", "1")
+            .env("PYRN_NO_COMPLETIONS", "1")
             .output()
             .expect("invoke docs/install.ps1")
     };
