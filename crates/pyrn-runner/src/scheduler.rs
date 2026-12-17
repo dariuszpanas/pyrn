@@ -1005,10 +1005,12 @@ impl AffinityWorkQueue {
             let est_ms = estimate_file_ms(f, history);
 
             // Split large or measured-slow explicit nodeid subsets cleanly across shards using
-            // greedy LPT bin-packing while preserving intra-shard declaration order.
+            // greedy LPT bin-packing while keeping overlapping parent/child selectors together
+            // and preserving intra-shard declaration order.
             if let Some(nids) = explicit {
+                let clusters = cluster_explicit_nodeids(nids);
                 let (weights, has_measured_nids, slow_explicit) =
-                    explicit_nodeid_weights(history, nids, est_ms);
+                    explicit_cluster_weights(history, &clusters, est_ms);
                 let subset_est_ms = if has_measured_nids {
                     weights.iter().sum::<f64>().max(1.0)
                 } else {
@@ -1017,7 +1019,7 @@ impl AffinityWorkQueue {
                 let shards = if shard_heavy
                     && planning_workers >= 2
                     && f.lane != ResourceLane::SerialExternal
-                    && (nids.len() >= 8 || (slow_explicit >= 2 && nids.len() >= 2))
+                    && (clusters.len() >= 8 || (slow_explicit >= 2 && clusters.len() >= 2))
                 {
                     let base_shards = compute_file_shard_count(
                         f,
@@ -1039,10 +1041,10 @@ impl AffinityWorkQueue {
                             ((total_est_ms / (planning_workers.max(1) as f64)) * 0.6).max(180.0);
                         let significant =
                             weights.iter().filter(|&&ms| ms >= target_shard_ms).count();
-                        let cap = (nids.len() / 4)
+                        let cap = (clusters.len() / 4)
                             .max(slow_explicit)
                             .max(significant)
-                            .min(nids.len());
+                            .min(clusters.len());
                         let needed = (subset_est_ms / target_shard_ms).ceil() as usize;
                         base_shards
                             .max(needed)
@@ -1050,7 +1052,7 @@ impl AffinityWorkQueue {
                             .min(cap)
                             .max(1)
                     } else {
-                        base_shards.min(nids.len() / 4).max(1)
+                        base_shards.min(clusters.len() / 4).max(1)
                     }
                 } else {
                     1
@@ -1066,7 +1068,15 @@ impl AffinityWorkQueue {
                         .zip(loads)
                         .filter(|(bin, _)| !bin.is_empty())
                         .map(|(bin, load)| {
-                            let subset = bin.into_iter().map(|idx| nids[idx].clone()).collect();
+                            let mut member_idxs: Vec<usize> = bin
+                                .into_iter()
+                                .flat_map(|cluster_idx| clusters[cluster_idx].1.iter().copied())
+                                .collect();
+                            member_idxs.sort_unstable();
+                            let subset = member_idxs
+                                .into_iter()
+                                .map(|idx| nids[idx].clone())
+                                .collect();
                             let shard_est_ms = if has_measured_nids {
                                 load.max(1.0)
                             } else {
@@ -2822,16 +2832,63 @@ fn lookup_nodeid_duration_ms(history: &TimingHistory, nodeid: &str) -> Option<f6
     found.then_some(sum)
 }
 
-fn explicit_nodeid_weights(
+/// Yield enclosing parent selectors matching `pyrn_worker.py::_nodeid_owners` (enclosing file,
+/// unparametrized function for parametrized nodeids, and enclosing classes).
+fn nodeid_owners(nid: &str) -> Vec<String> {
+    let mut owners = Vec::new();
+    let Some((file, rest)) = nid.split_once("::") else {
+        return owners;
+    };
+    owners.push(file.to_owned());
+    let (mut case, has_bracket) = match rest.split_once('[') {
+        Some((prefix, _)) => (prefix, true),
+        None => (rest, false),
+    };
+    if !has_bracket {
+        case = case.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+    }
+    while !case.is_empty() {
+        owners.push(format!("{file}::{case}"));
+        case = case.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+    }
+    owners
+}
+
+/// Group overlapping parent/child and duplicate explicit selectors under their broadest present
+/// selector so sharding never splits a parent selector and a covered descendant into different
+/// shards (which would execute the covered test twice), while preserving every original selector
+/// in the owning shard for pytest missing-nodeid validation.
+fn cluster_explicit_nodeids(nids: &[String]) -> Vec<(&str, Vec<usize>)> {
+    let present: HashSet<&str> = nids.iter().map(String::as_str).collect();
+    let mut cluster_pos: HashMap<&str, usize> = HashMap::new();
+    let mut clusters: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (idx, nid) in nids.iter().enumerate() {
+        let rep: &str = nodeid_owners(nid)
+            .into_iter()
+            .filter_map(|owner| present.get(owner.as_str()).copied())
+            .min_by_key(|owner| owner.len())
+            .unwrap_or(nid.as_str());
+        if let Some(&pos) = cluster_pos.get(rep) {
+            clusters[pos].1.push(idx);
+        } else {
+            let pos = clusters.len();
+            cluster_pos.insert(rep, pos);
+            clusters.push((rep, vec![idx]));
+        }
+    }
+    clusters
+}
+
+fn explicit_cluster_weights(
     history: &TimingHistory,
-    nids: &[String],
+    clusters: &[(&str, Vec<usize>)],
     est_ms: f64,
 ) -> (Vec<f64>, bool, usize) {
-    let mut known_opt = Vec::with_capacity(nids.len());
+    let mut known_opt = Vec::with_capacity(clusters.len());
     let mut known_vals = Vec::new();
     let mut slow_count = 0usize;
-    for nid in nids {
-        let dur = lookup_nodeid_duration_ms(history, nid);
+    for &(rep, _) in clusters {
+        let dur = lookup_nodeid_duration_ms(history, rep);
         if let Some(ms) = dur {
             if ms >= SLOW_TEST_SHARD_MS {
                 slow_count += 1;
@@ -2845,7 +2902,7 @@ fn explicit_nodeid_weights(
         known_vals.sort_by(f64::total_cmp);
         known_vals[known_vals.len() / 2].max(1.0)
     } else {
-        (est_ms / (nids.len().max(1) as f64)).max(1.0)
+        (est_ms / (clusters.len().max(1) as f64)).max(1.0)
     };
     let weights = known_opt
         .into_iter()
@@ -3584,6 +3641,9 @@ fn compute_shard_count(
 
 #[cfg(test)]
 mod cold_start_tests;
+
+#[cfg(test)]
+mod heavy_tail_tests;
 
 #[cfg(test)]
 mod partial_cache_tests;
@@ -5127,317 +5187,5 @@ def ordinary(fn):
             queue.unsharded_reason_for_file("test_hook.py", dir.path(), true),
             Some("strict_module_hook")
         );
-    }
-
-    #[test]
-    fn warm_heavy_small_count_files_lift_item_cap_without_over_sharding_fast_files() {
-        let cases: &[(&str, &[f64], usize)] = &[
-            ("tests/test_two_slow.py", &[2000.0, 2000.0], 2),
-            ("tests/test_three_slow.py", &[2000.0, 1500.0, 1000.0], 3),
-            (
-                "tests/test_four_slow.py",
-                &[1200.0, 1200.0, 1200.0, 1200.0],
-                4,
-            ),
-            ("tests/test_three_fast.py", &[150.0, 150.0, 150.0], 1),
-            ("tests/test_one_slow_one_fast.py", &[3000.0, 5.0], 1),
-            ("tests/test_two_slow_one_tiny.py", &[2000.0, 2000.0, 5.0], 2),
-        ];
-        let mut files: Vec<_> = cases
-            .iter()
-            .map(|(rel, durs, _)| progress_file(rel, ResourceLane::Hermetic, durs.len()))
-            .collect();
-        let mut history = TimingHistory::default();
-        for &(rel, durs, _) in cases {
-            history.file_ms.insert(rel.to_owned(), durs.iter().sum());
-            for (idx, &ms) in durs.iter().enumerate() {
-                history.test_ms.insert(format!("{rel}::test_{idx}"), ms);
-            }
-        }
-        for i in 0..16 {
-            let rel = format!("tests/test_unit_{i:02}.py");
-            files.push(progress_file(&rel, ResourceLane::Hermetic, 5));
-            history.file_ms.insert(rel, 10.0);
-        }
-        let shards_of = |q: &AffinityWorkQueue, rel: &str| {
-            q.hermetic
-                .iter()
-                .filter(|u| u.paths.iter().any(|p| p == rel))
-                .count()
-        };
-
-        let (q8, _, _) = AffinityWorkQueue::build(&files, &history, 8, true, None, None);
-        for &(rel, _, expected) in cases {
-            assert_eq!(shards_of(&q8, rel), expected, "{rel}");
-        }
-        // Worker budget still caps lifted shards (`workers = 2` caps a 3-test heavy file at 2).
-        let (q2, _, _) = AffinityWorkQueue::build(&files[1..2], &history, 2, true, None, None);
-        assert_eq!(shards_of(&q2, "tests/test_three_slow.py"), 2);
-    }
-
-    #[test]
-    fn lpt_bin_packing_balances_shards_and_preserves_declaration_order() {
-        let rel = "tests/test_heavy_explicit.py";
-        let files = vec![progress_file(rel, ResourceLane::Hermetic, 6)];
-        let nids: Vec<String> = (0..6).map(|i| format!("{rel}::test_{i}")).collect();
-        // Adversarial for round-robin (`idx % 2`): indices 0 and 2 are both 5000ms.
-        let durs = [5000.0, 10.0, 5000.0, 10.0, 2500.0, 2500.0];
-        let mut history = TimingHistory::default();
-        history.file_ms.insert(rel.to_owned(), durs.iter().sum());
-        for (nid, &ms) in nids.iter().zip(&durs) {
-            history.test_ms.insert(nid.clone(), ms);
-        }
-        let filters = BTreeMap::from([(rel.to_owned(), nids.clone())]);
-        let build_plan = |h: &TimingHistory, w: usize, f: &BTreeMap<String, Vec<String>>| {
-            AffinityWorkQueue::build_with_nodeid_filters(&files, h, w, true, f, None)
-                .0
-                .hermetic
-                .into_iter()
-                .map(|u| u.explicit_nodeids.unwrap())
-                .collect::<Vec<_>>()
-        };
-
-        let plan_a = build_plan(&history, 2, &filters);
-        assert_eq!(plan_a.len(), 2);
-        assert_eq!(plan_a, build_plan(&history, 2, &filters));
-        let mut seen = BTreeSet::new();
-        for subset in &plan_a {
-            let idxs: Vec<usize> = subset
-                .iter()
-                .map(|n| nids.iter().position(|x| x == n).unwrap())
-                .collect();
-            assert!(idxs.windows(2).all(|w| w[0] < w[1]), "{idxs:?}");
-            let load: f64 = idxs.iter().map(|&i| durs[i]).sum();
-            assert!(load <= 7510.0, "unbalanced LPT shard load {load}");
-            seen.extend(idxs);
-        }
-        assert_eq!(seen.len(), nids.len());
-
-        // Partial `test_ms` history still splits 3-test slow explicit subsets cleanly.
-        let mut partial = TimingHistory::default();
-        partial.test_ms.insert(nids[0].clone(), 2000.0);
-        partial.test_ms.insert(nids[2].clone(), 2000.0);
-        let partial_plan = build_plan(
-            &partial,
-            3,
-            &BTreeMap::from([(rel.into(), nids[..3].to_vec())]),
-        );
-        assert_eq!(partial_plan.len(), 3);
-        assert_eq!(
-            partial_plan
-                .into_iter()
-                .flatten()
-                .collect::<BTreeSet<_>>()
-                .len(),
-            3
-        );
-
-        // Skewed whole-file LPT (`[4000, 1000x5]`) beats 6000ms round-robin via unconstrained fallback.
-        let dir = tempfile::tempdir().unwrap();
-        let skewed_rel = "test_skewed.py";
-        let skewed_abs = dir.path().join(skewed_rel);
-        fs::write(
-            &skewed_abs,
-            (0..6)
-                .map(|i| format!("def test_{i}(): pass\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
-        let skewed_file = DiscoveredFile {
-            abs_path: skewed_abs,
-            line_count: 6,
-            ..progress_file(skewed_rel, ResourceLane::Hermetic, 6)
-        };
-        let costs = [4000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0];
-        let mut skewed_hist = TimingHistory::default();
-        skewed_hist
-            .file_ms
-            .insert(skewed_rel.into(), costs.iter().sum());
-        for (i, &ms) in costs.iter().enumerate() {
-            skewed_hist
-                .test_ms
-                .insert(format!("{skewed_rel}::test_{i}"), ms);
-        }
-        let (q_skew, _, _) =
-            AffinityWorkQueue::build(&[skewed_file], &skewed_hist, 2, true, None, None);
-        let pos = q_skew.shard_positions(&q_skew.hermetic[0]);
-        let mut loads = [0.0; 2];
-        for (i, &s) in pos.iter().enumerate() {
-            loads[s] += costs[i];
-        }
-        assert!(loads.iter().all(|&ms| ms <= 5000.0), "{loads:?}");
-        assert!(q_skew.hermetic[0].estimated_ms >= q_skew.hermetic[1].estimated_ms);
-    }
-
-    #[test]
-    fn measured_heavy_tail_beats_empty_candidates_while_keeping_ff_and_cold_seeding() {
-        let files = [
-            "tests/test_empty_a.py",
-            "tests/test_empty_b.py",
-            "tests/test_fast.py",
-            "tests/test_heavy.py",
-            "tests/test_failed.py",
-        ]
-        .map(|p| progress_file(p, ResourceLane::Hermetic, 2));
-        let empty = BTreeSet::from([
-            "tests/test_empty_a.py".into(),
-            "tests/test_empty_b.py".into(),
-        ]);
-        let mut warm = TimingHistory::default();
-        warm.file_ms.insert("tests/test_heavy.py".into(), 4000.0);
-        warm.test_ms
-            .insert("tests/test_heavy.py::test_a".into(), 2000.0);
-        warm.test_ms
-            .insert("tests/test_heavy.py::test_b".into(), 2000.0);
-        warm.file_ms.insert("tests/test_fast.py".into(), 15.0);
-        warm.file_ms.insert("tests/test_failed.py".into(), 10.0);
-
-        let build = |h: &TimingHistory, w, shard, ff: Option<&BTreeSet<String>>| {
-            AffinityWorkQueue::build_with_nodeid_filters_priority_and_empty_candidates(
-                &files,
-                h,
-                w,
-                shard,
-                &BTreeMap::new(),
-                None,
-                ff,
-                Some(&empty),
-            )
-            .0
-        };
-        let pop = |q: &mut AffinityWorkQueue, slot| {
-            let PopDecision::Run(u) = q.pop_for_worker(
-                slot,
-                ResourceLane::Hermetic,
-                &HashSet::new(),
-                &BTreeSet::new(),
-                false,
-            ) else {
-                panic!("expected unit for slot {slot}");
-            };
-            u
-        };
-
-        let mut q_warm = build(&warm, 4, true, None);
-        assert_eq!(pop(&mut q_warm, 0).paths, ["tests/test_heavy.py"]);
-        assert_eq!(pop(&mut q_warm, 1).paths, ["tests/test_heavy.py"]);
-        let empty_unit = pop(&mut q_warm, 2);
-        assert!(!empty_unit.priority);
-        assert!(empty_unit.paths.iter().all(|p| empty.contains(p)));
-
-        let ff = BTreeSet::from(["tests/test_failed.py".into()]);
-        let q_ff = build(&warm, 4, true, Some(&ff));
-        assert_eq!(q_ff.hermetic[0].paths, ["tests/test_failed.py"]);
-        assert!(q_ff.hermetic[0].priority);
-        assert_eq!(q_ff.hermetic[1].paths, ["tests/test_heavy.py"]);
-        assert!(!q_ff.hermetic[1].priority);
-
-        let q_cold = build(&TimingHistory::default(), 2, false, None);
-        assert!(q_cold.hermetic[0].priority);
-        assert!(q_cold.hermetic[0].paths.iter().all(|p| empty.contains(p)));
-
-        // Batched fast measured files (individually < 400ms, batch sum >= 400ms) must not
-        // demote `empty_candidates` when no measured heavy-tail file exists.
-        let mut fast_batch_files: Vec<_> = (0..20)
-            .map(|i| {
-                progress_file(
-                    &format!("tests/test_fast_{i:02}.py"),
-                    ResourceLane::Hermetic,
-                    2,
-                )
-            })
-            .collect();
-        fast_batch_files.push(progress_file(
-            "tests/test_empty_a.py",
-            ResourceLane::Hermetic,
-            2,
-        ));
-        let mut fast_hist = TimingHistory::default();
-        for i in 0..20 {
-            fast_hist
-                .file_ms
-                .insert(format!("tests/test_fast_{i:02}.py"), 25.0);
-        }
-        let (q_fast_batch, _, _) =
-            AffinityWorkQueue::build_with_nodeid_filters_priority_and_empty_candidates(
-                &fast_batch_files,
-                &fast_hist,
-                1,
-                false,
-                &BTreeMap::new(),
-                None,
-                None,
-                Some(&empty),
-            );
-        assert!(q_fast_batch.hermetic[0].priority);
-        assert_eq!(q_fast_batch.hermetic[0].paths, ["tests/test_empty_a.py"]);
-    }
-
-    #[test]
-    fn cold_start_estimation_ranks_io_wait_and_subprocess_files_above_fast_unit_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tests = tmp.path().join("tests");
-        fs::create_dir_all(&tests).unwrap();
-        fs::write(tests.join("__init__.py"), "").unwrap();
-        fs::write(
-            tests.join("helper.py"),
-            "import subprocess\ndef run_cli(fn):\n    def wrap(): subprocess.run(['python', '-V'])\n    return wrap\n",
-        ).unwrap();
-        fs::write(
-            tests.join("test_fast_mocked.py"),
-            (0..50)
-                .map(|i| format!("def test_m_{i:02}(): assert {i} == {i}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
-        fs::write(
-            tests.join("test_io_small.py"),
-            "import requests\ndef test_a(): requests.get('http://localhost')\ndef test_b(): requests.get('http://localhost/2')\n",
-        ).unwrap();
-        fs::write(
-            tests.join("test_sleep_small.py"),
-            "import time\ndef test_a(): time.sleep(2.0)\ndef test_b(): time.sleep(1.0)\n",
-        )
-        .unwrap();
-        fs::write(
-            tests.join("test_subproc_small.py"),
-            "from .helper import run_cli\n@run_cli\ndef test_a(): pass\n@run_cli\ndef test_b(): pass\n",
-        ).unwrap();
-
-        let files = crate::discovery::discover_test_files(
-            tmp.path(),
-            &["tests".into()],
-            None,
-            &pyrn_core::PyrnConfig::default(),
-        )
-        .unwrap();
-        let cold = TimingHistory::default();
-        let est =
-            |rel: &str| estimate_file_ms(files.iter().find(|f| f.rel_path == rel).unwrap(), &cold);
-        let (mocked_ms, io_ms, sleep_ms, subproc_ms) = (
-            est("tests/test_fast_mocked.py"),
-            est("tests/test_io_small.py"),
-            est("tests/test_sleep_small.py"),
-            est("tests/test_subproc_small.py"),
-        );
-        assert!(sleep_ms > io_ms && io_ms > mocked_ms && subproc_ms > mocked_ms);
-
-        let (q, _, _) = AffinityWorkQueue::build(&files, &cold, 4, false, None, None);
-        let order: Vec<&str> = q.hermetic.iter().map(|u| u.paths[0].as_str()).collect();
-        let mocked_pos = order
-            .iter()
-            .position(|&p| p == "tests/test_fast_mocked.py")
-            .unwrap();
-        for heavy in [
-            "tests/test_sleep_small.py",
-            "tests/test_io_small.py",
-            "tests/test_subproc_small.py",
-        ] {
-            let pos = order.iter().position(|&p| p == heavy).unwrap();
-            assert!(
-                pos < mocked_pos,
-                "{heavy} (pos {pos}) must precede fast unit file ({mocked_pos})"
-            );
-        }
     }
 }

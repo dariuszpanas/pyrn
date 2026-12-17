@@ -158,13 +158,8 @@ async fn facade_execute_with_events_streams_ordered_live_events_for_pyrn_and_pyt
     fs::create_dir_all(repo.join("tests")).unwrap();
     fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
     fs::write(
-        repo.join("tests/test_a_fast.py"),
-        "def test_fast_a():\n    assert 1 == 1\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("tests/test_b_slow.py"),
-        "import time\n\ndef test_slow_b():\n    time.sleep(0.25)\n    assert 2 == 2\n",
+        repo.join("tests/test_a_stream.py"),
+        "import time\n\ndef test_fast_a():\n    assert 1 == 1\n\ndef test_slow_b():\n    time.sleep(0.25)\n    assert 2 == 2\n",
     )
     .unwrap();
     fs::write(
