@@ -460,3 +460,74 @@ fn cli_native_pytest_sanitizes_explicit_override_ini_addopts_coverage() {
     let xml = fs::read_to_string(&xml_path).expect("cov.xml written by built-in coverage");
     assert!(xml.contains("pkg"), "{xml}");
 }
+
+#[test]
+fn cli_native_pytest_crash_recovers_junit_and_lf() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("test_crash.py"),
+        r#"import os
+
+def test_a_fails():
+    if os.environ.get("FIX_FAILURES") == "1":
+        assert True
+        return
+    assert False, "earlier failure"
+
+def test_b_crashes():
+    if os.environ.get("FIX_FAILURES") == "1":
+        assert True
+        return
+    os._exit(7)
+
+def test_c_unreached():
+    assert True
+"#,
+    )
+    .unwrap();
+
+    let junit_path = repo.join("junit.xml");
+    let crash_out = pyrn_cmd(&repo, &cache, &python)
+        .args([
+            "run",
+            "--backend=pytest",
+            "--junitxml",
+            junit_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(crash_out.status.code(), Some(7), "{crash_out:?}");
+    let doc: Value = serde_json::from_slice(&crash_out.stdout).unwrap();
+    assert_eq!(doc["backend"], "pytest", "{doc}");
+    assert_eq!(doc["exit_code"], 7, "{doc}");
+    assert_eq!(doc["receipt"]["tests_failed"], 2, "{doc}");
+    assert!(
+        doc["metrics_kv"]
+            .as_str()
+            .is_some_and(|s| s.contains("tests_crashed=1")),
+        "{doc}"
+    );
+
+    let junit = fs::read_to_string(&junit_path).expect("junit.xml written on crash");
+    assert!(junit.contains("test_a_fails"), "{junit}");
+    assert!(junit.contains("earlier failure"), "{junit}");
+    assert!(junit.contains("test_b_crashes"), "{junit}");
+    assert!(!junit.contains("test_c_unreached"), "{junit}");
+
+    let lf_out = pyrn_cmd(&repo, &cache, &python)
+        .env("FIX_FAILURES", "1")
+        .args(["run", "--backend=pytest", "--lf", "--lfnf=none", "--json"])
+        .output()
+        .unwrap();
+    assert!(lf_out.status.success(), "{lf_out:?}");
+    let lf_doc: Value = serde_json::from_slice(&lf_out.stdout).unwrap();
+    assert_eq!(lf_doc["receipt"]["tests_passed"], 2, "{lf_doc}");
+}

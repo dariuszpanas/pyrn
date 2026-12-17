@@ -409,14 +409,18 @@ class _PyrnNativePlugin:
             0.0,
             float(rec["setup_ms"]) + float(rec["call_ms"]) + float(rec["teardown_ms"]),
         )
-        self.live_stream.send(
-            {
-                "type": "test_finished",
-                "nodeid": rec["nodeid"],
-                "outcome": rec["outcome"],
-                "duration_ms": duration_ms,
-            }
-        )
+        ev: dict[str, Any] = {
+            "type": "test_finished",
+            "nodeid": rec["nodeid"],
+            "outcome": rec["outcome"],
+            "duration_ms": duration_ms,
+        }
+        if rec["longrepr"]:
+            lr = str(rec["longrepr"])
+            if len(lr) > 4096:
+                lr = lr[:4096] + "\n... (truncated)"
+            ev["longrepr"] = lr
+        self.live_stream.send(ev)
 
     def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
         norm_nid = self._norm_nodeid(nodeid)
@@ -2140,7 +2144,39 @@ enum NativeLiveEvent {
         outcome: String,
         #[serde(default)]
         duration_ms: f64,
+        #[serde(default)]
+        longrepr: Option<String>,
     },
+}
+
+fn drain_streamed_results(
+    finished: &[TestRecord],
+    report: &mut RunReport,
+) -> (f64, BTreeSet<String>) {
+    let mut total_exec_ms = 0.0f64;
+    let mut executed_files: BTreeSet<String> = BTreeSet::new();
+    for rec in finished {
+        total_exec_ms += rec.total_ms;
+        if let Some(file) = rec.nodeid.split("::").next()
+            && !file.is_empty()
+        {
+            executed_files.insert(file.replace('\\', "/"));
+        }
+        match rec.outcome {
+            TestOutcome::Passed => report.passed += 1,
+            TestOutcome::Failed => report.failed += 1,
+            TestOutcome::Skipped => report.skipped += 1,
+            TestOutcome::Xfailed => report.xfailed += 1,
+            TestOutcome::Xpassed => report.xpassed += 1,
+            TestOutcome::Error => report.errors += 1,
+            TestOutcome::TimedOut => report.timed_out += 1,
+            TestOutcome::Crashed => report.crashed += 1,
+            TestOutcome::Flaky => report.flaky += 1,
+            TestOutcome::Cached => report.tests_cached += 1,
+        }
+        report.results.push(rec.clone());
+    }
+    (total_exec_ms, executed_files)
 }
 
 /// Execute a structured native `python -m pytest` run under PyRN's normalized `RunReport` contract.
@@ -2342,7 +2378,6 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
 
     let progress = Arc::new(LiveProgress::for_run(cfg, 1, 1, t_start));
     let watchdog_timeout_secs = (cfg.test_timeout_secs > 0).then_some(cfg.test_timeout_secs);
-    let needs_live_stream = cfg.ndjson || progress.is_enabled() || watchdog_timeout_secs.is_some();
     let streamed_ndjson = Arc::new(AtomicBool::new(false));
     let streamed_progress = Arc::new(AtomicBool::new(false));
     let watchdog_state = Arc::new(Mutex::new(NativeWatchdogState {
@@ -2355,186 +2390,186 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     }));
     let watchdog_notify = Arc::new(Notify::new());
 
-    let (stream_port, stream_token, stream_task) = if needs_live_stream {
-        if let Ok(listener) = TcpListener::bind("127.0.0.1:0").await {
-            let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-            let token = generate_auth_token();
-            let token_clone = token.clone();
-            let progress_clone = Arc::clone(&progress);
-            let streamed_ndjson_clone = Arc::clone(&streamed_ndjson);
-            let streamed_progress_clone = Arc::clone(&streamed_progress);
-            let watchdog_state_clone = Arc::clone(&watchdog_state);
-            let watchdog_notify_clone = Arc::clone(&watchdog_notify);
-            let emit_ndjson = cfg.ndjson;
-            let role = cfg.role;
-            let tier = cfg.tier;
-            let root_str = project_root.to_string_lossy().into_owned();
-            let task = tokio::spawn(async move {
-                let mut authed_reader = None;
-                let mut line_buf = Vec::with_capacity(512);
-                for _ in 0..MAX_LIVE_AUTH_ATTEMPTS {
-                    let Ok((stream, _)) = listener.accept().await else {
-                        return;
-                    };
-                    let mut reader = BufReader::new(stream);
-                    let Ok(Ok(true)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        read_bounded_line(&mut reader, &mut line_buf, MAX_LIVE_EVENT_LINE_BYTES),
-                    )
-                    .await
-                    else {
-                        continue;
-                    };
-                    let Ok(line_str) = std::str::from_utf8(&line_buf) else {
-                        continue;
-                    };
-                    let Ok(NativeLiveEvent::Auth { token: got }) =
-                        serde_json::from_str::<NativeLiveEvent>(line_str.trim_end())
-                    else {
-                        continue;
-                    };
-                    if constant_time_eq(got.as_bytes(), token_clone.as_bytes()) {
-                        authed_reader = Some(reader);
-                        break;
-                    }
-                }
-                let Some(mut reader) = authed_reader else {
+    // Always bind the loopback live event stream when available so abrupt mid-run crashes
+    // (`os._exit`, segfaults, OOM kills) still recover completed results and the active test
+    // even when `--timeout=0`, `--json`, and non-TTY progress are used.
+    let (stream_port, stream_token, stream_task) = if let Ok(listener) =
+        TcpListener::bind("127.0.0.1:0").await
+    {
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let token = generate_auth_token();
+        let token_clone = token.clone();
+        let progress_clone = Arc::clone(&progress);
+        let streamed_ndjson_clone = Arc::clone(&streamed_ndjson);
+        let streamed_progress_clone = Arc::clone(&streamed_progress);
+        let watchdog_state_clone = Arc::clone(&watchdog_state);
+        let watchdog_notify_clone = Arc::clone(&watchdog_notify);
+        let emit_ndjson = cfg.ndjson;
+        let role = cfg.role;
+        let tier = cfg.tier;
+        let root_str = project_root.to_string_lossy().into_owned();
+        let task = tokio::spawn(async move {
+            let mut authed_reader = None;
+            let mut line_buf = Vec::with_capacity(512);
+            for _ in 0..MAX_LIVE_AUTH_ATTEMPTS {
+                let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
-                let _busy = progress_clone.worker_busy_guard();
-                loop {
-                    match read_bounded_line(&mut reader, &mut line_buf, MAX_LIVE_EVENT_LINE_BYTES)
-                        .await
-                    {
-                        Ok(false) | Err(_) => break,
-                        Ok(true) => {
-                            let Ok(line_str) = std::str::from_utf8(&line_buf) else {
-                                continue;
-                            };
-                            let Ok(ev) =
-                                serde_json::from_str::<NativeLiveEvent>(line_str.trim_end())
-                            else {
-                                continue;
-                            };
-                            match ev {
-                                NativeLiveEvent::Auth { .. } => {}
-                                NativeLiveEvent::Collected { count, files } => {
-                                    {
-                                        let mut wd = watchdog_state_clone
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        wd.in_collection = false;
-                                        wd.last_activity = Instant::now();
-                                        wd.collected_count = count;
-                                        wd.collected_files = files;
-                                    }
-                                    watchdog_notify_clone.notify_one();
-                                    streamed_progress_clone.store(true, Ordering::Release);
-                                    progress_clone.collected("pytest", count);
-                                    if emit_ndjson
-                                        && !streamed_ndjson_clone.swap(true, Ordering::AcqRel)
-                                    {
+                let mut reader = BufReader::new(stream);
+                let Ok(Ok(true)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    read_bounded_line(&mut reader, &mut line_buf, MAX_LIVE_EVENT_LINE_BYTES),
+                )
+                .await
+                else {
+                    continue;
+                };
+                let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                    continue;
+                };
+                let Ok(NativeLiveEvent::Auth { token: got }) =
+                    serde_json::from_str::<NativeLiveEvent>(line_str.trim_end())
+                else {
+                    continue;
+                };
+                if constant_time_eq(got.as_bytes(), token_clone.as_bytes()) {
+                    authed_reader = Some(reader);
+                    break;
+                }
+            }
+            let Some(mut reader) = authed_reader else {
+                return;
+            };
+            let _busy = progress_clone.worker_busy_guard();
+            loop {
+                match read_bounded_line(&mut reader, &mut line_buf, MAX_LIVE_EVENT_LINE_BYTES).await
+                {
+                    Ok(false) | Err(_) => break,
+                    Ok(true) => {
+                        let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                            continue;
+                        };
+                        let Ok(ev) = serde_json::from_str::<NativeLiveEvent>(line_str.trim_end())
+                        else {
+                            continue;
+                        };
+                        match ev {
+                            NativeLiveEvent::Auth { .. } => {}
+                            NativeLiveEvent::Collected { count, files } => {
+                                {
+                                    let mut wd = watchdog_state_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    wd.in_collection = false;
+                                    wd.last_activity = Instant::now();
+                                    wd.collected_count = count;
+                                    wd.collected_files = files;
+                                }
+                                watchdog_notify_clone.notify_one();
+                                streamed_progress_clone.store(true, Ordering::Release);
+                                progress_clone.collected("pytest", count);
+                                if emit_ndjson
+                                    && !streamed_ndjson_clone.swap(true, Ordering::AcqRel)
+                                {
+                                    emit_stream(&StreamEvent::RunStarted {
+                                        mode: "pytest".to_owned(),
+                                        role,
+                                        tier,
+                                        project_root: root_str.clone(),
+                                        workers: 1,
+                                        files_discovered: files,
+                                        units_scheduled: usize::from(files > 0 || count > 0),
+                                        tests_cached: 0,
+                                    });
+                                }
+                            }
+                            NativeLiveEvent::CollectError => {
+                                {
+                                    let mut wd = watchdog_state_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    wd.last_activity = Instant::now();
+                                }
+                                watchdog_notify_clone.notify_one();
+                                streamed_progress_clone.store(true, Ordering::Release);
+                                progress_clone.on_collection_error();
+                            }
+                            NativeLiveEvent::TestStarted { nodeid } => {
+                                {
+                                    let mut wd = watchdog_state_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    wd.in_collection = false;
+                                    wd.current_nodeid = Some(nodeid.clone());
+                                    wd.last_activity = Instant::now();
+                                }
+                                watchdog_notify_clone.notify_one();
+                                progress_clone.on_test_started(&nodeid);
+                            }
+                            NativeLiveEvent::TestFinished {
+                                nodeid,
+                                outcome,
+                                duration_ms,
+                                longrepr,
+                            } => {
+                                let parsed = parse_test_outcome(&outcome);
+                                {
+                                    let mut wd = watchdog_state_clone
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    wd.in_collection = false;
+                                    wd.current_nodeid = None;
+                                    wd.last_activity = Instant::now();
+                                    wd.finished_results.push(TestRecord {
+                                        nodeid: nodeid.clone(),
+                                        outcome: parsed,
+                                        setup_ms: 0.0,
+                                        call_ms: duration_ms,
+                                        teardown_ms: 0.0,
+                                        total_ms: duration_ms,
+                                        worker_id: "pytest".to_owned(),
+                                        lane: ResourceLane::Hermetic,
+                                        fast_path: false,
+                                        attempts: 1,
+                                        longrepr,
+                                    });
+                                }
+                                watchdog_notify_clone.notify_one();
+                                streamed_progress_clone.store(true, Ordering::Release);
+                                progress_clone.on_worker_result(
+                                    parsed,
+                                    &nodeid,
+                                    duration_ms,
+                                    false,
+                                );
+                                if emit_ndjson {
+                                    if !streamed_ndjson_clone.swap(true, Ordering::AcqRel) {
                                         emit_stream(&StreamEvent::RunStarted {
                                             mode: "pytest".to_owned(),
                                             role,
                                             tier,
                                             project_root: root_str.clone(),
                                             workers: 1,
-                                            files_discovered: files,
-                                            units_scheduled: usize::from(files > 0 || count > 0),
+                                            files_discovered: 1,
+                                            units_scheduled: 1,
                                             tests_cached: 0,
                                         });
                                     }
-                                }
-                                NativeLiveEvent::CollectError => {
-                                    {
-                                        let mut wd = watchdog_state_clone
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        wd.last_activity = Instant::now();
-                                    }
-                                    watchdog_notify_clone.notify_one();
-                                    streamed_progress_clone.store(true, Ordering::Release);
-                                    progress_clone.on_collection_error();
-                                }
-                                NativeLiveEvent::TestStarted { nodeid } => {
-                                    {
-                                        let mut wd = watchdog_state_clone
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        wd.in_collection = false;
-                                        wd.current_nodeid = Some(nodeid.clone());
-                                        wd.last_activity = Instant::now();
-                                    }
-                                    watchdog_notify_clone.notify_one();
-                                    progress_clone.on_test_started(&nodeid);
-                                }
-                                NativeLiveEvent::TestFinished {
-                                    nodeid,
-                                    outcome,
-                                    duration_ms,
-                                } => {
-                                    let parsed = parse_test_outcome(&outcome);
-                                    {
-                                        let mut wd = watchdog_state_clone
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        wd.in_collection = false;
-                                        wd.current_nodeid = None;
-                                        wd.last_activity = Instant::now();
-                                        wd.finished_results.push(TestRecord {
-                                            nodeid: nodeid.clone(),
-                                            outcome: parsed,
-                                            setup_ms: 0.0,
-                                            call_ms: duration_ms,
-                                            teardown_ms: 0.0,
-                                            total_ms: duration_ms,
-                                            worker_id: "pytest".to_owned(),
-                                            lane: ResourceLane::Hermetic,
-                                            fast_path: false,
-                                            attempts: 1,
-                                            longrepr: None,
-                                        });
-                                    }
-                                    watchdog_notify_clone.notify_one();
-                                    streamed_progress_clone.store(true, Ordering::Release);
-                                    progress_clone.on_worker_result(
-                                        parsed,
-                                        &nodeid,
+                                    emit_stream(&StreamEvent::TestFinished {
+                                        nodeid,
+                                        outcome: parsed,
                                         duration_ms,
-                                        false,
-                                    );
-                                    if emit_ndjson {
-                                        if !streamed_ndjson_clone.swap(true, Ordering::AcqRel) {
-                                            emit_stream(&StreamEvent::RunStarted {
-                                                mode: "pytest".to_owned(),
-                                                role,
-                                                tier,
-                                                project_root: root_str.clone(),
-                                                workers: 1,
-                                                files_discovered: 1,
-                                                units_scheduled: 1,
-                                                tests_cached: 0,
-                                            });
-                                        }
-                                        emit_stream(&StreamEvent::TestFinished {
-                                            nodeid,
-                                            outcome: parsed,
-                                            duration_ms,
-                                            worker_id: "pytest".to_owned(),
-                                            fast_path: false,
-                                        });
-                                    }
+                                        worker_id: "pytest".to_owned(),
+                                        fast_path: false,
+                                    });
                                 }
                             }
                         }
                     }
                 }
-            });
-            (port, token, Some(task))
-        } else {
-            (0, String::new(), None)
-        }
+            }
+        });
+        (port, token, Some(task))
     } else {
         (0, String::new(), None)
     };
@@ -2765,29 +2800,8 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
                 timeout_secs
             };
             let wd = watchdog_state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut total_exec_ms = 0.0f64;
-            let mut executed_files: BTreeSet<String> = BTreeSet::new();
-            for rec in &wd.finished_results {
-                total_exec_ms += rec.total_ms;
-                if let Some(file) = rec.nodeid.split("::").next()
-                    && !file.is_empty()
-                {
-                    executed_files.insert(file.replace('\\', "/"));
-                }
-                match rec.outcome {
-                    TestOutcome::Passed => report.passed += 1,
-                    TestOutcome::Failed => report.failed += 1,
-                    TestOutcome::Skipped => report.skipped += 1,
-                    TestOutcome::Xfailed => report.xfailed += 1,
-                    TestOutcome::Xpassed => report.xpassed += 1,
-                    TestOutcome::Error => report.errors += 1,
-                    TestOutcome::TimedOut => report.timed_out += 1,
-                    TestOutcome::Crashed => report.crashed += 1,
-                    TestOutcome::Flaky => report.flaky += 1,
-                    TestOutcome::Cached => report.tests_cached += 1,
-                }
-                report.results.push(rec.clone());
-            }
+            let (mut total_exec_ms, mut executed_files) =
+                drain_streamed_results(&wd.finished_results, &mut report);
             let timeout_ms = (budget_secs as f64) * 1000.0;
             if in_collection {
                 report.collection_errors.push(format!(
@@ -2909,18 +2923,102 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
 
     let Some(payload) = payload_opt else {
         let code = status.code().unwrap_or(1);
-        report.crashed = 1;
+        let wd = watchdog_state.lock().unwrap_or_else(|e| e.into_inner());
+        let (total_exec_ms, mut executed_files) =
+            drain_streamed_results(&wd.finished_results, &mut report);
+        let cli_errs = extract_cli_error_lines(&captured_stdout, &captured_stderr);
+        if let Some(nid) = wd.current_nodeid.clone() {
+            if let Some(file) = nid.split("::").next()
+                && !file.is_empty()
+                && file != "<unknown>"
+            {
+                executed_files.insert(file.replace('\\', "/"));
+            }
+            let detail = if cli_errs.is_empty() {
+                format!(
+                    "test `{nid}` crashed (native pytest exited unexpectedly with status {status})"
+                )
+            } else {
+                format!(
+                    "test `{nid}` crashed (native pytest exited unexpectedly with status {status}):\n{}",
+                    cli_errs.join("\n")
+                )
+            };
+            report.crashed += 1;
+            report.results.push(TestRecord {
+                nodeid: nid.clone(),
+                outcome: TestOutcome::Crashed,
+                setup_ms: 0.0,
+                call_ms: 0.0,
+                teardown_ms: 0.0,
+                total_ms: 0.0,
+                worker_id: "pytest".to_owned(),
+                lane: ResourceLane::Hermetic,
+                fast_path: false,
+                attempts: 1,
+                longrepr: Some(detail),
+            });
+            progress.on_worker_result(TestOutcome::Crashed, &nid, 0.0, false);
+            if cfg.ndjson && streamed_ndjson.load(Ordering::Acquire) {
+                emit_stream(&StreamEvent::TestFinished {
+                    nodeid: nid,
+                    outcome: TestOutcome::Crashed,
+                    duration_ms: 0.0,
+                    worker_id: "pytest".to_owned(),
+                    fast_path: false,
+                });
+            }
+        } else {
+            report.crashed += 1;
+            let mut errs = cli_errs;
+            if errs.is_empty() {
+                errs.push(format!(
+                    "native pytest exited unexpectedly with status {status}"
+                ));
+            }
+            report.collection_errors = errs;
+            if !streamed_progress.load(Ordering::Acquire) {
+                progress.on_collection_error();
+            }
+        }
+        report.total_collected = wd.collected_count.max(report.results.len());
+        report.tests_selected = report.total_collected;
+        report.full_pytest_tests = report.results.len();
         report.verdict = ExecVerdict::Failed;
         report.exit_code = if code == 0 { 1 } else { code };
-        let mut errs = extract_cli_error_lines(&captured_stdout, &captured_stderr);
-        if errs.is_empty() {
-            errs.push(format!(
-                "native pytest exited unexpectedly with status {status}"
-            ));
-        }
-        report.collection_errors = errs;
-        if !streamed_progress.load(Ordering::Acquire) {
-            progress.on_collection_error();
+        let files_scheduled = wd.collected_files.max(executed_files.len());
+        let units_run = usize::from(files_scheduled > 0 || !report.results.is_empty());
+        report.worker_stats = vec![WorkerStats {
+            worker_id: "pytest".to_owned(),
+            lane: ResourceLane::Hermetic.as_str().to_owned(),
+            boot_ms: 0.0,
+            collect_ms: 0.0,
+            db_setup_ms: 0.0,
+            db_template_hits: 0,
+            exec_ms: total_exec_ms,
+            wall_active_ms: wall_ms as f64,
+            tests_run: report.results.len(),
+            fast_path_tests: 0,
+            units_run,
+            restarts: 0,
+        }];
+        report.schedule_diagnostics = Some(ScheduleDiagnostics {
+            worker_budget: resource_budget.selected_workers,
+            auto_recommended_workers: cfg.workers.is_none().then_some(1),
+            files_scheduled,
+            scheduled_units: units_run,
+            ..Default::default()
+        });
+        drop(wd);
+        if !cfg.collect_only {
+            let mut lf_store =
+                LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+            lf_store.update_from_results_and_collection_errors(
+                &report.results,
+                &report.collection_errors,
+                true,
+            );
+            lf_store.save(&layout.last_failed_path);
         }
         progress.on_unit_finished();
         progress.finish();

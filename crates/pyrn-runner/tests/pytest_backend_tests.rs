@@ -1432,3 +1432,110 @@ async fn native_pytest_sanitizes_explicit_override_ini_addopts_with_cov() {
     .unwrap();
     assert_eq!(pass_code, 0);
 }
+
+#[tokio::test]
+async fn native_pytest_recovers_streamed_results_and_lf_on_mid_run_crash() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("test_crash.py"),
+        r#"import os
+
+def test_a_fails():
+    if os.environ.get("FIX_FAILURES") == "1":
+        assert True
+        return
+    assert False, "earlier failure"
+
+def test_b_crashes():
+    if os.environ.get("FIX_FAILURES") == "1":
+        assert True
+        return
+    os._exit(7)
+
+def test_c_unreached():
+    assert True
+"#,
+    )
+    .unwrap();
+
+    // Even with `test_timeout_secs == 0`, `--json`/non-TTY runs still stream live events so
+    // an abrupt mid-run `os._exit(7)` recovers prior completed tests and the active crashed node.
+    let mut cfg = base_run_config(&repo, &cache, &python);
+    cfg.test_timeout_secs = 0;
+
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.backend, BackendMode::Pytest);
+    assert_eq!(out.report.verdict, ExecVerdict::Failed, "{:?}", out.report);
+    assert_eq!(out.report.exit_code, 7, "{:?}", out.report);
+    assert_eq!(out.report.failed, 1, "{:?}", out.report);
+    assert_eq!(out.report.crashed, 1, "{:?}", out.report);
+    assert_eq!(out.report.total_collected, 3, "{:?}", out.report);
+    let pairs: Vec<(&str, TestOutcome)> = out
+        .report
+        .results
+        .iter()
+        .map(|r| (r.nodeid.as_str(), r.outcome))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("test_crash.py::test_a_fails", TestOutcome::Failed),
+            ("test_crash.py::test_b_crashes", TestOutcome::Crashed),
+        ],
+        "{:?}",
+        out.report.results
+    );
+    assert!(
+        out.report.results[0]
+            .longrepr
+            .as_deref()
+            .is_some_and(|s| s.contains("earlier failure")),
+        "{:?}",
+        out.report.results[0]
+    );
+    assert!(
+        out.report.results[1]
+            .longrepr
+            .as_deref()
+            .is_some_and(|s| s.contains("crashed")),
+        "{:?}",
+        out.report.results[1]
+    );
+
+    // Subsequent `--lf --lfnf=none` must select BOTH the earlier failure and the crashed test,
+    // without selecting `test_c_unreached`.
+    let mut lf_cfg = base_run_config(&repo, &cache, &python);
+    lf_cfg.last_failed = true;
+    lf_cfg.last_failed_no_failures = LastFailedNoFailures::None;
+    lf_cfg
+        .env_overrides
+        .insert("FIX_FAILURES".to_owned(), "1".to_owned());
+    let lf_out = execute_unified_run(&UnifiedRunOptions {
+        run: lf_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(lf_out.report.exit_code, 0, "{:?}", lf_out.report);
+    assert_eq!(
+        lf_out.report.collected_nodeids,
+        vec![
+            "test_crash.py::test_a_fails",
+            "test_crash.py::test_b_crashes",
+        ]
+    );
+}
