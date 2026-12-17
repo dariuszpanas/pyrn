@@ -1194,6 +1194,39 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
     let report_dir = invocation_dir
         .as_ref()
         .map_or_else(|| project_root.clone(), |dir| project_root.join(dir));
+    // Capture explicit CLI coverage/JUnit intent before `apply_configured_reports` merges
+    // `pytest.ini` / `PYTEST_ADDOPTS` defaults so passthrough runs reject explicit incompatible
+    // CLI flags without breaking repos whose `addopts` configure `--cov` or `--junitxml`.
+    let explicit_cli_junit = args.junitxml.is_some()
+        || args
+            .extra_pytest_args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| {
+                matches!(a.as_str(), "--junitxml" | "--junit-xml")
+                    || a.starts_with("--junitxml=")
+                    || a.starts_with("--junit-xml=")
+            });
+    let explicit_cli_cov = !args.no_cov
+        && (args.cov_sysmon
+            || args.cov_branch
+            || args.cov_append
+            || args.cov_out.is_some()
+            || !args.cov.is_empty()
+            || !args.cov_source.is_empty()
+            || !args.cov_include.is_empty()
+            || !args.cov_omit.is_empty()
+            || args.cov_config.is_some()
+            || !args.cov_report.is_empty()
+            || args.cov_fail_under.is_some()
+            || args
+                .extra_pytest_args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    a != "--cov-reset"
+                        && (a == "--cov" || a.starts_with("--cov=") || a.starts_with("--cov-"))
+                }));
     report_options::apply_configured_reports(
         &mut args,
         &project_root,
@@ -1219,14 +1252,29 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
                 "pytest --markers / --fixtures requires native pytest. Use --backend=auto or --backend=pytest"
             );
         }
-        if args.json || args.ndjson || args.json_out.is_some() {
+        if args.json
+            || args.ndjson
+            || args.json_out.is_some()
+            || args.receipt_out.is_some()
+            || args.metrics_kv
+        {
             if wants_debug {
                 bail!(
-                    "interactive debugging (--pdb / --trace) requires a foreground terminal and cannot be combined with JSON/NDJSON output"
+                    "interactive debugging (--pdb / --trace) requires a foreground terminal and cannot be combined with structured JSON/NDJSON/receipt/metrics output"
                 );
             }
             bail!(
-                "pytest --markers / --fixtures produces text. Remove JSON output options to list markers or fixtures"
+                "pytest --markers / --fixtures produces text. Remove structured JSON/NDJSON/receipt/metrics output options to list markers or fixtures"
+            );
+        }
+        if explicit_cli_cov {
+            bail!(
+                "interactive debugging or pytest inspection flags cannot be combined with explicit coverage options"
+            );
+        }
+        if !wants_debug && explicit_cli_junit {
+            bail!(
+                "pytest --markers / --fixtures lists metadata without running tests and cannot be combined with --junitxml"
             );
         }
         if args.daemon
@@ -1281,6 +1329,50 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             passthrough_args.push("-x".to_owned());
         } else if let Some(maxfail) = args.maxfail.filter(|&n| n > 0) {
             passthrough_args.push(format!("--maxfail={maxfail}"));
+        }
+        if wants_debug {
+            if args.last_failed {
+                passthrough_args.push("--lf".to_owned());
+                passthrough_args.push(match args.lfnf {
+                    LfnfArg::All => "--lfnf=all".to_owned(),
+                    LfnfArg::None => "--lfnf=none".to_owned(),
+                });
+            }
+            if args.failed_first {
+                passthrough_args.push("--ff".to_owned());
+            }
+            if let Some(junit_path) = args.junitxml
+                && !args
+                    .extra_pytest_args
+                    .iter()
+                    .take_while(|a| a.as_str() != "--")
+                    .any(|a| {
+                        matches!(a.as_str(), "--junitxml" | "--junit-xml")
+                            || a.starts_with("--junitxml=")
+                            || a.starts_with("--junit-xml=")
+                    })
+            {
+                let dest = if junit_path.is_absolute() {
+                    junit_path
+                } else {
+                    report_dir.join(junit_path)
+                };
+                passthrough_args.push(format!("--junitxml={}", dest.display()));
+                if args.junit_suite_name != "pyrn"
+                    && !args
+                        .override_ini
+                        .iter()
+                        .any(|p| p.trim_start().starts_with("junit_suite_name="))
+                {
+                    passthrough_args.extend([
+                        "-o".to_owned(),
+                        format!("junit_suite_name={}", args.junit_suite_name),
+                    ]);
+                }
+            }
+            if let Some(durations) = args.durations {
+                passthrough_args.push(format!("--durations={durations}"));
+            }
         }
         if args.collect_only {
             passthrough_args.push("--collect-only".to_owned());

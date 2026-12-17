@@ -272,6 +272,61 @@ fn cli_interactive_and_inspection_flags_preserve_pytest_parity() {
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
     }
+
+    // 7. Interactive `--pdb` forwards `--junitxml` (from CLI and `addopts`) and `--lf`,
+    // while explicitly rejecting incompatible CLI flags (`--receipt-out`, `--metrics-kv`, `--cov`,
+    // and `--markers --junitxml`).
+    let cli_junit = repo.join("reports/pdb-junit.xml");
+    let junit_out = pyrn_cmd(&repo, &cache, &python)
+        .args([
+            "run",
+            "--pdb",
+            "--junitxml",
+            cli_junit.to_str().unwrap(),
+            "test_ok.py",
+        ])
+        .output()
+        .unwrap();
+    assert!(junit_out.status.success(), "{junit_out:?}");
+    let junit_xml = fs::read_to_string(&cli_junit).expect("pdb junit xml written");
+    assert!(junit_xml.contains("test_ok"), "{junit_xml}");
+
+    for bad_args in [
+        &["run", "--pdb", "--receipt-out", "r.json", "test_ok.py"][..],
+        &["run", "--pdb", "--metrics-kv", "test_ok.py"][..],
+        &["run", "--pdb", "--cov-sysmon", "test_ok.py"][..],
+        &["run", "--markers", "--junitxml", "m.xml"][..],
+    ] {
+        let out = pyrn_cmd(&repo, &cache, &python)
+            .args(bad_args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad_args:?}: {out:?}");
+    }
+
+    // Repos with `--cov` and `--junitxml` in `addopts` still run `--markers` smoothly and write
+    // the configured JUnit report on `--pdb`.
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\naddopts = --cov=app --junitxml=from-ini.xml\nmarkers =\n    custom_tag: custom test marker\n",
+    )
+    .unwrap();
+    let markers_with_ini = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--markers"])
+        .output()
+        .unwrap();
+    assert!(markers_with_ini.status.success(), "{markers_with_ini:?}");
+    assert!(
+        String::from_utf8_lossy(&markers_with_ini.stdout).contains("custom_tag"),
+        "{markers_with_ini:?}"
+    );
+    let pdb_with_ini = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--pdb", "test_ok.py"])
+        .output()
+        .unwrap();
+    assert!(pdb_with_ini.status.success(), "{pdb_with_ini:?}");
+    let ini_junit = fs::read_to_string(repo.join("from-ini.xml")).expect("addopts junit written");
+    assert!(ini_junit.contains("test_ok"), "{ini_junit}");
 }
 
 #[test]
