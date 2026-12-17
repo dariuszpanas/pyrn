@@ -488,23 +488,30 @@ def _extract_skip_reason(longrepr: Any) -> str:
         text = text[len("Skipped:") :].strip()
     return text or "skipped"
 
-def _flush_collection_skips(config: Any) -> None:
-    skips = _STATE.get("collection_skips")
-    if not skips:
+def _flush_worker_meta(config: Any) -> None:
+    skips = _STATE.get("collection_skips") or {}
+    deselected_ids = _STATE.get("deselected_nodeids") or set()
+    deselected_unnamed = int(_STATE.get("deselected_unnamed", 0) or 0)
+    if not skips and not deselected_ids and not deselected_unnamed:
         return
+    meta = {
+        "collection_skips": dict(skips),
+        "deselected_nodeids": sorted(deselected_ids),
+        "deselected_unnamed": deselected_unnamed,
+    }
     wo = getattr(config, "workeroutput", None)
     if isinstance(wo, dict):
-        wo["_pyrn_collection_skips"] = dict(skips)
-    skips_dir = _STATE.get("skips_dir")
-    if not skips_dir:
+        wo["_pyrn_worker_meta"] = meta
+    meta_dir = _STATE.get("meta_dir")
+    if not meta_dir:
         return
     wid = _STATE.get("workerid", "gw")
-    Path(skips_dir).mkdir(parents=True, exist_ok=True)
-    final_p = os.path.join(skips_dir, f"skips.{wid}.{os.getpid()}.json")
+    Path(meta_dir).mkdir(parents=True, exist_ok=True)
+    final_p = os.path.join(meta_dir, f"meta.{wid}.{os.getpid()}.json")
     tmp_p = f"{final_p}.tmp"
     with contextlib.suppress(OSError):
         with open(tmp_p, "w", encoding="utf-8") as fh:
-            json.dump(skips, fh)
+            json.dump(meta, fh)
         os.replace(tmp_p, final_p)
 def _discard_cov() -> None:
     cov = _STATE.pop("cov", None)
@@ -622,8 +629,10 @@ def pytest_configure(config: Any) -> None:
     _STATE["workerid"] = "".join(
         c if (c.isalnum() or c in "-_") else "_" for c in str(workerinput.get("workerid", "gw"))
     )
-    _STATE["skips_dir"] = str(cfg.get("skips_dir") or "")
+    _STATE["meta_dir"] = str(cfg.get("meta_dir") or "")
     _STATE["collection_skips"] = {}
+    _STATE["deselected_nodeids"] = set()
+    _STATE["deselected_unnamed"] = 0
     rp = getattr(config, "rootpath", None)
     if rp is not None:
         try:
@@ -695,6 +704,16 @@ def pytest_runtest_call(item: Any) -> Any:
     finally:
         cov.start()
 
+def pytest_deselected(items: list[Any]) -> None:
+    if "deselected_nodeids" not in _STATE:
+        return
+    for item in items or ():
+        nid = _norm_nodeid(str(getattr(item, "nodeid", "") or ""))
+        if nid:
+            _STATE["deselected_nodeids"].add(nid)
+        else:
+            _STATE["deselected_unnamed"] = int(_STATE.get("deselected_unnamed", 0) or 0) + 1
+
 def pytest_collectreport(report: Any) -> None:
     if not getattr(report, "skipped", False) or "collection_skips" not in _STATE:
         return
@@ -703,11 +722,11 @@ def pytest_collectreport(report: Any) -> None:
         _STATE["collection_skips"][nodeid] = _extract_skip_reason(getattr(report, "longrepr", None))
 
 def pytest_collection_finish(session: Any) -> None:
-    _flush_collection_skips(session.config)
+    _flush_worker_meta(session.config)
 
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: Any, exitstatus: Any) -> None:
-    _flush_collection_skips(session.config)
+    _flush_worker_meta(session.config)
     _save_cov()
 '''
 
@@ -738,7 +757,7 @@ class _PyrnNativePlugin:
         self.is_xdist_worker = False
         self.is_xdist_controller = False
         self.xdist_cov_active = False
-        self._xdist_skips_dir: str = ""
+        self._xdist_meta_dir: str = ""
         self._saved_env: dict[str, str | None] = {}
         self._patched_sys_paths: list[tuple[list[str], str]] = []
         self.collect_start = time.perf_counter()
@@ -746,6 +765,8 @@ class _PyrnNativePlugin:
         self.collection_finished = False
         self.collected_nodeids: list[str] = []
         self.deselected = 0
+        self._xdist_deselected_nodeids: set[str] = set()
+        self._xdist_deselected_unnamed = 0
         self.collection_errors: list[str] = []
         self._seen_collection_errors: set[str] = set()
         self.collection_skips: dict[str, str] = {}
@@ -771,11 +792,11 @@ class _PyrnNativePlugin:
         use_cov = bool(self.cov is not None and self.cov_cfg and self.cov_cfg.get("cov_shard_dir"))
         if use_cov:
             Path(str(self.cov_cfg["cov_shard_dir"])).mkdir(parents=True, exist_ok=True)
-        self._xdist_skips_dir = os.path.join(base_dir, "xdist-skips")
+        self._xdist_meta_dir = os.path.join(base_dir, "xdist-meta")
         worker_cfg: dict[str, Any] = {
             "root_str": self.root_str,
             "root_lower": self.root_lower,
-            "skips_dir": self._xdist_skips_dir,
+            "meta_dir": self._xdist_meta_dir,
             "lf": self.lf_cfg,
             "cov": self.cov_cfg if use_cov else None,
         }
@@ -988,30 +1009,45 @@ class _PyrnNativePlugin:
         if self.live_stream is not None:
             self.live_stream.send({"type": "test_started", "nodeid": norm_nid})
 
-    def _merge_collection_skips(self, skips: Any) -> None:
-        if not isinstance(skips, dict):
-            return
-        for raw_nid, reason in skips.items():
-            nid = self._norm_nodeid(str(raw_nid or ""))
-            if nid:
-                self.collection_skips.setdefault(nid, str(reason or "skipped"))
+    def effective_deselected(self) -> int:
+        xdist_deselected = len(self._xdist_deselected_nodeids) + self._xdist_deselected_unnamed
+        return max(self.deselected, xdist_deselected)
 
-    def _load_xdist_collection_skips(self) -> None:
-        if not self._xdist_skips_dir or not os.path.isdir(self._xdist_skips_dir):
+    def _merge_worker_meta(self, meta: Any) -> None:
+        if not isinstance(meta, dict):
             return
-        for name in sorted(os.listdir(self._xdist_skips_dir)):
-            if not (name.startswith("skips.") and name.endswith(".json")):
+        skips = meta.get("collection_skips")
+        if isinstance(skips, dict):
+            for raw_nid, reason in skips.items():
+                nid = self._norm_nodeid(str(raw_nid or ""))
+                if nid:
+                    self.collection_skips.setdefault(nid, str(reason or "skipped"))
+        deselected_ids = meta.get("deselected_nodeids")
+        if isinstance(deselected_ids, list):
+            for raw_nid in deselected_ids:
+                nid = self._norm_nodeid(str(raw_nid or ""))
+                if nid:
+                    self._xdist_deselected_nodeids.add(nid)
+        unnamed = meta.get("deselected_unnamed")
+        if isinstance(unnamed, int) and unnamed > self._xdist_deselected_unnamed:
+            self._xdist_deselected_unnamed = unnamed
+
+    def _load_xdist_worker_meta(self) -> None:
+        if not self._xdist_meta_dir or not os.path.isdir(self._xdist_meta_dir):
+            return
+        for name in sorted(os.listdir(self._xdist_meta_dir)):
+            if not (name.startswith("meta.") and name.endswith(".json")):
                 continue
             with contextlib.suppress(Exception):
-                with open(os.path.join(self._xdist_skips_dir, name), encoding="utf-8") as fh:
-                    self._merge_collection_skips(json.load(fh))
+                with open(os.path.join(self._xdist_meta_dir, name), encoding="utf-8") as fh:
+                    self._merge_worker_meta(json.load(fh))
 
     def _on_xdist_node_down(self, node: Any, error: Any) -> None:
         if self.is_xdist_worker:
             return
         wo = getattr(node, "workeroutput", None)
         if isinstance(wo, dict):
-            self._merge_collection_skips(wo.get("_pyrn_collection_skips"))
+            self._merge_worker_meta(wo.get("_pyrn_worker_meta"))
         if not error:
             return
         wid = str(getattr(getattr(node, "gateway", None), "id", "") or "")
@@ -1049,9 +1085,18 @@ class _PyrnNativePlugin:
         node = getattr(report, "node", None)
         worker_id = str(getattr(getattr(node, "gateway", None), "id", "") or "")
         nodeid = self._norm_nodeid(report.nodeid)
-        if not worker_id and getattr(report, "when", None) == "???":
+        is_crash = getattr(report, "when", None) == "???"
+        if not worker_id and is_crash:
             worker_id = self._resolve_crash_worker_id(nodeid, report)
-        self.active_reports.setdefault((worker_id, nodeid), []).append(report)
+        key = (worker_id, nodeid)
+        self.active_reports.setdefault(key, []).append(report)
+        if is_crash:
+            # xdist's handle_crashitem emits a synthetic `when="???"` report without a
+            # subsequent teardown or `pytest_runtest_logfinish`; finalize it immediately so
+            # the live stream (and Rust watchdog) clear this test right away.
+            reports = self.active_reports.pop(key, None)
+            if reports:
+                self._finalize_reports(nodeid, reports)
 
     def pytest_runtest_logfinish(self, nodeid: str, location: Any) -> None:
         if self.is_xdist_worker:
@@ -1080,7 +1125,7 @@ class _PyrnNativePlugin:
     def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
         if self.is_xdist_worker:
             return
-        self._load_xdist_collection_skips()
+        self._load_xdist_worker_meta()
         for key in list(self.active_reports):
             reports = self.active_reports.pop(key, None)
             if reports:
@@ -1511,6 +1556,7 @@ def _main() -> int:
         if live_stream is not None:
             live_stream.close()
 
+    plugin._load_xdist_worker_meta()
     results: list[dict[str, Any]] = list(plugin.completed_records)
     for (_wid, norm_nid), reports in plugin.active_reports.items():
         rec = _aggregate_item_reports(norm_nid, reports)
@@ -1535,7 +1581,7 @@ def _main() -> int:
         "collection_finished": plugin.collection_finished,
         "collect_ms": plugin.collect_ms,
         "collected_nodeids": plugin.collected_nodeids,
-        "deselected": plugin.deselected,
+        "deselected": plugin.effective_deselected(),
         "collection_errors": plugin.collection_errors,
         "collection_skips": plugin.collection_skips,
         "warnings": warnings_out,
@@ -3209,11 +3255,49 @@ pub async fn execute_native_pytest_run(
 
 struct NativeWatchdogState {
     in_collection: bool,
-    current_nodeid: Option<String>,
+    active_tests: Vec<(String, Instant)>,
     last_activity: Instant,
     collected_count: usize,
     collected_files: usize,
     finished_results: Vec<TestRecord>,
+}
+
+impl NativeWatchdogState {
+    fn on_test_started(&mut self, nodeid: String, now: Instant) {
+        self.in_collection = false;
+        self.active_tests.push((nodeid, now));
+        self.last_activity = now;
+    }
+
+    fn on_test_finished(&mut self, nodeid: &str, now: Instant) {
+        self.in_collection = false;
+        if let Some(pos) = self.active_tests.iter().position(|(n, _)| n == nodeid) {
+            self.active_tests.remove(pos);
+        }
+        self.last_activity = now;
+    }
+
+    /// Compute the next watchdog deadline, the test nodeid that will expire at that deadline
+    /// (if any), and whether the timeout applies to collection.
+    ///
+    /// While in collection, the budget is `2 * timeout_secs` (minimum 2s) from `last_activity`.
+    /// Once tests are executing, each active test tracks its own start time so sibling worker
+    /// completions in `pytest-xdist` runs cannot reset the deadline of a hung test on another
+    /// worker. When no tests are currently active, fall back to `last_activity + timeout_secs`.
+    fn next_deadline(&self, timeout_secs: u64) -> (Instant, Option<String>, bool) {
+        if self.in_collection {
+            let budget = std::time::Duration::from_secs(timeout_secs.saturating_mul(2).max(2));
+            return (self.last_activity + budget, None, true);
+        }
+        let budget = std::time::Duration::from_secs(timeout_secs);
+        if let Some((nodeid, started_at)) =
+            self.active_tests.iter().min_by_key(|(_, started)| *started)
+        {
+            (*started_at + budget, Some(nodeid.clone()), false)
+        } else {
+            (self.last_activity + budget, None, false)
+        }
+    }
 }
 
 enum NativeChildWaitOutcome {
@@ -3444,7 +3528,7 @@ async fn execute_native_pytest_run_inner(
     let (child_exited_tx, child_exited_rx) = tokio::sync::watch::channel(false);
     let watchdog_state = Arc::new(Mutex::new(NativeWatchdogState {
         in_collection: true,
-        current_nodeid: None,
+        active_tests: Vec::new(),
         last_activity: Instant::now(),
         collected_count: 0,
         collected_files: 0,
@@ -3581,9 +3665,7 @@ async fn execute_native_pytest_run_inner(
                                     let mut wd = watchdog_state_clone
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    wd.in_collection = false;
-                                    wd.current_nodeid = Some(nodeid.clone());
-                                    wd.last_activity = Instant::now();
+                                    wd.on_test_started(nodeid.clone(), Instant::now());
                                 }
                                 watchdog_notify_clone.notify_one();
                                 progress_clone.on_test_started(&nodeid);
@@ -3599,9 +3681,7 @@ async fn execute_native_pytest_run_inner(
                                     let mut wd = watchdog_state_clone
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    wd.in_collection = false;
-                                    wd.current_nodeid = None;
-                                    wd.last_activity = Instant::now();
+                                    wd.on_test_finished(&nodeid, Instant::now());
                                     wd.finished_results.push(TestRecord {
                                         nodeid: nodeid.clone(),
                                         outcome: parsed,
@@ -3799,25 +3879,20 @@ async fn execute_native_pytest_run_inner(
             unreachable!()
         };
         loop {
-            let deadline = {
+            let (deadline, nodeid, in_collection) = {
                 let state = wd_state_for_wait.lock().unwrap_or_else(|e| e.into_inner());
-                let budget = if state.in_collection {
-                    std::time::Duration::from_secs(timeout_secs.saturating_mul(2).max(2))
-                } else {
-                    std::time::Duration::from_secs(timeout_secs)
-                };
-                state.last_activity + budget
+                state.next_deadline(timeout_secs)
             };
+            if deadline <= Instant::now() {
+                return (nodeid, in_collection);
+            }
             tokio::select! {
                 () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                     let state = wd_state_for_wait.lock().unwrap_or_else(|e| e.into_inner());
-                    let budget = if state.in_collection {
-                        std::time::Duration::from_secs(timeout_secs.saturating_mul(2).max(2))
-                    } else {
-                        std::time::Duration::from_secs(timeout_secs)
-                    };
-                    if state.last_activity + budget <= Instant::now() {
-                        return (state.current_nodeid.clone(), state.in_collection);
+                    let (rechecked_deadline, rechecked_nodeid, rechecked_in_collection) =
+                        state.next_deadline(timeout_secs);
+                    if rechecked_deadline <= Instant::now() {
+                        return (rechecked_nodeid, rechecked_in_collection);
                     }
                 }
                 () = wd_notify_for_wait.notified() => {}
@@ -4044,46 +4119,50 @@ async fn execute_native_pytest_run_inner(
         let (total_exec_ms, mut executed_files) =
             drain_streamed_results(&wd.finished_results, &mut report);
         let cli_errs = extract_cli_error_lines(&captured_stdout, &captured_stderr);
-        if let Some(nid) = wd.current_nodeid.clone() {
-            if let Some(file) = nid.split("::").next()
-                && !file.is_empty()
-                && file != "<unknown>"
-            {
-                executed_files.insert(file.replace('\\', "/"));
-            }
-            let detail = if cli_errs.is_empty() {
-                format!(
-                    "test `{nid}` crashed (native pytest exited unexpectedly with status {status})"
-                )
-            } else {
-                format!(
-                    "test `{nid}` crashed (native pytest exited unexpectedly with status {status}):\n{}",
-                    cli_errs.join("\n")
-                )
-            };
-            report.crashed += 1;
-            report.results.push(TestRecord {
-                nodeid: nid.clone(),
-                outcome: TestOutcome::Crashed,
-                setup_ms: 0.0,
-                call_ms: 0.0,
-                teardown_ms: 0.0,
-                total_ms: 0.0,
-                worker_id: "pytest".to_owned(),
-                lane: ResourceLane::Hermetic,
-                fast_path: false,
-                attempts: 1,
-                longrepr: Some(detail),
-            });
-            progress.on_worker_result(TestOutcome::Crashed, &nid, 0.0, false);
-            if cfg.ndjson && streamed_ndjson.load(Ordering::Acquire) {
-                emit_stream(&StreamEvent::TestFinished {
-                    nodeid: nid,
+        let remaining_active: Vec<String> =
+            wd.active_tests.iter().map(|(nid, _)| nid.clone()).collect();
+        if !remaining_active.is_empty() {
+            for nid in remaining_active {
+                if let Some(file) = nid.split("::").next()
+                    && !file.is_empty()
+                    && file != "<unknown>"
+                {
+                    executed_files.insert(file.replace('\\', "/"));
+                }
+                let detail = if cli_errs.is_empty() {
+                    format!(
+                        "test `{nid}` crashed (native pytest exited unexpectedly with status {status})"
+                    )
+                } else {
+                    format!(
+                        "test `{nid}` crashed (native pytest exited unexpectedly with status {status}):\n{}",
+                        cli_errs.join("\n")
+                    )
+                };
+                report.crashed += 1;
+                report.results.push(TestRecord {
+                    nodeid: nid.clone(),
                     outcome: TestOutcome::Crashed,
-                    duration_ms: 0.0,
+                    setup_ms: 0.0,
+                    call_ms: 0.0,
+                    teardown_ms: 0.0,
+                    total_ms: 0.0,
                     worker_id: "pytest".to_owned(),
+                    lane: ResourceLane::Hermetic,
                     fast_path: false,
+                    attempts: 1,
+                    longrepr: Some(detail),
                 });
+                progress.on_worker_result(TestOutcome::Crashed, &nid, 0.0, false);
+                if cfg.ndjson && streamed_ndjson.load(Ordering::Acquire) {
+                    emit_stream(&StreamEvent::TestFinished {
+                        nodeid: nid,
+                        outcome: TestOutcome::Crashed,
+                        duration_ms: 0.0,
+                        worker_id: "pytest".to_owned(),
+                        fast_path: false,
+                    });
+                }
             }
         } else {
             report.crashed += 1;
@@ -4820,5 +4899,117 @@ mod tests {
         let mut with_pdb = default_inputs(BackendMode::Auto);
         with_pdb.extra_pytest_args = &pdb;
         assert!(!with_pdb.can_defer_auto_runtime_check(false));
+    }
+
+    #[test]
+    fn native_watchdog_tracks_concurrent_active_tests_independently() {
+        let t0 = Instant::now();
+        let mut wd = NativeWatchdogState {
+            in_collection: true,
+            active_tests: Vec::new(),
+            last_activity: t0,
+            collected_count: 0,
+            collected_files: 0,
+            finished_results: Vec::new(),
+        };
+
+        // Collection uses 2x timeout budget from last_activity.
+        assert_eq!(
+            wd.next_deadline(5),
+            (t0 + std::time::Duration::from_secs(10), None, true)
+        );
+
+        // Post-collection idle falls back to 1x timeout from last_activity.
+        wd.in_collection = false;
+        wd.last_activity = t0 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            wd.next_deadline(5),
+            (t0 + std::time::Duration::from_secs(6), None, false)
+        );
+
+        // Worker 0 starts a hanging test at t0 + 2s.
+        let hang = "tests/test_hang.py::test_hang".to_owned();
+        wd.on_test_started(hang.clone(), t0 + std::time::Duration::from_secs(2));
+        assert_eq!(
+            wd.next_deadline(5),
+            (
+                t0 + std::time::Duration::from_secs(7),
+                Some(hang.clone()),
+                false
+            )
+        );
+
+        // Worker 1 starts and finishes multiple fast tests; neither event may reset or clear
+        // the deadline or nodeid of Worker 0's hung test.
+        wd.on_test_started(
+            "tests/test_fast.py::test_1".to_owned(),
+            t0 + std::time::Duration::from_secs(3),
+        );
+        wd.on_test_finished(
+            "tests/test_fast.py::test_1",
+            t0 + std::time::Duration::from_secs(4),
+        );
+        assert_eq!(
+            wd.next_deadline(5),
+            (
+                t0 + std::time::Duration::from_secs(7),
+                Some(hang.clone()),
+                false
+            )
+        );
+
+        wd.on_test_started(
+            "tests/test_fast.py::test_2".to_owned(),
+            t0 + std::time::Duration::from_secs(5),
+        );
+        wd.on_test_finished(
+            "tests/test_fast.py::test_2",
+            t0 + std::time::Duration::from_secs(6),
+        );
+        assert_eq!(
+            wd.next_deadline(5),
+            (
+                t0 + std::time::Duration::from_secs(7),
+                Some(hang.clone()),
+                false
+            )
+        );
+
+        // Once the earliest test finishes, deadline advances to the next oldest active test.
+        let slow = "tests/test_slow.py::test_slow".to_owned();
+        wd.on_test_started(slow.clone(), t0 + std::time::Duration::from_secs(4));
+        wd.on_test_finished(&hang, t0 + std::time::Duration::from_secs(6));
+        assert_eq!(
+            wd.next_deadline(5),
+            (
+                t0 + std::time::Duration::from_secs(9),
+                Some(slow.clone()),
+                false
+            )
+        );
+        wd.on_test_finished(&slow, t0 + std::time::Duration::from_secs(7));
+        assert_eq!(
+            wd.next_deadline(5),
+            (t0 + std::time::Duration::from_secs(12), None, false)
+        );
+
+        // Duplicate concurrent nodeids (`--dist=each`) remove only one entry on completion.
+        let each = "tests/test_each.py::test_each".to_owned();
+        wd.on_test_started(each.clone(), t0 + std::time::Duration::from_secs(8));
+        wd.on_test_started(each.clone(), t0 + std::time::Duration::from_secs(9));
+        wd.on_test_finished(&each, t0 + std::time::Duration::from_secs(10));
+        assert_eq!(
+            wd.next_deadline(5),
+            (
+                t0 + std::time::Duration::from_secs(14),
+                Some(each.clone()),
+                false
+            )
+        );
+        wd.on_test_finished(&each, t0 + std::time::Duration::from_secs(11));
+        assert_eq!(
+            wd.next_deadline(5),
+            (t0 + std::time::Duration::from_secs(16), None, false)
+        );
     }
 }

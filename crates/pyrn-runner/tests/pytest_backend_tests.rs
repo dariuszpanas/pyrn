@@ -2886,7 +2886,180 @@ def test_pass_then_teardown_crash(crash_in_teardown):
         skip_out.report
     );
 
-    // 8. `--backend=auto` tiny suite strips `-n 2` and runs serially without PYTEST_XDIST_WORKER.
+    // 8. Worker-side `pytest_deselected` counts under `-n 2` (including custom `conftest.py`
+    //    deselection without CLI `-k`/`-m` flags) are forwarded, deduplicated across workers,
+    //    and mark the run partial so `LastFailedStore` preserves deselected failures.
+    let deselect_repo = tmp.path().join("deselect_xdist_repo");
+    let deselect_cache = tmp.path().join("deselect_xdist_cache");
+    fs::create_dir_all(deselect_repo.join("tests")).unwrap();
+    fs::write(
+        deselect_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = -n 2\n",
+    )
+    .unwrap();
+    fs::write(
+        deselect_repo.join("tests/conftest.py"),
+        r#"import os
+
+def pytest_collection_modifyitems(config, items):
+    if os.environ.get("DESELECT_BROKEN") != "1":
+        return
+    kept = []
+    deselected = []
+    for item in items:
+        if item.name == "test_broken":
+            deselected.append(item)
+        else:
+            kept.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = kept
+"#,
+    )
+    .unwrap();
+    fs::write(
+        deselect_repo.join("tests/test_deselect_xdist.py"),
+        r#"import os
+
+def test_ok():
+    assert os.environ.get("PYTEST_XDIST_WORKER", "").startswith("gw")
+
+def test_broken():
+    assert os.environ.get("PYTEST_XDIST_WORKER", "").startswith("gw")
+    assert os.environ.get("FIX_BROKEN") == "1"
+"#,
+    )
+    .unwrap();
+
+    let mut ds_seed_cfg = base_run_config(&deselect_repo, &deselect_cache, &python);
+    ds_seed_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    let ds_seed = execute_unified_run(&UnifiedRunOptions {
+        run: ds_seed_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(ds_seed.report.exit_code, 1, "{:?}", ds_seed.report);
+    assert_eq!(
+        (
+            ds_seed.report.passed,
+            ds_seed.report.failed,
+            ds_seed.report.deselected
+        ),
+        (1, 1, 0),
+        "{:?}",
+        ds_seed.report
+    );
+
+    // Conftest deselects `test_broken` dynamically on both workers with no CLI selection flags.
+    let mut ds_partial_cfg = base_run_config(&deselect_repo, &deselect_cache, &python);
+    ds_partial_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    ds_partial_cfg
+        .env_overrides
+        .insert("DESELECT_BROKEN".to_owned(), "1".to_owned());
+    let ds_partial = execute_unified_run(&UnifiedRunOptions {
+        run: ds_partial_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(ds_partial.report.exit_code, 0, "{:?}", ds_partial.report);
+    assert_eq!(
+        (
+            ds_partial.report.passed,
+            ds_partial.report.failed,
+            ds_partial.report.deselected
+        ),
+        (1, 0, 1),
+        "worker deselection must be forwarded and deduplicated across 2 workers: {:?}",
+        ds_partial.report
+    );
+
+    // Subsequent `--lf --lfnf=none` must still remember `test_broken` because `deselected > 0`
+    // kept the prior run partial in `LastFailedStore`.
+    let mut ds_lf_cfg = base_run_config(&deselect_repo, &deselect_cache, &python);
+    ds_lf_cfg.last_failed = true;
+    ds_lf_cfg.last_failed_no_failures = LastFailedNoFailures::None;
+    ds_lf_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    ds_lf_cfg
+        .env_overrides
+        .insert("FIX_BROKEN".to_owned(), "1".to_owned());
+    let ds_lf = execute_unified_run(&UnifiedRunOptions {
+        run: ds_lf_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(ds_lf.report.exit_code, 0, "{:?}", ds_lf.report);
+    assert_eq!(
+        ds_lf.report.collected_nodeids,
+        vec!["tests/test_deselect_xdist.py::test_broken"]
+    );
+    assert_eq!(
+        (ds_lf.report.passed, ds_lf.report.deselected),
+        (1, 1),
+        "{:?}",
+        ds_lf.report
+    );
+
+    // 9. Native timeout watchdog under `-n 2` enforces per-test deadlines across concurrent
+    //    workers: sibling fast completions must not reset a hung test's deadline or erase its
+    //    nodeid.
+    let wd_repo = tmp.path().join("watchdog_xdist_repo");
+    let wd_cache = tmp.path().join("watchdog_xdist_cache");
+    fs::create_dir_all(wd_repo.join("tests")).unwrap();
+    fs::write(
+        wd_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = -n 2 --dist=loadfile\n",
+    )
+    .unwrap();
+    fs::write(
+        wd_repo.join("tests/test_hang.py"),
+        "import time\n\ndef test_hang():\n    time.sleep(20)\n",
+    )
+    .unwrap();
+    fs::write(
+        wd_repo.join("tests/test_fast.py"),
+        "import time\nimport pytest\n\n@pytest.mark.parametrize('i', range(30))\ndef test_fast(i):\n    time.sleep(0.3)\n",
+    )
+    .unwrap();
+    let mut wd_cfg = base_run_config(&wd_repo, &wd_cache, &python);
+    wd_cfg.test_timeout_secs = 2;
+    wd_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    let wd_out = execute_unified_run(&UnifiedRunOptions {
+        run: wd_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        wd_out.report.verdict,
+        ExecVerdict::Failed,
+        "{:?}",
+        wd_out.report
+    );
+    assert_eq!(wd_out.report.timed_out, 1, "{:?}", wd_out.report);
+    assert!(
+        wd_out
+            .report
+            .results
+            .iter()
+            .any(|r| r.outcome == TestOutcome::TimedOut
+                && r.nodeid == "tests/test_hang.py::test_hang"),
+        "expected timed out record attributed to tests/test_hang.py::test_hang, got: {:?}",
+        wd_out.report.results
+    );
+    assert!(
+        wd_out.report.passed >= 1 && wd_out.report.passed < 30,
+        "expected sibling worker to complete fast tests concurrently while test_hang timed out before draining all 30: {:?}",
+        wd_out.report
+    );
+
+    // 10. `--backend=auto` tiny suite strips `-n 2` and runs serially without PYTEST_XDIST_WORKER.
     let tiny_repo = tmp.path().join("tiny_repo");
     fs::create_dir_all(tiny_repo.join("tests")).unwrap();
     fs::write(
