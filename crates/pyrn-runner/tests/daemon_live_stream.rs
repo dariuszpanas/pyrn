@@ -530,3 +530,138 @@ def test_crash_then_recover_stdout():
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn daemon_passthrough_streams_conftest_startup_stdout_on_worker_recycle() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        r#"import os
+import sys
+
+os.write(1, b"CONFTEST_MODULE_BOOT_STDOUT\n")
+
+def pytest_configure(config):
+    sys.__stdout__.write("CONFTEST_CONFIGURE_HOOK_STDOUT\n")
+    sys.__stdout__.flush()
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_startup_stdout.py"),
+        r#"def test_body_prints():
+    print("TEST_BODY_PASSTHROUGH_STDOUT", flush=True)
+    assert True
+"#,
+    )
+    .unwrap();
+
+    let layout = CacheLayout::prepare(Some(&cache), SlotRole::Agent, &root, &python, "").unwrap();
+    let mut daemon_handle = tokio::spawn(serve_daemon(DaemonServeConfig {
+        project_root: root.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        config_file: None,
+        markers: None,
+        extra_pytest_args: Vec::new(),
+        sqlite_template: false,
+    }));
+    wait_for_daemon_ready(
+        &root,
+        &python,
+        &cache,
+        &layout.daemon_state_path,
+        &mut daemon_handle,
+    )
+    .await;
+    let state: DaemonStateFile =
+        serde_json::from_str(&fs::read_to_string(&layout.daemon_state_path).unwrap()).unwrap();
+
+    // First `-s` request recycles workers (`passthrough_stdout` transitions false -> true);
+    // module-level and `pytest_configure` prints in `conftest.py` must stream to the client.
+    let mut sock = TcpStream::connect((state.host.as_str(), state.port))
+        .await
+        .unwrap();
+    let req = DaemonRequest::Run {
+        auth_token: state.auth_token.clone(),
+        paths: vec!["tests/test_startup_stdout.py".to_owned()],
+        markers: None,
+        keyword: None,
+        test_timeout_secs: 30,
+        reruns: 0,
+        fast_path: true,
+        shard_heavy: true,
+        trace: false,
+        trace_granularity: "file".to_owned(),
+        trace_symbols: true,
+        cov_sysmon: false,
+        cov_out: None,
+        cov_filters: Box::new(CoverageFilterOptions::default()),
+        explicit_nodeids_by_file: None,
+        exclude_nodeids_by_file: None,
+        maxfail: None,
+        last_failed: false,
+        last_failed_no_failures: LastFailedNoFailures::All,
+        failed_first: false,
+        ignore_filters: Box::new(IgnoreFilterOptions::default()),
+        collect_only: false,
+        run_overrides: Box::new(DaemonRunOverrides {
+            extra_pytest_args: vec!["-s".to_owned()],
+            passthrough_stdout: true,
+            stream_events: true,
+            ..DaemonRunOverrides::default()
+        }),
+    };
+    let mut wire = serde_json::to_string(&req).unwrap();
+    wire.push('\n');
+    sock.write_all(wire.as_bytes()).await.unwrap();
+    sock.flush().await.unwrap();
+
+    let mut reader = BufReader::new(sock);
+    let mut streamed_stdout = String::new();
+    let report = loop {
+        match read_next_response(&mut reader).await {
+            DaemonResponse::Event {
+                event:
+                    DaemonStreamEvent::OutputChunk {
+                        stream: DaemonOutputStream::Stdout,
+                        text,
+                    },
+            } => streamed_stdout.push_str(&text),
+            DaemonResponse::Event { .. } => {}
+            DaemonResponse::RunResult { report } => break *report,
+            other => panic!("unexpected daemon response: {other:?}"),
+        }
+    };
+    assert_eq!((report.exit_code, report.passed), (0, 1), "{report:?}");
+    assert!(
+        streamed_stdout.contains("CONFTEST_MODULE_BOOT_STDOUT"),
+        "missing conftest.py top-level startup print on worker recycle: {streamed_stdout:?}"
+    );
+    assert!(
+        streamed_stdout.contains("CONFTEST_CONFIGURE_HOOK_STDOUT"),
+        "missing pytest_configure hook startup print on worker recycle: {streamed_stdout:?}"
+    );
+    assert!(
+        streamed_stdout.contains("TEST_BODY_PASSTHROUGH_STDOUT"),
+        "missing test body passthrough print: {streamed_stdout:?}"
+    );
+
+    daemon_stop(&root, &python, SlotRole::Agent, Some(&cache))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), daemon_handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

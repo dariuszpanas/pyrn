@@ -2451,6 +2451,7 @@ async fn execute_daemon_run_locked(
         && !runtime_env_changed
         && !initial_conftests_changed
         && new_fp.core_epoch == rt.repo_fp.core_epoch;
+    let mut stdout_guard: Option<StdoutSinkGuard> = None;
     if must_recycle {
         if let Some(ref em) = stream_emitter {
             em.emit(DaemonStreamEvent::Phase {
@@ -2461,6 +2462,11 @@ async fn execute_daemon_run_locked(
         shutdown_pool_parallel(&mut rt.pool).await;
         rt.pool_has_executed_runs = false;
         rt.active_initial_conftests.clear();
+        if params.passthrough_stdout {
+            stdout_guard = stream_emitter
+                .as_ref()
+                .map(|em| StdoutSinkGuard::install(&rt.stdout_sink, em));
+        }
 
         if let Some((ref evidence, _)) = new_runtime_env {
             let interp_fp = &evidence.interpreter;
@@ -2551,6 +2557,11 @@ async fn execute_daemon_run_locked(
         rt.active_initial_conftests = required_initial_conftests;
         pool_ready_ms = t_rec.elapsed().as_millis() as u64;
     } else {
+        if params.passthrough_stdout {
+            stdout_guard = stream_emitter
+                .as_ref()
+                .map(|em| StdoutSinkGuard::install(&rt.stdout_sink, em));
+        }
         changed_tests = diff_changed_test_files(&rt.repo_fp, &new_fp);
         rt.repo_fp = new_fp;
         if !changed_tests.is_empty() {
@@ -2778,13 +2789,6 @@ async fn execute_daemon_run_locked(
     for w in &mut rt.pool {
         w.restarts = 0;
     }
-    let mut stdout_guard = if params.passthrough_stdout {
-        stream_emitter
-            .as_ref()
-            .map(|em| StdoutSinkGuard::install(&rt.stdout_sink, em))
-    } else {
-        None
-    };
     let taken_pool: Vec<LiveWorker> = std::mem::take(&mut rt.pool);
     let (mut report, mut surviving, finalized_sessions) =
         Box::pin(execute_on_pool_with_daemon_stream(
