@@ -763,18 +763,37 @@ async fn native_pytest_isolates_config_less_project_from_parent_pytest_ini() {
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
-    // Parent directory has a restrictive `pytest.ini` that must NOT leak into the config-less child repo.
+    // Parent directory has a restrictive `pytest.ini` AND a parent `conftest.py` that must NOT
+    // leak into the config-less child repo, while the child's own `conftest.py` MUST load.
     fs::write(
         tmp.path().join("pytest.ini"),
         "[pytest]\npython_functions = check_*\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("conftest.py"),
+        "raise RuntimeError('parent conftest above project_root must not load')\n",
     )
     .unwrap();
     let repo = tmp.path().join("child_repo");
     let cache = tmp.path().join("cache");
     fs::create_dir_all(&repo).unwrap();
     fs::write(
+        repo.join("conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef local_value():\n    return 42\n",
+    )
+    .unwrap();
+    fs::write(
         repo.join("test_isolated.py"),
-        "def test_must_run_and_fail():\n    assert False\n\ndef check_parent_only():\n    assert True\n",
+        r#"def test_uses_local_conftest(local_value):
+    assert local_value == 42
+
+def test_must_run_and_fail(local_value):
+    assert local_value == 0
+
+def check_parent_only():
+    assert True
+"#,
     )
     .unwrap();
 
@@ -788,21 +807,28 @@ async fn native_pytest_isolates_config_less_project_from_parent_pytest_ini() {
         .unwrap();
         assert_eq!(out.backend, BackendMode::Pytest);
         assert_eq!(out.report.exit_code, 1, "mode={mode:?}: {:?}", out.report);
+        assert_eq!(out.report.passed, 1, "mode={mode:?}: {:?}", out.report);
         assert_eq!(out.report.failed, 1, "mode={mode:?}: {:?}", out.report);
         assert_eq!(
             out.report.collected_nodeids,
-            vec!["test_isolated.py::test_must_run_and_fail"],
-            "parent pytest.ini must not leak into config-less project ({mode:?})"
+            vec![
+                "test_isolated.py::test_uses_local_conftest",
+                "test_isolated.py::test_must_run_and_fail"
+            ],
+            "parent pytest.ini/conftest must not leak while repo/conftest.py loads ({mode:?})"
         );
     }
 
-    // Passthrough (`--pdb` / `--markers`) also pins config and isolates from parent `pytest.ini`.
+    // Passthrough (`--pdb` / `--markers`) also pins config + `--confcutdir` and loads repo/conftest.py.
     let pass_code = execute_native_pytest_passthrough(&NativePytestPassthroughConfig {
         project_root: repo.clone(),
         cwd: repo,
         python_exe: python,
         config_file: None,
-        args: vec!["-q".to_owned(), "test_isolated.py".to_owned()],
+        args: vec![
+            "-q".to_owned(),
+            "test_isolated.py::test_uses_local_conftest".to_owned(),
+        ],
         env_overrides: BTreeMap::new(),
         interactive_tty: false,
         pin_rootdir: true,
@@ -811,8 +837,8 @@ async fn native_pytest_isolates_config_less_project_from_parent_pytest_ini() {
     .await
     .unwrap();
     assert_eq!(
-        pass_code, 1,
-        "passthrough must execute test_must_run_and_fail and ignore parent pytest.ini"
+        pass_code, 0,
+        "passthrough must load repo/conftest.py and isolate from parent pytest.ini/conftest.py"
     );
 }
 
@@ -920,4 +946,189 @@ def test_beta_flips():
     assert_eq!(lf_empty.report.exit_code, 0, "{:?}", lf_empty.report);
     assert_eq!(lf_empty.report.total_collected, 0, "{:?}", lf_empty.report);
     assert_eq!(lf_empty.report.worker_limit_reason, "last_failed_none");
+}
+
+#[tokio::test]
+async fn native_pytest_forwards_effective_doctest_globs() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\ndoctest_glob = *.rst\n").unwrap();
+    fs::write(repo.join("test_ok.py"), "def test_ok():\n    assert True\n").unwrap();
+    fs::write(repo.join("broken.rst"), "Example:\n\n>>> 1 + 1\n3\n").unwrap();
+
+    for mode in [BackendMode::Auto, BackendMode::Pytest] {
+        let out = execute_unified_run(&UnifiedRunOptions {
+            run: base_run_config(&repo, &cache, &python),
+            backend: Some(mode),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.backend, BackendMode::Pytest);
+        assert_eq!(out.report.exit_code, 1, "mode={mode:?}: {:?}", out.report);
+        assert_eq!(out.report.passed, 1, "mode={mode:?}: {:?}", out.report);
+        assert_eq!(out.report.failed, 1, "mode={mode:?}: {:?}", out.report);
+        assert!(
+            out.report
+                .collected_nodeids
+                .iter()
+                .any(|n| n.contains("broken.rst")),
+            "expected broken.rst doctest to be collected ({mode:?}): {:?}",
+            out.report.collected_nodeids
+        );
+    }
+
+    let pass_code = execute_native_pytest_passthrough(&NativePytestPassthroughConfig {
+        project_root: repo.clone(),
+        cwd: repo,
+        python_exe: python,
+        config_file: None,
+        args: vec!["-q".to_owned()],
+        env_overrides: BTreeMap::new(),
+        interactive_tty: false,
+        pin_rootdir: true,
+        last_failed_nodeids: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pass_code, 1,
+        "passthrough must also collect failing broken.rst doctest"
+    );
+}
+
+#[tokio::test]
+async fn native_pytest_preserves_last_failed_store_on_implicit_partial_runs() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests/unit")).unwrap();
+    fs::create_dir_all(repo.join("tests/integration")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("tests/unit/test_unit.py"),
+        "def test_unit_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/integration/test_int.py"),
+        "def test_int_fail():\n    assert False\n",
+    )
+    .unwrap();
+
+    // 1. Record failure in `tests/integration/test_int.py`.
+    let initial = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pyrn),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(initial.report.failed, 1);
+
+    // 2. Passing no-target native run from `tests/unit` subdirectory must NOT wipe integration failure.
+    let mut subdir_cfg = base_run_config(&repo, &cache, &python);
+    subdir_cfg.env_overrides.insert(
+        pyrn_runner::env_fp::INVOCATION_DIR_KEY.to_owned(),
+        "tests/unit".to_owned(),
+    );
+    let sub_out = execute_unified_run(&UnifiedRunOptions {
+        run: subdir_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(sub_out.report.exit_code, 0, "{:?}", sub_out.report);
+    assert_eq!(sub_out.report.passed, 1, "{:?}", sub_out.report);
+
+    // 3. Passing no-target native run whose scope comes from `pytest.ini` `addopts` must also NOT wipe it.
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\naddopts = tests/unit/test_unit.py\n",
+    )
+    .unwrap();
+    let addopts_out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(addopts_out.report.exit_code, 0, "{:?}", addopts_out.report);
+    assert_eq!(addopts_out.report.passed, 1, "{:?}", addopts_out.report);
+
+    // 4. Reset pytest.ini and verify `--lf --lfnf=none` still reruns `tests/integration/test_int.py::test_int_fail`.
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    let mut lf_cfg = base_run_config(&repo, &cache, &python);
+    lf_cfg.last_failed = true;
+    lf_cfg.last_failed_no_failures = LastFailedNoFailures::None;
+    let lf_out = execute_unified_run(&UnifiedRunOptions {
+        run: lf_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(lf_out.report.exit_code, 1, "{:?}", lf_out.report);
+    assert_eq!(
+        lf_out.report.collected_nodeids,
+        vec!["tests/integration/test_int.py::test_int_fail"]
+    );
+}
+
+#[tokio::test]
+async fn native_pytest_passthrough_applies_pyrn_toml_ignores() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("suite/excluded_dir")).unwrap();
+    fs::write(
+        repo.join(".pyrn.toml"),
+        "ignore = [\"suite/excluded_dir/test_bad.py\"]\nignore_globs = [\"*_ignored.py\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("suite/excluded_dir/test_bad.py"),
+        "raise RuntimeError('ignored file must not be imported during passthrough')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("suite/test_skip_ignored.py"),
+        "def test_should_be_ignored():\n    assert False\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("suite/test_good.py"),
+        "def test_good():\n    assert True\n",
+    )
+    .unwrap();
+
+    // Both root and nested subdirectory passthrough invocations honor `.pyrn.toml` ignores.
+    for (cwd, pin_rootdir) in [(repo.clone(), true), (repo.join("suite"), false)] {
+        let code = execute_native_pytest_passthrough(&NativePytestPassthroughConfig {
+            project_root: repo.clone(),
+            cwd,
+            python_exe: python.clone(),
+            config_file: None,
+            args: vec!["-q".to_owned()],
+            env_overrides: BTreeMap::new(),
+            interactive_tty: false,
+            pin_rootdir,
+            last_failed_nodeids: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, 0, "pin_rootdir={pin_rootdir}");
+    }
 }

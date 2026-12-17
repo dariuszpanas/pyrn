@@ -581,6 +581,11 @@ pub async fn execute_unified_run_with_empty_exit_code(
         failed_first: run_cfg.failed_first,
         workers: run_cfg.workers,
         interactive_or_inspection: false,
+        requires_pyrn_runtime: cand_pyrn_cfg.xdist_worker_id
+            || cand_pyrn_cfg.follow_python_children
+            || cand_pyrn_cfg.django_settings_module.is_some()
+            || run_cfg.explicit_nodeids_by_file.is_some()
+            || run_cfg.speculative_custom_files.is_some(),
         extra_pytest_args: &run_cfg.extra_pytest_args,
     };
     let explicit_pytest_selected = if requested_backend == BackendMode::Pytest {
@@ -784,18 +789,27 @@ pub async fn execute_unified_run_with_empty_exit_code(
         let mut eff_base = cand_pyrn_cfg.clone();
         let norm_ignores = normalize_ignore_entries(&project_root, &run_cfg.ignore);
         eff_base.extend_ignores(&norm_ignores, &run_cfg.ignore_globs);
-        let (eff_cfg, doctest_modules) = discovery::apply_pytest_cli_overrides_with_env_addopts(
+        let eff = discovery::resolve_effective_discovery_for_project_and_config_root(
+            &project_root,
             &project_root,
             &eff_base,
             run_cfg.config_file.as_deref(),
             &run_cfg.extra_pytest_args,
-            env_addopts,
+            discovery::EffectiveDiscoveryEnv {
+                addopts: env_addopts,
+                plugins: None,
+                pythonpath: None,
+                invocation_dir,
+            },
+            false,
         );
+        let mut eff_cfg = eff.config;
+        eff_cfg.doctest_globs = eff.doctest_globs;
         pytest_backend::count_candidate_test_files_up_to(
             &project_root,
             &eff_cfg,
             &resolved_targets,
-            doctest_modules,
+            eff.doctest_modules,
             limit,
         )
     })?;

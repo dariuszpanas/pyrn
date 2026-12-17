@@ -10,8 +10,9 @@
 //!   `coverage.py` (`COVERAGE_CORE=sysmon`) data under PyRN's unified `RunReport` contract.
 
 use crate::discovery::{
-    ResolvedTargets, configured_pytest_args, shlex_quote_ini_token, split_shell_tokens,
-    strip_conflicting_short_cluster, to_rel_posix,
+    EffectiveDiscoveryEnv, ResolvedTargets, configured_pytest_args, configured_run_targets,
+    resolve_effective_discovery_for_project_and_config_root, shlex_quote_ini_token,
+    split_shell_tokens, strip_conflicting_short_cluster, to_rel_posix,
 };
 use crate::env_fp::{INVOCATION_DIR_KEY, env_get, resolve_python_exe_for_project};
 use crate::isolation::{
@@ -563,6 +564,25 @@ def _main() -> int:
                     items[:] = matched + others
 
         plugins.append(_LastFailedHook())
+    orig_locate_config = None
+    fp_mod = None
+    if cfg.get("isolate_missing_config"):
+        with contextlib.suppress(Exception):
+            import _pytest.config.findpaths as _fp
+
+            fp_mod = _fp
+            orig_locate_config = _fp.locate_config
+            _root_path = Path(cfg.get("project_root") or os.getcwd())
+            _has_ignored_tuple = "ignored_config_files" in getattr(
+                getattr(orig_locate_config, "__code__", None), "co_varnames", ()
+            )
+
+            def _isolated_locate_config(invocation_dir: Any, args: Any) -> Any:
+                if _has_ignored_tuple:
+                    return (_root_path, None, {}, [])
+                return (_root_path, None, {})
+
+            _fp.locate_config = _isolated_locate_config
     exit_code = 2
     if cov_error is None:
         try:
@@ -577,6 +597,8 @@ def _main() -> int:
                 exit_code = 1
                 plugin.collection_errors.append(str(exc.code))
         finally:
+            if fp_mod is not None and orig_locate_config is not None:
+                fp_mod.locate_config = orig_locate_config
             if live_stream is not None:
                 live_stream.close()
             if cov is not None:
@@ -584,8 +606,11 @@ def _main() -> int:
                     cov.stop()
                     cov.save()
                     cov_saved = True
-    elif live_stream is not None:
-        live_stream.close()
+    else:
+        if fp_mod is not None and orig_locate_config is not None:
+            fp_mod.locate_config = orig_locate_config
+        if live_stream is not None:
+            live_stream.close()
 
     results: list[dict[str, Any]] = []
     for rec in plugin.records.values():
@@ -686,6 +711,10 @@ pub struct BackendSelectionInputs<'a> {
     pub failed_first: bool,
     pub workers: Option<usize>,
     pub interactive_or_inspection: bool,
+    /// True when the project/run uses PyRN-specific runtime semantics (`xdist_worker_id`,
+    /// `follow_python_children`, Django template optimization, or internal explicit nodeid maps)
+    /// that `Auto` mode should conservatively keep on PyRN workers.
+    pub requires_pyrn_runtime: bool,
     pub extra_pytest_args: &'a [String],
 }
 
@@ -767,6 +796,7 @@ where
                 && inputs.reruns == 0
                 && !inputs.last_failed
                 && !inputs.failed_first
+                && !inputs.requires_pyrn_runtime
                 && !inputs.workers.is_some_and(|w| w > 1);
             if !eligible_for_tiny_cold {
                 return Ok(SelectedBackend::Pyrn);
@@ -1226,21 +1256,31 @@ fn resolve_effective_python(
         .unwrap_or_else(|| python_exe.to_owned())
 }
 
+struct SanitizedAddopts {
+    config_override: Option<String>,
+    sanitized_env: Option<String>,
+    env_modified: bool,
+    config_tokens: Vec<String>,
+    env_tokens: Vec<String>,
+    raw_env_addopts: Option<String>,
+}
+
 fn compute_sanitized_addopts(
     project_root: &Path,
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
     env_overrides: &BTreeMap<String, String>,
-) -> (Option<String>, Option<String>, bool, Vec<String>) {
+) -> SanitizedAddopts {
     let ambient_addopts = std::env::var("PYTEST_ADDOPTS").ok();
     let raw_env_addopts = env_get(env_overrides, "PYTEST_ADDOPTS")
         .or(ambient_addopts.as_deref())
-        .filter(|v| *v != ENV_REMOVE_SENTINEL);
+        .filter(|v| *v != ENV_REMOVE_SENTINEL)
+        .map(str::to_owned);
     let (config_tokens, _) = configured_pytest_args(
         project_root,
         config_file,
         extra_pytest_args,
-        raw_env_addopts,
+        raw_env_addopts.as_deref(),
     );
     let config_override = if !extra_args_override_addopts(extra_pytest_args) {
         let (kept, modified) = strip_managed_pytest_addopts(&config_tokens);
@@ -1253,7 +1293,7 @@ fn compute_sanitized_addopts(
     } else {
         None
     };
-    let (sanitized_env, env_modified, env_tokens) = match raw_env_addopts {
+    let (sanitized_env, env_modified, env_tokens) = match raw_env_addopts.as_deref() {
         Some(raw) => {
             let tokens = split_shell_tokens(raw);
             let (kept, modified) = strip_managed_pytest_addopts(&tokens);
@@ -1270,7 +1310,129 @@ fn compute_sanitized_addopts(
         }
         None => (None, false, Vec::new()),
     };
-    (config_override, sanitized_env, env_modified, env_tokens)
+    SanitizedAddopts {
+        config_override,
+        sanitized_env,
+        env_modified,
+        config_tokens,
+        env_tokens,
+        raw_env_addopts,
+    }
+}
+
+fn extra_args_set_confcutdir(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|tok| tok == "--confcutdir" || tok.starts_with("--confcutdir="))
+}
+
+fn has_doctest_glob_flag(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|tok| tok == "--doctest-glob" || tok.starts_with("--doctest-glob="))
+}
+
+/// Forward effective `doctest_glob` patterns from `pytest.ini` / `pyproject.toml` / `-o` to native
+/// pytest via `--doctest-glob=<pat>` (matching `effective_worker_pytest_args_with_env`).
+fn append_effective_doctest_globs(
+    argv: &mut Vec<String>,
+    eff_doctest_globs: &[String],
+    config_addopts_tokens: &[String],
+    env_addopts_tokens: &[String],
+    extra_pytest_args: &[String],
+) {
+    if eff_doctest_globs.is_empty()
+        || eff_doctest_globs == ["test*.txt"]
+        || has_doctest_glob_flag(config_addopts_tokens)
+        || has_doctest_glob_flag(env_addopts_tokens)
+        || has_doctest_glob_flag(extra_pytest_args)
+    {
+        return;
+    }
+    for pat in eff_doctest_globs {
+        if !pat.trim().is_empty() {
+            argv.push(format!("--doctest-glob={pat}"));
+        }
+    }
+}
+
+/// Return `true` when pytest argument tokens contain a selection filter or early-stop flag
+/// (`-k`, `-m`, `--deselect`, `-x`, `--maxfail`, `--lf`, `--sw`, `--ignore*`) before `--`.
+fn tokens_have_partial_selection_flag(tokens: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let s = tokens[i].as_str();
+        if s == "--" {
+            break;
+        }
+        if matches!(
+            s,
+            "-k" | "--keyword"
+                | "-m"
+                | "--markers"
+                | "--deselect"
+                | "-x"
+                | "--exitfirst"
+                | "--maxfail"
+                | "--lf"
+                | "--last-failed"
+                | "--sw"
+                | "--stepwise"
+                | "--stepwise-skip"
+                | "--sw-skip"
+                | "--ignore"
+                | "--ignore-glob"
+        ) || s.starts_with("--keyword=")
+            || s.starts_with("--markers=")
+            || s.starts_with("--deselect=")
+            || s.starts_with("--maxfail=")
+            || s.starts_with("--ignore=")
+            || s.starts_with("--ignore-glob=")
+        {
+            return true;
+        }
+        if matches!(
+            s,
+            "-c" | "--config-file"
+                | "-o"
+                | "--override-ini"
+                | "-r"
+                | "-W"
+                | "--pythonwarnings"
+                | "-p"
+                | "-n"
+                | "--numprocesses"
+                | "--rootdir"
+                | "--confcutdir"
+                | "--basetemp"
+                | "--tb"
+                | "--capture"
+                | "--color"
+                | "--durations"
+                | "--doctest-glob"
+                | "--junitxml"
+                | "--junit-xml"
+        ) {
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('-')
+            && !s.starts_with("--")
+            && !rest.is_empty()
+        {
+            for ch in rest.chars() {
+                if matches!(ch, 'k' | 'm' | 'x') {
+                    return true;
+                }
+                if matches!(ch, 'c' | 'o' | 'r' | 'W' | 'p' | 'n') {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn extra_args_set_config_file(args: &[String]) -> bool {
@@ -1331,6 +1493,7 @@ fn append_pyrn_discovery_overrides(
     extra_pytest_args: &[String],
     env_addopts_tokens: &[String],
     include_testpaths: bool,
+    absolutize_testpaths_root: Option<&Path>,
 ) {
     if !pyrn_cfg.pyrn_discovery_overrides.any()
         || config_file.is_some()
@@ -1352,7 +1515,23 @@ fn append_pyrn_discovery_overrides(
     };
     let ov = pyrn_cfg.pyrn_discovery_overrides;
     if ov.testpaths && include_testpaths {
-        emit("testpaths", &pyrn_cfg.testpaths);
+        if let Some(root) = absolutize_testpaths_root {
+            let resolved: Vec<String> = pyrn_cfg
+                .testpaths
+                .iter()
+                .map(|tp| {
+                    let p = Path::new(tp);
+                    if p.is_absolute() {
+                        tp.clone()
+                    } else {
+                        root.join(p).to_string_lossy().into_owned()
+                    }
+                })
+                .collect();
+            emit("testpaths", &resolved);
+        } else {
+            emit("testpaths", &pyrn_cfg.testpaths);
+        }
     }
     if ov.python_files {
         emit("python_files", &pyrn_cfg.python_files);
@@ -1369,23 +1548,13 @@ fn append_pyrn_discovery_overrides(
 }
 
 /// Resolve the authoritative pytest config file strictly within `project_root` (never walking
-/// above `project_root`). When the project has no pytest config file, writes a minimal
-/// `empty_pytest.ini` inside `temp_dir` so pytest cannot inherit a parent directory's config.
-fn resolve_pinned_pytest_config(
-    project_root: &Path,
-    pyrn_cfg: &PyrnConfig,
-    temp_dir: &Path,
-) -> Result<PathBuf> {
-    if let Some(ref src) = pyrn_cfg.pytest_config_source {
-        let candidate = project_root.join(src);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    let empty_ini = temp_dir.join("empty_pytest.ini");
-    fs::write(&empty_ini, "[pytest]\n")
-        .context("write empty fallback pytest.ini to isolate project config")?;
-    Ok(empty_ini)
+/// above `project_root`). Returns `None` when the project has no pytest config file.
+fn project_pytest_config_file(project_root: &Path, pyrn_cfg: &PyrnConfig) -> Option<PathBuf> {
+    pyrn_cfg
+        .pytest_config_source
+        .as_deref()
+        .map(|src| project_root.join(src))
+        .filter(|p| p.is_file())
 }
 
 /// Execute `python -m pytest` directly with inherited TTY stdio for interactive/inspection flags
@@ -1394,18 +1563,40 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
     let project_root = clean_canonical_path(
         fs::canonicalize(&cfg.project_root).unwrap_or_else(|_| cfg.project_root.clone()),
     );
+    let exec_cwd =
+        clean_canonical_path(fs::canonicalize(&cfg.cwd).unwrap_or_else(|_| cfg.cwd.clone()));
+    let rel_invocation_dir = exec_cwd.strip_prefix(&project_root).ok().and_then(|p| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let trimmed = s.trim_matches('/').to_owned();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
     let python_exe = resolve_effective_python(&project_root, &cfg.python_exe, &cfg.env_overrides);
-    let (config_addopts_override, sanitized_env_addopts, env_modified, env_addopts_tokens) =
-        compute_sanitized_addopts(
-            &project_root,
-            cfg.config_file.as_deref(),
-            &cfg.args,
-            &cfg.env_overrides,
-        );
+    let addopts = compute_sanitized_addopts(
+        &project_root,
+        cfg.config_file.as_deref(),
+        &cfg.args,
+        &cfg.env_overrides,
+    );
     let pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root).unwrap_or_default();
-    let needs_temp_dir = (cfg.config_file.is_none()
-        && !extra_args_set_rootdir_or_config(&cfg.args))
-        || cfg.last_failed_nodeids.is_some();
+    let eff_discovery = resolve_effective_discovery_for_project_and_config_root(
+        &project_root,
+        &project_root,
+        &pyrn_cfg,
+        cfg.config_file.as_deref(),
+        &cfg.args,
+        EffectiveDiscoveryEnv {
+            addopts: addopts.raw_env_addopts.as_deref(),
+            plugins: None,
+            pythonpath: None,
+            invocation_dir: rel_invocation_dir.as_deref(),
+        },
+        false,
+    );
+    let project_cfg_file = project_pytest_config_file(&project_root, &pyrn_cfg);
+    let needs_empty_ini = cfg.config_file.is_none()
+        && !extra_args_set_rootdir_or_config(&cfg.args)
+        && project_cfg_file.is_none();
+    let needs_temp_dir = needs_empty_ini || cfg.last_failed_nodeids.is_some();
     let temp_dir = if needs_temp_dir {
         Some(
             tempfile::Builder::new()
@@ -1428,20 +1619,31 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
     if let Some(ref file) = cfg.config_file {
         cmd.arg("-c").arg(file);
     } else if !extra_args_set_rootdir_or_config(&cfg.args) {
-        let pinned_cfg = resolve_pinned_pytest_config(
-            &project_root,
-            &pyrn_cfg,
-            temp_dir.as_ref().expect("temp_dir created").path(),
-        )?;
+        let pinned_cfg = match project_cfg_file {
+            Some(path) => path,
+            None => {
+                let empty_ini = temp_dir
+                    .as_ref()
+                    .expect("temp_dir created")
+                    .path()
+                    .join("empty_pytest.ini");
+                fs::write(&empty_ini, "[pytest]\n")
+                    .context("write empty fallback pytest.ini to isolate project config")?;
+                empty_ini
+            }
+        };
         cmd.arg(format!("--rootdir={}", project_root.display()));
+        if !extra_args_set_confcutdir(&cfg.args) {
+            cmd.arg(format!("--confcutdir={}", project_root.display()));
+        }
         cmd.arg("-c").arg(&pinned_cfg);
     }
-    if let Some(ref sanitized_addopts) = config_addopts_override {
+    if let Some(ref sanitized_addopts) = addopts.config_override {
         cmd.arg("-o").arg(format!("addopts={sanitized_addopts}"));
     }
     if let Some(ref nodeids) = cfg.last_failed_nodeids
         && !args_override_ini_key(&cfg.args, "cache_dir")
-        && !args_override_ini_key(&env_addopts_tokens, "cache_dir")
+        && !args_override_ini_key(&addopts.env_tokens, "cache_dir")
     {
         let cache_root = temp_dir
             .as_ref()
@@ -1468,9 +1670,51 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
         &pyrn_cfg,
         cfg.config_file.as_deref(),
         &cfg.args,
-        &env_addopts_tokens,
+        &addopts.env_tokens,
         cfg.pin_rootdir,
+        needs_empty_ini.then_some(project_root.as_path()),
     );
+    append_effective_doctest_globs(
+        &mut discovery_args,
+        &eff_discovery.doctest_globs,
+        &addopts.config_tokens,
+        &addopts.env_tokens,
+        &cfg.args,
+    );
+    // Forward `.pyrn.toml` / `[tool.pyrn]` `ignore` and `ignore_globs`, rebased to `cfg.cwd`.
+    let mut seen_ignores: BTreeSet<String> = cfg
+        .args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .filter_map(|a| a.strip_prefix("--ignore=").map(str::to_owned))
+        .collect();
+    for ignore in &pyrn_cfg.ignore {
+        let trimmed = ignore.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let adjusted =
+            adjust_path_for_exec_cwd(trimmed, &project_root, rel_invocation_dir.as_deref());
+        if seen_ignores.insert(adjusted.clone()) {
+            discovery_args.push(format!("--ignore={adjusted}"));
+        }
+    }
+    let mut seen_globs: BTreeSet<String> = cfg
+        .args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .filter_map(|a| a.strip_prefix("--ignore-glob=").map(str::to_owned))
+        .collect();
+    for glob in &pyrn_cfg.ignore_globs {
+        let trimmed = glob.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let adjusted = adjust_glob_for_exec_cwd(trimmed, rel_invocation_dir.as_deref());
+        if seen_globs.insert(adjusted.clone()) {
+            discovery_args.push(format!("--ignore-glob={adjusted}"));
+        }
+    }
     cmd.args(&discovery_args);
     cmd.args(&cfg.args);
 
@@ -1482,8 +1726,8 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
     apply_child_env(
         &mut cmd,
         &cfg.env_overrides,
-        sanitized_env_addopts.as_deref(),
-        env_modified,
+        addopts.sanitized_env.as_deref(),
+        addopts.env_modified,
     );
 
     let mut child = cmd
@@ -1622,25 +1866,29 @@ fn build_native_pytest_args(
     pyrn_cfg: &PyrnConfig,
     original_targets: &[String],
     invocation_dir: Option<&str>,
-    config_addopts_override: Option<&str>,
-    env_addopts_tokens: &[String],
+    addopts: &SanitizedAddopts,
     pinned_config_file: Option<&Path>,
+    eff_doctest_globs: &[String],
 ) -> Vec<String> {
     let mut argv = Vec::new();
     if let Some(ref file) = cfg.config_file {
         argv.push("-c".to_owned());
         argv.push(file.to_string_lossy().into_owned());
     } else if !extra_args_set_rootdir_or_config(&cfg.extra_pytest_args) {
-        // Pin BOTH `--rootdir` and `-c` to the authoritative project config (or an empty
-        // fallback ini when none exists) so pytest can never climb into a parent directory's
-        // `pytest.ini` / `pyproject.toml`.
+        // Pin `--rootdir` and `--confcutdir` to `project_root`, plus `-c` when a real project
+        // pytest config exists. For config-less projects, `isolate_missing_config` in the
+        // embedded runner isolates `locate_config` in-process so `inipath` remains `None` and
+        // never points into a temp directory.
         argv.push(format!("--rootdir={}", project_root.display()));
+        if !extra_args_set_confcutdir(&cfg.extra_pytest_args) {
+            argv.push(format!("--confcutdir={}", project_root.display()));
+        }
         if let Some(pinned) = pinned_config_file {
             argv.push("-c".to_owned());
             argv.push(pinned.to_string_lossy().into_owned());
         }
     }
-    if let Some(sanitized) = config_addopts_override {
+    if let Some(ref sanitized) = addopts.config_override {
         argv.push("-o".to_owned());
         argv.push(format!("addopts={sanitized}"));
     }
@@ -1649,8 +1897,16 @@ fn build_native_pytest_args(
         pyrn_cfg,
         cfg.config_file.as_deref(),
         &cfg.extra_pytest_args,
-        env_addopts_tokens,
+        &addopts.env_tokens,
         invocation_dir.is_none(),
+        None,
+    );
+    append_effective_doctest_globs(
+        &mut argv,
+        eff_doctest_globs,
+        &addopts.config_tokens,
+        &addopts.env_tokens,
+        &cfg.extra_pytest_args,
     );
     if let Some(ref markers) = cfg.markers {
         argv.push("-m".to_owned());
@@ -1849,13 +2105,26 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     }
 
     let python_exe = resolve_effective_python(&project_root, &cfg.python_exe, &cfg.env_overrides);
-    let (config_addopts_override, sanitized_env_addopts, env_modified, env_addopts_tokens) =
-        compute_sanitized_addopts(
-            &project_root,
-            cfg.config_file.as_deref(),
-            &cfg.extra_pytest_args,
-            &cfg.env_overrides,
-        );
+    let addopts = compute_sanitized_addopts(
+        &project_root,
+        cfg.config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        &cfg.env_overrides,
+    );
+    let eff_discovery = resolve_effective_discovery_for_project_and_config_root(
+        &project_root,
+        &project_root,
+        pyrn_cfg,
+        cfg.config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        EffectiveDiscoveryEnv {
+            addopts: addopts.raw_env_addopts.as_deref(),
+            plugins: None,
+            pythonpath: None,
+            invocation_dir,
+        },
+        false,
+    );
 
     let temp_dir = tempfile::Builder::new()
         .prefix("pyrn-pytest-")
@@ -1865,16 +2134,14 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     let report_path = temp_dir.path().join("report.json");
     fs::write(&runner_script, NATIVE_PYTEST_RUNNER_PY)
         .context("write native pytest runner script")?;
-    let pinned_config_file =
-        if cfg.config_file.is_none() && !extra_args_set_rootdir_or_config(&cfg.extra_pytest_args) {
-            Some(resolve_pinned_pytest_config(
-                &project_root,
-                pyrn_cfg,
-                temp_dir.path(),
-            )?)
-        } else {
-            None
-        };
+    let no_user_root_or_cfg =
+        cfg.config_file.is_none() && !extra_args_set_rootdir_or_config(&cfg.extra_pytest_args);
+    let pinned_config_file = if no_user_root_or_cfg {
+        project_pytest_config_file(&project_root, pyrn_cfg)
+    } else {
+        None
+    };
+    let isolate_missing_config = no_user_root_or_cfg && pinned_config_file.is_none();
 
     let (cov_data_file, cov_shard_dir, resolved_cov_target) = if effective_cov {
         let target_cov = cfg
@@ -2138,6 +2405,7 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     let runner_cfg = serde_json::json!({
         "project_root": project_root.to_string_lossy(),
         "silence_terminal": cfg.passthrough_stdout,
+        "isolate_missing_config": isolate_missing_config,
         "stream_port": stream_port,
         "stream_token": stream_token,
         "cov_data_file": cov_data_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -2161,9 +2429,9 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         pyrn_cfg,
         original_targets,
         invocation_dir,
-        config_addopts_override.as_deref(),
-        &env_addopts_tokens,
+        &addopts,
         pinned_config_file.as_deref(),
+        &eff_discovery.doctest_globs,
     );
 
     let mut cmd = Command::new(&python_exe);
@@ -2185,8 +2453,8 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
     apply_child_env(
         &mut cmd,
         &cfg.env_overrides,
-        sanitized_env_addopts.as_deref(),
-        env_modified,
+        addopts.sanitized_env.as_deref(),
+        addopts.env_modified,
     );
     if effective_cov {
         cmd.env("COVERAGE_CORE", "sysmon");
@@ -2696,14 +2964,36 @@ pub(crate) async fn execute_native_pytest_run_defer_finish(
         }
     }
 
-    // Best-effort update of `LastFailedStore` so subsequent `--lf` runs see failures from tiny runs.
+    // Best-effort update of `LastFailedStore` so subsequent `--lf` runs see failures from tiny runs
+    // without wiping unrelated failures after implicit subdirectory or addopts-filtered partial runs.
     if !cfg.collect_only {
         let mut lf_store = LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+        let configured_sources = [
+            &addopts.config_tokens[..],
+            &addopts.env_tokens[..],
+            &cfg.extra_pytest_args[..],
+        ];
+        let has_configured_targets = configured_run_targets(
+            &project_root,
+            &configured_sources,
+            invocation_dir,
+            Vec::new(),
+        )
+        .is_ok_and(|targets| !targets.is_empty());
         let ran_partial = !original_targets.is_empty()
+            || invocation_dir.is_some()
+            || has_configured_targets
             || cfg.markers.is_some()
             || cfg.keyword.is_some()
             || cfg.last_failed
-            || cfg.maxfail.is_some_and(|n| n > 0);
+            || cfg.maxfail.is_some_and(|n| n > 0)
+            || !cfg.ignore.is_empty()
+            || !cfg.ignore_globs.is_empty()
+            || cfg.explicit_nodeids_by_file.is_some()
+            || report.deselected > 0
+            || tokens_have_partial_selection_flag(&addopts.config_tokens)
+            || tokens_have_partial_selection_flag(&addopts.env_tokens)
+            || tokens_have_partial_selection_flag(&cfg.extra_pytest_args);
         lf_store.update_from_results_and_collection_errors(
             &report.results,
             &report.collection_errors,
@@ -2732,6 +3022,7 @@ mod tests {
             failed_first: false,
             workers: None,
             interactive_or_inspection: false,
+            requires_pyrn_runtime: false,
             extra_pytest_args: &[],
         }
     }
@@ -2878,5 +3169,34 @@ mod tests {
         let data = b"prefix-dropped-ERROR: tail kept";
         let retained = read_bounded_pipe(&data[..], 16).await;
         assert_eq!(retained, "ERROR: tail kept");
+    }
+
+    #[test]
+    fn partial_selection_flag_detection_and_requires_pyrn_runtime_guard() {
+        assert!(!tokens_have_partial_selection_flag(&[
+            "-rx".into(),
+            "-o".into(),
+            "foo=-x".into(),
+            "-q".into(),
+        ]));
+        assert!(tokens_have_partial_selection_flag(&["-vx".into()]));
+        assert!(tokens_have_partial_selection_flag(&[
+            "-k".into(),
+            "unit".into()
+        ]));
+        assert!(tokens_have_partial_selection_flag(&[
+            "--deselect=tests/test_a.py::test_x".into()
+        ]));
+        assert!(!tokens_have_partial_selection_flag(&[
+            "--".into(),
+            "-x".into()
+        ]));
+
+        let mut rt = default_inputs(BackendMode::Auto);
+        rt.requires_pyrn_runtime = true;
+        assert_eq!(
+            select_execution_backend(&rt, |_| 1).unwrap(),
+            SelectedBackend::Pyrn
+        );
     }
 }
