@@ -15,8 +15,8 @@ checkout path in their keys.
 
 ## When to enable caching
 
-!!! note "Unreleased"
-    The call-based observer and `no_cache` marker are in the development build.
+!!! note "New in 0.8.0"
+    The call-based observer and `no_cache` marker ship in PyRN 0.8.0.
 
 A normal `pyrn run` executes the selected tests. Enable result reuse with
 `pyrn run --cache` for repeated runs in a controlled environment. PyRN combines
@@ -118,7 +118,7 @@ broader check of the checkout.
 
 !!! note "Session completion hooks"
     An installed plugin can require all selected tests to run even when its
-    reporting is disabled. For example, the development build runs the tests
+    reporting is disabled. For example, PyRN 0.8.0 runs the tests
     with inline-snapshot 0.37.0 even with `--inline-snapshot=disable`. The
     interpreter-specific shortcut from 0.6.0 has been removed.
 
@@ -539,6 +539,7 @@ If a file contains inherited mixins or dynamic test generators, `pyrn` still col
 3. **First run on changed files under `--tia --cache`**: By design, `--tia` narrows execution to only the tests whose dependency closure was touched by the current diff. Because those impacted tests now have new AST or closure digests, the **first** run on that revision is expected to show `0` (or very low) cache hits—even when the cache database is warm from `main`. Cache hits appear on repeat runs of unchanged impacted tests, subsequent commits touching disjoint modules, or worktree/branch switches whose closure digests already exist in CAS.
 4. **Unknown runtime environment**. Without a runtime fingerprint or usable call tracking, PyRN executes the test instead of publishing an unverified pass.
 5. **Tainted tests or mismatched `SlotRole` / `--tier`**: Tests marked `tainted_always_run` never query or write CAS; `agent` entries never satisfy `--role verify` lookups; and weaker-tier entries (`strict`) never satisfy stronger-tier lookups (`transitive` or `full`).
+6. **Backend and hybrid-lane interactions**: `--cache` cannot be combined with `--backend=pytest` (which exits `2` with an incompatibility error). Under `--backend=auto`, `--cache` routes to PyRN workers even for `<= 2`-file runs, and when `[runner].pytest_files` / `--pytest-files` is configured alongside `--cache`, hybrid splitting is skipped fail-closed (`HybridLaneSummary.skipped_reason`) so all selected tests run through the single PyRN CAS-aware worker path.
 
 ### Inspecting why a fallback skipped cache reads
 

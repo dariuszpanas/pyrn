@@ -14,7 +14,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 readme = "README.md"
@@ -40,9 +40,9 @@ tempfile = "3"
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "process", "signal"] }
 toml = "1.2"
 walkdir = "2.5"
-pyrn-core = { version = "0.7.0", path = "crates/pyrn-core" }
-pyrn-win32 = { version = "0.7.0", path = "crates/pyrn-win32" }
-pyrn-runner = { version = "0.7.0", path = "crates/pyrn-runner" }
+pyrn-core = { version = "0.8.0", path = "crates/pyrn-core" }
+pyrn-win32 = { version = "0.8.0", path = "crates/pyrn-win32" }
+pyrn-runner = { version = "0.8.0", path = "crates/pyrn-runner" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

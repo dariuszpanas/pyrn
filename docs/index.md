@@ -8,9 +8,10 @@ hide:
 
 ![pyrn terminal P logo](assets/branding/pyrn_logo.png){ width="128" height="128" }
 
-PyRN runs pytest in parallel, selects tests affected by your changes and
-reuses verified passes. Start with `pyrn doctor` and `pyrn run` in the
-Python environment you already use for pytest.
+PyRN runs pytest in parallel, verifies differential parity with `pyrn qualify`,
+selects tests affected by your changes, and offers experimental best-effort
+reuse of verified passes. Start with `pyrn doctor`, `pyrn qualify`, and
+`pyrn run` in the Python environment you already use for pytest.
 
 [Install and run your first suite](getting-started.md){ .md-button .md-button--primary }
 [Browse CLI commands](commands.md){ .md-button }
@@ -35,11 +36,11 @@ steps from `pytest-xdist` and C-trace coverage.
 | CLI subcommands, flags, defaults, and exit codes | [Commands](commands.md) |
 | `.pyrn.toml`, `pyproject.toml`, and environment variables | [Configuration](configuration.md) |
 | Symbol-level Python AST diffing, `conftest.py` scoping, and confidence tiers | [Test Impact Analysis](tia.md) |
-| BLAKE3 closure keys, SQLite WAL storage, and `agent` / `verify` isolation | [Content-addressed cache](caching.md) |
-| Persistent `pytest.Session` workers, SQLite template cloning, and crash recovery | [Execution engine](execution-engine.md) |
+| Experimental BLAKE3 closure keys, SQLite WAL storage, and `agent` / `verify` isolation | [Content-addressed cache](caching.md) |
+| Persistent `pytest.Session` workers, native `pytest` backend, hybrid quarantine lane, SQLite template cloning, and crash recovery | [Execution engine](execution-engine.md) |
 | Physical-core anti-SMT sizing, Linux cgroups v2/v1, and OOMKill guards | [Resource budgeting](resource-budgeting.md) |
 | Bounded `CompactReceipt`, `CrashCapsule`, `--ndjson`, and `--metrics-kv` schemas | [Receipts and telemetry](receipts-and-telemetry.md) |
-| Zero-checkout pure-Rust library API (`pyrn-core` with `--no-default-features`) | [Embedding `pyrn-core`](embedding.md) |
+| Pure-Rust library APIs (`pyrn-core` with `--no-default-features` and `pyrn_runner::facade`) | [Embedding Rust APIs](embedding.md) |
 | Diagnosing environment, cache, daemon, or Windows path issues | [Troubleshooting](troubleshooting.md) |
 
 ## Project information

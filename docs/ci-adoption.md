@@ -11,11 +11,11 @@ Before changing CI jobs, inspect where your suite currently spends wall time:
 1. **Environment and worker budget:** run `pyrn doctor --repo .` locally and inside your CI
    container image to confirm Python version, `sys.monitoring` support, and effective cgroup CPU
    and memory limits.
-2. Run `pyrn run --repo . -w auto` once. Check the timing breakdown and any
-   **Optimization Hints**. Look for
+2. Run `pyrn run --repo . -w auto` once. Check the Diagnostics panel (`Summed test phase time`,
+   active-worker `Worker balance`, and **Optimization Hints**). Look for
    - high `collect` time (redundant collection across workers),
    - high `setup` percentage or `db` (repeated Django/SQLite migrations),
-   - high `tail_skew` (straggler test files not sharded cleanly),
+   - high `tail_skew` or straggler ratio in `Worker balance` (straggler test files not sharded cleanly),
    - low `efficiency` (SMT or container CPU throttling).
 3. **Historical TIA accuracy:** run a read-only Git history replay over your recent commits:
 
@@ -101,8 +101,8 @@ report local if test names or paths are private.
 Verify database isolation before running in parallel. When using `--daemon`, check
 `pyrn daemon status` as well. The daemon's worker count is set at startup.
 
-!!! note "Unreleased"
-    The [collection summary](changelog.md#unreleased) now shows the worker
+!!! note "New in 0.8.0"
+    The [collection summary](changelog.md#080-2026-12-17) shows the worker
     budget, file count and work units when a larger budget results in one
     worker. It also identifies package grouping and serial markers where applicable.
     When a source location is known, check `schedule_diagnostics.package_grouping_causes`
@@ -168,13 +168,19 @@ execution parity:
 pyrn plan --repo . --base origin/main --tier strict --metrics-kv --receipt-out plan-receipt.json
 ```
 
-3. Run `pyrn run --repo . -w auto --role verify --metrics-kv --receipt-out run-receipt.json` as an
-   additional check and confirm collected test counts match your baseline `pytest` run.
+3. Run `pyrn qualify --repo . -w auto` to verify exact differential parity (node IDs, outcomes,
+   collection errors, and exit codes) against native `pytest`. If any outlier files diverge,
+   quarantine them in `.pyrn.toml` under `[runner].pytest_files` (see
+   [Hybrid pytest quarantine lane](execution-engine.md#hybrid-pytest-quarantine-lane)) and verify
+   `pyrn run --repo . -w auto --role verify --metrics-kv --receipt-out run-receipt.json` matches
+   your baseline `pytest` run.
 
-### Stage 2: Fast PR feedback with TIA and role-segregated CAS cache
+### Stage 2: Fast PR feedback with TIA and experimental role-segregated CAS cache
 
 Once shadow plans show high recall and full-run parity is verified, switch pull-request feedback
-jobs to unified TIA + CAS caching:
+jobs to unified TIA and (optionally) experimental, best-effort CAS caching (`--cache` favors
+soundness over hit rate and automatically declines reuse when suites mutate plugins dynamically,
+read `os.getcwd()`/`os.environ` at startup, or require session finalization):
 
 ```sh
 pyrn run --repo . \

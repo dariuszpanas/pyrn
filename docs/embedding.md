@@ -1,4 +1,4 @@
-# Embedding `pyrn-core`
+# Embedding `pyrn-core` and `pyrn-runner`
 
 `pyrn-core` is designed from the ground up to embed inside Rust CI services, merge gates, code-review orchestrators, and custom test planners. With default features (`default-features = false` or `default = []`), it compiles with `#![forbid(unsafe_code)]` (Rust edition `2024`) as **100% pure in-memory Rust**:
 
@@ -12,7 +12,7 @@ All AST parsing, symbol-level diffing, dependency graph construction, BLAKE3 cac
 
 | Feature | Cargo definition | Extra dependencies | Unlocked APIs |
 | --- | --- | --- | --- |
-| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `ruff_python_ast`, `ruff_python_parser`, `ruff_text_size`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `PyrnConfig::from_tree`, `PyrnConfig::try_from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph` (`compute_all_cache_keys`, `compute_cache_keys_for_files`), `DynamicImportSource`, `PlanOptions`, `TestPlan`, `plan_python_tests`, `DynamicTraceFile`, `DynamicTraceIndex::from_json_str`, `SharedFileTrace`, `TRACE_SCHEMA_VERSION_V2`, `TestCacheKeyRecord`, `FileCollectionKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `RunFinishedDetailed`, `DOMAIN_*`, `blake3_domain_hex` |
+| `default` | `[]` | Pure Rust only (`anyhow`, `blake3`, `rayon`, `ruff_python_ast`, `ruff_python_parser`, `ruff_text_size`, `serde`, `serde_json`, `toml`) | `TreeSource`, `InMemoryTree`, `BackendMode`, `PyrnDiscoveryOverrides`, `PyrnConfig::from_tree`, `PyrnConfig::try_from_tree`, `parse_python_file`, `diff_python_symbols`, `diff_trees_with_symbols`, `DependencyGraph` (`compute_all_cache_keys`, `compute_cache_keys_for_files`), `DynamicImportSource`, `PlanOptions`, `TestPlan`, `plan_python_tests`, `DynamicTraceFile`, `DynamicTraceIndex::from_json_str`, `SharedFileTrace`, `TRACE_SCHEMA_VERSION_V2`, `TestCacheKeyRecord`, `FileCollectionKeyRecord`, `CompactReceipt`, `CrashCapsule`, `RunMetrics`, `StreamEvent`, `RunFinishedDetailed`, `DOMAIN_*`, `blake3_domain_hex` |
 | `fs` | `["dep:ignore"]` | `ignore` | `InMemoryTree::load_from_fs` (queries `git ls-files --cached -z` read-only when `.git` exists to retain force-tracked files), `FsTreeSource` alias, `PyrnConfig::load_from_dir`, `PyrnConfig::try_load_from_dir`, `DynamicTraceIndex::load_json` |
 | `cache` | `["dep:rusqlite"]` | `rusqlite` (bundled SQLite) | `cache` module: `CasTestCache`, `CachedTestEntry`, `CachedEmptyCollectionEntry`, `CacheStats` |
 | `process` | `[]` | None (`std::process::Command`) | `git_replay` module: `git_changed_specs_against_base`, `replay_git_history`, `git_common_dir`, `git_shared_repo_identity`, `CommitReplayRow`, `ReplaySummary` |
@@ -22,7 +22,7 @@ Add the pure in-memory core to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-pyrn-core = { version = "0.7.0", default-features = false }
+pyrn-core = { version = "0.8.0", default-features = false }
 ```
 
 Verify a zero-FFI build at any time with:
@@ -30,6 +30,29 @@ Verify a zero-FFI build at any time with:
 ```sh
 cargo check -p pyrn-core --no-default-features
 ```
+
+## Upgrading from 0.7
+
+Prefer `..PyrnConfig::default()`, `..UnifiedRunOptions::default()`, and the new
+[`pyrn_runner::facade`](#embedding-pyrn-runner) API so future field additions do not break struct
+literals:
+
+- **`PyrnConfig` (`pyrn-core`):** adds `backend: BackendMode` (default `BackendMode::Auto`),
+  `pytest_files: Vec<String>`, `doctest_globs: Vec<String>`, and
+  `pyrn_discovery_overrides: PyrnDiscoveryOverrides`.
+- **`RunReport` (`pyrn-runner`):** adds `hybrid_lane: Option<HybridLaneSummary>`,
+  `warnings: Vec<WarningRecord>`, `warnings_dropped: usize`, `warnings_suppressed: bool`,
+  `collection_skips: usize`, and `daemon_queue_ms: Option<u64>`.
+- **`UnifiedRunOptions` & `UnifiedRunOutcome` (`pyrn-runner`):** `UnifiedRunOptions` adds
+  `backend: Option<BackendMode>`, `pytest_files: Vec<String>`, and `disable_hybrid_lane: bool`;
+  `UnifiedRunOutcome` adds `backend: BackendMode` reporting the concrete backend executed.
+- **High-level execution embedding (`pyrn_runner::facade`):** new value-typed `ExecutionRequest`,
+  `ExecutionEvent`, `EventSink`, `ExecutionSummary`, and async/blocking `execute`,
+  `execute_with_events`, and `qualify` entry points replace direct `RunConfig` assembly for
+  external Rust tools.
+- **Windows FFI boundary (`pyrn-win32`):** Windows-only NTFS metadata and worker Job Object FFI
+  now live inside `pyrn-win32` while `pyrn-core`, `pyrn-runner`, and `pyrn-cli` keep
+  `#![forbid(unsafe_code)]`.
 
 ## Upgrading from 0.6
 
@@ -293,7 +316,7 @@ Add `pyrn-runner` alongside `pyrn-core` (leaving `pyrn-core` with `default-featu
 
 ```toml
 [dependencies]
-pyrn-runner = "0.7.0"
+pyrn-runner = "0.8.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

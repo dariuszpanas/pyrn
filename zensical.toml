@@ -24,7 +24,7 @@ nav = [
     { "Execution engine" = "execution-engine.md" },
     { "Resource budgeting" = "resource-budgeting.md" },
     { "Receipts and telemetry" = "receipts-and-telemetry.md" },
-    { "Embedding pyrn-core" = "embedding.md" },
+    { "Embedding Rust APIs" = "embedding.md" },
   ] },
   { "Project" = [
     { "Benchmarks" = "benchmarks.md" },

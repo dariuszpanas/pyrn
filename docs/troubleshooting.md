@@ -37,7 +37,20 @@ and `env` in the project, then executables on `PATH`. See the
 Start in the project's activated virtual environment. Keep the same target paths, markers, and
 keyword filters in all comparisons. Begin with a plain run before adding TIA, caching, or daemon reuse.
 
-1. **Confirm the interpreter and list plugins.** The pytest command shows active plugins,
+1. **Run `pyrn qualify` to isolate exact divergences.** `pyrn qualify` executes the same selection
+   through both native `pytest` and pure `pyrn` workers (bypassing `[runner].pytest_files`) and
+   lists diverging node IDs alongside deduplicated `quarantine_candidates`:
+
+   ```sh
+   pyrn qualify --repo . --python python -w 4
+   pyrn qualify --repo . --python python -w 4 --json
+   ```
+
+   To unblock your team immediately while investigating specific files, quarantine them with
+   `--pytest-files <PATTERN>` (or `[runner].pytest_files` in `.pyrn.toml`), or force a single run
+   through native `pytest` with `--backend=pytest` to confirm baseline behavior.
+
+2. **Confirm the interpreter and list plugins.** The pytest command shows active plugins,
    including those loaded from `conftest.py`. Use the name by which pytest registered the plugin
    when testing `-p no:NAME`. [Pytest plugin loading](https://docs.pytest.org/en/stable/how-to/plugins.html)
 
@@ -46,7 +59,7 @@ keyword filters in all comparisons. Begin with a plain run before adding TIA, ca
    python -m pytest --trace-config --collect-only tests/
    ```
 
-2. **Record a baseline and isolate one optional plugin.** For example, compare these runs if
+3. **Record a baseline and isolate one optional plugin.** For example, compare these runs if
    your environment loads `devtools`. Keep the tests that depend on plugin fixtures, selection,
    or assertions in your normal verification run. The example saves the reports outside the checkout.
 
@@ -55,7 +68,7 @@ keyword filters in all comparisons. Begin with a plain run before adding TIA, ca
    pyrn run --repo . --python python -w 4 --metrics-kv --json-out ../pyrn-no-devtools.json tests/ -- -p no:devtools
    ```
 
-3. **Read the comparison.** Compare case IDs and outcomes before comparing elapsed times.
+4. **Read the comparison.** Compare case IDs and outcomes before comparing elapsed times.
    `workers_selected` in the metrics line reports the selected worker count, and
    `results[].worker_id` in the JSON shows which workers executed tests. Check
    `schedule_diagnostics.package_grouped_files` if the run used fewer workers than requested.
@@ -76,8 +89,8 @@ arguments after `--`. Check case outcomes and elapsed time before keeping that p
 Excluding a plugin can also change fixture availability or test behavior.
 
 Check `session_finalization_required` on the **cold** run. A value of
-`true` can prevent seeding even if the next run reports `false`. The
-development build no longer uses the interpreter-specific exception for
+`true` can prevent seeding even if the next run reports `false`. PyRN
+0.8.0 no longer uses the interpreter-specific exception for
 disabled inline-snapshot reporting in 0.6.0.
 
 For a test that calls `inspect.signature`, check the worker trace for

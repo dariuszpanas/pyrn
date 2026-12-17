@@ -38,7 +38,7 @@ Settings merge from lowest to highest precedence:
 !!! note "Policy authority under `--base` and embedded zero-checkout planning"
     When `pyrn plan --base <ref>` or `pyrn run --tia --base <ref>` resolves a non-empty Git merge-base (and when `pyrn-core`'s [`plan_python_tests`](embedding.md#authoritative-base-vs-candidate-trees) receives a non-empty `base_tree`), `pyrn` loads authoritative configuration blobs (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`, `pyrn.toml`, and `.pyrn.toml`) from the resolved base rather than the candidate checkout. A candidate pull request cannot weaken `unknown_path_policy`, `conftest_policy`, `ignore`, `testpaths`, `python_files`, `norecursedirs`, `tainted_markers`, or `extra_full_triggers` to suppress its own test selection.
 
-!!! warning "Strict fail-closed TOML validation, `iniconfig` INI comments, `pytest-cov` `addopts` stripping, and keys added in 0.5.0"
+!!! warning "Strict fail-closed TOML validation, `iniconfig` INI comments, and configured `addopts` reporting"
     PyRN rejects unknown keys, wrong types and invalid syntax in `.pyrn.toml`, `pyrn.toml` and the `[tool.pyrn]` section of `pyproject.toml`. Commands that read the configuration exit with code 2. Only `pyrn config init --force` can replace an invalid `.pyrn.toml`. It still reports errors in the other files. In-memory planning selects the full suite and marks test keys as unsafe to cache.
 
     Pytest INI settings follow `iniconfig` rules. Full-line comments and comments after a section header are stripped. Inline `#` and `;` characters in option values are preserved. PyRN applies supported coverage and JUnit options in `addopts` and `PYTEST_ADDOPTS` once for the whole run. Use `--no-cov` to opt out of configured coverage.
@@ -55,6 +55,8 @@ Every field of `PyrnConfig` is listed below with its TOML placement, type, and b
 | `python_functions` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level | `list[str]` (or whitespace string in INI/`ini_options`) | `["test_*"]` | Wildcard (`*`, `?`) patterns matched against test function and method names. |
 | `norecursedirs` | pytest config (`[pytest]` / `[tool.pytest]` / `[tool.pytest.ini_options]`), top-level, `[runner]` | `list[str]` (or whitespace string in INI/`ini_options`) | `["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]` | Directory name or relative path wildcard patterns skipped during test discovery and TIA (matching `pytest`'s built-in defaults; explicit overrides including `norecursedirs = []`, INI `norecursedirs =`, or `-o norecursedirs=` replace or clear defaults). |
 | `source_roots` | pytest `pythonpath`, `[tool.hatch.build.targets.wheel].packages`, `[tool.setuptools]`, `[tool.poetry].packages`, top-level, `[tia]` | `list[str]` | `[]` (+ auto `"src"` including PEP 420 namespaces when `src/` contains Python files and no `src/__init__.py`, plus repo root) | Source directories stripped when mapping file paths to dotted Python module names. Explicit entries in `.pyrn.toml` / `[tool.pyrn]` override auto-extracted roots; repo-root module names remain indexed alongside stripped source-root aliases so both package-qualified and source-root imports resolve cleanly. |
+| `backend` | top-level, `[runner]` | `"auto"` \| `"pyrn"` \| `"pytest"` | `"auto"` | Default execution backend for `pyrn run` (`"auto"` delegates interactive/inspection flags and `<= 2`-file cold runs to native `pytest` while using PyRN workers for multi-file, TIA, cached, or daemon runs). Overridden by `--backend`. |
+| `pytest_files` | `[runner]` | `list[str]` | `[]` | Repository-relative test file paths, directory prefixes, or segment-aware glob patterns quarantined to execute via native `pytest` while remaining files run on PyRN workers (merged with CLI `--pytest-files`; bypassed by `pyrn qualify`). |
 | `pure_autouse_guards` | top-level, `[runner]` | `list[str]` | `[]` | Names of `conftest.py` autouse fixtures you have verified as pure database guards. Under `smart_fixture_scoped`, TIA treats their local imports as database-conditional. Pytest still runs the fixtures. |
 | `xdist_worker_id` | `[runner]` | `bool` | `false` | Set `PYTEST_XDIST_WORKER=gw<slot>` before worker startup. See [per-worker resources](ci-adoption.md#per-worker-resources). |
 | `follow_python_children` | `[runner]` | `bool` | `false` | Verify input files for supported [isolated Python children](tia.md#isolated-python-children) launched through the wheel's `pyrn.child` API. [New in 0.7.0](changelog.md#070-2026-12-14). |
@@ -181,6 +183,31 @@ their usual checks. This setting affects package grouping only. Recheck the decl
 after dependency upgrades. Declaring a real package fixture could cause it to run once per
 worker and change test results.
 
+### Execution backend and hybrid quarantine lane
+
+Configure `[runner].backend` (also accepted top-level as `backend`) to set the default backend for
+`pyrn run`: `"auto"` (default), `"pyrn"`, or `"pytest"`. To route specific incompatible files to
+native `pytest` while keeping the rest of the suite parallel on PyRN workers, declare repository-relative
+paths, directory prefixes, or segment-aware glob patterns under `[runner].pytest_files` (or
+`[tool.pyrn.runner]` in `pyproject.toml`; `pytest_files` is strictly a `[runner]` key and is not
+accepted top-level):
+
+```toml
+[runner]
+backend = "auto"
+pytest_files = [
+  "tests/legacy/test_global_state.py",
+  "tests/plugins/*",
+]
+```
+
+CLI `--backend` overrides `[runner].backend`, and repeatable `--pytest-files <PATTERN>` flags merge
+with `[runner].pytest_files`. `pyrn qualify` always bypasses `pytest_files` so both legs test pure
+native `pytest` against pure PyRN workers. See
+[Native `pytest` backend](execution-engine.md#native-pytest-backend) and
+[Hybrid `pytest` quarantine lane](execution-engine.md#hybrid-pytest-quarantine-lane) for routing and
+fail-closed rules.
+
 ### Standalone `.pyrn.toml` example
 
 ```toml
@@ -203,6 +230,8 @@ tainted_markers = ["live_cluster", "postgresql"]
 tainted_fixtures = ["live_server", "external_cluster"]
 
 [runner]
+backend = "auto"
+pytest_files = []
 max_workers = 8
 worker_mem_mb = 350
 pure_autouse_guards = ["_reset_in_memory_registry"]

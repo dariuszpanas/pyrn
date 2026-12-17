@@ -19,7 +19,11 @@ env_allowlist_prefixes = ["DJANGO_"]
 extra_full_triggers = []
 
 [runner]
+# Execution backend: "auto" (default), "pyrn", or "pytest"
+# backend = "auto"
+# Optional repo-relative test file paths or globs quarantined to native pytest
+# pytest_files = []
 # Estimated per-worker memory footprint in MiB for container OOM protection
 worker_mem_mb = 300
-# Optional opt-in pure/DB-conditional autouse fixtures eligible for the direct fast-path
+# Optional opt-in pure/DB-conditional autouse fixtures verified safe for fixture-scoped TIA
 pure_autouse_guards = []

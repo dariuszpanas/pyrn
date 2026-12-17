@@ -1,6 +1,27 @@
 # Execution engine
 
-`pyrn-runner` (`crates/pyrn-runner`) is an async Tokio supervisor controlling a pool of isolated, persistent Python workers (`crates/pyrn-runner/python/pyrn_worker.py`) over authenticated loopback TCP NDJSON. The same execution pool powers both one-shot cold runs (`pyrn run`) and persistent warm daemon runs (`pyrn daemon start` + `pyrn run --daemon`).
+`pyrn-runner` (`crates/pyrn-runner`) is an async Tokio supervisor controlling a pool of isolated, persistent Python workers (`crates/pyrn-runner/python/pyrn_worker.py`) over authenticated loopback TCP NDJSON, alongside a native single-process `pytest` backend (`crates/pyrn-runner/src/pytest_backend.rs`) and per-file hybrid quarantine orchestrator (`crates/pyrn-runner/src/hybrid.rs`). The worker pool powers both one-shot cold runs (`pyrn run`) and persistent warm daemon runs (`pyrn daemon start` + `pyrn run --daemon`).
+
+## Native `pytest` backend
+
+`pyrn run --backend <auto|pyrn|pytest>` (defaulting to `[runner].backend = "auto"`) integrates native `python -m pytest` execution directly into `pyrn-runner` without starting PyRN worker pools:
+
+- **Two execution paths (`pytest_backend.rs`)**:
+  - **Interactive / inspection TTY passthrough** (`--pdb`, bare `--markers`, `--fixtures`, `--fixtures-per-test`, `-- --trace`): spawns `python -m pytest` directly with inherited TTY stdio, caller CWD, resolved Python interpreter, and process-tree cleanup (`pyrn-win32` Job Objects on Windows, Unix process groups on POSIX). Rejected with exit `2` when combined with `--backend=pyrn`, structured output flags (`--json`, `--ndjson`, `--receipt-out`, `--json-out`, `--metrics-kv`), or explicit CLI `--cov*`.
+  - **Structured single-process runner (`NATIVE_PYTEST_RUNNER_PY`)**: used for explicit `--backend=pytest`, 100%-matched hybrid runs, and `Auto` tiny cold runs. Drives `pytest.main(...)` in-process through a minimal self-contained plugin to emit normalized `RunReport` outcomes, timings, warnings, subtest diagnostics, collection skips/errors, live NDJSON/progress streaming, optional `coverage.py` (`COVERAGE_CORE=sysmon`) data, JUnit XML, and shared `LastFailedStore` updates.
+- **`Auto` tiny cold threshold (`AUTO_TINY_MAX_TEST_FILES = 2`)**: Under `--backend=auto`, cold runs discovering `<= 2` test files route to `AutoTinyCold` native `pytest` to eliminate worker-pool startup overhead on single-file and two-file TDD loops. On `AutoTinyCold`, runtime-floor validation (Python `>= 3.12`, pytest `>= 8.4`) runs in-process inside the runner subprocess—avoiding a redundant upfront Python probe—and coverage output cleanup is deferred until runtime-floor validation passes.
+- **PyRN-runtime features that stay on PyRN in `Auto`**: `Auto` always keeps runs on PyRN's isolated worker pool whenever any PyRN-specific feature is active: explicit `-w > 1`, `--daemon`, `--cache`, `--tia`, `--trace`, `--reruns`, `--lf`, `--ff`, `[runner].xdist_worker_id = true`, `[runner].follow_python_children = true`, configured `django_settings_module`, or caller-supplied `explicit_nodeids_by_file`.
+- **Parity, isolation, and recovery**: Pins authoritative pytest configuration (`--rootdir`, `-c`, `--confcutdir` with symlink canonicalization), forwards `.pyrn.toml` discovery overrides via `-o`, sanitizes managed flags in explicit `addopts` overrides, enforces the per-test watchdog (`--test-timeout`) with Windows Job Object / Unix process-group termination, aggregates subtest diagnostics, and recovers streamed results plus `LastFailedStore` state if the native `pytest` process crashes mid-run.
+
+## Hybrid `pytest` quarantine lane
+
+When `[runner].pytest_files` or CLI `--pytest-files <PATTERN>` is configured, `crates/pyrn-runner/src/hybrid.rs` partitions discovered repo-relative POSIX test files into a PyRN parallel worker lane and a native `pytest` quarantine lane:
+
+- **Pattern matching**: Supports exact repo-relative paths (`tests/test_legacy.py`), directory prefixes (`tests/legacy`), and segment-aware glob patterns (`tests/legacy/*.py`, `tests/**/test_old_*.py`). CLI `--pytest-files` values passed from a subdirectory are rebased relative to `--repo`.
+- **Fast paths**: If `0` discovered files match, execution continues unchanged on the normal path with zero overhead. If `100%` of discovered files match, the run delegates directly to the native `pytest` backend.
+- **Fail-closed guards (`HybridLaneSummary.skipped_reason`)**: Hybrid splitting is skipped fail-closed with a warning and diagnostic reason whenever splitting would break whole-suite semantics or conflict with active execution modes: `CollectionScope::PerWorker` or `CollectionScope::Serial` (whole-suite collection hooks), `--backend=pytest` (already pure native pytest), `--daemon`, `--cache`, `--tia`, `--trace`, `--reruns`, `--stepwise`, interactive/inspection flags, configured `addopts` positional targets, cross-lane explicit `file::nodeid` selectors, or caller-supplied `explicit_nodeids_by_file`.
+- **Unified merging and reporting**: Executes the PyRN lane and native `pytest` lane, merges normalized `RunReport` counts, failures, warnings, timings, and exit codes, updates `LastFailedStore` atomically across both lanes, emits a single JUnit XML / JSON / NDJSON stream, combines all coverage shards once before enforcing `--cov-fail-under`, and prints a 1-line `Hybrid` lane summary in human output.
+- **Bypass in `pyrn qualify`**: `pyrn qualify` sets `disable_hybrid_lane = true` so differential parity always tests pure native `pytest` against pure PyRN workers.
 
 ## Architecture and control plane
 
@@ -528,9 +549,9 @@ messages before sharing a report, since they can include application data.
 
 ## Built-in `--cov-sysmon` coverage
 
-!!! note "Unreleased"
+!!! note "New in 0.8.0"
     When pytest-cov is installed and would normally load, PyRN
-    [preserves its `no_cover` marker and fixture](changelog.md#unreleased).
+    [preserves its `no_cover` marker and fixture](changelog.md#080-2026-12-17).
     Use `@pytest.mark.no_cover` or request the `no_cover` fixture to pause
     measurement during the test call. Setup and teardown still count. Both forms
     work with strict markers and warnings treated as errors. Explicitly disabling

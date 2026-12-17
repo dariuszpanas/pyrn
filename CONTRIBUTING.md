@@ -18,8 +18,8 @@ or a focused fix is welcome. Please follow the [Code of conduct](CODE_OF_CONDUCT
 | Path | Responsibility |
 | --- | --- |
 | `crates/pyrn-core` | Pure-Rust in-memory TIA, symbol-level AST diff, BLAKE3 cache keys, config loader, receipts, optional `fs`/`cache`/`process` features |
-| `crates/pyrn-runner` | Cold and persistent warm-pool worker supervisor, container-aware resource budgeter, SQLite template cloning, tracing, `--cov-sysmon`, `pyrn doctor` |
-| `crates/pyrn-cli` | Standalone `pyrn` CLI (`run`, `plan`, `pre-push`, `daemon`, `cache`, `config`, `doctor`, `replay-git`, `self`, `completion`) |
+| `crates/pyrn-runner` | Cold and persistent warm-pool worker supervisor, native `pytest` backend, hybrid quarantine lane, `qualify` parity engine, `pyrn_runner::facade` API, container-aware resource budgeter, SQLite template cloning, tracing, `--cov-sysmon`, `pyrn doctor` |
+| `crates/pyrn-cli` | Standalone `pyrn` CLI (`run`, `qualify`, `pre-push`, `plan`, `daemon`, `cache`, `config`, `doctor`, `replay-git`, `self`, `completion`) |
 | `crates/pyrn-win32` | NTFS file identity and change times, worker job objects |
 | `src/pyrn/` & `scripts/native_wheel.py` | Zero-dependency `py3-none-<platform>` Python launcher wheel |
 | `docs/` & `zensical.toml` | Zensical documentation site and `scripts/check_docs.py` link verifier |

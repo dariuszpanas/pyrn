@@ -1,6 +1,6 @@
 # Command reference
 
-`pyrn` exposes ten subcommand groups covering test execution, pure in-memory Test Impact Analysis, pre-push revision validation, warm worker pool lifecycle, content-addressed cache maintenance, configuration inspection/scaffolding, environment diagnostics, read-only Git history replay, self-management, and shell completions.
+`pyrn` exposes eleven subcommand groups covering test execution, differential parity qualification, pure in-memory Test Impact Analysis, pre-push revision validation, warm worker pool lifecycle, content-addressed cache maintenance, configuration inspection/scaffolding, environment diagnostics, read-only Git history replay, self-management, and shell completions.
 
 Run `pyrn <command> --help` (or `pyrn <group> <subcommand> --help`) to inspect the exact options supported by your installed binary.
 
@@ -8,7 +8,8 @@ Run `pyrn <command> --help` (or `pyrn <group> <subcommand> --help`) to inspect t
 
 | Command | Purpose | Executes tests | Reads Git |
 | --- | --- | --- | --- |
-| [`pyrn run`](#pyrn-run) | Execute tests in isolated cold or warm-daemon workers with optional `--tia` and `--cache`. | Yes (unless 100% CAS hit) | With `--tia`/`--cache` (`git ls-files` when `.git` exists; `git cat-file` symbol diff with `--base`) |
+| [`pyrn run`](#pyrn-run) | Execute tests via `--backend=auto\|pyrn\|pytest` (isolated cold or warm-daemon workers, native `pytest`, or hybrid `--pytest-files` quarantine) with optional `--tia` and experimental `--cache`. | Yes (unless 100% CAS hit) | With `--tia`/`--cache` (`git ls-files` when `.git` exists; `git cat-file` symbol diff with `--base`) |
+| [`pyrn qualify`](#pyrn-qualify) | Compare native `pytest` against pure `pyrn` workers on the exact same test selection and report parity, timing speedup, and `quarantine_candidates`. | Yes (both legs, isolated caches) | No |
 | [`pyrn plan`](#pyrn-plan) | Pure in-memory symbol-level TIA and cache-key planning. | No | Read-only (`git ls-files` when `.git` exists; `git cat-file` symbol diff with `--base`) |
 | [`pyrn pre-push`](#pyrn-pre-push) | Validate the outgoing revision range supplied by pre-commit or Git. | Yes (unless no impact/CAS hit) | Yes (read-only) |
 | [`pyrn daemon start`](#pyrn-daemon-start) | Run a persistent warm Python worker pool in the foreground. | Serves `pyrn run --daemon` | No |
@@ -86,11 +87,11 @@ Every subcommand follows one deterministic exit code contract:
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | All selected tests passed (`pass`), every failing test passed on rerun (`flaky`), or an informational/management command succeeded (`plan`, `daemon start`, running `daemon status`, `daemon stop`, `cache status`/`stats`, `cache prune`, `cache clear`, healthy `doctor`, `replay-git`). |
-| `1` | Deterministic test failure, setup/teardown error, worker crash, or timeout (`failed` / `timed_out`), `pyrn daemon status` when no active daemon is running, or `pyrn doctor` when Python or `pytest` is missing/unusable. |
-| `2` | Collection error (pytest exit code 2 parity), invalid CLI arguments, invalid `--role` / `--tier` / `--workers` value, missing repository or target file path, malformed `file::nodeid` selector, missing daemon on `daemon stop`, missing `coverage` or malformed `--cov-config`, missing native executable in the Python launcher, or any other configuration/operational error. |
+| `0` | All selected tests passed (`pass`), every failing test passed on rerun (`flaky`), `pyrn qualify` verified full parity, or an informational/management command succeeded (`plan`, `daemon start`, running `daemon status`, `daemon stop`, `cache status`/`stats`, `cache prune`, `cache clear`, healthy `doctor`, `replay-git`). |
+| `1` | Deterministic test failure, setup/teardown error, worker crash, or timeout (`failed` / `timed_out`), `pyrn qualify` parity divergence, `pyrn daemon status` when no active daemon is running, or `pyrn doctor` when Python or `pytest` is missing/unusable. |
+| `2` | Collection error (pytest exit code 2 parity, including shared collection errors in `pyrn qualify`), invalid CLI arguments, invalid `--role` / `--tier` / `--workers` / `--backend` value, missing repository or target file path, malformed `file::nodeid` selector, missing daemon on `daemon stop`, missing `coverage` or malformed `--cov-config`, missing native executable in the Python launcher, or any other configuration/operational error. |
 | `4` | Pytest usage error such as an invalid `-m` / `-k` filter expression or a missing explicit `file::nodeid` target during collection (pytest exit code 4 parity). |
-| `5` | Unexpected empty collection, including a filter matching nothing. Use `--allow-empty` or `--no-tests-exit-code 0` to allow it. A verified zero-impact plan and actual cache hits still succeed. |
+| `5` | Unexpected empty collection (including shared empty collection in `pyrn qualify` or a filter matching nothing). Use `--allow-empty` or `--no-tests-exit-code 0` to allow it. A verified zero-impact plan and actual cache hits still succeed. |
 
 Stream conventions:
 
@@ -119,10 +120,13 @@ the directory where you launched the command. Pass
 
 ## `pyrn run`
 
-!!! note "Unreleased"
-    Implicit execution, exit 5 on unexpected empty collection, configured
-    reporting and the new cache behavior apply to the development build.
-    Check the installed CLI version before using these defaults in CI.
+!!! note "Changed in 0.8.0"
+    PyRN 0.8.0 adds implicit `run`, exit `5` on unexpected empty collection,
+    configured coverage/JUnit reporting, the native `pytest` backend
+    (`--backend=auto|pyrn|pytest`), per-file hybrid quarantine (`--pytest-files`),
+    `Summed test phase time` / active-worker `Worker balance` diagnostics, and
+    the call-based experimental `--cache` behavior. Check the installed CLI
+    version before relying on these defaults in CI.
 
 Execute pytest targets across an isolated cold worker pool or a running warm daemon, optionally combining symbol-level TIA (`--tia`), SQLite WAL CAS caching (`--cache`), PEP 669 + PEP 578 + `os.environ` tracing (`--trace`), flake reruns (`--reruns`), and Python 3.12+ `sys.monitoring` coverage (`--cov-sysmon`).
 
@@ -177,9 +181,21 @@ Positional arguments before `--` are treated as target test files, directories, 
 pyrn run tests/unit/test_billing.py::TestInvoice::test_tax[eu] -vv --durations=20 -- --setup-show
 ```
 
-PyRN uses `--trace` for dependency tracing. Interactive debugging needs
-a foreground terminal. Use `python -m pytest --pdb` to debug a failure or
-`python -m pytest --trace` to stop at the start of each test.
+PyRN reserves top-level `--trace` for dependency tracing. Under `--backend=auto` (the default)
+or `--backend=pytest`, interactive debugging and inspection flags delegate directly to native
+`python -m pytest` with inherited TTY stdio:
+
+```sh
+pyrn --pdb tests/test_billing.py
+pyrn -- --trace tests/test_billing.py
+pyrn --markers
+pyrn --fixtures tests/test_billing.py
+pyrn --fixtures-per-test tests/test_billing.py
+```
+
+Interactive/inspection passthrough is rejected with exit code `2` when combined with
+`--backend=pyrn`, structured output flags (`--json`, `--ndjson`, `--receipt-out`, `--json-out`,
+`--metrics-kv`), or explicit CLI `--cov*` flags.
 
 If permissions prevent creating the cache directory, an ordinary run uses
 temporary storage and warns on stderr. The next run cannot reuse that
@@ -196,8 +212,10 @@ location. PyRN stops if the coverage database would disappear after the run.
 | `--tia` | — | — | `false` | Enable symbol-level TIA (`pyrn-core`) to select only impacted test files. |
 | `--base <BASE>` | — | — | unset (`HEAD` if `--tia` without `--changed`) | Git base ref for read-only symbol diffing (e.g., `HEAD`, `main`, `origin/main`). Implies `--tia`. |
 | `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Implies `--tia`, marks present paths `ChangedSymbols::All` and absent paths `ChangedSymbols::Deleted`, and still consults `--base` when supplied for base-tree policy/Django authority. |
-| `--cache` | — | — | `false` | Cache test results by role in SQLite. Cache-only tracing can stop if a plugin or session hook prevents reuse. Add `--trace` or `--trace-out` for a complete trace of executed tests. |
-| `--daemon` | — | — | `false` | Route test execution through a running warm daemon for `(role, repo, python)`. |
+| `--cache` | — | — | `false` | Enable experimental, best-effort SQLite WAL content-addressed test result caching (`CasTestCache`); declines reuse when suites mutate plugins, read `os.getcwd()`/`os.environ` at startup, or require session finalization. Cache-only tracing can stop early if a session cannot save results; add `--trace` or `--trace-out` for a complete trace. Incompatible with `--backend=pytest`. |
+| `--daemon` | — | — | `false` | Route test execution through a running warm daemon for `(role, repo, python)`. Incompatible with `--backend=pytest`. |
+| `--backend <MODE>` | — | — | `[runner].backend` (`auto`) | Execution backend: `auto`, `pyrn`, or `pytest`. Under `auto`, interactive/inspection flags (`--pdb`, `--markers`, `--fixtures`, `--fixtures-per-test`, `-- --trace`) and `<= 2`-file cold runs without PyRN-only options delegate to native `pytest` (with deferred in-process runtime-floor validation on `auto` tiny cold runs), while multi-file, TIA, cached, or daemon runs use PyRN workers. Explicit `--backend=pytest` rejects `--daemon`, `--cache`, `--tia`, `--trace`, `--reruns`, and `-w > 1` with exit code `2`. |
+| `--pytest-files <PATTERN>` | — | — | empty | Test file path, directory prefix, or segment-aware glob pattern quarantined to native `pytest` while remaining files execute on PyRN workers (repeatable; merged with `[runner].pytest_files` and rebased relative to `--repo` when invoked from a subdirectory). See [Hybrid `pytest` quarantine lane](execution-engine.md#hybrid-pytest-quarantine-lane). |
 | `--role <ROLE>` | — | — | `agent` | Cache and daemon isolation role: `agent` or `verify`. |
 | `--tier <TIER>` | — | — | `strict` | TIA/cache confidence tier: `strict` (`strict_impacted`), `transitive` (`transitive_impacted`), or `full` (`full_verified`). |
 | `--workers <WORKERS>` | `-w`, `-n` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Worker count: `auto` (physical cores + cgroup CPU/memory budget) or positive integer `>= 1`. |
@@ -219,7 +237,7 @@ location. PyRN stops if the coverage database would disappear after the run.
 | `--metrics-prefix <PREFIX>` | — | `PYRN_METRICS_PREFIX` | `PYRN_METRIC` | Prefix for `--metrics-kv` output. |
 | `--receipt-out <PATH>` | — | — | unset | Write bounded `<= 2,048 B` `CompactReceipt` JSON (`pyrn.receipt.v1`) to `PATH`. |
 | `--json-out <PATH>` | — | — | unset | Write a detailed JSON report to `PATH`, with `impact`, `full_fallback_reasons` (when TIA is active), and `cas_reads_bypassed` (when caching or CAS bypass is active). The report omits the daemon's internal startup environment. |
-| `--junitxml <PATH>` | — | — | unset | Write standard XML 1.0 JUnit report (`<testsuites>` / `<testsuite>` / `<testcase>`) to `PATH`, including cached and flaky test metadata. |
+| `--junitxml <PATH>` | `--junit-xml` | — | unset | Write standard XML 1.0 JUnit report (`<testsuites>` / `<testsuite>` / `<testcase>`) to `PATH`, including cached and flaky test metadata. |
 | `--junit-suite-name <NAME>` | — | — | `pyrn` | Suite name recorded in `--junitxml` output. |
 | `--json` | — | — | `false` | Print structured `pyrn.v1` JSON envelope (receipt, budget, metrics, impact) to `stdout`. |
 | `--ndjson` | — | — | `false` | Stream `StreamEvent` NDJSON lines to `stdout` (suppresses human summary and `--metrics-kv`). |
@@ -257,17 +275,18 @@ location. PyRN stops if the coverage database would disappear after the run.
 | `--no-fast-path` | — | — | `false` | Compatibility flag. All executed tests use the full pytest protocol. |
 | `--no-shard-heavy` | — | — | `false` | Disable deterministic sub-file sharding for heavy-tail files. |
 | `--no-sqlite-template` | — | — | `false` | Disable SQLite `:memory:` and file-backed migration template cloning. |
-| `--top-slow <N>` | `--durations` | — | `5` | Number of timings to show. `--durations=0` shows all timings. `--top-slow 0` disables timing diagnostics. |
+| `--top-slow <N>` | — | — | `5` (or `0` under `-q`) | Number of slowest tests and files shown in the Diagnostics panel (`Summed test phase time`, active-worker `Worker balance`, and slow tables). Use `0` to disable timing diagnostics. |
+| `--durations <N>` | — | — | unset | Separate pytest-compatible flag overriding `--top-slow`. Use `--durations=0` to show all timings. |
 | `--show-failures <N>` | — | — | `20` | Maximum failure/fault/flake entries printed in human diagnostics. |
 | `--tb <STYLE>` | — | — | `auto` | Failure and collection-error traceback format: `auto` (compact trailing lines + captured sections; expands under `-vv`), `short`, `native` (Python traceback), `long`/`full` (complete untruncated output), `line` (single-line summary), or `no` (headers only). |
 | `--progress <MODE>` | — | — | `auto` | Select `auto`, `log` or `off` for progress on stderr. |
-| `--verbose` | `-v` / `-vv` | — | `0` | Show per-test output and forward verbosity to pytest for expanded assertion details. |
-| `--quiet` | `-q` | — | `false` | Decrease output verbosity (suppresses the `Diagnostics` panel unless `--top-slow`/`--durations` is explicitly set). |
+| `--verbose` | `-v` / `-vv` | — | `0` | Show per-test output and forward verbosity to pytest for expanded assertion details (repeatable count). |
+| `--quiet` | `-q` | — | `0` | Decrease output verbosity (repeatable count; suppresses the `Diagnostics` panel unless `--top-slow`/`--durations` is explicitly set). |
 | `--no-capture` | `-s` | — | `false` | Disable pytest stdout/stderr capture (`-s` / `--capture=no`) and stream live worker stdout in human mode (suppressed under `--json` / `--ndjson`). Supported in both cold and `--daemon` runs. |
 | `--capture <METHOD>` | — | — | pytest default (`fd`) | Pytest capture method (`fd`, `sys`, `no`, or `tee-sys`). `--capture=no` streams live worker stdout in human mode. Supported in both cold and `--daemon` runs. |
 | `--override-ini <KEY=VAL>` | `-o` | — | empty | Override a pytest ini option (repeatable; honored by Rust test discovery—including empty `-o testpaths=` / `-o norecursedirs=`—and forwarded to cold and `--daemon` workers as `-o KEY=VAL`). |
 | `--pythonwarnings <SPEC>` | `-W` | — | empty | Forward a Python warning filter to cold and `--daemon` workers (repeatable; e.g., `-W error`). |
-| `--disable-warnings` | — | — | off | Keep the [pytest warning count](execution-engine.md#pytest-warnings) in the terminal and details in JSON. Does not change which warnings are errors. |
+| `--disable-warnings` | `--disable-pytest-warnings` | — | `false` | Keep the [pytest warning count](execution-engine.md#pytest-warnings) in the terminal and details in JSON. Does not change which warnings are errors. |
 
 ### Following a run
 
@@ -320,6 +339,36 @@ need more space.
     `--trace-out <PATH>` enables tracing and writes the merged observations.
 
 See [Execution engine](execution-engine.md), [Test Impact Analysis](tia.md), [Content-addressed caching](caching.md), and [Receipts and telemetry](receipts-and-telemetry.md) for detailed semantics.
+
+---
+
+## `pyrn qualify`
+
+Execute the exact same test selection through both native `pytest` (`BackendMode::Pytest`) and pure `pyrn` workers (`BackendMode::Pyrn`) to verify differential parity across normalized node IDs, per-node outcomes, collection status, exit codes, and wall-clock speedup.
+
+```sh
+pyrn qualify [OPTIONS] [TARGETS]... [-- <EXTRA_PYTEST_ARGS>...]
+```
+
+Key guarantees and rules:
+
+- **Isolated ephemeral caches:** Each leg runs with its own ephemeral PyRN `cache_dir` and pytest `cache_dir` (and without `--cache`, `--tia`, `--daemon`, `--reruns`, or `--trace`) so leg 1 cannot mutate persistent user state or bleed into leg 2.
+- **Hybrid lane bypass:** `pyrn qualify` always ignores `[runner].pytest_files` so both legs measure true pure `pytest` vs pure `pyrn` parity (including re-checking previously quarantined files).
+- **Collection-only parity:** Passing `-- --collect-only`, `-- --co`, or `-- --collectonly` compares normalized collected node IDs, counts, and collection errors without running test bodies.
+- **Rejected stateful / fail-fast / interactive flags:** Flags that break cross-leg determinism or require interactive TTY input—`-x`/`--exitfirst`, `--maxfail > 0`, `--lf`/`--last-failed`, `--ff`/`--failed-first`, `--sw`/`--stepwise`/`--stepwise-skip`/`--stepwise-reset`, `--pdb`, `--trace`, `--markers`, `--fixtures`, `--fixtures-per-test`, and `--funcargs`—are rejected with exit code `2` before either leg starts (checked across config `addopts`, `-o addopts=...`, `PYTEST_ADDOPTS`, and passthrough args).
+- **Normalized diffing & quarantine candidates:** Normalizes node ID paths to POSIX repo-relative form, flags `false_green`, `outcome_mismatch`, `missing_in_pyrn`, `extra_in_pyrn`, `count_mismatch`, `collection_error_mismatch`, and `exit_code_mismatch`, and emits deduplicated diverging files under `quarantine_candidates` ready to paste into `[runner].pytest_files`.
+- **Exit codes:** `0` when both legs agree cleanly; `1` on any parity divergence; `2` on invalid usage or identical collection failure in both backends; `5` when both backends collect zero tests.
+
+### Options
+
+| Flag | Short / Alias | Env var | Default | Description |
+| --- | --- | --- | --- | --- |
+| `--repo <REPO>` | `--project`, `--rootdir` | — | inferred | Target repository root directory. |
+| `--python <PYTHON>` | — | `PYRN_PYTHON` | auto-detected | Python interpreter executable used by both legs. |
+| `--workers <WORKERS>` | `-w`, `-n` | `PYRN_MAX_WORKERS` (cap under `auto`) | `auto` | Worker count for the `pyrn` leg (`auto` or positive integer `>= 1`). |
+| `--json` | — | — | `false` | Emit structured `pyrn.v1` JSON qualification report (`"command": "qualify"` with flattened `QualifyReport` fields) to `stdout`. |
+| `[TARGETS]...` | — | — | inferred | Target test files, directories, or pytest nodeids executed identically by both legs. |
+| `-- <EXTRA_PYTEST_ARGS>...` | — | — | empty | Extra pytest arguments forwarded identically to both `pytest` and `pyrn` (e.g., `-- -m "not slow"` or `-- --collect-only`). |
 
 ---
 
@@ -541,7 +590,7 @@ pyrn self update [--dry-run] [--version <VERSION>] [--json]
 | --- | --- | --- | --- |
 | `status`, `update` | `--json` | `false` | Emit structured `pyrn.v1` JSON (`self.status` or `self.update`) to `stdout`. |
 | `update` | `--dry-run` | `false` | Print the planned update command without modifying the installation. |
-| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.7.0` or `v0.7.0`). |
+| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.8.0` or `v0.8.0`). |
 
 ---
 

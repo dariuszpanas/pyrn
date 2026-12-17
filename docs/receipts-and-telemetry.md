@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- |
 | `--receipt-out <PATH>` | File | `CompactReceipt` (`pyrn.receipt.v1`) | `<= 2,048 B` hard ceiling | Gate evaluators, status checks, audit logs |
 | `--json` | `stdout` | `pyrn.v1` JSON envelope | Unbounded (compact envelope) | Scripts and CI steps reading structured output |
-| `--json-out <PATH>` | File (`pyrn run` only) | Pretty `RunReport` JSON (includes every `TestRecord`, `WorkerStats`, optional `traces`, plus `impact`, `full_fallback_reasons`, and `cas_reads_bypassed` when applicable) | Unbounded | Post-run analytics, JUnit converters, slow-test reports |
+| `--json-out <PATH>` | File (`pyrn run` only) | Pretty `RunReport` JSON (includes every `TestRecord`, `WorkerStats`, optional `traces`, `hybrid_lane`, `warnings`, `warnings_dropped`, `warnings_suppressed`, `collection_skips`, `daemon_queue_ms`, plus `impact`, `full_fallback_reasons`, and `cas_reads_bypassed` when applicable) | Unbounded | Post-run analytics, JUnit converters, slow-test reports |
 | `--ndjson` | `stdout` (`pyrn run` only) | One `StreamEvent` JSON object per line | Per-event line | Live progress UIs and streaming log parsers |
 | `--metrics-kv` | `stdout` (`run`, `plan`) | Single `<PREFIX> key=<i64> ...` line | Fixed 22 integer fields | Regex/awk CI metric scrapers |
 
@@ -239,7 +239,8 @@ All `--json` subcommands emit a versioned envelope with `"schema_version": "pyrn
 
 | Command | `"command"` value | Key top-level fields |
 | --- | --- | --- |
-| `pyrn run --json` | `"run"` | `ok`, `exit_code`, `empty_selection`, `receipt`, `receipt_bytes`, `cache_seeded`, `resource_budget`, `metrics_kv`, `impact` (plus optional `cas_reads_bypassed`, `collect_only`/`collected_nodeids`, and `coverage_reports`/`coverage_threshold_error`/`coverage_term_report`) |
+| `pyrn run --json` | `"run"` | `backend`, `ok`, `exit_code`, `empty_selection`, `receipt`, `receipt_bytes`, `cache_seeded`, `resource_budget`, `metrics_kv`, `impact` (plus optional `hybrid_lane`, `cas_reads_bypassed`, `collect_only`/`collected_nodeids`, `coverage_reports`/`coverage_threshold_error`/`coverage_term_report`, `bottlenecks`, and `warnings`/`warnings_dropped`/`warnings_suppressed`) |
+| `pyrn qualify --json` | `"qualify"` | Flattened `QualifyReport`: `ok`, `exit_code`, `pytest`, `pyrn`, `timing`, `matched_nodes`, `false_greens`, `missing_in_pyrn`, `extra_in_pyrn`, `outcome_mismatches`, `divergences`, `quarantine_candidates` |
 | `pyrn plan --json` | `"plan"` | `ok`, `env_fingerprint`, `project_fingerprint`, `parse_and_hash_ms`, `graph_build_ms`, `impact`, `selected_files`, `selected_nodeids_count`, `cache_keys_count`, `metrics_kv`, `receipt`, `receipt_bytes` |
 | `pyrn daemon status --json` | `"daemon.status"` | `running`, `daemon` (when running) or `detail` (when stopped) |
 | `pyrn daemon stop --json` | `"daemon.stop"` | `ok`, `response` |
@@ -257,4 +258,4 @@ All `--json` subcommands emit a versioned envelope with `"schema_version": "pyrn
 
 - [Command reference](commands.md) — flags controlling `--receipt-out`, `--json`, `--json-out`, `--ndjson`, and `--metrics-kv`.
 - [CI adoption](ci-adoption.md) — wiring receipts and KV metrics into GitHub Actions and merge queues.
-- [Embedding `pyrn-core`](embedding.md) — constructing `CompactReceipt` and `RunMetrics` directly in Rust.
+- [Embedding Rust APIs](embedding.md) — constructing `CompactReceipt`, `RunMetrics`, and `pyrn_runner::facade` requests directly in Rust.

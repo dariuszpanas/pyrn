@@ -90,17 +90,51 @@ this step runs the full suite using the detected worker budget.
 
 ```yaml
 - name: Run tests
-  uses: dariuszpanas/pyrn@v0.7.0
+  uses: dariuszpanas/pyrn@v0.8.0
   with:
     command: run
     tier: full
     receipt-out: artifacts/receipt.json
 ```
 
-The [0.7.0 Action](changelog.md#070-2026-12-14) installs the matching CLI and
+The [0.8.0 Action](changelog.md#080-2026-12-17) installs the matching CLI and
 [streams each test result](github-actions.md#following-long-runs) by default.
 Set `verbose: "0"` for compact updates or `quiet: "true"` for a summary without
 routine progress.
+
+## Qualify parity and quarantine legacy files (`pyrn qualify` + `pytest_files`)
+
+Before enabling PyRN across a repository with custom pytest plugins or legacy session hooks,
+verify exact differential parity against native `pytest`:
+
+```sh
+# Compare pure pytest vs pure pyrn workers on the same selection
+pyrn qualify --repo . -w auto
+
+# Machine-readable parity diff with deduplicated quarantine_candidates
+pyrn qualify --repo . -w auto --json
+```
+
+If `pyrn qualify` reports diverging files in `quarantine_candidates`, route only those files to
+native `pytest` via `.pyrn.toml` while keeping the rest of the suite parallel on PyRN workers:
+
+```toml
+[runner]
+backend = "auto"
+pytest_files = [
+  "tests/legacy/test_global_monkeypatch.py",
+  "tests/plugins/*",
+]
+```
+
+You can also test a quarantine pattern from the command line without editing `.pyrn.toml`:
+
+```sh
+pyrn run --repo . -w auto --pytest-files "tests/legacy/*"
+```
+
+`pyrn qualify` automatically bypasses `[runner].pytest_files` so you can re-check quarantined files
+later after upgrading plugins or fixing test isolation.
 
 ## Docker and Kubernetes ARC runner pods
 

@@ -7,8 +7,29 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-17
+
 ### Added
 
+- Add the native `pytest` execution backend (`--backend=auto|pyrn|pytest` and
+  `[runner].backend`) with automatic routing for `<= 2`-file cold runs and
+  interactive/inspection TTY passthrough (`--pdb`, `--markers`, `--fixtures`,
+  `--fixtures-per-test`, `-- --trace`), authoritative config pinning, subtest
+  diagnostics, mid-run crash recovery, and shared `LastFailedStore` (#581, #589).
+- Add a per-file hybrid `pytest` quarantine lane (`--pytest-files` and
+  `[runner].pytest_files`) with exact path, directory prefix, and segment-aware
+  glob matching, fail-closed guards, merged coverage/JUnit/`LastFailedStore`/reports,
+  and a 1-line `Hybrid` summary (#582).
+- Add the built-in `pyrn qualify` differential parity command comparing native
+  `pytest` against pure `pyrn` workers (bypassing `pytest_files`), flagging
+  false greens, missing/extra/mismatched nodes, collection/exit-code divergences,
+  and `quarantine_candidates` (#582).
+- Expose a thin value-typed Rust execution facade in `pyrn_runner::facade`
+  (`ExecutionRequest`, `ExecutionEvent`, `EventSink`, `ExecutionSummary`, and
+  async/blocking `execute`, `execute_with_events`, and `qualify`) (#583).
+- Extract Windows-only `windows-sys` NTFS metadata and worker Job Object FFI
+  into the dedicated `pyrn-win32` crate so `pyrn-core`, `pyrn-runner`, and
+  `pyrn-cli` keep `#![forbid(unsafe_code)]` (#539, #548).
 - Run the same downstream CLI with pytest and plain `pyrn run` to compare
   collection, failures after edits, coverage gates and JUnit results (#518).
 - Mark a test with `@pytest.mark.no_cache` to run it on every selected
@@ -23,6 +44,14 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Changed
 
+- Rename the CLI diagnostics row from `CPU breakdown` to `Summed test phase time`
+  and clarify in `--cache` CLI help and caching documentation that strict result
+  caching is experimental and best-effort (#580).
+- Rust callers that construct `PyrnConfig`, `RunReport`, `UnifiedRunOptions`, or
+  `UnifiedRunOutcome` directly need to supply the new `0.8.0` fields (#581, #582,
+  #583).
+- Refresh published hosted benchmark measurements for `0.8.0` across all five
+  reference suites and small-suite `--backend=auto` runs.
 - Let queued daemon requests start fresh workers when a previous run
   retired the entire pool. Report their session teardown failures (#524).
 - Reduce tracing callbacks in dependency loops over scalar values. Recheck
@@ -49,6 +78,11 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ### Fixed
 
+- Compute the true even-count median across active workers in `Worker balance`
+  diagnostics and exclude idle workers from median, max, straggler, and tail skew
+  calculations (#580).
+- Avoid a redundant upfront Python probe and defer coverage output cleanup until
+  runtime-floor validation passes on `--backend=auto` native `pytest` runs (#589).
 - Keep incremental collection, impact selection and cache eligibility for
   finish hooks that only report progress or perform verified local work (#575).
 - Let workers share a queue after full pytest collection. Preserve runtime

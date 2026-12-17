@@ -7,8 +7,8 @@ and exit codes.
 
 ## Prerequisites
 
-- The test environment needs **Python 3.12+ and pytest 8.4+** in the
-  development build. Install `coverage` there for coverage reports.
+- The test environment needs **Python 3.12+ and pytest 8.4+**. Install `coverage`
+  there for coverage reports.
 - The Python wheel requires Python 3.12+. The standalone CLI can select
   a different project interpreter using `--python`.
 - **Building from source:** Rust stable toolchain (edition 2024) and `uv` if building the Python
@@ -166,12 +166,14 @@ tests and files. Use `--top-slow 0` to omit that list.
     streams individual results by default.
     [More progress options](commands.md#following-a-run) · [Changelog](changelog.md#060-2026-12-12)
 
-### Check pytest plugins on your first run
+### Verify parity and check pytest plugins on your first run
 
-Start with a plain `pyrn run` in the same Python environment you use for pytest. Compare the
-collected tests, outcomes, and worker count before adding caching or a daemon. Installed plugins
-can change collection, keep files together on one worker, or prevent result reuse. If your first
-run differs from pytest or uses fewer workers than expected, check which plugins are active.
+Start with `pyrn qualify` in the same Python environment you use for pytest to run the exact same
+selection through both native `pytest` and pure `pyrn` workers and compare every node ID, outcome,
+collection error, and exit code. If any specific files diverge because of plugin or fixture
+semantics, quarantine them with `--pytest-files` (or `[runner].pytest_files` in `.pyrn.toml`) so
+they run on native `pytest` while the rest of the suite runs in parallel on PyRN workers. If
+`pyrn run` uses fewer workers than expected, check which plugins or package fixtures are active.
 [Diagnose pytest plugin compatibility](troubleshooting.md#pytest-plugin-compatibility)
 
 ### Stable exit codes

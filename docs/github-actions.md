@@ -14,11 +14,11 @@ PyRN detects a project `.venv`. You can also set the `python` input.
 
 ## Selecting the pyrn version
 
-!!! note "Unreleased"
-    The development Action defaults to failing empty test selections. For a
-    workflow pinned to 0.7.0, set `fail-on-empty: true` explicitly.
+!!! note "Changed in 0.8.0"
+    Starting in 0.8.0, the Action defaults to failing empty test selections (`fail-on-empty: true`).
+    For a workflow pinned to `v0.7.0`, set `fail-on-empty: true` explicitly.
 
-Use `dariuszpanas/pyrn@v0.7.0` to install the 0.7.0 CLI. When you omit `version`,
+Use `dariuszpanas/pyrn@v0.8.0` to install the 0.8.0 CLI. When you omit `version`,
 the Action reads the package version from its own checkout. Even `@main` downloads
 a published binary. Set `version` explicitly to select a different release.
 
@@ -28,7 +28,7 @@ a published binary. Set `version` explicitly to select a different release.
 
 ## Following long runs
 
-The [0.7.0 Action](changelog.md#070-2026-12-14) defaults to `verbose: "1"` and
+The [0.8.0 Action](changelog.md#080-2026-12-17) defaults to `verbose: "1"` and
 `progress: auto`. GitHub Actions selects line-by-line output automatically.
 Test IDs, outcomes, durations and whole percentages appear on stderr as tests
 finish. PyRN keeps each result on one line so you can search for a full test
@@ -62,7 +62,7 @@ includes checkout, dependency installation and a pinned Action commit.
 ```yaml
 - name: Run pytest suite via pyrn
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.7.0
+  uses: dariuszpanas/pyrn@v0.8.0
   with:
     command: run
     workers: "4"
@@ -106,7 +106,7 @@ also previews the selection.
       pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-
 
 - name: Run impacted tests with CAS cache
-  uses: dariuszpanas/pyrn@v0.7.0
+  uses: dariuszpanas/pyrn@v0.8.0
   with:
     command: run
     tia: "true"
@@ -152,7 +152,7 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
 
 - name: Run impacted tests and update dynamic trace
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.7.0
+  uses: dariuszpanas/pyrn@v0.8.0
   with:
     command: run
     tia: "true"
@@ -214,7 +214,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `cov-report` | `""` | Newline-separated post-merge coverage report specs (`--cov-report`; e.g., `none`, `term-missing`, `xml:coverage.xml`, `json:coverage.json`, `html:htmlcov`; implies `--cov-sysmon`). |
 | `cov-fail-under` | `""` | Minimum coverage percentage required to pass (`--cov-fail-under`; exits `1` when below threshold; implies `--cov-sysmon`). |
 | `allow-partial-cov` | `"false"` | Explicitly allow combining `cache: "true"` or `tia: "true"` with coverage capture (`--allow-partial-cov`). |
-| `no-cov` | `"false"` | Override and disable coverage capture enabled by CLI/action `cov-*` inputs (`--no-cov`; note `pytest-cov` flags in `addopts` / `PYTEST_ADDOPTS` are already stripped automatically). |
+| `no-cov` | `"false"` | Override and disable coverage capture, including `pytest-cov` options from `addopts` / `PYTEST_ADDOPTS` and Action `cov-*` inputs (`--no-cov`). |
 | `tia` | `"false"` | Enable symbol-level Test Impact Analysis for `run`. |
 | `base` | `""` | Git base ref for TIA symbol diffing (e.g., `origin/main`). |
 | `changed` | `""` | Comma- or newline-separated explicit changed repository-relative paths. |
@@ -225,7 +225,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `trace-in` | `""` | Pre-existing dynamic trace JSON path to refine TIA edges and cache keys (`--trace-in`; supported by `run` and `plan`). |
 | `trace-granularity` | `""` | Dynamic tracing granularity for `run`: `file` (default), `test`, or `symbol` (`--trace-granularity`). |
 | `trace-symbols` | `"false"` | Enable per-symbol `rel_path::qualname` tracing when tracing is active (`--trace-symbols`). |
-| `cache` | `"false"` | Enable role-segregated SQLite WAL CAS test cache for `run`. |
+| `cache` | `"false"` | Enable experimental, best-effort role-segregated SQLite WAL CAS test cache for `run`. |
 | `cache-dir` | `""` | Override base cache directory (pair with `actions/cache`). |
 | `commit-sha` | `""` | Commit SHA metadata recorded when seeding CAS cache entries (`--commit-sha`). |
 | `reruns` | `"0"` | Auto-rerun failing tests up to `N` times (`ExecVerdict::Flaky`). |
@@ -259,6 +259,13 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `extra-args` | `""` | Extra pytest arguments forwarded after `--` (supports multiline inputs, quoted arguments, and Windows backslash paths). |
 | `version` | `""` | Install a specific release. An empty value uses the version in the Action checkout. See the [v0.5.0 exception](#selecting-the-pyrn-version). |
 | `step-summary` | `"true"` | Append a structured Markdown summary table to `$GITHUB_STEP_SUMMARY`. |
+
+!!! tip "Backend selection, hybrid quarantine, and `pyrn qualify` in GitHub Actions"
+    `action.yml` exposes `command: run | plan | doctor | config`. To configure the execution
+    backend or hybrid quarantine lane for Action-driven runs, set `[runner].backend` and
+    `[runner].pytest_files` in `.pyrn.toml` (or `[tool.pyrn.runner]` in `pyproject.toml`). Because
+    the Action adds the verified `pyrn` binary to `GITHUB_PATH`, subsequent shell steps can invoke
+    `pyrn qualify`, `pyrn run --backend ...`, or `pyrn run --pytest-files ...` directly.
 
 ## Action outputs
 
