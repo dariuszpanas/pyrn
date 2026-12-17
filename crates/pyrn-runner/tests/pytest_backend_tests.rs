@@ -36,6 +36,13 @@ fn python_has_coverage(python: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+fn python_has_xdist(python: &str) -> bool {
+    Command::new(python)
+        .args(["-c", "import xdist"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 fn base_run_config(repo: &std::path::Path, cache: &std::path::Path, python: &str) -> RunConfig {
     RunConfig {
         project_root: repo.to_path_buf(),
@@ -2138,4 +2145,476 @@ def shared_pkg():
     let schedule = uncertain_out.report.schedule_diagnostics.as_ref().unwrap();
     assert_eq!(schedule.package_grouped_files, 0, "{schedule:?}");
     assert_eq!(schedule.scheduled_units, 4, "{schedule:?}");
+}
+
+#[tokio::test]
+async fn explicit_pytest_backend_preserves_xdist_flags_while_auto_strips_them() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    // Register xdist-shaped CLI options in conftest so this test works even without pytest-xdist.
+    fs::write(
+        repo.join("conftest.py"),
+        r#"def pytest_addoption(parser):
+    group = parser.getgroup('xdist')
+    group._addoption('-n', '--numprocesses', action='store', default=None, dest='numprocesses')
+    group.addoption('--dist', action='store', default='no', dest='dist')
+    group.addoption('--worksteal', action='store_true', default=False, dest='worksteal')
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_opts.py"),
+        r#"import json
+import os
+
+def test_record_opts(request):
+    out = os.environ['OPTS_OUT']
+    data = {
+        'n': request.config.getoption('numprocesses'),
+        'dist': request.config.getoption('dist'),
+        'worksteal': request.config.getoption('worksteal'),
+    }
+    with open(out, 'w', encoding='utf-8') as fh:
+        json.dump(data, fh)
+"#,
+    )
+    .unwrap();
+
+    // 1. pytest.ini addopts with xdist + PyRN-managed --cov/--junitxml flags.
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\naddopts = -n 4 --dist=loadscope --worksteal --cov=pkg --junitxml=out.xml\n",
+    )
+    .unwrap();
+
+    let explicit_out_file = tmp.path().join("explicit_ini.json");
+    let mut explicit_cfg = base_run_config(&repo, &cache, &python);
+    explicit_cfg.env_overrides.insert(
+        "OPTS_OUT".to_owned(),
+        explicit_out_file.to_string_lossy().into_owned(),
+    );
+    let explicit = execute_unified_run(&UnifiedRunOptions {
+        run: explicit_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(explicit.backend, BackendMode::Pytest);
+    assert_eq!(
+        (explicit.report.exit_code, explicit.report.passed),
+        (0, 1),
+        "{:?}",
+        explicit.report
+    );
+    let got_explicit: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&explicit_out_file).unwrap()).unwrap();
+    assert_eq!(got_explicit["n"], "4");
+    assert_eq!(got_explicit["dist"], "loadscope");
+    assert_eq!(got_explicit["worksteal"], true);
+
+    let auto_out_file = tmp.path().join("auto_ini.json");
+    let mut auto_cfg = base_run_config(&repo, &cache, &python);
+    auto_cfg.env_overrides.insert(
+        "OPTS_OUT".to_owned(),
+        auto_out_file.to_string_lossy().into_owned(),
+    );
+    let auto = execute_unified_run(&UnifiedRunOptions {
+        run: auto_cfg,
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(auto.backend, BackendMode::Pytest);
+    assert_eq!((auto.report.exit_code, auto.report.passed), (0, 1));
+    let got_auto: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&auto_out_file).unwrap()).unwrap();
+    assert!(got_auto["n"].is_null(), "{got_auto}");
+    assert_eq!(got_auto["dist"], "no");
+    assert_eq!(got_auto["worksteal"], false);
+
+    // 2. PYTEST_ADDOPTS and `-o addopts=...` preserve xdist under explicit `--backend=pytest`.
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    let env_out_file = tmp.path().join("explicit_env.json");
+    let mut env_cfg = base_run_config(&repo, &cache, &python);
+    env_cfg.env_overrides.insert(
+        "PYTEST_ADDOPTS".to_owned(),
+        "-n auto --dist=loadfile --cov=pkg".to_owned(),
+    );
+    env_cfg.env_overrides.insert(
+        "OPTS_OUT".to_owned(),
+        env_out_file.to_string_lossy().into_owned(),
+    );
+    let explicit_env = execute_unified_run(&UnifiedRunOptions {
+        run: env_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (explicit_env.report.exit_code, explicit_env.report.passed),
+        (0, 1)
+    );
+    let got_env: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&env_out_file).unwrap()).unwrap();
+    assert_eq!(got_env["n"], "auto");
+    assert_eq!(got_env["dist"], "loadfile");
+
+    let ov_out_file = tmp.path().join("explicit_override.json");
+    let mut ov_cfg = base_run_config(&repo, &cache, &python);
+    ov_cfg.extra_pytest_args = vec!["-o".to_owned(), "addopts=-n 3 --cov=pkg".to_owned()];
+    ov_cfg.env_overrides.insert(
+        "OPTS_OUT".to_owned(),
+        ov_out_file.to_string_lossy().into_owned(),
+    );
+    let explicit_ov = execute_unified_run(&UnifiedRunOptions {
+        run: ov_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (explicit_ov.report.exit_code, explicit_ov.report.passed),
+        (0, 1)
+    );
+    let got_ov: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&ov_out_file).unwrap()).unwrap();
+    assert_eq!(got_ov["n"], "3");
+}
+
+#[tokio::test]
+async fn native_pytest_reporter_handles_simulated_xdist_controller_and_workerinput_guard() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Simulated xdist controller session: duplicate node_collection_finished across 2 workers,
+    //    duplicate failed collectreport, interleaved gw0/gw1 reports for the same nodeid, and a
+    //    worker crash report (`when="???"`).
+    let ctrl_repo = tmp.path().join("ctrl_repo");
+    let ctrl_cache = tmp.path().join("ctrl_cache");
+    fs::create_dir_all(&ctrl_repo).unwrap();
+    fs::write(ctrl_repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        ctrl_repo.join("conftest.py"),
+        r#"import types
+import pytest
+
+class _FakeXdistHooks:
+    @pytest.hookspec
+    def pytest_xdist_node_collection_finished(self, node, ids):
+        pass
+
+def pytest_configure(config):
+    config.pluginmanager.add_hookspecs(_FakeXdistHooks)
+
+def pytest_collection(session):
+    return True
+
+def pytest_runtestloop(session):
+    hook = session.config.hook
+    gw0 = types.SimpleNamespace(
+        gateway=types.SimpleNamespace(id='gw0'),
+        workerinfo={'id': 'gw0', 'version_info': (3, 12, 0), 'sysplatform': 'test', 'executable': 'python'},
+    )
+    gw1 = types.SimpleNamespace(
+        gateway=types.SimpleNamespace(id='gw1'),
+        workerinfo={'id': 'gw1', 'version_info': (3, 12, 0), 'sysplatform': 'test', 'executable': 'python'},
+    )
+    ids = ['test_sim.py::test_each', 'test_sim.py::test_crash']
+    hook.pytest_xdist_node_collection_finished(node=gw0, ids=ids)
+    hook.pytest_xdist_node_collection_finished(node=gw1, ids=ids)
+    session.testscollected = len(ids)
+    for _ in (gw0, gw1):
+        crep = pytest.CollectReport('test_broken.py', 'failed', 'ImportError: boom', [])
+        hook.pytest_collectreport(report=crep)
+    loc = ('test_sim.py', 1, 'test_each')
+    hook.pytest_runtest_logstart(nodeid='test_sim.py::test_each', location=loc)
+    hook.pytest_runtest_logstart(nodeid='test_sim.py::test_each', location=loc)
+    for wid_node, when in [
+        (gw0, 'setup'),
+        (gw1, 'setup'),
+        (gw0, 'call'),
+        (gw1, 'call'),
+        (gw0, 'teardown'),
+    ]:
+        rep = pytest.TestReport('test_sim.py::test_each', loc, {}, 'passed', None, when)
+        rep.node = wid_node
+        hook.pytest_runtest_logreport(report=rep)
+    hook.pytest_runtest_logfinish(nodeid='test_sim.py::test_each', location=loc)
+    rep = pytest.TestReport('test_sim.py::test_each', loc, {}, 'passed', None, 'teardown')
+    rep.node = gw1
+    hook.pytest_runtest_logreport(report=rep)
+    hook.pytest_runtest_logfinish(nodeid='test_sim.py::test_each', location=loc)
+    crash = pytest.TestReport(
+        'test_sim.py::test_crash',
+        ('test_sim.py', None, 'test_sim.py'),
+        {},
+        'failed',
+        "worker 'gw0' crashed",
+        '???',
+    )
+    crash.node = gw0
+    hook.pytest_runtest_logreport(report=crash)
+    session.testsfailed = 1
+    return True
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ctrl_repo.join("test_sim.py"),
+        "def test_placeholder(): pass\n",
+    )
+    .unwrap();
+
+    let ctrl_out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&ctrl_repo, &ctrl_cache, &python),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ctrl_out.report.collected_nodeids,
+        vec!["test_sim.py::test_each", "test_sim.py::test_crash"],
+        "{:?}",
+        ctrl_out.report
+    );
+    assert_eq!(
+        ctrl_out.report.collection_errors.len(),
+        1,
+        "duplicate worker collectreport must be deduplicated: {:?}",
+        ctrl_out.report.collection_errors
+    );
+    assert_eq!(ctrl_out.report.passed, 2, "{:?}", ctrl_out.report.results);
+    assert_eq!(ctrl_out.report.crashed, 1, "{:?}", ctrl_out.report.results);
+    assert!(ctrl_out.report.results.iter().any(|r| {
+        r.nodeid == "test_sim.py::test_crash"
+            && r.outcome == TestOutcome::Crashed
+            && r.longrepr
+                .as_deref()
+                .is_some_and(|m| m.contains("worker 'gw0' crashed"))
+    }));
+
+    // 2. Worker guard: when `config.workerinput` is present, `_PyrnNativePlugin` must stay inert
+    //    and avoid emitting test records or writing competing report JSON files.
+    let worker_repo = tmp.path().join("worker_repo");
+    let worker_cache = tmp.path().join("worker_cache");
+    fs::create_dir_all(&worker_repo).unwrap();
+    fs::write(worker_repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        worker_repo.join("conftest.py"),
+        r#"import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    config.workerinput = {'workerid': 'gw0'}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        worker_repo.join("test_w.py"),
+        "def test_ok(): assert True\n",
+    )
+    .unwrap();
+
+    let worker_out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&worker_repo, &worker_cache, &python),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        worker_out.report.passed, 0,
+        "xdist worker must not record or write competing report records: {:?}",
+        worker_out.report
+    );
+    assert!(
+        worker_out.report.results.is_empty(),
+        "xdist worker must not emit TestFinished records: {:?}",
+        worker_out.report.results
+    );
+}
+
+#[tokio::test]
+async fn explicit_pytest_backend_executes_real_pytest_xdist_and_merges_coverage() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !python_has_xdist(&python) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = -n 2 --dist=loadscope\n",
+    )
+    .unwrap();
+    fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("pkg/alpha.py"),
+        "def double(x: int) -> int:\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pkg/beta.py"),
+        "def triple(x: int) -> int:\n    return x * 3\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_alpha.py"),
+        r#"import os
+import warnings
+import pytest
+from pkg.alpha import double
+
+def test_alpha_ok():
+    assert os.environ.get('PYTEST_XDIST_WORKER', '').startswith('gw')
+    warnings.warn('xdist alpha warning', UserWarning)
+    assert double(3) == 6
+
+@pytest.mark.skip(reason='intentional skip')
+def test_alpha_skip():
+    pass
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_beta.py"),
+        r#"import os
+from pkg.beta import triple
+
+def test_beta_ok():
+    assert os.environ.get('PYTEST_XDIST_WORKER', '').startswith('gw')
+    assert triple(4) == 12
+"#,
+    )
+    .unwrap();
+
+    // 1. Explicit `--backend=pytest` honors `addopts = -n 2 --dist=loadscope` and merges worker coverage.
+    let xml_path = repo.join("xdist-cov.xml");
+    let mut xdist_cfg = base_run_config(&repo, &cache, &python);
+    xdist_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    if python_has_coverage(&python) {
+        xdist_cfg.cov_sysmon = true;
+        xdist_cfg.cov_source = vec!["pkg".to_owned()];
+        xdist_cfg.cov_report = vec![format!("xml:{}", xml_path.display())];
+    }
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: xdist_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.backend, BackendMode::Pytest);
+    assert_eq!(out.report.exit_code, 0, "{:?}", out.report);
+    assert_eq!(
+        out.report.total_collected, 3,
+        "{:?}",
+        out.report.collected_nodeids
+    );
+    assert_eq!(out.report.passed, 2);
+    assert_eq!(out.report.skipped, 1);
+    assert_eq!(out.report.failed, 0);
+    assert!(
+        out.report
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("xdist alpha warning")),
+        "{:?}",
+        out.report.warnings
+    );
+    if python_has_coverage(&python) {
+        assert!(out.report.coverage_file.is_some(), "{:?}", out.report);
+        let xml = fs::read_to_string(&xml_path).expect("xdist coverage XML generated");
+        assert!(xml.contains("alpha.py"), "{xml}");
+        assert!(xml.contains("beta.py"), "{xml}");
+        assert!(xml.contains("hits=\"1\""), "{xml}");
+    }
+
+    // 2. Empty selection under xdist honors empty_exit_code (5 vs 0) without pre-collection errors.
+    let mut empty_cfg = base_run_config(&repo, &cache, &python);
+    empty_cfg.keyword = Some("does_not_match_anything".to_owned());
+    empty_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    let empty_opts = UnifiedRunOptions {
+        run: empty_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    };
+    let empty_out = execute_unified_run_with_empty_exit_code(&empty_opts, None, 5)
+        .await
+        .unwrap();
+    assert_eq!(empty_out.report.exit_code, 5, "{:?}", empty_out.report);
+    assert!(
+        empty_out.report.collection_errors.is_empty(),
+        "{:?}",
+        empty_out.report.collection_errors
+    );
+    let empty_allowed = execute_unified_run_with_empty_exit_code(&empty_opts, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        empty_allowed.report.exit_code, 0,
+        "{:?}",
+        empty_allowed.report
+    );
+
+    // 3. `--dist=each` executes each test on every worker without dropping concurrent reports.
+    let mut each_cfg = base_run_config(&repo, &cache, &python);
+    each_cfg.targets = vec!["tests/test_beta.py".to_owned()];
+    each_cfg.extra_pytest_args = vec![
+        "-p".to_owned(),
+        "xdist".to_owned(),
+        "--dist=each".to_owned(),
+    ];
+    let each_out = execute_unified_run(&UnifiedRunOptions {
+        run: each_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(each_out.report.exit_code, 0, "{:?}", each_out.report);
+    assert_eq!(each_out.report.passed, 2, "{:?}", each_out.report.results);
+
+    // 4. `--backend=auto` tiny suite strips `-n 2` and runs serially without PYTEST_XDIST_WORKER.
+    let tiny_repo = tmp.path().join("tiny_repo");
+    fs::create_dir_all(tiny_repo.join("tests")).unwrap();
+    fs::write(
+        tiny_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = -n 2\n",
+    )
+    .unwrap();
+    fs::write(
+        tiny_repo.join("tests/test_serial.py"),
+        "import os\ndef test_serial():\n    assert 'PYTEST_XDIST_WORKER' not in os.environ\n",
+    )
+    .unwrap();
+    let mut auto_cfg = base_run_config(&tiny_repo, &cache, &python);
+    auto_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    let auto_out = execute_unified_run(&UnifiedRunOptions {
+        run: auto_cfg,
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(auto_out.backend, BackendMode::Pytest);
+    assert_eq!(auto_out.report.worker_limit_reason, "auto_native_pytest");
+    assert_eq!((auto_out.report.exit_code, auto_out.report.passed), (0, 1));
 }

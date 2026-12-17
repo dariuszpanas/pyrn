@@ -1458,6 +1458,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
             run_cfg.config_file.as_deref(),
             &run_cfg.extra_pytest_args,
             combined_overrides,
+            false,
         );
         let ran_partial = skipped_second_lane
             || !original_targets.is_empty()

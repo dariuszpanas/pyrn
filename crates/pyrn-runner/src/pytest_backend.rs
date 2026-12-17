@@ -271,6 +271,7 @@ def _aggregate_item_reports(nodeid: str, reports: list[Any]) -> dict[str, Any] |
     call_r: Any = None
     teardown_r: Any = None
     subtest_reports: list[Any] = []
+    other_failed_reports: list[Any] = []
     for rep in final_reports:
         if _is_subtest_report(rep):
             subtest_reports.append(rep)
@@ -282,6 +283,8 @@ def _aggregate_item_reports(nodeid: str, reports: list[Any]) -> dict[str, Any] |
             call_r = rep
         elif when == "teardown":
             teardown_r = rep
+        elif getattr(rep, "failed", False):
+            other_failed_reports.append(rep)
 
     setup_ms = float(getattr(setup_r, "duration", 0.0) or 0.0) * 1000.0 if setup_r else 0.0
     call_ms = float(getattr(call_r, "duration", 0.0) or 0.0) * 1000.0 if call_r else 0.0
@@ -321,6 +324,19 @@ def _aggregate_item_reports(nodeid: str, reports: list[Any]) -> dict[str, Any] |
         sub_text = "\n".join(_format_subtest_failure(sr) for sr in failed_subtests)
         longrepr = f"{longrepr}\n{sub_text}" if longrepr else sub_text
 
+    if other_failed_reports:
+        if outcome in (None, "passed", "skipped", "xfailed", "xpassed"):
+            outcome = (
+                "crashed"
+                if any(getattr(r, "when", None) == "???" for r in other_failed_reports)
+                else "failed"
+            )
+        extra_txt = "\n".join(
+            t for t in (_report_longrepr_text(r) for r in other_failed_reports) if t
+        )
+        if extra_txt:
+            longrepr = f"{longrepr}\n{extra_txt}" if longrepr else extra_txt
+
     if teardown_r and teardown_r.failed:
         if outcome in (None, "passed", "skipped", "xfailed", "xpassed"):
             outcome = "error"
@@ -331,8 +347,10 @@ def _aggregate_item_reports(nodeid: str, reports: list[Any]) -> dict[str, Any] |
     if outcome is None:
         return None
 
-    if outcome in ("failed", "error"):
-        sections_text = _format_report_sections([setup_r, call_r, *failed_subtests, teardown_r])
+    if outcome in ("failed", "error", "crashed"):
+        sections_text = _format_report_sections(
+            [setup_r, call_r, *failed_subtests, *other_failed_reports, teardown_r]
+        )
         if sections_text:
             longrepr = f"{longrepr}\n{sections_text}" if longrepr else sections_text
 
@@ -444,6 +462,93 @@ class _LiveStream:
                 sock.close()
 
 
+_XDIST_COV_PLUGIN_SRC = '''from __future__ import annotations
+import atexit, contextlib, json, os, sys, types
+from pathlib import Path
+from typing import Any
+import pytest
+
+_STATE: dict[str, Any] = {}
+
+def _save_cov() -> None:
+    cov = _STATE.pop("cov", None)
+    if cov is not None:
+        with contextlib.suppress(Exception):
+            cov.stop()
+            cov.save()
+
+def pytest_configure(config: Any) -> None:
+    workerinput = getattr(config, "workerinput", None)
+    raw_cfg = os.environ.get("_PYRN_NATIVE_XDIST_COV_CFG", "")
+    if workerinput is None or not raw_cfg:
+        return
+    cfg = json.loads(raw_cfg)
+    shard_dir = cfg.get("cov_shard_dir")
+    if not shard_dir:
+        return
+    import coverage
+    wid = "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(workerinput.get("workerid", "gw")))
+    Path(shard_dir).mkdir(parents=True, exist_ok=True)
+    kwargs: dict[str, Any] = {
+        "data_file": os.path.join(shard_dir, f".coverage.{wid}.{os.getpid()}"),
+        "data_suffix": False,
+        "config_file": cfg.get("cov_config") or True,
+    }
+    if cfg.get("cov_branch"):
+        kwargs["branch"] = True
+    src = [s.strip() for s in cfg.get("cov_source") or () if isinstance(s, str) and s.strip()]
+    inc = [s.strip() for s in cfg.get("cov_include") or () if isinstance(s, str) and s.strip()]
+    omit = [s.strip() for s in cfg.get("cov_omit") or () if isinstance(s, str) and s.strip()]
+    if src:
+        kwargs.update(source=src, source_pkgs=[])
+    elif inc:
+        kwargs.update(source=[], source_pkgs=[], include=inc)
+    if omit:
+        kwargs["omit"] = omit
+    cov = coverage.Coverage(**kwargs)
+    mon = getattr(sys, "monitoring", None)
+    if mon is not None and all(mon.get_tool(s) is not None for s in range(mon.COVERAGE_ID, mon.OPTIMIZER_ID + 1)):
+        if hasattr(cov.config, "core") and cov.get_option("run:core") in (None, "sysmon"):
+            cov.set_option("run:core", "ctrace")
+        elif os.environ.get("COVERAGE_CORE") in (None, "sysmon"):
+            cov.set_option("run:timid", True)
+    omits = list(cov.get_option("run:omit") or [])
+    for p in (__file__, os.path.realpath(__file__)):
+        if p and p not in omits:
+            omits.append(p)
+    cov.set_option("run:omit", omits)
+    cov.start()
+    _STATE["cov"] = cov
+    atexit.register(_save_cov)
+    if not any(
+        getattr(config.pluginmanager.getplugin(n), "__name__", None) == "pytest_cov.plugin"
+        for n in ("pytest_cov", "pytest_cov.plugin", "cov")
+    ):
+        config.addinivalue_line("markers", "no_cover: disable coverage for this test.")
+        @pytest.fixture
+        def no_cover() -> None: pass
+        mod = types.ModuleType("_pyrn_xdist_no_cover")
+        mod.no_cover = no_cover
+        config.pluginmanager.register(mod, "pyrn-xdist-no-cover")
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item: Any) -> Any:
+    cov = _STATE.get("cov")
+    if cov is None or not (item.get_closest_marker("no_cover") or "no_cover" in getattr(item, "fixturenames", ())):
+        yield
+        return
+    cov.stop()
+    try:
+        yield
+    finally:
+        cov.start()
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: Any, exitstatus: Any) -> None:
+    _save_cov()
+'''
+
+
 class _PyrnNativePlugin:
     MAX_WARNING_GROUPS = 200
 
@@ -454,6 +559,7 @@ class _PyrnNativePlugin:
         silence_terminal: bool,
         live_stream: _LiveStream | None = None,
         cov: Any = None,
+        cov_cfg: dict[str, Any] | None = None,
     ) -> None:
         self.root_str = root_str
         self.root_lower = root_lower
@@ -461,18 +567,73 @@ class _PyrnNativePlugin:
         self.silence_terminal = silence_terminal
         self.live_stream = live_stream
         self.cov = cov
+        self.cov_cfg = cov_cfg
+        self.is_xdist_worker = False
+        self.is_xdist_controller = False
+        self.xdist_cov_active = False
+        self._saved_env: dict[str, str | None] = {}
+        self._patched_sys_paths: list[tuple[list[str], str]] = []
         self.collect_start = time.perf_counter()
         self.collect_ms = 0.0
         self.collection_finished = False
         self.collected_nodeids: list[str] = []
         self.deselected = 0
         self.collection_errors: list[str] = []
+        self._seen_collection_errors: set[str] = set()
         self.collection_skips: dict[str, str] = {}
         self.completed_records: list[dict[str, Any]] = []
-        self.active_reports: dict[str, list[Any]] = {}
+        self.active_reports: dict[tuple[str, str], list[Any]] = {}
         self.warning_groups: dict[tuple[str, str, str, str, str, int], int] = {}
         self.warnings_dropped = 0
         self.warnings_suppressed = False
+
+    def _activate_xdist_cov(self) -> None:
+        if not self.cov_cfg:
+            return
+        shard_dir = self.cov_cfg.get("cov_shard_dir")
+        if not shard_dir:
+            return
+        plugin_dir = os.path.join(os.path.dirname(shard_dir), "cov-plugin")
+        Path(shard_dir).mkdir(parents=True, exist_ok=True)
+        Path(plugin_dir).mkdir(parents=True, exist_ok=True)
+        plugin_file = os.path.join(plugin_dir, "_pyrn_xdist_cov.py")
+        with open(plugin_file, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(_XDIST_COV_PLUGIN_SRC)
+        self._saved_env = {
+            "PYTHONPATH": os.environ.get("PYTHONPATH"),
+            "PYTEST_PLUGINS": os.environ.get("PYTEST_PLUGINS"),
+            "_PYRN_NATIVE_XDIST_COV_CFG": os.environ.get("_PYRN_NATIVE_XDIST_COV_CFG"),
+        }
+        prev_pp = os.environ.get("PYTHONPATH")
+        os.environ["PYTHONPATH"] = f"{prev_pp}{os.pathsep}{plugin_dir}" if prev_pp else plugin_dir
+        prev_plugs = os.environ.get("PYTEST_PLUGINS", "").strip()
+        plugs = [p.strip() for p in prev_plugs.split(",") if p.strip()]
+        if "_pyrn_xdist_cov" not in plugs:
+            plugs.append("_pyrn_xdist_cov")
+        os.environ["PYTEST_PLUGINS"] = ",".join(plugs)
+        os.environ["_PYRN_NATIVE_XDIST_COV_CFG"] = json.dumps(self.cov_cfg)
+        for mod_name in ("xdist.plugin", "xdist.workermanage"):
+            mod = sys.modules.get(mod_name)
+            frozen = getattr(mod, "_sys_path", None)
+            if isinstance(frozen, list) and plugin_dir not in frozen:
+                frozen.append(plugin_dir)
+                self._patched_sys_paths.append((frozen, plugin_dir))
+        if self.cov is not None:
+            with contextlib.suppress(Exception):
+                self.cov.stop()
+        self.xdist_cov_active = True
+
+    def cleanup_xdist_cov(self) -> None:
+        for frozen, entry in self._patched_sys_paths:
+            with contextlib.suppress(ValueError):
+                frozen.remove(entry)
+        self._patched_sys_paths.clear()
+        for key, prev in self._saved_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+        self._saved_env.clear()
 
     def _norm_nodeid(self, nodeid: str) -> str:
         if not nodeid:
@@ -507,6 +668,9 @@ class _PyrnNativePlugin:
         return f"{rel}{sep}{suffix}" if sep else rel
 
     def pytest_configure(self, config: Any) -> None:
+        self.is_xdist_worker = hasattr(config, "workerinput")
+        if self.is_xdist_worker:
+            return
         rp = getattr(config, "rootpath", None)
         if rp is not None:
             try:
@@ -517,7 +681,14 @@ class _PyrnNativePlugin:
         config.addinivalue_line(
             "markers", "no_cache: always execute this test without result reuse"
         )
+        self.is_xdist_controller = (
+            not bool(getattr(config.option, "collectonly", False))
+            and getattr(config.option, "dist", "no") != "no"
+            and bool(getattr(config.option, "tx", None))
+        )
         if self.cov is not None:
+            if self.is_xdist_controller:
+                self._activate_xdist_cov()
             has_pytest_cov = any(
                 getattr(config.pluginmanager.getplugin(name), "__name__", None) == "pytest_cov.plugin"
                 for name in ("pytest_cov", "pytest_cov.plugin", "cov")
@@ -540,14 +711,14 @@ class _PyrnNativePlugin:
                 tr._tw._file = io.StringIO()
 
     def pytest_sessionstart(self, session: Any) -> None:
+        if self.is_xdist_worker:
+            return
         self.collect_start = time.perf_counter()
 
-    def pytest_collection_finish(self, session: Any) -> None:
+    def _record_collected(self, raw_nodeids: list[str]) -> None:
         self.collection_finished = True
         self.collect_ms = max(0.0, (time.perf_counter() - self.collect_start) * 1000.0)
-        self.collected_nodeids = [
-            self._norm_nodeid(item.nodeid) for item in getattr(session, "items", ()) or ()
-        ]
+        self.collected_nodeids = [self._norm_nodeid(nid) for nid in raw_nodeids]
         if self.live_stream is not None:
             files = {nid.split("::", 1)[0] for nid in self.collected_nodeids if nid}
             self.live_stream.send(
@@ -558,20 +729,42 @@ class _PyrnNativePlugin:
                 }
             )
 
+    def pytest_collection_finish(self, session: Any) -> None:
+        if self.is_xdist_worker:
+            return
+        self._record_collected(
+            [str(item.nodeid) for item in getattr(session, "items", ()) or ()]
+        )
+
+    def _on_xdist_collection_finished(self, ids: Any) -> None:
+        if self.is_xdist_worker or self.collection_finished:
+            return
+        self._record_collected([str(nid) for nid in (ids or ())])
+
     def pytest_deselected(self, items: list[Any]) -> None:
+        if self.is_xdist_worker:
+            return
         self.deselected += len(items)
 
+    def _record_collection_error(self, entry: str, emit_live: bool = True) -> None:
+        if entry in self._seen_collection_errors:
+            return
+        self._seen_collection_errors.add(entry)
+        self.collection_errors.append(entry)
+        if emit_live and self.live_stream is not None:
+            self.live_stream.send({"type": "collect_error"})
+
     def pytest_collectreport(self, report: Any) -> None:
+        if self.is_xdist_worker:
+            return
         if report.failed:
             text = _format_report_failure(report)
             if text:
                 nid = self._norm_nodeid(str(getattr(report, "nodeid", "") or ""))
                 path = nid.partition("::")[0]
-                if path and path != ".":
-                    self.collection_errors.append(f"{path}: {text}")
-                else:
-                    self.collection_errors.append(text)
-            if self.live_stream is not None:
+                entry = f"{path}: {text}" if (path and path != ".") else text
+                self._record_collection_error(entry, emit_live=True)
+            elif self.live_stream is not None:
                 self.live_stream.send({"type": "collect_error"})
         elif report.skipped:
             nodeid = self._norm_nodeid(str(getattr(report, "nodeid", "") or ""))
@@ -603,28 +796,54 @@ class _PyrnNativePlugin:
         self.live_stream.send(ev)
 
     def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
+        if self.is_xdist_worker:
+            return
         norm_nid = self._norm_nodeid(nodeid)
-        stale = self.active_reports.pop(norm_nid, None)
+        stale = self.active_reports.pop(("", norm_nid), None)
         if stale:
             self._finalize_reports(norm_nid, stale)
         if self.live_stream is not None:
             self.live_stream.send({"type": "test_started", "nodeid": norm_nid})
 
     def pytest_runtest_logreport(self, report: Any) -> None:
+        if self.is_xdist_worker:
+            return
+        node = getattr(report, "node", None)
+        worker_id = str(getattr(getattr(node, "gateway", None), "id", "") or "")
         nodeid = self._norm_nodeid(report.nodeid)
-        self.active_reports.setdefault(nodeid, []).append(report)
+        self.active_reports.setdefault((worker_id, nodeid), []).append(report)
 
     def pytest_runtest_logfinish(self, nodeid: str, location: Any) -> None:
+        if self.is_xdist_worker:
+            return
         norm_nid = self._norm_nodeid(nodeid)
-        reports = self.active_reports.pop(norm_nid, None)
+        reports = self.active_reports.pop(("", norm_nid), None)
+        if reports:
+            self._finalize_reports(norm_nid, reports)
+            return
+        matching = [key for key in self.active_reports if key[1] == norm_nid]
+        if not matching:
+            return
+        target_key = matching[0]
+        if len(matching) > 1:
+            for key in matching:
+                if any(
+                    not _is_subtest_report(r) and getattr(r, "when", None) == "teardown"
+                    for r in self.active_reports[key]
+                ):
+                    target_key = key
+                    break
+        reports = self.active_reports.pop(target_key, None)
         if reports:
             self._finalize_reports(norm_nid, reports)
 
     def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
-        for norm_nid in list(self.active_reports):
-            reports = self.active_reports.pop(norm_nid, None)
+        if self.is_xdist_worker:
+            return
+        for key in list(self.active_reports):
+            reports = self.active_reports.pop(key, None)
             if reports:
-                self._finalize_reports(norm_nid, reports)
+                self._finalize_reports(key[1], reports)
 
     def pytest_warning_recorded(
         self,
@@ -633,6 +852,8 @@ class _PyrnNativePlugin:
         nodeid: str,
         location: Any,
     ) -> None:
+        if self.is_xdist_worker:
+            return
         cat = getattr(warning_message, "category", None)
         category = getattr(cat, "__name__", str(cat or "Warning"))
         message = str(getattr(warning_message, "message", ""))
@@ -652,9 +873,11 @@ class _PyrnNativePlugin:
             self.warnings_dropped += 1
 
     def pytest_internalerror(self, excrepr: Any, excinfo: Any) -> None:
+        if self.is_xdist_worker:
+            return
         text = str(excrepr or "").strip()
         if text:
-            self.collection_errors.append(text)
+            self._record_collection_error(text, emit_live=False)
 
 
 def _filter_ignored_collect_paths(
@@ -882,14 +1105,33 @@ def _main() -> int:
     stream_token = str(cfg.get("stream_token") or "")
     live_stream = _LiveStream(stream_port, stream_token) if stream_port > 0 else None
 
+    cov_cfg = (
+        {
+            "cov_shard_dir": cfg.get("cov_shard_dir"),
+            "cov_source": cfg.get("cov_source"),
+            "cov_include": cfg.get("cov_include"),
+            "cov_omit": cfg.get("cov_omit"),
+            "cov_config": cfg.get("cov_config"),
+            "cov_branch": bool(cfg.get("cov_branch", False)),
+        }
+        if cfg.get("cov_shard_dir")
+        else None
+    )
     plugin = _PyrnNativePlugin(
         root_str=root_s,
         root_lower=root_lower,
         silence_terminal=bool(cfg.get("silence_terminal", False)),
         live_stream=live_stream,
         cov=cov,
+        cov_cfg=cov_cfg,
     )
-    plugins: list[Any] = [plugin]
+
+    class _XdistControllerHook:
+        @pytest.hookimpl(optionalhook=True)
+        def pytest_xdist_node_collection_finished(self, node: Any, ids: Any) -> None:
+            plugin._on_xdist_collection_finished(ids)
+
+    plugins: list[Any] = [plugin, _XdistControllerHook()]
     if cov is not None:
 
         class _NoCoverHook:
@@ -997,11 +1239,12 @@ def _main() -> int:
                 exit_code = 1
                 plugin.collection_errors.append(str(exc.code))
         finally:
+            plugin.cleanup_xdist_cov()
             if fp_mod is not None and orig_locate_config is not None:
                 fp_mod.locate_config = orig_locate_config
             if live_stream is not None:
                 live_stream.close()
-            if cov is not None:
+            if cov is not None and not plugin.xdist_cov_active:
                 with contextlib.suppress(Exception):
                     cov.stop()
                     cov.save()
@@ -1013,7 +1256,7 @@ def _main() -> int:
             live_stream.close()
 
     results: list[dict[str, Any]] = list(plugin.completed_records)
-    for norm_nid, reports in plugin.active_reports.items():
+    for (_wid, norm_nid), reports in plugin.active_reports.items():
         rec = _aggregate_item_reports(norm_nid, reports)
         if rec is not None:
             results.append(rec)
@@ -1045,8 +1288,9 @@ def _main() -> int:
         "results": results,
         "cov_saved": cov_saved,
         "cov_error": cov_error,
+        "xdist_cov_active": plugin.xdist_cov_active,
     }
-    if report_path:
+    if report_path and not plugin.is_xdist_worker:
         with open(report_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh)
     return exit_code
@@ -1096,6 +1340,17 @@ impl NativePytestReason {
             self,
             Self::AutoTinyCold { .. } | Self::AutoSingleUnit { .. } | Self::AutoInteractive
         )
+    }
+
+    /// Whether `pytest-xdist` options from `addopts`, `PYTEST_ADDOPTS`, and `-o addopts=...`
+    /// should be preserved instead of stripped.
+    ///
+    /// Only explicit `--backend=pytest` preserves user-configured `pytest-xdist` parallelism;
+    /// `Auto` tiny-suite passthrough, interactive/inspection runs, and hybrid quarantine lanes
+    /// continue stripping xdist flags.
+    #[must_use]
+    pub const fn preserves_xdist(self) -> bool {
+        matches!(self, Self::Explicit)
     }
 }
 
@@ -1421,10 +1676,13 @@ impl Drop for ChildProcessGuard {
     }
 }
 
-/// Strip supervisor-managed report/coverage/xdist arguments from `addopts` / `PYTEST_ADDOPTS`
-/// when invoking native `pytest`, returning `(kept, modified)`.
-fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
-    const VALUE_FLAGS: &[&str] = &[
+/// Strip supervisor-managed report/coverage (and optionally `pytest-xdist`) arguments from
+/// `addopts` / `PYTEST_ADDOPTS` when invoking native `pytest`, returning `(kept, modified)`.
+///
+/// When `preserve_xdist` is `true` (explicit `--backend=pytest`), all `pytest-xdist` options are
+/// preserved while PyRN-managed coverage/JUnit flags continue to be stripped.
+fn strip_managed_pytest_addopts(tokens: &[String], preserve_xdist: bool) -> (Vec<String>, bool) {
+    const XDIST_VALUE_FLAGS: &[&str] = &[
         "-n",
         "--numprocesses",
         "--dist",
@@ -1436,6 +1694,8 @@ fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
         "--testrunuid",
         "--rsyncdir",
         "--rsyncignore",
+    ];
+    const MANAGED_VALUE_FLAGS: &[&str] = &[
         "--cov-report",
         "--cov-config",
         "--cov-fail-under",
@@ -1444,7 +1704,7 @@ fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
         "--junitxml",
         "--junit-xml",
     ];
-    const BOOL_FLAGS: &[&str] = &[
+    const XDIST_BOOL_FLAGS: &[&str] = &[
         "--loadscope-reorder",
         "--no-loadscope-reorder",
         "--worksteal",
@@ -1453,6 +1713,8 @@ fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
         "-d",
         "--boxed",
         "--forked",
+    ];
+    const MANAGED_BOOL_FLAGS: &[&str] = &[
         "--cov-branch",
         "--cov-append",
         "--no-cov",
@@ -1479,7 +1741,8 @@ fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
                 | "-r"
                 | "-W"
                 | "--pythonwarnings"
-        ) {
+        ) || (preserve_xdist && XDIST_VALUE_FLAGS.contains(&tok.as_str()))
+        {
             kept.push(tok.clone());
             if i + 1 < tokens.len() {
                 kept.push(tokens[i + 1].clone());
@@ -1489,12 +1752,16 @@ fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
             }
             continue;
         }
-        if BOOL_FLAGS.contains(&tok.as_str()) {
+        if MANAGED_BOOL_FLAGS.contains(&tok.as_str())
+            || (!preserve_xdist && XDIST_BOOL_FLAGS.contains(&tok.as_str()))
+        {
             modified = true;
             i += 1;
             continue;
         }
-        if VALUE_FLAGS.contains(&tok.as_str()) {
+        if MANAGED_VALUE_FLAGS.contains(&tok.as_str())
+            || (!preserve_xdist && XDIST_VALUE_FLAGS.contains(&tok.as_str()))
+        {
             modified = true;
             i += if i + 1 < tokens.len() { 2 } else { 1 };
             continue;
@@ -1508,8 +1775,13 @@ fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
             }
             continue;
         }
-        if let Some((rebuilt, consume_next, trailing_value)) =
-            strip_conflicting_short_cluster(tok, tokens.get(i + 1).map(String::as_str), false, &[])
+        if !preserve_xdist
+            && let Some((rebuilt, consume_next, trailing_value)) = strip_conflicting_short_cluster(
+                tok,
+                tokens.get(i + 1).map(String::as_str),
+                false,
+                &[],
+            )
         {
             modified = true;
             if let Some(out_tok) = rebuilt {
@@ -1524,7 +1796,9 @@ fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
             continue;
         }
         if let Some((flag, _)) = tok.split_once('=')
-            && (VALUE_FLAGS.contains(&flag) || flag == "--cov")
+            && (MANAGED_VALUE_FLAGS.contains(&flag)
+                || flag == "--cov"
+                || (!preserve_xdist && XDIST_VALUE_FLAGS.contains(&flag)))
         {
             modified = true;
             i += 1;
@@ -1549,6 +1823,15 @@ fn flag_takes_separate_value(tok: &str) -> bool {
             | "-p"
             | "-n"
             | "--numprocesses"
+            | "--dist"
+            | "--tx"
+            | "--px"
+            | "--maxprocesses"
+            | "--max-worker-restart"
+            | "--maxschedchunk"
+            | "--testrunuid"
+            | "--rsyncdir"
+            | "--rsyncignore"
             | "--rootdir"
             | "--confcutdir"
             | "--basetemp"
@@ -1572,9 +1855,9 @@ fn split_ini_override<'a>(raw: &'a str, key: &str) -> Option<(&'a str, &'a str)>
     trimmed.eq_ignore_ascii_case(key).then_some((trimmed, v))
 }
 
-fn sanitize_addopts_value(raw: &str) -> Option<String> {
+fn sanitize_addopts_value(raw: &str, preserve_xdist: bool) -> Option<String> {
     let tokens = split_shell_tokens(raw);
-    let (kept, modified) = strip_managed_pytest_addopts(&tokens);
+    let (kept, modified) = strip_managed_pytest_addopts(&tokens, preserve_xdist);
     modified.then(|| {
         kept.iter()
             .map(|t| shlex_quote_ini_token(t))
@@ -1585,7 +1868,10 @@ fn sanitize_addopts_value(raw: &str) -> Option<String> {
 
 /// Sanitize supervisor-managed flags inside explicit `-o addopts=...` / `--override-ini`
 /// overrides before `--` while preserving argument order, returning `(rewritten, modified)`.
-fn sanitize_extra_addopts_overrides_tracked(args: &[String]) -> (Vec<String>, bool) {
+fn sanitize_extra_addopts_overrides_tracked(
+    args: &[String],
+    preserve_xdist: bool,
+) -> (Vec<String>, bool) {
     let mut out = Vec::with_capacity(args.len());
     let mut modified = false;
     let mut i = 0usize;
@@ -1599,7 +1885,7 @@ fn sanitize_extra_addopts_overrides_tracked(args: &[String]) -> (Vec<String>, bo
             out.push(args[i].clone());
             if let Some(val) = args.get(i + 1) {
                 if let Some((key, rhs)) = split_ini_override(val, "addopts")
-                    && let Some(sanitized) = sanitize_addopts_value(rhs)
+                    && let Some(sanitized) = sanitize_addopts_value(rhs, preserve_xdist)
                 {
                     out.push(format!("{key}={sanitized}"));
                     modified = true;
@@ -1614,7 +1900,7 @@ fn sanitize_extra_addopts_overrides_tracked(args: &[String]) -> (Vec<String>, bo
         }
         if let Some(rest) = tok.strip_prefix("--override-ini=") {
             if let Some((key, rhs)) = split_ini_override(rest, "addopts")
-                && let Some(sanitized) = sanitize_addopts_value(rhs)
+                && let Some(sanitized) = sanitize_addopts_value(rhs, preserve_xdist)
             {
                 out.push(format!("--override-ini={key}={sanitized}"));
                 modified = true;
@@ -1629,7 +1915,7 @@ fn sanitize_extra_addopts_overrides_tracked(args: &[String]) -> (Vec<String>, bo
             && !rest.is_empty()
         {
             if let Some((key, rhs)) = split_ini_override(rest, "addopts")
-                && let Some(sanitized) = sanitize_addopts_value(rhs)
+                && let Some(sanitized) = sanitize_addopts_value(rhs, preserve_xdist)
             {
                 out.push(format!("-o{key}={sanitized}"));
                 modified = true;
@@ -1655,8 +1941,8 @@ fn sanitize_extra_addopts_overrides_tracked(args: &[String]) -> (Vec<String>, bo
     (out, modified)
 }
 
-fn sanitize_extra_addopts_overrides(args: &[String]) -> Vec<String> {
-    sanitize_extra_addopts_overrides_tracked(args).0
+fn sanitize_extra_addopts_overrides(args: &[String], preserve_xdist: bool) -> Vec<String> {
+    sanitize_extra_addopts_overrides_tracked(args, preserve_xdist).0
 }
 
 fn extra_args_override_addopts(args: &[String]) -> bool {
@@ -1810,6 +2096,7 @@ pub(crate) fn compute_sanitized_addopts(
     config_file: Option<&Path>,
     extra_pytest_args: &[String],
     env_overrides: &BTreeMap<String, String>,
+    preserve_xdist: bool,
 ) -> SanitizedAddopts {
     let ambient_addopts = std::env::var("PYTEST_ADDOPTS").ok();
     let raw_env_addopts = env_get(env_overrides, "PYTEST_ADDOPTS")
@@ -1823,7 +2110,7 @@ pub(crate) fn compute_sanitized_addopts(
         raw_env_addopts.as_deref(),
     );
     let config_override = if !extra_args_override_addopts(extra_pytest_args) {
-        let (kept, modified) = strip_managed_pytest_addopts(&config_tokens);
+        let (kept, modified) = strip_managed_pytest_addopts(&config_tokens, preserve_xdist);
         modified.then(|| {
             kept.iter()
                 .map(|t| shlex_quote_ini_token(t))
@@ -1836,8 +2123,9 @@ pub(crate) fn compute_sanitized_addopts(
     let (sanitized_env, env_modified, env_tokens) = match raw_env_addopts.as_deref() {
         Some(raw) => {
             let tokens = split_shell_tokens(raw);
-            let (kept, modified) = strip_managed_pytest_addopts(&tokens);
-            let (kept, override_modified) = sanitize_extra_addopts_overrides_tracked(&kept);
+            let (kept, modified) = strip_managed_pytest_addopts(&tokens, preserve_xdist);
+            let (kept, override_modified) =
+                sanitize_extra_addopts_overrides_tracked(&kept, preserve_xdist);
             let modified = modified || override_modified;
             if modified {
                 let joined = kept
@@ -2141,6 +2429,7 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
         cfg.config_file.as_deref(),
         &cfg.args,
         &cfg.env_overrides,
+        false,
     );
     let pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root).unwrap_or_default();
     let eff_discovery = resolve_effective_discovery_for_project_and_config_root(
@@ -2306,7 +2595,7 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
         }
     }
     cmd.args(&discovery_args);
-    cmd.args(sanitize_extra_addopts_overrides(&cfg.args));
+    cmd.args(sanitize_extra_addopts_overrides(&cfg.args, false));
 
     #[cfg(unix)]
     if !cfg.interactive_tty {
@@ -2381,6 +2670,8 @@ struct NativePytestPayload {
     cov_saved: bool,
     #[serde(default)]
     cov_error: Option<String>,
+    #[serde(default)]
+    xdist_cov_active: bool,
     #[serde(default)]
     runtime_floor_error: Option<NativeRuntimeFloorError>,
 }
@@ -2475,6 +2766,7 @@ fn build_native_pytest_args(
     addopts: &SanitizedAddopts,
     pinned_config_file: Option<&Path>,
     eff_doctest_globs: &[String],
+    preserve_xdist: bool,
 ) -> Vec<String> {
     let mut argv = Vec::new();
     let exec_cwd = match invocation_dir {
@@ -2558,7 +2850,10 @@ fn build_native_pytest_args(
             argv.push(format!("--ignore-glob={adjusted}"));
         }
     }
-    argv.extend(sanitize_extra_addopts_overrides(&cfg.extra_pytest_args));
+    argv.extend(sanitize_extra_addopts_overrides(
+        &cfg.extra_pytest_args,
+        preserve_xdist,
+    ));
     for target in original_targets {
         let adjusted = adjust_path_for_exec_cwd(target, project_root, invocation_dir);
         argv.push(adjusted);
@@ -2805,12 +3100,14 @@ async fn execute_native_pytest_run_inner(
         return Ok((report, false));
     }
 
+    let preserve_xdist = reason.preserves_xdist();
     let python_exe = resolve_effective_python(&project_root, &cfg.python_exe, &cfg.env_overrides);
     let addopts = compute_sanitized_addopts(
         &project_root,
         cfg.config_file.as_deref(),
         &cfg.extra_pytest_args,
         &cfg.env_overrides,
+        preserve_xdist,
     );
     let eff_discovery = resolve_effective_discovery_for_project_and_config_root(
         &project_root,
@@ -2844,7 +3141,8 @@ async fn execute_native_pytest_run_inner(
     };
     let isolate_missing_config = no_user_root_or_cfg && pinned_config_file.is_none();
 
-    let (cov_data_file, cov_shard_dir, resolved_cov_target) = if effective_cov {
+    let (cov_data_file, cov_shard_dir, xdist_cov_shard_dir, resolved_cov_target) = if effective_cov
+    {
         let target_cov = cfg
             .cov_out
             .clone()
@@ -2858,15 +3156,27 @@ async fn execute_native_pytest_run_inner(
             let shard_dir = temp_dir.path().join("cov-shards");
             fs::create_dir_all(&shard_dir).context("create native pytest coverage shard dir")?;
             let shard_file = shard_dir.join(".coverage.pytest");
-            (Some(shard_file), Some(shard_dir), Some(resolved_target))
+            let xdist_dir = preserve_xdist.then(|| shard_dir.clone());
+            (
+                Some(shard_file),
+                Some(shard_dir),
+                xdist_dir,
+                Some(resolved_target),
+            )
         } else {
             // Defer parent-dir creation and stale-file removal to `NATIVE_PYTEST_RUNNER_PY`
             // (after runtime-floor validation and `import coverage`) so a rejected startup
             // never erases pre-existing coverage data.
-            (Some(resolved_target.clone()), None, Some(resolved_target))
+            let xdist_dir = preserve_xdist.then(|| temp_dir.path().join("cov-shards"));
+            (
+                Some(resolved_target.clone()),
+                None,
+                xdist_dir,
+                Some(resolved_target),
+            )
         }
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
 
     let progress = Arc::new(LiveProgress::for_run(cfg, 1, 1, t_start));
@@ -3130,6 +3440,7 @@ async fn execute_native_pytest_run_inner(
         "stream_port": stream_port,
         "stream_token": stream_token,
         "cov_data_file": cov_data_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "cov_shard_dir": xdist_cov_shard_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "cov_clear_existing": effective_cov && !cfg.cov_append,
         "cov_source": cfg.cov_source,
         "cov_include": cfg.cov_include,
@@ -3161,6 +3472,7 @@ async fn execute_native_pytest_run_inner(
         &addopts,
         pinned_config_file.as_deref(),
         &eff_discovery.doctest_globs,
+        preserve_xdist,
     );
 
     let mut cmd = Command::new(&python_exe);
@@ -3765,7 +4077,12 @@ async fn execute_native_pytest_run_inner(
 
     // Post-run coverage merge/reporting + `--cov-fail-under` enforcement.
     if effective_cov && let Some(ref resolved_target) = resolved_cov_target {
-        if let Some(ref shard_dir) = cov_shard_dir {
+        let active_shard_dir = if payload.xdist_cov_active {
+            xdist_cov_shard_dir.as_ref()
+        } else {
+            cov_shard_dir.as_ref()
+        };
+        if let Some(shard_dir) = active_shard_dir {
             let (merged_opt, cov_outcome) = merge_and_report_coverage_shards_with_env(
                 &python_exe,
                 &project_root,
@@ -3778,7 +4095,7 @@ async fn execute_native_pytest_run_inner(
                 &cfg.cov_omit,
                 &parsed_cov_reports,
                 validated_fail_under,
-                false,
+                skip_cov_reports,
                 &cfg.env_overrides,
             )
             .await?;
@@ -3787,6 +4104,20 @@ async fn execute_native_pytest_run_inner(
             report.coverage_reports = cov_outcome.generated_reports;
             if let Some(err) = cov_outcome.threshold_error {
                 report.coverage_threshold_error = Some(err);
+                if report.exit_code == 0 {
+                    report.exit_code = 1;
+                }
+                if matches!(report.verdict, ExecVerdict::Pass | ExecVerdict::Flaky) {
+                    report.verdict = ExecVerdict::Failed;
+                }
+            } else if report.coverage_file.is_none()
+                && !skip_cov_reports
+                && let Some(pct) = validated_fail_under
+                && report.total_collected > 0
+            {
+                report.coverage_threshold_error = Some(format!(
+                    "Coverage failure: no coverage data produced to satisfy --cov-fail-under={pct}"
+                ));
                 if report.exit_code == 0 {
                     report.exit_code = 1;
                 }
@@ -4010,9 +4341,13 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let (kept, modified) = strip_managed_pytest_addopts(&tokens);
+        let (kept, modified) = strip_managed_pytest_addopts(&tokens, false);
         assert!(modified);
         assert_eq!(kept, vec!["-q", "-k", "smoke"]);
+
+        let (kept_xdist, modified_xdist) = strip_managed_pytest_addopts(&tokens, true);
+        assert!(modified_xdist);
+        assert_eq!(kept_xdist, vec!["-q", "-n", "4", "-k", "smoke"]);
 
         let override_args: Vec<String> = [
             "-o",
@@ -4033,7 +4368,7 @@ mod tests {
         .collect();
         assert!(extra_args_override_addopts(&override_args));
         assert_eq!(
-            sanitize_extra_addopts_overrides(&override_args),
+            sanitize_extra_addopts_overrides(&override_args, false),
             vec![
                 "-o",
                 "addopts=-q",
@@ -4049,6 +4384,71 @@ mod tests {
                 "-oaddopts=--cov=post_dash",
             ]
         );
+        assert_eq!(
+            sanitize_extra_addopts_overrides(&override_args, true),
+            vec![
+                "-o",
+                "addopts=-q",
+                "--override-ini",
+                "addopts=",
+                "--override-ini=addopts=-n 4 -k 'foo bar'",
+                "-oaddopts=-v",
+                "-o",
+                "log_cli=true",
+                "-k",
+                "-oaddopts=--cov=untouched",
+                "--",
+                "-oaddopts=--cov=post_dash",
+            ]
+        );
+    }
+
+    #[test]
+    fn strip_managed_pytest_addopts_preserves_all_xdist_flags_only_when_requested() {
+        let xdist_tokens = split_shell_tokens(
+            "-n auto -n4 -vn2 --numprocesses=4 --numprocesses 2 --dist=loadscope --dist loadfile \
+             --tx popen --px id=p1 --maxprocesses=8 --max-worker-restart=2 --maxschedchunk=4 \
+             --testrunuid=run123 --rsyncdir src --rsyncignore *.pyc --loadscope-reorder \
+             --no-loadscope-reorder --worksteal --looponfail -f -d -vd --boxed --forked",
+        );
+        let mut combined = xdist_tokens.clone();
+        combined.extend(split_shell_tokens(
+            "--cov=pkg --cov other --cov-report=term-missing --cov-branch \
+             --junitxml=out.xml --junit-xml alt.xml -q",
+        ));
+
+        let (stripped_auto, mod_auto) = strip_managed_pytest_addopts(&combined, false);
+        assert!(mod_auto);
+        assert_eq!(stripped_auto, vec!["-v", "-v", "-q"]);
+
+        let (kept_explicit, mod_explicit) = strip_managed_pytest_addopts(&combined, true);
+        assert!(mod_explicit);
+        let mut expected_explicit = xdist_tokens.clone();
+        expected_explicit.push("-q".to_owned());
+        assert_eq!(kept_explicit, expected_explicit);
+
+        let (kept_pure, mod_pure) = strip_managed_pytest_addopts(&xdist_tokens, true);
+        assert!(!mod_pure);
+        assert_eq!(kept_pure, xdist_tokens);
+
+        assert!(NativePytestReason::Explicit.preserves_xdist());
+        for reason in [
+            NativePytestReason::AutoTinyCold {
+                discovered_files: 1,
+            },
+            NativePytestReason::AutoSingleUnit {
+                discovered_files: 4,
+            },
+            NativePytestReason::AutoInteractive,
+            NativePytestReason::HybridAllQuarantined {
+                quarantined_files: 1,
+            },
+            NativePytestReason::HybridLane {
+                quarantined_files: 1,
+            },
+        ] {
+            assert!(!reason.preserves_xdist());
+        }
     }
 
     #[tokio::test]
