@@ -1200,20 +1200,27 @@ fn adjust_path_for_exec_cwd(
     }
 }
 
-fn adjust_glob_for_exec_cwd(raw: &str, invocation_dir: Option<&str>) -> String {
+fn adjust_glob_for_exec_cwd(
+    raw: &str,
+    project_root: &Path,
+    invocation_dir: Option<&str>,
+) -> String {
     let Some(dir) = invocation_dir
         .map(|d| d.trim_matches('/'))
         .filter(|d| !d.is_empty())
     else {
         return raw.to_owned();
     };
+    if Path::new(raw).is_absolute() || !raw.contains(['/', '\\']) {
+        return raw.to_owned();
+    }
     let norm = raw.replace('\\', "/");
     let stripped = norm.strip_prefix("./").unwrap_or(&norm);
     let prefix_slash = format!("{dir}/");
-    stripped
-        .strip_prefix(&prefix_slash)
-        .unwrap_or(raw)
-        .to_owned()
+    if let Some(rest) = stripped.strip_prefix(&prefix_slash) {
+        return rest.to_owned();
+    }
+    project_root.join(stripped).to_string_lossy().into_owned()
 }
 
 fn apply_child_env(
@@ -1763,7 +1770,8 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
         if trimmed.is_empty() {
             continue;
         }
-        let adjusted = adjust_glob_for_exec_cwd(trimmed, rel_invocation_dir.as_deref());
+        let adjusted =
+            adjust_glob_for_exec_cwd(trimmed, &project_root, rel_invocation_dir.as_deref());
         if seen_globs.insert(adjusted.clone()) {
             discovery_args.push(format!("--ignore-glob={adjusted}"));
         }
@@ -1992,7 +2000,7 @@ fn build_native_pytest_args(
         if trimmed.is_empty() {
             continue;
         }
-        let adjusted = adjust_glob_for_exec_cwd(trimmed, invocation_dir);
+        let adjusted = adjust_glob_for_exec_cwd(trimmed, project_root, invocation_dir);
         if seen_globs.insert(adjusted.clone()) {
             argv.push(format!("--ignore-glob={adjusted}"));
         }
@@ -3190,8 +3198,16 @@ mod tests {
         );
         assert_eq!(adjust_path_for_exec_cwd("tests", root, Some("tests")), ".");
         assert_eq!(
-            adjust_glob_for_exec_cwd("tests/*_slow.py", Some("tests")),
+            adjust_glob_for_exec_cwd("tests/*_slow.py", root, Some("tests")),
             "*_slow.py"
+        );
+        assert_eq!(
+            adjust_glob_for_exec_cwd("*_slow.py", root, Some("tests/unit")),
+            "*_slow.py"
+        );
+        assert_eq!(
+            adjust_glob_for_exec_cwd("tests/*/test_bad.py", root, Some("tests/unit")),
+            root.join("tests/*/test_bad.py").to_string_lossy()
         );
 
         let tokens: Vec<String> = [

@@ -1092,30 +1092,37 @@ async fn native_pytest_passthrough_applies_pyrn_toml_ignores() {
     };
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
-    fs::create_dir_all(repo.join("suite/excluded_dir")).unwrap();
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests/unit/excluded_dir")).unwrap();
     fs::write(
         repo.join(".pyrn.toml"),
-        "ignore = [\"suite/excluded_dir/test_bad.py\"]\nignore_globs = [\"*_ignored.py\"]\n",
+        "ignore = [\"tests/unit/excluded_dir/test_bad.py\"]\nignore_globs = [\"*_ignored.py\", \"tests/*/test_wild_bad.py\"]\n",
     )
     .unwrap();
     fs::write(
-        repo.join("suite/excluded_dir/test_bad.py"),
+        repo.join("tests/unit/excluded_dir/test_bad.py"),
         "raise RuntimeError('ignored file must not be imported during passthrough')\n",
     )
     .unwrap();
     fs::write(
-        repo.join("suite/test_skip_ignored.py"),
+        repo.join("tests/unit/test_skip_ignored.py"),
         "def test_should_be_ignored():\n    assert False\n",
     )
     .unwrap();
     fs::write(
-        repo.join("suite/test_good.py"),
+        repo.join("tests/unit/test_wild_bad.py"),
+        "raise RuntimeError('wildcard-prefixed ignore_glob must match from nested cwd')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/unit/test_good.py"),
         "def test_good():\n    assert True\n",
     )
     .unwrap();
 
-    // Both root and nested subdirectory passthrough invocations honor `.pyrn.toml` ignores.
-    for (cwd, pin_rootdir) in [(repo.clone(), true), (repo.join("suite"), false)] {
+    // Both root and nested subdirectory passthrough invocations honor `.pyrn.toml` ignores and
+    // wildcard-prefixed `ignore_globs`.
+    for (cwd, pin_rootdir) in [(repo.clone(), true), (repo.join("tests/unit"), false)] {
         let code = execute_native_pytest_passthrough(&NativePytestPassthroughConfig {
             project_root: repo.clone(),
             cwd,
@@ -1131,6 +1138,25 @@ async fn native_pytest_passthrough_applies_pyrn_toml_ignores() {
         .unwrap();
         assert_eq!(code, 0, "pin_rootdir={pin_rootdir}");
     }
+
+    // Structured nested subdirectory invocation also honors wildcard-prefixed `ignore_globs`.
+    let mut sub_cfg = base_run_config(&repo, &cache, &python);
+    sub_cfg.env_overrides.insert(
+        pyrn_runner::env_fp::INVOCATION_DIR_KEY.to_owned(),
+        "tests/unit".to_owned(),
+    );
+    let sub_out = execute_unified_run(&UnifiedRunOptions {
+        run: sub_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(sub_out.report.exit_code, 0, "{:?}", sub_out.report);
+    assert_eq!(
+        sub_out.report.collected_nodeids,
+        vec!["tests/unit/test_good.py::test_good"]
+    );
 }
 
 #[tokio::test]
