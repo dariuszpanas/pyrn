@@ -2853,8 +2853,9 @@ impl PoolExecState {
             .map(|s| Arc::new(s.iter().cloned().collect()));
 
         let testrun_uid = self.testrun_uid.clone();
+        let stream_observer = current_stream_observer();
         tokio::spawn(async move {
-            run_worker_loop(
+            let fut = run_worker_loop(
                 testrun_uid,
                 worker,
                 q,
@@ -2901,8 +2902,12 @@ impl PoolExecState {
                 prog,
                 explicit_init_paths,
                 item_checks,
-            )
-            .await
+            );
+            if let Some(observer) = stream_observer {
+                ACTIVE_STREAM_OBSERVER.scope(observer, fut).await
+            } else {
+                fut.await
+            }
         })
     }
 
@@ -6154,7 +6159,59 @@ pub(crate) fn find_daemon_root_seed_anchor(project_root: &Path) -> Option<PathBu
         .map(|anchor| map_to_project_root(project_root, &canon_root, &anchor))
 }
 
+/// Internal message delivered to a task-scoped facade event observer without writing to stdout.
+#[derive(Clone, Debug)]
+pub(crate) enum FacadeStreamMsg {
+    BackendSelected {
+        backend: pyrn_core::BackendMode,
+        reason: String,
+        hybrid_lane: Option<crate::protocol::HybridLaneSummary>,
+    },
+    Stream(StreamEvent),
+}
+
+pub(crate) type StreamObserver = Arc<dyn Fn(FacadeStreamMsg) + Send + Sync>;
+
+tokio::task_local! {
+    static ACTIVE_STREAM_OBSERVER: StreamObserver;
+}
+
+pub(crate) async fn scope_stream_observer<F, T>(observer: StreamObserver, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    ACTIVE_STREAM_OBSERVER.scope(observer, fut).await
+}
+
+pub(crate) fn current_stream_observer() -> Option<StreamObserver> {
+    ACTIVE_STREAM_OBSERVER.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn has_active_stream_observer() -> bool {
+    ACTIVE_STREAM_OBSERVER.try_with(|_| ()).is_ok()
+}
+
+pub(crate) fn emit_backend_selected(
+    backend: pyrn_core::BackendMode,
+    reason: impl Into<String>,
+    hybrid_lane: Option<crate::protocol::HybridLaneSummary>,
+) {
+    let _ = ACTIVE_STREAM_OBSERVER.try_with(|observer| {
+        observer(FacadeStreamMsg::BackendSelected {
+            backend,
+            reason: reason.into(),
+            hybrid_lane,
+        });
+    });
+}
+
 pub fn emit_stream(ev: &StreamEvent) {
+    if ACTIVE_STREAM_OBSERVER
+        .try_with(|observer| observer(FacadeStreamMsg::Stream(ev.clone())))
+        .is_ok()
+    {
+        return;
+    }
     if let Ok(line) = serde_json::to_string(ev) {
         println!("{line}");
     }

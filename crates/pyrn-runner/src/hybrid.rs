@@ -6,10 +6,7 @@
 //! `coverage.py` data cleanly while failing closed whenever whole-suite collection or incompatible
 //! execution modes are active.
 
-use crate::diagnostics::{
-    RunBottleneckContext, analyze_run_bottlenecks, emit_ndjson_from_report,
-    emit_ndjson_run_finished,
-};
+use crate::diagnostics::{RunBottleneckContext, analyze_run_bottlenecks};
 use crate::discovery::{DiscoveredFile, ResolvedTargets, normalize_ignore_entries};
 use crate::env_fp::{INVOCATION_DIR_KEY, env_get, resolve_python_exe_for_project};
 use crate::isolation::{
@@ -27,11 +24,15 @@ use crate::pytest_backend::{
 use crate::resources::ResourceBudget;
 use crate::scheduler::{LastFailedStore, is_synthetic_teardown_nodeid};
 use crate::supervisor::{
-    RunConfig, build_merged_normalized_env, compute_verdict, discover_run_files, empty_report,
-    execute_cold_run_for_hybrid_lane, explicit_init_paths_from_resolved,
+    RunConfig, build_merged_normalized_env, compute_verdict, discover_run_files,
+    emit_backend_selected, empty_report, execute_cold_run_for_hybrid_lane,
+    explicit_init_paths_from_resolved, has_active_stream_observer,
 };
 use crate::warnings::WarningSummary;
-use crate::{UnifiedRunOutcome, apply_empty_exit_code, normalize_report_exit_code_and_errors};
+use crate::{
+    UnifiedRunOutcome, apply_empty_exit_code, finish_ndjson_stream,
+    normalize_report_exit_code_and_errors,
+};
 use anyhow::{Context, Result};
 use pyrn_core::config::{BackendMode, PyrnConfig};
 use std::collections::{BTreeMap, BTreeSet};
@@ -957,6 +958,14 @@ pub(crate) async fn try_execute_hybrid(
         // `pytest` without spawning an empty PyRN worker pool.
         let quarantined_count = partition.pytest_files.len();
         let emit_ndjson = ctx.run_cfg.ndjson;
+        emit_backend_selected(
+            BackendMode::Pytest,
+            NativePytestReason::HybridAllQuarantined {
+                quarantined_files: quarantined_count,
+            }
+            .limit_reason(),
+            Some(HybridLaneSummary::active(0, quarantined_count)),
+        );
         let case_b_targets = if ctx.original_targets.is_empty()
             && ctx.invocation_dir.is_some()
             && !ctx.has_configured_addopts_targets
@@ -967,6 +976,9 @@ pub(crate) async fn try_execute_hybrid(
         };
         let mut exec_cfg = ctx.run_cfg.clone();
         exec_cfg.env_overrides = ctx.combined_overrides.clone();
+        if has_active_stream_observer() {
+            exec_cfg.ndjson = false;
+        }
         let (mut report, streamed_live) = Box::pin(execute_native_pytest_run_defer_finish(
             &exec_cfg,
             ctx.cand_pyrn_cfg,
@@ -1002,11 +1014,7 @@ pub(crate) async fn try_execute_hybrid(
             },
         );
         if emit_ndjson {
-            if streamed_live {
-                emit_ndjson_run_finished(&report);
-            } else {
-                emit_ndjson_from_report(&report, ctx.project_root);
-            }
+            finish_ndjson_stream(&report, ctx.project_root, streamed_live);
         }
         let mut final_budget = ctx.resource_budget.clone();
         if let Some(schedule) = &report.schedule_diagnostics {
@@ -1120,6 +1128,11 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
     let (pyrn_exec_files, pytest_exec_files, apply_lf_filter) = if run_cfg.last_failed {
         if combined_lf.is_empty() {
             if run_cfg.last_failed_no_failures == LastFailedNoFailures::None {
+                emit_backend_selected(
+                    BackendMode::Pyrn,
+                    "hybrid",
+                    Some(HybridLaneSummary::active(0, 0)),
+                );
                 let mut report = empty_report(
                     "hybrid",
                     run_cfg.role,
@@ -1132,7 +1145,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
                 report.trace_load_ms = trace_in_load_ms;
                 report.hybrid_lane = Some(HybridLaneSummary::active(0, 0));
                 if emit_ndjson {
-                    emit_ndjson_from_report(&report, project_root);
+                    finish_ndjson_stream(&report, project_root, false);
                 }
                 return Ok(UnifiedRunOutcome {
                     report,
@@ -1160,6 +1173,11 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
                 .collect();
             if pyrn_lf.is_empty() && pytest_lf.is_empty() {
                 if run_cfg.last_failed_no_failures == LastFailedNoFailures::None {
+                    emit_backend_selected(
+                        BackendMode::Pyrn,
+                        "hybrid",
+                        Some(HybridLaneSummary::active(0, 0)),
+                    );
                     let mut report = empty_report(
                         "hybrid",
                         run_cfg.role,
@@ -1172,7 +1190,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
                     report.trace_load_ms = trace_in_load_ms;
                     report.hybrid_lane = Some(HybridLaneSummary::active(0, 0));
                     if emit_ndjson {
-                        emit_ndjson_from_report(&report, project_root);
+                        finish_ndjson_stream(&report, project_root, false);
                     }
                     return Ok(UnifiedRunOutcome {
                         report,
@@ -1192,6 +1210,15 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
     } else {
         (partition.pyrn_files, partition.pytest_files, false)
     };
+
+    emit_backend_selected(
+        BackendMode::Pyrn,
+        "hybrid",
+        Some(HybridLaneSummary::active(
+            pyrn_exec_files.len(),
+            pytest_exec_files.len(),
+        )),
+    );
 
     let hybrid_temp = tempfile::Builder::new()
         .prefix("pyrn-hybrid-")
@@ -1480,7 +1507,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
     );
 
     if emit_ndjson {
-        emit_ndjson_from_report(&report, project_root);
+        finish_ndjson_stream(&report, project_root, false);
     }
 
     let mut final_budget = resource_budget.clone();

@@ -18,6 +18,7 @@ pub mod diagnostics;
 mod directory_inventory;
 pub mod discovery;
 pub mod env_fp;
+pub mod facade;
 #[cfg(test)]
 mod fallback_tests;
 mod fixture_lifecycle;
@@ -61,6 +62,11 @@ pub use discovery::{
 pub use env_fp::{
     InterpreterEnvFingerprint, compute_interpreter_env_fingerprint, resolve_python_exe_for_project,
     verified_empty_pytest_plugins,
+};
+pub use facade::{
+    EventSink, ExecutionEvent, ExecutionFailure, ExecutionLaneSummary, ExecutionRequest,
+    ExecutionSummary, execute, execute_blocking, execute_with_events, execute_with_events_blocking,
+    qualify_blocking,
 };
 pub use hybrid::{
     HYBRID_SKIP_BACKEND_PYTEST, HybridPartition, collect_effective_pytest_files,
@@ -436,6 +442,36 @@ fn apply_empty_exit_code(report: &mut RunReport, impact: Option<&ImpactResult>, 
     }
 }
 
+pub(crate) fn finish_ndjson_stream(report: &RunReport, project_root: &Path, streamed_live: bool) {
+    if supervisor::has_active_stream_observer() {
+        if !streamed_live {
+            for rec in &report.results {
+                if matches!(rec.outcome, TestOutcome::Crashed | TestOutcome::TimedOut) {
+                    emit_stream(&StreamEvent::WorkerFault {
+                        worker_id: rec.worker_id.clone(),
+                        kind: rec.outcome.as_str().to_owned(),
+                        nodeid: Some(rec.nodeid.clone()),
+                        requeued: 0,
+                    });
+                }
+                emit_stream(&StreamEvent::TestFinished {
+                    nodeid: rec.nodeid.clone(),
+                    outcome: rec.outcome,
+                    duration_ms: rec.total_ms,
+                    worker_id: rec.worker_id.clone(),
+                    fast_path: rec.fast_path,
+                });
+            }
+        }
+        return;
+    }
+    if streamed_live {
+        emit_ndjson_run_finished(report);
+    } else {
+        emit_ndjson_from_report(report, project_root);
+    }
+}
+
 /// Finalize the CLI empty-selection verdict before emitting the last NDJSON event.
 /// Earlier events can still stream while tests execute.
 pub async fn execute_unified_run_with_empty_exit_code(
@@ -689,8 +725,17 @@ pub async fn execute_unified_run_with_empty_exit_code(
 
     if let Some(reason) = explicit_pytest_selected {
         let emit_ndjson = run_cfg.ndjson;
+        supervisor::emit_backend_selected(
+            BackendMode::Pytest,
+            reason.limit_reason(),
+            (!effective_pytest_files.is_empty())
+                .then(|| HybridLaneSummary::skipped(hybrid::HYBRID_SKIP_BACKEND_PYTEST)),
+        );
         let mut exec_cfg = run_cfg.clone();
         exec_cfg.env_overrides = combined_overrides;
+        if supervisor::has_active_stream_observer() {
+            exec_cfg.ndjson = false;
+        }
         let (mut report, streamed_live) =
             Box::pin(pytest_backend::execute_native_pytest_run_defer_finish(
                 &exec_cfg,
@@ -728,11 +773,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             },
         );
         if emit_ndjson {
-            if streamed_live {
-                emit_ndjson_run_finished(&report);
-            } else {
-                emit_ndjson_from_report(&report, &project_root);
-            }
+            finish_ndjson_stream(&report, &project_root, streamed_live);
         }
         let mut resource_budget = resource_budget;
         if let Some(schedule) = &report.schedule_diagnostics {
@@ -903,8 +944,18 @@ pub async fn execute_unified_run_with_empty_exit_code(
     if let pytest_backend::SelectedBackend::Pytest(reason) = selected_backend {
         let discovery_ms = t_backend_sel.elapsed().as_millis() as u64;
         let emit_ndjson = run_cfg.ndjson;
+        supervisor::emit_backend_selected(
+            BackendMode::Pytest,
+            reason.limit_reason(),
+            hybrid_skipped_reason
+                .as_ref()
+                .map(|r| HybridLaneSummary::skipped(r.clone())),
+        );
         let mut exec_cfg = run_cfg.clone();
         exec_cfg.env_overrides = combined_overrides;
+        if supervisor::has_active_stream_observer() {
+            exec_cfg.ndjson = false;
+        }
         let (mut report, streamed_live) =
             Box::pin(pytest_backend::execute_native_pytest_run_defer_finish(
                 &exec_cfg,
@@ -936,11 +987,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             },
         );
         if emit_ndjson {
-            if streamed_live {
-                emit_ndjson_run_finished(&report);
-            } else {
-                emit_ndjson_from_report(&report, &project_root);
-            }
+            finish_ndjson_stream(&report, &project_root, streamed_live);
         }
         let mut resource_budget = resource_budget;
         if let Some(schedule) = &report.schedule_diagnostics {
@@ -964,6 +1011,13 @@ pub async fn execute_unified_run_with_empty_exit_code(
 
     if (!opts.tia && !opts.cache) || stepwise {
         let emit_ndjson = run_cfg.ndjson;
+        supervisor::emit_backend_selected(
+            BackendMode::Pyrn,
+            if use_daemon { "daemon" } else { "pyrn" },
+            hybrid_skipped_reason
+                .as_ref()
+                .map(|r| HybridLaneSummary::skipped(r.clone())),
+        );
         let mut exec_cfg = run_cfg.clone();
         exec_cfg.env_overrides = combined_overrides;
         exec_cfg.ndjson = emit_ndjson && !use_daemon;
@@ -1023,11 +1077,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         );
         apply_empty_exit_code(&mut report, None, empty_exit_code);
         if emit_ndjson {
-            if streamed_live {
-                emit_ndjson_run_finished(&report);
-            } else {
-                emit_ndjson_from_report(&report, &project_root);
-            }
+            finish_ndjson_stream(&report, &project_root, streamed_live);
         }
 
         if let Some(ref trace_out) = opts.trace_out {
@@ -1074,6 +1124,13 @@ pub async fn execute_unified_run_with_empty_exit_code(
     }
 
     // --- Unified TIA + CAS Cache Pipeline ---
+    supervisor::emit_backend_selected(
+        BackendMode::Pyrn,
+        if use_daemon { "daemon" } else { "pyrn" },
+        hybrid_skipped_reason
+            .as_ref()
+            .map(|r| HybridLaneSummary::skipped(r.clone())),
+    );
     if run_cfg.last_failed {
         let lf_store = LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
         if lf_store.is_empty() {
@@ -1097,7 +1154,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
                     rep.hybrid_lane = Some(HybridLaneSummary::skipped(reason));
                 }
                 if run_cfg.ndjson {
-                    emit_ndjson_from_report(&rep, &project_root);
+                    finish_ndjson_stream(&rep, &project_root, false);
                 }
                 if let Some(ref trace_out) = opts.trace_out {
                     let empty_full = BTreeSet::new();
@@ -2725,11 +2782,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
     );
     apply_empty_exit_code(&mut report, impact_opt.as_ref(), empty_exit_code);
     if emit_ndjson_after {
-        if streamed_live_ndjson {
-            emit_ndjson_run_finished(&report);
-        } else {
-            emit_ndjson_from_report(&report, &project_root);
-        }
+        finish_ndjson_stream(&report, &project_root, streamed_live_ndjson);
     }
 
     // 5. Seed ONLY verified all-passing, non-tainted base nodeid families back into CasTestCache!

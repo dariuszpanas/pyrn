@@ -285,6 +285,70 @@ Embedders implementing custom cache stores or verification ledgers can reuse `py
 | `DOMAIN_ENV_FP` | `"pyrn.env-fp.v1"` | Environment fingerprint |
 | `DOMAIN_PROJECT_FP` | `"pyrn.project-fp.v1"` | Project identity fingerprint |
 
+## Embedding `pyrn-runner`
+
+When a Rust host application (CI orchestrator, merge gate, IDE plugin, or custom test harness) also needs to execute tests or run differential parity qualification directly—without shelling out to `pyrn-cli` or coupling to internal `RunConfig` structs—use the thin value-typed facade exposed by `pyrn_runner::facade`.
+
+Add `pyrn-runner` alongside `pyrn-core` (leaving `pyrn-core` with `default-features = false` 100% pure Rust when you only need planning in other crates):
+
+```toml
+[dependencies]
+pyrn-runner = "0.7.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+### Public facade surface (`pyrn_runner::facade`)
+
+| Item | Role |
+| --- | --- |
+| `ExecutionRequest` | Fluent value-typed builder (`ExecutionRequest::new(repo_root)`) for targets, `invocation_dir`, `backend(BackendMode)`, `pytest_files`, `workers`, `python`, `coverage*`, `junitxml`, `tia`, `cache`, `daemon`, `extra_pytest_args`, `test_timeout_secs`, and environment overrides. |
+| `ExecutionEvent` & `EventSink` | Streaming lifecycle events (`RunStarted`, `BackendSelected`, `TestFinished`, `WorkerFault`, `RunFinished`) delivered to any `EventSink` or `FnMut(ExecutionEvent)` closure without writing NDJSON to `stdout`. |
+| `ExecutionSummary` | Normalized `Serialize`/`Deserialize` run outcome carrying `ok`, `verdict`, `exit_code`, active `backend`, `lanes` (`ExecutionLaneSummary`), full per-outcome counts, `failures` (`Vec<ExecutionFailure>`, including collection and coverage threshold errors), `coverage_file`, and `junitxml`. |
+| `execute` / `execute_blocking` | Async and sync entry points delegating to PyRN's unified execution pipeline and optional JUnit XML writer. |
+| `execute_with_events` / `execute_with_events_blocking` | Async and sync entry points streaming ordered `ExecutionEvent` notifications to an `EventSink`. |
+| `qualify` / `qualify_blocking` | Async and sync differential parity entry points returning `QualifyReport` (automatically bypassing hybrid `pytest_files` lanes and isolating temporary caches per leg). |
+
+### Copy-paste `pyrn-runner` facade example
+
+```rust
+use pyrn_runner::facade::{
+    BackendMode, ExecutionEvent, ExecutionRequest, execute_with_events, qualify,
+};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let request = ExecutionRequest::new(".")
+        .backend(BackendMode::Auto)
+        .pytest_files(["tests/legacy/*.py"])
+        .workers(2)
+        .junitxml("target/junit.xml");
+
+    let summary = execute_with_events(&request, &mut |event: ExecutionEvent| match event {
+        ExecutionEvent::BackendSelected { backend, reason, .. } => {
+            println!("selected backend={backend:?} ({reason})");
+        }
+        ExecutionEvent::TestFinished { nodeid, outcome, duration_ms, .. } => {
+            println!("{nodeid}: {} ({duration_ms:.1}ms)", outcome.as_str());
+        }
+        ExecutionEvent::RunFinished { verdict, exit_code, passed, failed, .. } => {
+            println!("finished verdict={} exit={exit_code} passed={passed} failed={failed}", verdict.as_str());
+        }
+        _ => {}
+    })
+    .await?;
+
+    println!("ok={} failures={}", summary.ok, summary.failures.len());
+
+    // Differential qualification compares pure native pytest vs pure PyRN workers
+    // while automatically bypassing hybrid `pytest_files` lanes.
+    let parity = qualify(&request).await?;
+    println!("qualify ok={} matched_nodes={}", parity.ok, parity.matched_nodes);
+    Ok(())
+}
+```
+
+For non-async callers, invoke `execute_blocking`, `execute_with_events_blocking`, or `qualify_blocking` directly outside a Tokio runtime.
+
 ## Related guides
 
 - [Test Impact Analysis](tia.md) — symbol pruning rules, Django semantic edges, and soundness limits.
