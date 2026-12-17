@@ -1556,6 +1556,10 @@ impl AffinityWorkQueue {
         std::mem::take(&mut self.progress_estimates)
     }
 
+    pub(crate) fn progress_estimates_total(&self) -> usize {
+        self.progress_estimates.values().sum()
+    }
+
     /// Snapshot the bounded scheduling diagnostics captured when this queue was constructed.
     #[must_use]
     pub fn schedule_diagnostics(&self) -> ScheduleDiagnostics {

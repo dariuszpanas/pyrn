@@ -83,16 +83,17 @@ pub use isolation::{
 };
 pub use progress::{
     DaemonProgressGuard, LiveProgress, LogProgress, ProgressDecisionInputs, ProgressSnapshot,
-    detect_live_progress_enabled, detect_log_progress_enabled, format_progress_line,
-    should_enable_live_progress,
+    detect_live_progress_enabled, detect_log_progress_enabled, format_phase_line,
+    format_progress_line, should_enable_live_progress,
 };
 pub use protocol::{
     BottleneckHint, BottleneckSeverity, CompactReceipt, ConfidenceTier, CoverageFilterOptions,
-    CrashCapsule, DEFAULT_METRICS_PREFIX, DaemonMarkerSelection, DaemonRequest, DaemonResponse,
-    DaemonStartupContract, DynamicTestTrace, DynamicTraceFile, EmptyCollectedFile, ExecVerdict,
-    HybridLaneSummary, IgnoreFilterOptions, LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES,
-    MAX_RECEIPT_BYTES, ResourceLane, RunMetrics, RunReport, ScheduleDiagnostics, SlotRole,
-    StreamEvent, TestOutcome, TestRecord, WarningRecord, WorkerCommand, WorkerEvent, WorkerStats,
+    CrashCapsule, DEFAULT_METRICS_PREFIX, DaemonMarkerSelection, DaemonOutputStream, DaemonRequest,
+    DaemonResponse, DaemonRunOverrides, DaemonStartupContract, DaemonStreamEvent, DynamicTestTrace,
+    DynamicTraceFile, EmptyCollectedFile, ExecVerdict, HybridLaneSummary, IgnoreFilterOptions,
+    LastFailedNoFailures, MAX_CRASH_CAPSULE_BYTES, MAX_RECEIPT_BYTES, ResourceLane, RunMetrics,
+    RunReport, ScheduleDiagnostics, SlotRole, StreamEvent, TestOutcome, TestRecord, WarningRecord,
+    WorkerCommand, WorkerEvent, WorkerStats,
 };
 pub use pyrn_core::BackendMode;
 pub use pytest_backend::{
@@ -1018,7 +1019,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         let emit_ndjson = run_cfg.ndjson;
         let mut exec_cfg = run_cfg.clone();
         exec_cfg.env_overrides = combined_overrides;
-        exec_cfg.ndjson = emit_ndjson && !use_daemon;
+        exec_cfg.ndjson = emit_ndjson;
         let prepared_cold = if auto_single_unit_eligible {
             let outcome = supervisor::prepare_cold_run_plan(
                 &exec_cfg,
@@ -1084,12 +1085,14 @@ pub async fn execute_unified_run_with_empty_exit_code(
             exec_cfg.markers = orig_client_markers;
             exec_cfg.config_file = orig_client_config_file;
             exec_cfg.extra_pytest_args = orig_client_extra_args;
-            let mut rep = execute_via_daemon(&exec_cfg).await?;
+            let (mut rep, streamed) =
+                daemon::execute_via_daemon_with_cache_hits_defer_finish(&exec_cfg, None, false)
+                    .await?;
             if !exec_cfg.trace {
                 mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
             }
             rep.wall_ms = t_total.elapsed().as_millis() as u64;
-            (rep, false)
+            (rep, streamed)
         } else if let Some(prepared) = prepared_cold {
             match prepared {
                 supervisor::ColdPlanOutcome::Empty(report) => (*report, false),
@@ -2509,9 +2512,8 @@ pub async fn execute_unified_run_with_empty_exit_code(
         if exec_cfg.trace {
             extend_trace_plan(&mut exec_cfg, &graph, use_daemon, cold_project.is_some());
         }
-        let can_stream_cold_live =
-            emit_ndjson_after && !use_daemon && cached_count == 0 && empty_cached_count == 0;
-        exec_cfg.ndjson = can_stream_cold_live;
+        let can_stream_live = emit_ndjson_after && cached_count == 0 && empty_cached_count == 0;
+        exec_cfg.ndjson = can_stream_live;
 
         let auth_base_dir_arg = ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path);
         let exclude_arg = (!exclude_by_file.is_empty()).then_some(&exclude_by_file);
@@ -2534,19 +2536,20 @@ pub async fn execute_unified_run_with_empty_exit_code(
             }
         }
         let mut rep = if use_daemon {
-            let r = daemon::execute_via_daemon_with_cache_hits(
+            let (r, streamed) = daemon::execute_via_daemon_with_cache_hits_defer_finish(
                 &exec_cfg,
                 exclude_arg,
                 cached_count > 0 || empty_cached_count > 0,
             )
             .await?;
+            streamed_live_ndjson = streamed;
             verify_daemon_marker_contract(&r, daemon_marker_contract.as_ref())?;
             verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
             if !exec_cfg.trace {
                 mark_daemon_untraced_if_running(&layout, &project_root, &run_cfg).await;
             }
             r
-        } else if can_stream_cold_live {
+        } else if can_stream_live {
             let (r, streamed) = supervisor::execute_cold_run_with_exclusions_defer_finish(
                 &exec_cfg,
                 exclude_arg,

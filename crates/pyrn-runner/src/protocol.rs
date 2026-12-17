@@ -60,6 +60,9 @@ pub struct DaemonRunOverrides {
     pub reflect_symbol_lines: Option<BTreeMap<String, Vec<(u32, u32)>>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub speculative_cache_hits: bool,
+    /// Opt into incremental [`DaemonResponse::Event`] frames before the final `RunResult`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream_events: bool,
 }
 
 /// Optional per-run coverage filter overrides serialized flat onto wire commands.
@@ -729,6 +732,79 @@ fn is_boxed_vec_empty(v: &[String]) -> bool {
     v.is_empty()
 }
 
+/// Output stream selector for live `-s` / `--capture=no` chunks forwarded by a warm daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonOutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Incremental execution event streamed from a warm daemon before `RunResult`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonStreamEvent {
+    /// Coarse lifecycle phase before or after worker execution.
+    Phase { label: String },
+    /// Initial run plan emitted once discovery and scheduling complete.
+    RunPlan {
+        workers: usize,
+        total_units: usize,
+        files_discovered: usize,
+        estimated_tests: usize,
+    },
+    /// A worker popped a unit and began collecting or executing it.
+    UnitStarted {
+        worker_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        file: String,
+        active_workers: usize,
+    },
+    /// Authoritative collection denominator update after unit collection or recovery bisection.
+    CollectionUpdated {
+        total_collected: usize,
+        estimated: bool,
+        units_total: usize,
+    },
+    /// A worker started executing a single test item.
+    TestStarted { worker_id: String, nodeid: String },
+    /// A test item finished (or an inline rerun settled).
+    TestFinished {
+        nodeid: String,
+        outcome: TestOutcome,
+        duration_ms: f64,
+        worker_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fast_path: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deferred: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resolved_retry: bool,
+    },
+    /// Collection error(s) observed during execution.
+    CollectionError { count: usize },
+    /// A worker finished or released a unit, carrying authoritative unit and worker counts.
+    UnitFinished {
+        worker_id: String,
+        units_done: usize,
+        units_total: usize,
+        active_workers: usize,
+    },
+    /// A worker crashed or timed out mid-unit.
+    WorkerFault {
+        worker_id: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nodeid: Option<String>,
+        requeued: usize,
+    },
+    /// Live `-s` / `--capture=no` passthrough chunk from a warm worker.
+    OutputChunk {
+        stream: DaemonOutputStream,
+        text: String,
+    },
+}
+
 /// Warm Daemon -> Client RPC responses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -759,6 +835,10 @@ pub enum DaemonResponse {
         /// resolved before client cache lookup (`None` on older daemons).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         startup_contract: Option<Box<DaemonStartupContract>>,
+    },
+    /// Incremental live event frame emitted during `DaemonRequest::Run` when `stream_events` is true.
+    Event {
+        event: DaemonStreamEvent,
     },
     Stopped,
     RunResult {
@@ -817,5 +897,90 @@ mod tests {
         assert_eq!(encode(&checks, Some(Vec::new())), expected);
         expected["check_package_scope"] = serde_json::json!(["pkg"]);
         assert_eq!(encode(&checks, Some(vec!["pkg".to_owned()])), expected);
+    }
+
+    #[test]
+    fn daemon_stream_events_and_overrides_preserve_backward_compatibility() {
+        let default_overrides = DaemonRunOverrides::default();
+        assert!(!default_overrides.stream_events);
+        let default_json = serde_json::to_value(&default_overrides).unwrap();
+        assert!(default_json.get("stream_events").is_none());
+
+        // Older client payloads omit `stream_events` and must deserialize with `false`.
+        let legacy: DaemonRunOverrides = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.stream_events);
+
+        let streaming = DaemonRunOverrides {
+            stream_events: true,
+            ..DaemonRunOverrides::default()
+        };
+        let encoded = serde_json::to_value(&streaming).unwrap();
+        assert_eq!(encoded["stream_events"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<DaemonRunOverrides>(encoded).unwrap(),
+            streaming
+        );
+
+        let events = [
+            DaemonStreamEvent::Phase {
+                label: "discovering".to_owned(),
+            },
+            DaemonStreamEvent::RunPlan {
+                workers: 4,
+                total_units: 6,
+                files_discovered: 6,
+                estimated_tests: 42,
+            },
+            DaemonStreamEvent::UnitStarted {
+                worker_id: "w0-hermetic".to_owned(),
+                file: "tests/test_a.py".to_owned(),
+                active_workers: 1,
+            },
+            DaemonStreamEvent::CollectionUpdated {
+                total_collected: 45,
+                estimated: true,
+                units_total: 6,
+            },
+            DaemonStreamEvent::TestStarted {
+                worker_id: "w0-hermetic".to_owned(),
+                nodeid: "tests/test_a.py::test_one".to_owned(),
+            },
+            DaemonStreamEvent::TestFinished {
+                nodeid: "tests/test_a.py::test_one".to_owned(),
+                outcome: TestOutcome::Passed,
+                duration_ms: 12.5,
+                worker_id: "w0-hermetic".to_owned(),
+                fast_path: true,
+                deferred: false,
+                resolved_retry: false,
+            },
+            DaemonStreamEvent::CollectionError { count: 1 },
+            DaemonStreamEvent::UnitFinished {
+                worker_id: "w0-hermetic".to_owned(),
+                units_done: 1,
+                units_total: 6,
+                active_workers: 0,
+            },
+            DaemonStreamEvent::WorkerFault {
+                worker_id: "w1-hermetic".to_owned(),
+                kind: "crashed".to_owned(),
+                nodeid: Some("tests/test_b.py::test_crash".to_owned()),
+                requeued: 2,
+            },
+            DaemonStreamEvent::OutputChunk {
+                stream: DaemonOutputStream::Stdout,
+                text: "hello from -s\n".to_owned(),
+            },
+        ];
+
+        for ev in events {
+            let wire = serde_json::to_string(&DaemonResponse::Event { event: ev.clone() }).unwrap();
+            assert!(wire.contains(r#""status":"event""#), "{wire}");
+            let decoded: DaemonResponse = serde_json::from_str(&wire).unwrap();
+            match decoded {
+                DaemonResponse::Event { event } => assert_eq!(event, ev),
+                other => panic!("expected DaemonResponse::Event, got {other:?}"),
+            }
+        }
     }
 }

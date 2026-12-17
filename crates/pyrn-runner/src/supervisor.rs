@@ -25,7 +25,7 @@ use crate::isolation::{
     should_use_selective_pycache_bootstrap, spawn_stale_sandbox_sweep, validate_cov_fail_under,
     validate_cov_filters, validate_cov_report_specs,
 };
-use crate::progress::{LiveProgress, LogProgress};
+use crate::progress::{DaemonStreamSender, LiveProgress, LogProgress};
 use crate::protocol::{
     CheckedRunUnit, ConfidenceTier, CoverageFilterOptions, DynamicTestTrace, EmptyCollectedFile,
     ExecVerdict, LastFailedNoFailures, ResourceLane, RunReport, SlotRole, StreamEvent, TestOutcome,
@@ -982,6 +982,12 @@ pub async fn spawn_worker(
     spawn_worker_with_generation(spec, listener, slot_index, lane, restarts, restarts).await
 }
 
+/// Callback receiving UTF-8 stdout chunks from `-s` / `--capture=no` warm workers.
+pub(crate) type StdoutChunkFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Swappable shared stdout sink installed during streaming daemon runs.
+pub(crate) type SharedStdoutSink = Arc<std::sync::RwLock<Option<StdoutChunkFn>>>;
+
 /// Spawn a single isolated Python worker with independent fault-restart (`restarts`) and
 /// process-generation (`generation`) counters.
 pub async fn spawn_worker_with_generation(
@@ -991,6 +997,21 @@ pub async fn spawn_worker_with_generation(
     lane: ResourceLane,
     restarts: u32,
     generation: u32,
+) -> Result<LiveWorker> {
+    spawn_worker_with_generation_and_sink(
+        spec, listener, slot_index, lane, restarts, generation, None,
+    )
+    .await
+}
+
+pub(crate) async fn spawn_worker_with_generation_and_sink(
+    spec: &WorkerSpawnSpec,
+    listener: &Arc<Mutex<TcpListener>>,
+    slot_index: usize,
+    lane: ResourceLane,
+    restarts: u32,
+    generation: u32,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> Result<LiveWorker> {
     let worker_id = format!("w{slot_index}-{}", lane.as_str());
     let pycache_prefix = prepare_pycache_prefix(&spec.python_exe, &spec.project_root).ok();
@@ -1015,7 +1036,7 @@ pub async fn spawn_worker_with_generation(
     let sandbox = sandbox.attach_worker(&child);
     let pid = child.id().unwrap_or(0);
 
-    let stderr_capture = attach_pipe_drainers(&mut child, spec.passthrough_stdout);
+    let stderr_capture = attach_pipe_drainers(&mut child, spec.passthrough_stdout, stdout_sink);
 
     let hello = match accept_matching_worker(
         listener,
@@ -1185,7 +1206,41 @@ impl StderrPipeCapture {
     }
 }
 
-fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> StderrPipeCapture {
+fn forward_utf8_chunks(pending: &mut Vec<u8>, chunk: &[u8], cb: &dyn Fn(&str)) {
+    pending.extend_from_slice(chunk);
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                if !valid.is_empty() {
+                    cb(valid);
+                }
+                pending.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&pending[..valid_up_to]) {
+                        cb(prefix);
+                    }
+                    pending.drain(..valid_up_to);
+                }
+                if let Some(bad_len) = err.error_len() {
+                    cb("\u{FFFD}");
+                    pending.drain(..bad_len);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn attach_pipe_drainers(
+    child: &mut Child,
+    passthrough_stdout: bool,
+    stdout_sink: Option<SharedStdoutSink>,
+) -> StderrPipeCapture {
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     let stderr_eof = Arc::new(AtomicBool::new(false));
     let stderr_notify = Arc::new(Notify::new());
@@ -1213,13 +1268,38 @@ fn attach_pipe_drainers(child: &mut Child, passthrough_stdout: bool) -> StderrPi
     if let Some(mut out_pipe) = child.stdout.take() {
         tokio::spawn(async move {
             let mut sink = [0u8; 4096];
+            let mut pending_utf8: Vec<u8> = Vec::new();
             while let Ok(n) = out_pipe.read(&mut sink).await {
                 if n == 0 {
                     break;
                 }
                 if passthrough_stdout {
+                    let forward = stdout_sink
+                        .as_ref()
+                        .and_then(|slot| slot.read().ok().and_then(|g| g.clone()));
+                    if let Some(cb) = forward {
+                        forward_utf8_chunks(&mut pending_utf8, &sink[..n], &*cb);
+                    } else {
+                        let mut out = std::io::stdout().lock();
+                        if !pending_utf8.is_empty() {
+                            let _ = out.write_all(&pending_utf8);
+                            pending_utf8.clear();
+                        }
+                        let _ = out.write_all(&sink[..n]);
+                        let _ = out.flush();
+                    }
+                }
+            }
+            if passthrough_stdout && !pending_utf8.is_empty() {
+                let forward = stdout_sink
+                    .as_ref()
+                    .and_then(|slot| slot.read().ok().and_then(|g| g.clone()));
+                if let Some(cb) = forward {
+                    let text = String::from_utf8_lossy(&pending_utf8);
+                    cb(text.as_ref());
+                } else {
                     let mut out = std::io::stdout().lock();
-                    let _ = out.write_all(&sink[..n]);
+                    let _ = out.write_all(&pending_utf8);
                     let _ = out.flush();
                 }
             }
@@ -1335,9 +1415,22 @@ fn spawn_single_worker_slot(
     Ok((slot_index, lane, worker_id, pid, proc, sandbox))
 }
 
+#[cfg(test)]
 fn launch_worker_processes_with<F>(
     spec: &WorkerSpawnSpec,
     lanes: &[ResourceLane],
+    spawn_slot: F,
+) -> Result<Vec<LaunchedWorker>>
+where
+    F: Fn(usize, ResourceLane) -> Result<SpawnedWorkerSlot> + Sync,
+{
+    launch_worker_processes_with_sink(spec, lanes, None, spawn_slot)
+}
+
+fn launch_worker_processes_with_sink<F>(
+    spec: &WorkerSpawnSpec,
+    lanes: &[ResourceLane],
+    stdout_sink: Option<SharedStdoutSink>,
     spawn_slot: F,
 ) -> Result<Vec<LaunchedWorker>>
 where
@@ -1392,7 +1485,11 @@ where
 
     let mut launched = Vec::with_capacity(expected_count);
     for (slot_index, lane, worker_id, pid, mut proc, sandbox) in raw_spawned {
-        let stderr = attach_pipe_drainers(proc.child_mut(), spec.passthrough_stdout);
+        let stderr = attach_pipe_drainers(
+            proc.child_mut(),
+            spec.passthrough_stdout,
+            stdout_sink.clone(),
+        );
         launched.push(LaunchedWorker {
             slot_index,
             lane,
@@ -1411,6 +1508,7 @@ fn launch_worker_processes(
     lanes: &[ResourceLane],
     first_slot: usize,
     prepared_prefix: Option<&Path>,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> Result<Vec<LaunchedWorker>> {
     if lanes.is_empty() {
         return Ok(Vec::new());
@@ -1426,7 +1524,7 @@ fn launch_worker_processes(
     let use_selective_pycache = pycache_prefix.is_some()
         && should_use_selective_pycache_bootstrap(&spec.python_exe, &spec.project_root);
 
-    launch_worker_processes_with(spec, lanes, |slot_index, lane| {
+    launch_worker_processes_with_sink(spec, lanes, stdout_sink, |slot_index, lane| {
         spawn_single_worker_slot(
             spec,
             first_slot + slot_index,
@@ -1443,8 +1541,17 @@ pub async fn spawn_worker_pool(
     listener: &Arc<Mutex<TcpListener>>,
     lanes: &[ResourceLane],
 ) -> Result<Vec<LiveWorker>> {
+    spawn_worker_pool_with_sink(spec, listener, lanes, None).await
+}
+
+pub(crate) async fn spawn_worker_pool_with_sink(
+    spec: &WorkerSpawnSpec,
+    listener: &Arc<Mutex<TcpListener>>,
+    lanes: &[ResourceLane],
+    stdout_sink: Option<SharedStdoutSink>,
+) -> Result<Vec<LiveWorker>> {
     let expected_count = lanes.len();
-    let mut launched = launch_worker_processes(spec, lanes, 0, None)?;
+    let mut launched = launch_worker_processes(spec, lanes, 0, None, stdout_sink)?;
 
     let expected_ids: HashSet<String> = launched.iter().map(|lw| lw.worker_id.clone()).collect();
     let max_inflight = expected_count.saturating_mul(4).max(32);
@@ -2910,6 +3017,7 @@ struct PoolExecState {
     cov_filters: CoverageFilterOptions,
     run_cov_shard_dir: Option<PathBuf>,
     ndjson_emitted: Arc<Mutex<HashSet<String>>>,
+    stdout_sink: Option<SharedStdoutSink>,
 }
 
 /// Releases one still-booting general-lane slot as soon as the worker pops its first unit or exits.
@@ -2936,6 +3044,7 @@ impl Drop for BootSlotGuard {
 }
 
 impl PoolExecState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mut queue: AffinityWorkQueue,
         spawn_spec: &WorkerSpawnSpec,
@@ -2943,12 +3052,23 @@ impl PoolExecState {
         workers_requested: usize,
         t_start: Instant,
         run_cov_shard_dir: Option<&Path>,
+        daemon_stream: Option<DaemonStreamSender>,
+        stdout_sink: Option<SharedStdoutSink>,
     ) -> Self {
         let total_units = queue.remaining();
         let effective_maxfail = cfg.maxfail.filter(|&n| n > 0);
         let collect_only = cfg.collect_only;
-        let mut progress = LiveProgress::for_run(cfg, workers_requested, total_units, t_start);
-        if progress.is_enabled() && !collect_only {
+        let mut progress = match daemon_stream {
+            Some(sender) => LiveProgress::for_daemon_server(
+                workers_requested,
+                total_units,
+                collect_only,
+                t_start,
+                sender,
+            ),
+            None => LiveProgress::for_run(cfg, workers_requested, total_units, t_start),
+        };
+        if progress.tracks_collection() && !collect_only {
             let mut estimates = queue.take_progress_estimates();
             if estimates.is_empty() && total_units > 0 {
                 // Direct execute_on_pool callers can supply a queue without discovery data.
@@ -3019,6 +3139,7 @@ impl PoolExecState {
             cov_filters,
             run_cov_shard_dir: run_cov_shard_dir.map(Path::to_path_buf),
             ndjson_emitted: Arc::new(Mutex::new(HashSet::new())),
+            stdout_sink,
         }
     }
 
@@ -3085,6 +3206,7 @@ impl PoolExecState {
             .map(|s| Arc::new(s.iter().cloned().collect()));
 
         let testrun_uid = self.testrun_uid.clone();
+        let stdout_sink = self.stdout_sink.clone();
         let stream_observer = current_stream_observer();
         tokio::spawn(async move {
             let fut = run_worker_loop(
@@ -3134,6 +3256,7 @@ impl PoolExecState {
                 prog,
                 explicit_init_paths,
                 item_checks,
+                stdout_sink,
             );
             if let Some(observer) = stream_observer {
                 ACTIVE_STREAM_OBSERVER.scope(observer, fut).await
@@ -3991,7 +4114,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         .as_ref()
         .and_then(|worker| worker.sandbox.pycache_prefix.as_deref());
     let launched_vec =
-        launch_worker_processes(&boot_spec, &lanes[first_slot..], first_slot, prepared)?;
+        launch_worker_processes(&boot_spec, &lanes[first_slot..], first_slot, prepared, None)?;
     let mut booting: HashMap<String, LaunchedWorker> = HashMap::with_capacity(expected_count);
     for lw in launched_vec {
         booting.insert(lw.worker_id.clone(), lw);
@@ -4008,6 +4131,8 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
         expected_count,
         t_start,
         run_cov_shard_dir,
+        None,
+        None,
     );
     if !cfg.collect_only && cfg.maxfail.is_none() {
         state
@@ -4401,6 +4526,42 @@ pub(crate) async fn execute_on_pool_with_session_finalization(
     t_start: Instant,
     run_cov_shard_dir: Option<&Path>,
 ) -> Result<(RunReport, Vec<LiveWorker>, bool)> {
+    execute_on_pool_with_daemon_stream(
+        workers,
+        queue,
+        spawn_spec,
+        listener,
+        cfg,
+        changed_paths,
+        mode,
+        worker_limit_reason,
+        discovery_ms,
+        pool_ready_ms,
+        t_start,
+        run_cov_shard_dir,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_on_pool_with_daemon_stream(
+    workers: Vec<LiveWorker>,
+    queue: AffinityWorkQueue,
+    spawn_spec: &WorkerSpawnSpec,
+    listener: &Arc<Mutex<TcpListener>>,
+    cfg: &RunConfig,
+    changed_paths: &[String],
+    mode: &str,
+    worker_limit_reason: &str,
+    discovery_ms: u64,
+    pool_ready_ms: u64,
+    t_start: Instant,
+    run_cov_shard_dir: Option<&Path>,
+    daemon_stream: Option<DaemonStreamSender>,
+    stdout_sink: Option<SharedStdoutSink>,
+) -> Result<(RunReport, Vec<LiveWorker>, bool)> {
     let workers_requested = workers.len();
     if !changed_paths.is_empty() {
         let mut prefixes = BTreeSet::new();
@@ -4430,6 +4591,8 @@ pub(crate) async fn execute_on_pool_with_session_finalization(
         workers_requested,
         t_start,
         run_cov_shard_dir,
+        daemon_stream,
+        stdout_sink,
     );
     let mut handles = Vec::with_capacity(workers.len());
     for worker in workers {
@@ -4670,6 +4833,7 @@ async fn run_worker_loop(
     progress: Arc<LiveProgress>,
     explicit_init_paths: Option<Arc<Vec<String>>>,
     item_checks: Option<Arc<Mutex<PendingItemChecks>>>,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> (Option<LiveWorker>, WorkerStats) {
     let mut stats = WorkerStats {
         worker_id: worker.worker_id.clone(),
@@ -4795,6 +4959,8 @@ async fn run_worker_loop(
                     &ndjson_emitted,
                     &audit_callback_flag,
                     trace,
+                    &progress,
+                    stdout_sink.clone(),
                 )
                 .await
                 else {
@@ -4807,7 +4973,10 @@ async fn run_worker_loop(
             PopDecision::Done => break,
         };
         did_work = true;
-        let _busy_guard = progress.worker_busy_guard();
+        let _busy_guard = progress.worker_busy_guard_for_unit(
+            &worker.worker_id,
+            unit.paths.first().map(String::as_str).unwrap_or(""),
+        );
 
         // The flags only transition to true. Once any is set the
         // unified runner cannot store any results from this invocation.
@@ -4904,6 +5073,7 @@ async fn run_worker_loop(
                 &spawn_spec,
                 &listener,
                 &send_err.to_string(),
+                stdout_sink.clone(),
             )
             .await
             {
@@ -5146,7 +5316,7 @@ async fn run_worker_loop(
                         if unit_id != unit.unit_id || current_test.is_some() {
                             checks.clear();
                         }
-                        progress.on_test_started(&nodeid);
+                        progress.on_worker_test_started(&worker.worker_id, &nodeid);
                         current_test = Some(nodeid);
                     }
                     hit @ WorkerEvent::TestResult {
@@ -5196,7 +5366,15 @@ async fn run_worker_loop(
                         }
                         let defer_result =
                             reruns > 0 && outcome.is_failure() && outcome != TestOutcome::TimedOut;
-                        progress.on_worker_result(outcome, &nodeid, total_ms, defer_result);
+                        progress.on_worker_result_event(
+                            outcome,
+                            &nodeid,
+                            total_ms,
+                            &worker.worker_id,
+                            used_fp,
+                            defer_result,
+                            false,
+                        );
                         if ndjson && !defer_result {
                             ndjson_emitted.lock().await.insert(nodeid.clone());
                             emit_stream(&StreamEvent::TestFinished {
@@ -5417,11 +5595,14 @@ async fn run_worker_loop(
                 } else if maxfail.is_some() {
                     unit_failures_to_verify.push(culprit_nodeid.clone());
                 }
-                progress.on_worker_result(
+                progress.on_worker_result_event(
                     outcome,
                     culprit_nodeid,
                     dur,
+                    &worker.worker_id,
+                    false,
                     reruns > 0 && outcome != TestOutcome::TimedOut,
+                    false,
                 );
                 results.lock().await.push(TestRecord {
                     nodeid: culprit_nodeid.clone(),
@@ -5560,6 +5741,7 @@ async fn run_worker_loop(
                 progress.on_unit_finished();
             }
 
+            progress.emit_worker_fault(&worker.worker_id, kind, blamed.clone(), requeued_count);
             if ndjson {
                 emit_stream(&StreamEvent::WorkerFault {
                     worker_id: worker.worker_id.clone(),
@@ -5593,7 +5775,15 @@ async fn run_worker_loop(
 
             if abort_flag.load(Ordering::Acquire)
                 || (maxfail_reached(&failure_count, maxfail) && unit_failures_to_verify.is_empty())
-                || !try_respawn(&mut worker, &mut stats, &spawn_spec, &listener, &reason).await
+                || !try_respawn(
+                    &mut worker,
+                    &mut stats,
+                    &spawn_spec,
+                    &listener,
+                    &reason,
+                    stdout_sink.clone(),
+                )
+                .await
             {
                 worker_alive = false;
                 queue.lock().await.unregister_worker_slot(worker.slot_index);
@@ -5685,6 +5875,8 @@ async fn run_worker_loop(
                                 &ndjson_emitted,
                                 &audit_callback_flag,
                                 trace,
+                                &progress,
+                                stdout_sink.clone(),
                             )
                             .await
                             else {
@@ -5776,6 +5968,12 @@ async fn run_worker_loop(
                             if trace {
                                 audit_callback_flag.store(true, Ordering::Release);
                             }
+                            progress.emit_worker_fault(
+                                &worker.worker_id,
+                                rerun.fault_kind.unwrap_or("crashed"),
+                                rerun.blamed_nodeid.clone(),
+                                0,
+                            );
                             if ndjson {
                                 emit_stream(&StreamEvent::WorkerFault {
                                     worker_id: worker.worker_id.clone(),
@@ -5815,6 +6013,7 @@ async fn run_worker_loop(
                                 &spawn_spec,
                                 &listener,
                                 "inline flake rerun fault",
+                                stdout_sink.clone(),
                             )
                             .await
                             {
@@ -5845,7 +6044,15 @@ async fn run_worker_loop(
 
                 // Publish each resolved retry once, outside the shared results lock.
                 for (nodeid, (outcome, duration_ms)) in retry_log {
-                    progress.on_worker_result(outcome, &nodeid, duration_ms, false);
+                    progress.on_worker_result_event(
+                        outcome,
+                        &nodeid,
+                        duration_ms,
+                        &worker.worker_id,
+                        false,
+                        false,
+                        true,
+                    );
                 }
 
                 if ndjson {
@@ -5904,6 +6111,8 @@ async fn recycle_slot_worker(
     ndjson_emitted: &Arc<Mutex<HashSet<String>>>,
     audit_callback_flag: &AtomicBool,
     trace: bool,
+    progress: &LiveProgress,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> Option<LiveWorker> {
     let slot = worker.slot_index;
     let lane = worker.lane;
@@ -5928,6 +6137,7 @@ async fn recycle_slot_worker(
             } else {
                 format!("{SESSION_TEARDOWN_NODEID_PREFIX}{wid_tag}#{idx}>")
             };
+            progress.emit_teardown_error(&nodeid, &wid);
             if ndjson {
                 ndjson_emitted.lock().await.insert(nodeid.clone());
                 emit_stream(&StreamEvent::TestFinished {
@@ -5965,7 +6175,17 @@ async fn recycle_slot_worker(
         },
         Err(_) => (spawn_spec.clone(), Arc::clone(fallback_listener)),
     };
-    match spawn_worker_with_generation(&rspec, &rlst, slot, lane, prev_restarts, next_gen).await {
+    match spawn_worker_with_generation_and_sink(
+        &rspec,
+        &rlst,
+        slot,
+        lane,
+        prev_restarts,
+        next_gen,
+        stdout_sink,
+    )
+    .await
+    {
         Ok(new_w) => {
             queue
                 .lock()
@@ -5991,6 +6211,7 @@ async fn try_respawn(
     spawn_spec: &WorkerSpawnSpec,
     fallback_listener: &Arc<Mutex<TcpListener>>,
     _reason: &str,
+    stdout_sink: Option<SharedStdoutSink>,
 ) -> bool {
     if worker.restarts >= MAX_RESTARTS_PER_SLOT {
         return false;
@@ -6010,13 +6231,14 @@ async fn try_respawn(
         },
         Err(_) => (spawn_spec.clone(), Arc::clone(fallback_listener)),
     };
-    match spawn_worker_with_generation(
+    match spawn_worker_with_generation_and_sink(
         &respawn_spec,
         &respawn_listener,
         worker.slot_index,
         worker.lane,
         next_restarts,
         next_gen,
+        stdout_sink,
     )
     .await
     {

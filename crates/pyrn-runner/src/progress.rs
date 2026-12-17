@@ -1,6 +1,6 @@
 //! Interactive redraws and line-oriented CI progress on stderr.
 
-use crate::protocol::{TestOutcome, TestRecord};
+use crate::protocol::{DaemonOutputStream, DaemonStreamEvent, TestOutcome, TestRecord};
 use crate::terminal::output_width;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -163,6 +163,17 @@ fn write_line(writer: &mut impl Write, line: &str) -> bool {
     writeln!(writer, "{line}")
         .and_then(|()| writer.flush())
         .is_ok()
+}
+
+fn decrement_nonzero(counter: &AtomicUsize) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
 }
 
 /// Keep parameter IDs readable without allowing embedded controls or line breaks.
@@ -363,22 +374,87 @@ fn truncate_nodeid(nodeid: &str, width: usize) -> String {
     nodeid.to_owned()
 }
 
+/// Bounded channel capacity for incremental daemon streaming events.
+pub(crate) const DAEMON_STREAM_CHANNEL_CAPACITY: usize = 2048;
+/// Reserve headroom for authoritative state transitions when a client lags behind.
+const DAEMON_STREAM_COSMETIC_RESERVE: usize = 512;
+
+/// Non-blocking sender forwarding live pool progress events over a warm daemon connection.
+#[derive(Clone, Debug)]
+pub(crate) struct DaemonStreamSender {
+    tx: tokio::sync::mpsc::Sender<DaemonStreamEvent>,
+}
+
+impl DaemonStreamSender {
+    #[must_use]
+    pub(crate) fn new(tx: tokio::sync::mpsc::Sender<DaemonStreamEvent>) -> Self {
+        Self { tx }
+    }
+
+    pub(crate) fn emit(&self, event: DaemonStreamEvent) {
+        if matches!(event, DaemonStreamEvent::TestStarted { .. })
+            && self.tx.capacity() < DAEMON_STREAM_COSMETIC_RESERVE
+        {
+            return;
+        }
+        let _ = self.tx.try_send(event);
+    }
+}
+
+/// Format a single-line interactive spinner for coarse daemon lifecycle phases
+/// (for example `"connecting to warm daemon"`, `"discovering"`, or `"recycling workers"`).
+#[must_use]
+pub fn format_phase_line(
+    label: &str,
+    elapsed_secs: f64,
+    spinner_frame: usize,
+    max_width: usize,
+    use_color: bool,
+) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let spin = SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()];
+    let elapsed = format!("{:.1}s", elapsed_secs.max(0.0));
+    let clean = safe_nodeid(label);
+    let plain = format!("{spin} {clean}… {elapsed}");
+    if plain.width() > max_width {
+        let truncated = truncate_right(&plain, max_width);
+        return if use_color {
+            format!("\x1b[36m{truncated}\x1b[0m")
+        } else {
+            truncated
+        };
+    }
+    if use_color {
+        format!("\x1b[36m{spin}\x1b[0m {clean}… \x1b[2m{elapsed}\x1b[0m")
+    } else {
+        plain
+    }
+}
+
 #[derive(Default)]
 struct Collection {
     total: usize,
     // None for collection-only progress. An empty map means all units have
     // reported and replacement workers must not count those tests again.
     pending: Option<HashMap<String, usize>>,
+    // Authoritative override populated from daemon `RunPlan` / `CollectionUpdated` events.
+    estimated_override: Option<bool>,
 }
 
 /// Thread-safe live stderr progress tracker shared across worker tasks.
 pub struct LiveProgress {
     enabled: bool,
     log: Option<LogProgress>,
+    /// Optional live verbose line writer rendered cleanly above the interactive TTY progress bar.
+    tty_verbose: Option<LogProgress>,
+    /// Optional non-blocking daemon event forwarder used on the warm daemon server.
+    daemon_stream: Option<DaemonStreamSender>,
     use_color: bool,
     max_width: usize,
     collect_only: bool,
-    total_workers: usize,
+    total_workers: AtomicUsize,
     units_total: AtomicUsize,
     start: Instant,
     completed: AtomicUsize,
@@ -395,6 +471,8 @@ pub struct LiveProgress {
     last_render_ms: AtomicU64,
     rendered_any: AtomicBool,
     finished: AtomicBool,
+    plan_received: AtomicBool,
+    phase: Mutex<Option<String>>,
     latest_nodeid: Mutex<Option<String>>,
     write_lock: Mutex<()>,
 }
@@ -402,13 +480,28 @@ pub struct LiveProgress {
 /// RAII guard decrementing `active_workers` when a worker finishes or aborts a unit.
 pub struct WorkerBusyGuard {
     progress: Arc<LiveProgress>,
+    worker_id: Option<String>,
 }
 
 impl Drop for WorkerBusyGuard {
     fn drop(&mut self) {
-        if self.progress.enabled {
-            self.progress.active_workers.fetch_sub(1, Ordering::AcqRel);
-            self.progress.render(false);
+        if self.progress.enabled || self.progress.daemon_stream.is_some() {
+            let active = self
+                .progress
+                .active_workers
+                .fetch_sub(1, Ordering::AcqRel)
+                .saturating_sub(1);
+            if self.progress.enabled {
+                self.progress.render(false);
+            }
+            if let Some(tx) = &self.progress.daemon_stream {
+                tx.emit(DaemonStreamEvent::UnitFinished {
+                    worker_id: self.worker_id.take().unwrap_or_default(),
+                    units_done: self.progress.units_done.load(Ordering::Relaxed),
+                    units_total: self.progress.units_total.load(Ordering::Relaxed),
+                    active_workers: active,
+                });
+            }
         }
     }
 }
@@ -426,10 +519,12 @@ impl LiveProgress {
         Self {
             enabled,
             log: None,
+            tty_verbose: None,
+            daemon_stream: None,
             use_color: detect_use_color(),
             max_width: output_width(true),
             collect_only,
-            total_workers,
+            total_workers: AtomicUsize::new(total_workers),
             units_total: AtomicUsize::new(units_total),
             start,
             completed: AtomicUsize::new(0),
@@ -446,6 +541,8 @@ impl LiveProgress {
             last_render_ms: AtomicU64::new(0),
             rendered_any: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            plan_received: AtomicBool::new(true),
+            phase: Mutex::new(None),
             latest_nodeid: Mutex::new(None),
             write_lock: Mutex::new(()),
         }
@@ -459,14 +556,54 @@ impl LiveProgress {
     ) -> Self {
         let enabled = !cfg.ndjson && (cfg.live_progress || cfg.log_progress.is_some());
         let mut progress = Self::new(enabled, workers, units, cfg.collect_only, start);
-        if enabled && let Some(log) = &cfg.log_progress {
-            let action = if cfg.collect_only {
-                "collecting"
-            } else {
-                "running"
-            };
-            log.status(&format!("{action} | units {units} | workers {workers}"));
-            progress.log = Some(log.clone());
+        if enabled {
+            if cfg.live_progress {
+                if let Some(log) = &cfg.log_progress {
+                    progress.tty_verbose = Some(log.clone());
+                }
+            } else if let Some(log) = &cfg.log_progress {
+                let action = if cfg.collect_only {
+                    "collecting"
+                } else {
+                    "running"
+                };
+                log.status(&format!("{action} | units {units} | workers {workers}"));
+                progress.log = Some(log.clone());
+            }
+        }
+        progress
+    }
+
+    /// Construct a server-side silent tracker that forwards pool transitions to a daemon client.
+    pub(crate) fn for_daemon_server(
+        workers: usize,
+        units: usize,
+        collect_only: bool,
+        start: Instant,
+        sender: DaemonStreamSender,
+    ) -> Self {
+        let mut progress = Self::new(false, workers, units, collect_only, start);
+        progress.daemon_stream = Some(sender);
+        progress
+    }
+
+    /// Construct a client-side live progress renderer driven by streamed `DaemonStreamEvent`s.
+    pub(crate) fn for_daemon_client(cfg: &crate::RunConfig, start: Instant) -> Self {
+        let enabled = !cfg.ndjson && (cfg.live_progress || cfg.log_progress.is_some());
+        let mut progress = Self::new(enabled, 0, 0, cfg.collect_only, start);
+        progress.plan_received.store(false, Ordering::Relaxed);
+        if let Ok(mut phase) = progress.phase.lock() {
+            *phase = Some("connecting to warm daemon".to_owned());
+        }
+        if enabled {
+            if cfg.live_progress {
+                if let Some(log) = &cfg.log_progress {
+                    progress.tty_verbose = Some(log.clone());
+                }
+                progress.render(true);
+            } else if let Some(log) = &cfg.log_progress {
+                progress.log = Some(log.clone());
+            }
         }
         progress
     }
@@ -484,6 +621,10 @@ impl LiveProgress {
         self.enabled
     }
 
+    pub(crate) fn tracks_collection(&self) -> bool {
+        self.enabled || self.daemon_stream.is_some()
+    }
+
     /// Mark a worker active until the returned guard is dropped.
     pub fn worker_busy_guard(self: &Arc<Self>) -> WorkerBusyGuard {
         if self.enabled {
@@ -492,6 +633,32 @@ impl LiveProgress {
         }
         WorkerBusyGuard {
             progress: Arc::clone(self),
+            worker_id: None,
+        }
+    }
+
+    /// Mark a worker active on a specific unit, emitting `UnitStarted` when streaming from a daemon.
+    pub(crate) fn worker_busy_guard_for_unit(
+        self: &Arc<Self>,
+        worker_id: &str,
+        file: &str,
+    ) -> WorkerBusyGuard {
+        if self.enabled || self.daemon_stream.is_some() {
+            let active = self.active_workers.fetch_add(1, Ordering::AcqRel) + 1;
+            if self.enabled {
+                self.render(false);
+            }
+            if let Some(tx) = &self.daemon_stream {
+                tx.emit(DaemonStreamEvent::UnitStarted {
+                    worker_id: worker_id.to_owned(),
+                    file: file.to_owned(),
+                    active_workers: active,
+                });
+            }
+        }
+        WorkerBusyGuard {
+            progress: Arc::clone(self),
+            worker_id: Some(worker_id.to_owned()),
         }
     }
 
@@ -510,6 +677,7 @@ impl LiveProgress {
             self.collection = Mutex::new(Collection {
                 total: estimates.values().sum(),
                 pending: Some(estimates),
+                estimated_override: None,
             });
         }
     }
@@ -517,9 +685,10 @@ impl LiveProgress {
     /// Substitute the actual item count once per scheduled unit. An already
     /// collected test sent to a replacement worker is still the same test.
     pub(crate) fn collected(&self, id: &str, count: usize) {
-        if !self.enabled {
+        if !self.enabled && self.daemon_stream.is_none() {
             return;
         }
+        let mut updated = None;
         if let Ok(mut counts) = self.collection.lock() {
             if let Some(units) = &mut counts.pending {
                 let Some(estimate) = units.remove(id) else {
@@ -528,8 +697,22 @@ impl LiveProgress {
                 counts.total -= estimate;
             }
             counts.total += count;
+            let estimated = counts
+                .pending
+                .as_ref()
+                .is_some_and(|units| !units.is_empty());
+            updated = Some((counts.total, estimated));
         }
-        self.render(false);
+        if self.enabled {
+            self.render(false);
+        }
+        if let (Some(tx), Some((total_collected, estimated))) = (&self.daemon_stream, updated) {
+            tx.emit(DaemonStreamEvent::CollectionUpdated {
+                total_collected,
+                estimated,
+                units_total: self.units_total.load(Ordering::Relaxed),
+            });
+        }
     }
 
     // If collection itself crashed, its replacement(s) still have to collect.
@@ -538,6 +721,7 @@ impl LiveProgress {
         if n > 1 {
             self.units_total.fetch_add(n - 1, Ordering::Relaxed);
         }
+        let mut updated = None;
         if let Ok(mut counts) = self.collection.lock()
             && let Some(units) = &mut counts.pending
             && let Some(previous) = units.remove(id)
@@ -546,7 +730,16 @@ impl LiveProgress {
             for (i, key) in replacements.iter().enumerate() {
                 units.insert(key.clone(), revised / n + usize::from(i < revised % n));
             }
+            let estimated = !units.is_empty();
             counts.total = counts.total - previous + revised;
+            updated = Some((counts.total, estimated));
+        }
+        if let (Some(tx), Some((total_collected, estimated))) = (&self.daemon_stream, updated) {
+            tx.emit(DaemonStreamEvent::CollectionUpdated {
+                total_collected,
+                estimated,
+                units_total: self.units_total.load(Ordering::Relaxed),
+            });
         }
     }
 
@@ -556,10 +749,12 @@ impl LiveProgress {
         Completion {
             completed,
             total: counts.total,
-            estimated: counts
-                .pending
-                .as_ref()
-                .is_some_and(|units| !units.is_empty()),
+            estimated: counts.estimated_override.unwrap_or_else(|| {
+                counts
+                    .pending
+                    .as_ref()
+                    .is_some_and(|units| !units.is_empty())
+            }),
         }
     }
 
@@ -573,19 +768,121 @@ impl LiveProgress {
         self.render(false);
     }
 
+    pub(crate) fn on_worker_test_started(&self, worker_id: &str, nodeid: &str) {
+        if let Some(tx) = &self.daemon_stream {
+            tx.emit(DaemonStreamEvent::TestStarted {
+                worker_id: worker_id.to_owned(),
+                nodeid: nodeid.to_owned(),
+            });
+        }
+        self.on_test_started(nodeid);
+    }
+
     pub fn on_test_finished(&self, outcome: TestOutcome, nodeid: &str) {
         self.on_worker_result(outcome, nodeid, 0.0, false);
     }
 
     // TTY progress already counted the original attempt. For line-oriented logs
-    // keep only the latest outcome per case until inline verification finishes.
+    // and daemon event streams keep only the latest outcome per case until inline
+    // verification finishes.
     pub(crate) fn record_inline_retry(
         &self,
         pending: &mut BTreeMap<String, (TestOutcome, f64)>,
         record: &TestRecord,
     ) {
-        if self.log.is_some() {
+        if self.log.is_some() || self.tty_verbose.is_some() || self.daemon_stream.is_some() {
             pending.insert(record.nodeid.clone(), (record.outcome, record.total_ms));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_worker_result_event(
+        &self,
+        outcome: TestOutcome,
+        nodeid: &str,
+        duration_ms: f64,
+        worker_id: &str,
+        fast_path: bool,
+        deferred: bool,
+        resolved_retry: bool,
+    ) {
+        if let Some(tx) = &self.daemon_stream {
+            tx.emit(DaemonStreamEvent::TestFinished {
+                nodeid: nodeid.to_owned(),
+                outcome,
+                duration_ms,
+                worker_id: worker_id.to_owned(),
+                fast_path,
+                deferred,
+                resolved_retry,
+            });
+        }
+        if resolved_retry {
+            self.apply_resolved_retry(outcome, nodeid, duration_ms);
+        } else {
+            self.on_worker_result(outcome, nodeid, duration_ms, deferred);
+        }
+    }
+
+    pub(crate) fn emit_worker_fault(
+        &self,
+        worker_id: &str,
+        kind: &str,
+        nodeid: Option<String>,
+        requeued: usize,
+    ) {
+        if let Some(tx) = &self.daemon_stream {
+            tx.emit(DaemonStreamEvent::WorkerFault {
+                worker_id: worker_id.to_owned(),
+                kind: kind.to_owned(),
+                nodeid,
+                requeued,
+            });
+        }
+    }
+
+    pub(crate) fn emit_teardown_error(&self, nodeid: &str, worker_id: &str) {
+        if let Some(tx) = &self.daemon_stream {
+            tx.emit(DaemonStreamEvent::TestFinished {
+                nodeid: nodeid.to_owned(),
+                outcome: TestOutcome::Error,
+                duration_ms: 0.0,
+                worker_id: worker_id.to_owned(),
+                fast_path: false,
+                deferred: false,
+                resolved_retry: false,
+            });
+        }
+    }
+
+    /// Apply a settled inline rerun without double-counting TTY totals.
+    pub(crate) fn apply_resolved_retry(
+        &self,
+        outcome: TestOutcome,
+        nodeid: &str,
+        duration_ms: f64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if self.log.is_some() {
+            self.on_worker_result(outcome, nodeid, duration_ms, false);
+            return;
+        }
+        if outcome == TestOutcome::Flaky {
+            let decremented_failed = decrement_nonzero(&self.failed);
+            if !decremented_failed {
+                let _ = decrement_nonzero(&self.errors);
+            }
+            self.passed.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut g) = self.latest_nodeid.lock() {
+            *g = Some(nodeid.to_owned());
+        }
+        if let Some(verbose_log) = &self.tty_verbose {
+            self.print_tty_verbose_and_redraw(verbose_log, outcome, nodeid, duration_ms);
+        } else {
+            self.render(false);
         }
     }
 
@@ -667,7 +964,241 @@ impl LiveProgress {
         if let Ok(mut g) = self.latest_nodeid.lock() {
             *g = Some(nodeid.to_owned());
         }
+        if !deferred
+            && outcome != TestOutcome::Cached
+            && let Some(verbose_log) = &self.tty_verbose
+        {
+            self.print_tty_verbose_and_redraw(verbose_log, outcome, nodeid, duration_ms);
+            return;
+        }
         self.render(false);
+    }
+
+    fn print_tty_verbose_and_redraw(
+        &self,
+        verbose_log: &LogProgress,
+        outcome: TestOutcome,
+        nodeid: &str,
+        duration_ms: f64,
+    ) {
+        let Ok(_guard) = self.write_lock.lock() else {
+            return;
+        };
+        if self.finished.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut stderr = std::io::stderr().lock();
+        if self.rendered_any.swap(false, Ordering::AcqRel) {
+            let _ = write!(stderr, "\r\x1b[2K");
+        }
+        verbose_log.result(
+            &mut stderr,
+            outcome,
+            nodeid,
+            duration_ms,
+            self.max_width,
+            Some(self.completion()),
+        );
+        self.render_tty_locked(&mut stderr);
+    }
+
+    /// Apply one streamed daemon event to this client-side progress renderer.
+    pub(crate) fn apply_daemon_event(&self, event: &DaemonStreamEvent) {
+        if let DaemonStreamEvent::OutputChunk { stream, text } = event {
+            self.write_passthrough_chunk(*stream, text);
+            return;
+        }
+        if !self.enabled {
+            return;
+        }
+        match event {
+            DaemonStreamEvent::Phase { label } => {
+                if !self.plan_received.load(Ordering::Acquire) {
+                    if let Ok(mut p) = self.phase.lock() {
+                        *p = Some(label.clone());
+                    }
+                    if let Some(log) = &self.log {
+                        if label != "discovering"
+                            && let Ok(_guard) = self.write_lock.lock()
+                            && !self.finished.load(Ordering::Relaxed)
+                        {
+                            log.status(label);
+                        }
+                    } else {
+                        self.render(true);
+                    }
+                } else if label == "finalizing" {
+                    if let Some(log) = &self.log {
+                        if let Ok(_guard) = self.write_lock.lock()
+                            && !self.finished.load(Ordering::Relaxed)
+                        {
+                            log.status(label);
+                        }
+                    } else {
+                        if let Ok(mut g) = self.latest_nodeid.lock() {
+                            *g = Some("finalizing…".to_owned());
+                        }
+                        self.render(true);
+                    }
+                }
+            }
+            DaemonStreamEvent::RunPlan {
+                workers,
+                total_units,
+                estimated_tests,
+                ..
+            } => {
+                self.total_workers.store(*workers, Ordering::Relaxed);
+                self.units_total.store(*total_units, Ordering::Relaxed);
+                if let Ok(mut counts) = self.collection.lock() {
+                    counts.total = *estimated_tests;
+                    counts.estimated_override = Some(!self.collect_only && *estimated_tests > 0);
+                }
+                if let Ok(mut p) = self.phase.lock() {
+                    *p = None;
+                }
+                let first_plan = !self.plan_received.swap(true, Ordering::AcqRel);
+                if let Some(log) = &self.log {
+                    if first_plan
+                        && let Ok(_guard) = self.write_lock.lock()
+                        && !self.finished.load(Ordering::Relaxed)
+                    {
+                        let action = if self.collect_only {
+                            "collecting"
+                        } else {
+                            "running"
+                        };
+                        log.status(&format!(
+                            "{action} | units {total_units} | workers {workers}"
+                        ));
+                    }
+                } else {
+                    self.render(true);
+                }
+            }
+            DaemonStreamEvent::UnitStarted {
+                file,
+                active_workers,
+                ..
+            } => {
+                self.active_workers
+                    .store(*active_workers, Ordering::Relaxed);
+                if !file.is_empty()
+                    && self.log.is_none()
+                    && let Ok(mut g) = self.latest_nodeid.lock()
+                    && g.is_none()
+                {
+                    *g = Some(file.clone());
+                }
+                self.render(false);
+            }
+            DaemonStreamEvent::CollectionUpdated {
+                total_collected,
+                estimated,
+                units_total,
+            } => {
+                self.units_total.store(*units_total, Ordering::Relaxed);
+                if let Ok(mut counts) = self.collection.lock() {
+                    counts.total = *total_collected;
+                    counts.estimated_override = Some(*estimated);
+                }
+                self.render(false);
+            }
+            DaemonStreamEvent::TestStarted { nodeid, .. } => {
+                self.on_test_started(nodeid);
+            }
+            DaemonStreamEvent::TestFinished {
+                nodeid,
+                outcome,
+                duration_ms,
+                deferred,
+                resolved_retry,
+                ..
+            } => {
+                if *resolved_retry {
+                    self.apply_resolved_retry(*outcome, nodeid, *duration_ms);
+                } else {
+                    self.on_worker_result(*outcome, nodeid, *duration_ms, *deferred);
+                }
+            }
+            DaemonStreamEvent::CollectionError { count } => {
+                if self.log.is_some() {
+                    for _ in 0..*count {
+                        self.on_collection_error();
+                    }
+                } else {
+                    self.errors.fetch_add(*count, Ordering::Relaxed);
+                    self.render(false);
+                }
+            }
+            DaemonStreamEvent::UnitFinished {
+                units_done,
+                units_total,
+                active_workers,
+                ..
+            } => {
+                self.units_done.store(*units_done, Ordering::Relaxed);
+                self.units_total.store(*units_total, Ordering::Relaxed);
+                self.active_workers
+                    .store(*active_workers, Ordering::Relaxed);
+                self.render(false);
+            }
+            DaemonStreamEvent::WorkerFault { .. } | DaemonStreamEvent::OutputChunk { .. } => {}
+        }
+    }
+
+    /// Write a live `-s` / `--capture=no` output chunk without colliding with an active TTY bar.
+    pub(crate) fn write_passthrough_chunk(&self, stream: DaemonOutputStream, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let _guard = self.write_lock.lock().ok();
+        if self.enabled
+            && self.log.is_none()
+            && !self.finished.load(Ordering::Relaxed)
+            && self.rendered_any.swap(false, Ordering::AcqRel)
+        {
+            let mut stderr = std::io::stderr().lock();
+            let _ = write!(stderr, "\r\x1b[2K");
+            let _ = stderr.flush();
+        }
+        match stream {
+            DaemonOutputStream::Stdout => {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(text.as_bytes());
+                let _ = out.flush();
+            }
+            DaemonOutputStream::Stderr => {
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(text.as_bytes());
+                let _ = err.flush();
+            }
+        }
+    }
+
+    /// Capture an immutable progress snapshot (used by rendering and tests).
+    #[must_use]
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        let counts = self.completion();
+        ProgressSnapshot {
+            elapsed_secs: self.start.elapsed().as_secs_f64(),
+            completed: counts.completed,
+            total_collected: counts.total,
+            estimated: counts.estimated,
+            units_done: self.units_done.load(Ordering::Relaxed),
+            units_total: self.units_total.load(Ordering::Relaxed),
+            passed: self.passed.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            xfailed: self.xfailed.load(Ordering::Relaxed),
+            xpassed: self.xpassed.load(Ordering::Relaxed),
+            active_workers: self.active_workers.load(Ordering::Relaxed),
+            total_workers: self.total_workers.load(Ordering::Relaxed),
+            latest_nodeid: self.latest_nodeid.lock().ok().and_then(|g| g.clone()),
+            collect_only: self.collect_only,
+            spinner_frame: self.spinner_tick.load(Ordering::Relaxed),
+        }
     }
 
     fn record_problem(&self, outcome: TestOutcome) -> bool {
@@ -687,6 +1218,9 @@ impl LiveProgress {
     }
 
     pub(crate) fn on_collection_error(&self) {
+        if let Some(tx) = &self.daemon_stream {
+            tx.emit(DaemonStreamEvent::CollectionError { count: 1 });
+        }
         if let Some(log) = &self.log
             && let Ok(_guard) = self.write_lock.lock()
             && !self.finished.load(Ordering::Relaxed)
@@ -700,7 +1234,7 @@ impl LiveProgress {
         let done = self.units_done.load(Ordering::Relaxed);
         let units = self.units_total.load(Ordering::Relaxed).max(done);
         let active = self.active_workers.load(Ordering::Relaxed);
-        let workers = self.total_workers;
+        let workers = self.total_workers.load(Ordering::Relaxed);
         let errors = self.errors.load(Ordering::Relaxed);
         let completion = self.completion();
         let counts = if self.collect_only {
@@ -719,11 +1253,21 @@ impl LiveProgress {
     }
 
     pub fn on_unit_finished(&self) {
-        if !self.enabled {
+        if !self.enabled && self.daemon_stream.is_none() {
             return;
         }
-        self.units_done.fetch_add(1, Ordering::Relaxed);
-        self.render(false);
+        let done = self.units_done.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.enabled {
+            self.render(false);
+        }
+        if let Some(tx) = &self.daemon_stream {
+            tx.emit(DaemonStreamEvent::UnitFinished {
+                worker_id: String::new(),
+                units_done: done,
+                units_total: self.units_total.load(Ordering::Relaxed),
+                active_workers: self.active_workers.load(Ordering::Relaxed),
+            });
+        }
     }
 
     /// Periodic spinner/elapsed-time refresh while slow tests are executing.
@@ -749,6 +1293,37 @@ impl LiveProgress {
         }
     }
 
+    fn render_tty_locked(&self, stderr: &mut std::io::StderrLock<'_>) {
+        let elapsed_ms = self.start.elapsed().as_millis() as u64;
+        self.last_render_ms
+            .store(elapsed_ms.max(1), Ordering::Relaxed);
+        let frame = self.spinner_tick.fetch_add(1, Ordering::Relaxed);
+        let max_w = self.max_width.saturating_sub(1);
+
+        let line = if !self.plan_received.load(Ordering::Acquire) {
+            let label = self
+                .phase
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "connecting to warm daemon".to_owned());
+            format_phase_line(
+                &label,
+                self.start.elapsed().as_secs_f64(),
+                frame,
+                max_w,
+                self.use_color,
+            )
+        } else {
+            let mut snap = self.snapshot();
+            snap.spinner_frame = frame;
+            format_progress_line(&snap, max_w, self.use_color)
+        };
+        let _ = write!(stderr, "\r\x1b[2K{line}");
+        let _ = stderr.flush();
+        self.rendered_any.store(true, Ordering::Release);
+    }
+
     fn render(&self, force: bool) {
         if let Some(log) = &self.log {
             if force
@@ -761,7 +1336,17 @@ impl LiveProgress {
                 if last > 0 && self.start.elapsed().as_millis() < u128::from(last) + 1000 {
                     return;
                 }
-                self.log_status(log);
+                if !self.plan_received.load(Ordering::Acquire) {
+                    let label = self
+                        .phase
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_else(|| "connecting to warm daemon".to_owned());
+                    log.status(&label);
+                } else {
+                    self.log_status(log);
+                }
             }
             return;
         }
@@ -782,36 +1367,8 @@ impl LiveProgress {
         if !force && prev != 0 && elapsed_ms.saturating_sub(prev) < MIN_RENDER_INTERVAL_MS {
             return;
         }
-        self.last_render_ms
-            .store(elapsed_ms.max(1), Ordering::Relaxed);
-        let frame = self.spinner_tick.fetch_add(1, Ordering::Relaxed);
-
-        let counts = self.completion();
-        let snap = ProgressSnapshot {
-            elapsed_secs: self.start.elapsed().as_secs_f64(),
-            completed: counts.completed,
-            total_collected: counts.total,
-            estimated: counts.estimated,
-            units_done: self.units_done.load(Ordering::Relaxed),
-            units_total: self.units_total.load(Ordering::Relaxed),
-            passed: self.passed.load(Ordering::Relaxed),
-            failed: self.failed.load(Ordering::Relaxed),
-            errors: self.errors.load(Ordering::Relaxed),
-            skipped: self.skipped.load(Ordering::Relaxed),
-            xfailed: self.xfailed.load(Ordering::Relaxed),
-            xpassed: self.xpassed.load(Ordering::Relaxed),
-            active_workers: self.active_workers.load(Ordering::Relaxed),
-            total_workers: self.total_workers,
-            latest_nodeid: self.latest_nodeid.lock().ok().and_then(|g| g.clone()),
-            collect_only: self.collect_only,
-            spinner_frame: frame,
-        };
-        // Avoid triggering a terminal wrap just before the next redraw.
-        let line = format_progress_line(&snap, self.max_width.saturating_sub(1), self.use_color);
         let mut stderr = std::io::stderr().lock();
-        let _ = write!(stderr, "\r\x1b[2K{line}");
-        let _ = stderr.flush();
-        self.rendered_any.store(true, Ordering::Release);
+        self.render_tty_locked(&mut stderr);
     }
 }
 
@@ -1412,5 +1969,201 @@ mod tests {
         assert!(xfail_line.contains("1 errors"), "{xfail_line}");
         assert!(xfail_line.contains("1 xfailed"), "{xfail_line}");
         assert!(xfail_line.contains("1 xpassed"), "{xfail_line}");
+    }
+
+    #[test]
+    fn format_phase_line_handles_color_width_and_control_escaping() {
+        let plain = format_phase_line("connecting to warm daemon", 1.25, 0, 80, false);
+        assert_eq!(plain, "⠋ connecting to warm daemon… 1.2s");
+        let colored = format_phase_line("connecting to warm daemon", 1.25, 0, 80, true);
+        assert!(colored.contains("\x1b[36m⠋\x1b[0m"));
+        assert_eq!(strip_ansi(&colored), plain);
+
+        let narrow = format_phase_line("recycling workers", 0.5, 1, 14, false);
+        assert!(narrow.width() <= 14, "{narrow}");
+        assert!(narrow.ends_with('…'), "{narrow}");
+
+        let escaped = format_phase_line("bad\r\n\x1b[2Kphase", 0.1, 0, 80, false);
+        assert!(!escaped.contains(['\r', '\n', '\x1b']), "{escaped:?}");
+    }
+
+    #[test]
+    fn daemon_client_progress_updates_from_streamed_events_and_deduplicates_verbose_rows() {
+        let verbose_log = LogProgress::new(true);
+        let cfg = crate::RunConfig {
+            live_progress: true,
+            log_progress: Some(verbose_log.clone()),
+            ..crate::RunConfig::default()
+        };
+        let progress = LiveProgress::for_daemon_client(&cfg, Instant::now());
+        assert!(progress.is_enabled());
+        assert!(!progress.plan_received.load(Ordering::Relaxed));
+
+        progress.apply_daemon_event(&DaemonStreamEvent::Phase {
+            label: "discovering".to_owned(),
+        });
+        assert!(!progress.plan_received.load(Ordering::Relaxed));
+
+        progress.apply_daemon_event(&DaemonStreamEvent::RunPlan {
+            workers: 3,
+            total_units: 2,
+            files_discovered: 2,
+            estimated_tests: 4,
+        });
+        assert!(progress.plan_received.load(Ordering::Relaxed));
+        let snap = progress.snapshot();
+        assert_eq!(snap.total_workers, 3);
+        assert_eq!(snap.units_total, 2);
+        assert_eq!(snap.total_collected, 4);
+        assert!(snap.estimated);
+
+        progress.apply_daemon_event(&DaemonStreamEvent::UnitStarted {
+            worker_id: "w0-hermetic".to_owned(),
+            file: "tests/test_a.py".to_owned(),
+            active_workers: 1,
+        });
+        assert_eq!(progress.snapshot().active_workers, 1);
+        assert_eq!(
+            progress.snapshot().latest_nodeid.as_deref(),
+            Some("tests/test_a.py")
+        );
+
+        progress.apply_daemon_event(&DaemonStreamEvent::CollectionUpdated {
+            total_collected: 3,
+            estimated: false,
+            units_total: 2,
+        });
+        progress.apply_daemon_event(&DaemonStreamEvent::TestStarted {
+            worker_id: "w0-hermetic".to_owned(),
+            nodeid: "tests/test_a.py::test_pass".to_owned(),
+        });
+        progress.apply_daemon_event(&DaemonStreamEvent::TestFinished {
+            nodeid: "tests/test_a.py::test_pass".to_owned(),
+            outcome: TestOutcome::Passed,
+            duration_ms: 4.2,
+            worker_id: "w0-hermetic".to_owned(),
+            fast_path: true,
+            deferred: false,
+            resolved_retry: false,
+        });
+        // Provisional failure followed by flaky retry resolution must not double-count `completed`.
+        progress.apply_daemon_event(&DaemonStreamEvent::TestFinished {
+            nodeid: "tests/test_a.py::test_flaky".to_owned(),
+            outcome: TestOutcome::Failed,
+            duration_ms: 5.0,
+            worker_id: "w0-hermetic".to_owned(),
+            fast_path: false,
+            deferred: true,
+            resolved_retry: false,
+        });
+        assert_eq!(progress.snapshot().completed, 2);
+        assert_eq!(progress.snapshot().failed, 1);
+        progress.apply_daemon_event(&DaemonStreamEvent::TestFinished {
+            nodeid: "tests/test_a.py::test_flaky".to_owned(),
+            outcome: TestOutcome::Flaky,
+            duration_ms: 8.0,
+            worker_id: "w0-hermetic".to_owned(),
+            fast_path: false,
+            deferred: false,
+            resolved_retry: true,
+        });
+        progress.apply_daemon_event(&DaemonStreamEvent::UnitFinished {
+            worker_id: "w0-hermetic".to_owned(),
+            units_done: 1,
+            units_total: 2,
+            active_workers: 0,
+        });
+
+        let snap = progress.snapshot();
+        assert_eq!(snap.completed, 2);
+        assert_eq!(snap.passed, 2);
+        assert_eq!(snap.failed, 0);
+        assert_eq!(snap.total_collected, 3);
+        assert!(!snap.estimated);
+        assert_eq!(snap.units_done, 1);
+        assert_eq!(snap.active_workers, 0);
+
+        let mut pass_rec = test_record();
+        pass_rec.nodeid = "tests/test_a.py::test_pass".to_owned();
+        pass_rec.outcome = TestOutcome::Passed;
+        assert!(verbose_log.was_streamed(&pass_rec));
+        let mut flaky_rec = test_record();
+        flaky_rec.nodeid = "tests/test_a.py::test_flaky".to_owned();
+        flaky_rec.outcome = TestOutcome::Flaky;
+        assert!(verbose_log.was_streamed(&flaky_rec));
+        flaky_rec.outcome = TestOutcome::Failed;
+        assert!(!verbose_log.was_streamed(&flaky_rec));
+        progress.finish();
+    }
+
+    #[test]
+    fn daemon_server_progress_forwards_events_and_never_blocks_when_full() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut progress = LiveProgress::for_daemon_server(
+            2,
+            2,
+            false,
+            Instant::now(),
+            DaemonStreamSender::new(tx),
+        );
+        assert!(!progress.is_enabled());
+        assert!(progress.tracks_collection());
+        progress.set_estimates(HashMap::from([("u0".into(), 2), ("u1".into(), 2)]));
+        let progress = Arc::new(progress);
+
+        {
+            let _guard = progress.worker_busy_guard_for_unit("w0-hermetic", "tests/test_a.py");
+            progress.collected("u0", 3);
+            progress.on_worker_result_event(
+                TestOutcome::Passed,
+                "tests/test_a.py::test_one",
+                1.2,
+                "w0-hermetic",
+                true,
+                false,
+                false,
+            );
+            progress.on_unit_finished();
+        }
+
+        let mut received = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            received.push(ev);
+        }
+        assert!(matches!(
+            &received[0],
+            DaemonStreamEvent::UnitStarted {
+                active_workers: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &received[1],
+            DaemonStreamEvent::CollectionUpdated {
+                total_collected: 5,
+                estimated: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &received[2],
+            DaemonStreamEvent::TestFinished {
+                outcome: TestOutcome::Passed,
+                ..
+            }
+        ));
+
+        // Flooding with a full channel must never block.
+        for i in 0..128 {
+            progress.on_worker_result_event(
+                TestOutcome::Passed,
+                &format!("tests/test_a.py::test_{i}"),
+                0.5,
+                "w0-hermetic",
+                false,
+                false,
+                false,
+            );
+        }
     }
 }

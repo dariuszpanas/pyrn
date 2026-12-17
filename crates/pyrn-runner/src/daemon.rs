@@ -29,11 +29,11 @@ use crate::isolation::{
     prepare_short_sandbox_root, resolve_cov_config, short_sandbox_root, validate_cov_fail_under,
     validate_cov_filters, validate_cov_report_specs, write_private_file_atomic,
 };
-use crate::progress::DaemonProgressGuard;
+use crate::progress::{DAEMON_STREAM_CHANNEL_CAPACITY, DaemonStreamSender, LiveProgress};
 use crate::protocol::{
-    ConfidenceTier, CoverageFilterOptions, DaemonRequest, DaemonResponse, DaemonRunOverrides,
-    ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures, ResourceLane, RunReport, SlotRole,
-    TestRecord, WorkerCommand, WorkerEvent,
+    ConfidenceTier, CoverageFilterOptions, DaemonOutputStream, DaemonRequest, DaemonResponse,
+    DaemonRunOverrides, DaemonStreamEvent, ExecVerdict, IgnoreFilterOptions, LastFailedNoFailures,
+    ResourceLane, RunReport, SlotRole, StreamEvent, TestRecord, WorkerCommand, WorkerEvent,
 };
 use crate::resources::{ResourceBudget, detect_worker_budget};
 use crate::scheduler::{
@@ -41,21 +41,22 @@ use crate::scheduler::{
     compute_unfiltered_whole_files, module_fixture_sharding_enabled,
 };
 use crate::supervisor::{
-    ENV_REMOVE_SENTINEL, LiveWorker, RunConfig, WorkerSpawnSpec, apply_coverage_reports,
-    empty_report, execute_on_pool_with_session_finalization, finalize_worker_sessions,
-    find_daemon_root_seed_anchor, spawn_worker, spawn_worker_pool, spawn_worker_with_generation,
+    ENV_REMOVE_SENTINEL, LiveWorker, RunConfig, SharedStdoutSink, WorkerSpawnSpec,
+    apply_coverage_reports, empty_report, execute_on_pool_with_daemon_stream,
+    finalize_worker_sessions, find_daemon_root_seed_anchor, spawn_worker_pool_with_sink,
+    spawn_worker_with_generation_and_sink,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use pyrn_core::config::PyrnConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify};
 
@@ -63,6 +64,8 @@ use tokio::sync::{Mutex, Notify};
 const MAX_DAEMON_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 // A run report can include captured output and tracing for the entire suite.
 const MAX_DAEMON_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
+/// Bound per-frame writes so a frozen/stalled client cannot block daemon cleanup indefinitely.
+const DAEMON_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonStateFile {
@@ -271,6 +274,146 @@ struct DaemonRuntime {
     pool_has_executed_runs: bool,
     /// An empty pool may be claimed by the next plain request before idle refill starts.
     retired_targets: Option<Vec<String>>,
+    /// Shared swappable sink forwarding `-s` / `--capture=no` worker stdout to an active streaming client.
+    stdout_sink: SharedStdoutSink,
+}
+
+struct StdoutSinkGuard(Option<SharedStdoutSink>);
+
+impl StdoutSinkGuard {
+    fn install(slot: &SharedStdoutSink, emitter: &DaemonStreamSender) -> Self {
+        let tx = emitter.clone();
+        let cb: crate::supervisor::StdoutChunkFn = Arc::new(move |text: &str| {
+            tx.emit(DaemonStreamEvent::OutputChunk {
+                stream: DaemonOutputStream::Stdout,
+                text: text.to_owned(),
+            });
+        });
+        if let Ok(mut guard) = slot.write() {
+            *guard = Some(cb);
+        }
+        Self(Some(Arc::clone(slot)))
+    }
+
+    fn clear(&mut self) {
+        if let Some(slot) = self.0.take()
+            && let Ok(mut guard) = slot.write()
+        {
+            *guard = None;
+        }
+    }
+}
+
+impl Drop for StdoutSinkGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+enum RunReplyChannel {
+    Direct(tokio::net::tcp::OwnedWriteHalf),
+    Streaming {
+        emitter: Option<DaemonStreamSender>,
+        writer: tokio::task::JoinHandle<Option<tokio::net::tcp::OwnedWriteHalf>>,
+    },
+}
+
+impl RunReplyChannel {
+    fn start(w_half: tokio::net::tcp::OwnedWriteHalf, stream_events: bool) -> Self {
+        if !stream_events {
+            return Self::Direct(w_half);
+        }
+        let (ev_tx, mut ev_rx) =
+            tokio::sync::mpsc::channel::<DaemonStreamEvent>(DAEMON_STREAM_CHANNEL_CAPACITY);
+        let writer = tokio::spawn(async move {
+            let mut w = w_half;
+            while let Some(event) = ev_rx.recv().await {
+                match tokio::time::timeout(
+                    DAEMON_STREAM_WRITE_TIMEOUT,
+                    write_daemon_resp(&mut w, &DaemonResponse::Event { event }),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    _ => {
+                        drop(ev_rx);
+                        return None;
+                    }
+                }
+            }
+            Some(w)
+        });
+        Self::Streaming {
+            emitter: Some(DaemonStreamSender::new(ev_tx)),
+            writer,
+        }
+    }
+
+    fn emitter(&self) -> Option<DaemonStreamSender> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Streaming { emitter, .. } => emitter.clone(),
+        }
+    }
+
+    async fn finish_and_send(self, resp: &DaemonResponse) {
+        match self {
+            Self::Direct(mut w) => {
+                let _ = write_daemon_resp(&mut w, resp).await;
+                let _ = w.shutdown().await;
+            }
+            Self::Streaming { emitter, writer } => {
+                drop(emitter);
+                if let Ok(Some(mut w)) = writer.await {
+                    let _ = tokio::time::timeout(
+                        DAEMON_STREAM_WRITE_TIMEOUT,
+                        write_daemon_resp(&mut w, resp),
+                    )
+                    .await;
+                    let _ = w.shutdown().await;
+                }
+            }
+        }
+    }
+}
+
+struct ProgressTickerGuard {
+    progress: Arc<LiveProgress>,
+    ticker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ProgressTickerGuard {
+    fn start(progress: Arc<LiveProgress>) -> Self {
+        let ticker = if progress.is_enabled() {
+            let interval = progress.tick_interval();
+            let weak = Arc::downgrade(&progress);
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    let Some(p) = weak.upgrade() else {
+                        break;
+                    };
+                    p.tick_render();
+                }
+            }))
+        } else {
+            None
+        };
+        Self { progress, ticker }
+    }
+
+    fn finish(&mut self) {
+        if let Some(handle) = self.ticker.take() {
+            handle.abort();
+        }
+        self.progress.finish();
+    }
+}
+
+impl Drop for ProgressTickerGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 const INITIAL_BOOT_CONFTEST_HOOKS: &[&str] = &[
@@ -857,6 +1000,7 @@ async fn recycle_incompatible_pool_workers(
     queue: &AffinityWorkQueue,
     spawn_spec: &WorkerSpawnSpec,
     listener: &Arc<Mutex<TcpListener>>,
+    stdout_sink: &SharedStdoutSink,
 ) -> Result<u64> {
     let mut rec_ms = 0u64;
 
@@ -952,6 +1096,7 @@ async fn recycle_incompatible_pool_workers(
         let next_gen = old.generation.saturating_add(1);
         let spec = spawn_spec.clone();
         let lst = Arc::clone(listener);
+        let sink = Arc::clone(stdout_sink);
         handles.push(tokio::spawn(async move {
             old.graceful_shutdown().await;
             let (rspec, rlst) = match TcpListener::bind("127.0.0.1:0").await {
@@ -965,7 +1110,16 @@ async fn recycle_incompatible_pool_workers(
                 },
                 Err(_) => (spec, lst),
             };
-            spawn_worker_with_generation(&rspec, &rlst, slot, lane, 0, next_gen).await
+            spawn_worker_with_generation_and_sink(
+                &rspec,
+                &rlst,
+                slot,
+                lane,
+                0,
+                next_gen,
+                Some(sink),
+            )
+            .await
         }));
     }
     for h in handles {
@@ -1183,14 +1337,28 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
     let mut base_lanes = vec![ResourceLane::SqliteDjango; sqlite_w];
     base_lanes.resize(w, ResourceLane::Hermetic);
 
+    let stdout_sink: SharedStdoutSink = Arc::new(StdRwLock::new(None));
     let t_boot = Instant::now();
     let (pool, active_initial_conftests) = if default_initial_conftests.is_empty() {
         (
-            spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await?,
+            spawn_worker_pool_with_sink(
+                &spawn_spec,
+                &worker_listener,
+                &base_lanes,
+                Some(Arc::clone(&stdout_sink)),
+            )
+            .await?,
             Vec::new(),
         )
     } else {
-        match spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await {
+        match spawn_worker_pool_with_sink(
+            &spawn_spec,
+            &worker_listener,
+            &base_lanes,
+            Some(Arc::clone(&stdout_sink)),
+        )
+        .await
+        {
             Ok(pool) => (pool, default_initial_conftests),
             Err(err) => {
                 eprintln!(
@@ -1205,7 +1373,13 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
                 spawn_spec.extra_conftest_seeds.clear();
                 worker_listener = Arc::new(Mutex::new(fallback_listener));
                 (
-                    spawn_worker_pool(&spawn_spec, &worker_listener, &base_lanes).await?,
+                    spawn_worker_pool_with_sink(
+                        &spawn_spec,
+                        &worker_listener,
+                        &base_lanes,
+                        Some(Arc::clone(&stdout_sink)),
+                    )
+                    .await?,
                     Vec::new(),
                 )
             }
@@ -1272,6 +1446,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
         excluded_report_outputs,
         pool_has_executed_runs: false,
         retired_targets: None,
+        stdout_sink,
     };
     let status_snapshot = Arc::new(StdRwLock::new(DaemonStatusSnapshot::from_runtime(&runtime)));
     let runtime = Arc::new(Mutex::new(runtime));
@@ -1342,7 +1517,7 @@ async fn serve_daemon_inner(cfg: DaemonServeConfig) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_daemon_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     runtime: Arc<Mutex<DaemonRuntime>>,
     status_snapshot: Arc<StdRwLock<DaemonStatusSnapshot>>,
     rpc_token: Arc<String>,
@@ -1355,7 +1530,7 @@ async fn handle_daemon_connection(
     refill_cancel: Arc<Notify>,
 ) {
     let _ = stream.set_nodelay(true);
-    let (r_half, mut w_half) = stream.split();
+    let (r_half, mut w_half) = stream.into_split();
     let mut reader = BufReader::new(r_half);
 
     // Read raw bytes so invalid UTF-8 or abrupt client resets NEVER crash the daemon server.
@@ -1584,19 +1759,29 @@ async fn handle_daemon_connection(
                 explicit_init_paths,
                 reflect_symbol_lines,
                 speculative_cache_hits,
+                stream_events,
             } = *run_overrides;
 
+            let reply = RunReplyChannel::start(w_half, stream_events);
             let queued = Instant::now();
-            let mut rt = runtime.lock().await;
+            let mut rt = match runtime.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    if let Some(em) = reply.emitter() {
+                        em.emit(DaemonStreamEvent::Phase {
+                            label: "waiting for warm daemon".to_owned(),
+                        });
+                    }
+                    runtime.lock().await
+                }
+            };
             let queue_ms = queued.elapsed().as_millis() as u64;
             if stop_requested.load(Ordering::Acquire) {
-                let _ = write_daemon_resp(
-                    &mut w_half,
-                    &DaemonResponse::Error {
+                reply
+                    .finish_and_send(&DaemonResponse::Error {
                         message: "daemon is stopping".to_owned(),
-                    },
-                )
-                .await;
+                    })
+                    .await;
                 return;
             }
             let effective_markers_contract = markers.clone().or_else(|| rt.cfg.markers.clone());
@@ -1655,7 +1840,14 @@ async fn handle_daemon_connection(
                 speculative_cache_hits,
             };
 
-            match Box::pin(execute_daemon_run_locked(&mut rt, run_params)).await {
+            let stream_emitter = reply.emitter();
+            match Box::pin(execute_daemon_run_locked(
+                &mut rt,
+                run_params,
+                stream_emitter,
+            ))
+            .await
+            {
                 Ok((mut resp, post_action)) => {
                     if let DaemonResponse::RunResult { report } = &mut resp {
                         report.daemon_queue_ms = Some(queue_ms);
@@ -1666,8 +1858,7 @@ async fn handle_daemon_connection(
                     update_snapshot(&status_snapshot, &rt);
                     // Flush before housekeeping. Keep the lock until every worker has
                     // either reset successfully or left the pool.
-                    let _ = write_daemon_resp(&mut w_half, &resp).await;
-                    let _ = w_half.shutdown().await;
+                    reply.finish_and_send(&resp).await;
                     drop(resp);
                     let plain_targets = match post_action {
                         Some(PostRunPoolAction::Reset {
@@ -1680,6 +1871,7 @@ async fn handle_daemon_connection(
                                 &rt.spawn_spec,
                                 &rt.worker_listener,
                                 plain_targets.is_some(),
+                                &rt.stdout_sink,
                             )
                             .await
                             {
@@ -1734,13 +1926,11 @@ async fn handle_daemon_connection(
                         rt.active_initial_conftests.clear();
                     }
                     update_snapshot(&status_snapshot, &rt);
-                    let _ = write_daemon_resp(
-                        &mut w_half,
-                        &DaemonResponse::Error {
+                    reply
+                        .finish_and_send(&DaemonResponse::Error {
                             message: err.to_string(),
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                 }
             }
         }
@@ -1757,7 +1947,12 @@ async fn refill_idle_pool(rt: &mut DaemonRuntime, stop_requested: &AtomicBool, c
         tokio::select! {
             biased;
             () = &mut cancelled => {}
-            result = spawn_worker_pool(&rt.spawn_spec, &rt.worker_listener, &rt.base_lanes) => {
+            result = spawn_worker_pool_with_sink(
+                &rt.spawn_spec,
+                &rt.worker_listener,
+                &rt.base_lanes,
+                Some(Arc::clone(&rt.stdout_sink)),
+            ) => {
                 match result {
                     Ok(mut pool) if stop_requested.load(Ordering::Acquire) => {
                         shutdown_pool_parallel(&mut pool).await;
@@ -1852,7 +2047,13 @@ enum PostRunPoolAction {
 async fn execute_daemon_run_locked(
     rt: &mut DaemonRuntime,
     params: DaemonRunParams,
+    stream_emitter: Option<DaemonStreamSender>,
 ) -> Result<(DaemonResponse, Option<PostRunPoolAction>)> {
+    if let Some(ref em) = stream_emitter {
+        em.emit(DaemonStreamEvent::Phase {
+            label: "discovering".to_owned(),
+        });
+    }
     let CoverageFilterOptions {
         cov_source,
         cov_include,
@@ -2253,6 +2454,11 @@ async fn execute_daemon_run_locked(
         && !initial_conftests_changed
         && new_fp.core_epoch == rt.repo_fp.core_epoch;
     if must_recycle {
+        if let Some(ref em) = stream_emitter {
+            em.emit(DaemonStreamEvent::Phase {
+                label: "recycling workers".to_owned(),
+            });
+        }
         let t_rec = Instant::now();
         shutdown_pool_parallel(&mut rt.pool).await;
         rt.pool_has_executed_runs = false;
@@ -2329,7 +2535,13 @@ async fn execute_daemon_run_locked(
         } else {
             &rt.spawn_spec
         };
-        rt.pool = spawn_worker_pool(spec, &rt.worker_listener, &rt.base_lanes).await?;
+        rt.pool = spawn_worker_pool_with_sink(
+            spec,
+            &rt.worker_listener,
+            &rt.base_lanes,
+            Some(Arc::clone(&rt.stdout_sink)),
+        )
+        .await?;
         rt.repo_fp = new_fp;
         rt.active_env_canon = effective_env_canon;
         rt.active_env_normalized = effective_env_normalized;
@@ -2344,6 +2556,11 @@ async fn execute_daemon_run_locked(
         changed_tests = diff_changed_test_files(&rt.repo_fp, &new_fp);
         rt.repo_fp = new_fp;
         if !changed_tests.is_empty() {
+            if let Some(ref em) = stream_emitter {
+                em.emit(DaemonStreamEvent::Phase {
+                    label: "invalidating changed tests".to_owned(),
+                });
+            }
             let taken = std::mem::take(&mut rt.pool);
             rt.pool = broadcast_invalidate_all(
                 taken,
@@ -2351,6 +2568,7 @@ async fn execute_daemon_run_locked(
                 &rt.spawn_spec,
                 &rt.worker_listener,
                 false,
+                &rt.stdout_sink,
             )
             .await?;
             changed_tests.clear();
@@ -2431,6 +2649,7 @@ async fn execute_daemon_run_locked(
             &queue,
             &rt.spawn_spec,
             &rt.worker_listener,
+            &rt.stdout_sink,
         )
         .await?;
     }
@@ -2443,18 +2662,25 @@ async fn execute_daemon_run_locked(
             .iter()
             .any(|w| w.lane == ResourceLane::SerialExternal)
     {
+        if let Some(ref em) = stream_emitter {
+            em.emit(DaemonStreamEvent::Phase {
+                label: "preparing workers".to_owned(),
+            });
+        }
         let serial_listener = TcpListener::bind("127.0.0.1:0").await?;
         let serial_port = serial_listener.local_addr()?.port();
         let serial_listener = Arc::new(Mutex::new(serial_listener));
         let mut serial_spec = rt.spawn_spec.clone();
         serial_spec.port = serial_port;
         let serial_slot = rt.base_lanes.len();
-        let serial_worker = spawn_worker(
+        let serial_worker = spawn_worker_with_generation_and_sink(
             &serial_spec,
             &serial_listener,
             serial_slot,
             ResourceLane::SerialExternal,
             0,
+            0,
+            Some(Arc::clone(&rt.stdout_sink)),
         )
         .await?;
         rt.pool.push(serial_worker);
@@ -2534,13 +2760,36 @@ async fn execute_daemon_run_locked(
         })),
     };
 
+    if stream_emitter.is_some() && !params.collect_only {
+        queue.prepare_progress_estimates(&files);
+    }
+    if let Some(ref em) = stream_emitter {
+        em.emit(DaemonStreamEvent::RunPlan {
+            workers: rt.pool.len(),
+            total_units: queue.remaining(),
+            files_discovered: files.len(),
+            estimated_tests: if params.collect_only {
+                0
+            } else {
+                queue.progress_estimates_total()
+            },
+        });
+    }
+
     rt.spawn_spec.reflect_symbol_lines = run_cfg.reflect_symbol_lines.clone();
     for w in &mut rt.pool {
         w.restarts = 0;
     }
+    let mut stdout_guard = if params.passthrough_stdout {
+        stream_emitter
+            .as_ref()
+            .map(|em| StdoutSinkGuard::install(&rt.stdout_sink, em))
+    } else {
+        None
+    };
     let taken_pool: Vec<LiveWorker> = std::mem::take(&mut rt.pool);
     let (mut report, mut surviving, finalized_sessions) =
-        Box::pin(execute_on_pool_with_session_finalization(
+        Box::pin(execute_on_pool_with_daemon_stream(
             taken_pool,
             queue,
             &rt.spawn_spec,
@@ -2553,6 +2802,8 @@ async fn execute_daemon_run_locked(
             pool_ready_ms,
             t_run,
             cov_shard_dir.as_deref(),
+            stream_emitter.clone(),
+            Some(Arc::clone(&rt.stdout_sink)),
         ))
         .await?;
 
@@ -2582,12 +2833,25 @@ async fn execute_daemon_run_locked(
         report.session_finalization_required = Some(true);
     }
     let finalized_sessions = finalized_sessions || untracked_selection || disposable;
+    if (finalized_sessions || cov_shard_dir.is_some())
+        && let Some(ref em) = stream_emitter
+    {
+        em.emit(DaemonStreamEvent::Phase {
+            label: "finalizing".to_owned(),
+        });
+    }
     // Custom completion validation must run before the client sees success. Such
     // sessions cannot stay warm; once the reply flushes, the daemon pre-warms a
     // fresh replacement pool using the active `spawn_spec` and `base_lanes`.
     if finalized_sessions {
         finalize_worker_sessions(std::mem::take(&mut surviving), &mut report, &run_cfg).await;
         rt.pool_has_executed_runs = false;
+    }
+    if let Some(mut guard) = stdout_guard.take() {
+        // Give worker stdout pipe drainers a brief window to forward trailing `-s` output before
+        // closing the event stream and sending `RunResult`.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        guard.clear();
     }
 
     if let Some(ref shard_dir) = cov_shard_dir {
@@ -2780,6 +3044,7 @@ async fn broadcast_invalidate_all(
     spawn_spec: &WorkerSpawnSpec,
     listener: &Arc<Mutex<TcpListener>>,
     defer_full_refill: bool,
+    stdout_sink: &SharedStdoutSink,
 ) -> Result<Vec<LiveWorker>> {
     // Unlink persistent `.pyc` / `*-pytest-*.pyc` entries for edited test files BEFORE warm
     // workers evict `sys.modules` and re-collect, preventing same-second same-size bytecode hits.
@@ -2861,6 +3126,7 @@ async fn broadcast_invalidate_all(
     for (slot, lane, next_gen) in retired {
         let spec = spawn_spec.clone();
         let lst = Arc::clone(listener);
+        let sink = Arc::clone(stdout_sink);
         respawns.push(tokio::spawn(async move {
             let (respawn_spec, respawn_lst) = match TcpListener::bind("127.0.0.1:0").await {
                 Ok(l) => match l.local_addr() {
@@ -2873,7 +3139,16 @@ async fn broadcast_invalidate_all(
                 },
                 Err(_) => (spec, lst),
             };
-            spawn_worker_with_generation(&respawn_spec, &respawn_lst, slot, lane, 0, next_gen).await
+            spawn_worker_with_generation_and_sink(
+                &respawn_spec,
+                &respawn_lst,
+                slot,
+                lane,
+                0,
+                next_gen,
+                Some(sink),
+            )
+            .await
         }));
     }
     for h in respawns {
@@ -2934,6 +3209,18 @@ async fn send_daemon_request_with_timeout(
     connect_timeout: Duration,
     make_req: impl FnOnce(String) -> DaemonRequest,
 ) -> Result<DaemonResponse> {
+    send_daemon_request_streaming(state_path, connect_timeout, make_req, |_| {}).await
+}
+
+async fn send_daemon_request_streaming<F>(
+    state_path: &Path,
+    connect_timeout: Duration,
+    make_req: impl FnOnce(String) -> DaemonRequest,
+    mut on_event: F,
+) -> Result<DaemonResponse>
+where
+    F: FnMut(DaemonStreamEvent),
+{
     let state_meta = fs::symlink_metadata(state_path).with_context(|| {
         format!(
             "no active warm daemon found at {} (start one with `pyrn daemon start`)",
@@ -3001,17 +3288,25 @@ async fn send_daemon_request_with_timeout(
         DaemonRequest::Stop { .. } => Duration::from_secs(30),
         _ => connect_timeout,
     };
-    let exchange = exchange_daemon_frame(stream, &req, MAX_DAEMON_RESPONSE_BYTES);
+    let saw_event = Arc::new(AtomicBool::new(false));
+    let saw_event_cb = Arc::clone(&saw_event);
+    let exchange = exchange_daemon_stream(stream, &req, MAX_DAEMON_RESPONSE_BYTES, move |ev| {
+        saw_event_cb.store(true, Ordering::Release);
+        on_event(ev);
+    });
     let response = async {
         if !matches!(req, DaemonRequest::Run { .. }) {
             return exchange.await;
         }
-        // Runs send only a final report. Check for a reused port once, off the
-        // fast path, via the daemon's independent, nonblocking status handler.
-        // Keep reading the original frame throughout and never retry the run.
+        // If no event or reply has arrived after 10s (e.g. older single-shot daemon or a
+        // silent reused port), probe the daemon's nonblocking status handler once without
+        // interrupting the active run socket.
         tokio::pin!(exchange);
         let probe = async {
             tokio::time::sleep(Duration::from_secs(10)).await;
+            if saw_event.load(Ordering::Acquire) {
+                return Ok(());
+            }
             tokio::time::timeout(connect_timeout, async {
                 let probe = TcpStream::connect((state.host.as_str(), state.port)).await?;
                 let status = DaemonRequest::Status {
@@ -3038,32 +3333,79 @@ async fn send_daemon_request_with_timeout(
         .with_context(|| format!("timed out waiting for a warm daemon response after {response_timeout:?}, check `pyrn daemon status` before retrying"))?
 }
 
+async fn read_bounded_daemon_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: u64,
+    raw: &mut Vec<u8>,
+) -> Result<usize> {
+    raw.clear();
+    let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len().saturating_add(take) > max_len {
+                bail!("warm daemon response exceeds {max_bytes} bytes");
+            }
+            raw.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = chunk.len();
+        if raw.len().saturating_add(len) > max_len {
+            bail!("warm daemon response exceeds {max_bytes} bytes");
+        }
+        raw.extend_from_slice(chunk);
+        reader.consume(len);
+    }
+    if raw.is_empty() {
+        bail!("warm daemon closed connection unexpectedly");
+    }
+    if !raw.ends_with(b"\n") {
+        bail!("warm daemon closed connection before completing its response");
+    }
+    Ok(raw.len())
+}
+
 async fn exchange_daemon_frame(
-    mut stream: TcpStream,
+    stream: TcpStream,
     req: &DaemonRequest,
     max_bytes: u64,
 ) -> Result<DaemonResponse> {
+    exchange_daemon_stream(stream, req, max_bytes, |_| {}).await
+}
+
+async fn exchange_daemon_stream<F>(
+    mut stream: TcpStream,
+    req: &DaemonRequest,
+    max_frame_bytes: u64,
+    mut on_event: F,
+) -> Result<DaemonResponse>
+where
+    F: FnMut(DaemonStreamEvent),
+{
     let _ = stream.set_nodelay(true);
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
     stream.write_all(line.as_bytes()).await?;
     stream.flush().await?;
 
-    let mut reader = BufReader::new(stream.take(max_bytes + 1));
-    let mut resp_line = String::new();
-    let n = reader.read_line(&mut resp_line).await?;
-    if n == 0 {
-        bail!("warm daemon closed connection unexpectedly");
+    let mut reader = BufReader::new(stream);
+    let mut raw_line = Vec::new();
+    loop {
+        let _ = read_bounded_daemon_line(&mut reader, max_frame_bytes, &mut raw_line).await?;
+        let resp_line = std::str::from_utf8(&raw_line)
+            .map_err(|e| anyhow!("decode daemon response UTF-8: {e}"))?;
+        let resp: DaemonResponse = serde_json::from_str(resp_line.trim_end())
+            .map_err(|e| anyhow!("decode daemon response: {e}"))?;
+        match resp {
+            DaemonResponse::Event { event } => on_event(event),
+            terminal => return Ok(terminal),
+        }
     }
-    if n as u64 > max_bytes {
-        bail!("warm daemon response exceeds {max_bytes} bytes");
-    }
-    if !resp_line.ends_with('\n') {
-        bail!("warm daemon closed connection before completing its response");
-    }
-    let resp: DaemonResponse = serde_json::from_str(resp_line.trim_end())
-        .map_err(|e| anyhow!("decode daemon response: {e}"))?;
-    Ok(resp)
 }
 
 /// Client helper: connect to a running daemon for `(role, project_root, runtime_fp)` and execute a request.
@@ -3160,14 +3502,20 @@ pub async fn execute_via_daemon_with_exclusions(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<RunReport> {
-    execute_via_daemon_with_cache_hits(cfg, exclude_nodeids_by_file, false).await
+    let (report, streamed_live) =
+        execute_via_daemon_with_cache_hits_defer_finish(cfg, exclude_nodeids_by_file, false)
+            .await?;
+    if cfg.ndjson {
+        crate::finish_ndjson_stream(&report, &cfg.project_root, streamed_live);
+    }
+    Ok(report)
 }
 
-pub(crate) async fn execute_via_daemon_with_cache_hits(
+pub(crate) async fn execute_via_daemon_with_cache_hits_defer_finish(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     speculative_cache_hits: bool,
-) -> Result<RunReport> {
+) -> Result<(RunReport, bool)> {
     Box::pin(execute_via_daemon_inner(
         cfg,
         exclude_nodeids_by_file,
@@ -3180,7 +3528,7 @@ async fn execute_via_daemon_inner(
     cfg: &RunConfig,
     exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
     speculative_cache_hits: bool,
-) -> Result<RunReport> {
+) -> Result<(RunReport, bool)> {
     let started = Instant::now();
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
     let _parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
@@ -3198,79 +3546,158 @@ async fn execute_via_daemon_inner(
     )?;
 
     let client_env = collect_client_env_for_daemon(&cfg.env_overrides);
-    let mut progress_guard = DaemonProgressGuard::start_with_log(
-        cfg.live_progress && !cfg.ndjson,
-        cfg.collect_only,
-        if cfg.ndjson {
-            None
-        } else {
-            cfg.log_progress.clone()
+    let wants_ndjson = cfg.ndjson;
+    let wants_progress = !cfg.ndjson && (cfg.live_progress || cfg.log_progress.is_some());
+    let wants_passthrough = cfg.passthrough_stdout && !cfg.ndjson;
+    let stream_events = wants_ndjson || wants_progress || wants_passthrough;
+
+    let progress = Arc::new(LiveProgress::for_daemon_client(cfg, started));
+    let mut ticker_guard = ProgressTickerGuard::start(Arc::clone(&progress));
+    let mut emitted_run_started = false;
+    let mut emitted_nodeids: HashSet<String> = HashSet::new();
+    let emit_run_started_if_needed =
+        |emitted: &mut bool, workers: usize, files_discovered: usize, units_scheduled: usize| {
+            if wants_ndjson && !*emitted {
+                *emitted = true;
+                crate::supervisor::emit_stream(&StreamEvent::RunStarted {
+                    mode: "warm-daemon".to_owned(),
+                    role: cfg.role,
+                    tier: cfg.tier,
+                    project_root: cfg.project_root.to_string_lossy().into_owned(),
+                    workers,
+                    files_discovered,
+                    units_scheduled,
+                    tests_cached: 0,
+                });
+            }
+        };
+
+    let resp = send_daemon_request_streaming(
+        &cache.daemon_state_path,
+        Duration::from_secs(5),
+        |auth_token| DaemonRequest::Run {
+            auth_token,
+            paths: cfg.targets.clone(),
+            markers: cfg.markers.clone(),
+            keyword: cfg.keyword.clone(),
+            test_timeout_secs: cfg.test_timeout_secs,
+            reruns: cfg.reruns,
+            fast_path: cfg.fast_path,
+            shard_heavy: cfg.shard_heavy,
+            trace: cfg.trace,
+            trace_granularity: cfg.trace_granularity.clone(),
+            trace_symbols: cfg.trace_symbols,
+            cov_sysmon: effective_cov_sysmon,
+            cov_out: cfg
+                .cov_out
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            cov_filters: Box::new(CoverageFilterOptions {
+                cov_source: cfg.cov_source.clone(),
+                cov_include: cfg.cov_include.clone(),
+                cov_omit: cfg.cov_omit.clone(),
+                cov_config: resolved_cov_config
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                cov_branch: cfg.cov_branch,
+                cov_append: cfg.cov_append,
+            }),
+            explicit_nodeids_by_file: cfg.explicit_nodeids_by_file.clone().map(Box::new),
+            exclude_nodeids_by_file: exclude_nodeids_by_file.cloned().map(Box::new),
+            maxfail: cfg
+                .maxfail
+                .filter(|&n| n > 0)
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            last_failed: cfg.last_failed,
+            last_failed_no_failures: cfg.last_failed_no_failures,
+            failed_first: cfg.failed_first,
+            ignore_filters: Box::new(IgnoreFilterOptions {
+                ignore: cfg.ignore.clone(),
+                ignore_globs: cfg.ignore_globs.clone(),
+            }),
+            collect_only: cfg.collect_only,
+            run_overrides: Box::new(DaemonRunOverrides {
+                config_file: cfg
+                    .config_file
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                extra_pytest_args: cfg.extra_pytest_args.clone(),
+                client_env,
+                passthrough_stdout: cfg.passthrough_stdout,
+                cov_report: cfg.cov_report.clone(),
+                cov_fail_under: validated_fail_under,
+                report_outputs: cfg
+                    .report_outputs
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                speculative_custom_files: cfg.speculative_custom_files.clone(),
+                explicit_init_paths: cfg.explicit_init_paths.clone(),
+                reflect_symbol_lines: cfg.reflect_symbol_lines.clone(),
+                speculative_cache_hits,
+                stream_events,
+            }),
         },
-    );
-    let resp = send_daemon_request(&cache.daemon_state_path, |auth_token| DaemonRequest::Run {
-        auth_token,
-        paths: cfg.targets.clone(),
-        markers: cfg.markers.clone(),
-        keyword: cfg.keyword.clone(),
-        test_timeout_secs: cfg.test_timeout_secs,
-        reruns: cfg.reruns,
-        fast_path: cfg.fast_path,
-        shard_heavy: cfg.shard_heavy,
-        trace: cfg.trace,
-        trace_granularity: cfg.trace_granularity.clone(),
-        trace_symbols: cfg.trace_symbols,
-        cov_sysmon: effective_cov_sysmon,
-        cov_out: cfg
-            .cov_out
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
-        cov_filters: Box::new(CoverageFilterOptions {
-            cov_source: cfg.cov_source.clone(),
-            cov_include: cfg.cov_include.clone(),
-            cov_omit: cfg.cov_omit.clone(),
-            cov_config: resolved_cov_config
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            cov_branch: cfg.cov_branch,
-            cov_append: cfg.cov_append,
-        }),
-        explicit_nodeids_by_file: cfg.explicit_nodeids_by_file.clone().map(Box::new),
-        exclude_nodeids_by_file: exclude_nodeids_by_file.cloned().map(Box::new),
-        maxfail: cfg
-            .maxfail
-            .filter(|&n| n > 0)
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-        last_failed: cfg.last_failed,
-        last_failed_no_failures: cfg.last_failed_no_failures,
-        failed_first: cfg.failed_first,
-        ignore_filters: Box::new(IgnoreFilterOptions {
-            ignore: cfg.ignore.clone(),
-            ignore_globs: cfg.ignore_globs.clone(),
-        }),
-        collect_only: cfg.collect_only,
-        run_overrides: Box::new(DaemonRunOverrides {
-            config_file: cfg
-                .config_file
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            extra_pytest_args: cfg.extra_pytest_args.clone(),
-            client_env,
-            passthrough_stdout: cfg.passthrough_stdout,
-            cov_report: cfg.cov_report.clone(),
-            cov_fail_under: validated_fail_under,
-            report_outputs: cfg
-                .report_outputs
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
-            speculative_custom_files: cfg.speculative_custom_files.clone(),
-            explicit_init_paths: cfg.explicit_init_paths.clone(),
-            reflect_symbol_lines: cfg.reflect_symbol_lines.clone(),
-            speculative_cache_hits,
-        }),
-    })
+        |event| {
+            if wants_progress || wants_passthrough {
+                progress.apply_daemon_event(&event);
+            }
+            if wants_ndjson {
+                match event {
+                    DaemonStreamEvent::RunPlan {
+                        workers,
+                        total_units,
+                        files_discovered,
+                        ..
+                    } => {
+                        emit_run_started_if_needed(
+                            &mut emitted_run_started,
+                            workers,
+                            files_discovered,
+                            total_units,
+                        );
+                    }
+                    DaemonStreamEvent::TestFinished {
+                        nodeid,
+                        outcome,
+                        duration_ms,
+                        worker_id,
+                        fast_path,
+                        deferred,
+                        ..
+                    } if !deferred => {
+                        emit_run_started_if_needed(&mut emitted_run_started, 0, 0, 0);
+                        if emitted_nodeids.insert(nodeid.clone()) {
+                            crate::supervisor::emit_stream(&StreamEvent::TestFinished {
+                                nodeid,
+                                outcome,
+                                duration_ms,
+                                worker_id,
+                                fast_path,
+                            });
+                        }
+                    }
+                    DaemonStreamEvent::WorkerFault {
+                        worker_id,
+                        kind,
+                        nodeid,
+                        requeued,
+                    } => {
+                        emit_run_started_if_needed(&mut emitted_run_started, 0, 0, 0);
+                        crate::supervisor::emit_stream(&StreamEvent::WorkerFault {
+                            worker_id,
+                            kind,
+                            nodeid,
+                            requeued,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        },
+    )
     .await?;
-    progress_guard.finish();
+    ticker_guard.finish();
 
     match resp {
         DaemonResponse::RunResult { mut report } => {
@@ -3282,7 +3709,21 @@ async fn execute_via_daemon_inner(
             report.tier = cfg.tier;
             // A direct client sees validation, transport and queueing too.
             report.wall_ms = started.elapsed().as_millis() as u64;
-            Ok(*report)
+            if wants_ndjson && emitted_run_started {
+                // Reconcile any late synthetic errors or results dropped under backpressure.
+                for rec in &report.results {
+                    if emitted_nodeids.insert(rec.nodeid.clone()) {
+                        crate::supervisor::emit_stream(&StreamEvent::TestFinished {
+                            nodeid: rec.nodeid.clone(),
+                            outcome: rec.outcome,
+                            duration_ms: rec.total_ms,
+                            worker_id: rec.worker_id.clone(),
+                            fast_path: rec.fast_path,
+                        });
+                    }
+                }
+            }
+            Ok((*report, emitted_run_started))
         }
         DaemonResponse::Error { message } => bail!("daemon error: {message}"),
         other => bail!("unexpected daemon response: {other:?}"),
@@ -3304,8 +3745,8 @@ fn write_daemon_state(path: &Path, state: &DaemonStateFile) -> Result<()> {
     write_private_file_atomic(path, &payload)
 }
 
-async fn write_daemon_resp(
-    writer: &mut tokio::net::tcp::WriteHalf<'_>,
+async fn write_daemon_resp<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     resp: &DaemonResponse,
 ) -> Result<()> {
     let mut s = serde_json::to_string(resp)?;
@@ -3507,6 +3948,135 @@ mod tests {
         assert_ne!(
             fp_root2.core_epoch, fp_root0.core_epoch,
             "passing cache_dir = repo_root must NEVER exclude unrelated repo files"
+        );
+    }
+
+    fn minimal_run_request(stream_events: bool) -> DaemonRequest {
+        DaemonRequest::Run {
+            auth_token: "tok".to_owned(),
+            paths: vec!["tests/test_a.py".to_owned()],
+            markers: None,
+            keyword: None,
+            test_timeout_secs: 30,
+            reruns: 0,
+            fast_path: true,
+            shard_heavy: true,
+            trace: false,
+            trace_granularity: "file".to_owned(),
+            trace_symbols: true,
+            cov_sysmon: false,
+            cov_out: None,
+            cov_filters: Box::new(CoverageFilterOptions::default()),
+            explicit_nodeids_by_file: None,
+            exclude_nodeids_by_file: None,
+            maxfail: None,
+            last_failed: false,
+            last_failed_no_failures: LastFailedNoFailures::All,
+            failed_first: false,
+            ignore_filters: Box::new(IgnoreFilterOptions::default()),
+            collect_only: false,
+            run_overrides: Box::new(DaemonRunOverrides {
+                stream_events,
+                ..DaemonRunOverrides::default()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_client_handles_legacy_single_shot_daemon_and_multi_frame_streams() {
+        // 1. Legacy daemon ignores `stream_events: true` and replies with only `RunResult`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (r, mut w) = sock.split();
+            let mut line = String::new();
+            BufReader::new(r).read_line(&mut line).await.unwrap();
+            let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v["stream_events"], serde_json::json!(true));
+            let mut rep = empty_report(
+                "warm-daemon",
+                SlotRole::Agent,
+                ConfidenceTier::StrictImpacted,
+                1,
+                "explicit",
+                5,
+                1,
+            );
+            rep.session_finalization_required = Some(false);
+            write_daemon_resp(
+                &mut w,
+                &DaemonResponse::RunResult {
+                    report: Box::new(rep),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut legacy_events = Vec::new();
+        let resp = exchange_daemon_stream(
+            client,
+            &minimal_run_request(true),
+            MAX_DAEMON_RESPONSE_BYTES,
+            |ev| legacy_events.push(ev),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(legacy_events.is_empty());
+        assert!(matches!(resp, DaemonResponse::RunResult { .. }));
+
+        // 2. Streaming daemon emits multiple `Event` frames followed by `RunResult`, and per-frame
+        //    byte limits apply to each individual frame rather than cumulatively.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let (r, mut w) = sock.split();
+            let mut line = String::new();
+            BufReader::new(r).read_line(&mut line).await.unwrap();
+            for label in ["discovering", "running", "finalizing"] {
+                write_daemon_resp(
+                    &mut w,
+                    &DaemonResponse::Event {
+                        event: DaemonStreamEvent::Phase {
+                            label: label.to_owned(),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            write_daemon_resp(&mut w, &DaemonResponse::Stopped)
+                .await
+                .unwrap();
+        });
+
+        let client2 = TcpStream::connect(addr2).await.unwrap();
+        let mut received = Vec::new();
+        // Each frame is ~60 bytes; 128-byte per-frame cap allows 4 frames (~220 bytes total).
+        let resp2 = exchange_daemon_stream(client2, &minimal_run_request(true), 128, |ev| {
+            received.push(ev);
+        })
+        .await
+        .unwrap();
+        server2.await.unwrap();
+        assert!(matches!(resp2, DaemonResponse::Stopped));
+        assert_eq!(
+            received,
+            vec![
+                DaemonStreamEvent::Phase {
+                    label: "discovering".to_owned(),
+                },
+                DaemonStreamEvent::Phase {
+                    label: "running".to_owned(),
+                },
+                DaemonStreamEvent::Phase {
+                    label: "finalizing".to_owned(),
+                },
+            ]
         );
     }
 }

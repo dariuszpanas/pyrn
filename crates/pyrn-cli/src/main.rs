@@ -1739,12 +1739,16 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         args.no_tests_exit_code.unwrap_or(5)
     };
     let human_progress = args.quiet == 0 && !args.json && !args.ndjson && !passthrough_stdout;
+    let live_progress = human_progress
+        && args.progress == ProgressArg::Auto
+        && detect_live_progress_enabled(plain, args.json, args.ndjson);
     let log_progress = (human_progress
-        && match args.progress {
-            ProgressArg::Auto => pyrn_runner::detect_log_progress_enabled(),
-            ProgressArg::Log => true,
-            ProgressArg::Off => false,
-        })
+        && ((live_progress && args.daemon && args.verbose > 0)
+            || match args.progress {
+                ProgressArg::Auto => pyrn_runner::detect_log_progress_enabled(),
+                ProgressArg::Log => true,
+                ProgressArg::Off => false,
+            }))
     .then(|| pyrn_runner::LogProgress::for_cli(args.verbose > 0, plain));
 
     let python_exe = match resolve_python_exe(&project_root, args.python.as_deref()) {
@@ -1811,9 +1815,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             shard_heavy: !args.no_shard_heavy,
             sqlite_template: !args.no_sqlite_template,
             ndjson: args.ndjson,
-            live_progress: human_progress
-                && args.progress == ProgressArg::Auto
-                && detect_live_progress_enabled(plain, args.json, args.ndjson),
+            live_progress,
             log_progress,
             passthrough_stdout,
             trace: trace_enabled,
