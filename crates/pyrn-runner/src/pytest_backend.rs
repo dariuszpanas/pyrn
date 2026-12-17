@@ -178,18 +178,172 @@ def _extract_skip_reason(longrepr: Any) -> str:
     return text or "skipped"
 
 
-def _format_report_failure(report: Any) -> str:
+def _report_longrepr_text(report: Any) -> str:
     text = getattr(report, "longreprtext", None)
-    if not isinstance(text, str) or not text:
-        lr = getattr(report, "longrepr", None)
-        text = "" if lr is None else str(lr)
+    if isinstance(text, str) and text:
+        return text.rstrip()
+    lr = getattr(report, "longrepr", None)
+    return "" if lr is None else str(lr).rstrip()
+
+
+def _format_report_sections(reports: list[Any]) -> str:
     parts: list[str] = []
-    if text:
-        parts.append(text.rstrip())
-    for header, content in getattr(report, "sections", ()) or ():
-        if content:
-            parts.append(f"--- {header} ---\n{str(content).rstrip()}")
+    seen: set[tuple[str, str]] = set()
+    for rep in reports:
+        if rep is None:
+            continue
+        for header, content in getattr(rep, "sections", None) or ():
+            text = str(content).rstrip()
+            if not text:
+                continue
+            key = (str(header), text)
+            if key in seen:
+                continue
+            seen.add(key)
+            parts.append(f"--- {header} ---\n{text}")
     return "\n".join(parts)
+
+
+def _format_report_failure(report: Any) -> str:
+    text = _report_longrepr_text(report)
+    sections = _format_report_sections([report])
+    if text and sections:
+        return f"{text}\n{sections}"
+    return text or sections
+
+
+def _is_subtest_report(rep: Any) -> bool:
+    return type(rep).__name__ == "SubtestReport" or hasattr(rep, "context")
+
+
+def _format_subtest_failure(sr: Any) -> str:
+    desc_fn = getattr(sr, "_sub_test_description", None)
+    if callable(desc_fn):
+        desc = str(desc_fn())
+    else:
+        ctx = getattr(sr, "context", None)
+        bits: list[str] = []
+        if ctx is not None:
+            msg = getattr(ctx, "msg", None)
+            if msg is not None:
+                bits.append(f"[{msg}]")
+            kwargs = getattr(ctx, "kwargs", None) or getattr(ctx, "params", None) or {}
+            if kwargs:
+                bits.append("(" + ", ".join(f"{k}={v}" for k, v in kwargs.items()) + ")")
+        desc = " ".join(bits) or "(<subtest>)"
+    sr_txt = _report_longrepr_text(sr)
+    if sr_txt:
+        return f"--- SUBFAILED {desc} ---\n{sr_txt}"
+    return f"--- SUBFAILED {desc} ---"
+
+
+def _is_rerun_report(rep: Any) -> bool:
+    return getattr(rep, "outcome", None) == "rerun"
+
+
+def _attempt_has_genuine_failure(attempt: list[Any]) -> bool:
+    return any(getattr(rep, "failed", False) and not _is_rerun_report(rep) for rep in attempt)
+
+
+def _aggregate_item_reports(nodeid: str, reports: list[Any]) -> dict[str, Any] | None:
+    if not reports:
+        return None
+    # Group logged reports by attempt so rerun plugins (e.g. pytest-rerunfailures emitting
+    # `outcome == "rerun"` for intermediate attempts) keep the final attempt while preserving
+    # any earlier genuine non-rerun failure.
+    attempts: list[list[Any]] = []
+    for rep in reports:
+        if not _is_subtest_report(rep) and getattr(rep, "when", None) == "setup":
+            attempts.append([rep])
+        elif attempts:
+            attempts[-1].append(rep)
+        else:
+            attempts.append([rep])
+
+    final_reports = attempts[-1]
+    if len(attempts) > 1 and not _attempt_has_genuine_failure(final_reports):
+        for earlier in reversed(attempts[:-1]):
+            if _attempt_has_genuine_failure(earlier):
+                final_reports = earlier
+                break
+
+    setup_r: Any = None
+    call_r: Any = None
+    teardown_r: Any = None
+    subtest_reports: list[Any] = []
+    for rep in final_reports:
+        if _is_subtest_report(rep):
+            subtest_reports.append(rep)
+            continue
+        when = getattr(rep, "when", None)
+        if when == "setup":
+            setup_r = rep
+        elif when == "call":
+            call_r = rep
+        elif when == "teardown":
+            teardown_r = rep
+
+    setup_ms = float(getattr(setup_r, "duration", 0.0) or 0.0) * 1000.0 if setup_r else 0.0
+    call_ms = float(getattr(call_r, "duration", 0.0) or 0.0) * 1000.0 if call_r else 0.0
+    teardown_ms = float(getattr(teardown_r, "duration", 0.0) or 0.0) * 1000.0 if teardown_r else 0.0
+
+    outcome: str | None = None
+    longrepr: str | None = None
+
+    if setup_r and setup_r.skipped:
+        if hasattr(setup_r, "wasxfail"):
+            outcome = "xfailed"
+            longrepr = _format_xfail_reason(setup_r)
+        else:
+            outcome = "skipped"
+            longrepr = _extract_skip_reason(getattr(setup_r, "longrepr", None))
+    elif setup_r and setup_r.failed:
+        outcome = "error"
+        longrepr = _report_longrepr_text(setup_r)
+    elif call_r is not None:
+        if call_r.failed:
+            outcome = "failed"
+            longrepr = _report_longrepr_text(call_r)
+        elif call_r.skipped:
+            if hasattr(call_r, "wasxfail"):
+                outcome = "xfailed"
+                longrepr = _format_xfail_reason(call_r)
+            else:
+                outcome = "skipped"
+                longrepr = _extract_skip_reason(getattr(call_r, "longrepr", None))
+        elif call_r.passed:
+            outcome = "xpassed" if hasattr(call_r, "wasxfail") else "passed"
+
+    failed_subtests = [sr for sr in subtest_reports if getattr(sr, "failed", False)]
+    if failed_subtests:
+        if outcome in (None, "passed", "xpassed"):
+            outcome = "failed"
+        sub_text = "\n".join(_format_subtest_failure(sr) for sr in failed_subtests)
+        longrepr = f"{longrepr}\n{sub_text}" if longrepr else sub_text
+
+    if teardown_r and teardown_r.failed:
+        if outcome in (None, "passed", "skipped", "xfailed", "xpassed"):
+            outcome = "error"
+        td_txt = _report_longrepr_text(teardown_r)
+        if td_txt:
+            longrepr = f"{longrepr}\n--- teardown ---\n{td_txt}" if longrepr else td_txt
+
+    if outcome is None:
+        return None
+
+    if outcome in ("failed", "error"):
+        sections_text = _format_report_sections([setup_r, call_r, *failed_subtests, teardown_r])
+        if sections_text:
+            longrepr = f"{longrepr}\n{sections_text}" if longrepr else sections_text
+
+    return {
+        "nodeid": nodeid,
+        "outcome": outcome,
+        "setup_ms": setup_ms,
+        "call_ms": call_ms,
+        "teardown_ms": teardown_ms,
+        "longrepr": longrepr,
+    }
 
 
 def _format_xfail_reason(report: Any) -> str:
@@ -310,7 +464,7 @@ class _PyrnNativePlugin:
         self.collection_errors: list[str] = []
         self.collection_skips: dict[str, str] = {}
         self.completed_records: list[dict[str, Any]] = []
-        self.active_records: dict[str, dict[str, Any]] = {}
+        self.active_reports: dict[str, list[Any]] = {}
         self.warning_groups: dict[tuple[str, str, str, str, str, int], int] = {}
         self.warnings_dropped = 0
         self.warnings_suppressed = False
@@ -418,8 +572,9 @@ class _PyrnNativePlugin:
             if nodeid:
                 self.collection_skips[nodeid] = _extract_skip_reason(getattr(report, "longrepr", None))
 
-    def _finalize_record(self, rec: dict[str, Any]) -> None:
-        if rec["outcome"] is None:
+    def _finalize_reports(self, nodeid: str, reports: list[Any]) -> None:
+        rec = _aggregate_item_reports(nodeid, reports)
+        if rec is None:
             return
         self.completed_records.append(rec)
         if self.live_stream is None:
@@ -443,69 +598,27 @@ class _PyrnNativePlugin:
 
     def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
         norm_nid = self._norm_nodeid(nodeid)
-        stale = self.active_records.pop(norm_nid, None)
-        if stale is not None:
-            self._finalize_record(stale)
+        stale = self.active_reports.pop(norm_nid, None)
+        if stale:
+            self._finalize_reports(norm_nid, stale)
         if self.live_stream is not None:
             self.live_stream.send({"type": "test_started", "nodeid": norm_nid})
 
     def pytest_runtest_logreport(self, report: Any) -> None:
         nodeid = self._norm_nodeid(report.nodeid)
-        rec = self.active_records.get(nodeid)
-        if rec is None:
-            rec = {
-                "nodeid": nodeid,
-                "outcome": None,
-                "setup_ms": 0.0,
-                "call_ms": 0.0,
-                "teardown_ms": 0.0,
-                "longrepr": None,
-            }
-            self.active_records[nodeid] = rec
-        dur_ms = float(getattr(report, "duration", 0.0) or 0.0) * 1000.0
-        when = report.when
-        if when == "setup":
-            rec["setup_ms"] += dur_ms
-            if report.skipped:
-                if hasattr(report, "wasxfail"):
-                    rec["outcome"] = "xfailed"
-                    rec["longrepr"] = _format_xfail_reason(report)
-                else:
-                    rec["outcome"] = "skipped"
-                    rec["longrepr"] = _extract_skip_reason(getattr(report, "longrepr", None))
-            elif report.failed:
-                rec["outcome"] = "error"
-                rec["longrepr"] = _format_report_failure(report)
-        elif when == "call":
-            rec["call_ms"] += dur_ms
-            if report.skipped:
-                if hasattr(report, "wasxfail"):
-                    rec["outcome"] = "xfailed"
-                    rec["longrepr"] = _format_xfail_reason(report)
-                else:
-                    rec["outcome"] = "skipped"
-                    rec["longrepr"] = _extract_skip_reason(getattr(report, "longrepr", None))
-            elif report.failed:
-                rec["outcome"] = "failed"
-                rec["longrepr"] = _format_report_failure(report)
-            elif report.passed:
-                rec["outcome"] = "xpassed" if hasattr(report, "wasxfail") else "passed"
-        elif when == "teardown":
-            rec["teardown_ms"] += dur_ms
-            if report.failed:
-                td_err = _format_report_failure(report)
-                if rec["outcome"] in (None, "passed", "skipped", "xfailed", "xpassed"):
-                    rec["outcome"] = "error"
-                    rec["longrepr"] = td_err
-                elif td_err:
-                    prev = rec["longrepr"] or ""
-                    rec["longrepr"] = f"{prev}\n--- Teardown error ---\n{td_err}" if prev else td_err
+        self.active_reports.setdefault(nodeid, []).append(report)
 
     def pytest_runtest_logfinish(self, nodeid: str, location: Any) -> None:
         norm_nid = self._norm_nodeid(nodeid)
-        rec = self.active_records.pop(norm_nid, None)
-        if rec is not None:
-            self._finalize_record(rec)
+        reports = self.active_reports.pop(norm_nid, None)
+        if reports:
+            self._finalize_reports(norm_nid, reports)
+
+    def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
+        for norm_nid in list(self.active_reports):
+            reports = self.active_reports.pop(norm_nid, None)
+            if reports:
+                self._finalize_reports(norm_nid, reports)
 
     def pytest_warning_recorded(
         self,
@@ -681,10 +794,10 @@ def _main() -> int:
             live_stream.close()
 
     results: list[dict[str, Any]] = list(plugin.completed_records)
-    for rec in plugin.active_records.values():
-        if rec["outcome"] is None:
-            continue
-        results.append(rec)
+    for norm_nid, reports in plugin.active_reports.items():
+        rec = _aggregate_item_reports(norm_nid, reports)
+        if rec is not None:
+            results.append(rec)
 
     warnings_out = [
         {

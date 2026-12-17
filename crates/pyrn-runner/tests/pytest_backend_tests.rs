@@ -1571,3 +1571,74 @@ def test_c_unreached():
         ]
     );
 }
+
+#[tokio::test]
+async fn native_pytest_preserves_unittest_and_pytest9_subtest_diagnostics() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("tests/test_subtests.py"),
+        r#"import unittest
+
+class SubTestCase(unittest.TestCase):
+    def test_unittest_subtest_failure(self):
+        for i in range(3):
+            with self.subTest(i=i):
+                self.assertNotEqual(i, 1, "subtest i=1 must fail")
+
+def test_pytest_subtests_fixture(subtests):
+    for i in range(3):
+        with subtests.test(msg="check", i=i):
+            assert i != 2, "native subtest 2 must fail"
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = base_run_config(&repo, &cache, &python);
+    cfg.targets = vec!["tests/test_subtests.py".to_owned()];
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(out.backend, BackendMode::Pytest);
+    assert_eq!(out.report.exit_code, 1, "{:?}", out.report);
+    assert_eq!(out.report.failed, 2, "{:?}", out.report);
+
+    let ut = out
+        .report
+        .results
+        .iter()
+        .find(|r| r.nodeid.ends_with("test_unittest_subtest_failure"))
+        .expect("unittest subtest result");
+    assert_eq!(ut.outcome, TestOutcome::Failed, "{ut:?}");
+    let ut_lr = ut.longrepr.as_deref().unwrap_or("");
+    assert!(
+        ut_lr.contains("subtest i=1 must fail") && ut_lr.contains("i=1"),
+        "expected unittest subtest context and traceback, got:\n{ut_lr}"
+    );
+
+    let pt = out
+        .report
+        .results
+        .iter()
+        .find(|r| r.nodeid.ends_with("test_pytest_subtests_fixture"))
+        .expect("pytest subtests result");
+    assert_eq!(pt.outcome, TestOutcome::Failed, "{pt:?}");
+    let pt_lr = pt.longrepr.as_deref().unwrap_or("");
+    assert!(
+        pt_lr.contains("native subtest 2 must fail")
+            && pt_lr.contains("check")
+            && pt_lr.contains("i=2"),
+        "expected pytest 9 subtests context and traceback, got:\n{pt_lr}"
+    );
+}
