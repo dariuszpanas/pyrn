@@ -2355,6 +2355,12 @@ def pytest_runtestloop(session):
     rep.node = gw1
     hook.pytest_runtest_logreport(report=rep)
     hook.pytest_runtest_logfinish(nodeid='test_sim.py::test_each', location=loc)
+    crash_loc = ('test_sim.py', 2, 'test_crash')
+    hook.pytest_runtest_logstart(nodeid='test_sim.py::test_crash', location=crash_loc)
+    for when in ('setup', 'call'):
+        rep = pytest.TestReport('test_sim.py::test_crash', crash_loc, {}, 'passed', None, when)
+        rep.node = gw0
+        hook.pytest_runtest_logreport(report=rep)
     crash = pytest.TestReport(
         'test_sim.py::test_crash',
         ('test_sim.py', None, 'test_sim.py'),
@@ -2363,7 +2369,6 @@ def pytest_runtestloop(session):
         "worker 'gw0' crashed",
         '???',
     )
-    crash.node = gw0
     hook.pytest_runtest_logreport(report=crash)
     session.testsfailed = 1
     return True
@@ -2397,6 +2402,12 @@ def pytest_runtestloop(session):
     );
     assert_eq!(ctrl_out.report.passed, 2, "{:?}", ctrl_out.report.results);
     assert_eq!(ctrl_out.report.crashed, 1, "{:?}", ctrl_out.report.results);
+    assert_eq!(
+        ctrl_out.report.results.len(),
+        3,
+        "synthetic crash after passing call must aggregate into one crashed result: {:?}",
+        ctrl_out.report.results
+    );
     assert!(ctrl_out.report.results.iter().any(|r| {
         r.nodeid == "test_sim.py::test_crash"
             && r.outcome == TestOutcome::Crashed
@@ -2478,6 +2489,8 @@ async fn explicit_pytest_backend_executes_real_pytest_xdist_and_merges_coverage(
     )
     .unwrap();
     fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    fs::write(repo.join("pkg/boot.py"), "BOOT_VALUE = 40 + 2\n").unwrap();
+    fs::write(repo.join("conftest.py"), "import pkg.boot\n").unwrap();
     fs::write(
         repo.join("pkg/alpha.py"),
         "def double(x: int) -> int:\n    return x * 2\n",
@@ -2557,6 +2570,15 @@ def test_beta_ok():
         let xml = fs::read_to_string(&xml_path).expect("xdist coverage XML generated");
         assert!(xml.contains("alpha.py"), "{xml}");
         assert!(xml.contains("beta.py"), "{xml}");
+        assert!(
+            xml.contains("boot.py"),
+            "conftest import must be covered: {xml}"
+        );
+        assert!(
+            xml.contains("filename=\"pkg/boot.py\"")
+                && xml.contains("lines-valid=\"5\" lines-covered=\"5\""),
+            "conftest import-time statements must execute under worker coverage: {xml}"
+        );
         assert!(xml.contains("hits=\"1\""), "{xml}");
     }
 
@@ -2711,7 +2733,55 @@ def test_flaky_target():
         lf_out.report.results
     );
 
-    // 6. `--backend=auto` tiny suite strips `-n 2` and runs serially without PYTEST_XDIST_WORKER.
+    // 6. Real xdist worker crash during teardown after a passing call aggregates into one crashed
+    //    result rather than emitting both a pass and a crash.
+    let crash_repo = tmp.path().join("crash_xdist_repo");
+    let crash_cache = tmp.path().join("crash_xdist_cache");
+    fs::create_dir_all(crash_repo.join("tests")).unwrap();
+    fs::write(
+        crash_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = -n 2 --max-worker-restart=0\n",
+    )
+    .unwrap();
+    fs::write(
+        crash_repo.join("tests/test_teardown_crash.py"),
+        r#"import os
+import pytest
+
+@pytest.fixture
+def crash_in_teardown():
+    yield
+    os._exit(1)
+
+def test_pass_then_teardown_crash(crash_in_teardown):
+    assert os.environ.get('PYTEST_XDIST_WORKER', '').startswith('gw')
+"#,
+    )
+    .unwrap();
+    let mut crash_cfg = base_run_config(&crash_repo, &crash_cache, &python);
+    crash_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    let crash_out = execute_unified_run(&UnifiedRunOptions {
+        run: crash_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_ne!(crash_out.report.exit_code, 0, "{:?}", crash_out.report);
+    assert_eq!(crash_out.report.passed, 0, "{:?}", crash_out.report.results);
+    assert_eq!(
+        crash_out.report.crashed, 1,
+        "{:?}",
+        crash_out.report.results
+    );
+    assert_eq!(
+        crash_out.report.results.len(),
+        1,
+        "{:?}",
+        crash_out.report.results
+    );
+
+    // 7. `--backend=auto` tiny suite strips `-n 2` and runs serially without PYTEST_XDIST_WORKER.
     let tiny_repo = tmp.path().join("tiny_repo");
     fs::create_dir_all(tiny_repo.join("tests")).unwrap();
     fs::write(

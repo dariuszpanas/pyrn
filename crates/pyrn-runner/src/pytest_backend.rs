@@ -477,6 +477,53 @@ def _save_cov() -> None:
             cov.stop()
             cov.save()
 
+def _discard_cov() -> None:
+    cov = _STATE.pop("cov", None)
+    if cov is not None:
+        with contextlib.suppress(Exception):
+            cov.stop()
+
+def _ensure_cov_started(workerid: str, cov_cfg: dict[str, Any]) -> None:
+    if _STATE.get("cov") is not None:
+        return
+    shard_dir = cov_cfg.get("cov_shard_dir")
+    if not shard_dir:
+        return
+    import coverage
+    wid = "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(workerid or "gw"))
+    Path(shard_dir).mkdir(parents=True, exist_ok=True)
+    kwargs: dict[str, Any] = {
+        "data_file": os.path.join(shard_dir, f".coverage.{wid}.{os.getpid()}"),
+        "data_suffix": False,
+        "config_file": cov_cfg.get("cov_config") or True,
+    }
+    if cov_cfg.get("cov_branch"):
+        kwargs["branch"] = True
+    src = [s.strip() for s in cov_cfg.get("cov_source") or () if isinstance(s, str) and s.strip()]
+    inc = [s.strip() for s in cov_cfg.get("cov_include") or () if isinstance(s, str) and s.strip()]
+    omit = [s.strip() for s in cov_cfg.get("cov_omit") or () if isinstance(s, str) and s.strip()]
+    if src:
+        kwargs.update(source=src, source_pkgs=[])
+    elif inc:
+        kwargs.update(source=[], source_pkgs=[], include=inc)
+    if omit:
+        kwargs["omit"] = omit
+    cov = coverage.Coverage(**kwargs)
+    mon = getattr(sys, "monitoring", None)
+    if mon is not None and all(mon.get_tool(s) is not None for s in range(mon.COVERAGE_ID, mon.OPTIMIZER_ID + 1)):
+        if hasattr(cov.config, "core") and cov.get_option("run:core") in (None, "sysmon"):
+            cov.set_option("run:core", "ctrace")
+        elif os.environ.get("COVERAGE_CORE") in (None, "sysmon"):
+            cov.set_option("run:timid", True)
+    omits = list(cov.get_option("run:omit") or [])
+    for p in (__file__, os.path.realpath(__file__)):
+        if p and p not in omits:
+            omits.append(p)
+    cov.set_option("run:omit", omits)
+    cov.start()
+    _STATE["cov"] = cov
+    atexit.register(_save_cov)
+
 def _norm_repo_rel(path_str: str, root_str: str, root_lower: str) -> str:
     if not path_str:
         return ""
@@ -521,9 +568,20 @@ def _norm_nodeid(nodeid: str) -> str:
         rel = path_part.replace("\\", "/")
     return f"{rel}{sep}{suffix}" if sep else rel
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_load_initial_conftests(early_config: Any, parser: Any, args: Any) -> None:
+    workerid = os.environ.get("PYTEST_XDIST_WORKER", "")
+    raw_cfg = os.environ.get("_PYRN_NATIVE_XDIST_WORKER_CFG", "")
+    if not workerid or not raw_cfg:
+        return
+    cov_cfg = (json.loads(raw_cfg) or {}).get("cov") or {}
+    if cov_cfg.get("cov_shard_dir"):
+        _ensure_cov_started(workerid, cov_cfg)
+
 def pytest_configure(config: Any) -> None:
     workerinput = getattr(config, "workerinput", None)
     if workerinput is None:
+        _discard_cov()
         return
     config.addinivalue_line("markers", "no_cache: always execute this test without result reuse")
     raw_cfg = os.environ.get("_PYRN_NATIVE_XDIST_WORKER_CFG", "")
@@ -552,43 +610,9 @@ def pytest_configure(config: Any) -> None:
         _STATE["lf_no_failures"] = str(lf.get("no_failures") or "all")
         _STATE["lf_by_file"] = lf_by_file
     cov_cfg = cfg.get("cov") or {}
-    shard_dir = cov_cfg.get("cov_shard_dir")
-    if not shard_dir:
+    if not cov_cfg.get("cov_shard_dir"):
         return
-    import coverage
-    wid = "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(workerinput.get("workerid", "gw")))
-    Path(shard_dir).mkdir(parents=True, exist_ok=True)
-    kwargs: dict[str, Any] = {
-        "data_file": os.path.join(shard_dir, f".coverage.{wid}.{os.getpid()}"),
-        "data_suffix": False,
-        "config_file": cov_cfg.get("cov_config") or True,
-    }
-    if cov_cfg.get("cov_branch"):
-        kwargs["branch"] = True
-    src = [s.strip() for s in cov_cfg.get("cov_source") or () if isinstance(s, str) and s.strip()]
-    inc = [s.strip() for s in cov_cfg.get("cov_include") or () if isinstance(s, str) and s.strip()]
-    omit = [s.strip() for s in cov_cfg.get("cov_omit") or () if isinstance(s, str) and s.strip()]
-    if src:
-        kwargs.update(source=src, source_pkgs=[])
-    elif inc:
-        kwargs.update(source=[], source_pkgs=[], include=inc)
-    if omit:
-        kwargs["omit"] = omit
-    cov = coverage.Coverage(**kwargs)
-    mon = getattr(sys, "monitoring", None)
-    if mon is not None and all(mon.get_tool(s) is not None for s in range(mon.COVERAGE_ID, mon.OPTIMIZER_ID + 1)):
-        if hasattr(cov.config, "core") and cov.get_option("run:core") in (None, "sysmon"):
-            cov.set_option("run:core", "ctrace")
-        elif os.environ.get("COVERAGE_CORE") in (None, "sysmon"):
-            cov.set_option("run:timid", True)
-    omits = list(cov.get_option("run:omit") or [])
-    for p in (__file__, os.path.realpath(__file__)):
-        if p and p not in omits:
-            omits.append(p)
-    cov.set_option("run:omit", omits)
-    cov.start()
-    _STATE["cov"] = cov
-    atexit.register(_save_cov)
+    _ensure_cov_started(str(workerinput.get("workerid", "gw")), cov_cfg)
     if not any(
         getattr(config.pluginmanager.getplugin(n), "__name__", None) == "pytest_cov.plugin"
         for n in ("pytest_cov", "pytest_cov.plugin", "cov")
@@ -681,6 +705,8 @@ class _PyrnNativePlugin:
         self.collection_skips: dict[str, str] = {}
         self.completed_records: list[dict[str, Any]] = []
         self.active_reports: dict[tuple[str, str], list[Any]] = {}
+        self._last_crashed_worker_id: str = ""
+        self._crashed_worker_ids: set[str] = set()
         self.warning_groups: dict[tuple[str, str, str, str, str, int], int] = {}
         self.warnings_dropped = 0
         self.warnings_suppressed = False
@@ -914,12 +940,38 @@ class _PyrnNativePlugin:
         if self.live_stream is not None:
             self.live_stream.send({"type": "test_started", "nodeid": norm_nid})
 
+    def _on_xdist_node_down(self, node: Any, error: Any) -> None:
+        if self.is_xdist_worker or not error:
+            return
+        wid = str(getattr(getattr(node, "gateway", None), "id", "") or "")
+        if wid:
+            self._last_crashed_worker_id = wid
+            self._crashed_worker_ids.add(wid)
+
+    def _resolve_crash_worker_id(self, nodeid: str, report: Any) -> str:
+        if self._last_crashed_worker_id and (self._last_crashed_worker_id, nodeid) in self.active_reports:
+            return self._last_crashed_worker_id
+        pending_wids = [wid for (wid, nid) in self.active_reports if nid == nodeid and wid]
+        for wid in pending_wids:
+            if wid in self._crashed_worker_ids:
+                return wid
+        if len(pending_wids) == 1:
+            return pending_wids[0]
+        if len(pending_wids) > 1:
+            raw_lr = str(getattr(report, "longrepr", "") or "")
+            for wid in pending_wids:
+                if f"'{wid}'" in raw_lr or f" {wid} " in raw_lr:
+                    return wid
+        return ""
+
     def pytest_runtest_logreport(self, report: Any) -> None:
         if self.is_xdist_worker:
             return
         node = getattr(report, "node", None)
         worker_id = str(getattr(getattr(node, "gateway", None), "id", "") or "")
         nodeid = self._norm_nodeid(report.nodeid)
+        if not worker_id and getattr(report, "when", None) == "???":
+            worker_id = self._resolve_crash_worker_id(nodeid, report)
         self.active_reports.setdefault((worker_id, nodeid), []).append(report)
 
     def pytest_runtest_logfinish(self, nodeid: str, location: Any) -> None:
@@ -1258,6 +1310,10 @@ def _main() -> int:
         @pytest.hookimpl(optionalhook=True)
         def pytest_xdist_node_collection_finished(self, node: Any, ids: Any) -> None:
             plugin._on_xdist_collection_finished(ids)
+
+        @pytest.hookimpl(optionalhook=True)
+        def pytest_testnodedown(self, node: Any, error: Any) -> None:
+            plugin._on_xdist_node_down(node, error)
 
     plugins: list[Any] = [plugin, _XdistControllerHook()]
     if cov is not None:
