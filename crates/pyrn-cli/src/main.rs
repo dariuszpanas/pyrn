@@ -138,7 +138,7 @@ struct RunArgs {
     #[arg(long = "changed", value_delimiter = ',')]
     changed: Vec<String>,
 
-    /// Enable SQLite WAL content-addressed test result caching (`CasTestCache`).
+    /// Enable experimental, best-effort SQLite WAL content-addressed test result caching (`CasTestCache`); declines reuse when suites mutate plugins, read `os.getcwd()`/`os.environ` at startup, or require session finalization.
     #[arg(long)]
     cache: bool,
 

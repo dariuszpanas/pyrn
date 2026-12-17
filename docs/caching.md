@@ -1,8 +1,17 @@
 # Content-addressed caching
 
-`pyrn run --cache` reuses passing test results through a multi-process SQLite WAL cache
-(`CasTestCache`). Entries use domain-separated BLAKE3 closure digests (`pyrn.test-key.v3`).
-Tests that observe checkout location include a digest of the checkout path in their keys.
+`pyrn run --cache` provides **experimental, best-effort** reuse of passing test results through
+a multi-process SQLite WAL cache (`CasTestCache`). Entries use domain-separated BLAKE3 closure
+digests (`pyrn.test-key.v3`). Tests that observe checkout location include a digest of the
+checkout path in their keys.
+
+!!! warning "Experimental, best-effort result reuse"
+    Strict result caching (`--cache`) is **experimental and best-effort** and favors soundness
+    over hit rate. PyRN intentionally declines reuse and executes affected tests whenever a suite
+    mutates pytest plugins dynamically, reads `os.getcwd()` or `os.environ` at startup, or relies
+    on hooks/plugins that require session finalization across the complete selection. Keep
+    `--cache` opt-in for repeated runs in controlled suites, and run `pyrn run` without `--cache`
+    whenever you want a guaranteed fresh execution.
 
 ## When to enable caching
 
@@ -523,12 +532,13 @@ If a file contains inherited mixins or dynamic test generators, `pyrn` still col
 
 ## When cache reads are skipped
 
-`pyrn --cache` favors soundness over hit rate and intentionally skips reading from `CasTestCache` (or produces low hit counts) in several well-defined situations:
+`pyrn --cache` is experimental and best-effort: it favors soundness over hit rate and intentionally skips reading from or seeding `CasTestCache` (or produces low hit counts) in several well-defined situations:
 
-1. **Fail-closed `full_verified` TIA fallback (`bypass_cas_reads`)**: Whenever `pyrn run --tia --cache` escalates `effective_tier` to `full_verified` with one or more `full_fallback_reasons`—for example, an edit to an unmapped non-Python file under `unknown_path_policy = "full"`, a global trigger (`pyproject.toml`, `uv.lock`, `tests/conftest.py`, or `extra_full_triggers`), or a `git diff` failure on a shallow clone—`pyrn` sets `bypass_cas_reads = true`. Every selected test runs fresh so stale hits from before an untracked external change cannot mask regressions; verified passing results from the fresh run are still seeded back into CAS afterward.
-2. **First run on changed files under `--tia --cache`**: By design, `--tia` narrows execution to only the tests whose dependency closure was touched by the current diff. Because those impacted tests now have new AST or closure digests, the **first** run on that revision is expected to show `0` (or very low) cache hits—even when the cache database is warm from `main`. Cache hits appear on repeat runs of unchanged impacted tests, subsequent commits touching disjoint modules, or worktree/branch switches whose closure digests already exist in CAS.
-3. **Unknown runtime environment**. Without a runtime fingerprint or usable call tracking, PyRN executes the test instead of publishing an unverified pass.
-4. **Tainted tests or mismatched `SlotRole` / `--tier`**: Tests marked `tainted_always_run` never query or write CAS; `agent` entries never satisfy `--role verify` lookups; and weaker-tier entries (`strict`) never satisfy stronger-tier lookups (`transitive` or `full`).
+1. **Dynamic plugin mutation, startup `os.getcwd()`/`os.environ` reads, or session finalization hooks**: Suites that dynamically register or mutate pytest plugins, inspect `os.getcwd()` or iterate `os.environ` at startup, or install plugins/hooks requiring session finalization across the full selection decline reuse and execute tests fresh so hidden side effects cannot serve stale passes.
+2. **Fail-closed `full_verified` TIA fallback (`bypass_cas_reads`)**: Whenever `pyrn run --tia --cache` escalates `effective_tier` to `full_verified` with one or more `full_fallback_reasons`—for example, an edit to an unmapped non-Python file under `unknown_path_policy = "full"`, a global trigger (`pyproject.toml`, `uv.lock`, `tests/conftest.py`, or `extra_full_triggers`), or a `git diff` failure on a shallow clone—`pyrn` sets `bypass_cas_reads = true`. Every selected test runs fresh so stale hits from before an untracked external change cannot mask regressions; verified passing results from the fresh run are still seeded back into CAS afterward.
+3. **First run on changed files under `--tia --cache`**: By design, `--tia` narrows execution to only the tests whose dependency closure was touched by the current diff. Because those impacted tests now have new AST or closure digests, the **first** run on that revision is expected to show `0` (or very low) cache hits—even when the cache database is warm from `main`. Cache hits appear on repeat runs of unchanged impacted tests, subsequent commits touching disjoint modules, or worktree/branch switches whose closure digests already exist in CAS.
+4. **Unknown runtime environment**. Without a runtime fingerprint or usable call tracking, PyRN executes the test instead of publishing an unverified pass.
+5. **Tainted tests or mismatched `SlotRole` / `--tier`**: Tests marked `tainted_always_run` never query or write CAS; `agent` entries never satisfy `--role verify` lookups; and weaker-tier entries (`strict`) never satisfy stronger-tier lookups (`transitive` or `full`).
 
 ### Inspecting why a fallback skipped cache reads
 

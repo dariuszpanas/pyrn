@@ -18,7 +18,7 @@ use fast_rich::{
 use pyrn_core::{CacheStats, ExecVerdict, PyrnConfig, ReplaySummary, SlotRole, TestPlan};
 use pyrn_runner::{
     BottleneckHint, BottleneckSeverity, DoctorReport, LogProgress, RunReport, TestOutcome,
-    TestRecord, analyze_plan_bottlenecks,
+    TestRecord, WorkerStats, analyze_plan_bottlenecks,
     progress::{in_ci, safe_nodeid},
     terminal::{has_explicit_width, output_width, result_parts},
 };
@@ -296,9 +296,15 @@ impl RichOutput {
             .pad_edge(false)
             .padding(1)
             .expand(true);
+        let key_cap = rows
+            .iter()
+            .map(|(k, _)| k.width())
+            .max()
+            .unwrap_or(18)
+            .clamp(18, 24);
         table.add_column(
             Column::new("")
-                .width(ColumnWidth::Fixed((self.context.width / 3).min(18)))
+                .width(ColumnWidth::Fixed((self.context.width / 3).min(key_cap)))
                 .overflow(Overflow::Wrap)
                 .style(Style::new().dim()),
         );
@@ -899,61 +905,33 @@ impl RichOutput {
         let total_setup_ms: f64 = report.results.iter().map(|r| r.setup_ms).sum();
         let total_call_ms: f64 = report.results.iter().map(|r| r.call_ms).sum();
         let total_teardown_ms: f64 = report.results.iter().map(|r| r.teardown_ms).sum();
-        let total_cpu_ms = total_setup_ms + total_call_ms + total_teardown_ms;
+        let total_phase_ms = total_setup_ms + total_call_ms + total_teardown_ms;
 
-        let active_workers: Vec<f64> = report
-            .worker_stats
-            .iter()
-            .filter(|w| w.units_run > 0 || w.tests_run > 0)
-            .map(|w| w.wall_active_ms)
-            .collect();
-
-        let (median_w, max_w, straggler_id) = if !active_workers.is_empty() {
-            let mut sorted = active_workers.clone();
-            sorted.sort_by(f64::total_cmp);
-            let med = sorted[sorted.len() / 2];
-            let max_stat = report
-                .worker_stats
-                .iter()
-                .max_by(|a, b| a.wall_active_ms.total_cmp(&b.wall_active_ms));
-            (
-                med,
-                max_stat.map_or(0.0, |s| s.wall_active_ms),
-                max_stat.map_or("-", |s| s.worker_id.as_str()),
-            )
-        } else {
-            (0.0, 0.0, "-")
-        };
-        let parallel_eff = if report.wall_ms > 0 && !active_workers.is_empty() {
-            let sum_active: f64 = active_workers.iter().sum();
-            (sum_active / (report.wall_ms as f64 * active_workers.len() as f64)) * 100.0
-        } else {
-            0.0
-        };
+        let balance = summarize_worker_balance(&report.worker_stats, report.wall_ms);
 
         let mut diag_rows = vec![
             (
-                "CPU breakdown",
+                "Summed test phase time",
                 Text::from(format!(
                     "setup {:.2}s ({:.1}%) · call {:.2}s ({:.1}%) · teardown {:.2}s ({:.1}%)",
                     total_setup_ms / 1000.0,
-                    pct(total_setup_ms, total_cpu_ms),
+                    pct(total_setup_ms, total_phase_ms),
                     total_call_ms / 1000.0,
-                    pct(total_call_ms, total_cpu_ms),
+                    pct(total_call_ms, total_phase_ms),
                     total_teardown_ms / 1000.0,
-                    pct(total_teardown_ms, total_cpu_ms),
+                    pct(total_teardown_ms, total_phase_ms),
                 )),
             ),
             (
                 "Worker balance",
                 Text::from(format!(
                     "active={} · median {:.2}s · max {:.2}s ({}) · tail_skew {:.2}s · efficiency {:.1}%",
-                    active_workers.len(),
-                    median_w / 1000.0,
-                    max_w / 1000.0,
-                    straggler_id,
-                    (max_w - median_w).max(0.0) / 1000.0,
-                    parallel_eff,
+                    balance.active_count,
+                    balance.median_ms / 1000.0,
+                    balance.max_ms / 1000.0,
+                    balance.straggler_id,
+                    balance.tail_skew_ms / 1000.0,
+                    balance.efficiency_pct,
                 )),
             ),
         ];
@@ -1747,6 +1725,72 @@ impl RichOutput {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkerBalance<'a> {
+    active_count: usize,
+    median_ms: f64,
+    max_ms: f64,
+    straggler_id: &'a str,
+    tail_skew_ms: f64,
+    efficiency_pct: f64,
+}
+
+fn summarize_worker_balance<'a>(
+    worker_stats: &'a [WorkerStats],
+    wall_ms: u64,
+) -> WorkerBalance<'a> {
+    let active: Vec<&WorkerStats> = worker_stats
+        .iter()
+        .filter(|w| w.units_run > 0 || w.tests_run > 0)
+        .collect();
+    if active.is_empty() {
+        return WorkerBalance {
+            active_count: 0,
+            median_ms: 0.0,
+            max_ms: 0.0,
+            straggler_id: "-",
+            tail_skew_ms: 0.0,
+            efficiency_pct: 0.0,
+        };
+    }
+
+    let mut sorted: Vec<f64> = active.iter().map(|w| w.wall_active_ms).collect();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    let median_ms = if sorted.len().is_multiple_of(2) {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    } else {
+        sorted[mid]
+    };
+
+    let max_stat = active
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            a.wall_active_ms
+                .total_cmp(&b.wall_active_ms)
+                .then_with(|| b.worker_id.cmp(&a.worker_id))
+        })
+        .expect("active workers list is non-empty");
+    let max_ms = max_stat.wall_active_ms;
+    let tail_skew_ms = (max_ms - median_ms).max(0.0);
+    let efficiency_pct = if wall_ms > 0 {
+        let sum_active: f64 = active.iter().map(|w| w.wall_active_ms).sum();
+        (sum_active / (wall_ms as f64 * active.len() as f64)) * 100.0
+    } else {
+        0.0
+    };
+
+    WorkerBalance {
+        active_count: active.len(),
+        median_ms,
+        max_ms,
+        straggler_id: max_stat.worker_id.as_str(),
+        tail_skew_ms,
+        efficiency_pct,
+    }
+}
+
 fn pct(part: f64, total: f64) -> f64 {
     if total > 0.0 {
         (part / total) * 100.0
@@ -1993,6 +2037,216 @@ mod coverage_tests {
             let mut out = RichOutput::new(false, true);
             out.render_coverage(&report);
             assert!(out.finish().is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+    use pyrn_core::ConfidenceTier;
+    use pyrn_runner::{ResourceLane, empty_report};
+
+    fn active_worker(id: &str, wall_active_ms: f64) -> WorkerStats {
+        WorkerStats {
+            worker_id: id.to_owned(),
+            wall_active_ms,
+            tests_run: 1,
+            units_run: 1,
+            ..WorkerStats::default()
+        }
+    }
+
+    fn idle_worker(id: &str, wall_active_ms: f64) -> WorkerStats {
+        WorkerStats {
+            worker_id: id.to_owned(),
+            wall_active_ms,
+            tests_run: 0,
+            units_run: 0,
+            ..WorkerStats::default()
+        }
+    }
+
+    fn sample_record(nodeid: &str, setup_ms: f64, call_ms: f64, teardown_ms: f64) -> TestRecord {
+        TestRecord {
+            nodeid: nodeid.to_owned(),
+            outcome: TestOutcome::Passed,
+            setup_ms,
+            call_ms,
+            teardown_ms,
+            total_ms: setup_ms + call_ms + teardown_ms,
+            worker_id: "w0".to_owned(),
+            lane: ResourceLane::Hermetic,
+            fast_path: false,
+            attempts: 1,
+            longrepr: None,
+        }
+    }
+
+    fn render_diagnostics_report(
+        results: Vec<TestRecord>,
+        worker_stats: Vec<WorkerStats>,
+        wall_ms: u64,
+        width: usize,
+    ) -> String {
+        let mut report = empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::FullVerified,
+            worker_stats.len().max(1),
+            "test",
+            wall_ms,
+            0,
+        );
+        report.total_collected = results.len();
+        report.passed = results.len();
+        report.results = results;
+        report.worker_stats = worker_stats;
+        let mut out = RichOutput::new(false, true);
+        out.context.width = width;
+        out.render_run_report(&report, 0, 5, 20, 0, TracebackStyle::Auto, false);
+        out.finish()
+    }
+
+    #[test]
+    fn even_worker_balance_averages_middle_two_and_ignores_idle_workers() {
+        let two_active = vec![active_worker("w0", 2_000.0), active_worker("w1", 8_000.0)];
+        let base = summarize_worker_balance(&two_active, 8_000);
+        assert_eq!(base.active_count, 2);
+        assert_eq!(base.median_ms, 5_000.0);
+        assert_eq!(base.max_ms, 8_000.0);
+        assert_eq!(base.straggler_id, "w1");
+        assert_eq!(base.tail_skew_ms, 3_000.0);
+        assert!((base.efficiency_pct - 62.5).abs() < 1e-9);
+
+        // Adding an empty/idle worker (zero or even nonzero wall_active_ms) must not alter
+        // active count, median, max, straggler_id, tail skew, or efficiency.
+        let mut with_idle_zero = two_active.clone();
+        with_idle_zero.push(idle_worker("w2", 0.0));
+        assert_eq!(summarize_worker_balance(&with_idle_zero, 8_000), base);
+
+        let mut with_idle_noisy = two_active.clone();
+        with_idle_noisy.push(idle_worker("w2", 15_000.0));
+        assert_eq!(summarize_worker_balance(&with_idle_noisy, 8_000), base);
+
+        // Four active workers in unsorted order: [1s, 2s, 6s, 10s] -> median 4.00s, skew 6.00s.
+        let four_active = vec![
+            active_worker("w3", 10_000.0),
+            active_worker("w0", 1_000.0),
+            active_worker("w2", 6_000.0),
+            active_worker("w1", 2_000.0),
+            idle_worker("w4", 25_000.0),
+        ];
+        let four = summarize_worker_balance(&four_active, 10_000);
+        assert_eq!(four.active_count, 4);
+        assert_eq!(four.median_ms, 4_000.0);
+        assert_eq!(four.max_ms, 10_000.0);
+        assert_eq!(four.straggler_id, "w3");
+        assert_eq!(four.tail_skew_ms, 6_000.0);
+
+        // Verify rendered output for both [2s, 8s] and [2s, 8s] + idle worker.
+        let rec = vec![sample_record("test_a.py::test_one", 100.0, 200.0, 50.0)];
+        for workers in [two_active, with_idle_zero, with_idle_noisy] {
+            let rendered = render_diagnostics_report(rec.clone(), workers, 8_000, 120);
+            assert!(
+                rendered.contains(
+                    "active=2 · median 5.00s · max 8.00s (w1) · tail_skew 3.00s · efficiency 62.5%"
+                ),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn odd_and_empty_worker_counts_report_exact_median_and_skew() {
+        // Single active worker: median == max, skew == 0.
+        let one_worker = [active_worker("w0", 3_500.0)];
+        let single = summarize_worker_balance(&one_worker, 3_500);
+        assert_eq!(single.active_count, 1);
+        assert_eq!(single.median_ms, 3_500.0);
+        assert_eq!(single.max_ms, 3_500.0);
+        assert_eq!(single.straggler_id, "w0");
+        assert_eq!(single.tail_skew_ms, 0.0);
+
+        // Three active workers (unsorted) + idle worker: [1s, 4s, 9s] -> median 4.00s, skew 5.00s.
+        let three_workers = [
+            active_worker("w2", 9_000.0),
+            idle_worker("w3", 0.0),
+            active_worker("w0", 1_000.0),
+            active_worker("w1", 4_000.0),
+        ];
+        let three = summarize_worker_balance(&three_workers, 9_000);
+        assert_eq!(three.active_count, 3);
+        assert_eq!(three.median_ms, 4_000.0);
+        assert_eq!(three.max_ms, 9_000.0);
+        assert_eq!(three.straggler_id, "w2");
+        assert_eq!(three.tail_skew_ms, 5_000.0);
+
+        // Empty or idle-only worker lists report zeroed balance with "-" straggler.
+        for workers in [
+            vec![],
+            vec![idle_worker("w0", 0.0), idle_worker("w1", 5_000.0)],
+        ] {
+            let empty = summarize_worker_balance(&workers, 2_000);
+            assert_eq!(empty.active_count, 0);
+            assert_eq!(empty.median_ms, 0.0);
+            assert_eq!(empty.max_ms, 0.0);
+            assert_eq!(empty.straggler_id, "-");
+            assert_eq!(empty.tail_skew_ms, 0.0);
+            assert_eq!(empty.efficiency_pct, 0.0);
+
+            let rendered = render_diagnostics_report(
+                vec![sample_record("test_a.py::test_one", 10.0, 20.0, 10.0)],
+                workers,
+                2_000,
+                120,
+            );
+            assert!(
+                rendered.contains(
+                    "active=0 · median 0.00s · max 0.00s (-) · tail_skew 0.00s · efficiency 0.0%"
+                ),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_panel_renders_summed_test_phase_time_with_exact_phase_totals() {
+        let records = vec![
+            sample_record("test_a.py::test_one", 400.0, 2_500.0, 600.0),
+            sample_record("test_b.py::test_two", 600.0, 4_500.0, 1_400.0),
+        ];
+        // Totals: setup = 1.00s (10.0%), call = 7.00s (70.0%), teardown = 2.00s (20.0%).
+        let workers = vec![active_worker("w0", 2_000.0), active_worker("w1", 8_000.0)];
+
+        let expected_phases = "setup 1.00s (10.0%) · call 7.00s (70.0%) · teardown 2.00s (20.0%)";
+        for width in [80, 96, 140] {
+            let rendered =
+                render_diagnostics_report(records.clone(), workers.clone(), 8_000, width);
+            assert!(
+                rendered.contains("Summed test phase time"),
+                "expected unwrapped heading at width {width}:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("CPU breakdown"),
+                "old heading must not appear:\n{rendered}"
+            );
+            if width >= 96 {
+                assert!(
+                    rendered.contains(expected_phases),
+                    "expected unwrapped phase totals at width {width}:\n{rendered}"
+                );
+            } else {
+                let collapsed = rendered
+                    .lines()
+                    .map(|line| line.trim_matches('|').trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    collapsed.contains(expected_phases),
+                    "expected phase totals at width {width}:\n{rendered}"
+                );
+            }
         }
     }
 }
