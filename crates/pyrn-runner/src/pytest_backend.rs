@@ -459,6 +459,7 @@ class _PyrnNativePlugin:
         self.cov = cov
         self.collect_start = time.perf_counter()
         self.collect_ms = 0.0
+        self.collection_finished = False
         self.collected_nodeids: list[str] = []
         self.deselected = 0
         self.collection_errors: list[str] = []
@@ -538,6 +539,7 @@ class _PyrnNativePlugin:
         self.collect_start = time.perf_counter()
 
     def pytest_collection_finish(self, session: Any) -> None:
+        self.collection_finished = True
         self.collect_ms = max(0.0, (time.perf_counter() - self.collect_start) * 1000.0)
         self.collected_nodeids = [
             self._norm_nodeid(item.nodeid) for item in getattr(session, "items", ()) or ()
@@ -651,6 +653,146 @@ class _PyrnNativePlugin:
             self.collection_errors.append(text)
 
 
+def _filter_ignored_collect_paths(
+    paths: list[str],
+    raw_init_paths: list[Any],
+    session: Any,
+    py_config: Any,
+    project_root: Path,
+    invocation_dir: Path,
+) -> list[str]:
+    root_abs = Path(os.path.abspath(str(project_root)))
+    inv_abs = Path(os.path.abspath(str(invocation_dir)))
+    root_norm = os.path.normcase(os.path.normpath(str(root_abs)))
+
+    init_exact: set[str] = set()
+    init_with_parents: set[str] = set()
+
+    def _record_init(p: Path) -> None:
+        norm = os.path.normcase(os.path.normpath(os.path.abspath(str(p))))
+        init_exact.add(norm)
+        cur = norm
+        while cur and cur not in init_with_parents:
+            init_with_parents.add(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+
+    if raw_init_paths:
+        for raw_entry in raw_init_paths:
+            entry = str(raw_entry).split("::", 1)[0]
+            if not entry:
+                continue
+            ep = Path(entry)
+            _record_init(ep if ep.is_absolute() else (root_abs / ep))
+    else:
+        testpaths = py_config.getini("testpaths") or ()
+        matched_any = False
+        for raw_pat in testpaths:
+            pat = str(raw_pat)
+            if not pat:
+                continue
+            pp = Path(pat)
+            if pp == Path("."):
+                _record_init(root_abs)
+                matched_any = True
+                continue
+            if pp.is_absolute():
+                if pp.exists():
+                    _record_init(pp)
+                    matched_any = True
+                continue
+            try:
+                for matched in root_abs.glob(pat):
+                    _record_init(matched)
+                    matched_any = True
+            except (OSError, ValueError, NotImplementedError):
+                cand_tp = root_abs / pp
+                if cand_tp.exists():
+                    _record_init(cand_tp)
+                    matched_any = True
+        if not matched_any:
+            _record_init(root_abs)
+
+    pm = py_config.pluginmanager
+    importmode = py_config.getoption("importmode")
+    consider_ns_pkgs = py_config.getini("consider_namespace_packages")
+
+    def _hookproxy_for_parent(parent_dir: Path) -> Any:
+        try:
+            pm._loadconftestmodules(
+                parent_dir,
+                importmode,
+                py_config.rootpath,
+                consider_namespace_packages=consider_ns_pkgs,
+            )
+        except TypeError:
+            pm._loadconftestmodules(parent_dir, importmode, py_config.rootpath)
+        return session.gethookproxy(parent_dir)
+
+    dir_ignored_cache: dict[str, bool] = {}
+    kept: list[str] = []
+
+    for raw_p in paths:
+        file_part = str(raw_p).split("::", 1)[0]
+        if not file_part:
+            kept.append(raw_p)
+            continue
+        p_obj = Path(file_part)
+        abs_p = Path(
+            os.path.abspath(str(p_obj if p_obj.is_absolute() else (inv_abs / p_obj)))
+        )
+        if not abs_p.exists():
+            kept.append(raw_p)
+            continue
+
+        chain: list[Path] = [abs_p]
+        if os.path.normcase(os.path.normpath(str(abs_p))) != root_norm:
+            for parent in abs_p.parents:
+                p_norm = os.path.normcase(os.path.normpath(str(parent)))
+                if p_norm == root_norm:
+                    chain.insert(0, parent)
+                    break
+                if hasattr(pm, "_is_in_confcutdir") and not pm._is_in_confcutdir(parent):
+                    break
+                chain.insert(0, parent)
+
+        ignored = False
+        last_is_file = abs_p.is_file()
+        try:
+            for idx in range(1, len(chain)):
+                cand = chain[idx]
+                cand_norm = os.path.normcase(os.path.normpath(str(cand)))
+                if idx == len(chain) - 1 and last_is_file:
+                    if cand_norm in init_exact:
+                        break
+                    ihook = _hookproxy_for_parent(cand.parent)
+                    if ihook.pytest_ignore_collect(collection_path=cand, config=py_config):
+                        ignored = True
+                        break
+                else:
+                    if cand_norm in init_with_parents:
+                        continue
+                    cached = dir_ignored_cache.get(cand_norm)
+                    if cached is None:
+                        ihook = _hookproxy_for_parent(cand.parent)
+                        cached = bool(
+                            ihook.pytest_ignore_collect(collection_path=cand, config=py_config)
+                        )
+                        dir_ignored_cache[cand_norm] = cached
+                    if cached:
+                        ignored = True
+                        break
+        except Exception:
+            # Preserve path so pytest's native collection reports any conftest import failure.
+            ignored = False
+        if not ignored:
+            kept.append(raw_p)
+
+    return kept
+
+
 def _main() -> int:
     report_path = os.environ.pop("_PYRN_NATIVE_PYTEST_REPORT_PATH", "")
     raw_cfg = os.environ.pop("_PYRN_NATIVE_PYTEST_CFG", "{}")
@@ -745,6 +887,27 @@ def _main() -> int:
                     items[:] = matched + others
 
         plugins.append(_LastFailedHook())
+    hybrid_init_paths = cfg.get("hybrid_explicit_init_paths")
+    if hybrid_init_paths is not None:
+
+        class _HybridIgnoreCollectHook:
+            @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+            def pytest_collection(self, session: Any) -> Any:
+                inv_dir = (
+                    getattr(getattr(session.config, "invocation_params", None), "dir", None)
+                    or os.getcwd()
+                )
+                session.config.args = _filter_ignored_collect_paths(
+                    list(session.config.args),
+                    hybrid_init_paths,
+                    session,
+                    session.config,
+                    Path(raw_root),
+                    Path(str(inv_dir)),
+                )
+                yield
+
+        plugins.append(_HybridIgnoreCollectHook())
     orig_locate_config = None
     fp_mod = None
     if cfg.get("isolate_missing_config"):
@@ -814,6 +977,7 @@ def _main() -> int:
 
     payload = {
         "exit_code": exit_code,
+        "collection_finished": plugin.collection_finished,
         "collect_ms": plugin.collect_ms,
         "collected_nodeids": plugin.collected_nodeids,
         "deselected": plugin.deselected,
@@ -2091,9 +2255,15 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
     Ok(status.code().unwrap_or(2))
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct NativePytestPayload {
     exit_code: i32,
+    #[serde(default = "default_true")]
+    collection_finished: bool,
     #[serde(default)]
     collect_ms: f64,
     #[serde(default)]
@@ -2854,6 +3024,13 @@ async fn execute_native_pytest_run_inner(
         } else {
             preloaded_lf.as_ref().map(|lf| &lf.failed_by_file)
         },
+        "hybrid_explicit_init_paths": if matches!(reason, NativePytestReason::HybridLane { .. }) {
+            cfg.explicit_init_paths
+                .as_ref()
+                .map(|set| set.iter().cloned().collect::<Vec<_>>())
+        } else {
+            None
+        },
     });
 
     let argv = build_native_pytest_args(
@@ -3317,10 +3494,16 @@ async fn execute_native_pytest_run_inner(
     report.full_pytest_tests = report.results.len();
 
     let raw_exit = payload.exit_code;
-    if matches!(raw_exit, 2..=4) && report.collection_errors.is_empty() {
+    if (matches!(raw_exit, 2..=4) || (raw_exit == 5 && !payload.collection_finished))
+        && report.collection_errors.is_empty()
+    {
         let extracted = extract_cli_error_lines(&captured_stdout, &captured_stderr);
         if !extracted.is_empty() {
             report.collection_errors = extracted;
+        } else if !payload.collection_finished && raw_exit != 0 {
+            report.collection_errors.push(format!(
+                "pytest exited before collection completed (exit code {raw_exit})"
+            ));
         }
     }
 
@@ -3343,11 +3526,12 @@ async fn execute_native_pytest_run_inner(
     } else if matches!(raw_exit, 2 | 3) || !report.collection_errors.is_empty() {
         report.verdict = ExecVerdict::ConfigError;
         report.exit_code = 2;
-    } else if raw_exit == 5 {
-        if cfg.last_failed
-            && cfg.last_failed_no_failures == LastFailedNoFailures::None
-            && report.collection_errors.is_empty()
-        {
+    } else if raw_exit == 5
+        && payload.collection_finished
+        && report.total_collected == 0
+        && report.results.is_empty()
+    {
+        if cfg.last_failed && cfg.last_failed_no_failures == LastFailedNoFailures::None {
             report.verdict = ExecVerdict::Pass;
             report.exit_code = 0;
             report.worker_limit_reason = "last_failed_none".to_owned();
@@ -3367,11 +3551,14 @@ async fn execute_native_pytest_run_inner(
             report.flaky,
             !report.collection_errors.is_empty(),
         );
-        report.exit_code = if raw_exit != 0 {
-            raw_exit
+        if raw_exit != 0 {
+            report.exit_code = raw_exit;
+            if matches!(report.verdict, ExecVerdict::Pass | ExecVerdict::Flaky) {
+                report.verdict = ExecVerdict::Failed;
+            }
         } else {
-            report.verdict.exit_code()
-        };
+            report.exit_code = report.verdict.exit_code();
+        }
     }
 
     let files_scheduled = match reason {

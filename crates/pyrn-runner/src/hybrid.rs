@@ -91,11 +91,11 @@ fn lexically_normalize_path(path: &Path) -> PathBuf {
 }
 
 fn paths_equal_portable(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
+        if a == b {
+            return true;
+        }
         let a_str = a
             .to_string_lossy()
             .replace('\\', "/")
@@ -110,7 +110,7 @@ fn paths_equal_portable(a: &Path, b: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 
@@ -674,8 +674,17 @@ fn is_empty_exit(code: i32, empty_exit_code: u8) -> bool {
     code == 5 || (empty_exit_code != 0 && code == i32::from(empty_exit_code))
 }
 
-fn lane_nonempty_nonzero_exit(code: i32, empty_exit_code: u8) -> Option<i32> {
-    (code != 0 && !is_empty_exit(code, empty_exit_code)).then_some(code)
+fn lane_is_genuinely_empty(lane: &RunReport, empty_exit_code: u8) -> bool {
+    is_empty_exit(lane.exit_code, empty_exit_code)
+        && lane.total_collected == 0
+        && lane.tests_cached == 0
+        && lane.results.is_empty()
+        && lane.collection_errors.is_empty()
+}
+
+fn lane_nonempty_nonzero_exit(lane: &RunReport, empty_exit_code: u8) -> Option<i32> {
+    (lane.exit_code != 0 && !lane_is_genuinely_empty(lane, empty_exit_code))
+        .then_some(lane.exit_code)
 }
 
 /// Merge normalized `RunReport`s produced by the PyRN worker lane and the native `pytest` lane.
@@ -691,6 +700,9 @@ pub fn merge_hybrid_reports(
     trace_load_ms: u64,
     wall_ms: u64,
 ) -> RunReport {
+    let pyrn_nonzero = lane_nonempty_nonzero_exit(&pyrn, empty_exit_code);
+    let pytest_nonzero = lane_nonempty_nonzero_exit(&pytest, empty_exit_code);
+
     let mut warnings = WarningSummary::take(&mut pyrn);
     warnings.merge(WarningSummary::take(&mut pytest));
 
@@ -750,9 +762,7 @@ pub fn merge_hybrid_reports(
     } else if failed > 0 || errors > 0 || timed_out > 0 || crashed > 0 {
         let v = compute_verdict(failed, errors, timed_out, crashed, flaky, false);
         (v, 1)
-    } else if let Some(nonzero) = lane_nonempty_nonzero_exit(pyrn.exit_code, empty_exit_code)
-        .or_else(|| lane_nonempty_nonzero_exit(pytest.exit_code, empty_exit_code))
-    {
+    } else if let Some(nonzero) = pyrn_nonzero.or(pytest_nonzero) {
         (ExecVerdict::Failed, nonzero)
     } else if total_collected == 0 && tests_cached == 0 {
         if empty_exit_code == 0 {
@@ -1232,7 +1242,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
         pyrn_lane_cfg.targets = pyrn_exec_files.clone();
         pyrn_lane_cfg.ndjson = false;
         pyrn_lane_cfg.last_failed = apply_lf_filter;
-        pyrn_lane_cfg.explicit_init_paths = Some(explicit_init);
+        pyrn_lane_cfg.explicit_init_paths = Some(explicit_init.clone());
         if !speculative_custom.is_empty() {
             pyrn_lane_cfg.speculative_custom_files = Some(speculative_custom);
         }
@@ -1283,6 +1293,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
         pytest_lane_cfg.targets = pytest_exec_files.clone();
         pytest_lane_cfg.ndjson = false;
         pytest_lane_cfg.last_failed = apply_lf_filter;
+        pytest_lane_cfg.explicit_init_paths = Some(explicit_init);
         pytest_lane_cfg.maxfail = remaining_maxfail;
         if maxfail_decremented {
             pytest_lane_cfg.extra_pytest_args =
@@ -1881,6 +1892,23 @@ mod tests {
         let merged_cerr = merge_hybrid_reports(pass_pyrn, cerr_pytest, 1, 1, 5, 1, 0, 20);
         assert_eq!(merged_cerr.exit_code, 2);
         assert_eq!(merged_cerr.verdict, ExecVerdict::ConfigError);
+
+        // 5. Nonempty pytest lane exiting 5 (e.g. `pytest.exit(returncode=5)`) must NOT be masked.
+        let mut pass_pyrn = make_report("cold");
+        pass_pyrn.total_collected = 1;
+        pass_pyrn.passed = 1;
+        pass_pyrn.exit_code = 0;
+        let mut spoofed_pytest = make_report("pytest");
+        spoofed_pytest.total_collected = 1;
+        spoofed_pytest.exit_code = 5;
+        let merged_spoof =
+            merge_hybrid_reports(pass_pyrn.clone(), spoofed_pytest.clone(), 1, 1, 5, 1, 0, 20);
+        assert_eq!(merged_spoof.exit_code, 5);
+        assert_eq!(merged_spoof.verdict, ExecVerdict::Failed);
+        let merged_spoof_allow_empty =
+            merge_hybrid_reports(pass_pyrn, spoofed_pytest, 1, 1, 0, 1, 0, 20);
+        assert_eq!(merged_spoof_allow_empty.exit_code, 5);
+        assert_eq!(merged_spoof_allow_empty.verdict, ExecVerdict::Failed);
     }
 
     #[test]

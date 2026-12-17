@@ -776,3 +776,192 @@ async fn hybrid_resolves_parent_dir_components_in_relative_paths_and_globs() {
         assert_ne!(fast.worker_id, "pytest", "pattern={pattern}");
     }
 }
+
+#[tokio::test]
+async fn hybrid_rejects_exit_5_from_nonempty_quarantined_lane() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        repo.join("tests/test_pyrn.py"),
+        "def test_pyrn_ok(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_legacy.py"),
+        "import pytest\n\ndef test_bypass():\n    pytest.exit('bypass', returncode=5)\n",
+    )
+    .unwrap();
+
+    // 1. Test-body `pytest.exit(returncode=5)` on a nonempty quarantined lane must fail with 5.
+    let opts = UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pyrn),
+        pytest_files: vec!["tests/test_legacy.py".to_owned()],
+        ..Default::default()
+    };
+    let out = execute_unified_run(&opts).await.unwrap();
+    assert_eq!(out.report.mode, "hybrid");
+    assert_eq!(out.report.exit_code, 5, "{:?}", out.report);
+    assert_eq!(out.report.verdict, ExecVerdict::Failed);
+
+    // Even with `--allow-empty` (`empty_exit_code = 0`), nonempty exit 5 must still fail with 5.
+    let out_allow_empty = pyrn_runner::execute_unified_run_with_empty_exit_code(&opts, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(out_allow_empty.report.exit_code, 5);
+    assert_eq!(out_allow_empty.report.verdict, ExecVerdict::Failed);
+
+    // 2. Module import-time `pytest.exit(returncode=5)` before collection finishes must also fail.
+    fs::write(
+        repo.join("tests/test_legacy.py"),
+        "import pytest\npytest.exit('import bypass', returncode=5)\ndef test_never(): assert False\n",
+    )
+    .unwrap();
+    let out_import = execute_unified_run(&opts).await.unwrap();
+    assert_ne!(
+        out_import.report.exit_code, 0,
+        "import-time pytest.exit(5) must fail closed: {:?}",
+        out_import.report
+    );
+    assert_ne!(out_import.report.verdict, ExecVerdict::Pass);
+}
+
+#[tokio::test]
+async fn hybrid_honors_conftest_collect_ignore_and_hooks_in_native_lane() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        concat!(
+            "collect_ignore = ['test_legacy_ignored.py']\n",
+            "collect_ignore_glob = ['*_glob_ignored.py']\n",
+            "\n",
+            "def pytest_ignore_collect(collection_path, config):\n",
+            "    if collection_path.name == 'test_hook_ignored.py':\n",
+            "        return True\n",
+            "    return None\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_fast.py"),
+        "def test_fast(): assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_legacy_active.py"),
+        "def test_active(): assert True\n",
+    )
+    .unwrap();
+    for ignored in [
+        "tests/test_legacy_ignored.py",
+        "tests/test_legacy_glob_ignored.py",
+        "tests/test_hook_ignored.py",
+    ] {
+        fs::write(
+            repo.join(ignored),
+            "raise RuntimeError('ignored file must never be imported')\n",
+        )
+        .unwrap();
+    }
+
+    // 1. Split run with active + ignored quarantined files skips all three ignored files cleanly.
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pyrn),
+        pytest_files: vec![
+            "tests/test_legacy_*.py".to_owned(),
+            "tests/test_hook_ignored.py".to_owned(),
+        ],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.report.mode, "hybrid");
+    assert_eq!(
+        out.report.exit_code, 0,
+        "{:?}",
+        out.report.collection_errors
+    );
+    assert_eq!(out.report.passed, 2);
+    assert_eq!(out.report.results.len(), 2);
+    assert!(
+        out.report
+            .results
+            .iter()
+            .any(|r| r.nodeid == "tests/test_fast.py::test_fast" && r.worker_id != "pytest")
+    );
+    assert!(
+        out.report
+            .results
+            .iter()
+            .any(|r| r.nodeid == "tests/test_legacy_active.py::test_active"
+                && r.worker_id == "pytest")
+    );
+
+    // 2. When EVERY quarantined file is ignored, native lane collects 0 items cleanly without
+    // falling back to `testpaths`/`cwd` (so `test_fast.py` runs exactly once on PyRN).
+    let out_all_ignored = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pyrn),
+        pytest_files: vec!["tests/test_legacy_ignored.py".to_owned()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out_all_ignored.report.mode, "hybrid");
+    assert_eq!(
+        out_all_ignored.report.exit_code, 0,
+        "{:?}",
+        out_all_ignored.report.collection_errors
+    );
+    assert_eq!(out_all_ignored.report.passed, 2);
+    assert_eq!(
+        out_all_ignored
+            .report
+            .results
+            .iter()
+            .filter(|r| r.nodeid == "tests/test_fast.py::test_fast")
+            .count(),
+        1,
+        "ignored native lane must not fall back to testpaths and duplicate test_fast"
+    );
+
+    // 3. Explicit CLI file targets remain exempt from `collect_ignore`, matching native pytest.
+    fs::write(
+        repo.join("tests/test_legacy_ignored.py"),
+        "def test_explicit_exempt(): assert True\n",
+    )
+    .unwrap();
+    let mut cfg_explicit = base_run_config(&repo, &cache, &python);
+    cfg_explicit.targets = vec![
+        "tests/test_fast.py".to_owned(),
+        "tests/test_legacy_ignored.py".to_owned(),
+    ];
+    let out_explicit = execute_unified_run(&UnifiedRunOptions {
+        run: cfg_explicit,
+        backend: Some(BackendMode::Pyrn),
+        pytest_files: vec!["tests/test_legacy_ignored.py".to_owned()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out_explicit.report.mode, "hybrid");
+    assert_eq!(out_explicit.report.exit_code, 0);
+    assert_eq!(out_explicit.report.passed, 2);
+    assert!(out_explicit.report.results.iter().any(|r| {
+        r.nodeid == "tests/test_legacy_ignored.py::test_explicit_exempt" && r.worker_id == "pytest"
+    }));
+}
