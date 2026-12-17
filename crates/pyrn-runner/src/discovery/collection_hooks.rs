@@ -582,6 +582,22 @@ pytest_collection_modifyitems.tryfirst = False
 def pytest_collection_modifyitems(config, items):
     config.option.markexpr = ""
 "#,
+            r#"import pytest
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    config.option.__dict__.update({"markexpr": ""})
+"#,
+            r#"import pytest
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    config.option.__dict__.update(markexpr="")
+"#,
+            r#"import pytest
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    key = "markexpr"
+    setattr(config.option, key, "")
+"#,
         ] {
             let source = format!("{hook}\n{GUARDED_FINISH}");
             assert_eq!(

@@ -842,3 +842,83 @@ def pytest_collection_modifyitems(items):
         );
     }
 }
+
+#[tokio::test]
+async fn tryfirst_modifyitems_updating_markexpr_dict_escalates_to_per_worker() {
+    let Some((_tmp, mut run)) = project() else {
+        return;
+    };
+    let root = &run.project_root;
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\nmarkers =\n    real_ray\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_0.py"),
+        "import pytest\n@pytest.mark.real_ray\ndef test_ok(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_1.py"),
+        "def test_inventory(request): assert request.session.total == 4\n",
+    )
+    .unwrap();
+    run.markers = Some("not real_ray".into());
+    for (idx, update_stmt) in [
+        r#"config.option.__dict__.update({"markexpr": ""})"#,
+        r#"config.option.__dict__.update(markexpr="")"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(
+            root.join("conftest.py"),
+            format!(
+                r#"import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    {update_stmt}
+
+def pytest_collection_finish(session):
+    count = sum(case.get_closest_marker("real_ray") is not None for case in session.items)
+    if count == 0:
+        return
+    session.total = len(session.items)
+"#
+            ),
+        )
+        .unwrap();
+        let mut case_run = run.clone();
+        case_run.cache_dir = Some(root.parent().unwrap().join(format!("cache-markexpr-{idx}")));
+        let outcome = execute_unified_run(&UnifiedRunOptions {
+            run: case_run,
+            cache: true,
+            tia: true,
+            changed_files: vec!["tests/test_1.py".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome
+                .report
+                .schedule_diagnostics
+                .as_ref()
+                .unwrap()
+                .collection_hook_scope,
+            pyrn_runner::protocol::CollectionScope::PerWorker,
+            "{update_stmt}: {outcome:?}"
+        );
+        assert_eq!(
+            (
+                outcome.report.exit_code,
+                outcome.report.passed,
+                outcome.report.tests_cached
+            ),
+            (0, 4, 0),
+            "{update_stmt}: {outcome:?}"
+        );
+    }
+}

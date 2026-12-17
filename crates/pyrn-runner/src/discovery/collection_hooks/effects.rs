@@ -410,40 +410,34 @@ fn has_specname_decorator(f: &StmtFunctionDef) -> bool {
     })
 }
 
-fn mutates_markexpr(body: &[Stmt]) -> bool {
+fn has_markexpr_keyword(call: &ruff_python_ast::ExprCall) -> bool {
+    call.arguments
+        .keywords
+        .iter()
+        .any(|kw| kw.arg.as_deref() == Some("markexpr"))
+}
+
+fn may_mutate_markexpr(body: &[Stmt]) -> bool {
     #[derive(Default)]
-    struct Mutates(bool);
-    impl<'a> Visitor<'a> for Mutates {
+    struct Check(bool);
+    impl<'a> Visitor<'a> for Check {
         fn visit_expr(&mut self, expr: &'a Expr) {
             if self.0 {
                 return;
             }
-            match expr {
-                Expr::Attribute(a)
-                    if a.attr.as_str() == "markexpr" && a.ctx != ExprContext::Load =>
-                {
-                    self.0 = true;
-                    return;
-                }
-                Expr::Subscript(s)
-                    if s.ctx != ExprContext::Load && str_is(&s.slice, "markexpr") =>
-                {
-                    self.0 = true;
-                    return;
-                }
-                Expr::Call(c)
-                    if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "setattr" | "delattr"))
-                        && c.arguments.args.iter().any(|arg| str_is(arg, "markexpr")) =>
-                {
-                    self.0 = true;
-                    return;
-                }
-                _ => {}
+            if matches!(
+                expr,
+                Expr::Attribute(a) if a.attr.as_str() == "markexpr" && a.ctx != ExprContext::Load
+            ) || str_is(expr, "markexpr")
+                || matches!(expr, Expr::Call(c) if has_markexpr_keyword(c))
+            {
+                self.0 = true;
+                return;
             }
             visitor::walk_expr(self, expr);
         }
     }
-    let mut check = Mutates::default();
+    let mut check = Check::default();
     for stmt in body {
         check.visit_stmt(stmt);
     }
@@ -530,7 +524,7 @@ impl<'a> Visitor<'a> for Writes<'_> {
                             self.modifyitems_rebound,
                         ))
                 {
-                    if mutates_markexpr(&f.body) {
+                    if may_mutate_markexpr(&f.body) {
                         self.writes.restores_any = true;
                     }
                     return;
@@ -576,6 +570,7 @@ impl<'a> Visitor<'a> for Writes<'_> {
             Expr::Attribute(a)
                 if matches!(a.attr.as_str(), "add_marker" | "own_markers" | "markexpr")
         ) || str_is(expr, "markexpr")
+            || matches!(expr, Expr::Call(c) if has_markexpr_keyword(c))
         {
             self.writes.restores_any = true;
             return;
