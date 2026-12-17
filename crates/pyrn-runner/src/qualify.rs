@@ -734,10 +734,14 @@ fn flag_takes_separate_value(tok: &str) -> bool {
     )
 }
 
+fn is_collect_only_token(tok: &str) -> bool {
+    matches!(tok, "--collect-only" | "--collectonly" | "--co")
+}
+
 fn is_interactive_or_inspection_token(tok: &str) -> bool {
     matches!(
         tok,
-        "--pdb" | "--trace" | "--markers" | "--fixtures" | "--fixtures-per-test"
+        "--pdb" | "--trace" | "--markers" | "--fixtures" | "--funcargs" | "--fixtures-per-test"
     )
 }
 
@@ -752,7 +756,10 @@ fn is_stateful_selection_token(tok: &str) -> bool {
             | "--new-first"
             | "--sw"
             | "--stepwise"
+            | "--sw-skip"
             | "--stepwise-skip"
+            | "--sw-reset"
+            | "--stepwise-reset"
             | "--lfnf"
             | "--last-failed-no-failures"
             | "--cache-clear"
@@ -818,7 +825,7 @@ fn validate_qualify_token_stream(
                 "pyrn qualify does not accept pytest-xdist flag '{tok}' from {source}; pass `-w/--workers` directly to `pyrn qualify`"
             );
         }
-        if matches!(tok, "--collect-only" | "--co") {
+        if is_collect_only_token(tok) {
             *collect_only = true;
             i += 1;
             continue;
@@ -851,7 +858,7 @@ fn validate_and_normalize_qualify_extra_args(
             normalized.extend(args[i..].iter().cloned());
             break;
         }
-        if matches!(tok, "--collect-only" | "--co") {
+        if is_collect_only_token(tok) {
             *collect_only = true;
             i += 1;
             continue;
@@ -1553,6 +1560,12 @@ mod tests {
         assert!(collect_only);
         assert_eq!(co, vec!["-k", "smoke"]);
 
+        let mut legacy_co = vec!["--collectonly".to_owned(), "-q".to_owned()];
+        collect_only = false;
+        validate_and_normalize_qualify_extra_args(&mut legacy_co, &mut collect_only).unwrap();
+        assert!(collect_only);
+        assert_eq!(legacy_co, vec!["-q"]);
+
         // Value to `-k` matching `--lf` must not be mistaken for a top-level flag.
         let mut kw = vec!["-k".to_owned(), "--lf".to_owned()];
         collect_only = false;
@@ -1564,11 +1577,15 @@ mod tests {
             "--last-failed",
             "--ff",
             "--stepwise",
+            "--sw-skip",
+            "--stepwise-reset",
+            "--sw-reset",
             "--cache-clear",
             "--cache-show",
             "--cache-show=*",
             "--pdb",
             "--markers",
+            "--funcargs",
             "--cov=pkg",
             "--junitxml=out.xml",
             "-n",

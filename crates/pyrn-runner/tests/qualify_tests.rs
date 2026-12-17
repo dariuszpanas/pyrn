@@ -574,12 +574,15 @@ async fn qualify_validates_stateful_flags_in_config_addopts_env_and_ini_override
         .expect_err("PYTEST_ADDOPTS=--lf must be rejected");
     assert!(err.to_string().contains("PYTEST_ADDOPTS"), "{err:#}");
 
-    // 4. `-o addopts=--lf`, `--override-ini=addopts=--lf`, `--cache-clear`, and `--cache-show` are rejected.
+    // 4. `-o addopts=--lf`, `--override-ini=addopts=--lf`, `--cache-clear`, `--cache-show`, and stepwise reset/skip aliases are rejected.
     for extra in [
         vec!["-o".to_owned(), "addopts=--lf".to_owned()],
         vec!["--override-ini=addopts=--lf".to_owned()],
         vec!["--cache-clear".to_owned()],
         vec!["--cache-show".to_owned()],
+        vec!["--sw-skip".to_owned()],
+        vec!["--stepwise-reset".to_owned()],
+        vec!["--sw-reset".to_owned()],
     ] {
         let mut cfg = base_qualify_config(&repo, &python);
         cfg.extra_pytest_args = extra.clone();
@@ -588,4 +591,29 @@ async fn qualify_validates_stateful_flags_in_config_addopts_env_and_ini_override
             .expect_err(&format!("expected error for {extra:?}"));
         assert!(!err.to_string().is_empty(), "{extra:?}");
     }
+
+    // 5. Legacy `--collectonly` alias (via passthrough or `PYTEST_ADDOPTS`) runs collect-only in
+    // both backends without executing test bodies.
+    fs::write(
+        repo.join("tests/test_ok.py"),
+        "def test_never_executed():\n    raise AssertionError('test body must not execute in collectonly')\n",
+    )
+    .unwrap();
+    let mut collectonly_arg = base_qualify_config(&repo, &python);
+    collectonly_arg.extra_pytest_args = vec!["--collectonly".to_owned()];
+    let co_rep = run_qualify(&collectonly_arg).await.unwrap();
+    assert!(co_rep.ok, "{co_rep:?}");
+    assert_eq!(co_rep.matched_nodes, 1);
+    assert_eq!(co_rep.pytest.total_executed, 0);
+    assert_eq!(co_rep.pyrn.total_executed, 0);
+
+    let mut collectonly_env = base_qualify_config(&repo, &python);
+    collectonly_env
+        .env_overrides
+        .insert("PYTEST_ADDOPTS".to_owned(), "--collectonly".to_owned());
+    let co_env_rep = run_qualify(&collectonly_env).await.unwrap();
+    assert!(co_env_rep.ok, "{co_env_rep:?}");
+    assert_eq!(co_env_rep.matched_nodes, 1);
+    assert_eq!(co_env_rep.pytest.total_executed, 0);
+    assert_eq!(co_env_rep.pyrn.total_executed, 0);
 }
