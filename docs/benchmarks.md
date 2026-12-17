@@ -118,7 +118,7 @@ backend (`mode=pytest`, `workers=1`), cutting startup overhead to **+19–20 ms*
 - **PyRN build:** Built from release candidate commit
   [`46ff73e`](https://github.com/dariuszpanas/pyrn/commit/46ff73eb2181ba2ad4393258eac7452233db1eaa)
   via `cargo build --release --locked -p pyrn-cli` (`rustc 1.100.1`, `cargo 1.100.1`, `uv 0.13.15`;
-  the subsequent release-prep commit changed only package version manifests and documentation).
+  no Rust or Python runtime code changed between `46ff73e` and the `v0.8.0` release).
   The [historical 0.7.0 run](#released-pyrn-070) below ran on a different VM instance—compare each
   release against its own same-host `pytest-xdist` controls.
 - **Host / OS (December 17, 2026 UTC):** Dedicated Google Colab TPU `v5e1` instance (host CPUs

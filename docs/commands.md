@@ -195,7 +195,9 @@ pyrn --fixtures-per-test tests/test_billing.py
 
 Interactive/inspection passthrough is rejected with exit code `2` when combined with
 `--backend=pyrn`, structured output flags (`--json`, `--ndjson`, `--receipt-out`, `--json-out`,
-`--metrics-kv`), or explicit CLI `--cov*` flags.
+`--metrics-kv`), explicit CLI `--cov*` flags, `--daemon`, `--cache`, `--tia`/`--base`/`--changed`,
+`--trace`/`--trace-out`, or `--reruns` (and explicit `--junitxml` for `--markers`, `--fixtures`,
+or `--fixtures-per-test`).
 
 If permissions prevent creating the cache directory, an ordinary run uses
 temporary storage and warns on stderr. The next run cannot reuse that
@@ -214,7 +216,7 @@ location. PyRN stops if the coverage database would disappear after the run.
 | `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Implies `--tia`, marks present paths `ChangedSymbols::All` and absent paths `ChangedSymbols::Deleted`, and still consults `--base` when supplied for base-tree policy/Django authority. |
 | `--cache` | — | — | `false` | Enable experimental, best-effort SQLite WAL content-addressed test result caching (`CasTestCache`); declines reuse when suites mutate plugins, read `os.getcwd()`/`os.environ` at startup, or require session finalization. Cache-only tracing can stop early if a session cannot save results; add `--trace` or `--trace-out` for a complete trace. Incompatible with `--backend=pytest`. |
 | `--daemon` | — | — | `false` | Route test execution through a running warm daemon for `(role, repo, python)`. Incompatible with `--backend=pytest`. |
-| `--backend <MODE>` | — | — | `[runner].backend` (`auto`) | Execution backend: `auto`, `pyrn`, or `pytest`. Under `auto`, interactive/inspection flags (`--pdb`, `--markers`, `--fixtures`, `--fixtures-per-test`, `-- --trace`) and `<= 2`-file cold runs without PyRN-only options delegate to native `pytest` (with deferred in-process runtime-floor validation on `auto` tiny cold runs), while multi-file, TIA, cached, or daemon runs use PyRN workers. Explicit `--backend=pytest` rejects `--daemon`, `--cache`, `--tia`, `--trace`, `--reruns`, and `-w > 1` with exit code `2`. |
+| `--backend <MODE>` | — | — | `[runner].backend` (`auto`) | Execution backend: `auto`, `pyrn`, or `pytest`. Under `auto`, interactive/inspection flags (`--pdb`, `--markers`, `--fixtures`, `--fixtures-per-test`, `-- --trace`) and `<= 2`-file cold runs without PyRN-only options (including `-w > 1`) delegate to native `pytest` (with deferred in-process runtime-floor validation on `auto` tiny cold runs), while multi-file, `-w > 1`, TIA, cached, or daemon runs use PyRN workers. Explicit `--backend=pytest` runs single-process native `pytest` and rejects `--daemon`, `--cache`, `--tia`/`--base`/`--changed`, `--trace`/`--trace-out`, and `--reruns` with exit code `2`. |
 | `--pytest-files <PATTERN>` | — | — | empty | Test file path, directory prefix, or segment-aware glob pattern quarantined to native `pytest` while remaining files execute on PyRN workers (repeatable; merged with `[runner].pytest_files` and rebased relative to `--repo` when invoked from a subdirectory). See [Hybrid `pytest` quarantine lane](execution-engine.md#hybrid-pytest-quarantine-lane). |
 | `--role <ROLE>` | — | — | `agent` | Cache and daemon isolation role: `agent` or `verify`. |
 | `--tier <TIER>` | — | — | `strict` | TIA/cache confidence tier: `strict` (`strict_impacted`), `transitive` (`transitive_impacted`), or `full` (`full_verified`). |

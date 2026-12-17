@@ -42,7 +42,7 @@ literals:
   `pyrn_discovery_overrides: PyrnDiscoveryOverrides`.
 - **`RunReport` (`pyrn-runner`):** adds `hybrid_lane: Option<HybridLaneSummary>`,
   `warnings: Vec<WarningRecord>`, `warnings_dropped: usize`, `warnings_suppressed: bool`,
-  `collection_skips: usize`, and `daemon_queue_ms: Option<u64>`.
+  `collection_skips: BTreeMap<String, String>`, and `daemon_queue_ms: Option<u64>`.
 - **`UnifiedRunOptions` & `UnifiedRunOutcome` (`pyrn-runner`):** `UnifiedRunOptions` adds
   `backend: Option<BackendMode>`, `pytest_files: Vec<String>`, and `disable_hybrid_lane: bool`;
   `UnifiedRunOutcome` adds `backend: BackendMode` reporting the concrete backend executed.
