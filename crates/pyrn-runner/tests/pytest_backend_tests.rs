@@ -1275,6 +1275,38 @@ async fn native_pytest_collection_errors_and_nested_config_nodeids_work_with_lf(
         lf_b.report.collected_nodeids,
         vec!["tests/test_bad.py::test_bad"]
     );
+
+    #[cfg(unix)]
+    {
+        // Reproduces macOS `/var` -> `/private/var` symlink mismatch when `-c` is passed via a
+        // symlink alias in `extra_pytest_args` while `project_root` is canonicalized.
+        let alias = tmp.path().join("repo_nested_alias");
+        std::os::unix::fs::symlink(&repo_b, &alias).unwrap();
+        let mut sym_cfg = base_run_config(&repo_b, &cache_b, &python);
+        sym_cfg.extra_pytest_args = vec![
+            "-c".to_owned(),
+            alias
+                .join("tests/pytest.ini")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let sym_out = execute_unified_run(&UnifiedRunOptions {
+            run: sym_cfg,
+            backend: Some(BackendMode::Pytest),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(sym_out.report.exit_code, 1, "{:?}", sym_out.report);
+        assert!(
+            sym_out
+                .report
+                .collected_nodeids
+                .contains(&"tests/test_bad.py::test_bad".to_owned()),
+            "expected project_root-relative nodeid across symlinked -c, got {:?}",
+            sym_out.report.collected_nodeids
+        );
+    }
 }
 
 #[tokio::test]

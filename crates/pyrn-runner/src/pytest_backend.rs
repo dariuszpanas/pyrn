@@ -151,15 +151,18 @@ def _norm_repo_rel(path_str: str, root_str: str, root_lower: str) -> str:
         return ""
     try:
         abs_p = os.path.abspath(path_str)
+        candidates = [abs_p]
+        real_p = os.path.realpath(path_str)
+        if real_p != abs_p:
+            candidates.append(real_p)
     except OSError:
         return path_str.replace("\\", "/")
-    if sys.platform == "win32":
-        low = abs_p.lower()
-        if low.startswith(root_lower):
-            return abs_p[len(root_str) :].replace("\\", "/")
-    else:
-        if abs_p.startswith(root_str):
-            return abs_p[len(root_str) :].replace("\\", "/")
+    for cand in candidates:
+        if sys.platform == "win32":
+            if cand.lower().startswith(root_lower):
+                return cand[len(root_str) :].replace("\\", "/")
+        elif cand.startswith(root_str):
+            return cand[len(root_str) :].replace("\\", "/")
     return path_str.replace("\\", "/")
 
 
@@ -318,10 +321,23 @@ class _PyrnNativePlugin:
         path_part, sep, suffix = nodeid.partition("::")
         if not path_part or path_part == ".":
             return nodeid.replace("\\", "/")
+        root_trimmed = self.root_str.rstrip("\\/")
         if self.pytest_rootpath is not None and not os.path.isabs(path_part):
-            full_path = os.path.abspath(os.path.join(self.pytest_rootpath, path_part))
-            root_trimmed = self.root_str.rstrip("\\/")
-            if os.path.normcase(full_path) == os.path.normcase(root_trimmed):
+            cand_pytest = os.path.abspath(os.path.join(self.pytest_rootpath, path_part))
+            cand_root = os.path.abspath(os.path.join(root_trimmed, path_part))
+            if (
+                cand_pytest != cand_root
+                and not os.path.exists(cand_pytest)
+                and os.path.exists(cand_root)
+            ):
+                full_path = cand_root
+            else:
+                full_path = cand_pytest
+            try:
+                real_full = os.path.realpath(full_path)
+            except OSError:
+                real_full = full_path
+            if os.path.normcase(real_full) == os.path.normcase(root_trimmed):
                 rel = "."
             else:
                 rel = _norm_repo_rel(full_path, self.root_str, self.root_lower)
@@ -334,8 +350,11 @@ class _PyrnNativePlugin:
     def pytest_configure(self, config: Any) -> None:
         rp = getattr(config, "rootpath", None)
         if rp is not None:
-            with contextlib.suppress(OSError):
-                self.pytest_rootpath = os.path.abspath(str(rp))
+            try:
+                self.pytest_rootpath = os.path.realpath(str(rp))
+            except OSError:
+                with contextlib.suppress(OSError):
+                    self.pytest_rootpath = os.path.abspath(str(rp))
         config.addinivalue_line(
             "markers", "no_cache: always execute this test without result reuse"
         )
@@ -529,7 +548,11 @@ def _main() -> int:
     argv = sys.argv[1:]
     sys.argv = ["pytest", *argv]
 
-    root_s = os.path.abspath(cfg.get("project_root") or os.getcwd())
+    raw_root = cfg.get("project_root") or os.getcwd()
+    try:
+        root_s = os.path.realpath(raw_root)
+    except OSError:
+        root_s = os.path.abspath(raw_root)
     if not root_s.endswith(os.sep):
         root_s = root_s + os.sep
     root_lower = root_s.lower()
@@ -1699,6 +1722,25 @@ fn append_pyrn_discovery_overrides(
     }
 }
 
+/// Resolve `-c` / `--config-file` against `exec_cwd` (falling back to `project_root`) and
+/// canonicalize it so pytest's `config.rootpath` shares the same real-path prefix as
+/// `project_root` / `exec_cwd` across symlinks (for example `/var` -> `/private/var` on macOS).
+fn canonicalize_config_file_for_cwd(file: &Path, project_root: &Path, exec_cwd: &Path) -> PathBuf {
+    let candidate = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        let from_cwd = exec_cwd.join(file);
+        if from_cwd.exists() {
+            from_cwd
+        } else {
+            project_root.join(file)
+        }
+    };
+    fs::canonicalize(&candidate)
+        .map(clean_canonical_path)
+        .unwrap_or_else(|_| file.to_path_buf())
+}
+
 /// Resolve the authoritative pytest config file strictly within `project_root` (never walking
 /// above `project_root`). Returns `None` when the project has no pytest config file.
 fn project_pytest_config_file(project_root: &Path, pyrn_cfg: &PyrnConfig) -> Option<PathBuf> {
@@ -1761,7 +1803,7 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
     };
 
     let mut cmd = Command::new(&python_exe);
-    cmd.current_dir(&cfg.cwd)
+    cmd.current_dir(&exec_cwd)
         .args(["-m", "pytest"])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -1769,7 +1811,11 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
         .kill_on_drop(true);
 
     if let Some(ref file) = cfg.config_file {
-        cmd.arg("-c").arg(file);
+        cmd.arg("-c").arg(canonicalize_config_file_for_cwd(
+            file,
+            &project_root,
+            &exec_cwd,
+        ));
     } else if !extra_args_set_rootdir_or_config(&cfg.args) {
         let pinned_cfg = match project_cfg_file {
             Some(path) => path,
@@ -2044,9 +2090,17 @@ fn build_native_pytest_args(
     eff_doctest_globs: &[String],
 ) -> Vec<String> {
     let mut argv = Vec::new();
+    let exec_cwd = match invocation_dir {
+        Some(rel) if !rel.is_empty() => project_root.join(rel),
+        _ => project_root.to_path_buf(),
+    };
     if let Some(ref file) = cfg.config_file {
         argv.push("-c".to_owned());
-        argv.push(file.to_string_lossy().into_owned());
+        argv.push(
+            canonicalize_config_file_for_cwd(file, project_root, &exec_cwd)
+                .to_string_lossy()
+                .into_owned(),
+        );
     } else if !extra_args_set_rootdir_or_config(&cfg.extra_pytest_args) {
         // Pin `--rootdir` and `--confcutdir` to `project_root`, plus `-c` when a real project
         // pytest config exists. For config-less projects, `isolate_missing_config` in the
@@ -3508,6 +3562,12 @@ mod tests {
         assert_eq!(
             select_execution_backend(&rt, |_| 1).unwrap(),
             SelectedBackend::Pyrn
+        );
+
+        let missing = Path::new("does_not_exist_pytest.ini");
+        assert_eq!(
+            canonicalize_config_file_for_cwd(missing, Path::new("."), Path::new(".")),
+            missing
         );
     }
 }
