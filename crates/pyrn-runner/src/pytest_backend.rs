@@ -296,6 +296,7 @@ class _PyrnNativePlugin:
     ) -> None:
         self.root_str = root_str
         self.root_lower = root_lower
+        self.pytest_rootpath: str | None = None
         self.silence_terminal = silence_terminal
         self.live_stream = live_stream
         self.cov = cov
@@ -311,7 +312,30 @@ class _PyrnNativePlugin:
         self.warnings_dropped = 0
         self.warnings_suppressed = False
 
+    def _norm_nodeid(self, nodeid: str) -> str:
+        if not nodeid:
+            return ""
+        path_part, sep, suffix = nodeid.partition("::")
+        if not path_part or path_part == ".":
+            return nodeid.replace("\\", "/")
+        if self.pytest_rootpath is not None and not os.path.isabs(path_part):
+            full_path = os.path.abspath(os.path.join(self.pytest_rootpath, path_part))
+            root_trimmed = self.root_str.rstrip("\\/")
+            if os.path.normcase(full_path) == os.path.normcase(root_trimmed):
+                rel = "."
+            else:
+                rel = _norm_repo_rel(full_path, self.root_str, self.root_lower)
+        elif os.path.isabs(path_part):
+            rel = _norm_repo_rel(path_part, self.root_str, self.root_lower)
+        else:
+            rel = path_part.replace("\\", "/")
+        return f"{rel}{sep}{suffix}" if sep else rel
+
     def pytest_configure(self, config: Any) -> None:
+        rp = getattr(config, "rootpath", None)
+        if rp is not None:
+            with contextlib.suppress(OSError):
+                self.pytest_rootpath = os.path.abspath(str(rp))
         config.addinivalue_line(
             "markers", "no_cache: always execute this test without result reuse"
         )
@@ -342,7 +366,9 @@ class _PyrnNativePlugin:
 
     def pytest_collection_finish(self, session: Any) -> None:
         self.collect_ms = max(0.0, (time.perf_counter() - self.collect_start) * 1000.0)
-        self.collected_nodeids = [item.nodeid for item in getattr(session, "items", ()) or ()]
+        self.collected_nodeids = [
+            self._norm_nodeid(item.nodeid) for item in getattr(session, "items", ()) or ()
+        ]
         if self.live_stream is not None:
             files = {nid.split("::", 1)[0] for nid in self.collected_nodeids if nid}
             self.live_stream.send(
@@ -360,20 +386,25 @@ class _PyrnNativePlugin:
         if report.failed:
             text = _format_report_failure(report)
             if text:
-                self.collection_errors.append(text)
+                nid = self._norm_nodeid(str(getattr(report, "nodeid", "") or ""))
+                path = nid.partition("::")[0]
+                if path and path != ".":
+                    self.collection_errors.append(f"{path}: {text}")
+                else:
+                    self.collection_errors.append(text)
             if self.live_stream is not None:
                 self.live_stream.send({"type": "collect_error"})
         elif report.skipped:
-            nodeid = str(getattr(report, "nodeid", "") or "")
+            nodeid = self._norm_nodeid(str(getattr(report, "nodeid", "") or ""))
             if nodeid:
                 self.collection_skips[nodeid] = _extract_skip_reason(getattr(report, "longrepr", None))
 
     def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
         if self.live_stream is not None:
-            self.live_stream.send({"type": "test_started", "nodeid": nodeid})
+            self.live_stream.send({"type": "test_started", "nodeid": self._norm_nodeid(nodeid)})
 
     def pytest_runtest_logreport(self, report: Any) -> None:
-        nodeid = report.nodeid
+        nodeid = self._norm_nodeid(report.nodeid)
         rec = self.records.get(nodeid)
         if rec is None:
             rec = {
@@ -425,12 +456,13 @@ class _PyrnNativePlugin:
                     rec["longrepr"] = f"{prev}\n--- Teardown error ---\n{td_err}" if prev else td_err
 
     def pytest_runtest_logfinish(self, nodeid: str, location: Any) -> None:
-        if self.live_stream is None or nodeid in self.emitted_live:
+        norm_nid = self._norm_nodeid(nodeid)
+        if self.live_stream is None or norm_nid in self.emitted_live:
             return
-        rec = self.records.get(nodeid)
+        rec = self.records.get(norm_nid)
         if rec is None or rec["outcome"] is None:
             return
-        self.emitted_live.add(nodeid)
+        self.emitted_live.add(norm_nid)
         duration_ms = max(
             0.0,
             float(rec["setup_ms"]) + float(rec["call_ms"]) + float(rec["teardown_ms"]),
@@ -438,7 +470,7 @@ class _PyrnNativePlugin:
         self.live_stream.send(
             {
                 "type": "test_finished",
-                "nodeid": nodeid,
+                "nodeid": norm_nid,
                 "outcome": rec["outcome"],
                 "duration_ms": duration_ms,
             }
@@ -460,7 +492,8 @@ class _PyrnNativePlugin:
             self.root_lower,
         )
         lineno = int(getattr(warning_message, "lineno", 0) or 0)
-        key = (str(when or ""), str(nodeid or ""), category, message, filename, lineno)
+        norm_nid = self._norm_nodeid(str(nodeid or ""))
+        key = (str(when or ""), norm_nid, category, message, filename, lineno)
         if key in self.warning_groups:
             self.warning_groups[key] += 1
         elif len(self.warning_groups) < self.MAX_WARNING_GROUPS:
@@ -541,7 +574,7 @@ def _main() -> int:
     if lf_mode in ("filter", "first") and lf_by_file:
 
         def _matches_lf(nodeid: str) -> bool:
-            norm = nodeid.replace("\\", "/")
+            norm = plugin._norm_nodeid(nodeid).replace("\\", "/")
             rel_file = norm.split("::", 1)[0]
             entries = lf_by_file.get(rel_file)
             return bool(entries) and (norm in entries or rel_file in entries)
@@ -1652,9 +1685,29 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
             .join("pytest-cache");
         let lf_dir = cache_root.join("v").join("cache");
         fs::create_dir_all(&lf_dir).context("create seeded pytest lastfailed cache dir")?;
+        let cfg_rel_prefix = cfg.config_file.as_deref().and_then(|file| {
+            let abs = if file.is_absolute() {
+                file.to_path_buf()
+            } else {
+                exec_cwd.join(file)
+            };
+            let parent = clean_canonical_path(
+                fs::canonicalize(abs.parent()?)
+                    .unwrap_or_else(|_| abs.parent().unwrap().to_path_buf()),
+            );
+            let rel = parent.strip_prefix(&project_root).ok()?;
+            let s = rel.to_string_lossy().replace('\\', "/");
+            let trimmed = s.trim_matches('/').to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
         let mut map = serde_json::Map::with_capacity(nodeids.len());
         for nid in nodeids {
-            map.insert(nid.replace('\\', "/"), serde_json::Value::Bool(true));
+            let norm = nid.replace('\\', "/");
+            let rebased = match cfg_rel_prefix.as_deref() {
+                Some(prefix) => adjust_path_for_exec_cwd(&norm, &project_root, Some(prefix)),
+                None => norm,
+            };
+            map.insert(rebased, serde_json::Value::Bool(true));
         }
         fs::write(
             lf_dir.join("lastfailed"),

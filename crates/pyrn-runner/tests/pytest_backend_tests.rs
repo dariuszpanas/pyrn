@@ -1132,3 +1132,121 @@ async fn native_pytest_passthrough_applies_pyrn_toml_ignores() {
         assert_eq!(code, 0, "pin_rootdir={pin_rootdir}");
     }
 }
+
+#[tokio::test]
+async fn native_pytest_collection_errors_and_nested_config_nodeids_work_with_lf() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Part A: Native collection error (ImportError) is prefixed with repo-relative path so
+    // `LastFailedStore` retains it for subsequent `--lf --lfnf=none`.
+    let repo_a = tmp.path().join("repo_collect_err");
+    let cache_a = tmp.path().join("cache_a");
+    fs::create_dir_all(repo_a.join("tests")).unwrap();
+    fs::write(repo_a.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo_a.join("tests/test_ok.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_a.join("tests/test_broken_import.py"),
+        "import nonexistent_module_for_lf_test\ndef test_never():\n    assert True\n",
+    )
+    .unwrap();
+
+    let first_err = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo_a, &cache_a, &python),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(first_err.report.exit_code, 2, "{:?}", first_err.report);
+    assert!(
+        first_err
+            .report
+            .collection_errors
+            .iter()
+            .any(|e| e.starts_with("tests/test_broken_import.py:")),
+        "expected file-prefixed collection error, got {:?}",
+        first_err.report.collection_errors
+    );
+
+    // Fix the import error so the file now collects and runs; `--lf --lfnf=none` MUST select it
+    // (and NOT skip it as empty).
+    fs::write(
+        repo_a.join("tests/test_broken_import.py"),
+        "def test_recovered():\n    assert True\n",
+    )
+    .unwrap();
+    let mut lf_a = base_run_config(&repo_a, &cache_a, &python);
+    lf_a.last_failed = true;
+    lf_a.last_failed_no_failures = LastFailedNoFailures::None;
+    let recovered = execute_unified_run(&UnifiedRunOptions {
+        run: lf_a,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(recovered.report.exit_code, 0, "{:?}", recovered.report);
+    assert_eq!(
+        recovered.report.collected_nodeids,
+        vec!["tests/test_broken_import.py::test_recovered"]
+    );
+
+    // Part B: Nested `-c tests/pytest.ini` (where pytest `config.rootpath` is `repo_b/tests`
+    // rather than `project_root`) rebases nodeids to `project_root` so `LastFailedStore` retains
+    // the failure and subsequent `--lf --lfnf=none` reruns it.
+    let repo_b = tmp.path().join("repo_nested_cfg");
+    let cache_b = tmp.path().join("cache_b");
+    fs::create_dir_all(repo_b.join("tests")).unwrap();
+    fs::write(repo_b.join("tests/pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo_b.join("tests/test_good.py"),
+        "def test_good():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_b.join("tests/test_bad.py"),
+        "def test_bad():\n    assert False\n",
+    )
+    .unwrap();
+
+    let mut nested_cfg = base_run_config(&repo_b, &cache_b, &python);
+    nested_cfg.config_file = Some(repo_b.join("tests/pytest.ini"));
+    let fail_b = execute_unified_run(&UnifiedRunOptions {
+        run: nested_cfg.clone(),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(fail_b.report.exit_code, 1, "{:?}", fail_b.report);
+    assert!(
+        fail_b
+            .report
+            .collected_nodeids
+            .contains(&"tests/test_bad.py::test_bad".to_owned()),
+        "expected project_root-relative nodeid, got {:?}",
+        fail_b.report.collected_nodeids
+    );
+
+    nested_cfg.last_failed = true;
+    nested_cfg.last_failed_no_failures = LastFailedNoFailures::None;
+    let lf_b = execute_unified_run(&UnifiedRunOptions {
+        run: nested_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(lf_b.report.exit_code, 1, "{:?}", lf_b.report);
+    assert_eq!(
+        lf_b.report.collected_nodeids,
+        vec!["tests/test_bad.py::test_bad"]
+    );
+}
