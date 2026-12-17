@@ -17,8 +17,9 @@ use fast_rich::{
 };
 use pyrn_core::{CacheStats, ExecVerdict, PyrnConfig, ReplaySummary, SlotRole, TestPlan};
 use pyrn_runner::{
-    BottleneckHint, BottleneckSeverity, DoctorReport, LogProgress, RunReport, TestOutcome,
-    TestRecord, WorkerStats, analyze_plan_bottlenecks,
+    BottleneckHint, BottleneckSeverity, DoctorReport, LogProgress, QualifyDivergenceKind,
+    QualifyLegSummary, QualifyReport, RunReport, TestOutcome, TestRecord, WorkerStats,
+    analyze_plan_bottlenecks,
     progress::{in_ci, safe_nodeid},
     terminal::{has_explicit_width, output_width, result_parts},
 };
@@ -1746,6 +1747,211 @@ impl RichOutput {
                 row.symbol_pruned_edges,
                 row.effective_tier.as_str(),
                 row.subject,
+            ));
+        }
+    }
+
+    /// Render `pyrn qualify` differential parity summary, divergences, and quarantine candidates.
+    pub fn render_qualify_report(&mut self, report: &QualifyReport) {
+        fn format_leg(leg: &QualifyLegSummary) -> String {
+            let mut parts: Vec<String> = Vec::new();
+            if leg.passed > 0 {
+                parts.push(format!("{} passed", leg.passed));
+            }
+            if leg.failed > 0 {
+                parts.push(format!("{} failed", leg.failed));
+            }
+            if leg.errors > 0 {
+                parts.push(format!("{} errors", leg.errors));
+            }
+            if leg.skipped > 0 {
+                parts.push(format!("{} skipped", leg.skipped));
+            }
+            if leg.xfailed > 0 {
+                parts.push(format!("{} xfailed", leg.xfailed));
+            }
+            if leg.xpassed > 0 {
+                parts.push(format!("{} xpassed", leg.xpassed));
+            }
+            if leg.timed_out > 0 {
+                parts.push(format!("{} timed out", leg.timed_out));
+            }
+            if leg.crashed > 0 {
+                parts.push(format!("{} crashed", leg.crashed));
+            }
+            if leg.collection_errors > 0 {
+                parts.push(format!("{} collect err", leg.collection_errors));
+            }
+            let counts = if parts.is_empty() {
+                "0 results".to_owned()
+            } else {
+                parts.join(", ")
+            };
+            format!(
+                "{} collected · {} executed ({counts}) · exit {}",
+                leg.total_collected, leg.total_executed, leg.exit_code
+            )
+        }
+
+        let (border_style, parity_text) = if report.ok {
+            (
+                Style::new().foreground(Color::Green).bold(),
+                Text::from_spans([Span::styled(
+                    "QUALIFIED (100% parity)",
+                    Style::new().foreground(Color::Green).bold(),
+                )]),
+            )
+        } else if !report.divergences.is_empty() {
+            let mut msg = format!("DIVERGED ({} divergence(s)", report.divergences.len());
+            if report.false_greens > 0 {
+                msg.push_str(&format!(", {} false green(s)", report.false_greens));
+            }
+            msg.push(')');
+            (
+                Style::new().foreground(Color::Red).bold(),
+                Text::from_spans([Span::styled(
+                    msg,
+                    Style::new().foreground(Color::Red).bold(),
+                )]),
+            )
+        } else if report.exit_code == 5 {
+            (
+                Style::new().foreground(Color::Yellow).bold(),
+                Text::from_spans([Span::styled(
+                    "NO TESTS COLLECTED (both backends exited 5)",
+                    Style::new().foreground(Color::Yellow).bold(),
+                )]),
+            )
+        } else {
+            (
+                Style::new().foreground(Color::Red).bold(),
+                Text::from_spans([Span::styled(
+                    format!(
+                        "COLLECTION ERROR (both backends exited {})",
+                        report.exit_code
+                    ),
+                    Style::new().foreground(Color::Red).bold(),
+                )]),
+            )
+        };
+
+        let mut node_summary = format!("{} matched", report.matched_nodes);
+        if report.false_greens > 0 {
+            node_summary.push_str(&format!(" · {} false green", report.false_greens));
+        }
+        if report.outcome_mismatches > 0 {
+            node_summary.push_str(&format!(" · {} mismatch", report.outcome_mismatches));
+        }
+        if report.missing_in_pyrn > 0 {
+            node_summary.push_str(&format!(" · {} missing", report.missing_in_pyrn));
+        }
+        if report.extra_in_pyrn > 0 {
+            node_summary.push_str(&format!(" · {} extra", report.extra_in_pyrn));
+        }
+
+        let speedup_str = report
+            .timing
+            .speedup
+            .map_or_else(|| "n/a".to_owned(), |s| format!("{s:.2}x"));
+        let timing_summary = format!(
+            "pytest {:.2}s ({}ms) · pyrn {:.2}s ({}ms) · speedup {speedup_str}",
+            report.timing.pytest_ms as f64 / 1000.0,
+            report.timing.pytest_ms,
+            report.timing.pyrn_ms as f64 / 1000.0,
+            report.timing.pyrn_ms,
+        );
+
+        let mut rows = vec![
+            ("Parity", parity_text),
+            ("Nodes", Text::from(node_summary)),
+            ("pytest", Text::from(format_leg(&report.pytest))),
+            ("pyrn", Text::from(format_leg(&report.pyrn))),
+            ("Timing", Text::from(timing_summary)),
+        ];
+        if !report.quarantine_candidates.is_empty() {
+            rows.push((
+                "Quarantine",
+                Text::from(format!(
+                    "{} candidate file(s)",
+                    report.quarantine_candidates.len()
+                )),
+            ));
+        }
+        self.append(&self.panel("pyrn qualify", self.kv_table(rows), border_style));
+
+        if !report.divergences.is_empty() {
+            const MAX_SHOWN: usize = 30;
+            let mut body = Text::new();
+            for div in report.divergences.iter().take(MAX_SHOWN) {
+                let (badge, style) = match div.kind {
+                    QualifyDivergenceKind::FalseGreen => {
+                        ("FALSE GREEN", Style::new().foreground(Color::Red).bold())
+                    }
+                    QualifyDivergenceKind::MissingInPyrn => {
+                        ("MISSING", Style::new().foreground(Color::Red).bold())
+                    }
+                    QualifyDivergenceKind::ExtraInPyrn => {
+                        ("EXTRA", Style::new().foreground(Color::Yellow).bold())
+                    }
+                    QualifyDivergenceKind::OutcomeMismatch => {
+                        ("MISMATCH", Style::new().foreground(Color::Red).bold())
+                    }
+                    QualifyDivergenceKind::CountMismatch => {
+                        ("COUNT", Style::new().foreground(Color::Yellow).bold())
+                    }
+                    QualifyDivergenceKind::CollectionErrorMismatch => {
+                        ("COLLECT", Style::new().foreground(Color::Red).bold())
+                    }
+                    QualifyDivergenceKind::ExitCodeMismatch => {
+                        ("EXIT", Style::new().foreground(Color::Red).bold())
+                    }
+                };
+                body.push_styled(format!("[{badge}] "), style);
+                if !div.nodeid.is_empty() {
+                    body.push_styled(safe_nodeid(&div.nodeid), Style::new().bold());
+                    body.push(" — ");
+                }
+                body.push(format!("{}\n", div.detail));
+            }
+            if report.divergences.len() > MAX_SHOWN {
+                body.push_styled(
+                    format!(
+                        "... ({} more omitted; pass --json for complete output)\n",
+                        report.divergences.len() - MAX_SHOWN
+                    ),
+                    Style::new().dim(),
+                );
+            }
+            self.append(&self.panel(
+                "Divergences",
+                body,
+                Style::new().foreground(Color::Red).bold(),
+            ));
+        }
+
+        if !report.quarantine_candidates.is_empty() {
+            let mut body = Text::new();
+            for cand in &report.quarantine_candidates {
+                let kinds = cand
+                    .kinds
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                body.push_styled(safe_nodeid(&cand.path), Style::new().bold());
+                body.push(format!(
+                    " ({} divergence(s): {kinds})",
+                    cand.divergence_count
+                ));
+                if cand.has_false_green {
+                    body.push_styled(" [FALSE GREEN]", Style::new().foreground(Color::Red).bold());
+                }
+                body.push("\n");
+            }
+            self.append(&self.panel(
+                "Quarantine Candidates",
+                body,
+                Style::new().foreground(Color::Yellow).bold(),
             ));
         }
     }

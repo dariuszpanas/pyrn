@@ -38,13 +38,31 @@ pub(super) fn command_root(repo: Option<&Path>) -> Result<PathBuf> {
 /// Discovery uses the project root. Only an implicit ancestor changes the
 /// invocation directory relative to that root, including for daemon clients.
 pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
-    if let Some(repo) = &args.repo {
+    resolve_paths(
+        args.repo.as_deref(),
+        &mut args.config_file,
+        &mut args.python,
+        &mut args.targets,
+        &mut args.ignore,
+        &mut args.ignore_glob,
+    )
+}
+
+pub(super) fn resolve_paths(
+    repo: Option<&Path>,
+    config_file: &mut Option<PathBuf>,
+    python: &mut Option<String>,
+    targets: &mut [String],
+    ignore: &mut [String],
+    ignore_glob: &mut [String],
+) -> Result<(PathBuf, Option<String>)> {
+    if let Some(repo) = repo {
         return Ok((resolve_repo_root(repo)?, None));
     }
     // Search the path through which the caller entered the checkout. Windows
     // can preserve a junction in cwd even if its target has unrelated parents.
     let cwd = std::env::current_dir()?;
-    let root = if let Some(file) = &args.config_file {
+    let root = if let Some(file) = config_file.as_ref() {
         let directory = std::path::absolute(cwd.join(file))?
             .parent()
             .context("missing config directory")?
@@ -67,10 +85,10 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
 
     // Explicit paths were supplied from the caller's directory. A bare Python
     // command still follows PATH, just as when no ancestor was found.
-    if let Some(file) = &mut args.config_file {
+    if let Some(file) = config_file {
         *file = cwd.join(&*file);
     }
-    if let Some(py) = &mut args.python
+    if let Some(py) = python
         && py.contains(['/', '\\'])
         && Path::new(py).is_relative()
     {
@@ -84,7 +102,7 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
         .replace('\\', "/");
     // Leave the implicit cwd fallback to the runner. Positional addopts can
     // supply the entire selection even when the CLI has no explicit targets.
-    for target in &mut args.targets {
+    for target in targets {
         let path = target
             .split_once("::")
             .map_or(target.as_str(), |(path, _)| path);
@@ -92,9 +110,9 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
             *target = format!("{prefix}/{target}");
         }
     }
-    for ignore in args.ignore.iter_mut().chain(&mut args.ignore_glob) {
-        if Path::new(ignore).is_relative() {
-            *ignore = format!("{prefix}/{ignore}");
+    for entry in ignore.iter_mut().chain(ignore_glob.iter_mut()) {
+        if Path::new(entry).is_relative() {
+            *entry = format!("{prefix}/{entry}");
         }
     }
     for pat in &mut args.pytest_files {

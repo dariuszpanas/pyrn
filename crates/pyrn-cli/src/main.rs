@@ -36,8 +36,8 @@ use pyrn_runner::{
     clean_canonical_path, collect_doctor_report, daemon_status, daemon_stop,
     detect_live_progress_enabled, emit_metrics_kv, execute_native_pytest_passthrough,
     execute_unified_run_with_empty_exit_code, format_metrics_kv, normalize_ignore_entries,
-    open_cas_cache_recovering, remove_cas_db_files, resolve_python_exe_for_project, serve_daemon,
-    write_junit_xml,
+    open_cas_cache_recovering, remove_cas_db_files, resolve_python_exe_for_project, run_qualify,
+    serve_daemon, write_junit_xml,
 };
 use self_manage::{inspect_self_status, run_self_update};
 use serde_json::json;
@@ -73,6 +73,8 @@ struct Cli {
 enum Commands {
     /// Execute tests using isolated cold or warm-daemon workers with optional TIA and CAS caching.
     Run(Box<RunArgs>),
+    /// Compare `pyrn` against native `pytest` on the same test selection and report parity/speedup.
+    Qualify(QualifyArgs),
     /// Validate outgoing commits using pre-commit metadata or native Git pre-push input.
     PrePush(pre_push::PrePushArgs),
     /// Run pure in-memory symbol-level Python Test Impact Analysis without executing tests.
@@ -488,6 +490,37 @@ struct RunArgs {
     targets: Vec<String>,
 
     /// Extra pytest arguments after `--`. Coverage and JUnit reports are merged across workers.
+    #[arg(last = true)]
+    extra_pytest_args: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct QualifyArgs {
+    /// Project root. By default, search upward while selecting tests from the current directory.
+    #[arg(long, aliases = ["project", "rootdir"])]
+    repo: Option<PathBuf>,
+
+    /// Python interpreter executable. Defaults to an active or project environment with pytest.
+    #[arg(long, env = "PYRN_PYTHON")]
+    python: Option<String>,
+
+    /// Worker count for `pyrn`: `auto` (physical cores + cgroup budget) or explicit integer `N` (short alias `-n`).
+    #[arg(
+        short = 'w',
+        short_alias = 'n',
+        long = "workers",
+        default_value = "auto"
+    )]
+    workers: String,
+
+    /// Print structured JSON qualification report to stdout instead of human output.
+    #[arg(long)]
+    json: bool,
+
+    /// Target test files, directories, or pytest nodeids (`file.py::TestCls::test_fn[param]`).
+    targets: Vec<String>,
+
+    /// Extra pytest arguments passed identically to both `pytest` and `pyrn` after `--`.
     #[arg(last = true)]
     extra_pytest_args: Vec<String>,
 }
@@ -2723,10 +2756,108 @@ fn cmd_replay_git(args: ReplayGitArgs, plain: bool) -> Result<i32> {
     Ok(0)
 }
 
+#[derive(serde::Serialize)]
+struct QualifyJsonOutput<'a> {
+    schema_version: &'static str,
+    command: &'static str,
+    #[serde(flatten)]
+    report: &'a pyrn_runner::QualifyReport,
+}
+
+async fn cmd_qualify(mut args: QualifyArgs, plain: bool) -> Result<i32> {
+    let as_json = args.json;
+    let env_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    let mut config_file: Option<PathBuf> = None;
+    if let Err(error) = pyrn_runner::discovery::normalize_run_config_file(
+        &mut config_file,
+        &mut args.extra_pytest_args,
+        env_addopts.as_deref(),
+    ) {
+        return if as_json {
+            Ok(runtime_error("qualify", true, &error))
+        } else {
+            Err(error)
+        };
+    }
+    let (project_root, invocation_dir) = match run_location::resolve_paths(
+        args.repo.as_deref(),
+        &mut config_file,
+        &mut args.python,
+        &mut args.targets,
+        &mut [],
+        &mut [],
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return if as_json {
+                Ok(runtime_error("qualify", true, &error))
+            } else {
+                Err(error)
+            };
+        }
+    };
+    let workers = match parse_workers(&args.workers) {
+        Ok(w) => w,
+        Err(error) => {
+            return if as_json {
+                Ok(runtime_error("qualify", true, &error))
+            } else {
+                Err(error)
+            };
+        }
+    };
+    let python_exe = match resolve_python_exe(&project_root, args.python.as_deref()) {
+        Ok(python) => python,
+        Err(error) => return Ok(runtime_error("qualify", as_json, &error)),
+    };
+    if let Err(error) = pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await {
+        return Ok(runtime_error("qualify", as_json, &error));
+    }
+
+    let run_cfg = RunConfig {
+        project_root,
+        python_exe,
+        targets: args.targets,
+        config_file,
+        workers,
+        role: SlotRole::Verify,
+        tier: ConfidenceTier::FullVerified,
+        extra_pytest_args: args.extra_pytest_args,
+        env_overrides: invocation_dir
+            .map(|dir| (pyrn_runner::env_fp::INVOCATION_DIR_KEY.to_owned(), dir))
+            .into_iter()
+            .collect(),
+        ..RunConfig::default()
+    };
+
+    let report = match run_qualify(&run_cfg).await {
+        Ok(report) => report,
+        Err(error) => return Ok(runtime_error("qualify", as_json, &error)),
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&QualifyJsonOutput {
+                schema_version: "pyrn.v1",
+                command: "qualify",
+                report: &report,
+            })?
+        );
+    } else {
+        let mut out = RichOutput::new(false, plain);
+        out.render_qualify_report(&report);
+        print!("{}", out.finish());
+    }
+
+    Ok(report.exit_code)
+}
+
 async fn run_cli(cli: Cli) -> Result<i32> {
     let plain = cli.plain;
     match cli.command {
         Commands::Run(args) => Box::pin(cmd_run(*args, plain)).await,
+        Commands::Qualify(args) => Box::pin(cmd_qualify(args, plain)).await,
         Commands::PrePush(args) => {
             let Some(run_args) = pre_push::run_arguments(args)? else {
                 return Ok(0);
@@ -3203,6 +3334,33 @@ mod tests {
             Cli::try_parse_from(["pyrn", "replay-git", "--limit", "30", "--tier", "strict"])
                 .is_ok()
         );
+        let qualify_cli = Cli::try_parse_from([
+            "pyrn",
+            "qualify",
+            "--repo",
+            ".",
+            "--python",
+            "python3",
+            "-w",
+            "2",
+            "--json",
+            "tests/test_a.py",
+            "--",
+            "-k",
+            "smoke",
+        ])
+        .expect("parse pyrn qualify");
+        match qualify_cli.command {
+            Commands::Qualify(q) => {
+                assert_eq!(q.repo, Some(PathBuf::from(".")));
+                assert_eq!(q.python.as_deref(), Some("python3"));
+                assert_eq!(parse_workers(&q.workers).unwrap(), Some(2));
+                assert!(q.json);
+                assert_eq!(q.targets, vec!["tests/test_a.py"]);
+                assert_eq!(q.extra_pytest_args, vec!["-k", "smoke"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

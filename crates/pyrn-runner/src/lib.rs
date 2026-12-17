@@ -28,6 +28,7 @@ mod plugin_cache;
 pub mod progress;
 pub mod protocol;
 pub mod pytest_backend;
+pub mod qualify;
 pub mod resources;
 pub mod scheduler;
 pub mod supervisor;
@@ -93,6 +94,10 @@ pub use pytest_backend::{
     NativePytestReason, SelectedBackend, count_candidate_test_files_up_to,
     execute_native_pytest_passthrough, execute_native_pytest_run,
     has_interactive_or_inspection_flag, select_execution_backend,
+};
+pub use qualify::{
+    QualifyDivergence, QualifyDivergenceKind, QualifyFileCandidate, QualifyLegSummary,
+    QualifyReport, QualifyTiming, compare_qualify_reports, normalize_nodeid, run_qualify,
 };
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
