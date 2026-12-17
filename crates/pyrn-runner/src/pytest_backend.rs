@@ -1138,37 +1138,131 @@ fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
     (kept, modified)
 }
 
-fn extra_args_override_addopts(args: &[String]) -> bool {
+fn flag_takes_separate_value(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-c" | "--config-file"
+            | "-k"
+            | "--keyword"
+            | "-m"
+            | "-r"
+            | "-W"
+            | "--pythonwarnings"
+            | "-p"
+            | "-n"
+            | "--numprocesses"
+            | "--rootdir"
+            | "--confcutdir"
+            | "--basetemp"
+            | "--tb"
+            | "--capture"
+            | "--color"
+            | "--durations"
+            | "--doctest-glob"
+            | "--junitxml"
+            | "--junit-xml"
+            | "--ignore"
+            | "--ignore-glob"
+            | "--deselect"
+            | "--maxfail"
+    )
+}
+
+fn split_ini_override<'a>(raw: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
+    let (k, v) = raw.split_once('=')?;
+    let trimmed = k.trim();
+    trimmed.eq_ignore_ascii_case(key).then_some((trimmed, v))
+}
+
+fn sanitize_addopts_value(raw: &str) -> Option<String> {
+    let tokens = split_shell_tokens(raw);
+    let (kept, modified) = strip_managed_pytest_addopts(&tokens);
+    modified.then(|| {
+        kept.iter()
+            .map(|t| shlex_quote_ini_token(t))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+/// Sanitize supervisor-managed flags inside explicit `-o addopts=...` / `--override-ini`
+/// overrides before `--` while preserving argument order, returning `(rewritten, modified)`.
+fn sanitize_extra_addopts_overrides_tracked(args: &[String]) -> (Vec<String>, bool) {
+    let mut out = Vec::with_capacity(args.len());
+    let mut modified = false;
     let mut i = 0usize;
     while i < args.len() {
         let tok = args[i].as_str();
         if tok == "--" {
+            out.extend(args[i..].iter().cloned());
             break;
         }
         if matches!(tok, "-o" | "--override-ini") {
-            if args
-                .get(i + 1)
-                .is_some_and(|v| v.trim_start().starts_with("addopts="))
-            {
-                return true;
+            out.push(args[i].clone());
+            if let Some(val) = args.get(i + 1) {
+                if let Some((key, rhs)) = split_ini_override(val, "addopts")
+                    && let Some(sanitized) = sanitize_addopts_value(rhs)
+                {
+                    out.push(format!("{key}={sanitized}"));
+                    modified = true;
+                } else {
+                    out.push(val.clone());
+                }
+                i += 2;
+            } else {
+                i += 1;
             }
-            i += 2;
             continue;
         }
-        if let Some(rest) = tok.strip_prefix("--override-ini=")
-            && rest.trim_start().starts_with("addopts=")
-        {
-            return true;
+        if let Some(rest) = tok.strip_prefix("--override-ini=") {
+            if let Some((key, rhs)) = split_ini_override(rest, "addopts")
+                && let Some(sanitized) = sanitize_addopts_value(rhs)
+            {
+                out.push(format!("--override-ini={key}={sanitized}"));
+                modified = true;
+            } else {
+                out.push(args[i].clone());
+            }
+            i += 1;
+            continue;
         }
         if let Some(rest) = tok.strip_prefix("-o")
             && !tok.starts_with("--")
-            && rest.trim_start().starts_with("addopts=")
+            && !rest.is_empty()
         {
-            return true;
+            if let Some((key, rhs)) = split_ini_override(rest, "addopts")
+                && let Some(sanitized) = sanitize_addopts_value(rhs)
+            {
+                out.push(format!("-o{key}={sanitized}"));
+                modified = true;
+            } else {
+                out.push(args[i].clone());
+            }
+            i += 1;
+            continue;
         }
+        if flag_takes_separate_value(tok) {
+            out.push(args[i].clone());
+            if i + 1 < args.len() {
+                out.push(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(args[i].clone());
         i += 1;
     }
-    false
+    (out, modified)
+}
+
+fn sanitize_extra_addopts_overrides(args: &[String]) -> Vec<String> {
+    sanitize_extra_addopts_overrides_tracked(args).0
+}
+
+fn extra_args_override_addopts(args: &[String]) -> bool {
+    args_override_ini_key(args, "addopts")
 }
 
 fn adjust_path_for_exec_cwd(
@@ -1345,6 +1439,8 @@ fn compute_sanitized_addopts(
         Some(raw) => {
             let tokens = split_shell_tokens(raw);
             let (kept, modified) = strip_managed_pytest_addopts(&tokens);
+            let (kept, override_modified) = sanitize_extra_addopts_overrides_tracked(&kept);
+            let modified = modified || override_modified;
             if modified {
                 let joined = kept
                     .iter()
@@ -1496,7 +1592,6 @@ fn extra_args_set_config_file(args: &[String]) -> bool {
 }
 
 fn args_override_ini_key(args: &[String], key: &str) -> bool {
-    let prefix = format!("{key}=");
     let mut i = 0usize;
     while i < args.len() {
         let tok = args[i].as_str();
@@ -1506,7 +1601,7 @@ fn args_override_ini_key(args: &[String], key: &str) -> bool {
         if matches!(tok, "-o" | "--override-ini") {
             if args
                 .get(i + 1)
-                .is_some_and(|v| v.trim_start().starts_with(&prefix))
+                .is_some_and(|v| split_ini_override(v, key).is_some())
             {
                 return true;
             }
@@ -1514,15 +1609,20 @@ fn args_override_ini_key(args: &[String], key: &str) -> bool {
             continue;
         }
         if let Some(rest) = tok.strip_prefix("--override-ini=")
-            && rest.trim_start().starts_with(&prefix)
+            && split_ini_override(rest, key).is_some()
         {
             return true;
         }
         if let Some(rest) = tok.strip_prefix("-o")
             && !tok.starts_with("--")
-            && rest.trim_start().starts_with(&prefix)
+            && !rest.is_empty()
+            && split_ini_override(rest, key).is_some()
         {
             return true;
+        }
+        if flag_takes_separate_value(tok) {
+            i += 2;
+            continue;
         }
         i += 1;
     }
@@ -1785,7 +1885,7 @@ pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConf
         }
     }
     cmd.args(&discovery_args);
-    cmd.args(&cfg.args);
+    cmd.args(sanitize_extra_addopts_overrides(&cfg.args));
 
     #[cfg(unix)]
     if !cfg.interactive_tty {
@@ -2013,7 +2113,7 @@ fn build_native_pytest_args(
             argv.push(format!("--ignore-glob={adjusted}"));
         }
     }
-    argv.extend(cfg.extra_pytest_args.iter().cloned());
+    argv.extend(sanitize_extra_addopts_overrides(&cfg.extra_pytest_args));
     for target in original_targets {
         let adjusted = adjust_path_for_exec_cwd(target, project_root, invocation_dir);
         argv.push(adjusted);
@@ -3235,6 +3335,42 @@ mod tests {
         let (kept, modified) = strip_managed_pytest_addopts(&tokens);
         assert!(modified);
         assert_eq!(kept, vec!["-q", "-k", "smoke"]);
+
+        let override_args: Vec<String> = [
+            "-o",
+            "addopts=--cov=app -q",
+            "--override-ini",
+            "addopts = --cov=app --cov-report=term",
+            "--override-ini=addopts=-n 4 -k 'foo bar'",
+            "-oaddopts=--cov app -v",
+            "-o",
+            "log_cli=true",
+            "-k",
+            "-oaddopts=--cov=untouched",
+            "--",
+            "-oaddopts=--cov=post_dash",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(extra_args_override_addopts(&override_args));
+        assert_eq!(
+            sanitize_extra_addopts_overrides(&override_args),
+            vec![
+                "-o",
+                "addopts=-q",
+                "--override-ini",
+                "addopts=",
+                "--override-ini=addopts=-k 'foo bar'",
+                "-oaddopts=-v",
+                "-o",
+                "log_cli=true",
+                "-k",
+                "-oaddopts=--cov=untouched",
+                "--",
+                "-oaddopts=--cov=post_dash",
+            ]
+        );
     }
 
     #[tokio::test]

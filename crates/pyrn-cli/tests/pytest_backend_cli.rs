@@ -412,3 +412,51 @@ fn cli_pyrn_toml_backend_config_and_incompatible_flags() {
         assert_eq!(out.status.code(), Some(2), "{flag}: {out:?}");
     }
 }
+
+#[test]
+fn cli_native_pytest_sanitizes_explicit_override_ini_addopts_coverage() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    if !Command::new(&python)
+        .args(["-c", "import coverage"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("pkg/__init__.py"),
+        "def double(n: int) -> int:\n    return n * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_pkg.py"),
+        "from pkg import double\n\ndef test_double():\n    assert double(21) == 42\n",
+    )
+    .unwrap();
+
+    let xml_path = repo.join("cov.xml");
+    let out = pyrn_cmd(&repo, &cache, &python)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .args([
+            "run",
+            "--backend=pytest",
+            "-o",
+            "addopts=--cov=pkg --cov-report=xml:cov.xml",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["backend"], "pytest", "{doc}");
+    assert_eq!(doc["receipt"]["tests_passed"], 1, "{doc}");
+    let xml = fs::read_to_string(&xml_path).expect("cov.xml written by built-in coverage");
+    assert!(xml.contains("pkg"), "{xml}");
+}

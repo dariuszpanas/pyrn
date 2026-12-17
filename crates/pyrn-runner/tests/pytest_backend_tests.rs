@@ -1363,3 +1363,72 @@ def test_fail_then_pass():
         vec!["test_repeat.py::test_fail_then_pass"]
     );
 }
+
+#[tokio::test]
+async fn native_pytest_sanitizes_explicit_override_ini_addopts_with_cov() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !python_has_coverage(&python) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("pkg/__init__.py"),
+        "def answer(x: int) -> int:\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_pkg.py"),
+        "from pkg import answer\n\ndef test_answer():\n    assert answer(41) == 42\n",
+    )
+    .unwrap();
+
+    let xml_path = repo.join("cov.xml");
+    let mut cfg = base_run_config(&repo, &cache, &python);
+    cfg.cov_sysmon = true;
+    cfg.cov_source = vec!["pkg".to_owned()];
+    cfg.cov_report = vec![format!("xml:{}", xml_path.display())];
+    cfg.extra_pytest_args = vec!["-o".to_owned(), "addopts=--cov=pkg -q".to_owned()];
+    cfg.env_overrides
+        .insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.backend, BackendMode::Pytest);
+    assert_eq!(out.report.exit_code, 0, "{:?}", out.report);
+    assert_eq!(out.report.passed, 1, "{:?}", out.report);
+    let xml = fs::read_to_string(&xml_path).expect("coverage XML generated");
+    assert!(xml.contains("pkg"), "{xml}");
+
+    // Passthrough path also sanitizes explicit `-o addopts=--cov=pkg`.
+    let mut pass_env = BTreeMap::new();
+    pass_env.insert("PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(), "1".to_owned());
+    let pass_code = execute_native_pytest_passthrough(&NativePytestPassthroughConfig {
+        project_root: repo.clone(),
+        cwd: repo,
+        python_exe: python,
+        config_file: None,
+        args: vec![
+            "--markers".to_owned(),
+            "-o".to_owned(),
+            "addopts=--cov=pkg".to_owned(),
+        ],
+        env_overrides: pass_env,
+        interactive_tty: false,
+        pin_rootdir: true,
+        last_failed_nodeids: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(pass_code, 0);
+}
