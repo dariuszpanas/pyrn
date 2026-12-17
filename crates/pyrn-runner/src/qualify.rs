@@ -534,6 +534,38 @@ pub fn compare_qualify_reports(
                 (None, None) => unreachable!(),
             }
         }
+
+        // Guard against early termination (e.g. `pytest.exit()` during execution) masking
+        // unexecuted collection differences when executed partial `results` happen to match.
+        let keep_duplicates_dedup_only = pytest_report.total_collected
+            == pytest_report.results.len()
+            && pyrn_report.total_collected == pyrn_map.len()
+            && pytest_report.results.len() == pyrn_report.results.len()
+            && pytest_map.len() == pyrn_map.len();
+        if pytest_report.total_collected != pyrn_report.total_collected
+            && !keep_duplicates_dedup_only
+            && missing_in_pyrn == 0
+            && extra_in_pyrn == 0
+            && !divergences.iter().any(|d| {
+                matches!(
+                    d.kind,
+                    QualifyDivergenceKind::CountMismatch
+                        | QualifyDivergenceKind::CollectionErrorMismatch
+                )
+            })
+        {
+            divergences.push(QualifyDivergence {
+                kind: QualifyDivergenceKind::CountMismatch,
+                nodeid: String::new(),
+                file: None,
+                pytest_outcome: None,
+                pyrn_outcome: None,
+                detail: format!(
+                    "collected test count mismatch: pytest collected {}, pyrn collected {}",
+                    pytest_report.total_collected, pyrn_report.total_collected
+                ),
+            });
+        }
     }
 
     // Compare module/collector-level collection skips (e.g. `pytest.skip(..., allow_module_level=True)`).
@@ -734,6 +766,38 @@ fn flag_takes_separate_value(tok: &str) -> bool {
     )
 }
 
+fn short_cluster_contains_exitfirst(tok: &str) -> bool {
+    let Some(rest) = tok.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    for ch in rest.chars() {
+        if ch == 'x' {
+            return true;
+        }
+        // Stop once a value-taking short option consumes the rest of the token (e.g. `-rx` / `-rxs`).
+        if matches!(ch, 'c' | 'k' | 'm' | 'n' | 'o' | 'p' | 'r' | 'W') {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_fail_fast_token(tok: &str, next: Option<&str>) -> bool {
+    if tok == "--exitfirst" || short_cluster_contains_exitfirst(tok) {
+        return true;
+    }
+    if tok == "--maxfail" {
+        return next.map(str::trim) != Some("0");
+    }
+    if let Some(val) = tok.strip_prefix("--maxfail=") {
+        return val.trim() != "0";
+    }
+    false
+}
+
 fn is_collect_only_token(tok: &str) -> bool {
     matches!(tok, "--collect-only" | "--collectonly" | "--co")
 }
@@ -813,6 +877,11 @@ fn validate_qualify_token_stream(
         if is_stateful_selection_token(tok) {
             bail!(
                 "pyrn qualify does not support stateful pytest selection/cache flag '{tok}' from {source} because both backends must execute the exact same selection"
+            );
+        }
+        if is_fail_fast_token(tok, tokens.get(i + 1).map(String::as_str)) {
+            bail!(
+                "pyrn qualify does not support fail-fast flag '{tok}' from {source} because early termination can hide unexecuted collection or outcome divergences"
             );
         }
         if reject_report_and_xdist && is_report_flag_token(tok) {
@@ -1139,6 +1208,12 @@ fn insert_ini_override_before_double_dash(args: &mut Vec<String>, override_kv: S
 /// `cache_dir` so `LastFailedStore` and timing state never bleed between legs or mutate
 /// persistent user state.
 pub async fn run_qualify(cfg: &RunConfig) -> Result<QualifyReport> {
+    if cfg.maxfail.is_some_and(|n| n > 0) {
+        bail!(
+            "pyrn qualify does not support fail-fast --maxfail because early termination can hide unexecuted collection or outcome divergences"
+        );
+    }
+
     let project_root = clean_canonical_path(
         fs::canonicalize(&cfg.project_root)
             .with_context(|| format!("resolve project_root '{}'", cfg.project_root.display()))?,
@@ -1586,6 +1661,12 @@ mod tests {
             "--pdb",
             "--markers",
             "--funcargs",
+            "--exitfirst",
+            "-x",
+            "-vx",
+            "-qx",
+            "--maxfail=1",
+            "--maxfail",
             "--cov=pkg",
             "--junitxml=out.xml",
             "-n",
@@ -1596,6 +1677,53 @@ mod tests {
                 .expect_err(bad);
             assert!(!err.to_string().is_empty());
         }
+
+        // `-rx` / `-rxs` (report chars for xfail/skip) and `--maxfail=0` are NOT fail-fast flags.
+        let mut allowed = vec![
+            "-rxs".to_owned(),
+            "--maxfail=0".to_owned(),
+            "--maxfail".to_owned(),
+            "0".to_owned(),
+        ];
+        collect_only = false;
+        validate_and_normalize_qualify_extra_args(&mut allowed, &mut collect_only).unwrap();
+        assert_eq!(allowed, vec!["-rxs", "--maxfail=0", "--maxfail", "0"]);
+    }
+
+    #[test]
+    fn partial_execution_with_mismatched_total_collected_hard_fails() {
+        let mut pt = make_report(
+            "pytest",
+            100,
+            1,
+            vec![make_record(
+                "tests/test_a.py::test_stop",
+                TestOutcome::Failed,
+            )],
+        );
+        pt.total_collected = 5;
+        let mut py = make_report(
+            "cold",
+            80,
+            1,
+            vec![make_record(
+                "tests/test_a.py::test_stop",
+                TestOutcome::Failed,
+            )],
+        );
+        py.total_collected = 3;
+
+        let rep = compare_qualify_reports(&pt, &py, None);
+        assert!(!rep.ok, "{rep:?}");
+        assert_eq!(rep.exit_code, 1);
+        assert!(
+            rep.divergences
+                .iter()
+                .any(|d| d.kind == QualifyDivergenceKind::CountMismatch
+                    && d.detail.contains("collected test count mismatch")),
+            "{:?}",
+            rep.divergences
+        );
     }
 
     #[test]

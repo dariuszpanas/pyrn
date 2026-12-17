@@ -616,4 +616,59 @@ async fn qualify_validates_stateful_flags_in_config_addopts_env_and_ini_override
     assert_eq!(co_env_rep.matched_nodes, 1);
     assert_eq!(co_env_rep.pytest.total_executed, 0);
     assert_eq!(co_env_rep.pyrn.total_executed, 0);
+
+    // 6. Fail-fast flags (`--maxfail=1`, `-x`, `--exitfirst`, `-vx`, `RunConfig.maxfail`,
+    // `PYTEST_ADDOPTS=-x`, and `pytest.ini` `addopts = --maxfail=1`) are rejected before running.
+    fs::write(
+        repo.join("tests/test_ok.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    for extra in [
+        vec!["--maxfail=1".to_owned()],
+        vec!["--maxfail".to_owned(), "2".to_owned()],
+        vec!["-x".to_owned()],
+        vec!["--exitfirst".to_owned()],
+        vec!["-vx".to_owned()],
+    ] {
+        let mut cfg = base_qualify_config(&repo, &python);
+        cfg.extra_pytest_args = extra.clone();
+        let err = run_qualify(&cfg)
+            .await
+            .expect_err(&format!("expected fail-fast rejection for {extra:?}"));
+        assert!(err.to_string().contains("fail-fast"), "{extra:?}: {err:#}");
+    }
+
+    let mut cfg_maxfail = base_qualify_config(&repo, &python);
+    cfg_maxfail.maxfail = Some(1);
+    let err = run_qualify(&cfg_maxfail)
+        .await
+        .expect_err("RunConfig.maxfail = Some(1) must be rejected");
+    assert!(err.to_string().contains("fail-fast"), "{err:#}");
+
+    let mut env_x = base_qualify_config(&repo, &python);
+    env_x
+        .env_overrides
+        .insert("PYTEST_ADDOPTS".to_owned(), "-x".to_owned());
+    let err = run_qualify(&env_x)
+        .await
+        .expect_err("PYTEST_ADDOPTS=-x must be rejected");
+    assert!(err.to_string().contains("PYTEST_ADDOPTS"), "{err:#}");
+
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = --maxfail=1\n",
+    )
+    .unwrap();
+    let err = run_qualify(&base_qualify_config(&repo, &python))
+        .await
+        .expect_err("config addopts = --maxfail=1 must be rejected");
+    assert!(err.to_string().contains("--maxfail=1"), "{err:#}");
+
+    // `-o addopts=` cleanly clears config `addopts = --maxfail=1`.
+    let mut cleared_mf = base_qualify_config(&repo, &python);
+    cleared_mf.extra_pytest_args = vec!["-o".to_owned(), "addopts=".to_owned()];
+    let ok_mf = run_qualify(&cleared_mf).await.unwrap();
+    assert!(ok_mf.ok, "{ok_mf:?}");
+    assert_eq!(ok_mf.matched_nodes, 1);
 }
