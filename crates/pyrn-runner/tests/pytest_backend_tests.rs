@@ -1276,3 +1276,90 @@ async fn native_pytest_collection_errors_and_nested_config_nodeids_work_with_lf(
         vec!["tests/test_bad.py::test_bad"]
     );
 }
+
+#[tokio::test]
+async fn native_pytest_preserves_repeated_executions_with_keep_duplicates() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        repo.join("test_repeat.py"),
+        r#"from pathlib import Path
+
+def test_fail_then_pass():
+    marker = Path("ran_once.flag")
+    if not marker.exists():
+        marker.write_text("1", encoding="utf-8")
+        assert False, "first execution fails"
+    assert True
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = base_run_config(&repo, &cache, &python);
+    cfg.extra_pytest_args = vec!["--keep-duplicates".to_owned()];
+    cfg.targets = vec!["test_repeat.py".to_owned(), "test_repeat.py".to_owned()];
+
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.backend, BackendMode::Pytest);
+    assert_eq!(out.report.verdict, ExecVerdict::Failed, "{:?}", out.report);
+    assert_eq!(out.report.exit_code, 1, "{:?}", out.report);
+    assert_eq!(out.report.failed, 1, "{:?}", out.report);
+    assert_eq!(out.report.passed, 1, "{:?}", out.report);
+    let pairs: Vec<(&str, TestOutcome)> = out
+        .report
+        .results
+        .iter()
+        .map(|r| (r.nodeid.as_str(), r.outcome))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("test_repeat.py::test_fail_then_pass", TestOutcome::Failed),
+            ("test_repeat.py::test_fail_then_pass", TestOutcome::Passed),
+        ],
+        "{:?}",
+        out.report.results
+    );
+    assert!(
+        out.report.results[0]
+            .longrepr
+            .as_deref()
+            .is_some_and(|s| s.contains("first execution fails")),
+        "{:?}",
+        out.report.results[0]
+    );
+    assert!(
+        out.report.results[1].longrepr.is_none(),
+        "{:?}",
+        out.report.results[1]
+    );
+
+    // Subsequent `--lf --lfnf=none` must still select the test because execution 1 failed.
+    let mut lf_cfg = base_run_config(&repo, &cache, &python);
+    lf_cfg.last_failed = true;
+    lf_cfg.last_failed_no_failures = LastFailedNoFailures::None;
+    let lf_out = execute_unified_run(&UnifiedRunOptions {
+        run: lf_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(lf_out.report.exit_code, 0, "{:?}", lf_out.report);
+    assert_eq!(
+        lf_out.report.collected_nodeids,
+        vec!["test_repeat.py::test_fail_then_pass"]
+    );
+}

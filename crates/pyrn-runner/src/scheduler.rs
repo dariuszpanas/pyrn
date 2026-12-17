@@ -219,6 +219,12 @@ impl LastFailedStore {
             self.failed_by_file.clear();
         }
 
+        let failed_in_run: BTreeSet<&str> = results
+            .iter()
+            .filter(|r| !is_synthetic_teardown_nodeid(&r.nodeid) && r.outcome.is_failure())
+            .map(|r| r.nodeid.as_str())
+            .collect();
+
         for r in results {
             if is_synthetic_teardown_nodeid(&r.nodeid) {
                 continue;
@@ -235,9 +241,11 @@ impl LastFailedStore {
                     entry.push(r.nodeid.clone());
                 }
             } else if ran_partial_subset && let Some(entry) = self.failed_by_file.get_mut(&file) {
-                // Passing a test in `file` clears both that specific nodeid and any prior
-                // whole-file collection-error marker recorded for `file`.
-                entry.retain(|nid| nid != &r.nodeid && nid != &file);
+                // Passing a test in `file` clears both that specific nodeid (unless it also
+                // failed in this same run, e.g. `--keep-duplicates`) and any prior whole-file
+                // collection-error marker recorded for `file`.
+                let failed_same_run = failed_in_run.contains(r.nodeid.as_str());
+                entry.retain(|nid| (failed_same_run || nid != &r.nodeid) && nid != &file);
                 if entry.is_empty() {
                     self.failed_by_file.remove(&file);
                 }

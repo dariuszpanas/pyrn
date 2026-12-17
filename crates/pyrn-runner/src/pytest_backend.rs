@@ -306,8 +306,8 @@ class _PyrnNativePlugin:
         self.deselected = 0
         self.collection_errors: list[str] = []
         self.collection_skips: dict[str, str] = {}
-        self.records: dict[str, dict[str, Any]] = {}
-        self.emitted_live: set[str] = set()
+        self.completed_records: list[dict[str, Any]] = []
+        self.active_records: dict[str, dict[str, Any]] = {}
         self.warning_groups: dict[tuple[str, str, str, str, str, int], int] = {}
         self.warnings_dropped = 0
         self.warnings_suppressed = False
@@ -399,13 +399,36 @@ class _PyrnNativePlugin:
             if nodeid:
                 self.collection_skips[nodeid] = _extract_skip_reason(getattr(report, "longrepr", None))
 
+    def _finalize_record(self, rec: dict[str, Any]) -> None:
+        if rec["outcome"] is None:
+            return
+        self.completed_records.append(rec)
+        if self.live_stream is None:
+            return
+        duration_ms = max(
+            0.0,
+            float(rec["setup_ms"]) + float(rec["call_ms"]) + float(rec["teardown_ms"]),
+        )
+        self.live_stream.send(
+            {
+                "type": "test_finished",
+                "nodeid": rec["nodeid"],
+                "outcome": rec["outcome"],
+                "duration_ms": duration_ms,
+            }
+        )
+
     def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
+        norm_nid = self._norm_nodeid(nodeid)
+        stale = self.active_records.pop(norm_nid, None)
+        if stale is not None:
+            self._finalize_record(stale)
         if self.live_stream is not None:
-            self.live_stream.send({"type": "test_started", "nodeid": self._norm_nodeid(nodeid)})
+            self.live_stream.send({"type": "test_started", "nodeid": norm_nid})
 
     def pytest_runtest_logreport(self, report: Any) -> None:
         nodeid = self._norm_nodeid(report.nodeid)
-        rec = self.records.get(nodeid)
+        rec = self.active_records.get(nodeid)
         if rec is None:
             rec = {
                 "nodeid": nodeid,
@@ -415,7 +438,7 @@ class _PyrnNativePlugin:
                 "teardown_ms": 0.0,
                 "longrepr": None,
             }
-            self.records[nodeid] = rec
+            self.active_records[nodeid] = rec
         dur_ms = float(getattr(report, "duration", 0.0) or 0.0) * 1000.0
         when = report.when
         if when == "setup":
@@ -457,24 +480,9 @@ class _PyrnNativePlugin:
 
     def pytest_runtest_logfinish(self, nodeid: str, location: Any) -> None:
         norm_nid = self._norm_nodeid(nodeid)
-        if self.live_stream is None or norm_nid in self.emitted_live:
-            return
-        rec = self.records.get(norm_nid)
-        if rec is None or rec["outcome"] is None:
-            return
-        self.emitted_live.add(norm_nid)
-        duration_ms = max(
-            0.0,
-            float(rec["setup_ms"]) + float(rec["call_ms"]) + float(rec["teardown_ms"]),
-        )
-        self.live_stream.send(
-            {
-                "type": "test_finished",
-                "nodeid": norm_nid,
-                "outcome": rec["outcome"],
-                "duration_ms": duration_ms,
-            }
-        )
+        rec = self.active_records.pop(norm_nid, None)
+        if rec is not None:
+            self._finalize_record(rec)
 
     def pytest_warning_recorded(
         self,
@@ -645,8 +653,8 @@ def _main() -> int:
         if live_stream is not None:
             live_stream.close()
 
-    results: list[dict[str, Any]] = []
-    for rec in plugin.records.values():
+    results: list[dict[str, Any]] = list(plugin.completed_records)
+    for rec in plugin.active_records.values():
         if rec["outcome"] is None:
             continue
         results.append(rec)
