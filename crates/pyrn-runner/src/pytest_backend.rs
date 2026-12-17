@@ -462,7 +462,7 @@ class _LiveStream:
                 sock.close()
 
 
-_XDIST_COV_PLUGIN_SRC = '''from __future__ import annotations
+_XDIST_WORKER_PLUGIN_SRC = r'''from __future__ import annotations
 import atexit, contextlib, json, os, sys, types
 from pathlib import Path
 from typing import Any
@@ -477,13 +477,82 @@ def _save_cov() -> None:
             cov.stop()
             cov.save()
 
+def _norm_repo_rel(path_str: str, root_str: str, root_lower: str) -> str:
+    if not path_str:
+        return ""
+    try:
+        abs_p = os.path.abspath(path_str)
+        cands = [abs_p]
+        real_p = os.path.realpath(path_str)
+        if real_p != abs_p:
+            cands.append(real_p)
+    except OSError:
+        return path_str.replace("\\", "/")
+    for cand in cands:
+        if sys.platform == "win32":
+            if cand.lower().startswith(root_lower):
+                return cand[len(root_str) :].replace("\\", "/")
+        elif cand.startswith(root_str):
+            return cand[len(root_str) :].replace("\\", "/")
+    return path_str.replace("\\", "/")
+
+def _norm_nodeid(nodeid: str) -> str:
+    if not nodeid:
+        return ""
+    root_str = _STATE.get("root_str", "")
+    root_lower = _STATE.get("root_lower", "")
+    pytest_root = _STATE.get("pytest_rootpath")
+    path_part, sep, suffix = nodeid.partition("::")
+    if not path_part or path_part == ".":
+        return nodeid.replace("\\", "/")
+    root_trimmed = root_str.rstrip("\\/")
+    if pytest_root is not None and not os.path.isabs(path_part):
+        cand_pt = os.path.abspath(os.path.join(pytest_root, path_part))
+        cand_root = os.path.abspath(os.path.join(root_trimmed, path_part))
+        full_p = cand_root if (cand_pt != cand_root and not os.path.exists(cand_pt) and os.path.exists(cand_root)) else cand_pt
+        try:
+            real_full = os.path.realpath(full_p)
+        except OSError:
+            real_full = full_p
+        rel = "." if os.path.normcase(real_full) == os.path.normcase(root_trimmed) else _norm_repo_rel(full_p, root_str, root_lower)
+    elif os.path.isabs(path_part):
+        rel = _norm_repo_rel(path_part, root_str, root_lower)
+    else:
+        rel = path_part.replace("\\", "/")
+    return f"{rel}{sep}{suffix}" if sep else rel
+
 def pytest_configure(config: Any) -> None:
     workerinput = getattr(config, "workerinput", None)
-    raw_cfg = os.environ.get("_PYRN_NATIVE_XDIST_COV_CFG", "")
-    if workerinput is None or not raw_cfg:
+    if workerinput is None:
+        return
+    config.addinivalue_line("markers", "no_cache: always execute this test without result reuse")
+    raw_cfg = os.environ.get("_PYRN_NATIVE_XDIST_WORKER_CFG", "")
+    if not raw_cfg:
         return
     cfg = json.loads(raw_cfg)
-    shard_dir = cfg.get("cov_shard_dir")
+    _STATE["root_str"] = str(cfg.get("root_str") or "")
+    _STATE["root_lower"] = str(cfg.get("root_lower") or "")
+    rp = getattr(config, "rootpath", None)
+    if rp is not None:
+        try:
+            _STATE["pytest_rootpath"] = os.path.realpath(str(rp))
+        except OSError:
+            with contextlib.suppress(OSError):
+                _STATE["pytest_rootpath"] = os.path.abspath(str(rp))
+    lf = cfg.get("lf") or {}
+    lf_mode = str(lf.get("mode") or "")
+    lf_raw = lf.get("by_file") or {}
+    lf_by_file = {
+        str(k).replace("\\", "/"): {str(v).replace("\\", "/") for v in vals}
+        for k, vals in lf_raw.items()
+        if isinstance(vals, list) and vals
+    }
+    if lf_mode in ("filter", "first") and lf_by_file:
+        _STATE["lf_mode"] = lf_mode
+        _STATE["lf_no_failures"] = str(lf.get("no_failures") or "all")
+        _STATE["lf_by_file"] = lf_by_file
+    cov_cfg = cfg.get("cov") or {}
+    shard_dir = cov_cfg.get("cov_shard_dir")
     if not shard_dir:
         return
     import coverage
@@ -492,13 +561,13 @@ def pytest_configure(config: Any) -> None:
     kwargs: dict[str, Any] = {
         "data_file": os.path.join(shard_dir, f".coverage.{wid}.{os.getpid()}"),
         "data_suffix": False,
-        "config_file": cfg.get("cov_config") or True,
+        "config_file": cov_cfg.get("cov_config") or True,
     }
-    if cfg.get("cov_branch"):
+    if cov_cfg.get("cov_branch"):
         kwargs["branch"] = True
-    src = [s.strip() for s in cfg.get("cov_source") or () if isinstance(s, str) and s.strip()]
-    inc = [s.strip() for s in cfg.get("cov_include") or () if isinstance(s, str) and s.strip()]
-    omit = [s.strip() for s in cfg.get("cov_omit") or () if isinstance(s, str) and s.strip()]
+    src = [s.strip() for s in cov_cfg.get("cov_source") or () if isinstance(s, str) and s.strip()]
+    inc = [s.strip() for s in cov_cfg.get("cov_include") or () if isinstance(s, str) and s.strip()]
+    omit = [s.strip() for s in cov_cfg.get("cov_omit") or () if isinstance(s, str) and s.strip()]
     if src:
         kwargs.update(source=src, source_pkgs=[])
     elif inc:
@@ -531,6 +600,31 @@ def pytest_configure(config: Any) -> None:
         mod.no_cover = no_cover
         config.pluginmanager.register(mod, "pyrn-xdist-no-cover")
 
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
+    lf_mode = _STATE.get("lf_mode")
+    lf_by_file = _STATE.get("lf_by_file")
+    if lf_mode not in ("filter", "first") or not lf_by_file:
+        return
+    def _matches(nodeid: str) -> bool:
+        norm = _norm_nodeid(nodeid).replace("\\", "/")
+        rel_file = norm.split("::", 1)[0]
+        entries = lf_by_file.get(rel_file)
+        return bool(entries) and (norm in entries or rel_file in entries)
+    matched = [item for item in items if _matches(item.nodeid)]
+    if lf_mode == "filter":
+        if matched:
+            deselected = [item for item in items if not _matches(item.nodeid)]
+            if deselected:
+                config.hook.pytest_deselected(items=deselected)
+            items[:] = matched
+        elif _STATE.get("lf_no_failures") == "none" and items:
+            config.hook.pytest_deselected(items=list(items))
+            items[:] = []
+    elif lf_mode == "first" and matched:
+        others = [item for item in items if not _matches(item.nodeid)]
+        items[:] = matched + others
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item: Any) -> Any:
     cov = _STATE.get("cov")
@@ -560,6 +654,8 @@ class _PyrnNativePlugin:
         live_stream: _LiveStream | None = None,
         cov: Any = None,
         cov_cfg: dict[str, Any] | None = None,
+        lf_cfg: dict[str, Any] | None = None,
+        runner_file: str = "",
     ) -> None:
         self.root_str = root_str
         self.root_lower = root_lower
@@ -568,6 +664,8 @@ class _PyrnNativePlugin:
         self.live_stream = live_stream
         self.cov = cov
         self.cov_cfg = cov_cfg
+        self.lf_cfg = lf_cfg
+        self.runner_file = runner_file
         self.is_xdist_worker = False
         self.is_xdist_controller = False
         self.xdist_cov_active = False
@@ -587,43 +685,51 @@ class _PyrnNativePlugin:
         self.warnings_dropped = 0
         self.warnings_suppressed = False
 
-    def _activate_xdist_cov(self) -> None:
-        if not self.cov_cfg:
+    def _activate_xdist_worker(self) -> None:
+        base_dir = os.path.dirname(self.runner_file) if self.runner_file else ""
+        if not base_dir and self.cov_cfg and self.cov_cfg.get("cov_shard_dir"):
+            base_dir = os.path.dirname(str(self.cov_cfg["cov_shard_dir"]))
+        if not base_dir:
             return
-        shard_dir = self.cov_cfg.get("cov_shard_dir")
-        if not shard_dir:
-            return
-        plugin_dir = os.path.join(os.path.dirname(shard_dir), "cov-plugin")
-        Path(shard_dir).mkdir(parents=True, exist_ok=True)
+        plugin_dir = os.path.join(base_dir, "xdist-plugin")
         Path(plugin_dir).mkdir(parents=True, exist_ok=True)
-        plugin_file = os.path.join(plugin_dir, "_pyrn_xdist_cov.py")
+        plugin_file = os.path.join(plugin_dir, "_pyrn_xdist_worker.py")
         with open(plugin_file, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(_XDIST_COV_PLUGIN_SRC)
+            fh.write(_XDIST_WORKER_PLUGIN_SRC)
+        use_cov = bool(self.cov is not None and self.cov_cfg and self.cov_cfg.get("cov_shard_dir"))
+        if use_cov:
+            Path(str(self.cov_cfg["cov_shard_dir"])).mkdir(parents=True, exist_ok=True)
+        worker_cfg: dict[str, Any] = {
+            "root_str": self.root_str,
+            "root_lower": self.root_lower,
+            "lf": self.lf_cfg,
+            "cov": self.cov_cfg if use_cov else None,
+        }
         self._saved_env = {
             "PYTHONPATH": os.environ.get("PYTHONPATH"),
             "PYTEST_PLUGINS": os.environ.get("PYTEST_PLUGINS"),
-            "_PYRN_NATIVE_XDIST_COV_CFG": os.environ.get("_PYRN_NATIVE_XDIST_COV_CFG"),
+            "_PYRN_NATIVE_XDIST_WORKER_CFG": os.environ.get("_PYRN_NATIVE_XDIST_WORKER_CFG"),
         }
         prev_pp = os.environ.get("PYTHONPATH")
         os.environ["PYTHONPATH"] = f"{prev_pp}{os.pathsep}{plugin_dir}" if prev_pp else plugin_dir
         prev_plugs = os.environ.get("PYTEST_PLUGINS", "").strip()
         plugs = [p.strip() for p in prev_plugs.split(",") if p.strip()]
-        if "_pyrn_xdist_cov" not in plugs:
-            plugs.append("_pyrn_xdist_cov")
+        if "_pyrn_xdist_worker" not in plugs:
+            plugs.append("_pyrn_xdist_worker")
         os.environ["PYTEST_PLUGINS"] = ",".join(plugs)
-        os.environ["_PYRN_NATIVE_XDIST_COV_CFG"] = json.dumps(self.cov_cfg)
+        os.environ["_PYRN_NATIVE_XDIST_WORKER_CFG"] = json.dumps(worker_cfg)
         for mod_name in ("xdist.plugin", "xdist.workermanage"):
             mod = sys.modules.get(mod_name)
             frozen = getattr(mod, "_sys_path", None)
             if isinstance(frozen, list) and plugin_dir not in frozen:
                 frozen.append(plugin_dir)
                 self._patched_sys_paths.append((frozen, plugin_dir))
-        if self.cov is not None:
+        if use_cov and self.cov is not None:
             with contextlib.suppress(Exception):
                 self.cov.stop()
-        self.xdist_cov_active = True
+            self.xdist_cov_active = True
 
-    def cleanup_xdist_cov(self) -> None:
+    def cleanup_xdist_worker(self) -> None:
         for frozen, entry in self._patched_sys_paths:
             with contextlib.suppress(ValueError):
                 frozen.remove(entry)
@@ -670,6 +776,9 @@ class _PyrnNativePlugin:
     def pytest_configure(self, config: Any) -> None:
         self.is_xdist_worker = hasattr(config, "workerinput")
         if self.is_xdist_worker:
+            config.addinivalue_line(
+                "markers", "no_cache: always execute this test without result reuse"
+            )
             return
         rp = getattr(config, "rootpath", None)
         if rp is not None:
@@ -686,9 +795,9 @@ class _PyrnNativePlugin:
             and getattr(config.option, "dist", "no") != "no"
             and bool(getattr(config.option, "tx", None))
         )
+        if self.is_xdist_controller:
+            self._activate_xdist_worker()
         if self.cov is not None:
-            if self.is_xdist_controller:
-                self._activate_xdist_cov()
             has_pytest_cov = any(
                 getattr(config.pluginmanager.getplugin(name), "__name__", None) == "pytest_cov.plugin"
                 for name in ("pytest_cov", "pytest_cov.plugin", "cov")
@@ -1105,6 +1214,23 @@ def _main() -> int:
     stream_token = str(cfg.get("stream_token") or "")
     live_stream = _LiveStream(stream_port, stream_token) if stream_port > 0 else None
 
+    lf_mode = str(cfg.get("last_failed_mode") or "")
+    lf_by_file_raw = cfg.get("last_failed_by_file") or {}
+    lf_by_file: dict[str, set[str]] = {
+        str(k).replace("\\", "/"): {str(v).replace("\\", "/") for v in vals}
+        for k, vals in lf_by_file_raw.items()
+        if isinstance(vals, list) and vals
+    }
+    lf_no_failures = str(cfg.get("last_failed_no_failures") or "all")
+    lf_cfg = (
+        {
+            "mode": lf_mode,
+            "no_failures": lf_no_failures,
+            "by_file": lf_by_file_raw,
+        }
+        if lf_mode in ("filter", "first") and lf_by_file
+        else None
+    )
     cov_cfg = (
         {
             "cov_shard_dir": cfg.get("cov_shard_dir"),
@@ -1124,6 +1250,8 @@ def _main() -> int:
         live_stream=live_stream,
         cov=cov,
         cov_cfg=cov_cfg,
+        lf_cfg=lf_cfg,
+        runner_file=runner_file,
     )
 
     class _XdistControllerHook:
@@ -1151,14 +1279,6 @@ def _main() -> int:
                     cov.start()
 
         plugins.append(_NoCoverHook())
-    lf_mode = str(cfg.get("last_failed_mode") or "")
-    lf_by_file_raw = cfg.get("last_failed_by_file") or {}
-    lf_by_file: dict[str, set[str]] = {
-        str(k).replace("\\", "/"): {str(v).replace("\\", "/") for v in vals}
-        for k, vals in lf_by_file_raw.items()
-        if isinstance(vals, list) and vals
-    }
-    lf_no_failures = str(cfg.get("last_failed_no_failures") or "all")
     if lf_mode in ("filter", "first") and lf_by_file:
 
         def _matches_lf(nodeid: str) -> bool:
@@ -1239,7 +1359,7 @@ def _main() -> int:
                 exit_code = 1
                 plugin.collection_errors.append(str(exc.code))
         finally:
-            plugin.cleanup_xdist_cov()
+            plugin.cleanup_xdist_worker()
             if fp_mod is not None and orig_locate_config is not None:
                 fp_mod.locate_config = orig_locate_config
             if live_stream is not None:

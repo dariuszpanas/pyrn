@@ -2410,7 +2410,11 @@ def pytest_runtestloop(session):
     let worker_repo = tmp.path().join("worker_repo");
     let worker_cache = tmp.path().join("worker_cache");
     fs::create_dir_all(&worker_repo).unwrap();
-    fs::write(worker_repo.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(
+        worker_repo.join("pytest.ini"),
+        "[pytest]\naddopts = --strict-markers\n",
+    )
+    .unwrap();
     fs::write(
         worker_repo.join("conftest.py"),
         r#"import pytest
@@ -2423,7 +2427,7 @@ def pytest_configure(config):
     .unwrap();
     fs::write(
         worker_repo.join("test_w.py"),
-        "def test_ok(): assert True\n",
+        "import pytest\n\n@pytest.mark.no_cache\ndef test_ok(): assert True\n",
     )
     .unwrap();
 
@@ -2434,6 +2438,15 @@ def pytest_configure(config):
     })
     .await
     .unwrap();
+    assert!(
+        !worker_out
+            .report
+            .collection_errors
+            .iter()
+            .any(|e| e.contains("no_cache")),
+        "worker config must still register no_cache under --strict-markers: {:?}",
+        worker_out.report.collection_errors
+    );
     assert_eq!(
         worker_out.report.passed, 0,
         "xdist worker must not record or write competing report records: {:?}",
@@ -2592,7 +2605,113 @@ def test_beta_ok():
     assert_eq!(each_out.report.exit_code, 0, "{:?}", each_out.report);
     assert_eq!(each_out.report.passed, 2, "{:?}", each_out.report.results);
 
-    // 4. `--backend=auto` tiny suite strips `-n 2` and runs serially without PYTEST_XDIST_WORKER.
+    // 4. `--strict-markers` + `@pytest.mark.no_cache` + `-n 2` succeeds cleanly in xdist workers
+    //    even without coverage enabled.
+    let strict_repo = tmp.path().join("strict_xdist_repo");
+    fs::create_dir_all(strict_repo.join("tests")).unwrap();
+    fs::write(
+        strict_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = -n 2 --strict-markers\n",
+    )
+    .unwrap();
+    fs::write(
+        strict_repo.join("tests/test_strict_no_cache.py"),
+        r#"import os
+import pytest
+
+@pytest.mark.no_cache
+def test_strict_marked_in_xdist():
+    assert os.environ.get('PYTEST_XDIST_WORKER', '').startswith('gw')
+"#,
+    )
+    .unwrap();
+    let mut strict_cfg = base_run_config(&strict_repo, &cache, &python);
+    strict_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    let strict_out = execute_unified_run(&UnifiedRunOptions {
+        run: strict_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(strict_out.report.exit_code, 0, "{:?}", strict_out.report);
+    assert_eq!(strict_out.report.passed, 1, "{:?}", strict_out.report);
+    assert!(
+        strict_out.report.collection_errors.is_empty(),
+        "{:?}",
+        strict_out.report.collection_errors
+    );
+
+    // 5. Explicit `--backend=pytest --lf` with `addopts = -n 2` filters collection inside xdist
+    //    workers so only previously failed tests execute.
+    let lf_repo = tmp.path().join("lf_xdist_repo");
+    let lf_cache = tmp.path().join("lf_xdist_cache");
+    fs::create_dir_all(lf_repo.join("tests")).unwrap();
+    fs::write(
+        lf_repo.join("pytest.ini"),
+        "[pytest]\ntestpaths = tests\naddopts = -n 2\n",
+    )
+    .unwrap();
+    fs::write(
+        lf_repo.join("tests/test_lf_xdist.py"),
+        r#"import os
+
+def test_pass_never_rerun_under_lf():
+    assert os.environ.get('PYTEST_XDIST_WORKER', '').startswith('gw')
+    assert os.environ.get('FAIL_IF_RERUN') != '1'
+
+def test_flaky_target():
+    assert os.environ.get('PYTEST_XDIST_WORKER', '').startswith('gw')
+    assert os.environ.get('FIX_TARGET') == '1'
+"#,
+    )
+    .unwrap();
+    let mut seed_cfg = base_run_config(&lf_repo, &lf_cache, &python);
+    seed_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    let seed_out = execute_unified_run(&UnifiedRunOptions {
+        run: seed_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(seed_out.report.exit_code, 1, "{:?}", seed_out.report);
+    assert_eq!(
+        (seed_out.report.passed, seed_out.report.failed),
+        (1, 1),
+        "{:?}",
+        seed_out.report.results
+    );
+
+    let mut lf_cfg = base_run_config(&lf_repo, &lf_cache, &python);
+    lf_cfg.last_failed = true;
+    lf_cfg.extra_pytest_args = vec!["-p".to_owned(), "xdist".to_owned()];
+    lf_cfg
+        .env_overrides
+        .insert("FAIL_IF_RERUN".to_owned(), "1".to_owned());
+    lf_cfg
+        .env_overrides
+        .insert("FIX_TARGET".to_owned(), "1".to_owned());
+    let lf_out = execute_unified_run(&UnifiedRunOptions {
+        run: lf_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(lf_out.report.exit_code, 0, "{:?}", lf_out.report);
+    assert_eq!(
+        lf_out.report.collected_nodeids,
+        vec!["tests/test_lf_xdist.py::test_flaky_target"]
+    );
+    assert_eq!(
+        (lf_out.report.passed, lf_out.report.failed),
+        (1, 0),
+        "{:?}",
+        lf_out.report.results
+    );
+
+    // 6. `--backend=auto` tiny suite strips `-n 2` and runs serially without PYTEST_XDIST_WORKER.
     let tiny_repo = tmp.path().join("tiny_repo");
     fs::create_dir_all(tiny_repo.join("tests")).unwrap();
     fs::write(
