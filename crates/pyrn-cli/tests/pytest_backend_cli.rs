@@ -1,0 +1,330 @@
+//! End-to-end CLI tests for `--backend=auto|pyrn|pytest`, `.pyrn.toml` `[runner].backend`,
+//! and interactive/inspection flag passthrough (`--markers`, `--fixtures`, `--pdb`, `-- --trace`).
+
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn find_test_python() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRN_TEST_PYTHON")
+        && !p.trim().is_empty()
+    {
+        return Some(p);
+    }
+    for cand in ["python", "python3"] {
+        if Command::new(cand)
+            .args(["-c", "import pytest"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Some(cand.to_owned());
+        }
+    }
+    None
+}
+
+fn pyrn_cmd(cwd: &Path, cache: &Path, python: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyrn"));
+    cmd.current_dir(cwd)
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .env_remove("PYTEST_ADDOPTS")
+        .env_remove("PYTEST_PLUGINS")
+        .env("PYRN_PYTHON", python)
+        .env("PYRN_CACHE_DIR", cache);
+    cmd
+}
+
+#[test]
+fn cli_auto_backend_selects_pytest_for_tiny_cold_suite_and_reports_explicit_backends() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        repo.join("tests/test_tiny.py"),
+        "def test_1(): assert 1 == 1\ndef test_2(): assert 2 == 2\ndef test_3(): assert 3 == 3\n",
+    )
+    .unwrap();
+
+    // 1. Default `--backend=auto` on 1 file (3 cases) -> selects native `pytest`.
+    let auto_json = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--json"])
+        .output()
+        .unwrap();
+    assert!(auto_json.status.success(), "{auto_json:?}");
+    let doc: Value = serde_json::from_slice(&auto_json.stdout).unwrap();
+    assert_eq!(doc["backend"], "pytest", "{doc}");
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["receipt"]["tests_passed"], 3);
+    assert!(
+        doc["receipt"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("mode=pytest"),
+        "{doc}"
+    );
+
+    // 2. Explicit `--backend=pyrn` on 1 file -> runs PyRN workers and reports `pyrn` backend.
+    let pyrn_json = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--backend=pyrn", "--json"])
+        .output()
+        .unwrap();
+    assert!(pyrn_json.status.success(), "{pyrn_json:?}");
+    let doc: Value = serde_json::from_slice(&pyrn_json.stdout).unwrap();
+    assert_eq!(doc["backend"], "pyrn", "{doc}");
+    assert_eq!(doc["receipt"]["tests_passed"], 3);
+    assert!(
+        doc["receipt"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("mode=cold"),
+        "{doc}"
+    );
+
+    // 3. Explicit `--backend=pytest` reports `pytest` clearly in human output, NDJSON, and JUnit XML.
+    let junit_path = tmp.path().join("junit.xml");
+    let pytest_plain = pyrn_cmd(&repo, &cache, &python)
+        .args([
+            "--plain",
+            "run",
+            "--backend=pytest",
+            "--junitxml",
+            junit_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(pytest_plain.status.success(), "{pytest_plain:?}");
+    let stdout = String::from_utf8_lossy(&pytest_plain.stdout);
+    assert!(stdout.contains("pytest"), "{stdout}");
+    assert!(stdout.contains("3 passed"), "{stdout}");
+    let xml = fs::read_to_string(&junit_path).unwrap();
+    assert!(xml.contains("tests=\"3\""), "{xml}");
+    assert!(xml.contains("test_1"), "{xml}");
+
+    let pytest_ndjson = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--backend=pytest", "--ndjson"])
+        .output()
+        .unwrap();
+    assert!(pytest_ndjson.status.success(), "{pytest_ndjson:?}");
+    let events: Vec<Value> = String::from_utf8_lossy(&pytest_ndjson.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid NDJSON line"))
+        .collect();
+    assert_eq!(events[0]["type"], "run_started", "{events:?}");
+    assert_eq!(events[0]["mode"], "pytest", "{events:?}");
+    assert_eq!(events.last().unwrap()["type"], "run_finished", "{events:?}");
+    assert_eq!(events.last().unwrap()["passed"], 3, "{events:?}");
+
+    // 4. Adding 2 more files (total 3) makes `--backend=auto` switch to PyRN workers,
+    // while `--backend=pytest` stays on native pytest.
+    fs::write(repo.join("tests/test_b.py"), "def test_b(): pass\n").unwrap();
+    fs::write(repo.join("tests/test_c.py"), "def test_c(): pass\n").unwrap();
+    let auto_3 = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--json"])
+        .output()
+        .unwrap();
+    assert!(auto_3.status.success(), "{auto_3:?}");
+    let doc: Value = serde_json::from_slice(&auto_3.stdout).unwrap();
+    assert_eq!(doc["backend"], "pyrn", "{doc}");
+    assert_eq!(doc["receipt"]["tests_passed"], 5);
+
+    let explicit_3 = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--backend=pytest", "--json"])
+        .output()
+        .unwrap();
+    assert!(explicit_3.status.success(), "{explicit_3:?}");
+    let doc: Value = serde_json::from_slice(&explicit_3.stdout).unwrap();
+    assert_eq!(doc["backend"], "pytest", "{doc}");
+    assert_eq!(doc["receipt"]["tests_passed"], 5);
+}
+
+#[test]
+fn cli_interactive_and_inspection_flags_preserve_pytest_parity() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\nmarkers =\n    custom_tag: custom marker description\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("conftest.py"),
+        "import pytest\n\n@pytest.fixture\ndef sample_custom_fixture():\n    '''Custom fixture doc.'''\n    return 42\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_ok.py"),
+        "def test_pass(sample_custom_fixture):\n    assert sample_custom_fixture == 42\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("test_fail.py"),
+        "def test_fail():\n    assert False\n",
+    )
+    .unwrap();
+
+    // 1. `--markers` and `-- --markers`
+    for args in [&["run", "--markers"][..], &["run", "--", "--markers"]] {
+        let out = pyrn_cmd(&repo, &cache, &python)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("custom_tag"),
+            "{out:?}"
+        );
+    }
+
+    // 2. `--fixtures` and `-- --fixtures`
+    for args in [&["run", "--fixtures"][..], &["run", "--", "--fixtures"]] {
+        let out = pyrn_cmd(&repo, &cache, &python)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("sample_custom_fixture"),
+            "{out:?}"
+        );
+    }
+
+    // 3. `--pdb` / `-- --pdb` on a passing test exits 0 natively without blocking.
+    for args in [
+        &["run", "--pdb", "test_ok.py"][..],
+        &["run", "--", "--pdb", "test_ok.py"],
+    ] {
+        let out = pyrn_cmd(&repo, &cache, &python)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    // 4. `-- --pdb` on a failing test accepts interactive pdb stdin (`c\n` -> exit 1, `q\n` -> exit 2)
+    // matching vanilla `python -m pytest --pdb` parity.
+    for (input, expected_code) in [("c\n", 1), ("q\n", 2)] {
+        let mut child = pyrn_cmd(&repo, &cache, &python)
+            .args(["run", "--", "--pdb", "test_fail.py"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let pdb_out = child.wait_with_output().unwrap();
+        assert_eq!(
+            pdb_out.status.code(),
+            Some(expected_code),
+            "input={input:?}: {pdb_out:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&pdb_out.stdout).contains("(Pdb)"),
+            "{pdb_out:?}"
+        );
+    }
+
+    // 5. `-- --trace` enters pdb at test start and exits cleanly when fed `c\n`.
+    let mut trace_child = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--", "--trace", "test_ok.py"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    trace_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"c\n")
+        .unwrap();
+    let trace_out = trace_child.wait_with_output().unwrap();
+    assert_eq!(trace_out.status.code(), Some(0), "{trace_out:?}");
+
+    // 6. `--backend=pyrn` explicitly rejects `--pdb`, `-- --trace`, and `--fixtures` with exit code 2.
+    for args in [
+        &["run", "--backend=pyrn", "--pdb", "test_ok.py"][..],
+        &["run", "--backend=pyrn", "--", "--trace", "test_ok.py"],
+        &["run", "--backend=pyrn", "--fixtures"],
+    ] {
+        let out = pyrn_cmd(&repo, &cache, &python)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+    }
+}
+
+#[test]
+fn cli_pyrn_toml_backend_config_and_incompatible_flags() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join(".pyrn.toml"), "[runner]\nbackend = \"pytest\"\n").unwrap();
+    for i in 0..3 {
+        fs::write(
+            repo.join(format!("tests/test_{i}.py")),
+            format!("def test_{i}(): assert True\n"),
+        )
+        .unwrap();
+    }
+
+    // `pyrn config show --json` exposes configured `backend`.
+    let show = pyrn_cmd(&repo, &cache, &python)
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "{show:?}");
+    let show_doc: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_doc["config"]["backend"], "pytest");
+
+    // Default `pyrn run --json` inherits `[runner].backend = "pytest"`.
+    let inherited = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--json"])
+        .output()
+        .unwrap();
+    assert!(inherited.status.success(), "{inherited:?}");
+    let doc: Value = serde_json::from_slice(&inherited.stdout).unwrap();
+    assert_eq!(doc["backend"], "pytest", "{doc}");
+
+    // Explicit `--backend=pyrn` overrides `.pyrn.toml`.
+    let overridden = pyrn_cmd(&repo, &cache, &python)
+        .args(["run", "--backend=pyrn", "--json"])
+        .output()
+        .unwrap();
+    assert!(overridden.status.success(), "{overridden:?}");
+    let doc: Value = serde_json::from_slice(&overridden.stdout).unwrap();
+    assert_eq!(doc["backend"], "pyrn", "{doc}");
+
+    // `--backend=pytest` rejects PyRN-only execution flags (`--daemon`, `--cache`, `--tia`, `--trace`).
+    for flag in ["--daemon", "--cache", "--tia", "--trace"] {
+        let out = pyrn_cmd(&repo, &cache, &python)
+            .args(["run", "--backend=pytest", flag])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flag}: {out:?}");
+    }
+}

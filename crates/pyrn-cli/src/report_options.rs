@@ -278,15 +278,15 @@ pub(super) fn apply_configured_reports(
                 "--markers" => bail!(
                     "--markers lists markers without running tests. Remove it from addopts and pass it explicitly on the command line"
                 ),
-                "--pdb" | "--trace" => args.pdb = true,
+                "--fixtures" if explicit => args.list_pytest_fixtures = true,
+                "--fixtures-per-test" if explicit => args.list_pytest_fixtures_per_test = true,
+                "--fixtures" | "--fixtures-per-test" => bail!(
+                    "{flag} lists fixtures without running tests. Remove it from addopts and pass it explicitly on the command line"
+                ),
+                "--pdb" | "--trace" => args.pytest_interactive_debug = true,
                 _ => {}
             }
         }
-    }
-    if args.pdb {
-        bail!(
-            "interactive debugging requires a foreground terminal. Use python -m pytest --pdb or python -m pytest --trace"
-        );
     }
     let mut options = ReportOptions::default();
     options.read(config, report_dir)?;

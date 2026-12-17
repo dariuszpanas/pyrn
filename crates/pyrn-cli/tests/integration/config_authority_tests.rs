@@ -833,7 +833,11 @@ def test_sample(pytestconfig):
         listed.status.success() && String::from_utf8_lossy(&listed.stdout).contains("nested_info"),
         "{listed:?}"
     );
-    for args in [vec!["--pdb"], vec!["--", "--pdb"], vec!["--", "--trace"]] {
+    for args in [
+        vec!["--backend=pyrn", "--pdb"],
+        vec!["--backend=pyrn", "--", "--pdb"],
+        vec!["--backend=pyrn", "--", "--trace"],
+    ] {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(2), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("interactive debugging"));

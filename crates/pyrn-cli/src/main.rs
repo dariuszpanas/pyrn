@@ -30,10 +30,11 @@ use pyrn_core::{
     TreeSource, plan_python_tests, replay_git_history,
 };
 use pyrn_runner::{
-    CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures, RunConfig, RunReport,
-    TimingHistory, UnifiedRunOptions, UnifiedRunOutcome, analyze_plan_bottlenecks,
-    build_compact_receipt, clean_canonical_path, collect_doctor_report, daemon_status, daemon_stop,
-    detect_live_progress_enabled, emit_metrics_kv, execute_unified_run_with_empty_exit_code,
+    BackendMode, CacheLayout, DaemonResponse, DaemonServeConfig, LastFailedNoFailures,
+    NativePytestPassthroughConfig, RunConfig, RunReport, TimingHistory, UnifiedRunOptions,
+    UnifiedRunOutcome, analyze_plan_bottlenecks, build_compact_receipt, clean_canonical_path,
+    collect_doctor_report, daemon_status, daemon_stop, detect_live_progress_enabled,
+    emit_metrics_kv, execute_native_pytest_passthrough, execute_unified_run_with_empty_exit_code,
     format_metrics_kv, normalize_ignore_entries, open_cas_cache_recovering, remove_cas_db_files,
     resolve_python_exe_for_project, serve_daemon, write_junit_xml,
 };
@@ -100,6 +101,23 @@ enum ProgressArg {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BackendArg {
+    Auto,
+    Pyrn,
+    Pytest,
+}
+
+impl From<BackendArg> for BackendMode {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Auto => Self::Auto,
+            BackendArg::Pyrn => Self::Pyrn,
+            BackendArg::Pytest => Self::Pytest,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum LfnfArg {
     #[default]
@@ -145,6 +163,10 @@ struct RunArgs {
     /// Route test execution through a running warm persistent daemon (`pyrn daemon start`).
     #[arg(long)]
     daemon: bool,
+
+    /// Execution backend (`auto`, `pyrn`, or `pytest`). Defaults to `[runner].backend` in `.pyrn.toml` (`auto`).
+    #[arg(long, value_enum)]
+    backend: Option<BackendArg>,
 
     /// Cache & daemon isolation role (`agent` or `verify`).
     #[arg(long, default_value = "agent")]
@@ -292,6 +314,12 @@ struct RunArgs {
     #[arg(long, hide = true)]
     list_pytest_markers: bool,
 
+    #[arg(long = "fixtures", hide = true)]
+    list_pytest_fixtures: bool,
+
+    #[arg(long = "fixtures-per-test", hide = true)]
+    list_pytest_fixtures_per_test: bool,
+
     /// Load a pytest plugin or disable it with no:NAME (repeatable).
     #[arg(short = 'p', value_name = "PLUGIN")]
     plugins: Vec<String>,
@@ -310,6 +338,9 @@ struct RunArgs {
 
     #[arg(long, hide = true)]
     pdb: bool,
+
+    #[arg(skip)]
+    pytest_interactive_debug: bool,
 
     /// Pytest keyword expression (`-k`).
     #[arg(short = 'k', long = "keyword")]
@@ -1154,9 +1185,11 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         &mut args.extra_pytest_args,
         env_addopts.as_deref(),
     )?;
-    // A marker listing runs pytest in the original invocation directory,
-    // while worker targets are made project-relative during resolution.
+    // Interactive and inspection invocations run pytest in the original invocation directory,
+    // while worker targets and ignores are made project-relative during resolution.
     let original_targets = args.targets.clone();
+    let original_ignore = args.ignore.clone();
+    let original_ignore_glob = args.ignore_glob.clone();
     let (project_root, invocation_dir) = run_location::resolve(&mut args)?;
     let report_dir = invocation_dir
         .as_ref()
@@ -1167,37 +1200,163 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         &report_dir,
         env_addopts.as_deref(),
     )?;
-    if args.list_pytest_markers {
+    let project_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
+    let requested_backend = args
+        .backend
+        .map(BackendMode::from)
+        .unwrap_or(project_pyrn_cfg.backend);
+    let wants_markers = args.list_pytest_markers;
+    let wants_fixtures = args.list_pytest_fixtures || args.list_pytest_fixtures_per_test;
+    let wants_debug = args.pdb || args.pytest_interactive_debug;
+    if wants_markers || wants_fixtures || wants_debug {
+        if requested_backend == BackendMode::Pyrn {
+            if wants_debug {
+                bail!(
+                    "interactive debugging requires a foreground terminal and native pytest. Use --backend=auto, --backend=pytest, or python -m pytest --pdb / --trace"
+                );
+            }
+            bail!(
+                "pytest --markers / --fixtures requires native pytest. Use --backend=auto or --backend=pytest"
+            );
+        }
         if args.json || args.ndjson || args.json_out.is_some() {
-            bail!("pytest --markers produces text. Remove JSON output options to list markers");
+            if wants_debug {
+                bail!(
+                    "interactive debugging (--pdb / --trace) requires a foreground terminal and cannot be combined with JSON/NDJSON output"
+                );
+            }
+            bail!(
+                "pytest --markers / --fixtures produces text. Remove JSON output options to list markers or fixtures"
+            );
+        }
+        if args.daemon
+            || args.cache
+            || args.tia
+            || args.base.is_some()
+            || !args.changed.is_empty()
+            || args.trace
+            || args.trace_out.is_some()
+            || args.reruns > 0
+        {
+            bail!(
+                "interactive debugging or pytest inspection flags cannot be combined with --daemon, --cache, --tia, --trace, or --reruns"
+            );
         }
         let python = resolve_python_exe(&project_root, args.python.as_deref())?;
-        if let Err(error) = pyrn_runner::diagnostics::check_runtime(&project_root, &python).await {
+        if requested_backend != BackendMode::Pytest
+            && let Err(error) =
+                pyrn_runner::diagnostics::check_runtime(&project_root, &python).await
+        {
             return Ok(runtime_error("run", false, &error));
         }
-        let mut cmd = std::process::Command::new(python);
-        cmd.current_dir(report_dir)
-            .args(["-m", "pytest", "--markers"]);
-        if let Some(file) = args.config_file {
-            cmd.arg("-c").arg(file);
+        let capture_method = match args.capture.as_deref() {
+            Some(raw) => Some(validate_capture_method(raw)?),
+            None => None,
+        };
+        let mut passthrough_args = Vec::new();
+        if wants_markers && !args.extra_pytest_args.iter().any(|a| a == "--markers") {
+            passthrough_args.push("--markers".to_owned());
+        }
+        if args.list_pytest_fixtures && !args.extra_pytest_args.iter().any(|a| a == "--fixtures") {
+            passthrough_args.push("--fixtures".to_owned());
+        }
+        if args.list_pytest_fixtures_per_test
+            && !args
+                .extra_pytest_args
+                .iter()
+                .any(|a| a == "--fixtures-per-test")
+        {
+            passthrough_args.push("--fixtures-per-test".to_owned());
+        }
+        if args.pdb && !args.extra_pytest_args.iter().any(|a| a == "--pdb") {
+            passthrough_args.push("--pdb".to_owned());
+        }
+        if let Some(markers) = args.markers {
+            passthrough_args.extend(["-m".to_owned(), markers]);
+        }
+        if let Some(keyword) = args.keyword {
+            passthrough_args.extend(["-k".to_owned(), keyword]);
+        }
+        if args.exitfirst {
+            passthrough_args.push("-x".to_owned());
+        } else if let Some(maxfail) = args.maxfail.filter(|&n| n > 0) {
+            passthrough_args.push(format!("--maxfail={maxfail}"));
+        }
+        if args.collect_only {
+            passthrough_args.push("--collect-only".to_owned());
         }
         for plugin in args.plugins {
-            cmd.arg("-p").arg(plugin);
+            passthrough_args.extend(["-p".to_owned(), plugin]);
+        }
+        if args.showlocals {
+            passthrough_args.push("--showlocals".to_owned());
+        }
+        if let Some(chars) = args.report_chars {
+            passthrough_args.push(format!("-r{chars}"));
+        }
+        if let Some(color) = args.color {
+            passthrough_args.push(format!("--color={color}"));
+        }
+        if args.tb == TracebackStyle::Native {
+            passthrough_args.push("--tb=native".to_owned());
+        }
+        passthrough_args.extend(std::iter::repeat_n(
+            "-q".to_owned(),
+            usize::from(args.quiet),
+        ));
+        passthrough_args.extend(std::iter::repeat_n(
+            "-v".to_owned(),
+            usize::from(args.verbose),
+        ));
+        for item in args.deselect {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.extend(["--deselect".to_owned(), trimmed.to_owned()]);
+            }
         }
         for pair in args.override_ini {
-            cmd.arg("-o").arg(pair);
+            let trimmed = pair.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.extend(["-o".to_owned(), trimmed.to_owned()]);
+            }
         }
-        cmd.args(
-            args.extra_pytest_args
-                .into_iter()
-                .filter(|arg| arg != "--markers"),
-        );
-        cmd.args(original_targets);
-        return Ok(cmd
-            .status()
-            .context("list pytest markers")?
-            .code()
-            .unwrap_or(2));
+        for item in args.pythonwarnings {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.extend(["-W".to_owned(), trimmed.to_owned()]);
+            }
+        }
+        if let Some(method) = capture_method {
+            passthrough_args.push(format!("--capture={method}"));
+        }
+        if args.no_capture {
+            passthrough_args.push("-s".to_owned());
+        }
+        for item in original_ignore {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.push(format!("--ignore={trimmed}"));
+            }
+        }
+        for item in original_ignore_glob {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                passthrough_args.push(format!("--ignore-glob={trimmed}"));
+            }
+        }
+        passthrough_args.extend(args.extra_pytest_args);
+        passthrough_args.extend(original_targets);
+        return execute_native_pytest_passthrough(&NativePytestPassthroughConfig {
+            project_root,
+            cwd: report_dir,
+            python_exe: python,
+            config_file: args.config_file,
+            args: passthrough_args,
+            env_overrides: BTreeMap::new(),
+            interactive_tty: wants_debug,
+            pin_rootdir: invocation_dir.is_none(),
+        })
+        .await;
     }
     let role = SlotRole::parse(&args.role)?;
     let tier = ConfidenceTier::parse(&args.tier)?;
@@ -1418,7 +1577,10 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             return Err(error);
         }
     };
-    if let Err(error) = pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await {
+    if requested_backend != BackendMode::Pytest
+        && let Err(error) =
+            pyrn_runner::diagnostics::check_runtime(&project_root, &python_exe).await
+    {
         return Ok(runtime_error("run", args.json || args.ndjson, &error));
     }
     let opts = UnifiedRunOptions {
@@ -1478,6 +1640,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
             speculative_custom_files: None,
             explicit_init_paths: None,
         },
+        backend: args.backend.map(BackendMode::from),
         daemon: args.daemon,
         tia: tia_enabled,
         cache: args.cache,
@@ -1523,6 +1686,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         let mut envelope = json!({
             "schema_version": "pyrn.v1",
             "command": "run",
+            "backend": outcome.backend.as_str(),
             "ok": outcome.report.exit_code == 0,
             "exit_code": outcome.report.exit_code,
             "empty_selection": is_empty_selection,
@@ -2214,6 +2378,7 @@ tainted_markers = []\n\
 tainted_fixtures = [\"live_server\"]\n\
 \n\
 [runner]\n\
+# backend = \"auto\"  # Execution backend: \"auto\", \"pyrn\", or \"pytest\"\n\
 worker_mem_mb = 300\n\
 # xdist_worker_id = true  # Export PYTEST_XDIST_WORKER=gw<slot> for per-worker resources\n\
 # follow_python_children = true  # Verify inputs from supported pyrn.child calls\n\
@@ -2616,6 +2781,7 @@ mod tests {
             cache_seeded: 0,
             resource_budget: pyrn_runner::detect_worker_budget(None, Some(1), None),
             cas_reads_bypassed: false,
+            backend: BackendMode::Pyrn,
         };
         for redact in [false, true] {
             outcome.report.daemon_startup_env = Some(BTreeMap::from([(
@@ -3486,5 +3652,35 @@ mod tests {
         partial_out.render_plan_report(&partial_plan, SlotRole::Agent, false);
         let partial_s = partial_out.finish();
         assert!(partial_s.contains("-50.0% reduction"), "got:\n{partial_s}");
+    }
+
+    #[test]
+    fn parses_backend_and_inspection_flags_on_run() {
+        for (raw, expected) in [
+            ("auto", BackendArg::Auto),
+            ("pyrn", BackendArg::Pyrn),
+            ("pytest", BackendArg::Pytest),
+        ] {
+            let cli =
+                Cli::try_parse_from(["pyrn", "run", "--backend", raw]).expect("parse backend");
+            let Commands::Run(run) = cli.command else {
+                unreachable!();
+            };
+            assert_eq!(run.backend, Some(expected));
+        }
+
+        let default_cli = Cli::try_parse_from(["pyrn", "run"]).expect("parse default backend");
+        let Commands::Run(run) = default_cli.command else {
+            unreachable!();
+        };
+        assert_eq!(run.backend, None);
+
+        let inspect = Cli::try_parse_from(["pyrn", "run", "--fixtures", "--pdb"])
+            .expect("parse inspection flags");
+        let Commands::Run(run) = inspect.command else {
+            unreachable!();
+        };
+        assert!(run.list_pytest_fixtures);
+        assert!(run.pdb);
     }
 }

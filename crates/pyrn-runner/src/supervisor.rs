@@ -2906,7 +2906,7 @@ impl PoolExecState {
 /// Watches OS interruption signals (`SIGINT`/`SIGTERM` on Unix, `Ctrl-C` on Windows) so cold runs
 /// that isolate worker processes in dedicated process groups (`process_group(0)`) still terminate
 /// and reap every worker process group cleanly when interrupted.
-struct ColdInterruptWatcher {
+pub(crate) struct ColdInterruptWatcher {
     #[cfg(unix)]
     sigint: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
@@ -2915,7 +2915,7 @@ struct ColdInterruptWatcher {
 }
 
 impl ColdInterruptWatcher {
-    fn register(cancel_notify: Option<Arc<Notify>>) -> Self {
+    pub(crate) fn register(cancel_notify: Option<Arc<Notify>>) -> Self {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
@@ -2931,7 +2931,7 @@ impl ColdInterruptWatcher {
         }
     }
 
-    async fn recv(&mut self) {
+    pub(crate) async fn recv(&mut self) {
         let notify = self.cancel_notify.clone();
         let wait_notify = async move {
             match notify {

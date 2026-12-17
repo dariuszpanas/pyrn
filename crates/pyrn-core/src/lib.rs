@@ -30,7 +30,9 @@ pub mod cache;
 pub mod git_replay;
 
 // Ergonomic top-level re-exports for downstream crates (`pyrn-runner`, `pyrn-cli`, and embedders)
-pub use config::{ConftestPolicy, DEFAULT_NORECURSEDIRS, PyrnConfig, UnknownPathPolicy};
+pub use config::{
+    BackendMode, ConftestPolicy, DEFAULT_NORECURSEDIRS, PyrnConfig, UnknownPathPolicy,
+};
 pub use dynamic::{
     AggregatedDynamicDeps, DynamicTestTrace, DynamicTraceFile, DynamicTraceIndex, SharedFileTrace,
     TRACE_SCHEMA_VERSION_V2, base_nodeid, is_verified_cwd_abspath_backend,

@@ -26,6 +26,7 @@ mod item_checks;
 mod plugin_cache;
 pub mod progress;
 pub mod protocol;
+pub mod pytest_backend;
 pub mod resources;
 pub mod scheduler;
 pub mod supervisor;
@@ -80,6 +81,13 @@ pub use protocol::{
     ResourceLane, RunMetrics, RunReport, ScheduleDiagnostics, SlotRole, StreamEvent, TestOutcome,
     TestRecord, WarningRecord, WorkerCommand, WorkerEvent, WorkerStats,
 };
+pub use pyrn_core::BackendMode;
+pub use pytest_backend::{
+    AUTO_TINY_MAX_TEST_FILES, BackendSelectionInputs, NativePytestPassthroughConfig,
+    NativePytestReason, SelectedBackend, count_candidate_test_files_up_to,
+    execute_native_pytest_passthrough, execute_native_pytest_run,
+    has_interactive_or_inspection_flag, select_execution_backend,
+};
 pub use resources::{
     DEFAULT_WORKER_MEM_MB, EffectiveWorkerBudget, HostConstraints, ResourceBudget,
     RunnerResourceConfig, detect_host_constraints, detect_worker_budget,
@@ -120,6 +128,9 @@ use std::time::Instant;
 #[derive(Clone, Debug, Default)]
 pub struct UnifiedRunOptions {
     pub run: RunConfig,
+    /// Explicit execution backend override (`None` inherits `[runner].backend` from `.pyrn.toml`,
+    /// defaulting to `BackendMode::Auto`).
+    pub backend: Option<BackendMode>,
     /// Route execution misses through an already-running warm persistent daemon.
     pub daemon: bool,
     /// Enable symbol-level Test Impact Analysis via `pyrn-core`.
@@ -161,6 +172,8 @@ pub struct UnifiedRunOutcome {
     /// True when `--cache` was enabled but CAS reads were bypassed fail-closed (e.g. TIA
     /// `FullVerified` fallback or un-fingerprintable runtime environment).
     pub cas_reads_bypassed: bool,
+    /// Concrete execution backend selected for this run (`BackendMode::Pyrn` or `BackendMode::Pytest`).
+    pub backend: BackendMode,
 }
 
 /// Remove a SQLite CAS database, its `-wal`/`-shm` sidecars, and any sibling `dynamic_traces_*.json`
@@ -415,6 +428,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         })?);
 
     let mut run_cfg = opts.run.clone();
+    let original_targets = opts.run.targets.clone();
     // Daemon and cache paths may defer NDJSON until the final report is ready.
     // Keep human progress off even if the inner run disables event streaming.
     if run_cfg.ndjson {
@@ -555,6 +569,29 @@ pub async fn execute_unified_run_with_empty_exit_code(
         0
     };
     let cand_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
+    let requested_backend = opts.backend.unwrap_or(cand_pyrn_cfg.backend);
+    let backend_inputs = pytest_backend::BackendSelectionInputs {
+        requested: requested_backend,
+        daemon: opts.daemon,
+        cache: opts.cache,
+        tia: opts.tia,
+        trace: run_cfg.trace || opts.trace_out.is_some(),
+        reruns: run_cfg.reruns,
+        last_failed: run_cfg.last_failed,
+        failed_first: run_cfg.failed_first,
+        workers: run_cfg.workers,
+        interactive_or_inspection: false,
+        extra_pytest_args: &run_cfg.extra_pytest_args,
+    };
+    let explicit_pytest_selected = if requested_backend == BackendMode::Pytest {
+        let selected = pytest_backend::select_execution_backend(&backend_inputs, |_| 0)?;
+        match selected {
+            pytest_backend::SelectedBackend::Pytest(reason) => Some(reason),
+            pytest_backend::SelectedBackend::Pyrn => None,
+        }
+    } else {
+        None
+    };
     let resource_budget = detect_worker_budget(Some(&project_root), run_cfg.workers, None);
 
     let mut combined_overrides = run_cfg.env_overrides.clone();
@@ -613,6 +650,62 @@ pub async fn execute_unified_run_with_empty_exit_code(
         }
         Err(error) => return Err(error),
     };
+
+    if let Some(reason) = explicit_pytest_selected {
+        let emit_ndjson = run_cfg.ndjson;
+        let mut exec_cfg = run_cfg.clone();
+        exec_cfg.env_overrides = combined_overrides;
+        let (mut report, streamed_live) = pytest_backend::execute_native_pytest_run_defer_finish(
+            &exec_cfg,
+            &cand_pyrn_cfg,
+            &original_targets,
+            &layout,
+            &resource_budget,
+            reason,
+            empty_exit_code,
+            0,
+        )
+        .await?;
+        report.trace_load_ms = trace_in_load_ms;
+        report.bottlenecks = analyze_run_bottlenecks(
+            &report,
+            &RunBottleneckContext {
+                impact: None,
+                cache_enabled: false,
+                collect_only: run_cfg.collect_only,
+                available_workers: Some(resource_budget.selected_workers),
+                static_tests_total: None,
+                post_trace_tainted: None,
+                cache_seeded: 0,
+                top_taint_reasons: &[],
+                extra_pytest_args: &run_cfg.extra_pytest_args,
+            },
+        );
+        if emit_ndjson {
+            if streamed_live {
+                emit_ndjson_run_finished(&report);
+            } else {
+                emit_ndjson_from_report(&report, &project_root);
+            }
+        }
+        let mut resource_budget = resource_budget;
+        if let Some(schedule) = &report.schedule_diagnostics {
+            resource_budget.scheduled_units = Some(schedule.scheduled_units);
+            resource_budget.selected_workers = report.workers_requested;
+            resource_budget
+                .limiting_factor
+                .clone_from(&report.worker_limit_reason);
+        }
+        return Ok(UnifiedRunOutcome {
+            report,
+            impact: None,
+            env_fingerprint: layout.env_fingerprint,
+            cache_seeded: 0,
+            resource_budget,
+            cas_reads_bypassed: false,
+            backend: BackendMode::Pytest,
+        });
+    }
 
     // Stepwise needs pytest's full collection to validate its resume point.
     // Use the same authoritative configuration as normal impact selection.
@@ -686,6 +779,82 @@ pub async fn execute_unified_run_with_empty_exit_code(
         );
     }
     let mut resolved_targets = discovery::resolve_run_targets(&project_root, &run_cfg.targets)?;
+    let t_backend_sel = Instant::now();
+    let selected_backend = pytest_backend::select_execution_backend(&backend_inputs, |limit| {
+        let mut eff_base = cand_pyrn_cfg.clone();
+        let norm_ignores = normalize_ignore_entries(&project_root, &run_cfg.ignore);
+        eff_base.extend_ignores(&norm_ignores, &run_cfg.ignore_globs);
+        let (eff_cfg, doctest_modules) = discovery::apply_pytest_cli_overrides_with_env_addopts(
+            &project_root,
+            &eff_base,
+            run_cfg.config_file.as_deref(),
+            &run_cfg.extra_pytest_args,
+            env_addopts,
+        );
+        pytest_backend::count_candidate_test_files_up_to(
+            &project_root,
+            &eff_cfg,
+            &resolved_targets,
+            doctest_modules,
+            limit,
+        )
+    })?;
+    if let pytest_backend::SelectedBackend::Pytest(reason) = selected_backend {
+        let discovery_ms = t_backend_sel.elapsed().as_millis() as u64;
+        let emit_ndjson = run_cfg.ndjson;
+        let mut exec_cfg = run_cfg.clone();
+        exec_cfg.env_overrides = combined_overrides;
+        let (mut report, streamed_live) = pytest_backend::execute_native_pytest_run_defer_finish(
+            &exec_cfg,
+            &cand_pyrn_cfg,
+            &original_targets,
+            &layout,
+            &resource_budget,
+            reason,
+            empty_exit_code,
+            discovery_ms,
+        )
+        .await?;
+        report.trace_load_ms = trace_in_load_ms;
+        report.bottlenecks = analyze_run_bottlenecks(
+            &report,
+            &RunBottleneckContext {
+                impact: None,
+                cache_enabled: false,
+                collect_only: run_cfg.collect_only,
+                available_workers: Some(resource_budget.selected_workers),
+                static_tests_total: None,
+                post_trace_tainted: None,
+                cache_seeded: 0,
+                top_taint_reasons: &[],
+                extra_pytest_args: &run_cfg.extra_pytest_args,
+            },
+        );
+        if emit_ndjson {
+            if streamed_live {
+                emit_ndjson_run_finished(&report);
+            } else {
+                emit_ndjson_from_report(&report, &project_root);
+            }
+        }
+        let mut resource_budget = resource_budget;
+        if let Some(schedule) = &report.schedule_diagnostics {
+            resource_budget.scheduled_units = Some(schedule.scheduled_units);
+            resource_budget.selected_workers = report.workers_requested;
+            resource_budget
+                .limiting_factor
+                .clone_from(&report.worker_limit_reason);
+        }
+        return Ok(UnifiedRunOutcome {
+            report,
+            impact: None,
+            env_fingerprint: layout.env_fingerprint,
+            cache_seeded: 0,
+            resource_budget,
+            cas_reads_bypassed: false,
+            backend: BackendMode::Pytest,
+        });
+    }
     let stepwise = (opts.tia || opts.cache) && sources.into_iter().any(discovery::wants_stepwise);
 
     if (!opts.tia && !opts.cache) || stepwise {
@@ -792,6 +961,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             cache_seeded: 0,
             resource_budget,
             cas_reads_bypassed: stepwise && opts.cache && !run_cfg.collect_only,
+            backend: BackendMode::Pyrn,
         });
     }
 
@@ -846,6 +1016,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
                     cache_seeded: 0,
                     resource_budget,
                     cas_reads_bypassed: false,
+                    backend: BackendMode::Pyrn,
                 });
             }
         } else {
@@ -3164,6 +3335,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         cache_seeded,
         resource_budget,
         cas_reads_bypassed,
+        backend: BackendMode::Pyrn,
     })
 }
 

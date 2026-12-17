@@ -23,6 +23,50 @@ pub enum ConftestPolicy {
     StrictAllImports,
 }
 
+/// Execution backend selection for `pyrn run`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendMode {
+    /// Automatically route interactive/inspection flags and tiny cold runs to native `pytest`,
+    /// while using PyRN's isolated worker engine for multi-file, TIA, cached, or daemon runs.
+    #[default]
+    Auto,
+    /// Execute via PyRN's isolated worker engine (cold pool or warm daemon).
+    Pyrn,
+    /// Execute directly via native `python -m pytest` without starting PyRN workers.
+    Pytest,
+}
+
+impl BackendMode {
+    /// Canonical lowercase CLI/config name (`"auto"`, `"pyrn"`, or `"pytest"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Pyrn => "pyrn",
+            Self::Pytest => "pytest",
+        }
+    }
+
+    /// Parse a backend name from CLI or configuration input.
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "pyrn" => Ok(Self::Pyrn),
+            "pytest" => Ok(Self::Pytest),
+            other => {
+                anyhow::bail!("invalid backend '{other}' (expected 'auto', 'pyrn', or 'pytest')")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for BackendMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Fail-closed policy for changed files matching neither a Python module nor a known asset edge.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,6 +197,9 @@ pub struct PyrnConfig {
     /// Verify input receipts from isolated `pyrn.child` launches.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_python_children: bool,
+    /// Execution backend for `pyrn run` (`auto`, `pyrn`, or `pytest`, configured via `[runner].backend`).
+    #[serde(default)]
+    pub backend: BackendMode,
     /// Optional hard cap on worker count (`[runner].max_workers` or top-level `max_workers`).
     pub max_workers: Option<usize>,
     /// Estimated per-worker memory budget in MiB for container OOM protection (default 300 MiB).
@@ -219,6 +266,7 @@ impl Default for PyrnConfig {
             implicit_fixture_requests: false,
             xdist_worker_id: false,
             follow_python_children: false,
+            backend: BackendMode::Auto,
             max_workers: None,
             worker_mem_mb: None,
             env_allowlist_prefixes: vec!["DJANGO_".to_string()],
@@ -266,6 +314,8 @@ struct PyrnTomlFile {
     #[serde(default)]
     ignore_globs: Option<Vec<String>>,
     #[serde(default)]
+    backend: Option<BackendMode>,
+    #[serde(default)]
     max_workers: Option<usize>,
     #[serde(default)]
     worker_mem_mb: Option<u64>,
@@ -292,6 +342,8 @@ struct PyrnTomlFile {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PyrnRunnerSection {
+    #[serde(default)]
+    backend: Option<BackendMode>,
     #[serde(default)]
     non_fixture_imports: Option<Vec<String>>,
     #[serde(default)]
@@ -1021,6 +1073,9 @@ impl PyrnConfig {
         if let Some(v) = parsed.ignore_globs {
             self.ignore_globs = v;
         }
+        if let Some(v) = parsed.backend {
+            self.backend = v;
+        }
         if let Some(v) = parsed.max_workers {
             self.max_workers = Some(v);
         }
@@ -1049,6 +1104,9 @@ impl PyrnConfig {
             self.symbol_level_tia = v;
         }
         if let Some(runner) = parsed.runner {
+            if let Some(v) = runner.backend {
+                self.backend = v;
+            }
             if let Some(names) = runner.non_fixture_imports {
                 if let Some(invalid) = names.iter().find(|name| {
                     !name.contains('.') || !name.split('.').all(crate::parser::is_valid_py_ident)
@@ -1244,7 +1302,9 @@ impl PyrnConfig {
             .any(|pat| matches_pytest_path(pat, fname, Some(rel_path)))
     }
 
-    pub(crate) fn matches_doctest_filename(&self, rel_path: &str) -> bool {
+    /// Check whether a repository-relative path matches configured `doctest_globs` (default `["test*.txt"]`).
+    #[must_use]
+    pub fn matches_doctest_filename(&self, rel_path: &str) -> bool {
         let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);
         self.doctest_globs
             .iter()
@@ -3773,4 +3833,40 @@ pub fn simple_glob_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod backend_config_tests {
+    use super::*;
+    use crate::tree::InMemoryTree;
+
+    #[test]
+    fn backend_mode_defaults_to_auto_and_loads_from_pyrn_toml_and_pyproject() {
+        let empty = InMemoryTree::default();
+        let cfg = PyrnConfig::try_from_tree(&empty).unwrap();
+        assert_eq!(cfg.backend, BackendMode::Auto);
+
+        let mut pyproj = InMemoryTree::default();
+        pyproj.insert(
+            "pyproject.toml",
+            b"[tool.pyrn.runner]\nbackend = \"pytest\"\n".to_vec(),
+        );
+        let cfg = PyrnConfig::try_from_tree(&pyproj).unwrap();
+        assert_eq!(cfg.backend, BackendMode::Pytest);
+
+        let mut override_tree = pyproj.clone();
+        override_tree.insert(".pyrn.toml", b"[runner]\nbackend = \"pyrn\"\n".to_vec());
+        let cfg = PyrnConfig::try_from_tree(&override_tree).unwrap();
+        assert_eq!(cfg.backend, BackendMode::Pyrn);
+
+        let mut invalid = InMemoryTree::default();
+        invalid.insert(".pyrn.toml", b"[runner]\nbackend = \"bogus\"\n".to_vec());
+        let err = PyrnConfig::try_from_tree(&invalid).unwrap_err();
+        assert!(err.to_string().contains("bogus"), "{err}");
+
+        assert_eq!(BackendMode::parse("AUTO").unwrap(), BackendMode::Auto);
+        assert_eq!(BackendMode::parse("pyrn").unwrap(), BackendMode::Pyrn);
+        assert_eq!(BackendMode::parse("Pytest").unwrap(), BackendMode::Pytest);
+        assert!(BackendMode::parse("other").is_err());
+    }
 }

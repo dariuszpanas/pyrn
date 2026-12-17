@@ -1,0 +1,2260 @@
+//! Native `python -m pytest` execution backend for `--backend=auto|pyrn|pytest`.
+//!
+//! Provides two execution paths without starting PyRN worker pools:
+//! - **Interactive / inspection passthrough** (`--pdb`, `--markers`, `--fixtures`, `-- --trace`):
+//!   spawns `python -m pytest` directly with inherited TTY stdio, caller CWD, resolved interpreter,
+//!   and process-tree cleanup (`pyrn-win32` Job Objects on Windows).
+//! - **Structured native execution** (explicit `--backend=pytest` or `Auto` tiny cold runs of
+//!   `<= 2` discovered test files): runs `pytest.main(...)` in-process via a minimal self-contained
+//!   plugin to capture normalized outcomes, timings, warnings, collection skips/errors, and optional
+//!   `coverage.py` (`COVERAGE_CORE=sysmon`) data under PyRN's unified `RunReport` contract.
+
+use crate::discovery::{
+    ResolvedTargets, configured_pytest_args, shlex_quote_ini_token, split_shell_tokens,
+    strip_conflicting_short_cluster, to_rel_posix,
+};
+use crate::env_fp::{INVOCATION_DIR_KEY, env_get, resolve_python_exe_for_project};
+use crate::isolation::{
+    CacheLayout, clean_canonical_path, generate_auth_token,
+    merge_and_report_coverage_shards_with_env, resolve_cov_config, validate_cov_fail_under,
+    validate_cov_filters, validate_cov_report_specs,
+};
+use crate::progress::LiveProgress;
+use crate::protocol::{
+    ExecVerdict, LastFailedNoFailures, ResourceLane, RunReport, ScheduleDiagnostics, StreamEvent,
+    TestOutcome, TestRecord, WarningRecord, WorkerStats,
+};
+use crate::resources::ResourceBudget;
+use crate::scheduler::LastFailedStore;
+use crate::supervisor::{
+    ColdInterruptWatcher, ENV_REMOVE_SENTINEL, RunConfig, apply_coverage_reports, compute_verdict,
+    emit_stream, empty_report, kill_process_tree,
+};
+use anyhow::{Context, Result, bail};
+use pyrn_core::config::{BackendMode, PyrnConfig};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::process::{Child, Command};
+use walkdir::WalkDir;
+
+/// Maximum number of discovered test files automatically routed to native `pytest` in `Auto` mode.
+pub const AUTO_TINY_MAX_TEST_FILES: usize = 2;
+
+const NATIVE_REPORT_PATH_ENV: &str = "_PYRN_NATIVE_PYTEST_REPORT_PATH";
+const NATIVE_CFG_JSON_ENV: &str = "_PYRN_NATIVE_PYTEST_CFG";
+const MAX_LIVE_EVENT_LINE_BYTES: usize = 64 * 1024;
+const MAX_LIVE_AUTH_ATTEMPTS: usize = 8;
+const MAX_CAPTURED_PIPE_BYTES: usize = 1024 * 1024;
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<tokio::net::TcpStream>,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    buf.clear();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', buf).await?;
+    if n == 0 {
+        return Ok(false);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "live event line exceeded maximum allowed size",
+        ));
+    }
+    Ok(true)
+}
+
+async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> String {
+    let mut retained: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if n >= max_bytes {
+                    retained.clear();
+                    retained.extend_from_slice(&chunk[n - max_bytes..n]);
+                } else {
+                    let overflow = retained.len().saturating_add(n).saturating_sub(max_bytes);
+                    if overflow > 0 {
+                        retained.drain(..overflow);
+                    }
+                    retained.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&retained).into_owned()
+}
+
+/// Minimal embedded Python runner that drives `pytest.main(argv, plugins=[...])` directly in a
+/// single process without starting PyRN's worker pool, TCP IPC, or sandbox layers.
+const NATIVE_PYTEST_RUNNER_PY: &str = r#"from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def _strip_runner_from_sys_path() -> None:
+    runner_dir = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+    safe_path = bool(os.environ.get("PYTHONSAFEPATH")) or bool(getattr(sys.flags, "safe_path", False))
+    kept: list[str] = []
+    for entry in sys.path:
+        try:
+            if entry and os.path.normcase(os.path.abspath(entry)) == runner_dir:
+                continue
+        except OSError:
+            pass
+        kept.append(entry)
+    sys.path[:] = kept
+    if not safe_path:
+        cwd = os.getcwd()
+        if "" not in sys.path and cwd not in sys.path:
+            sys.path.insert(0, cwd)
+
+
+def _norm_repo_rel(path_str: str, root_str: str, root_lower: str) -> str:
+    if not path_str:
+        return ""
+    try:
+        abs_p = os.path.abspath(path_str)
+    except OSError:
+        return path_str.replace("\\", "/")
+    if sys.platform == "win32":
+        low = abs_p.lower()
+        if low.startswith(root_lower):
+            return abs_p[len(root_str) :].replace("\\", "/")
+    else:
+        if abs_p.startswith(root_str):
+            return abs_p[len(root_str) :].replace("\\", "/")
+    return path_str.replace("\\", "/")
+
+
+def _extract_skip_reason(longrepr: Any) -> str:
+    if isinstance(longrepr, tuple) and len(longrepr) >= 3:
+        msg = str(longrepr[2]).strip()
+        if msg.startswith("Skipped:"):
+            msg = msg[len("Skipped:") :].strip()
+        return msg or "skipped"
+    text = str(longrepr or "").strip()
+    if text.startswith("Skipped:"):
+        text = text[len("Skipped:") :].strip()
+    return text or "skipped"
+
+
+def _format_report_failure(report: Any) -> str:
+    text = getattr(report, "longreprtext", None)
+    if not isinstance(text, str) or not text:
+        lr = getattr(report, "longrepr", None)
+        text = "" if lr is None else str(lr)
+    parts: list[str] = []
+    if text:
+        parts.append(text.rstrip())
+    for header, content in getattr(report, "sections", ()) or ():
+        if content:
+            parts.append(f"--- {header} ---\n{str(content).rstrip()}")
+    return "\n".join(parts)
+
+
+def _format_xfail_reason(report: Any) -> str:
+    reason = str(getattr(report, "wasxfail", "") or "").strip()
+    if reason:
+        if reason.startswith("reason:"):
+            return reason
+        return f"XFAIL: {reason}"
+    text = _format_report_failure(report)
+    return text or "xfail"
+
+
+def _start_coverage(cfg: dict[str, Any], runner_file: str) -> Any:
+    cov_data_file = cfg.get("cov_data_file")
+    if not cov_data_file:
+        return None
+    import coverage
+
+    Path(cov_data_file).parent.mkdir(parents=True, exist_ok=True)
+    cov_source = [s.strip() for s in cfg.get("cov_source") or () if isinstance(s, str) and s.strip()]
+    cov_include = [s.strip() for s in cfg.get("cov_include") or () if isinstance(s, str) and s.strip()]
+    cov_omit = [s.strip() for s in cfg.get("cov_omit") or () if isinstance(s, str) and s.strip()]
+    cov_config = cfg.get("cov_config")
+    cov_branch = bool(cfg.get("cov_branch", False))
+    kwargs: dict[str, Any] = {
+        "data_file": cov_data_file,
+        "data_suffix": False,
+        "config_file": cov_config if cov_config else True,
+    }
+    if cov_branch:
+        kwargs["branch"] = True
+    if cov_source:
+        kwargs["source"] = cov_source
+        kwargs["source_pkgs"] = []
+    elif cov_include:
+        kwargs["source"] = []
+        kwargs["source_pkgs"] = []
+        kwargs["include"] = cov_include
+    if cov_omit:
+        kwargs["omit"] = cov_omit
+    controller = coverage.Coverage(**kwargs)
+    monitor = getattr(sys, "monitoring", None)
+    if monitor is not None and all(
+        monitor.get_tool(slot) is not None
+        for slot in range(monitor.COVERAGE_ID, monitor.OPTIMIZER_ID + 1)
+    ):
+        if hasattr(controller.config, "core"):
+            if controller.get_option("run:core") in (None, "sysmon"):
+                controller.set_option("run:core", "ctrace")
+        elif os.environ.get("COVERAGE_CORE") in (None, "sysmon"):
+            controller.set_option("run:timid", True)
+    configured_omit = list(controller.get_option("run:omit") or [])
+    for omit_entry in (runner_file, os.path.realpath(runner_file)):
+        if omit_entry and omit_entry not in configured_omit:
+            configured_omit.append(omit_entry)
+    controller.set_option("run:omit", configured_omit)
+    controller.start()
+    return controller
+
+
+class _LiveStream:
+    def __init__(self, port: int, token: str) -> None:
+        self._sock: Any = None
+        self._fp: Any = None
+        if port > 0 and token:
+            try:
+                import socket
+
+                sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self._sock = sock
+                self._fp = sock.makefile("w", encoding="utf-8", buffering=1)
+                self.send({"type": "auth", "token": token})
+            except Exception:
+                self.close()
+
+    def send(self, payload: dict[str, Any]) -> None:
+        if self._fp is None:
+            return
+        try:
+            self._fp.write(json.dumps(payload, ensure_ascii=True) + "\n")
+            self._fp.flush()
+        except Exception:
+            self.close()
+
+    def close(self) -> None:
+        fp, self._fp = self._fp, None
+        sock, self._sock = self._sock, None
+        if fp is not None:
+            with contextlib.suppress(Exception):
+                fp.close()
+        if sock is not None:
+            with contextlib.suppress(Exception):
+                sock.close()
+
+
+class _PyrnNativePlugin:
+    MAX_WARNING_GROUPS = 200
+
+    def __init__(
+        self,
+        root_str: str,
+        root_lower: str,
+        silence_terminal: bool,
+        live_stream: _LiveStream | None = None,
+    ) -> None:
+        self.root_str = root_str
+        self.root_lower = root_lower
+        self.silence_terminal = silence_terminal
+        self.live_stream = live_stream
+        self.collect_start = time.perf_counter()
+        self.collect_ms = 0.0
+        self.collected_nodeids: list[str] = []
+        self.deselected = 0
+        self.collection_errors: list[str] = []
+        self.collection_skips: dict[str, str] = {}
+        self.records: dict[str, dict[str, Any]] = {}
+        self.emitted_live: set[str] = set()
+        self.warning_groups: dict[tuple[str, str, str, str, str, int], int] = {}
+        self.warnings_dropped = 0
+        self.warnings_suppressed = False
+
+    def pytest_configure(self, config: Any) -> None:
+        self.warnings_suppressed = bool(getattr(config.option, "disable_warnings", False))
+        if self.silence_terminal:
+            tr = config.pluginmanager.get_plugin("terminalreporter")
+            if tr is not None and hasattr(tr, "_tw"):
+                tr._tw._file = io.StringIO()
+
+    def pytest_sessionstart(self, session: Any) -> None:
+        self.collect_start = time.perf_counter()
+
+    def pytest_collection_finish(self, session: Any) -> None:
+        self.collect_ms = max(0.0, (time.perf_counter() - self.collect_start) * 1000.0)
+        self.collected_nodeids = [item.nodeid for item in getattr(session, "items", ()) or ()]
+        if self.live_stream is not None:
+            files = {nid.split("::", 1)[0] for nid in self.collected_nodeids if nid}
+            self.live_stream.send(
+                {
+                    "type": "collected",
+                    "count": len(self.collected_nodeids),
+                    "files": len(files),
+                }
+            )
+
+    def pytest_deselected(self, items: list[Any]) -> None:
+        self.deselected += len(items)
+
+    def pytest_collectreport(self, report: Any) -> None:
+        if report.failed:
+            text = _format_report_failure(report)
+            if text:
+                self.collection_errors.append(text)
+            if self.live_stream is not None:
+                self.live_stream.send({"type": "collect_error"})
+        elif report.skipped:
+            nodeid = str(getattr(report, "nodeid", "") or "")
+            if nodeid:
+                self.collection_skips[nodeid] = _extract_skip_reason(getattr(report, "longrepr", None))
+
+    def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
+        if self.live_stream is not None:
+            self.live_stream.send({"type": "test_started", "nodeid": nodeid})
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        nodeid = report.nodeid
+        rec = self.records.get(nodeid)
+        if rec is None:
+            rec = {
+                "nodeid": nodeid,
+                "outcome": None,
+                "setup_ms": 0.0,
+                "call_ms": 0.0,
+                "teardown_ms": 0.0,
+                "longrepr": None,
+            }
+            self.records[nodeid] = rec
+        dur_ms = float(getattr(report, "duration", 0.0) or 0.0) * 1000.0
+        when = report.when
+        if when == "setup":
+            rec["setup_ms"] += dur_ms
+            if report.skipped:
+                if hasattr(report, "wasxfail"):
+                    rec["outcome"] = "xfailed"
+                    rec["longrepr"] = _format_xfail_reason(report)
+                else:
+                    rec["outcome"] = "skipped"
+                    rec["longrepr"] = _extract_skip_reason(getattr(report, "longrepr", None))
+            elif report.failed:
+                rec["outcome"] = "error"
+                rec["longrepr"] = _format_report_failure(report)
+        elif when == "call":
+            rec["call_ms"] += dur_ms
+            if report.skipped:
+                if hasattr(report, "wasxfail"):
+                    rec["outcome"] = "xfailed"
+                    rec["longrepr"] = _format_xfail_reason(report)
+                else:
+                    rec["outcome"] = "skipped"
+                    rec["longrepr"] = _extract_skip_reason(getattr(report, "longrepr", None))
+            elif report.failed:
+                rec["outcome"] = "failed"
+                rec["longrepr"] = _format_report_failure(report)
+            elif report.passed:
+                rec["outcome"] = "xpassed" if hasattr(report, "wasxfail") else "passed"
+        elif when == "teardown":
+            rec["teardown_ms"] += dur_ms
+            if report.failed:
+                td_err = _format_report_failure(report)
+                if rec["outcome"] in (None, "passed", "skipped", "xfailed", "xpassed"):
+                    rec["outcome"] = "error"
+                    rec["longrepr"] = td_err
+                elif td_err:
+                    prev = rec["longrepr"] or ""
+                    rec["longrepr"] = f"{prev}\n--- Teardown error ---\n{td_err}" if prev else td_err
+
+    def pytest_runtest_logfinish(self, nodeid: str, location: Any) -> None:
+        if self.live_stream is None or nodeid in self.emitted_live:
+            return
+        rec = self.records.get(nodeid)
+        if rec is None or rec["outcome"] is None:
+            return
+        self.emitted_live.add(nodeid)
+        duration_ms = max(
+            0.0,
+            float(rec["setup_ms"]) + float(rec["call_ms"]) + float(rec["teardown_ms"]),
+        )
+        self.live_stream.send(
+            {
+                "type": "test_finished",
+                "nodeid": nodeid,
+                "outcome": rec["outcome"],
+                "duration_ms": duration_ms,
+            }
+        )
+
+    def pytest_warning_recorded(
+        self,
+        warning_message: Any,
+        when: str,
+        nodeid: str,
+        location: Any,
+    ) -> None:
+        cat = getattr(warning_message, "category", None)
+        category = getattr(cat, "__name__", str(cat or "Warning"))
+        message = str(getattr(warning_message, "message", ""))
+        filename = _norm_repo_rel(
+            str(getattr(warning_message, "filename", "") or ""),
+            self.root_str,
+            self.root_lower,
+        )
+        lineno = int(getattr(warning_message, "lineno", 0) or 0)
+        key = (str(when or ""), str(nodeid or ""), category, message, filename, lineno)
+        if key in self.warning_groups:
+            self.warning_groups[key] += 1
+        elif len(self.warning_groups) < self.MAX_WARNING_GROUPS:
+            self.warning_groups[key] = 1
+        else:
+            self.warnings_dropped += 1
+
+    def pytest_internalerror(self, excrepr: Any, excinfo: Any) -> None:
+        text = str(excrepr or "").strip()
+        if text:
+            self.collection_errors.append(text)
+
+
+def _main() -> int:
+    report_path = os.environ.pop("_PYRN_NATIVE_PYTEST_REPORT_PATH", "")
+    raw_cfg = os.environ.pop("_PYRN_NATIVE_PYTEST_CFG", "{}")
+    cfg = json.loads(raw_cfg) if raw_cfg else {}
+    runner_file = os.path.abspath(__file__)
+    _strip_runner_from_sys_path()
+
+    argv = sys.argv[1:]
+    sys.argv = ["pytest", *argv]
+
+    root_s = os.path.abspath(cfg.get("project_root") or os.getcwd())
+    if not root_s.endswith(os.sep):
+        root_s = root_s + os.sep
+    root_lower = root_s.lower()
+
+    import pytest
+
+    cov = None
+    cov_error: str | None = None
+    cov_saved = False
+    try:
+        cov = _start_coverage(cfg, runner_file)
+    except Exception as exc:
+        cov_error = f"coverage initialization failed: {type(exc).__name__}: {exc}"
+
+    stream_port = int(cfg.get("stream_port") or 0)
+    stream_token = str(cfg.get("stream_token") or "")
+    live_stream = _LiveStream(stream_port, stream_token) if stream_port > 0 else None
+
+    plugin = _PyrnNativePlugin(
+        root_str=root_s,
+        root_lower=root_lower,
+        silence_terminal=bool(cfg.get("silence_terminal", False)),
+        live_stream=live_stream,
+    )
+    exit_code = 2
+    if cov_error is None:
+        try:
+            raw_code = pytest.main(argv, plugins=[plugin])
+            exit_code = int(raw_code)
+        except SystemExit as exc:
+            if isinstance(exc.code, int):
+                exit_code = exc.code
+            elif exc.code is None:
+                exit_code = 0
+            else:
+                exit_code = 1
+                plugin.collection_errors.append(str(exc.code))
+        finally:
+            if live_stream is not None:
+                live_stream.close()
+            if cov is not None:
+                with contextlib.suppress(Exception):
+                    cov.stop()
+                    cov.save()
+                    cov_saved = True
+    elif live_stream is not None:
+        live_stream.close()
+
+    results: list[dict[str, Any]] = []
+    for rec in plugin.records.values():
+        if rec["outcome"] is None:
+            continue
+        results.append(rec)
+
+    warnings_out = [
+        {
+            "when": when,
+            "nodeid": nodeid,
+            "category": category,
+            "message": message,
+            "filename": filename,
+            "lineno": lineno,
+            "count": count,
+        }
+        for (when, nodeid, category, message, filename, lineno), count in plugin.warning_groups.items()
+    ]
+
+    payload = {
+        "exit_code": exit_code,
+        "collect_ms": plugin.collect_ms,
+        "collected_nodeids": plugin.collected_nodeids,
+        "deselected": plugin.deselected,
+        "collection_errors": plugin.collection_errors,
+        "collection_skips": plugin.collection_skips,
+        "warnings": warnings_out,
+        "warnings_dropped": plugin.warnings_dropped,
+        "warnings_suppressed": plugin.warnings_suppressed,
+        "results": results,
+        "cov_saved": cov_saved,
+        "cov_error": cov_error,
+    }
+    if report_path:
+        with open(report_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
+"#;
+
+/// Reason why native `python -m pytest` execution was selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativePytestReason {
+    /// Explicit `--backend=pytest` or `.pyrn.toml` `[runner].backend = "pytest"`.
+    Explicit,
+    /// `Auto` mode routed a tiny cold run (`<= 2` discovered test files).
+    AutoTinyCold { discovered_files: usize },
+    /// `Auto` mode routed an interactive or inspection flag (`--pdb`, `--markers`, `--fixtures`, `-- --trace`).
+    AutoInteractive,
+}
+
+impl NativePytestReason {
+    /// Machine-readable `RunReport.worker_limit_reason` tag.
+    #[must_use]
+    pub const fn limit_reason(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit_pytest_backend",
+            Self::AutoTinyCold { .. } => "auto_native_pytest",
+            Self::AutoInteractive => "auto_interactive_pytest",
+        }
+    }
+}
+
+/// Resolved execution backend selected for a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedBackend {
+    /// PyRN isolated cold worker pool or warm daemon.
+    Pyrn,
+    /// Native `python -m pytest` process.
+    Pytest(NativePytestReason),
+}
+
+impl SelectedBackend {
+    /// Concrete `BackendMode` (`Pyrn` or `Pytest`).
+    #[must_use]
+    pub const fn mode(self) -> BackendMode {
+        match self {
+            Self::Pyrn => BackendMode::Pyrn,
+            Self::Pytest(_) => BackendMode::Pytest,
+        }
+    }
+}
+
+/// Inputs for deciding whether to execute via PyRN workers or native `python -m pytest`.
+#[derive(Clone, Copy, Debug)]
+pub struct BackendSelectionInputs<'a> {
+    pub requested: BackendMode,
+    pub daemon: bool,
+    pub cache: bool,
+    pub tia: bool,
+    pub trace: bool,
+    pub reruns: u32,
+    pub last_failed: bool,
+    pub failed_first: bool,
+    pub workers: Option<usize>,
+    pub interactive_or_inspection: bool,
+    pub extra_pytest_args: &'a [String],
+}
+
+/// Return `true` when pytest arguments contain an interactive or inspection flag
+/// (`--pdb`, `--trace`, `--markers`, `--fixtures`, `--fixtures-per-test`) before `--`.
+#[must_use]
+pub fn has_interactive_or_inspection_flag(args: &[String]) -> bool {
+    args.iter().take_while(|a| a.as_str() != "--").any(|flag| {
+        matches!(
+            flag.as_str(),
+            "--pdb" | "--trace" | "--markers" | "--fixtures" | "--fixtures-per-test"
+        )
+    })
+}
+
+/// Validate and select the concrete execution backend (`SelectedBackend::Pyrn` or
+/// `SelectedBackend::Pytest`) given the requested [`BackendMode`], run flags, and a lazy
+/// test-file counter (`count_files_up_to(limit)`).
+pub fn select_execution_backend<F>(
+    inputs: &BackendSelectionInputs<'_>,
+    count_files_up_to: F,
+) -> Result<SelectedBackend>
+where
+    F: FnOnce(usize) -> usize,
+{
+    let interactive = inputs.interactive_or_inspection
+        || has_interactive_or_inspection_flag(inputs.extra_pytest_args);
+
+    match inputs.requested {
+        BackendMode::Pytest => {
+            if inputs.daemon {
+                bail!(
+                    "--backend=pytest cannot be combined with --daemon (use --backend=pyrn or --backend=auto)"
+                );
+            }
+            if inputs.cache {
+                bail!(
+                    "--backend=pytest cannot be combined with --cache (use --backend=pyrn or --backend=auto)"
+                );
+            }
+            if inputs.tia {
+                bail!(
+                    "--backend=pytest cannot be combined with --tia/--base/--changed (use --backend=pyrn or --backend=auto)"
+                );
+            }
+            if inputs.trace {
+                bail!(
+                    "--backend=pytest cannot be combined with PyRN --trace/--trace-out (for pytest's debugger flag, pass -- --trace)"
+                );
+            }
+            if inputs.reruns > 0 {
+                bail!(
+                    "--backend=pytest does not support PyRN --reruns (use --backend=pyrn or --backend=auto)"
+                );
+            }
+            Ok(SelectedBackend::Pytest(NativePytestReason::Explicit))
+        }
+        BackendMode::Pyrn => {
+            if interactive {
+                bail!(
+                    "interactive debugging or pytest inspection flags (--pdb, --trace, --markers, --fixtures) require native pytest; use --backend=auto or --backend=pytest"
+                );
+            }
+            Ok(SelectedBackend::Pyrn)
+        }
+        BackendMode::Auto => {
+            if interactive {
+                if inputs.daemon || inputs.cache || inputs.tia {
+                    bail!(
+                        "interactive debugging or pytest inspection flags (--pdb, --trace, --markers, --fixtures) cannot be combined with --daemon, --cache, or --tia"
+                    );
+                }
+                return Ok(SelectedBackend::Pytest(NativePytestReason::AutoInteractive));
+            }
+            let eligible_for_tiny_cold = !inputs.daemon
+                && !inputs.cache
+                && !inputs.tia
+                && !inputs.trace
+                && inputs.reruns == 0
+                && !inputs.last_failed
+                && !inputs.failed_first
+                && !inputs.workers.is_some_and(|w| w > 1);
+            if !eligible_for_tiny_cold {
+                return Ok(SelectedBackend::Pyrn);
+            }
+            let threshold = AUTO_TINY_MAX_TEST_FILES + 1;
+            let count = count_files_up_to(threshold);
+            if count <= AUTO_TINY_MAX_TEST_FILES {
+                Ok(SelectedBackend::Pytest(NativePytestReason::AutoTinyCold {
+                    discovered_files: count,
+                }))
+            } else {
+                Ok(SelectedBackend::Pyrn)
+            }
+        }
+    }
+}
+
+/// Fast pure-Rust early-exit test-file counter used by `BackendMode::Auto`.
+///
+/// Stops walking as soon as `limit` distinct candidate test files are found (zero Python
+/// subprocesses, zero `site-packages` scanning).
+#[must_use]
+pub fn count_candidate_test_files_up_to(
+    project_root: &Path,
+    cfg: &PyrnConfig,
+    resolved_targets: &ResolvedTargets,
+    doctest_modules: bool,
+    limit: usize,
+) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    for file in &resolved_targets.whole_files {
+        found.insert(file.clone());
+        if found.len() >= limit {
+            return limit;
+        }
+    }
+    for file in resolved_targets.explicit_nodeids_by_file.keys() {
+        found.insert(file.clone());
+        if found.len() >= limit {
+            return limit;
+        }
+    }
+    let should_walk = resolved_targets.is_empty() || !resolved_targets.whole_dirs.is_empty();
+    if !should_walk {
+        return found.len();
+    }
+
+    let roots: Vec<String> = if !resolved_targets.whole_dirs.is_empty() {
+        resolved_targets.whole_dirs.iter().cloned().collect()
+    } else {
+        cfg.testpaths_in_dir(project_root)
+    };
+    for root_rel in &roots {
+        let start_path = if root_rel == "." || root_rel.is_empty() {
+            project_root.to_path_buf()
+        } else {
+            project_root.join(root_rel)
+        };
+        if start_path.is_file() {
+            let rel = to_rel_posix(project_root, &start_path);
+            if !rel.is_empty() {
+                found.insert(rel);
+                if found.len() >= limit {
+                    return limit;
+                }
+            }
+            continue;
+        }
+        if !start_path.is_dir() {
+            continue;
+        }
+        let walker = WalkDir::new(&start_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if !entry.file_type().is_dir() {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                if name.eq_ignore_ascii_case(".git") || name == "__pycache__" {
+                    return false;
+                }
+                let rel = to_rel_posix(project_root, entry.path());
+                if rel.is_empty() {
+                    return true;
+                }
+                !cfg.is_norecursedir(&name, Some(&rel))
+                    && !cfg.is_collection_ignored_below(&rel, &roots)
+            });
+        for entry in walker.flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = to_rel_posix(project_root, entry.path());
+            if rel.is_empty() || cfg.is_collection_ignored_below(&rel, &roots) {
+                continue;
+            }
+            if cfg.matches_test_filename(&rel)
+                || cfg.matches_doctest_filename(&rel)
+                || (doctest_modules && rel.ends_with(".py"))
+            {
+                found.insert(rel);
+                if found.len() >= limit {
+                    return limit;
+                }
+            }
+        }
+    }
+    found.len()
+}
+
+/// Configuration for direct inherited-TTY `python -m pytest` passthrough (interactive/inspection).
+#[derive(Clone, Debug)]
+pub struct NativePytestPassthroughConfig {
+    pub project_root: PathBuf,
+    pub cwd: PathBuf,
+    pub python_exe: String,
+    pub config_file: Option<PathBuf>,
+    pub args: Vec<String>,
+    pub env_overrides: BTreeMap<String, String>,
+    /// True when the invocation is interactive (`--pdb`, `-- --trace`) so Unix leaves the child
+    /// in the foreground process group for controlling-TTY access.
+    pub interactive_tty: bool,
+    /// Pin `--rootdir=<project_root>` when no explicit `-c`/`--rootdir` was supplied so `--repo`
+    /// invocations cannot climb into a parent directory's `pyproject.toml`/`pytest.ini`.
+    pub pin_rootdir: bool,
+}
+
+/// RAII process-tree guard ensuring Windows Job Objects or Unix process groups terminate any
+/// lingering child/grandchild processes on cancellation or drop.
+struct ChildProcessGuard {
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+    #[cfg(unix)]
+    process_group_pid: Option<u32>,
+    reaped: bool,
+}
+
+impl ChildProcessGuard {
+    fn attach(child: &Child, #[allow(unused_variables)] isolate_unix_group: bool) -> Self {
+        #[cfg(windows)]
+        let job = pyrn_win32::worker_job(child).ok();
+        #[cfg(unix)]
+        let process_group_pid = if isolate_unix_group { child.id() } else { None };
+        Self {
+            #[cfg(windows)]
+            job,
+            #[cfg(unix)]
+            process_group_pid,
+            reaped: false,
+        }
+    }
+
+    fn mark_reaped(&mut self) {
+        self.reaped = true;
+    }
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            drop(self.job.take());
+        }
+        #[cfg(unix)]
+        if !self.reaped
+            && let Some(pid) = self.process_group_pid
+            && let Ok(raw) = i32::try_from(pid)
+            && let Some(pgid) = rustix::process::Pid::from_raw(raw).filter(|p| !p.is_init())
+        {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// Strip supervisor-managed report/coverage/xdist arguments from `addopts` / `PYTEST_ADDOPTS`
+/// when invoking native `pytest`, returning `(kept, modified)`.
+fn strip_managed_pytest_addopts(tokens: &[String]) -> (Vec<String>, bool) {
+    const VALUE_FLAGS: &[&str] = &[
+        "-n",
+        "--numprocesses",
+        "--dist",
+        "--tx",
+        "--px",
+        "--maxprocesses",
+        "--max-worker-restart",
+        "--maxschedchunk",
+        "--testrunuid",
+        "--rsyncdir",
+        "--rsyncignore",
+        "--cov-report",
+        "--cov-config",
+        "--cov-fail-under",
+        "--cov-context",
+        "--cov-precision",
+        "--junitxml",
+        "--junit-xml",
+    ];
+    const BOOL_FLAGS: &[&str] = &[
+        "--loadscope-reorder",
+        "--no-loadscope-reorder",
+        "--worksteal",
+        "--looponfail",
+        "-f",
+        "-d",
+        "--boxed",
+        "--forked",
+        "--cov-branch",
+        "--cov-append",
+        "--no-cov",
+        "--no-cov-on-fail",
+        "--cov-reset",
+    ];
+
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut modified = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "--" {
+            kept.extend(tokens[i..].iter().cloned());
+            break;
+        }
+        if matches!(
+            tok.as_str(),
+            "-c" | "--config-file"
+                | "-k"
+                | "-m"
+                | "-o"
+                | "--override-ini"
+                | "-r"
+                | "-W"
+                | "--pythonwarnings"
+        ) {
+            kept.push(tok.clone());
+            if i + 1 < tokens.len() {
+                kept.push(tokens[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if BOOL_FLAGS.contains(&tok.as_str()) {
+            modified = true;
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&tok.as_str()) {
+            modified = true;
+            i += if i + 1 < tokens.len() { 2 } else { 1 };
+            continue;
+        }
+        if tok == "--cov" {
+            modified = true;
+            if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some((rebuilt, consume_next, trailing_value)) =
+            strip_conflicting_short_cluster(tok, tokens.get(i + 1).map(String::as_str), false, &[])
+        {
+            modified = true;
+            if let Some(out_tok) = rebuilt {
+                kept.push(out_tok);
+                if trailing_value && i + 1 < tokens.len() {
+                    kept.push(tokens[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += if consume_next { 2 } else { 1 };
+            continue;
+        }
+        if let Some((flag, _)) = tok.split_once('=')
+            && (VALUE_FLAGS.contains(&flag) || flag == "--cov")
+        {
+            modified = true;
+            i += 1;
+            continue;
+        }
+        kept.push(tok.clone());
+        i += 1;
+    }
+    (kept, modified)
+}
+
+fn extra_args_override_addopts(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if matches!(tok, "-o" | "--override-ini") {
+            if args
+                .get(i + 1)
+                .is_some_and(|v| v.trim_start().starts_with("addopts="))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("--override-ini=")
+            && rest.trim_start().starts_with("addopts=")
+        {
+            return true;
+        }
+        if let Some(rest) = tok.strip_prefix("-o")
+            && !tok.starts_with("--")
+            && rest.trim_start().starts_with("addopts=")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn adjust_path_for_exec_cwd(
+    raw: &str,
+    project_root: &Path,
+    invocation_dir: Option<&str>,
+) -> String {
+    let Some(dir) = invocation_dir
+        .map(|d| d.trim_matches('/'))
+        .filter(|d| !d.is_empty())
+    else {
+        return raw.to_owned();
+    };
+    let (path_part, suffix) = raw
+        .split_once("::")
+        .map_or((raw, None), |(p, rest)| (p, Some(rest)));
+    if path_part.is_empty() || Path::new(path_part).is_absolute() {
+        return raw.to_owned();
+    }
+    let norm = path_part.replace('\\', "/");
+    let stripped = norm.strip_prefix("./").unwrap_or(&norm);
+    let prefix_slash = format!("{dir}/");
+    let adjusted = if stripped == dir {
+        ".".to_owned()
+    } else if let Some(rest) = stripped.strip_prefix(&prefix_slash) {
+        if rest.is_empty() {
+            ".".to_owned()
+        } else {
+            rest.to_owned()
+        }
+    } else {
+        project_root.join(path_part).to_string_lossy().into_owned()
+    };
+    match suffix {
+        Some(rest) => format!("{adjusted}::{rest}"),
+        None => adjusted,
+    }
+}
+
+fn adjust_glob_for_exec_cwd(raw: &str, invocation_dir: Option<&str>) -> String {
+    let Some(dir) = invocation_dir
+        .map(|d| d.trim_matches('/'))
+        .filter(|d| !d.is_empty())
+    else {
+        return raw.to_owned();
+    };
+    let norm = raw.replace('\\', "/");
+    let stripped = norm.strip_prefix("./").unwrap_or(&norm);
+    let prefix_slash = format!("{dir}/");
+    stripped
+        .strip_prefix(&prefix_slash)
+        .unwrap_or(raw)
+        .to_owned()
+}
+
+fn apply_child_env(
+    cmd: &mut Command,
+    env_overrides: &BTreeMap<String, String>,
+    sanitized_env_addopts: Option<&str>,
+    strip_env_addopts: bool,
+) {
+    for (k, v) in env_overrides {
+        if v == ENV_REMOVE_SENTINEL {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env_remove(INVOCATION_DIR_KEY);
+    // Strip xdist bleed so single-process native pytest never thinks it's an xdist worker.
+    for key in [
+        "PYTEST_XDIST_WORKER",
+        "PYTEST_XDIST_WORKER_COUNT",
+        "PYTEST_XDIST_TESTRUNUID",
+    ] {
+        if !env_overrides.keys().any(|k| {
+            #[cfg(windows)]
+            {
+                k.eq_ignore_ascii_case(key)
+            }
+            #[cfg(not(windows))]
+            {
+                k == key
+            }
+        }) {
+            cmd.env_remove(key);
+        }
+    }
+    if strip_env_addopts {
+        match sanitized_env_addopts {
+            Some(val) if !val.is_empty() => {
+                cmd.env("PYTEST_ADDOPTS", val);
+            }
+            _ => {
+                cmd.env_remove("PYTEST_ADDOPTS");
+            }
+        }
+    }
+}
+
+fn resolve_effective_python(
+    project_root: &Path,
+    python_exe: &str,
+    env_overrides: &BTreeMap<String, String>,
+) -> String {
+    let mut merged = crate::collect_normalized_env();
+    for (k, v) in env_overrides {
+        #[cfg(windows)]
+        {
+            merged.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+        }
+        #[cfg(not(windows))]
+        {
+            merged.remove(k);
+        }
+        if v != ENV_REMOVE_SENTINEL {
+            #[cfg(windows)]
+            {
+                merged.insert(k.to_ascii_uppercase(), v.clone());
+            }
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    resolve_python_exe_for_project(python_exe, project_root, &merged)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| python_exe.to_owned())
+}
+
+fn compute_sanitized_addopts(
+    project_root: &Path,
+    config_file: Option<&Path>,
+    extra_pytest_args: &[String],
+    env_overrides: &BTreeMap<String, String>,
+) -> (Option<String>, Option<String>, bool) {
+    let ambient_addopts = std::env::var("PYTEST_ADDOPTS").ok();
+    let raw_env_addopts = env_get(env_overrides, "PYTEST_ADDOPTS")
+        .or(ambient_addopts.as_deref())
+        .filter(|v| *v != ENV_REMOVE_SENTINEL);
+    let (config_tokens, _) = configured_pytest_args(
+        project_root,
+        config_file,
+        extra_pytest_args,
+        raw_env_addopts,
+    );
+    let config_override = if !extra_args_override_addopts(extra_pytest_args) {
+        let (kept, modified) = strip_managed_pytest_addopts(&config_tokens);
+        modified.then(|| {
+            kept.iter()
+                .map(|t| shlex_quote_ini_token(t))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    } else {
+        None
+    };
+    let (sanitized_env, env_modified) = match raw_env_addopts {
+        Some(raw) => {
+            let tokens = split_shell_tokens(raw);
+            let (kept, modified) = strip_managed_pytest_addopts(&tokens);
+            if modified {
+                let joined = kept
+                    .iter()
+                    .map(|t| shlex_quote_ini_token(t))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (Some(joined), true)
+            } else {
+                (None, false)
+            }
+        }
+        None => (None, false),
+    };
+    (config_override, sanitized_env, env_modified)
+}
+
+/// Execute `python -m pytest` directly with inherited TTY stdio for interactive/inspection flags
+/// (`--pdb`, `--markers`, `--fixtures`, `-- --trace`).
+pub async fn execute_native_pytest_passthrough(cfg: &NativePytestPassthroughConfig) -> Result<i32> {
+    let project_root = clean_canonical_path(
+        fs::canonicalize(&cfg.project_root).unwrap_or_else(|_| cfg.project_root.clone()),
+    );
+    let python_exe = resolve_effective_python(&project_root, &cfg.python_exe, &cfg.env_overrides);
+    let (config_addopts_override, sanitized_env_addopts, env_modified) = compute_sanitized_addopts(
+        &project_root,
+        cfg.config_file.as_deref(),
+        &cfg.args,
+        &cfg.env_overrides,
+    );
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.current_dir(&cfg.cwd)
+        .args(["-m", "pytest"])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+
+    if let Some(ref file) = cfg.config_file {
+        cmd.arg("-c").arg(file);
+    } else if cfg.pin_rootdir && !extra_args_set_rootdir_or_config(&cfg.args) {
+        cmd.arg(format!("--rootdir={}", project_root.display()));
+    }
+    if let Some(ref sanitized_addopts) = config_addopts_override {
+        cmd.arg("-o").arg(format!("addopts={sanitized_addopts}"));
+    }
+    cmd.args(&cfg.args);
+
+    #[cfg(unix)]
+    if !cfg.interactive_tty {
+        cmd.process_group(0);
+    }
+
+    apply_child_env(
+        &mut cmd,
+        &cfg.env_overrides,
+        sanitized_env_addopts.as_deref(),
+        env_modified,
+    );
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn native pytest with '{python_exe}'"))?;
+    let mut guard = ChildProcessGuard::attach(&child, !cfg.interactive_tty);
+    let child_pid = child.id().unwrap_or(0);
+    let status = if cfg.interactive_tty {
+        child.wait().await.context("wait for native pytest")?
+    } else {
+        let mut interrupt = ColdInterruptWatcher::register(None);
+        tokio::select! {
+            res = child.wait() => res.context("wait for native pytest")?,
+            () = interrupt.recv() => {
+                kill_process_tree(child_pid, &mut child).await;
+                guard.mark_reaped();
+                bail!("test run interrupted by signal");
+            }
+        }
+    };
+    guard.mark_reaped();
+    Ok(status.code().unwrap_or(2))
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePytestPayload {
+    exit_code: i32,
+    #[serde(default)]
+    collect_ms: f64,
+    #[serde(default)]
+    collected_nodeids: Vec<String>,
+    #[serde(default)]
+    deselected: usize,
+    #[serde(default)]
+    collection_errors: Vec<String>,
+    #[serde(default)]
+    collection_skips: BTreeMap<String, String>,
+    #[serde(default)]
+    warnings: Vec<WarningRecord>,
+    #[serde(default)]
+    warnings_dropped: usize,
+    #[serde(default)]
+    warnings_suppressed: bool,
+    #[serde(default)]
+    results: Vec<NativeTestRecord>,
+    #[serde(default)]
+    cov_saved: bool,
+    #[serde(default)]
+    cov_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeTestRecord {
+    nodeid: String,
+    outcome: String,
+    #[serde(default)]
+    setup_ms: f64,
+    #[serde(default)]
+    call_ms: f64,
+    #[serde(default)]
+    teardown_ms: f64,
+    #[serde(default)]
+    longrepr: Option<String>,
+}
+
+fn parse_test_outcome(raw: &str) -> TestOutcome {
+    match raw {
+        "passed" => TestOutcome::Passed,
+        "failed" => TestOutcome::Failed,
+        "skipped" => TestOutcome::Skipped,
+        "xfailed" => TestOutcome::Xfailed,
+        "xpassed" => TestOutcome::Xpassed,
+        "error" => TestOutcome::Error,
+        "timed_out" => TestOutcome::TimedOut,
+        "crashed" => TestOutcome::Crashed,
+        "flaky" => TestOutcome::Flaky,
+        "cached" => TestOutcome::Cached,
+        _ => TestOutcome::Error,
+    }
+}
+
+fn extract_cli_error_lines(stdout: &str, stderr: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    for stream in [stderr, stdout] {
+        for line in stream.lines() {
+            let trimmed = line.trim();
+            if (trimmed.starts_with("ERROR:")
+                || trimmed.starts_with("pytest: error:")
+                || trimmed.starts_with("INTERNALERROR>"))
+                && !errors.iter().any(|e| e == trimmed)
+            {
+                errors.push(trimmed.to_owned());
+            }
+        }
+    }
+    if errors.is_empty() {
+        let fallback = stderr.trim();
+        let fallback = if fallback.is_empty() {
+            stdout.trim()
+        } else {
+            fallback
+        };
+        if !fallback.is_empty() {
+            let tail: String = fallback
+                .lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            errors.push(tail);
+        }
+    }
+    errors
+}
+
+fn extra_args_set_rootdir_or_config(args: &[String]) -> bool {
+    for tok in args.iter().take_while(|a| a.as_str() != "--") {
+        if matches!(tok.as_str(), "-c" | "--config-file" | "--rootdir")
+            || tok.starts_with("--config-file=")
+            || tok.starts_with("--rootdir=")
+            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_native_pytest_args(
+    cfg: &RunConfig,
+    project_root: &Path,
+    pyrn_cfg: &PyrnConfig,
+    original_targets: &[String],
+    invocation_dir: Option<&str>,
+    config_addopts_override: Option<&str>,
+) -> Vec<String> {
+    let mut argv = Vec::new();
+    if let Some(ref file) = cfg.config_file {
+        argv.push("-c".to_owned());
+        argv.push(file.to_string_lossy().into_owned());
+    } else if invocation_dir.is_none() && !extra_args_set_rootdir_or_config(&cfg.extra_pytest_args)
+    {
+        // Explicit `--repo` (or root invocation) pins pytest's rootpath to `project_root` so it
+        // cannot climb into a parent directory's `pyproject.toml`/`pytest.ini`.
+        argv.push(format!("--rootdir={}", project_root.display()));
+    }
+    if let Some(sanitized) = config_addopts_override {
+        argv.push("-o".to_owned());
+        argv.push(format!("addopts={sanitized}"));
+    }
+    if let Some(ref markers) = cfg.markers {
+        argv.push("-m".to_owned());
+        argv.push(markers.clone());
+    }
+    if let Some(ref keyword) = cfg.keyword {
+        argv.push("-k".to_owned());
+        argv.push(keyword.clone());
+    }
+    if let Some(maxfail) = cfg.maxfail.filter(|&n| n > 0) {
+        argv.push(format!("--maxfail={maxfail}"));
+    }
+    if cfg.last_failed {
+        argv.push("--lf".to_owned());
+        argv.push(match cfg.last_failed_no_failures {
+            LastFailedNoFailures::All => "--lfnf=all".to_owned(),
+            LastFailedNoFailures::None => "--lfnf=none".to_owned(),
+        });
+    }
+    if cfg.failed_first {
+        argv.push("--ff".to_owned());
+    }
+    if cfg.collect_only {
+        argv.push("--collect-only".to_owned());
+    }
+    let mut seen_ignores: BTreeSet<String> = BTreeSet::new();
+    for ignore in pyrn_cfg.ignore.iter().chain(cfg.ignore.iter()) {
+        let trimmed = ignore.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let adjusted = adjust_path_for_exec_cwd(trimmed, &cfg.project_root, invocation_dir);
+        if seen_ignores.insert(adjusted.clone()) {
+            argv.push(format!("--ignore={adjusted}"));
+        }
+    }
+    let mut seen_globs: BTreeSet<String> = BTreeSet::new();
+    for glob in pyrn_cfg.ignore_globs.iter().chain(cfg.ignore_globs.iter()) {
+        let trimmed = glob.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let adjusted = adjust_glob_for_exec_cwd(trimmed, invocation_dir);
+        if seen_globs.insert(adjusted.clone()) {
+            argv.push(format!("--ignore-glob={adjusted}"));
+        }
+    }
+    argv.extend(cfg.extra_pytest_args.iter().cloned());
+    for target in original_targets {
+        let adjusted = adjust_path_for_exec_cwd(target, &cfg.project_root, invocation_dir);
+        argv.push(adjusted);
+    }
+    argv
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum NativeLiveEvent {
+    Auth {
+        token: String,
+    },
+    Collected {
+        count: usize,
+        files: usize,
+    },
+    CollectError,
+    TestStarted {
+        nodeid: String,
+    },
+    TestFinished {
+        nodeid: String,
+        outcome: String,
+        #[serde(default)]
+        duration_ms: f64,
+    },
+}
+
+/// Execute a structured native `python -m pytest` run under PyRN's normalized `RunReport` contract.
+///
+/// `original_targets` should be the caller's explicit CLI targets (before `configured_run_targets`
+/// appends positional `addopts` targets, which `pytest` reads itself).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_native_pytest_run(
+    cfg: &RunConfig,
+    pyrn_cfg: &PyrnConfig,
+    original_targets: &[String],
+    layout: &CacheLayout,
+    resource_budget: &ResourceBudget,
+    reason: NativePytestReason,
+    empty_exit_code: u8,
+    discovery_ms: u64,
+) -> Result<RunReport> {
+    let (report, streamed_live) = execute_native_pytest_run_defer_finish(
+        cfg,
+        pyrn_cfg,
+        original_targets,
+        layout,
+        resource_budget,
+        reason,
+        empty_exit_code,
+        discovery_ms,
+    )
+    .await?;
+    if cfg.ndjson {
+        if streamed_live {
+            crate::diagnostics::emit_ndjson_run_finished(&report);
+        } else {
+            crate::diagnostics::emit_ndjson_from_report(&report, &cfg.project_root);
+        }
+    }
+    Ok(report)
+}
+
+/// Like [`execute_native_pytest_run`], returning whether live NDJSON events were already streamed
+/// so the caller (`execute_unified_run_with_empty_exit_code`) can emit the final `run_finished`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_native_pytest_run_defer_finish(
+    cfg: &RunConfig,
+    pyrn_cfg: &PyrnConfig,
+    original_targets: &[String],
+    layout: &CacheLayout,
+    resource_budget: &ResourceBudget,
+    reason: NativePytestReason,
+    empty_exit_code: u8,
+    discovery_ms: u64,
+) -> Result<(RunReport, bool)> {
+    let t_start = Instant::now();
+    validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
+    let parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
+    let validated_fail_under = validate_cov_fail_under(cfg.cov_fail_under)?;
+    let resolved_cov_config = resolve_cov_config(&cfg.project_root, cfg.cov_config.as_deref())?;
+    let effective_cov = cfg.coverage_enabled() && !cfg.collect_only;
+
+    let project_root = clean_canonical_path(
+        fs::canonicalize(&cfg.project_root).unwrap_or_else(|_| cfg.project_root.clone()),
+    );
+    let invocation_dir = env_get(&cfg.env_overrides, INVOCATION_DIR_KEY);
+    let exec_cwd = match invocation_dir {
+        Some(rel) if !rel.is_empty() => project_root.join(rel),
+        _ => project_root.clone(),
+    };
+
+    let python_exe = resolve_effective_python(&project_root, &cfg.python_exe, &cfg.env_overrides);
+    let (config_addopts_override, sanitized_env_addopts, env_modified) = compute_sanitized_addopts(
+        &project_root,
+        cfg.config_file.as_deref(),
+        &cfg.extra_pytest_args,
+        &cfg.env_overrides,
+    );
+
+    let temp_dir = tempfile::Builder::new()
+        .prefix("pyrn-pytest-")
+        .tempdir()
+        .context("create temporary directory for native pytest runner")?;
+    let runner_script = temp_dir.path().join("pyrn_native_pytest.py");
+    let report_path = temp_dir.path().join("report.json");
+    fs::write(&runner_script, NATIVE_PYTEST_RUNNER_PY)
+        .context("write native pytest runner script")?;
+
+    let (cov_data_file, cov_shard_dir, resolved_cov_target) = if effective_cov {
+        let target_cov = cfg
+            .cov_out
+            .clone()
+            .unwrap_or_else(|| layout.default_cov_out_path.clone());
+        let resolved_target = if target_cov.is_absolute() {
+            target_cov
+        } else {
+            project_root.join(target_cov)
+        };
+        if cfg.cov_append {
+            let shard_dir = temp_dir.path().join("cov-shards");
+            fs::create_dir_all(&shard_dir).context("create native pytest coverage shard dir")?;
+            let shard_file = shard_dir.join(".coverage.pytest");
+            (Some(shard_file), Some(shard_dir), Some(resolved_target))
+        } else {
+            if let Some(parent) = resolved_target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let _ = fs::remove_file(&resolved_target);
+            (Some(resolved_target.clone()), None, Some(resolved_target))
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let progress = Arc::new(LiveProgress::for_run(cfg, 1, 1, t_start));
+    let needs_live_stream = cfg.ndjson || progress.is_enabled();
+    let streamed_ndjson = Arc::new(AtomicBool::new(false));
+    let streamed_progress = Arc::new(AtomicBool::new(false));
+
+    let (stream_port, stream_token, stream_task) = if needs_live_stream {
+        if let Ok(listener) = TcpListener::bind("127.0.0.1:0").await {
+            let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+            let token = generate_auth_token();
+            let token_clone = token.clone();
+            let progress_clone = Arc::clone(&progress);
+            let streamed_ndjson_clone = Arc::clone(&streamed_ndjson);
+            let streamed_progress_clone = Arc::clone(&streamed_progress);
+            let emit_ndjson = cfg.ndjson;
+            let role = cfg.role;
+            let tier = cfg.tier;
+            let root_str = project_root.to_string_lossy().into_owned();
+            let task = tokio::spawn(async move {
+                let mut authed_reader = None;
+                let mut line_buf = Vec::with_capacity(512);
+                for _ in 0..MAX_LIVE_AUTH_ATTEMPTS {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(stream);
+                    let Ok(Ok(true)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        read_bounded_line(&mut reader, &mut line_buf, MAX_LIVE_EVENT_LINE_BYTES),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                        continue;
+                    };
+                    let Ok(NativeLiveEvent::Auth { token: got }) =
+                        serde_json::from_str::<NativeLiveEvent>(line_str.trim_end())
+                    else {
+                        continue;
+                    };
+                    if constant_time_eq(got.as_bytes(), token_clone.as_bytes()) {
+                        authed_reader = Some(reader);
+                        break;
+                    }
+                }
+                let Some(mut reader) = authed_reader else {
+                    return;
+                };
+                let _busy = progress_clone.worker_busy_guard();
+                loop {
+                    match read_bounded_line(&mut reader, &mut line_buf, MAX_LIVE_EVENT_LINE_BYTES)
+                        .await
+                    {
+                        Ok(false) | Err(_) => break,
+                        Ok(true) => {
+                            let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                                continue;
+                            };
+                            let Ok(ev) =
+                                serde_json::from_str::<NativeLiveEvent>(line_str.trim_end())
+                            else {
+                                continue;
+                            };
+                            match ev {
+                                NativeLiveEvent::Auth { .. } => {}
+                                NativeLiveEvent::Collected { count, files } => {
+                                    streamed_progress_clone.store(true, Ordering::Release);
+                                    progress_clone.collected("pytest", count);
+                                    if emit_ndjson
+                                        && !streamed_ndjson_clone.swap(true, Ordering::AcqRel)
+                                    {
+                                        emit_stream(&StreamEvent::RunStarted {
+                                            mode: "pytest".to_owned(),
+                                            role,
+                                            tier,
+                                            project_root: root_str.clone(),
+                                            workers: 1,
+                                            files_discovered: files,
+                                            units_scheduled: usize::from(files > 0 || count > 0),
+                                            tests_cached: 0,
+                                        });
+                                    }
+                                }
+                                NativeLiveEvent::CollectError => {
+                                    streamed_progress_clone.store(true, Ordering::Release);
+                                    progress_clone.on_collection_error();
+                                }
+                                NativeLiveEvent::TestStarted { nodeid } => {
+                                    progress_clone.on_test_started(&nodeid);
+                                }
+                                NativeLiveEvent::TestFinished {
+                                    nodeid,
+                                    outcome,
+                                    duration_ms,
+                                } => {
+                                    streamed_progress_clone.store(true, Ordering::Release);
+                                    let parsed = parse_test_outcome(&outcome);
+                                    progress_clone.on_worker_result(
+                                        parsed,
+                                        &nodeid,
+                                        duration_ms,
+                                        false,
+                                    );
+                                    if emit_ndjson {
+                                        if !streamed_ndjson_clone.swap(true, Ordering::AcqRel) {
+                                            emit_stream(&StreamEvent::RunStarted {
+                                                mode: "pytest".to_owned(),
+                                                role,
+                                                tier,
+                                                project_root: root_str.clone(),
+                                                workers: 1,
+                                                files_discovered: 1,
+                                                units_scheduled: 1,
+                                                tests_cached: 0,
+                                            });
+                                        }
+                                        emit_stream(&StreamEvent::TestFinished {
+                                            nodeid,
+                                            outcome: parsed,
+                                            duration_ms,
+                                            worker_id: "pytest".to_owned(),
+                                            fast_path: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            (port, token, Some(task))
+        } else {
+            (0, String::new(), None)
+        }
+    } else {
+        (0, String::new(), None)
+    };
+
+    let ticker_task = if progress.is_enabled() {
+        let progress_tick = Arc::clone(&progress);
+        let interval = progress.tick_interval();
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                progress_tick.tick_render();
+            }
+        }))
+    } else {
+        None
+    };
+
+    let runner_cfg = serde_json::json!({
+        "project_root": project_root.to_string_lossy(),
+        "silence_terminal": cfg.passthrough_stdout,
+        "stream_port": stream_port,
+        "stream_token": stream_token,
+        "cov_data_file": cov_data_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "cov_source": cfg.cov_source,
+        "cov_include": cfg.cov_include,
+        "cov_omit": cfg.cov_omit,
+        "cov_config": resolved_cov_config.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "cov_branch": cfg.cov_branch,
+    });
+
+    let argv = build_native_pytest_args(
+        cfg,
+        &project_root,
+        pyrn_cfg,
+        original_targets,
+        invocation_dir,
+        config_addopts_override.as_deref(),
+    );
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.current_dir(&exec_cwd)
+        .arg(&runner_script)
+        .args(&argv)
+        .stdin(Stdio::null())
+        .stdout(if cfg.passthrough_stdout {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    apply_child_env(
+        &mut cmd,
+        &cfg.env_overrides,
+        sanitized_env_addopts.as_deref(),
+        env_modified,
+    );
+    if effective_cov {
+        cmd.env("COVERAGE_CORE", "sysmon");
+    }
+    cmd.env(NATIVE_REPORT_PATH_ENV, &report_path);
+    cmd.env(NATIVE_CFG_JSON_ENV, runner_cfg.to_string());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn native pytest with '{python_exe}'"))?;
+    let mut guard = ChildProcessGuard::attach(&child, true);
+
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|pipe| tokio::spawn(read_bounded_pipe(pipe, MAX_CAPTURED_PIPE_BYTES)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|pipe| tokio::spawn(read_bounded_pipe(pipe, MAX_CAPTURED_PIPE_BYTES)));
+
+    let child_pid = child.id().unwrap_or(0);
+    let mut interrupt = ColdInterruptWatcher::register(None);
+    let wait_res = tokio::select! {
+        res = child.wait() => Some(res),
+        () = interrupt.recv() => None,
+    };
+    let status = match wait_res {
+        Some(Ok(status)) => {
+            guard.mark_reaped();
+            status
+        }
+        Some(Err(err)) => {
+            kill_process_tree(child_pid, &mut child).await;
+            guard.mark_reaped();
+            if let Some(t) = ticker_task {
+                t.abort();
+            }
+            if let Some(t) = stream_task {
+                t.abort();
+            }
+            progress.finish();
+            return Err(err).context("wait for native pytest process");
+        }
+        None => {
+            kill_process_tree(child_pid, &mut child).await;
+            guard.mark_reaped();
+            if let Some(t) = ticker_task {
+                t.abort();
+            }
+            if let Some(t) = stream_task {
+                t.abort();
+            }
+            progress.finish();
+            bail!("test run interrupted by signal");
+        }
+    };
+
+    if let Some(t) = ticker_task {
+        t.abort();
+    }
+    if let Some(t) = stream_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
+    }
+
+    let captured_stdout = match stdout_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let captured_stderr = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    let wall_ms = t_start.elapsed().as_millis() as u64;
+    let mut report = empty_report(
+        "pytest",
+        cfg.role,
+        cfg.tier,
+        1,
+        reason.limit_reason(),
+        wall_ms,
+        discovery_ms,
+    );
+
+    let payload_opt: Option<NativePytestPayload> = fs::read(&report_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+
+    let Some(payload) = payload_opt else {
+        let code = status.code().unwrap_or(1);
+        report.crashed = 1;
+        report.verdict = ExecVerdict::Failed;
+        report.exit_code = if code == 0 { 1 } else { code };
+        let mut errs = extract_cli_error_lines(&captured_stdout, &captured_stderr);
+        if errs.is_empty() {
+            errs.push(format!(
+                "native pytest exited unexpectedly with status {status}"
+            ));
+        }
+        report.collection_errors = errs;
+        if !streamed_progress.load(Ordering::Acquire) {
+            progress.on_collection_error();
+        }
+        progress.on_unit_finished();
+        progress.finish();
+        return Ok((report, streamed_ndjson.load(Ordering::Acquire)));
+    };
+
+    if let Some(cov_err) = payload.cov_error {
+        progress.finish();
+        bail!("{cov_err}");
+    }
+
+    report.collect_total_ms = payload.collect_ms;
+    report.collected_nodeids = payload.collected_nodeids;
+    report.deselected = payload.deselected;
+    report.collection_errors = payload.collection_errors;
+    report.collection_skips = payload.collection_skips;
+    report.warnings = payload.warnings;
+    report.warnings_dropped = payload.warnings_dropped;
+    report.warnings_suppressed = payload.warnings_suppressed;
+
+    let mut executed_files: BTreeSet<String> = BTreeSet::new();
+    let mut total_exec_ms = 0.0f64;
+    for raw in payload.results {
+        let outcome = parse_test_outcome(&raw.outcome);
+        let total_ms = (raw.setup_ms + raw.call_ms + raw.teardown_ms).max(0.0);
+        total_exec_ms += total_ms;
+        if let Some(file) = raw.nodeid.split("::").next()
+            && !file.is_empty()
+        {
+            executed_files.insert(file.replace('\\', "/"));
+        }
+        match outcome {
+            TestOutcome::Passed => report.passed += 1,
+            TestOutcome::Failed => report.failed += 1,
+            TestOutcome::Skipped => report.skipped += 1,
+            TestOutcome::Xfailed => report.xfailed += 1,
+            TestOutcome::Xpassed => report.xpassed += 1,
+            TestOutcome::Error => report.errors += 1,
+            TestOutcome::TimedOut => report.timed_out += 1,
+            TestOutcome::Crashed => report.crashed += 1,
+            TestOutcome::Flaky => report.flaky += 1,
+            TestOutcome::Cached => report.tests_cached += 1,
+        }
+        report.results.push(TestRecord {
+            nodeid: raw.nodeid,
+            outcome,
+            setup_ms: raw.setup_ms,
+            call_ms: raw.call_ms,
+            teardown_ms: raw.teardown_ms,
+            total_ms,
+            worker_id: "pytest".to_owned(),
+            lane: ResourceLane::Hermetic,
+            fast_path: false,
+            attempts: 1,
+            longrepr: raw.longrepr,
+        });
+    }
+
+    // Collection skips count toward `report.skipped` without inflating `total_collected`.
+    report.skipped = report.skipped.saturating_add(report.collection_skips.len());
+    report.total_collected = if !report.collected_nodeids.is_empty() {
+        report.collected_nodeids.len()
+    } else {
+        report.results.len()
+    };
+    report.tests_selected = report.total_collected;
+    report.full_pytest_tests = report.results.len();
+
+    let raw_exit = payload.exit_code;
+    if matches!(raw_exit, 2..=4) && report.collection_errors.is_empty() {
+        let extracted = extract_cli_error_lines(&captured_stdout, &captured_stderr);
+        if !extracted.is_empty() {
+            report.collection_errors = extracted;
+        }
+    }
+
+    // Fallback progress updates only when the live stream did not connect.
+    if !streamed_progress.load(Ordering::Acquire) {
+        progress.collected("pytest", report.total_collected);
+        for rec in &report.results {
+            progress.on_worker_result(rec.outcome, &rec.nodeid, rec.total_ms, false);
+        }
+        if !report.collection_errors.is_empty() {
+            progress.on_collection_error();
+        }
+    }
+    progress.on_unit_finished();
+    progress.finish();
+
+    if raw_exit == 4 {
+        report.verdict = ExecVerdict::ConfigError;
+        report.exit_code = 4;
+    } else if matches!(raw_exit, 2 | 3) || !report.collection_errors.is_empty() {
+        report.verdict = ExecVerdict::ConfigError;
+        report.exit_code = 2;
+    } else if raw_exit == 5 {
+        if empty_exit_code == 0 {
+            report.verdict = ExecVerdict::Pass;
+            report.exit_code = 0;
+        } else {
+            report.verdict = ExecVerdict::Failed;
+            report.exit_code = i32::from(empty_exit_code);
+        }
+    } else {
+        report.verdict = compute_verdict(
+            report.failed,
+            report.errors,
+            report.timed_out,
+            report.crashed,
+            report.flaky,
+            !report.collection_errors.is_empty(),
+        );
+        report.exit_code = if raw_exit != 0 {
+            raw_exit
+        } else {
+            report.verdict.exit_code()
+        };
+    }
+
+    let files_scheduled = match reason {
+        NativePytestReason::AutoTinyCold { discovered_files } => {
+            discovered_files.max(executed_files.len())
+        }
+        _ => {
+            if !executed_files.is_empty() {
+                executed_files.len()
+            } else {
+                report
+                    .collected_nodeids
+                    .iter()
+                    .filter_map(|nid| nid.split("::").next())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            }
+        }
+    };
+    let units_run = usize::from(files_scheduled > 0 || !report.results.is_empty());
+    report.worker_stats = vec![WorkerStats {
+        worker_id: "pytest".to_owned(),
+        lane: ResourceLane::Hermetic.as_str().to_owned(),
+        boot_ms: 0.0,
+        collect_ms: report.collect_total_ms,
+        db_setup_ms: 0.0,
+        db_template_hits: 0,
+        exec_ms: total_exec_ms,
+        wall_active_ms: wall_ms as f64,
+        tests_run: report.results.len(),
+        fast_path_tests: 0,
+        units_run,
+        restarts: 0,
+    }];
+    report.schedule_diagnostics = Some(ScheduleDiagnostics {
+        worker_budget: resource_budget.selected_workers,
+        auto_recommended_workers: cfg.workers.is_none().then_some(1),
+        files_scheduled,
+        scheduled_units: units_run,
+        ..Default::default()
+    });
+
+    // Post-run coverage merge/reporting + `--cov-fail-under` enforcement.
+    if effective_cov && let Some(ref resolved_target) = resolved_cov_target {
+        if let Some(ref shard_dir) = cov_shard_dir {
+            let (merged_opt, cov_outcome) = merge_and_report_coverage_shards_with_env(
+                &python_exe,
+                &project_root,
+                shard_dir,
+                resolved_target,
+                resolved_cov_config.as_deref(),
+                cfg.cov_append,
+                &cfg.cov_source,
+                &cfg.cov_include,
+                &cfg.cov_omit,
+                &parsed_cov_reports,
+                validated_fail_under,
+                false,
+                &cfg.env_overrides,
+            )
+            .await?;
+            report.coverage_file = merged_opt.map(|p| p.to_string_lossy().into_owned());
+            report.coverage_term_report = cov_outcome.term_report;
+            report.coverage_reports = cov_outcome.generated_reports;
+            if let Some(err) = cov_outcome.threshold_error {
+                report.coverage_threshold_error = Some(err);
+                if report.exit_code == 0 {
+                    report.exit_code = 1;
+                }
+                if matches!(report.verdict, ExecVerdict::Pass | ExecVerdict::Flaky) {
+                    report.verdict = ExecVerdict::Failed;
+                }
+            }
+        } else {
+            if payload.cov_saved && resolved_target.is_file() {
+                report.coverage_file = Some(resolved_target.to_string_lossy().into_owned());
+            }
+            apply_coverage_reports(
+                cfg,
+                &mut report,
+                resolved_cov_config.as_deref(),
+                &parsed_cov_reports,
+                validated_fail_under,
+            )
+            .await?;
+        }
+    }
+
+    // Best-effort update of `LastFailedStore` so subsequent `--lf` runs see failures from tiny runs.
+    if !cfg.collect_only {
+        let mut lf_store = LastFailedStore::load_existing(&layout.last_failed_path, &project_root);
+        let ran_partial =
+            !original_targets.is_empty() || cfg.markers.is_some() || cfg.keyword.is_some();
+        lf_store.update_from_results_and_collection_errors(
+            &report.results,
+            &report.collection_errors,
+            ran_partial,
+        );
+        lf_store.save(&layout.last_failed_path);
+    }
+
+    report.wall_ms = t_start.elapsed().as_millis() as u64;
+    Ok((report, streamed_ndjson.load(Ordering::Acquire)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_inputs(requested: BackendMode) -> BackendSelectionInputs<'static> {
+        BackendSelectionInputs {
+            requested,
+            daemon: false,
+            cache: false,
+            tia: false,
+            trace: false,
+            reruns: 0,
+            last_failed: false,
+            failed_first: false,
+            workers: None,
+            interactive_or_inspection: false,
+            extra_pytest_args: &[],
+        }
+    }
+
+    #[test]
+    fn auto_routes_tiny_cold_and_interactive_runs_to_native_pytest() {
+        let mut inputs = default_inputs(BackendMode::Auto);
+        assert_eq!(
+            select_execution_backend(&inputs, |_| 1).unwrap(),
+            SelectedBackend::Pytest(NativePytestReason::AutoTinyCold {
+                discovered_files: 1
+            })
+        );
+        assert_eq!(
+            select_execution_backend(&inputs, |_| 2).unwrap(),
+            SelectedBackend::Pytest(NativePytestReason::AutoTinyCold {
+                discovered_files: 2
+            })
+        );
+        assert_eq!(
+            select_execution_backend(&inputs, |_| 3).unwrap(),
+            SelectedBackend::Pyrn
+        );
+
+        // Explicit `-w 1` still qualifies for tiny cold native pytest; `-w > 1` stays on PyRN.
+        inputs.workers = Some(1);
+        assert_eq!(
+            select_execution_backend(&inputs, |_| 1).unwrap(),
+            SelectedBackend::Pytest(NativePytestReason::AutoTinyCold {
+                discovered_files: 1
+            })
+        );
+        inputs.workers = Some(2);
+        assert_eq!(
+            select_execution_backend(&inputs, |_| 1).unwrap(),
+            SelectedBackend::Pyrn
+        );
+
+        // Daemon, cache, TIA, trace, reruns, and last-failed stay on PyRN in Auto mode.
+        for mutate in [
+            |i: &mut BackendSelectionInputs<'_>| i.daemon = true,
+            |i: &mut BackendSelectionInputs<'_>| i.cache = true,
+            |i: &mut BackendSelectionInputs<'_>| i.tia = true,
+            |i: &mut BackendSelectionInputs<'_>| i.trace = true,
+            |i: &mut BackendSelectionInputs<'_>| i.reruns = 1,
+            |i: &mut BackendSelectionInputs<'_>| i.last_failed = true,
+            |i: &mut BackendSelectionInputs<'_>| i.failed_first = true,
+        ] {
+            let mut cur = default_inputs(BackendMode::Auto);
+            mutate(&mut cur);
+            assert_eq!(
+                select_execution_backend(&cur, |_| 1).unwrap(),
+                SelectedBackend::Pyrn
+            );
+        }
+
+        // Interactive / inspection flags route to native pytest in Auto mode.
+        let pdb_args = vec!["--pdb".to_owned()];
+        let mut interactive = default_inputs(BackendMode::Auto);
+        interactive.extra_pytest_args = &pdb_args;
+        assert_eq!(
+            select_execution_backend(&interactive, |_| 99).unwrap(),
+            SelectedBackend::Pytest(NativePytestReason::AutoInteractive)
+        );
+
+        // Explicit `--backend=pyrn` refuses interactive flags and forces PyRN even on 1 file.
+        let mut forced_pyrn = default_inputs(BackendMode::Pyrn);
+        assert_eq!(
+            select_execution_backend(&forced_pyrn, |_| 1).unwrap(),
+            SelectedBackend::Pyrn
+        );
+        forced_pyrn.interactive_or_inspection = true;
+        assert!(select_execution_backend(&forced_pyrn, |_| 1).is_err());
+
+        // Explicit `--backend=pytest` selects native pytest even for large suites, rejects incompatible flags.
+        let forced_pytest = default_inputs(BackendMode::Pytest);
+        assert_eq!(
+            select_execution_backend(&forced_pytest, |_| 50).unwrap(),
+            SelectedBackend::Pytest(NativePytestReason::Explicit)
+        );
+        let mut bad_pytest = default_inputs(BackendMode::Pytest);
+        bad_pytest.daemon = true;
+        assert!(select_execution_backend(&bad_pytest, |_| 1).is_err());
+    }
+
+    #[test]
+    fn detects_interactive_and_inspection_flags_before_double_dash_only() {
+        assert!(has_interactive_or_inspection_flag(&["--pdb".into()]));
+        assert!(has_interactive_or_inspection_flag(&["--trace".into()]));
+        assert!(has_interactive_or_inspection_flag(&["--markers".into()]));
+        assert!(has_interactive_or_inspection_flag(&["--fixtures".into()]));
+        assert!(has_interactive_or_inspection_flag(&[
+            "--fixtures-per-test".into()
+        ]));
+        assert!(!has_interactive_or_inspection_flag(&[
+            "--".into(),
+            "--pdb".into()
+        ]));
+        assert!(!has_interactive_or_inspection_flag(&[
+            "-q".into(),
+            "-k".into(),
+            "pdb".into()
+        ]));
+    }
+
+    #[test]
+    fn adjusts_nested_invocation_paths_and_sanitizes_addopts() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            adjust_path_for_exec_cwd("tests/test_a.py::test_x", root, Some("tests")),
+            "test_a.py::test_x"
+        );
+        assert_eq!(adjust_path_for_exec_cwd("tests", root, Some("tests")), ".");
+        assert_eq!(
+            adjust_glob_for_exec_cwd("tests/*_slow.py", Some("tests")),
+            "*_slow.py"
+        );
+
+        let tokens: Vec<String> = [
+            "-q",
+            "--cov=pkg",
+            "--cov-report",
+            "term-missing",
+            "--junitxml=out.xml",
+            "-n",
+            "4",
+            "-k",
+            "smoke",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (kept, modified) = strip_managed_pytest_addopts(&tokens);
+        assert!(modified);
+        assert_eq!(kept, vec!["-q", "-k", "smoke"]);
+    }
+
+    #[tokio::test]
+    async fn bounded_pipe_retains_tail_and_constant_time_eq_compares_strictly() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+
+        let data = b"prefix-dropped-ERROR: tail kept";
+        let retained = read_bounded_pipe(&data[..], 16).await;
+        assert_eq!(retained, "ERROR: tail kept");
+    }
+}

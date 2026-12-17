@@ -1,0 +1,489 @@
+//! Integration tests for `pyrn_runner::pytest_backend` (`--backend=auto|pyrn|pytest`).
+
+use pyrn_runner::{
+    BackendMode, NativePytestPassthroughConfig, RunConfig, UnifiedRunOptions,
+    execute_native_pytest_passthrough, execute_unified_run,
+    execute_unified_run_with_empty_exit_code,
+};
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::Command;
+
+fn test_python() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRN_TEST_PYTHON")
+        && !p.trim().is_empty()
+    {
+        return Some(p);
+    }
+    for cand in ["python", "python3"] {
+        if Command::new(cand)
+            .args(["-c", "import pytest"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Some(cand.to_owned());
+        }
+    }
+    None
+}
+
+fn python_has_coverage(python: &str) -> bool {
+    Command::new(python)
+        .args(["-c", "import coverage"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn base_run_config(repo: &std::path::Path, cache: &std::path::Path, python: &str) -> RunConfig {
+    RunConfig {
+        project_root: repo.to_path_buf(),
+        python_exe: python.to_owned(),
+        cache_dir: Some(cache.to_path_buf()),
+        env_overrides: BTreeMap::from([(
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(),
+            "1".to_owned(),
+        )]),
+        ..RunConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn auto_backend_routes_tiny_cold_runs_to_pytest_and_larger_or_worker_runs_to_pyrn() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        repo.join("tests/test_one.py"),
+        "def test_a(): assert 1 + 1 == 2\ndef test_b(): assert 2 + 2 == 4\ndef test_c(): assert 3 + 3 == 6\n",
+    )
+    .unwrap();
+
+    // 1 file (3 cases) cold run in Auto mode -> native pytest backend.
+    let one_file = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(one_file.backend, BackendMode::Pytest);
+    assert_eq!(one_file.report.mode, "pytest");
+    assert_eq!(one_file.report.worker_limit_reason, "auto_native_pytest");
+    assert_eq!((one_file.report.exit_code, one_file.report.passed), (0, 3));
+    assert!(one_file.report.bottlenecks.is_empty());
+
+    // Explicit BackendMode::Pyrn forces PyRN workers even on 1 file.
+    let forced_pyrn = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pyrn),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(forced_pyrn.backend, BackendMode::Pyrn);
+    assert_eq!(forced_pyrn.report.mode, "cold");
+    assert_eq!(
+        (forced_pyrn.report.exit_code, forced_pyrn.report.passed),
+        (0, 3)
+    );
+
+    // 2 files still route to native pytest unless `-w > 1`, `--cache`, or `--tia` is set.
+    fs::write(
+        repo.join("tests/test_two.py"),
+        "def test_two(): assert True\n",
+    )
+    .unwrap();
+    let two_files = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(two_files.backend, BackendMode::Pytest);
+    assert_eq!(two_files.report.passed, 4);
+
+    // Explicit `-w 2` keeps 2 files on PyRN workers.
+    let mut parallel_cfg = base_run_config(&repo, &cache, &python);
+    parallel_cfg.workers = Some(2);
+    let parallel_out = execute_unified_run(&UnifiedRunOptions {
+        run: parallel_cfg,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(parallel_out.backend, BackendMode::Pyrn);
+    assert_eq!(parallel_out.report.mode, "cold");
+    assert_eq!(parallel_out.report.passed, 4);
+
+    // `--cache` keeps 2 files on PyRN workers.
+    let cached_out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        cache: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(cached_out.backend, BackendMode::Pyrn);
+    assert_ne!(cached_out.report.mode, "pytest");
+    assert_eq!(cached_out.report.passed, 4);
+
+    // 3 files exceed the tiny-suite threshold -> Auto selects PyRN workers.
+    fs::write(
+        repo.join("tests/test_three.py"),
+        "def test_three(): assert True\n",
+    )
+    .unwrap();
+    let three_files = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(three_files.backend, BackendMode::Pyrn);
+    assert_eq!(three_files.report.mode, "cold");
+    assert_eq!(three_files.report.passed, 5);
+
+    // Explicit BackendMode::Pytest runs all 3 files natively without starting PyRN workers.
+    let explicit_pytest = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(explicit_pytest.backend, BackendMode::Pytest);
+    assert_eq!(explicit_pytest.report.mode, "pytest");
+    assert_eq!(
+        explicit_pytest.report.worker_limit_reason,
+        "explicit_pytest_backend"
+    );
+    assert_eq!(explicit_pytest.report.passed, 5);
+}
+
+#[tokio::test]
+async fn pyrn_toml_runner_backend_is_honored_and_overridable() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join(".pyrn.toml"), "[runner]\nbackend = \"pytest\"\n").unwrap();
+    for i in 0..3 {
+        fs::write(
+            repo.join(format!("tests/test_{i}.py")),
+            format!("def test_{i}(): assert {i} >= 0\n"),
+        )
+        .unwrap();
+    }
+
+    // Inherited from `.pyrn.toml` -> runs native pytest even with 3 files.
+    let from_cfg = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: None,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(from_cfg.backend, BackendMode::Pytest);
+    assert_eq!(from_cfg.report.mode, "pytest");
+    assert_eq!(from_cfg.report.passed, 3);
+
+    // Explicit override `Some(BackendMode::Auto)` overrides `.pyrn.toml` and selects PyRN for 3 files.
+    let overridden = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Auto),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(overridden.backend, BackendMode::Pyrn);
+    assert_eq!(overridden.report.mode, "cold");
+    assert_eq!(overridden.report.passed, 3);
+}
+
+#[tokio::test]
+async fn native_pytest_normalizes_all_outcomes_warnings_collection_skips_and_empty_exit() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    fs::write(
+        repo.join("tests/test_outcomes.py"),
+        r#"import warnings
+import pytest
+
+@pytest.fixture
+def broken_setup():
+    raise RuntimeError("boom in setup")
+
+def test_pass():
+    warnings.warn("sample deprecation", UserWarning)
+    assert True
+
+def test_fail():
+    print("stdout before fail")
+    assert 1 == 2
+
+@pytest.mark.skip(reason="not needed")
+def test_skip():
+    assert False
+
+@pytest.mark.xfail(reason="known issue")
+def test_xfail():
+    assert False
+
+@pytest.mark.xfail(reason="fixed unexpectedly")
+def test_xpass():
+    assert True
+
+def test_setup_error(broken_setup):
+    assert True
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_mod_skip.py"),
+        "import pytest\npytest.skip('module skipped', allow_module_level=True)\ndef test_never(): pass\n",
+    )
+    .unwrap();
+
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let rep = &out.report;
+    assert_eq!(out.backend, BackendMode::Pytest);
+    assert_eq!(rep.mode, "pytest");
+    assert_eq!(rep.exit_code, 1, "{rep:?}");
+    assert_eq!(rep.passed, 1, "{rep:?}");
+    assert_eq!(rep.failed, 1, "{rep:?}");
+    assert_eq!(rep.errors, 1, "{rep:?}");
+    assert_eq!(rep.skipped, 2, "{rep:?}"); // 1 item skip + 1 module collection skip
+    assert_eq!(rep.xfailed, 1, "{rep:?}");
+    assert_eq!(rep.xpassed, 1, "{rep:?}");
+    assert_eq!(rep.total_collected, 6, "{rep:?}");
+    assert_eq!(
+        rep.collection_skips
+            .get("tests/test_mod_skip.py")
+            .map(String::as_str),
+        Some("module skipped")
+    );
+    assert!(
+        rep.warnings
+            .iter()
+            .any(|w| w.message.contains("sample deprecation")),
+        "{:?}",
+        rep.warnings
+    );
+    let failed_rec = rep
+        .results
+        .iter()
+        .find(|r| r.nodeid.ends_with("::test_fail"))
+        .expect("test_fail record");
+    assert!(
+        failed_rec
+            .longrepr
+            .as_deref()
+            .is_some_and(|lr| lr.contains("stdout before fail")),
+        "{failed_rec:?}"
+    );
+
+    // Empty selection (`-k no_such_test`) honors `empty_exit_code`.
+    let mut empty_cfg = base_run_config(&repo, &cache, &python);
+    empty_cfg.keyword = Some("no_such_test_name_xyz".to_owned());
+    let empty_fail = execute_unified_run_with_empty_exit_code(
+        &UnifiedRunOptions {
+            run: empty_cfg.clone(),
+            backend: Some(BackendMode::Pytest),
+            ..Default::default()
+        },
+        None,
+        5,
+    )
+    .await
+    .unwrap();
+    assert_eq!(empty_fail.report.exit_code, 5);
+    assert_eq!(empty_fail.report.total_collected, 0);
+    assert!(empty_fail.report.deselected >= 6);
+
+    let empty_ok = execute_unified_run_with_empty_exit_code(
+        &UnifiedRunOptions {
+            run: empty_cfg,
+            backend: Some(BackendMode::Pytest),
+            ..Default::default()
+        },
+        None,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(empty_ok.report.exit_code, 0);
+
+    // `--collect-only` collects nodeids without running tests.
+    let mut collect_cfg = base_run_config(&repo, &cache, &python);
+    collect_cfg.collect_only = true;
+    let collected = execute_unified_run(&UnifiedRunOptions {
+        run: collect_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(collected.report.exit_code, 0);
+    assert_eq!(collected.report.collected_nodeids.len(), 6);
+    assert!(collected.report.results.is_empty());
+}
+
+#[tokio::test]
+async fn native_pytest_supports_coverage_reports_and_fail_under() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    if !python_has_coverage(&python) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("pkg/calc.py"),
+        "def add(a, b):\n    if a < 0:\n        return b - a\n    return a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_calc.py"),
+        "from pkg.calc import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+    )
+    .unwrap();
+
+    let mut cov_cfg = base_run_config(&repo, &cache, &python);
+    cov_cfg.cov_sysmon = true;
+    cov_cfg.cov_source = vec!["pkg".to_owned()];
+    cov_cfg.cov_out = Some(repo.join(".coverage.native"));
+    cov_cfg.cov_report = vec![
+        "term-missing".to_owned(),
+        format!("xml:{}", repo.join("cov.xml").display()),
+    ];
+    cov_cfg.cov_fail_under = Some(99.0);
+
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: cov_cfg,
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.backend, BackendMode::Pytest);
+    assert_eq!(out.report.passed, 1);
+    assert_eq!(
+        out.report.exit_code, 1,
+        "expected fail_under threshold failure"
+    );
+    assert!(out.report.coverage_threshold_error.is_some());
+    assert!(out.report.coverage_term_report.is_some());
+    assert!(repo.join(".coverage.native").is_file());
+    assert!(repo.join("cov.xml").is_file());
+}
+
+#[tokio::test]
+async fn native_pytest_passthrough_executes_inspection_flags_cleanly() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("pytest.ini"),
+        "[pytest]\nmarkers =\n    smoke: fast smoke checks\n",
+    )
+    .unwrap();
+
+    let code = execute_native_pytest_passthrough(&NativePytestPassthroughConfig {
+        project_root: repo.clone(),
+        cwd: repo,
+        python_exe: python,
+        config_file: None,
+        args: vec!["--markers".to_owned()],
+        env_overrides: BTreeMap::from([(
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_owned(),
+            "1".to_owned(),
+        )]),
+        interactive_tty: false,
+        pin_rootdir: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn native_pytest_windows_job_object_cleans_up_surviving_grandchild() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo).unwrap();
+    let pid_file = repo.join("grandchild.pid");
+    fs::write(
+        repo.join("test_spawn.py"),
+        r#"import subprocess, sys
+from pathlib import Path
+
+def test_spawns_background_sleeper():
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    Path("grandchild.pid").write_text(str(proc.pid), encoding="utf-8")
+"#,
+    )
+    .unwrap();
+
+    let out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pytest),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.report.exit_code, 0, "{out:?}");
+    let pid_text = fs::read_to_string(&pid_file).expect("grandchild pid recorded");
+    let pid = pid_text.trim();
+    assert!(!pid.is_empty());
+
+    // Give Windows a brief moment to finalize Job Object teardown, then verify the sleeper is gone.
+    let mut alive = true;
+    for _ in 0..20 {
+        let query = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&query.stdout);
+        if !text.contains(pid) {
+            alive = false;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !alive,
+        "expected pyrn-win32 Job Object to terminate surviving grandchild PID {pid}"
+    );
+}

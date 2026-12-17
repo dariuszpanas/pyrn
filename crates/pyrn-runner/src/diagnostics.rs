@@ -311,7 +311,8 @@ fn detect_serial_unit_collapse(
     report: &RunReport,
     ctx: &RunBottleneckContext<'_>,
 ) -> Option<BottleneckHint> {
-    if report.total_collected == 0
+    if report.mode == "pytest"
+        || report.total_collected == 0
         || matches!(
             report.worker_limit_reason.as_str(),
             "all_cached" | "last_failed_none"
@@ -895,7 +896,8 @@ fn detect_high_tia_fanout(impact: &ImpactResult) -> Option<BottleneckHint> {
 }
 
 fn detect_high_startup_overhead(report: &RunReport) -> Option<BottleneckHint> {
-    if report.mode.starts_with("warm-daemon")
+    if report.mode == "pytest"
+        || report.mode.starts_with("warm-daemon")
         || report.wall_ms < 2000
         || (report.total_collected == 0
             && matches!(
