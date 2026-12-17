@@ -578,7 +578,39 @@ fn warm_trace_rebuild_retains_cached_dependency_witnesses() {
     )
     .unwrap();
 
-    let run = || run_scoped_fixture_suite(&python, repo.path(), state.path(), "4", "0");
+    // Verify `--cache` without `--trace` skips unusable tracing on permanently tainted
+    // `test_fresh.py` while keeping full warm CAS hits on `test_dependent` and `test_independent`.
+    let cache_only_state = tempfile::tempdir().unwrap();
+    let (status, cache_cold) =
+        run_scoped_fixture_suite(&python, repo.path(), cache_only_state.path(), "4", "0");
+    assert_eq!(status, Some(0), "{cache_cold}");
+    assert_eq!(cache_cold["passed"], 272, "{cache_cold}");
+    assert_eq!(
+        cache_cold["traces"].as_array().unwrap().len(),
+        271,
+        "{cache_cold}"
+    );
+    let (status, cache_warm) =
+        run_scoped_fixture_suite(&python, repo.path(), cache_only_state.path(), "4", "0");
+    assert_eq!(status, Some(0), "{cache_warm}");
+    assert_eq!(cache_warm["tests_cached"], 2, "{cache_warm}");
+    assert_eq!(cache_warm["passed"], 1, "{cache_warm}");
+    assert!(
+        cache_warm["traces"].as_array().is_none_or(Vec::is_empty),
+        "{cache_warm}"
+    );
+
+    // Explicit `--trace` exercises the warm trace-index rebuild path across all 272 tests.
+    let run = || {
+        run_scoped_fixture_suite_with_args(
+            &python,
+            repo.path(),
+            state.path(),
+            "4",
+            "0",
+            &["--trace"],
+        )
+    };
     let (status, cold) = run();
     assert_eq!(status, Some(0), "{cold}");
     assert_eq!(cold["passed"], 272, "{cold}");

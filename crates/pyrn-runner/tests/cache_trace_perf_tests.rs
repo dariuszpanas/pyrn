@@ -327,19 +327,22 @@ def _peek_cb(slot, event):
 
 def _run_sql_seed(apps, schema_editor):
     slots = [i for i in range(6) if sys.monitoring.get_tool(i) == "pyrn-worker-tia"]
-    assert len(slots) == 1, f"expected active worker tracer during migration, got {slots}"
-    slot = slots[0]
-    ev = sys.monitoring.events
-    call_cb = _peek_cb(slot, ev.CALL)
-    ret_cb = _peek_cb(slot, ev.PY_RETURN)
-    res_cb = _peek_cb(slot, ev.PY_RESUME)
-    assert call_cb is None, "CALL monitoring must be suspended during create_without_template"
-    assert ret_cb is None, "PY_RETURN monitoring must be suspended during create_without_template"
-    assert res_cb is None, "PY_RESUME monitoring must be suspended during create_without_template"
+    if slots:
+        slot = slots[0]
+        ev = sys.monitoring.events
+        call_cb = _peek_cb(slot, ev.CALL)
+        ret_cb = _peek_cb(slot, ev.PY_RETURN)
+        res_cb = _peek_cb(slot, ev.PY_RESUME)
+        state = f"call={call_cb is not None},ret={ret_cb is not None},res={res_cb is not None}"
+    else:
+        state = "tool=none"
+    expected = os.environ.get("PYRN_EXPECT_MIG_STATE")
+    if expected is not None:
+        assert state == expected, f"expected {expected!r} during migration, got {state!r}"
     with open("shop/migrations/0001_seed.sql", encoding="utf-8") as fh:
         seed_val = fh.read().strip()
     tag = os.environ.get("PYRN_MIG_SEED_TAG", "tag-a")
-    title = f"{tag}:{seed_val}:call={call_cb is not None},ret={ret_cb is not None},res={res_cb is not None}"
+    title = f"{tag}:{seed_val}:{state}"
     with schema_editor.connection.cursor() as cur:
         cur.execute("INSERT INTO shop_item (title) VALUES (%s)", [title])
 
@@ -362,31 +365,36 @@ class Migration(migrations.Migration):
     write_rel(
         &repo,
         "tests/test_shop.py",
-        r#"import sys
+        r#"import os
 import pytest
 from shop.models import Item
 
 @pytest.mark.django_db
 def test_seeded_item():
-    slots = [i for i in range(6) if sys.monitoring.get_tool(i) == "pyrn-worker-tia"]
-    assert len(slots) == 1, f"expected restored tracer in cacheable test body, got {slots}"
-    prev = sys.monitoring.register_callback(slots[0], sys.monitoring.events.CALL, None)
-    if prev is not None:
-        sys.monitoring.register_callback(slots[0], sys.monitoring.events.CALL, prev)
-    assert prev is not None
     titles = list(Item.objects.values_list("title", flat=True))
-    assert titles == ["tag-a:v1:call=False,ret=False,res=False"], titles
+    expected_state = os.environ["PYRN_EXPECT_MIG_STATE"]
+    assert titles == [f"tag-a:v1:{expected_state}"], titles
 "#,
     );
 
+    // 1. Clean cacheable `@pytest.mark.django_db` test preserves full CALL observation during
+    //    `create_without_template()`, saves a verified template, seeds CAS, hits CAS, and
+    //    invalidates on migration SQL or env changes.
     let mut opts = UnifiedRunOptions {
         run: RunConfig {
             project_root: repo.clone(),
-            python_exe: python,
-            cache_dir: Some(tmp.path().join("cache")),
+            python_exe: python.clone(),
+            cache_dir: Some(tmp.path().join("cache_cacheable")),
             workers: Some(1),
             sqlite_template: true,
-            env_overrides: [("PYRN_MIG_SEED_TAG".into(), "tag-a".into())].into(),
+            env_overrides: [
+                ("PYRN_MIG_SEED_TAG".into(), "tag-a".into()),
+                (
+                    "PYRN_EXPECT_MIG_STATE".into(),
+                    "call=True,ret=True,res=True".into(),
+                ),
+            ]
+            .into(),
             ..RunConfig::default()
         },
         cache: true,
@@ -451,6 +459,253 @@ def test_seeded_item():
         .expect("env-changed django run");
     assert_eq!(env_changed.report.tests_cached, 0);
     assert_eq!(env_changed.report.failed, 1);
+
+    // 2. When `django_db` is configured as a tainted marker, `create_without_template()` runs
+    //    with zero CALL monitoring under both `--cache` and `--tia --cache`.
+    write_rel(&repo, "pyrn.toml", "tainted_markers = [\"django_db\"]\n");
+    let mut tainted_cache_opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            cache_dir: Some(tmp.path().join("cache_tainted")),
+            workers: Some(1),
+            sqlite_template: true,
+            env_overrides: [
+                ("PYRN_MIG_SEED_TAG".into(), "tag-a".into()),
+                ("PYRN_EXPECT_MIG_STATE".into(), "tool=none".into()),
+            ]
+            .into(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+    let tainted_cache = execute_unified_run(&tainted_cache_opts)
+        .await
+        .expect("tainted django cache run");
+    assert_eq!(
+        tainted_cache.report.exit_code, 0,
+        "{:?}",
+        tainted_cache.report.results
+    );
+    assert!(tainted_cache.report.traces.is_empty());
+
+    tainted_cache_opts.run.cache_dir = Some(tmp.path().join("cache_tainted_tia"));
+    tainted_cache_opts.tia = true;
+    tainted_cache_opts.changed_files = vec!["tests/test_shop.py".into()];
+    tainted_cache_opts.run.env_overrides.insert(
+        "PYRN_EXPECT_MIG_STATE".into(),
+        "call=False,ret=False,res=False".into(),
+    );
+    let tainted_tia = execute_unified_run(&tainted_cache_opts)
+        .await
+        .expect("tainted django tia cache run");
+    assert_eq!(
+        tainted_tia.report.exit_code, 0,
+        "{:?}",
+        tainted_tia.report.results
+    );
+    assert_eq!(tainted_tia.report.traces.len(), 1);
+    assert!(
+        tainted_tia.report.traces[0]
+            .read_assets
+            .iter()
+            .any(|p| p == "shop/migrations/0001_seed.sql"),
+        "TIA trace must still record migration SQL asset without CALL overhead: {:?}",
+        tainted_tia.report.traces
+    );
+}
+
+#[tokio::test]
+async fn django_cacheable_migration_tracks_third_party_metadata_probes_without_stale_cas() {
+    let Some(python) = django_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let third_party = tmp.path().join("ext_site");
+    let flag_path = tmp.path().join("external_seed_flag.txt");
+
+    // Installed third-party helper outside the repo that uses `os.path.exists()` / `os.stat()`
+    // (neither emits a PEP 578 audit event) to pick migration seed data.
+    write_rel(
+        &third_party,
+        "mig_probe_pkg.py",
+        &format!(
+            r#"import os
+
+FLAG_PATH = {flag:?}
+
+def choose_seed_title():
+    if os.path.exists(FLAG_PATH):
+        st = os.stat(FLAG_PATH)
+        return f"flag-present-{{st.st_size}}"
+    return "flag-absent"
+"#,
+            flag = flag_path.to_string_lossy()
+        ),
+    );
+
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        r#"SECRET_KEY = "test-secret-key"
+USE_TZ = True
+INSTALLED_APPS = ["shop"]
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": ":memory:",
+    }
+}
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+"#,
+    );
+    write_rel(&repo, "shop/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/models.py",
+        r#"from django.db import models
+
+class Item(models.Model):
+    title = models.CharField(max_length=128)
+
+    class Meta:
+        app_label = "shop"
+"#,
+    );
+    write_rel(&repo, "shop/migrations/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/migrations/0001_initial.py",
+        r#"from django.db import migrations, models
+import mig_probe_pkg
+
+def _seed_from_probe(apps, schema_editor):
+    title = mig_probe_pkg.choose_seed_title()
+    with schema_editor.connection.cursor() as cur:
+        cur.execute("INSERT INTO shop_item (title) VALUES (%s)", [title])
+
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = []
+    operations = [
+        migrations.CreateModel(
+            name="Item",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False)),
+                ("title", models.CharField(max_length=128)),
+            ],
+        ),
+        migrations.RunPython(_seed_from_probe),
+    ]
+"#,
+    );
+    write_rel(
+        &repo,
+        "tests/test_create_probe.py",
+        r#"import pytest
+from shop.models import Item
+
+@pytest.mark.django_db
+def test_create_db_probe():
+    titles = list(Item.objects.values_list("title", flat=True))
+    assert titles == ["flag-absent"], titles
+"#,
+    );
+    write_rel(
+        &repo,
+        "tests/test_migrate_probe.py",
+        r#"import sqlite3
+from django.core.management import call_command
+from django.db import connections
+
+def test_file_migrate_probe(tmp_path, django_db_blocker):
+    db_file = tmp_path / "fresh.sqlite3"
+    conn = connections["default"]
+    prev_name = conn.settings_dict["NAME"]
+    with django_db_blocker.unblock():
+        conn.close()
+        conn.settings_dict["NAME"] = str(db_file)
+        try:
+            call_command("migrate", verbosity=0)
+            conn.close()
+            raw = sqlite3.connect(str(db_file))
+            try:
+                titles = [row[0] for row in raw.execute("SELECT title FROM shop_item").fetchall()]
+            finally:
+                raw.close()
+            assert titles == ["flag-absent"], titles
+        finally:
+            conn.close()
+            conn.settings_dict["NAME"] = prev_name
+"#,
+    );
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            cache_dir: Some(tmp.path().join("cache")),
+            workers: Some(1),
+            sqlite_template: true,
+            env_overrides: [(
+                "PYTHONPATH".into(),
+                third_party.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // Run 1: both `create_without_template()` and `_patched_migrate_handle()` must detect
+    // `os.path.exists()` inside `mig_probe_pkg` (`dynamic:external_file_read`), refuse to
+    // seed CAS, and refuse to publish an unverified SQLite template.
+    let run1 = execute_unified_run(&opts).await.expect("probe run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report.results);
+    assert_eq!(run1.report.passed, 2, "{:?}", run1.report.results);
+    assert_eq!(run1.cache_seeded, 0, "{:?}", run1.report.traces);
+    for nodeid in [
+        "tests/test_create_probe.py::test_create_db_probe",
+        "tests/test_migrate_probe.py::test_file_migrate_probe",
+    ] {
+        let tr = run1
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid == nodeid)
+            .unwrap_or_else(|| panic!("missing trace for {nodeid}: {:?}", run1.report.traces));
+        assert!(
+            tr.taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:external_file_read"),
+            "{nodeid} must retain dynamic:external_file_read from third-party metadata probe: {tr:?}"
+        );
+    }
+
+    // Run 2 (flag still absent): neither test may hit a template clone or seed CAS.
+    let run2 = execute_unified_run(&opts).await.expect("probe run 2");
+    assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report.results);
+    assert_eq!(run2.report.tests_cached, 0, "{:?}", run2.report.results);
+    assert_eq!(run2.cache_seeded, 0, "{:?}", run2.report.traces);
+    assert_eq!(
+        run2.report.db_template_hits, 0,
+        "tainted migrations must not publish reusable SQLite templates: {:?}",
+        run2.report
+    );
+
+    // Run 3 (external flag file appears): BOTH tests must re-run and fail (zero stale CAS hits).
+    fs::write(&flag_path, "enabled").expect("write external flag");
+    let run3 = execute_unified_run(&opts).await.expect("probe run 3");
+    assert_eq!(run3.report.tests_cached, 0, "{:?}", run3.report.results);
+    assert_eq!(run3.report.failed, 2, "{:?}", run3.report.results);
 }
 
 #[tokio::test]

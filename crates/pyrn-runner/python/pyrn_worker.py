@@ -314,6 +314,40 @@ def _without_call_monitoring() -> Any:
             resume()
 
 
+@contextlib.contextmanager
+def _without_migration_call_monitoring() -> Any:
+    """Suspend `CALL` monitoring during Django migrations unless a cacheable capture needs full tracking.
+
+    Yields a mutable ``[allow_template_snapshot]`` flag. When full ``CALL`` monitoring stays
+    active to observe third-party metadata probes (``os.path.exists`` / ``os.stat``), the flag
+    flips to ``False`` if any taint is recorded during the migration so a subsequent run cannot
+    bypass that taint through a cached SQLite template clone.
+    """
+    active = _TRACE._ACTIVE_TRACER
+    needs_full = getattr(active, "has_cacheable_migration_capture", None)
+    if callable(needs_full) and needs_full():
+        before = getattr(active, "_taint_events", 0)
+        state = [True]
+        try:
+            yield state
+        finally:
+            if getattr(active, "_taint_events", 0) > before:
+                state[0] = False
+        return
+    suspend = getattr(active, "suspend_call_monitoring", None)
+    resume = getattr(active, "resume_call_monitoring", None)
+    if callable(suspend):
+        suspend()
+    # If monitoring was suspended mid-item after a dynamic/static taint in a mixed cache run,
+    # do not publish an unverified SQLite template that a cacheable test could later clone.
+    state = [not getattr(active, "_item_suspended", False)]
+    try:
+        yield state
+    finally:
+        if callable(resume):
+            resume()
+
+
 def _untraced_env_get(key: str) -> str | None:
     env_getitem = _TRACE._ORIG_ENVIRON_GETITEM or type(os.environ).__getitem__
     try:
@@ -349,7 +383,7 @@ def _django_support() -> ModuleType:
         module = _load_worker_module("django")
         module.worker = module.WorkerServices(
             without_active_tracer=_without_active_tracer,
-            without_call_monitoring=_without_call_monitoring,
+            without_migration_call_monitoring=_without_migration_call_monitoring,
             env_get=_untraced_env_get,
             environment=_untraced_environment,
             is_under_dir=_session._is_under_dir,

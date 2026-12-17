@@ -1974,6 +1974,7 @@ class _WorkerTracer:
         self._paused: bool = False
         self._monitoring_mode: str = "off"
         self._repo_only_disabled_any: bool = False
+        self._taint_events: int = 0
 
     @property
     def benign_external_prefixes(self) -> tuple[str, ...]:
@@ -2007,6 +2008,7 @@ class _WorkerTracer:
         self._import_captures.record(caller_rel, "listed_dirs", rel)
 
     def record_import_taint(self, caller_rel: str, reason: str) -> None:
+        self._taint_events += 1
         self._import_captures.record(caller_rel, "taint_reasons", reason)
 
     def _repo_code_path(self, code: CodeType) -> tuple[str | None, bool]:
@@ -2081,6 +2083,7 @@ class _WorkerTracer:
                 frame["env"].add(key)
 
     def _add_cap_taint(self, cap: _ActiveTestCapture, reason: str, replay=None) -> None:
+        self._taint_events += 1
         cap.taint_reasons.add(reason)
         if reason in (
             "dynamic:external_file_read", "dynamic:symlink_read", "dynamic:environ_iter"
@@ -2165,6 +2168,13 @@ class _WorkerTracer:
         if self._call_suspend_depth > 0:
             self._call_suspend_depth -= 1
         self._sync_monitoring_mode()
+
+    def has_cacheable_migration_capture(self) -> bool:
+        """Return True when active full monitoring must remain intact during migrations."""
+        return (
+            self._monitoring_mode == "full"
+            and (self.active is not None or self.collect_cap is not None)
+        )
 
     def _suspend_active_item(self) -> None:
         self._item_suspended = True
@@ -2452,6 +2462,7 @@ class _WorkerTracer:
         if self.granularity == "file":
             self.file_py_accum.add(rel)
         if is_symlink:
+            self._taint_events += 1
             cap.taint_reasons.add("dynamic:symlink_code")
             if self.granularity == "file":
                 self.file_taint_accum.add("dynamic:symlink_code")
