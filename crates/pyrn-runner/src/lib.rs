@@ -472,6 +472,85 @@ pub(crate) fn finish_ndjson_stream(report: &RunReport, project_root: &Path, stre
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn execute_native_pytest_unified(
+    project_root: &Path,
+    run_cfg: &RunConfig,
+    combined_overrides: BTreeMap<String, String>,
+    cand_pyrn_cfg: &PyrnConfig,
+    original_targets: &[String],
+    layout: CacheLayout,
+    mut resource_budget: ResourceBudget,
+    reason: pytest_backend::NativePytestReason,
+    empty_exit_code: u8,
+    discovery_ms: u64,
+    trace_in_load_ms: u64,
+    hybrid_skipped_reason: Option<String>,
+) -> Result<UnifiedRunOutcome> {
+    let emit_ndjson = run_cfg.ndjson;
+    supervisor::emit_backend_selected(
+        BackendMode::Pytest,
+        reason.limit_reason(),
+        hybrid_skipped_reason
+            .as_ref()
+            .map(|r| HybridLaneSummary::skipped(r.clone())),
+    );
+    let mut exec_cfg = run_cfg.clone();
+    exec_cfg.env_overrides = combined_overrides;
+    if supervisor::has_active_stream_observer() {
+        exec_cfg.ndjson = false;
+    }
+    let (mut report, streamed_live) =
+        Box::pin(pytest_backend::execute_native_pytest_run_defer_finish(
+            &exec_cfg,
+            cand_pyrn_cfg,
+            original_targets,
+            &layout,
+            &resource_budget,
+            reason,
+            empty_exit_code,
+            discovery_ms,
+        ))
+        .await?;
+    report.trace_load_ms = trace_in_load_ms;
+    if let Some(reason) = hybrid_skipped_reason {
+        report.hybrid_lane = Some(HybridLaneSummary::skipped(reason));
+    }
+    report.bottlenecks = analyze_run_bottlenecks(
+        &report,
+        &RunBottleneckContext {
+            impact: None,
+            cache_enabled: false,
+            collect_only: run_cfg.collect_only,
+            available_workers: Some(resource_budget.selected_workers),
+            static_tests_total: None,
+            post_trace_tainted: None,
+            cache_seeded: 0,
+            top_taint_reasons: &[],
+            extra_pytest_args: &run_cfg.extra_pytest_args,
+        },
+    );
+    if emit_ndjson {
+        finish_ndjson_stream(&report, project_root, streamed_live);
+    }
+    if let Some(schedule) = &report.schedule_diagnostics {
+        resource_budget.scheduled_units = Some(schedule.scheduled_units);
+        resource_budget.selected_workers = report.workers_requested;
+        resource_budget
+            .limiting_factor
+            .clone_from(&report.worker_limit_reason);
+    }
+    Ok(UnifiedRunOutcome {
+        report,
+        impact: None,
+        env_fingerprint: layout.env_fingerprint,
+        cache_seeded: 0,
+        resource_budget,
+        cas_reads_bypassed: false,
+        backend: BackendMode::Pytest,
+    })
+}
+
 /// Finalize the CLI empty-selection verdict before emitting the last NDJSON event.
 /// Earlier events can still stream while tests execute.
 pub async fn execute_unified_run_with_empty_exit_code(
@@ -726,74 +805,30 @@ pub async fn execute_unified_run_with_empty_exit_code(
     };
 
     if let Some(reason) = explicit_pytest_selected {
-        let emit_ndjson = run_cfg.ndjson;
-        supervisor::emit_backend_selected(
-            BackendMode::Pytest,
-            reason.limit_reason(),
-            (!effective_pytest_files.is_empty())
-                .then(|| HybridLaneSummary::skipped(hybrid::HYBRID_SKIP_BACKEND_PYTEST)),
-        );
-        let mut exec_cfg = run_cfg.clone();
-        exec_cfg.env_overrides = combined_overrides;
-        if supervisor::has_active_stream_observer() {
-            exec_cfg.ndjson = false;
-        }
-        let (mut report, streamed_live) =
-            Box::pin(pytest_backend::execute_native_pytest_run_defer_finish(
-                &exec_cfg,
-                &cand_pyrn_cfg,
-                &original_targets,
-                &layout,
-                &resource_budget,
-                reason,
-                empty_exit_code,
-                0,
-            ))
-            .await?;
-        report.trace_load_ms = trace_in_load_ms;
-        if !effective_pytest_files.is_empty() {
+        let hybrid_skipped = if !effective_pytest_files.is_empty() {
             eprintln!(
                 "pyrn warning: hybrid pytest_files lane skipped: {}",
                 hybrid::HYBRID_SKIP_BACKEND_PYTEST
             );
-            report.hybrid_lane = Some(HybridLaneSummary::skipped(
-                hybrid::HYBRID_SKIP_BACKEND_PYTEST,
-            ));
-        }
-        report.bottlenecks = analyze_run_bottlenecks(
-            &report,
-            &RunBottleneckContext {
-                impact: None,
-                cache_enabled: false,
-                collect_only: run_cfg.collect_only,
-                available_workers: Some(resource_budget.selected_workers),
-                static_tests_total: None,
-                post_trace_tainted: None,
-                cache_seeded: 0,
-                top_taint_reasons: &[],
-                extra_pytest_args: &run_cfg.extra_pytest_args,
-            },
-        );
-        if emit_ndjson {
-            finish_ndjson_stream(&report, &project_root, streamed_live);
-        }
-        let mut resource_budget = resource_budget;
-        if let Some(schedule) = &report.schedule_diagnostics {
-            resource_budget.scheduled_units = Some(schedule.scheduled_units);
-            resource_budget.selected_workers = report.workers_requested;
-            resource_budget
-                .limiting_factor
-                .clone_from(&report.worker_limit_reason);
-        }
-        return Ok(UnifiedRunOutcome {
-            report,
-            impact: None,
-            env_fingerprint: layout.env_fingerprint,
-            cache_seeded: 0,
+            Some(hybrid::HYBRID_SKIP_BACKEND_PYTEST.to_owned())
+        } else {
+            None
+        };
+        return execute_native_pytest_unified(
+            &project_root,
+            &run_cfg,
+            combined_overrides,
+            &cand_pyrn_cfg,
+            &original_targets,
+            layout,
             resource_budget,
-            cas_reads_bypassed: false,
-            backend: BackendMode::Pytest,
-        });
+            reason,
+            empty_exit_code,
+            0,
+            trace_in_load_ms,
+            hybrid_skipped,
+        )
+        .await;
     }
 
     // Stepwise needs pytest's full collection to validate its resume point.
@@ -945,71 +980,29 @@ pub async fn execute_unified_run_with_empty_exit_code(
     };
     if let pytest_backend::SelectedBackend::Pytest(reason) = selected_backend {
         let discovery_ms = t_backend_sel.elapsed().as_millis() as u64;
-        let emit_ndjson = run_cfg.ndjson;
-        supervisor::emit_backend_selected(
-            BackendMode::Pytest,
-            reason.limit_reason(),
-            hybrid_skipped_reason
-                .as_ref()
-                .map(|r| HybridLaneSummary::skipped(r.clone())),
-        );
-        let mut exec_cfg = run_cfg.clone();
-        exec_cfg.env_overrides = combined_overrides;
-        if supervisor::has_active_stream_observer() {
-            exec_cfg.ndjson = false;
-        }
-        let (mut report, streamed_live) =
-            Box::pin(pytest_backend::execute_native_pytest_run_defer_finish(
-                &exec_cfg,
-                &cand_pyrn_cfg,
-                &original_targets,
-                &layout,
-                &resource_budget,
-                reason,
-                empty_exit_code,
-                discovery_ms,
-            ))
-            .await?;
-        report.trace_load_ms = trace_in_load_ms;
-        if let Some(reason) = hybrid_skipped_reason {
-            report.hybrid_lane = Some(HybridLaneSummary::skipped(reason));
-        }
-        report.bottlenecks = analyze_run_bottlenecks(
-            &report,
-            &RunBottleneckContext {
-                impact: None,
-                cache_enabled: false,
-                collect_only: run_cfg.collect_only,
-                available_workers: Some(resource_budget.selected_workers),
-                static_tests_total: None,
-                post_trace_tainted: None,
-                cache_seeded: 0,
-                top_taint_reasons: &[],
-                extra_pytest_args: &run_cfg.extra_pytest_args,
-            },
-        );
-        if emit_ndjson {
-            finish_ndjson_stream(&report, &project_root, streamed_live);
-        }
-        let mut resource_budget = resource_budget;
-        if let Some(schedule) = &report.schedule_diagnostics {
-            resource_budget.scheduled_units = Some(schedule.scheduled_units);
-            resource_budget.selected_workers = report.workers_requested;
-            resource_budget
-                .limiting_factor
-                .clone_from(&report.worker_limit_reason);
-        }
-        return Ok(UnifiedRunOutcome {
-            report,
-            impact: None,
-            env_fingerprint: layout.env_fingerprint,
-            cache_seeded: 0,
+        return execute_native_pytest_unified(
+            &project_root,
+            &run_cfg,
+            combined_overrides,
+            &cand_pyrn_cfg,
+            &original_targets,
+            layout,
             resource_budget,
-            cas_reads_bypassed: false,
-            backend: BackendMode::Pytest,
-        });
+            reason,
+            empty_exit_code,
+            discovery_ms,
+            trace_in_load_ms,
+            hybrid_skipped_reason,
+        )
+        .await;
     }
-    if defer_auto_runtime_check {
+    let auto_single_unit_eligible = defer_auto_runtime_check
+        && !force_pyrn_after_hybrid_refusal
+        && !run_cfg.collect_only
+        && !opts.tia
+        && !opts.cache
+        && !use_daemon;
+    if defer_auto_runtime_check && !auto_single_unit_eligible {
         let effective_python = pytest_backend::resolve_effective_python(
             &project_root,
             &run_cfg.python_exe,
@@ -1023,6 +1016,53 @@ pub async fn execute_unified_run_with_empty_exit_code(
 
     if (!opts.tia && !opts.cache) || stepwise {
         let emit_ndjson = run_cfg.ndjson;
+        let mut exec_cfg = run_cfg.clone();
+        exec_cfg.env_overrides = combined_overrides;
+        exec_cfg.ndjson = emit_ndjson && !use_daemon;
+        let prepared_cold = if auto_single_unit_eligible {
+            let outcome = supervisor::prepare_cold_run_plan(
+                &exec_cfg,
+                None,
+                preloaded_auth_pyrn_cfg.as_ref(),
+                ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path),
+                None,
+            )
+            .await?;
+            if let supervisor::ColdPlanOutcome::Ready(ref plan) = outcome
+                && plan.is_confirmed_single_unit()
+            {
+                let reason = pytest_backend::NativePytestReason::AutoSingleUnit {
+                    discovered_files: plan.files_count(),
+                };
+                let discovery_ms = plan.discovery_ms();
+                return execute_native_pytest_unified(
+                    &project_root,
+                    &run_cfg,
+                    exec_cfg.env_overrides,
+                    &cand_pyrn_cfg,
+                    &original_targets,
+                    layout,
+                    resource_budget,
+                    reason,
+                    empty_exit_code,
+                    discovery_ms,
+                    trace_in_load_ms,
+                    hybrid_skipped_reason,
+                )
+                .await;
+            }
+            let effective_python = pytest_backend::resolve_effective_python(
+                &project_root,
+                &run_cfg.python_exe,
+                &exec_cfg.env_overrides,
+            );
+            diagnostics::check_runtime(&project_root, &effective_python)
+                .await
+                .map_err(anyhow::Error::new)?;
+            Some(outcome)
+        } else {
+            None
+        };
         supervisor::emit_backend_selected(
             BackendMode::Pyrn,
             if use_daemon { "daemon" } else { "pyrn" },
@@ -1030,9 +1070,6 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 .as_ref()
                 .map(|r| HybridLaneSummary::skipped(r.clone())),
         );
-        let mut exec_cfg = run_cfg.clone();
-        exec_cfg.env_overrides = combined_overrides;
-        exec_cfg.ndjson = emit_ndjson && !use_daemon;
         // Standalone trace exports are also consumed by `plan --trace-in`.
         // Without this evidence the worker retains ordinary file-wide reads.
         if opts.trace_out.is_some()
@@ -1053,6 +1090,20 @@ pub async fn execute_unified_run_with_empty_exit_code(
             }
             rep.wall_ms = t_total.elapsed().as_millis() as u64;
             (rep, false)
+        } else if let Some(prepared) = prepared_cold {
+            match prepared {
+                supervisor::ColdPlanOutcome::Empty(report) => (*report, false),
+                supervisor::ColdPlanOutcome::Ready(plan) => {
+                    supervisor::execute_prepared_cold_run_defer_finish(
+                        *plan,
+                        &exec_cfg,
+                        None,
+                        ephemeral_base_dir.as_ref().map(EphemeralConfigDir::path),
+                        None,
+                    )
+                    .await?
+                }
+            }
         } else {
             supervisor::execute_cold_run_with_exclusions_defer_finish(
                 &exec_cfg,

@@ -6966,3 +6966,387 @@ fn issue_216_non_literal_autouse_external_non_fixtures_and_value_class_params() 
         }
     }
 }
+
+#[tokio::test]
+async fn empty_and_clean_nested_conftests_do_not_block_runtime_ungrouping() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let log_file = root.join("pkg_events.log");
+
+    write_repo_file(root, "tests/__init__.py", "");
+    write_repo_file(
+        root,
+        "tests/conftest.py",
+        "def build(): return 1\nVALUE = build()\n",
+    );
+
+    // 1. Empty nested conftest.py must not block ungrouping when not pre-loaded at LCA.
+    write_repo_file(root, "tests/empty_sub/__init__.py", "");
+    write_repo_file(root, "tests/empty_sub/conftest.py", "");
+    for name in ["e1", "e2"] {
+        write_repo_file(
+            root,
+            &format!("tests/empty_sub/test_{name}.py"),
+            "def test_ok(): assert True\n",
+        );
+    }
+
+    // 2. Statically clean nested conftest.py (function-scoped fixture only) must not block ungrouping.
+    write_repo_file(root, "tests/clean_sub/__init__.py", "");
+    write_repo_file(
+        root,
+        "tests/clean_sub/conftest.py",
+        "import pytest\n\n@pytest.fixture\ndef clean_val():\n    return 42\n",
+    );
+    for name in ["c1", "c2"] {
+        write_repo_file(
+            root,
+            &format!("tests/clean_sub/test_{name}.py"),
+            "def test_clean(clean_val): assert clean_val == 42\n",
+        );
+    }
+
+    // 3. Real scope="package" fixture in a sibling package must remain properly grouped.
+    write_repo_file(root, "tests/pkg_sub/__init__.py", "");
+    write_repo_file(
+        root,
+        "tests/pkg_sub/conftest.py",
+        r#"import pathlib
+import pytest
+
+LOG = pathlib.Path(__file__).resolve().parents[2] / "pkg_events.log"
+count = 0
+
+@pytest.fixture(scope="package", autouse=True)
+def real_pkg_fixture():
+    global count
+    count += 1
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"setup:{count}\n")
+    yield count
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(f"teardown:{count}\n")
+"#,
+    );
+    for name in ["p1", "p2"] {
+        write_repo_file(
+            root,
+            &format!("tests/pkg_sub/test_{name}.py"),
+            "def test_pkg(real_pkg_fixture): assert real_pkg_fixture == 1\n",
+        );
+    }
+
+    let report = execute_cold_run(&RunConfig {
+        project_root: root.to_owned(),
+        python_exe: python,
+        workers: Some(4),
+        cache_dir: Some(cache.path().to_owned()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.verdict, ExecVerdict::Pass, "{report:?}");
+    assert_eq!(report.passed, 6, "{report:?}");
+    assert_eq!(report.workers_requested, 4, "{report:?}");
+    let schedule = report.schedule_diagnostics.as_ref().unwrap();
+    assert_eq!(schedule.package_grouped_files, 2, "{schedule:?}");
+    assert_eq!(schedule.scheduled_units, 5, "{schedule:?}");
+    assert_eq!(
+        schedule.package_fixture_roots,
+        vec!["tests/pkg_sub".to_owned()],
+        "{schedule:?}"
+    );
+    assert_eq!(
+        read_events(&log_file),
+        vec!["setup:1".to_owned(), "teardown:1".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn third_party_plugin_registered_in_configure_or_sessionstart_allows_ungrouping_while_dangerous_hooks_veto()
+ {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+
+    // Part A: Third-party plugin registering benign helper objects in both pytest_configure
+    // and pytest_sessionstart, combined with an empty nested conftest.py, must ungroup.
+    {
+        let repo = tempfile::tempdir().unwrap();
+        let ext = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = repo.path();
+
+        write_repo_file(
+            ext.path(),
+            "benign_third_party.py",
+            r#"import pytest
+
+def _opaque_boot():
+    return "ok"
+
+_BOOT = _opaque_boot()
+
+class _ConfigureHelper:
+    @pytest.fixture
+    def helper_value(self):
+        return _BOOT
+
+    def pytest_runtest_setup(self, item):
+        pass
+
+class _SessionHelper:
+    def pytest_runtest_logreport(self, report):
+        pass
+
+def pytest_configure(config):
+    config.pluginmanager.register(_ConfigureHelper(), "benign-configure-helper")
+
+def pytest_sessionstart(session):
+    session.config.pluginmanager.register(_SessionHelper())
+"#,
+        );
+        write_repo_file(
+            root,
+            "pytest.ini",
+            "[pytest]\naddopts = -p benign_third_party\n",
+        );
+        write_repo_file(root, "tests/__init__.py", "");
+        write_repo_file(root, "tests/sub/__init__.py", "");
+        write_repo_file(root, "tests/sub/conftest.py", "");
+        for rel in [
+            "tests/test_root.py",
+            "tests/sub/test_a.py",
+            "tests/sub/test_b.py",
+        ] {
+            write_repo_file(
+                root,
+                rel,
+                "def test_ok(helper_value): assert helper_value == 'ok'\n",
+            );
+        }
+
+        let report = execute_cold_run(&RunConfig {
+            project_root: root.to_owned(),
+            python_exe: python.clone(),
+            workers: Some(2),
+            cache_dir: Some(cache.path().to_owned()),
+            env_overrides: BTreeMap::from([
+                ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+                (
+                    "PYTHONPATH".into(),
+                    ext.path().to_string_lossy().into_owned(),
+                ),
+            ]),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.verdict, ExecVerdict::Pass, "{report:?}");
+        assert_eq!(report.passed, 3, "{report:?}");
+        assert_eq!(report.workers_requested, 2, "{report:?}");
+        let schedule = report.schedule_diagnostics.as_ref().unwrap();
+        assert_eq!(schedule.package_grouped_files, 0, "{schedule:?}");
+        assert_eq!(schedule.scheduled_units, 3, "{schedule:?}");
+    }
+
+    // Part B: Third-party plugin registering a helper with pytest_generate_tests during
+    // pytest_configure can promote fixtures to package scope dynamically and MUST veto.
+    {
+        let repo = tempfile::tempdir().unwrap();
+        let ext = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let log_file = root.join("gen_events.log");
+
+        write_repo_file(
+            ext.path(),
+            "dynamic_gen_plugin.py",
+            r#"class _GeneratorHelper:
+    def pytest_generate_tests(self, metafunc):
+        if "shared" in metafunc.fixturenames:
+            metafunc.parametrize("shared", [7], indirect=True, scope="package")
+
+def pytest_configure(config):
+    config.pluginmanager.register(_GeneratorHelper(), "dynamic-gen-helper")
+"#,
+        );
+        write_repo_file(
+            root,
+            "pytest.ini",
+            "[pytest]\naddopts = -p dynamic_gen_plugin\n",
+        );
+        write_repo_file(root, "tests/__init__.py", "");
+        write_repo_file(
+            root,
+            "tests/conftest.py",
+            r#"import pathlib
+import pytest
+
+LOG = pathlib.Path(__file__).resolve().parents[1] / "gen_events.log"
+def build(): return 1
+VAL = build()
+
+@pytest.fixture
+def shared(request):
+    assert request.scope == "package"
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write("setup\n")
+    yield request.param
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write("teardown\n")
+"#,
+        );
+        for name in ["a", "b"] {
+            write_repo_file(
+                root,
+                &format!("tests/test_{name}.py"),
+                "def test_shared(shared): assert shared == 7\n",
+            );
+        }
+
+        let report = execute_cold_run(&RunConfig {
+            project_root: root.to_owned(),
+            python_exe: python,
+            workers: Some(2),
+            cache_dir: Some(cache.path().to_owned()),
+            env_overrides: BTreeMap::from([
+                ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
+                (
+                    "PYTHONPATH".into(),
+                    ext.path().to_string_lossy().into_owned(),
+                ),
+            ]),
+            test_timeout_secs: 20,
+            ..RunConfig::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.verdict, ExecVerdict::Pass, "{report:?}");
+        assert_eq!(report.passed, 2, "{report:?}");
+        assert_eq!(report.workers_requested, 1, "{report:?}");
+        let schedule = report.schedule_diagnostics.as_ref().unwrap();
+        assert_eq!(schedule.package_grouped_files, 2, "{schedule:?}");
+        assert_eq!(
+            read_events(&log_file),
+            vec!["setup".to_owned(), "teardown".to_owned()]
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_serial_external_and_package_grouped_files_verify_and_ungroup_safely() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = repo.path();
+
+    write_repo_file(
+        root,
+        ".pyrn.toml",
+        "[runner]\nserial_markers = [\"serial\"]\n",
+    );
+    write_repo_file(
+        root,
+        "pytest.ini",
+        "[pytest]\nmarkers =\n    serial: serial external test\n",
+    );
+    write_repo_file(root, "tests/__init__.py", "");
+    write_repo_file(
+        root,
+        "tests/conftest.py",
+        "def build(): return 1\nVALUE = build()\n",
+    );
+    write_repo_file(
+        root,
+        "tests/test_serial.py",
+        "import pytest\n\n@pytest.mark.serial\ndef test_serial():\n    assert True\n",
+    );
+    for name in ["a", "b", "c"] {
+        write_repo_file(
+            root,
+            &format!("tests/test_{name}.py"),
+            "def test_ok(): assert True\n",
+        );
+    }
+
+    // 1. One SerialExternal file must not prevent independent sibling files from ungrouping.
+    let report = execute_cold_run(&RunConfig {
+        project_root: root.to_owned(),
+        python_exe: python.clone(),
+        workers: Some(3),
+        cache_dir: Some(cache.path().to_owned()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.verdict, ExecVerdict::Pass, "{report:?}");
+    assert_eq!(report.passed, 4, "{report:?}");
+    let schedule = report.schedule_diagnostics.as_ref().unwrap();
+    assert_eq!(schedule.package_grouped_files, 0, "{schedule:?}");
+    assert_eq!(schedule.scheduled_units, 4, "{schedule:?}");
+    assert_eq!(schedule.serial_external_files, 1, "{schedule:?}");
+    assert!(
+        report.workers_requested >= 2,
+        "expected parallel workers for ungrouped non-serial files: {report:?}"
+    );
+
+    // 2. When runtime verification finds a real dynamically created package fixture, all
+    // files (including the SerialExternal file) stay grouped on the serial lane cleanly.
+    let log_file = root.join("serial_pkg.log");
+    write_repo_file(
+        root,
+        "tests/conftest.py",
+        r#"import pathlib
+import pytest
+
+LOG = pathlib.Path(__file__).resolve().parents[1] / "serial_pkg.log"
+
+def _make():
+    @pytest.fixture(scope="package", autouse=True)
+    def shared():
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write("setup\n")
+        yield 1
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write("teardown\n")
+    return shared
+
+shared = _make()
+"#,
+    );
+    let grouped = execute_cold_run(&RunConfig {
+        project_root: root.to_owned(),
+        python_exe: python,
+        workers: Some(3),
+        cache_dir: Some(cache.path().to_owned()),
+        env_overrides: [("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())].into(),
+        test_timeout_secs: 20,
+        ..RunConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(grouped.verdict, ExecVerdict::Pass, "{grouped:?}");
+    assert_eq!(grouped.passed, 4, "{grouped:?}");
+    let grouped_schedule = grouped.schedule_diagnostics.as_ref().unwrap();
+    assert_eq!(grouped_schedule.scheduled_units, 1, "{grouped_schedule:?}");
+    assert_eq!(
+        grouped_schedule.package_grouped_files, 4,
+        "{grouped_schedule:?}"
+    );
+    assert_eq!(
+        read_events(&log_file),
+        vec!["setup".to_owned(), "teardown".to_owned()]
+    );
+}

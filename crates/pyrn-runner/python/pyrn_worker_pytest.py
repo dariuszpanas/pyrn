@@ -24,6 +24,24 @@ _WorkerTracer = _JsonChannel = Any
 # Pytest session helpers and sharding
 # ---------------------------------------------------------------------------
 
+_DYNAMIC_PACKAGE_HOOKS = frozenset({
+    "pytest_addhooks",
+    "pytest_load_initial_conftests",
+    "pytest_plugin_registered",
+    "pytest_collection",
+    "pytest_collect_directory",
+    "pytest_collect_file",
+    "pytest_pycollect_makemodule",
+    "pytest_pycollect_makeitem",
+    "pytest_collectstart",
+    "pytest_make_collect_report",
+    "pytest_itemcollected",
+    "pytest_generate_tests",
+    "pytest_collection_modifyitems",
+    "pytest_collection_finish",
+})
+
+
 def _independent_conftests(session: Any, initial_plugins: set[int], root: str,
                             root_lower: str) -> list[str] | None:
     """Report only already loaded conftests, without collecting or importing anything.
@@ -33,6 +51,16 @@ def _independent_conftests(session: Any, initial_plugins: set[int], root: str,
     """
     try:
         pm = session.config.pluginmanager
+        manager = session._fixturemanager
+        if pm.get_plugin("funcmanage") is not manager:
+            return None
+        conftest_plugins = tuple(pm._conftest_plugins)
+        conftest_ids = {id(plugin) for plugin in conftest_plugins}
+        conftest_names = {
+            name
+            for plugin in conftest_plugins
+            if type(name := vars(plugin).get("__name__")) is str
+        }
         for plugin in pm.get_plugins():
             if id(plugin) in initial_plugins:
                 continue
@@ -43,9 +71,48 @@ def _independent_conftests(session: Any, initial_plugins: set[int], root: str,
                 module = vars(plugin).get("__module__")
             else:
                 module = type(plugin).__module__
-            if type(module) is not str or not module.startswith("_pytest."):
+            if type(module) is not str or not module:
                 return None
-        manager = session._fixturemanager
+            if module.startswith("_pytest."):
+                continue
+            # Conftest-originated or conftest-named registrations during
+            # configure/sessionstart can bind fixtures to a Package collector
+            # or install repo-local dynamic plugins; keep them grouped.
+            if id(plugin) in conftest_ids or module in conftest_names:
+                return None
+            defining_mod = sys.modules.get(module)
+            if defining_mod is not None and id(defining_mod) in conftest_ids:
+                return None
+            plugin_name = pm.get_name(plugin)
+            if type(plugin_name) is not str or plugin_name.lower().endswith("conftest.py"):
+                return None
+            if type(plugin) is ModuleType:
+                ns = vars(plugin)
+                if "__dir__" in ns or "__getattr__" in ns:
+                    return None
+            # Allow ordinary third-party helper plugins registered during
+            # pytest_configure/pytest_sessionstart, but veto any plugin that
+            # registers collection, parametrization, or plugin-loading hooks
+            # capable of creating or promoting package-scoped lifetimes later.
+            hookcallers = pm.get_hookcallers(plugin)
+            if hookcallers is None:
+                return None
+            for hc in hookcallers:
+                if hc.name not in _DYNAMIC_PACKAGE_HOOKS:
+                    continue
+                for impl in hc.get_hookimpls():
+                    if impl.plugin is not plugin:
+                        continue
+                    fn = impl.function
+                    if type(fn) is MethodType:
+                        fn = fn.__func__
+                    if (
+                        type(fn) is not FunctionType
+                        or hasattr(fn, "__wrapped__")
+                        or type(fn.__module__) is not str
+                        or not fn.__module__.startswith("_pytest.")
+                    ):
+                        return None
         if hasattr(manager, "_get_all_fixture_defs"):
             definitions = manager._get_all_fixture_defs()
         else:
@@ -83,7 +150,7 @@ def _independent_conftests(session: Any, initial_plugins: set[int], root: str,
                         if type(scope) is not str or scope == "package":
                             return None
         paths = set()
-        for plugin in pm._conftest_plugins:
+        for plugin in conftest_plugins:
             path = _normalize_repo_rel(vars(plugin).get("__file__"), root, root_lower)
             if not path:
                 return None

@@ -2002,3 +2002,140 @@ async fn auto_native_pytest_preserves_existing_coverage_on_unsupported_runtime()
         );
     }
 }
+
+#[tokio::test]
+async fn auto_backend_bypasses_worker_pool_on_confirmed_static_single_unit_collapse() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let log_file = repo.join("pkg_events.log");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("tests/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("tests/conftest.py"),
+        r#"import pathlib
+import pytest
+
+LOG = pathlib.Path(__file__).resolve().parents[1] / "pkg_events.log"
+
+@pytest.fixture(scope="package", autouse=True)
+def shared_pkg():
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write("setup\n")
+    yield "ok"
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write("teardown\n")
+"#,
+    )
+    .unwrap();
+    for i in 0..4 {
+        fs::write(
+            repo.join(format!("tests/test_{i}.py")),
+            format!("def test_{i}(shared_pkg): assert shared_pkg == 'ok'\n"),
+        )
+        .unwrap();
+    }
+
+    // 1. Confirmed static single-unit collapse (4 files > AUTO_TINY_MAX_TEST_FILES) in Auto
+    // mode routes directly to native pytest without starting a PyRN worker pool.
+    let auto_out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(auto_out.backend, BackendMode::Pytest);
+    assert_eq!(auto_out.report.mode, "pytest");
+    assert_eq!(
+        auto_out.report.worker_limit_reason,
+        "auto_single_unit_pytest"
+    );
+    assert_eq!(
+        (auto_out.report.exit_code, auto_out.report.passed),
+        (0, 4),
+        "{:?}",
+        auto_out.report
+    );
+    assert_eq!(
+        fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["setup", "teardown"]
+    );
+
+    // 2. Explicit `--backend=pyrn`, `--cache`, `--collect-only`, and `-w 2` stay on PyRN.
+    let explicit_pyrn = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        backend: Some(BackendMode::Pyrn),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(explicit_pyrn.backend, BackendMode::Pyrn);
+    assert_eq!(explicit_pyrn.report.mode, "cold");
+    assert_eq!(explicit_pyrn.report.passed, 4);
+
+    let cached_out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        cache: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(cached_out.backend, BackendMode::Pyrn);
+    assert_ne!(cached_out.report.mode, "pytest");
+    assert_eq!(cached_out.report.passed, 4);
+
+    let mut collect_cfg = base_run_config(&repo, &cache, &python);
+    collect_cfg.collect_only = true;
+    let collect_out = execute_unified_run(&UnifiedRunOptions {
+        run: collect_cfg,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(collect_out.backend, BackendMode::Pyrn);
+    assert_eq!(collect_out.report.mode, "cold");
+
+    let mut parallel_cfg = base_run_config(&repo, &cache, &python);
+    parallel_cfg.workers = Some(2);
+    let parallel_out = execute_unified_run(&UnifiedRunOptions {
+        run: parallel_cfg,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(parallel_out.backend, BackendMode::Pyrn);
+    assert_eq!(parallel_out.report.mode, "cold");
+
+    // 3. Uncertain conftest grouping (needs_check == true) must NOT bypass to native pytest:
+    // PyRN verifies at worker startup, ungroups the 4 files, and executes them as 4 units.
+    fs::write(
+        repo.join("tests/conftest.py"),
+        "def build(): return 1\nVALUE = build()\n",
+    )
+    .unwrap();
+    for i in 0..4 {
+        fs::write(
+            repo.join(format!("tests/test_{i}.py")),
+            format!("def test_{i}(): assert True\n"),
+        )
+        .unwrap();
+    }
+    let uncertain_out = execute_unified_run(&UnifiedRunOptions {
+        run: base_run_config(&repo, &cache, &python),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(uncertain_out.backend, BackendMode::Pyrn);
+    assert_eq!(uncertain_out.report.mode, "cold");
+    assert_eq!(uncertain_out.report.passed, 4);
+    let schedule = uncertain_out.report.schedule_diagnostics.as_ref().unwrap();
+    assert_eq!(schedule.package_grouped_files, 0, "{schedule:?}");
+    assert_eq!(schedule.scheduled_units, 4, "{schedule:?}");
+}

@@ -1063,6 +1063,8 @@ pub enum NativePytestReason {
     Explicit,
     /// `Auto` mode routed a tiny cold run (`<= 2` discovered test files).
     AutoTinyCold { discovered_files: usize },
+    /// `Auto` mode routed a statically confirmed single-unit cold run (`scheduled_units == 1`).
+    AutoSingleUnit { discovered_files: usize },
     /// `Auto` mode routed an interactive or inspection flag (`--pdb`, `--markers`, `--fixtures`, `-- --trace`).
     AutoInteractive,
     /// Every discovered test file matched `pytest_files`, so the entire run delegated directly to
@@ -1079,6 +1081,7 @@ impl NativePytestReason {
         match self {
             Self::Explicit => "explicit_pytest_backend",
             Self::AutoTinyCold { .. } => "auto_native_pytest",
+            Self::AutoSingleUnit { .. } => "auto_single_unit_pytest",
             Self::AutoInteractive => "auto_interactive_pytest",
             Self::HybridAllQuarantined { .. } => "hybrid_pytest_quarantine",
             Self::HybridLane { .. } => "hybrid_pytest_lane",
@@ -1089,7 +1092,10 @@ impl NativePytestReason {
     /// `pytest >= 8.4` runtime floor in-process before pytest imports or collects user tests.
     #[must_use]
     pub const fn enforces_runtime_floor(self) -> bool {
-        matches!(self, Self::AutoTinyCold { .. } | Self::AutoInteractive)
+        matches!(
+            self,
+            Self::AutoTinyCold { .. } | Self::AutoSingleUnit { .. } | Self::AutoInteractive
+        )
     }
 }
 
@@ -3713,7 +3719,8 @@ async fn execute_native_pytest_run_inner(
     }
 
     let files_scheduled = match reason {
-        NativePytestReason::AutoTinyCold { discovered_files } => {
+        NativePytestReason::AutoTinyCold { discovered_files }
+        | NativePytestReason::AutoSingleUnit { discovered_files } => {
             discovered_files.max(executed_files.len())
         }
         NativePytestReason::HybridAllQuarantined { quarantined_files }
@@ -4097,6 +4104,19 @@ mod tests {
                 discovered_files: 1
             }
             .enforces_runtime_floor()
+        );
+        assert!(
+            NativePytestReason::AutoSingleUnit {
+                discovered_files: 4
+            }
+            .enforces_runtime_floor()
+        );
+        assert_eq!(
+            NativePytestReason::AutoSingleUnit {
+                discovered_files: 4
+            }
+            .limit_reason(),
+            "auto_single_unit_pytest"
         );
         assert!(NativePytestReason::AutoInteractive.enforces_runtime_floor());
         assert!(!NativePytestReason::Explicit.enforces_runtime_floor());

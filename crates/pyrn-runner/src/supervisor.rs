@@ -1803,6 +1803,28 @@ pub(crate) async fn execute_cold_run_for_hybrid_lane(
     .await
 }
 
+pub(crate) async fn execute_prepared_cold_run_defer_finish(
+    plan: PreparedColdRun,
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
+) -> Result<(RunReport, bool)> {
+    let mut streamed_live = false;
+    let report = Box::pin(execute_prepared_cold_run(
+        plan,
+        cfg,
+        exclude_nodeids_by_file,
+        auth_base_cfg_dir,
+        graph,
+        ColdCache::default(),
+        false,
+        Some(&mut streamed_live),
+    ))
+    .await?;
+    Ok((report, streamed_live))
+}
+
 pub(crate) fn worker_groups_for_run(
     project_root: &Path,
     files: &[DiscoveredFile],
@@ -1881,6 +1903,63 @@ pub(crate) fn discover_run_files(
     )
 }
 
+pub(crate) struct PreparedColdRun {
+    t_start: Instant,
+    discovery_ms: u64,
+    parsed_cov_reports: Vec<crate::isolation::CoverageReportKind>,
+    validated_fail_under: Option<f64>,
+    resolved_cov_config: Option<PathBuf>,
+    effective_cov_sysmon: bool,
+    pyrn_cfg: PyrnConfig,
+    merged_env: BTreeMap<String, String>,
+    effective_python_exe: String,
+    env_addopts: Option<String>,
+    env_pythonpath: Option<String>,
+    resolved_targets: crate::discovery::ResolvedTargets,
+    grouping: crate::discovery::PackageGrouping,
+    needs_sqlite_template: bool,
+    cache: CacheLayout,
+    last_failed_store: LastFailedStore,
+    history: TimingHistory,
+    initial_budget: crate::resources::ResourceBudget,
+    priority_files: Option<BTreeSet<String>>,
+    files: Vec<DiscoveredFile>,
+    nodeid_filters_by_file: BTreeMap<String, Vec<String>>,
+    worker_extra_args: Vec<String>,
+    conftest_seed_dir: Option<PathBuf>,
+    extra_conftest_seeds: Vec<PathBuf>,
+    worker_groups: crate::worker_groups::WorkerGroups,
+    inventory_groups: Option<crate::worker_groups::WorkerGroups>,
+    learn_collection_reflection: bool,
+    reflection_hints: Option<BTreeSet<String>>,
+    scopes: Option<HashMap<String, crate::discovery::FileConftestScope>>,
+    queue: AffinityWorkQueue,
+    herm_units: usize,
+    sqlite_units: usize,
+    has_serial: bool,
+}
+
+impl PreparedColdRun {
+    pub(crate) fn is_confirmed_single_unit(&self) -> bool {
+        self.queue.remaining() == 1
+            && !self.grouping.needs_check(&self.files)
+            && !self.queue.pending_inventory_session()
+    }
+
+    pub(crate) fn files_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(crate) fn discovery_ms(&self) -> u64 {
+        self.discovery_ms
+    }
+}
+
+pub(crate) enum ColdPlanOutcome {
+    Empty(Box<RunReport>),
+    Ready(Box<PreparedColdRun>),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_cold_run_inner(
     cfg: &RunConfig,
@@ -1892,6 +1971,39 @@ async fn execute_cold_run_inner(
     emit_run_finished: bool,
     streamed_live_out: Option<&mut bool>,
 ) -> Result<RunReport> {
+    match prepare_cold_run_plan(
+        cfg,
+        exclude_nodeids_by_file,
+        auth_pyrn_cfg,
+        auth_base_cfg_dir,
+        graph,
+    )
+    .await?
+    {
+        ColdPlanOutcome::Empty(report) => Ok(*report),
+        ColdPlanOutcome::Ready(plan) => {
+            Box::pin(execute_prepared_cold_run(
+                *plan,
+                cfg,
+                exclude_nodeids_by_file,
+                auth_base_cfg_dir,
+                graph,
+                cold_cache,
+                emit_run_finished,
+                streamed_live_out,
+            ))
+            .await
+        }
+    }
+}
+
+pub(crate) async fn prepare_cold_run_plan(
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_pyrn_cfg: Option<&PyrnConfig>,
+    auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
+) -> Result<ColdPlanOutcome> {
     let t_start = Instant::now();
     validate_cov_filters(&cfg.cov_source, &cfg.cov_include)?;
     let parsed_cov_reports = validate_cov_report_specs(&cfg.cov_report)?;
@@ -1931,27 +2043,24 @@ async fn execute_cold_run_inner(
                 &cfg.project_root,
                 Some(&merged_env),
             ));
-    let migrations_hash = if needs_sqlite_template {
-        compute_migrations_hash(&cfg.project_root, &cfg.python_exe)
-    } else {
-        "no-django-sqlite".to_owned()
-    };
+    // Defer `compute_migrations_hash` until worker execution so static single-unit
+    // auto-bypass never computes a SQLite template it will not use.
     let cache = CacheLayout::prepare(
         cfg.cache_dir.as_deref(),
         cfg.role,
         &cfg.project_root,
         &cfg.python_exe,
-        &migrations_hash,
+        "no-django-sqlite",
     )?;
-    let mut last_failed_store =
+    let last_failed_store =
         LastFailedStore::load_existing(&cache.last_failed_path, &cfg.project_root);
-    let mut history = TimingHistory::load(&cache.timings_path);
+    let history = TimingHistory::load(&cache.timings_path);
     let initial_budget = detect_worker_budget(Some(&cfg.project_root), cfg.workers, None);
 
     let effective_caller_explicit = if cfg.last_failed {
         if last_failed_store.is_empty() {
             if cfg.last_failed_no_failures == LastFailedNoFailures::None {
-                return Ok(empty_report(
+                return Ok(ColdPlanOutcome::Empty(Box::new(empty_report(
                     "cold",
                     cfg.role,
                     cfg.tier,
@@ -1959,7 +2068,7 @@ async fn execute_cold_run_inner(
                     "last_failed_none",
                     t_start.elapsed().as_millis() as u64,
                     t_disc.elapsed().as_millis() as u64,
-                ));
+                ))));
             }
             cfg.explicit_nodeids_by_file.clone()
         } else {
@@ -2016,7 +2125,7 @@ async fn execute_cold_run_inner(
                 .await?;
             }
         }
-        return Ok(report);
+        return Ok(ColdPlanOutcome::Empty(Box::new(report)));
     }
 
     let mut conftest_pythonpath = pyrn_cfg.source_roots.clone();
@@ -2043,7 +2152,7 @@ async fn execute_cold_run_inner(
         &conftest_pythonpath,
     );
 
-    let mut worker_extra_args = crate::discovery::effective_worker_pytest_args_with_env(
+    let worker_extra_args = crate::discovery::effective_worker_pytest_args_with_env(
         auth_base_cfg_dir.unwrap_or(&cfg.project_root),
         &pyrn_cfg,
         cfg.config_file.as_deref(),
@@ -2063,6 +2172,7 @@ async fn execute_cold_run_inner(
     let conftest_seed_dir = seeds
         .next()
         .or_else(|| find_conftest_seed_dir(&cfg.project_root, &files));
+    let extra_conftest_seeds: Vec<PathBuf> = seeds.collect();
     let (worker_groups, inventory_groups) = worker_groups_for_run(
         &cfg.project_root,
         &files,
@@ -2084,31 +2194,29 @@ async fn execute_cold_run_inner(
             .iter()
             .any(|file| file.lane == ResourceLane::SqliteDjango))
     .then(|| history.collection_reflection_hints(&files, graph));
-    let build = |files: &[DiscoveredFile], scopes| {
-        AffinityWorkQueue::build_with_worker_groups(
-            files,
-            &history,
-            initial_budget.selected_workers,
-            cfg.shard_heavy,
-            &nodeid_filters_by_file,
-            exclude_nodeids_by_file,
-            priority_files.as_ref(),
-            cfg.priority_empty_candidates.as_ref(),
-            scopes,
-            &worker_groups,
-            inventory_groups.as_ref(),
-            crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
-                .is_some_and(module_fixture_sharding_enabled),
-            reflection_hints.as_ref(),
-        )
-    };
-    let check_lifetimes = initial_budget.selected_workers > 1
-        && grouping.needs_check(&files)
-        && !files
-            .iter()
-            .any(|file| file.lane == ResourceLane::SerialExternal);
+    let non_serial_files = files
+        .iter()
+        .filter(|file| file.lane != ResourceLane::SerialExternal)
+        .count();
+    let check_lifetimes =
+        initial_budget.selected_workers > 1 && non_serial_files > 1 && grouping.needs_check(&files);
     let scopes = check_lifetimes.then(|| file_conftest_scopes.clone());
-    let (mut queue, mut herm_units, mut sqlite_units) = build(&files, file_conftest_scopes);
+    let (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
+        &files,
+        &history,
+        initial_budget.selected_workers,
+        cfg.shard_heavy,
+        &nodeid_filters_by_file,
+        exclude_nodeids_by_file,
+        priority_files.as_ref(),
+        cfg.priority_empty_candidates.as_ref(),
+        file_conftest_scopes,
+        &worker_groups,
+        inventory_groups.as_ref(),
+        crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
+            .is_some_and(module_fixture_sharding_enabled),
+        reflection_hints.as_ref(),
+    );
     let has_serial = queue.has_serial_external();
     let total_units = queue.remaining();
 
@@ -2144,7 +2252,101 @@ async fn execute_cold_run_inner(
                 .await?;
             }
         }
-        return Ok(report);
+        return Ok(ColdPlanOutcome::Empty(Box::new(report)));
+    }
+
+    Ok(ColdPlanOutcome::Ready(Box::new(PreparedColdRun {
+        t_start,
+        discovery_ms,
+        parsed_cov_reports,
+        validated_fail_under,
+        resolved_cov_config,
+        effective_cov_sysmon,
+        pyrn_cfg,
+        merged_env,
+        effective_python_exe,
+        env_addopts,
+        env_pythonpath,
+        resolved_targets,
+        grouping,
+        needs_sqlite_template,
+        cache,
+        last_failed_store,
+        history,
+        initial_budget,
+        priority_files,
+        files,
+        nodeid_filters_by_file,
+        worker_extra_args,
+        conftest_seed_dir,
+        extra_conftest_seeds,
+        worker_groups,
+        inventory_groups,
+        learn_collection_reflection,
+        reflection_hints,
+        scopes,
+        queue,
+        herm_units,
+        sqlite_units,
+        has_serial,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_prepared_cold_run(
+    plan: PreparedColdRun,
+    cfg: &RunConfig,
+    exclude_nodeids_by_file: Option<&BTreeMap<String, Vec<String>>>,
+    auth_base_cfg_dir: Option<&Path>,
+    graph: Option<&DependencyGraph>,
+    cold_cache: ColdCache<'_>,
+    emit_run_finished: bool,
+    streamed_live_out: Option<&mut bool>,
+) -> Result<RunReport> {
+    let PreparedColdRun {
+        t_start,
+        discovery_ms,
+        parsed_cov_reports,
+        validated_fail_under,
+        resolved_cov_config,
+        effective_cov_sysmon,
+        pyrn_cfg,
+        merged_env,
+        effective_python_exe,
+        env_addopts,
+        env_pythonpath,
+        resolved_targets,
+        grouping,
+        needs_sqlite_template,
+        mut cache,
+        mut last_failed_store,
+        mut history,
+        initial_budget,
+        priority_files,
+        mut files,
+        nodeid_filters_by_file,
+        mut worker_extra_args,
+        conftest_seed_dir,
+        extra_conftest_seeds,
+        worker_groups,
+        inventory_groups,
+        learn_collection_reflection,
+        reflection_hints,
+        scopes,
+        mut queue,
+        mut herm_units,
+        mut sqlite_units,
+        mut has_serial,
+    } = plan;
+    if needs_sqlite_template {
+        let migrations_hash = compute_migrations_hash(&cfg.project_root, &cfg.python_exe);
+        cache = CacheLayout::prepare(
+            cfg.cache_dir.as_deref(),
+            cfg.role,
+            &cfg.project_root,
+            &cfg.python_exe,
+            &migrations_hash,
+        )?;
     }
 
     if let Some(flag) = streamed_live_out {
@@ -2201,7 +2403,7 @@ async fn execute_cold_run_inner(
         worker_script: cache.worker_script.clone(),
         config_file,
         conftest_seed_dir,
-        extra_conftest_seeds: seeds.collect(),
+        extra_conftest_seeds,
         markers: cfg.markers.clone(),
         sqlite_template_path: needs_sqlite_template.then_some(cache.sqlite_template_path.clone()),
         sandbox_parent: short_sandbox_root(),
@@ -2290,7 +2492,11 @@ async fn execute_cold_run_inner(
     let t_pool = Instant::now();
     let mut primed = None;
     if let Some(scopes) = scopes {
-        let lane = if sqlite_units > 0 {
+        let lane = if sqlite_units > 0
+            || files
+                .iter()
+                .any(|file| file.lane == ResourceLane::SqliteDjango)
+        {
             ResourceLane::SqliteDjango
         } else {
             ResourceLane::Hermetic
@@ -2306,7 +2512,23 @@ async fn execute_cold_run_inner(
             () = interrupt.recv() => bail!("test run interrupted during fixture discovery"),
         };
         if grouping.verify(&mut files, &first) {
-            (queue, herm_units, sqlite_units) = build(&files, scopes);
+            (queue, herm_units, sqlite_units) = AffinityWorkQueue::build_with_worker_groups(
+                &files,
+                &history,
+                initial_budget.selected_workers,
+                cfg.shard_heavy,
+                &nodeid_filters_by_file,
+                exclude_nodeids_by_file,
+                priority_files.as_ref(),
+                cfg.priority_empty_candidates.as_ref(),
+                scopes,
+                &worker_groups,
+                inventory_groups.as_ref(),
+                crate::env_fp::env_get(&merged_env, MODULE_FIXTURE_SHARDING_ENV)
+                    .is_some_and(module_fixture_sharding_enabled),
+                reflection_hints.as_ref(),
+            );
+            has_serial = queue.has_serial_external();
         }
         primed = first.pop();
     }
@@ -2348,6 +2570,16 @@ async fn execute_cold_run_inner(
     }
     if lanes.is_empty() {
         lanes.push(ResourceLane::Hermetic);
+    }
+    // If verification failed to split a package group containing a SerialExternal
+    // file (leaving zero parallel units), retire the incompatible primed worker
+    // before spawning the final lane set.
+    if let Some(worker) = primed.take() {
+        if lanes.first() == Some(&worker.lane) {
+            primed = Some(worker);
+        } else {
+            worker.graceful_shutdown().await;
+        }
     }
 
     if cold_cache.trace_for_seed_only

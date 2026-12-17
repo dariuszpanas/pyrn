@@ -140,6 +140,7 @@ pub(crate) struct PackageGrouping {
     pub(crate) collection_wrappers: crate::protocol::CollectionWrappers,
     pub(crate) confirmed_roots: BTreeSet<String>,
     pub(crate) conftest_paths: BTreeSet<String>,
+    pub(crate) unverified_conftest_paths: BTreeSet<String>,
     pub(super) check_global_plugins: bool,
     pub(super) may_read_xdist_worker: bool,
     sources: BTreeMap<String, Evidence>,
@@ -151,7 +152,7 @@ impl PackageGrouping {
     }
 
     pub(crate) fn needs_common_seed(&self, files: &[DiscoveredFile]) -> bool {
-        (self.check_global_plugins || !self.conftest_paths.is_empty())
+        (self.check_global_plugins || !self.unverified_conftest_paths.is_empty())
             && files.iter().any(|file| {
                 file.package_fixture_roots
                     .iter()
@@ -159,8 +160,10 @@ impl PackageGrouping {
             })
     }
 
-    /// Require positive coverage of each conftest. A worker only knows the
-    /// modules it loaded at startup, never a sibling it has yet to collect.
+    /// Require positive coverage of each statically unverified conftest.
+    /// Statically clean or empty nested `conftest.py` files do not need to be
+    /// loaded at worker startup. A worker only knows the modules it loaded at
+    /// startup, never a sibling it has yet to collect.
     pub(crate) fn verify(
         &self,
         files: &mut [DiscoveredFile],
@@ -171,7 +174,10 @@ impl PackageGrouping {
         }
         // Index once, then walk only each file's ancestor chain. A large
         // workspace may have hundreds of unrelated sibling conftests.
-        let mut common = self.conftest_paths.iter().collect::<BTreeSet<_>>();
+        let mut common = self
+            .unverified_conftest_paths
+            .iter()
+            .collect::<BTreeSet<_>>();
         for worker in workers {
             let Some(paths) = &worker.independent_conftests else {
                 return false;
@@ -179,19 +185,18 @@ impl PackageGrouping {
             if worker.tainted_dynamic_plugin {
                 return false;
             }
-            // A positive, empty list means pytest completed the fixture
-            // check in a project without conftests. None above is a veto.
-            if self.conftest_paths.is_empty() && paths.is_empty() && self.check_global_plugins {
-                continue;
-            }
-            let paths: BTreeSet<_> = paths.iter().collect();
-            common.retain(|p| paths.contains(p));
-            if common.is_empty() {
-                return false;
+            // A positive `Some(_)` from every worker disproves global plugin
+            // uncertainty even when clean conftests exist in subdirectories.
+            if !common.is_empty() {
+                let paths: BTreeSet<_> = paths.iter().collect();
+                common.retain(|p| paths.contains(p));
+                if common.is_empty() && !self.check_global_plugins {
+                    return false;
+                }
             }
         }
         let loaded: BTreeMap<_, _> = self
-            .conftest_paths
+            .unverified_conftest_paths
             .iter()
             .filter_map(|path| Some((Path::new(path).parent()?, common.contains(path))))
             .collect();
@@ -205,8 +210,7 @@ impl PackageGrouping {
                 .skip(1)
                 .filter_map(|dir| loaded.get(dir))
                 .peekable();
-            if (ancestors.peek().is_some()
-                || self.conftest_paths.is_empty() && self.check_global_plugins)
+            if (ancestors.peek().is_some() || self.check_global_plugins)
                 && ancestors.all(|verified| *verified)
             {
                 let old = file.package_fixture_roots.len();
@@ -223,9 +227,17 @@ impl PackageGrouping {
         let Ok(relative) = dir.strip_prefix(root) else {
             return;
         };
-        self.conftest_paths.insert(normalize_rel_path(
-            &relative.join("conftest.py").to_string_lossy(),
-        ));
+        let rel_path = normalize_rel_path(&relative.join("conftest.py").to_string_lossy());
+        self.conftest_paths.insert(rel_path.clone());
+        if summary.has_conftest_plugin_registration
+            || summary.has_unresolved_package_fixture
+            || !summary.unresolved_package_names.is_empty()
+            || summary.local_dynamic_package_scope
+            || summary.local_has_dynamic_scope
+            || summary.has_dynamic_startup_hook
+        {
+            self.unverified_conftest_paths.insert(rel_path);
+        }
         let mut evidence = summary.grouping.clone();
         // A package can define multiple fixtures, including unused ones.
         // Attribute a non-autouse decorator only if it is unambiguous.
@@ -404,5 +416,75 @@ mod tests {
             "from missing_external_base import Base\n\nclass Derived(Base): pass\n",
             &["conftest.py:3 (unverified class base)"],
         );
+    }
+
+    #[test]
+    fn unverified_conftest_paths_excludes_empty_and_clean_nested_conftests() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        for dir in ["tests", "tests/empty_sub", "tests/clean_sub"] {
+            let p = root.join(dir);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("__init__.py"), "").unwrap();
+        }
+        fs::write(
+            root.join("tests/conftest.py"),
+            "def build(): return 1\nVALUE = build()\n",
+        )
+        .unwrap();
+        fs::write(root.join("tests/empty_sub/conftest.py"), "").unwrap();
+        fs::write(
+            root.join("tests/clean_sub/conftest.py"),
+            "import pytest\n\n@pytest.fixture\ndef clean_fx():\n    return 42\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/empty_sub/test_e.py"),
+            "def test_e(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/clean_sub/test_c.py"),
+            "def test_c(clean_fx): assert clean_fx == 42\n",
+        )
+        .unwrap();
+
+        for disable_shared_discovery_cache in [true, false] {
+            let (files, _, grouping) = discover_test_files_with_config_root_and_cache(
+                root,
+                None,
+                &[],
+                None,
+                &PyrnConfig::default(),
+                &DiscoveryOptions::default(),
+                &DiscoveryEnvWithCache {
+                    env: &DiscoveryEnv {
+                        disable_plugin_autoload: true,
+                        ..Default::default()
+                    },
+                    cache_dir: None,
+                    disable_plugin_cache: true,
+                    disable_shared_discovery_cache,
+                },
+            )
+            .unwrap();
+            assert_eq!(files.len(), 2);
+            assert!(grouping.conftest_paths.contains("tests/conftest.py"));
+            assert!(
+                grouping
+                    .conftest_paths
+                    .contains("tests/empty_sub/conftest.py")
+            );
+            assert!(
+                grouping
+                    .conftest_paths
+                    .contains("tests/clean_sub/conftest.py")
+            );
+            assert_eq!(
+                grouping.unverified_conftest_paths,
+                super::BTreeSet::from(["tests/conftest.py".to_owned()])
+            );
+            assert!(grouping.needs_check(&files));
+        }
     }
 }
