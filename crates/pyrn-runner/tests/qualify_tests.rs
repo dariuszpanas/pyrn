@@ -672,3 +672,46 @@ async fn qualify_validates_stateful_flags_in_config_addopts_env_and_ini_override
     assert!(ok_mf.ok, "{ok_mf:?}");
     assert_eq!(ok_mf.matched_nodes, 1);
 }
+
+#[tokio::test]
+async fn qualify_ignores_runner_pytest_files_so_quarantined_files_still_compare_pure_pyrn() {
+    let Some(python) = test_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(repo.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
+    // Quarantine `tests/test_false_green.py` in `.pyrn.toml`: normal `pyrn run` routes it to
+    // native pytest, but `pyrn qualify` MUST still run it on pure `pyrn` workers vs pure `pytest`
+    // so divergences in quarantined files are detected rather than masked.
+    fs::write(
+        repo.join(".pyrn.toml"),
+        "[runner]\nxdist_worker_id = true\npytest_files = [\"tests/test_false_green.py\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_clean.py"),
+        "def test_ok():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_false_green.py"),
+        "import os\ndef test_divergent():\n    assert os.environ.get('PYTEST_XDIST_WORKER') is not None\n",
+    )
+    .unwrap();
+
+    let report = run_qualify(&base_qualify_config(&repo, &python))
+        .await
+        .unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(report.exit_code, 1);
+    assert_eq!(report.false_greens, 1);
+    assert_eq!(report.matched_nodes, 1);
+    assert_eq!(report.quarantine_candidates.len(), 1);
+    assert_eq!(
+        report.quarantine_candidates[0].path,
+        "tests/test_false_green.py"
+    );
+    assert!(report.quarantine_candidates[0].has_false_green);
+}

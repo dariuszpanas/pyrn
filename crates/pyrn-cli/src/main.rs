@@ -1833,6 +1833,7 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
         tia_exclude: args.tia_exclude,
         exempt_dynamic_imports: args.exempt_dynamic_import,
         pytest_files: args.pytest_files,
+        disable_hybrid_lane: false,
     };
 
     let mut outcome = Box::pin(execute_unified_run_with_empty_exit_code(
@@ -2784,6 +2785,7 @@ async fn cmd_qualify(mut args: QualifyArgs, plain: bool) -> Result<i32> {
         &mut config_file,
         &mut args.python,
         &mut args.targets,
+        &mut [],
         &mut [],
         &mut [],
     ) {

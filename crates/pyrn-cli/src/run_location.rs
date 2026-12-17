@@ -45,6 +45,7 @@ pub(super) fn resolve(args: &mut RunArgs) -> Result<(PathBuf, Option<String>)> {
         &mut args.targets,
         &mut args.ignore,
         &mut args.ignore_glob,
+        &mut args.pytest_files,
     )
 }
 
@@ -55,6 +56,7 @@ pub(super) fn resolve_paths(
     targets: &mut [String],
     ignore: &mut [String],
     ignore_glob: &mut [String],
+    pytest_files: &mut [String],
 ) -> Result<(PathBuf, Option<String>)> {
     if let Some(repo) = repo {
         return Ok((resolve_repo_root(repo)?, None));
@@ -115,7 +117,7 @@ pub(super) fn resolve_paths(
             *entry = format!("{prefix}/{entry}");
         }
     }
-    for pat in &mut args.pytest_files {
+    for pat in pytest_files {
         let trimmed = pat.trim();
         if !trimmed.is_empty()
             && Path::new(trimmed).is_relative()

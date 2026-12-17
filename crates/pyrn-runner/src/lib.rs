@@ -173,6 +173,9 @@ pub struct UnifiedRunOptions {
     /// Extra test file paths or glob patterns quarantined to execute via native `pytest` while
     /// remaining files run in PyRN workers (merged with `.pyrn.toml` `[runner].pytest_files`).
     pub pytest_files: Vec<String>,
+    /// Ignore `.pyrn.toml` / CLI `pytest_files` quarantine patterns and execute purely on the
+    /// requested backend (used by `pyrn qualify` so both legs test pure `pytest` vs pure `pyrn`).
+    pub disable_hybrid_lane: bool,
 }
 
 /// Complete outcome of [`execute_unified_run`], ready for CLI output, receipts, and KV metrics.
@@ -589,11 +592,15 @@ pub async fn execute_unified_run_with_empty_exit_code(
     };
     let cand_pyrn_cfg = PyrnConfig::try_load_from_dir(&project_root)?;
     let requested_backend = opts.backend.unwrap_or(cand_pyrn_cfg.backend);
-    let effective_pytest_files = hybrid::collect_effective_pytest_files(
-        &project_root,
-        &cand_pyrn_cfg.pytest_files,
-        &opts.pytest_files,
-    );
+    let effective_pytest_files = if opts.disable_hybrid_lane {
+        Vec::new()
+    } else {
+        hybrid::collect_effective_pytest_files(
+            &project_root,
+            &cand_pyrn_cfg.pytest_files,
+            &opts.pytest_files,
+        )
+    };
     let backend_inputs = pytest_backend::BackendSelectionInputs {
         requested: requested_backend,
         daemon: opts.daemon,

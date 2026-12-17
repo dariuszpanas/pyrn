@@ -1360,6 +1360,7 @@ pub async fn run_qualify(cfg: &RunConfig) -> Result<QualifyReport> {
         daemon: false,
         tia: false,
         cache: false,
+        disable_hybrid_lane: true,
         ..Default::default()
     };
 
@@ -1369,6 +1370,7 @@ pub async fn run_qualify(cfg: &RunConfig) -> Result<QualifyReport> {
         daemon: false,
         tia: false,
         cache: false,
+        disable_hybrid_lane: true,
         ..Default::default()
     };
 
