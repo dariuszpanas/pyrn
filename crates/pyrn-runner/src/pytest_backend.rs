@@ -949,19 +949,27 @@ class _PyrnNativePlugin:
             self._crashed_worker_ids.add(wid)
 
     def _resolve_crash_worker_id(self, nodeid: str, report: Any) -> str:
-        if self._last_crashed_worker_id and (self._last_crashed_worker_id, nodeid) in self.active_reports:
-            return self._last_crashed_worker_id
+        raw_lr = str(getattr(report, "longrepr", "") or "")
+        parsed_wid = ""
+        if "worker '" in raw_lr:
+            parsed_wid = raw_lr.split("worker '", 1)[1].split("'", 1)[0]
+        if self._last_crashed_worker_id and (
+            not parsed_wid or parsed_wid == self._last_crashed_worker_id
+        ):
+            wid = self._last_crashed_worker_id
+            self._last_crashed_worker_id = ""
+            return wid
+        if parsed_wid:
+            return parsed_wid
         pending_wids = [wid for (wid, nid) in self.active_reports if nid == nodeid and wid]
         for wid in pending_wids:
             if wid in self._crashed_worker_ids:
                 return wid
         if len(pending_wids) == 1:
             return pending_wids[0]
-        if len(pending_wids) > 1:
-            raw_lr = str(getattr(report, "longrepr", "") or "")
-            for wid in pending_wids:
-                if f"'{wid}'" in raw_lr or f" {wid} " in raw_lr:
-                    return wid
+        for wid in pending_wids:
+            if f"'{wid}'" in raw_lr or f" {wid} " in raw_lr:
+                return wid
         return ""
 
     def pytest_runtest_logreport(self, report: Any) -> None:

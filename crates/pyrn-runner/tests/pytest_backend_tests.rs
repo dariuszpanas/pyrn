@@ -2314,6 +2314,10 @@ class _FakeXdistHooks:
     def pytest_xdist_node_collection_finished(self, node, ids):
         pass
 
+    @pytest.hookspec
+    def pytest_testnodedown(self, node, error):
+        pass
+
 def pytest_configure(config):
     config.pluginmanager.add_hookspecs(_FakeXdistHooks)
 
@@ -2330,7 +2334,7 @@ def pytest_runtestloop(session):
         gateway=types.SimpleNamespace(id='gw1'),
         workerinfo={'id': 'gw1', 'version_info': (3, 12, 0), 'sysplatform': 'test', 'executable': 'python'},
     )
-    ids = ['test_sim.py::test_each', 'test_sim.py::test_crash']
+    ids = ['test_sim.py::test_each', 'test_sim.py::test_crash', 'test_sim.py::test_presetup_crash']
     hook.pytest_xdist_node_collection_finished(node=gw0, ids=ids)
     hook.pytest_xdist_node_collection_finished(node=gw1, ids=ids)
     session.testscollected = len(ids)
@@ -2361,6 +2365,7 @@ def pytest_runtestloop(session):
         rep = pytest.TestReport('test_sim.py::test_crash', crash_loc, {}, 'passed', None, when)
         rep.node = gw0
         hook.pytest_runtest_logreport(report=rep)
+    hook.pytest_testnodedown(node=gw0, error='worker crashed in teardown')
     crash = pytest.TestReport(
         'test_sim.py::test_crash',
         ('test_sim.py', None, 'test_sim.py'),
@@ -2370,7 +2375,30 @@ def pytest_runtestloop(session):
         '???',
     )
     hook.pytest_runtest_logreport(report=crash)
-    session.testsfailed = 1
+    # --dist=each pre-setup crash: gw1 has pending passing setup+call while gw0 crashes before
+    # emitting any setup report; gw0's crash must stay separate from gw1's passing result.
+    pre_loc = ('test_sim.py', 3, 'test_presetup_crash')
+    hook.pytest_runtest_logstart(nodeid='test_sim.py::test_presetup_crash', location=pre_loc)
+    hook.pytest_runtest_logstart(nodeid='test_sim.py::test_presetup_crash', location=pre_loc)
+    for when in ('setup', 'call'):
+        rep = pytest.TestReport('test_sim.py::test_presetup_crash', pre_loc, {}, 'passed', None, when)
+        rep.node = gw1
+        hook.pytest_runtest_logreport(report=rep)
+    hook.pytest_testnodedown(node=gw0, error='worker crashed in setup')
+    pre_crash = pytest.TestReport(
+        'test_sim.py::test_presetup_crash',
+        ('test_sim.py', None, 'test_sim.py'),
+        {},
+        'failed',
+        'worker crashed before setup',
+        '???',
+    )
+    hook.pytest_runtest_logreport(report=pre_crash)
+    rep = pytest.TestReport('test_sim.py::test_presetup_crash', pre_loc, {}, 'passed', None, 'teardown')
+    rep.node = gw1
+    hook.pytest_runtest_logreport(report=rep)
+    hook.pytest_runtest_logfinish(nodeid='test_sim.py::test_presetup_crash', location=pre_loc)
+    session.testsfailed = 2
     return True
 "#,
     )
@@ -2390,7 +2418,11 @@ def pytest_runtestloop(session):
     .unwrap();
     assert_eq!(
         ctrl_out.report.collected_nodeids,
-        vec!["test_sim.py::test_each", "test_sim.py::test_crash"],
+        vec![
+            "test_sim.py::test_each",
+            "test_sim.py::test_crash",
+            "test_sim.py::test_presetup_crash",
+        ],
         "{:?}",
         ctrl_out.report
     );
@@ -2400,14 +2432,20 @@ def pytest_runtestloop(session):
         "duplicate worker collectreport must be deduplicated: {:?}",
         ctrl_out.report.collection_errors
     );
-    assert_eq!(ctrl_out.report.passed, 2, "{:?}", ctrl_out.report.results);
-    assert_eq!(ctrl_out.report.crashed, 1, "{:?}", ctrl_out.report.results);
+    assert_eq!(ctrl_out.report.passed, 3, "{:?}", ctrl_out.report.results);
+    assert_eq!(ctrl_out.report.crashed, 2, "{:?}", ctrl_out.report.results);
     assert_eq!(
         ctrl_out.report.results.len(),
-        3,
-        "synthetic crash after passing call must aggregate into one crashed result: {:?}",
+        5,
+        "teardown crash aggregates into one crash while pre-setup crash stays separate from healthy worker: {:?}",
         ctrl_out.report.results
     );
+    assert!(ctrl_out.report.results.iter().any(|r| {
+        r.nodeid == "test_sim.py::test_presetup_crash" && r.outcome == TestOutcome::Passed
+    }));
+    assert!(ctrl_out.report.results.iter().any(|r| {
+        r.nodeid == "test_sim.py::test_presetup_crash" && r.outcome == TestOutcome::Crashed
+    }));
     assert!(ctrl_out.report.results.iter().any(|r| {
         r.nodeid == "test_sim.py::test_crash"
             && r.outcome == TestOutcome::Crashed
