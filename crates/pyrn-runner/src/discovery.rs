@@ -6208,6 +6208,7 @@ struct EffectiveConftestModuleScope {
     autouse_transactional_django_names: BTreeSet<String>,
     autouse_live_server_names: BTreeSet<String>,
     autouse_dynamic_getfixturevalue_names: BTreeSet<String>,
+    conftest_django_fixtures: Vec<django::ImportedFixtureInfo>,
     known_safe_names: BTreeSet<String>,
     unresolved_imported_names: BTreeSet<String>,
     /// Fixture name -> enclosing pytest `Package` directories (`<dir>/__init__.py`) whose
@@ -25571,6 +25572,16 @@ fn resolve_effective_conftest_module_scope<'a>(
             })
             .map(|d| d.name.clone())
             .collect();
+        let conftest_django_fixtures: Vec<django::ImportedFixtureInfo> = all_defs
+            .iter()
+            .filter(|d| !d.is_synthetic_django_builtin)
+            .map(|d| django::ImportedFixtureInfo {
+                name: d.name.clone(),
+                autouse: d.autouse,
+                params: d.params.clone(),
+                has_dynamic_getfixturevalue: d.has_dynamic_getfixturevalue,
+            })
+            .collect();
 
         dir_effective_cache.insert(
             file_dir.to_path_buf(),
@@ -25584,6 +25595,7 @@ fn resolve_effective_conftest_module_scope<'a>(
                 autouse_transactional_django_names,
                 autouse_live_server_names,
                 autouse_dynamic_getfixturevalue_names,
+                conftest_django_fixtures,
                 known_safe_names,
                 unresolved_imported_names,
                 package_fixture_owners,
@@ -26624,6 +26636,9 @@ fn discover_test_files_inner(
             let conftest_ctx = django::ConftestTransactionalContext {
                 transactional_names: &conftest_tx_names,
                 autouse_names: &conftest_autouse_names,
+                conftest_fixtures: conftest_scope
+                    .map(|s| s.conftest_django_fixtures.as_slice())
+                    .unwrap_or(&[]),
                 imported_fixtures: &direct_imports.imported_fixtures,
                 inherited_classes: (!inherited_class_facts.is_empty())
                     .then_some(&inherited_class_facts),

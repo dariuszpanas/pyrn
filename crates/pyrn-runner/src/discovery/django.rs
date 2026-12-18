@@ -86,6 +86,10 @@ pub(crate) struct ConftestTransactionalContext<'a> {
     pub transactional_names: &'a BTreeSet<String>,
     /// Conftest / plugin `autouse` fixture names that may reach a transactional fixture.
     pub autouse_names: &'a BTreeSet<String>,
+    /// All non-synthetic conftest / plugin fixture definitions in scope so active fixture
+    /// resolution can traverse conftest dependency edges through module, class, imported, and
+    /// inherited base-class fixture overrides.
+    pub conftest_fixtures: &'a [ImportedFixtureInfo],
     /// Fixtures imported directly into this test module (with transitive helper dependencies).
     pub imported_fixtures: &'a [ImportedFixtureInfo],
     /// Aggregated facts from resolved repo-local base classes inherited by classes in this module.
@@ -103,6 +107,7 @@ pub(crate) fn has_transactional_django_db(
     let conftest = ConftestTransactionalContext {
         transactional_names: &empty,
         autouse_names: &empty,
+        conftest_fixtures: &[],
         imported_fixtures: &[],
         inherited_classes: None,
     };
@@ -144,7 +149,7 @@ pub(crate) fn has_transactional_django_db_with_context(
     let inherited_might_trigger = conftest.inherited_classes.is_some_and(|ic| {
         !ic.active_roots.is_empty()
             || ic.has_dynamic_getfixturevalue
-            || ic.class_fixtures.iter().any(|f| f.autouse)
+            || !ic.class_fixtures.is_empty()
     });
     let might_trigger = might_have_transactional_django_db(content, django_context)
         || !conftest.autouse_names.is_empty()
@@ -226,6 +231,7 @@ struct TransactionalDjangoFinder<'a> {
     django_context: bool,
     python_functions: &'a [String],
     conftest: &'a ConftestTransactionalContext<'a>,
+    conftest_fixtures: HashMap<String, Vec<&'a ImportedFixtureInfo>>,
     imported_fixtures: HashMap<String, Vec<&'a ImportedFixtureInfo>>,
     found_direct_tx: bool,
     module_proven_direct_args: HashSet<String>,
@@ -269,6 +275,13 @@ impl<'a> TransactionalDjangoFinder<'a> {
         let mut fixture_aliases = HashSet::new();
         fixture_aliases.insert("fixture".to_owned());
         fixture_aliases.insert("yield_fixture".to_owned());
+        let mut conftest_fixtures: HashMap<String, Vec<&'a ImportedFixtureInfo>> = HashMap::new();
+        for cf in conftest.conftest_fixtures {
+            conftest_fixtures
+                .entry(cf.name.clone())
+                .or_default()
+                .push(cf);
+        }
         let mut imported_fixtures: HashMap<String, Vec<&'a ImportedFixtureInfo>> = HashMap::new();
         for imp in conftest.imported_fixtures {
             imported_fixtures
@@ -288,6 +301,7 @@ impl<'a> TransactionalDjangoFinder<'a> {
             django_context,
             python_functions,
             conftest,
+            conftest_fixtures,
             imported_fixtures,
             found_direct_tx: false,
             module_proven_direct_args: HashSet::new(),
@@ -1004,7 +1018,16 @@ impl<'a> TransactionalDjangoFinder<'a> {
                         }
                     }
                 }
-                if self.conftest.transactional_names.contains(&fx_name) {
+                if let Some(cf_defs) = self.conftest_fixtures.get(&fx_name) {
+                    for cf in cf_defs {
+                        dynamic |= cf.has_dynamic_getfixturevalue;
+                        for dep in &cf.params {
+                            if visited.insert(dep.clone()) {
+                                queue.push_back(dep.clone());
+                            }
+                        }
+                    }
+                } else if self.conftest.transactional_names.contains(&fx_name) {
                     return (true, dynamic);
                 }
             }
@@ -1015,6 +1038,11 @@ impl<'a> TransactionalDjangoFinder<'a> {
     fn resolve_active_fixtures(&self) -> bool {
         let mut roots: Vec<String> = self.active_roots.iter().cloned().collect();
         roots.extend(self.conftest.autouse_names.iter().cloned());
+        for cf in self.conftest.conftest_fixtures {
+            if cf.autouse {
+                roots.push(cf.name.clone());
+            }
+        }
         let mut active_dynamic = self.active_has_dynamic_getfixturevalue;
 
         for defs in self.local_fixtures.values() {
@@ -2044,6 +2072,7 @@ pub(crate) fn extract_module_class_django_summaries(
     let empty_ctx = ConftestTransactionalContext {
         transactional_names: &empty_set,
         autouse_names: &empty_set,
+        conftest_fixtures: &[],
         imported_fixtures: &[],
         inherited_classes: None,
     };
@@ -2364,6 +2393,7 @@ mod tests {
         let seed_ctx = ConftestTransactionalContext {
             transactional_names: &cf_seed,
             autouse_names: &empty,
+            conftest_fixtures: &[],
             imported_fixtures: &[],
             inherited_classes: None,
         };
@@ -4405,5 +4435,195 @@ mod tests {
             .expect("test_nd_child.py");
         assert_eq!(nd_child.lane, ResourceLane::Hermetic);
         assert!(!nd_child.has_transactional_django_db);
+    }
+
+    #[test]
+    fn discovery_resolves_conftest_dependencies_through_module_and_class_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/explicit_cf")).unwrap();
+        fs::create_dir_all(root.join("tests/autouse_cf")).unwrap();
+        fs::create_dir_all(root.join("tests/tx_cf")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+        fs::write(root.join("tests/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("tests/base_override.py"),
+            concat!(
+                "import pytest\n",
+                "class TxModeBase:\n",
+                "    @pytest.fixture\n",
+                "    def mode(self, transactional_db):\n",
+                "        return transactional_db\n",
+            ),
+        )
+        .unwrap();
+
+        // 1. Conftest `data(mode)` + ordinary `mode(db)`.
+        fs::write(
+            root.join("tests/explicit_cf/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def mode(db):\n",
+                "    return db\n",
+                "@pytest.fixture\n",
+                "def data(mode):\n",
+                "    return mode\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/explicit_cf/test_module_override.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def mode(transactional_db):\n",
+                "    return transactional_db\n",
+                "@pytest.mark.django_db\n",
+                "def test_uses_data(data):\n",
+                "    assert data is not None\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/explicit_cf/test_class_override.py"),
+            concat!(
+                "import pytest\n",
+                "class TestClassOverride:\n",
+                "    @pytest.fixture\n",
+                "    def mode(self, transactional_db):\n",
+                "        return transactional_db\n",
+                "    @pytest.mark.django_db\n",
+                "    def test_uses_data(self, data):\n",
+                "        assert data is not None\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/explicit_cf/test_inherited_base_override.py"),
+            concat!(
+                "from tests.base_override import TxModeBase\n",
+                "class TestChild(TxModeBase):\n",
+                "    def test_uses_data(self, data):\n",
+                "        assert data is not None\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/explicit_cf/test_no_override.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.mark.django_db\n",
+                "def test_uses_data(data):\n",
+                "    assert data is not None\n",
+            ),
+        )
+        .unwrap();
+
+        // 2. Conftest `autouse=True` `setup(mode)` + ordinary `mode(db)`.
+        fs::write(
+            root.join("tests/autouse_cf/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def mode(db):\n",
+                "    return db\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def setup(mode):\n",
+                "    return mode\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/autouse_cf/test_autouse_module_override.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def mode(transactional_db):\n",
+                "    return transactional_db\n",
+                "@pytest.mark.django_db\n",
+                "def test_plain():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/autouse_cf/test_autouse_no_override.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.mark.django_db\n",
+                "def test_plain():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+
+        // 3. Conftest `data(mode)` + transactional `mode(transactional_db)`, overridden to
+        //    ordinary `mode(db)` in the test module without delegating to super.
+        fs::write(
+            root.join("tests/tx_cf/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def mode(transactional_db):\n",
+                "    return transactional_db\n",
+                "@pytest.fixture\n",
+                "def data(mode):\n",
+                "    return mode\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/tx_cf/test_override_to_ordinary.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def mode(db):\n",
+                "    return db\n",
+                "@pytest.mark.django_db\n",
+                "def test_uses_data(data):\n",
+                "    assert data is not None\n",
+            ),
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
+        let by_path = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+
+        for rel in [
+            "tests/explicit_cf/test_module_override.py",
+            "tests/explicit_cf/test_class_override.py",
+            "tests/explicit_cf/test_inherited_base_override.py",
+            "tests/autouse_cf/test_autouse_module_override.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(f.lane, ResourceLane::SqliteDjango, "{rel}");
+            assert!(
+                f.has_transactional_django_db,
+                "{rel} must resolve conftest dependency through transactional override"
+            );
+        }
+
+        for rel in [
+            "tests/explicit_cf/test_no_override.py",
+            "tests/autouse_cf/test_autouse_no_override.py",
+            "tests/tx_cf/test_override_to_ordinary.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(f.lane, ResourceLane::SqliteDjango, "{rel}");
+            assert!(
+                !f.has_transactional_django_db,
+                "{rel} must stay ordinary (non-transactional)"
+            );
+        }
     }
 }
