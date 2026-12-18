@@ -90,6 +90,7 @@ fn mk_discovered(rel: &str, pkg_roots: &[&str], lane: ResourceLane) -> Discovere
         line_count: 40,
         has_module_fixture: false,
         has_transactional_django_db: false,
+        has_ordinary_django_db: false,
         package_fixture_roots: pkg_roots.iter().map(|s| (*s).to_owned()).collect(),
         speculative_custom_file: false,
     }

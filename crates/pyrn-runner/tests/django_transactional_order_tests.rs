@@ -79,12 +79,14 @@ fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
-fn write_simulated_django_repo(root: &Path, log_path: Option<&Path>) {
+fn write_simulated_django_repo(root: &Path, state_dir: &Path, log_path: Option<&Path>) {
+    fs::create_dir_all(state_dir).expect("create state dir");
     write_rel(
         root,
         "pytest.ini",
         "[pytest]\ntestpaths = tests\nmarkers =\n    django_db: simulate pytest-django database access\n",
     );
+    let state_literal = format!("{:?}", state_dir.to_string_lossy());
     let log_literal = log_path
         .map(|p| format!("{:?}", p.to_string_lossy()))
         .unwrap_or_else(|| "None".to_owned());
@@ -96,38 +98,54 @@ fn write_simulated_django_repo(root: &Path, log_path: Option<&Path>) {
                 "import os\n",
                 "from pathlib import Path\n",
                 "import pytest\n\n",
-                "# Simulated per-worker session-seeded DB state.\n",
-                "_SESSION_DB = {{\"admission_open\": True}}\n",
+                "# Simulated per-worker SQLite DB state stored outside conftest globals so\n",
+                "# warm-daemon conftest-state checks do not mask worker-recycle behavior.\n",
+                "_STATE_DIR = {state_literal}\n",
                 "_LOG_PATH = {log_literal}\n\n",
+                "def _flushed_marker():\n",
+                "    return Path(_STATE_DIR) / f'pid_{{os.getpid()}}.flushed'\n\n",
                 "def _record(kind, nodeid):\n",
                 "    if _LOG_PATH is None:\n",
                 "        return\n",
                 "    with Path(_LOG_PATH).open('a', encoding='utf-8') as fh:\n",
                 "        fh.write(f'{{os.getpid()}}|{{kind}}|{{nodeid}}\\n')\n\n",
-                "@pytest.fixture\n",
-                "def transactional_db():\n",
-                "    return _SESSION_DB\n\n",
-                "@pytest.fixture(autouse=True)\n",
-                "def _simulate_pytest_django_db(request):\n",
-                "    marker = request.node.get_closest_marker('django_db')\n",
-                "    is_tx = 'transactional_db' in request.fixturenames\n",
+                "def _is_tx_item(item):\n",
+                "    marker = item.get_closest_marker('django_db')\n",
+                "    is_tx = 'transactional_db' in getattr(item, 'fixturenames', ())\n",
                 "    if marker is not None:\n",
                 "        if marker.args and bool(marker.args[0]):\n",
                 "            is_tx = True\n",
                 "        if marker.kwargs.get('transaction') or marker.kwargs.get('reset_sequences'):\n",
                 "            is_tx = True\n",
+                "    return is_tx\n\n",
+                "def pytest_collection_modifyitems(items):\n",
+                "    def _order_key(item):\n",
+                "        if _is_tx_item(item):\n",
+                "            return 1\n",
+                "        if item.get_closest_marker('django_db') is not None:\n",
+                "            return 0\n",
+                "        return 2\n",
+                "    items.sort(key=_order_key)\n\n",
+                "@pytest.fixture\n",
+                "def transactional_db():\n",
+                "    return _STATE_DIR\n\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def _simulate_pytest_django_db(request):\n",
+                "    marker = request.node.get_closest_marker('django_db')\n",
+                "    is_tx = _is_tx_item(request.node)\n",
                 "    if is_tx:\n",
                 "        _record('tx', request.node.nodeid)\n",
                 "    elif marker is not None:\n",
                 "        _record('ord', request.node.nodeid)\n",
-                "        assert _SESSION_DB['admission_open'], (\n",
+                "        assert not _flushed_marker().exists(), (\n",
                 "            f'legacy worker admission is closed on pid {{os.getpid()}}'\n",
                 "        )\n",
                 "    yield\n",
                 "    if is_tx:\n",
                 "        # Transactional DB tests flush session-seeded rows on teardown.\n",
-                "        _SESSION_DB['admission_open'] = False\n",
+                "        _flushed_marker().write_text('flushed', encoding='utf-8')\n",
             ),
+            state_literal = state_literal,
             log_literal = log_literal,
         ),
     );
@@ -141,7 +159,8 @@ async fn heavy_transactional_django_files_run_after_ordinary_django_files_across
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
-    write_simulated_django_repo(&repo, None);
+    let state_dir = tmp.path().join("db_state");
+    write_simulated_django_repo(&repo, &state_dir, None);
 
     // Heavy transactional file with 20 tests (high cold duration estimate).
     let mut tx_body = String::from("import pytest\n\n");
@@ -233,8 +252,9 @@ async fn failed_first_transactional_unit_recycles_worker_before_ordinary_django_
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
+    let state_dir = tmp.path().join("db_state");
     let log_path = tmp.path().join("exec_log.txt");
-    write_simulated_django_repo(&repo, Some(&log_path));
+    write_simulated_django_repo(&repo, &state_dir, Some(&log_path));
 
     // Run 1: transactional file fails so `last_failed.json` records it for `--ff`.
     write_rel(
@@ -295,6 +315,108 @@ async fn failed_first_transactional_unit_recycles_worker_before_ordinary_django_
 }
 
 #[tokio::test]
+async fn mixed_django_file_recycles_worker_after_transactional_unit_while_pure_tx_reuses_it() {
+    let Some(python) = find_pytest_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let state_dir = tmp.path().join("db_state");
+    let log_path = tmp.path().join("mixed_exec_log.txt");
+    write_simulated_django_repo(&repo, &state_dir, Some(&log_path));
+
+    // Run 1: pure transactional file fails so `--ff` puts it ahead of the mixed file on Run 2.
+    write_rel(
+        &repo,
+        "tests/test_pure_tx_first.py",
+        "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_first():\n    assert False\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_mixed.py",
+        concat!(
+            "import pytest\n\n",
+            "@pytest.mark.django_db(transaction=True)\n",
+            "def test_mixed_tx():\n",
+            "    assert True\n\n",
+            "@pytest.mark.django_db\n",
+            "def test_mixed_ord():\n",
+            "    assert True\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/test_pure_tx_last.py",
+        "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_last():\n    assert True\n",
+    );
+
+    let base_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 30,
+        env_overrides: BTreeMap::from([("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())]),
+        ..RunConfig::default()
+    };
+
+    let rep1 = execute_cold_run(&base_cfg).await.expect("run 1");
+    assert_eq!(rep1.failed, 1);
+    assert_eq!(rep1.passed, 3);
+
+    // Fix the first pure-transactional test and run with `--ff` on 1 worker:
+    // Order: test_pure_tx_first (PID A) -> [recycle to PID B] -> test_mixed (ord then tx on PID B)
+    //        -> test_pure_tx_last (reuses PID B without recycling).
+    write_rel(
+        &repo,
+        "tests/test_pure_tx_first.py",
+        "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_first():\n    assert True\n",
+    );
+    let _ = fs::remove_file(&log_path);
+
+    let mut ff_cfg = base_cfg;
+    ff_cfg.failed_first = true;
+    let rep2 = execute_cold_run(&ff_cfg).await.expect("run 2 --ff");
+    assert_eq!(
+        rep2.exit_code, 0,
+        "--ff mixed run failed: {:?}",
+        rep2.results
+    );
+    assert_eq!(rep2.verdict, ExecVerdict::Pass);
+    assert_eq!(rep2.passed, 4);
+
+    let entries: Vec<Vec<String>> = fs::read_to_string(&log_path)
+        .expect("read mixed exec log")
+        .lines()
+        .map(|l| l.split('|').map(str::to_owned).collect())
+        .collect();
+    assert_eq!(entries.len(), 4, "unexpected mixed exec log: {entries:?}");
+    assert_eq!(entries[0][1], "tx");
+    assert!(entries[0][2].ends_with("test_tx_first"));
+    assert_eq!(entries[1][1], "ord");
+    assert!(entries[1][2].ends_with("test_mixed_ord"));
+    assert_eq!(entries[2][1], "tx");
+    assert!(entries[2][2].ends_with("test_mixed_tx"));
+    assert_eq!(entries[3][1], "tx");
+    assert!(entries[3][2].ends_with("test_tx_last"));
+
+    assert_ne!(
+        entries[0][0], entries[1][0],
+        "mixed file after a transactional unit must recycle into a fresh worker PID"
+    );
+    assert_eq!(
+        entries[1][0], entries[2][0],
+        "ordinary and transactional tests within the same mixed file share one unit/PID"
+    );
+    assert_eq!(
+        entries[2][0], entries[3][0],
+        "pure transactional file after a mixed file should reuse the worker without recycling"
+    );
+}
+
+#[tokio::test]
 async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_django_run() {
     let Some(python) = find_pytest_python() else {
         return;
@@ -302,8 +424,9 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
+    let state_dir = tmp.path().join("db_state");
     let log_path = tmp.path().join("daemon_log.txt");
-    write_simulated_django_repo(&repo, Some(&log_path));
+    write_simulated_django_repo(&repo, &state_dir, Some(&log_path));
 
     write_rel(
         &repo,
@@ -314,6 +437,19 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
         &repo,
         "tests/test_ord.py",
         "import pytest\n\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_mixed.py",
+        concat!(
+            "import pytest\n\n",
+            "@pytest.mark.django_db(transaction=True)\n",
+            "def test_mixed_tx():\n",
+            "    assert True\n\n",
+            "@pytest.mark.django_db\n",
+            "def test_mixed_ord():\n",
+            "    assert True\n",
+        ),
     );
 
     let serve_cfg = DaemonServeConfig {
@@ -361,6 +497,9 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
     // Always stop the daemon before asserting results.
     let run1 = execute_via_daemon(&make_run_cfg("tests/test_tx.py")).await;
     let run2 = execute_via_daemon(&make_run_cfg("tests/test_ord.py")).await;
+    let run3 = execute_via_daemon(&make_run_cfg("tests/test_tx.py")).await;
+    let run4 = execute_via_daemon(&make_run_cfg("tests/test_mixed.py")).await;
+    let run5 = execute_via_daemon(&make_run_cfg("tests/test_tx.py")).await;
 
     let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server_handle).await;
@@ -370,20 +509,51 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
     let r2 = run2.expect("daemon run 2");
     assert_eq!(r2.exit_code, 0, "daemon run 2 failed: {:?}", r2.results);
     assert_eq!(r2.passed, 1);
+    let r3 = run3.expect("daemon run 3");
+    assert_eq!(r3.exit_code, 0, "daemon run 3 failed: {:?}", r3.results);
+    let r4 = run4.expect("daemon run 4");
+    assert_eq!(r4.exit_code, 0, "daemon run 4 failed: {:?}", r4.results);
+    assert_eq!(r4.passed, 2);
+    let r5 = run5.expect("daemon run 5");
+    assert_eq!(r5.exit_code, 0, "daemon run 5 failed: {:?}", r5.results);
 
-    let lines: Vec<String> = fs::read_to_string(&log_path)
+    let entries: Vec<Vec<String>> = fs::read_to_string(&log_path)
         .expect("read daemon log")
         .lines()
-        .map(str::to_owned)
+        .map(|l| l.split('|').map(str::to_owned).collect())
         .collect();
-    assert_eq!(lines.len(), 2, "unexpected daemon log: {lines:?}");
-    let first: Vec<&str> = lines[0].split('|').collect();
-    let second: Vec<&str> = lines[1].split('|').collect();
-    assert_eq!(first[1], "tx");
-    assert_eq!(second[1], "ord");
+    assert_eq!(entries.len(), 6, "unexpected daemon log: {entries:?}");
+    assert_eq!(entries[0][1], "tx");
+    assert_eq!(entries[1][1], "ord");
+    assert_eq!(entries[2][1], "tx");
+    assert_eq!(entries[3][1], "ord");
+    assert_eq!(entries[4][1], "tx");
+    assert_eq!(entries[5][1], "tx");
     assert_ne!(
-        first[0], second[0],
+        entries[0][0], entries[1][0],
         "warm daemon must recycle transactional worker before serving ordinary django_db run"
+    );
+    assert_eq!(
+        entries[1][0], entries[2][0],
+        "pure transactional run after ordinary run reuses warm worker"
+    );
+    assert_ne!(
+        entries[2][0], entries[3][0],
+        "warm daemon must recycle transactional worker before serving mixed django_db run"
+    );
+    assert_eq!(
+        entries[3][0], entries[4][0],
+        "mixed run executes ordinary and transactional tests in one worker"
+    );
+    // Daemon housekeeping must not retire the pool between runs; recycles on runs 2 and 4 must
+    // come strictly from supervisor `ran_transactional_django` tracking.
+    assert_eq!(r2.pool_ready_ms, 0);
+    assert_eq!(r3.pool_ready_ms, 0);
+    assert_eq!(r4.pool_ready_ms, 0);
+    assert_eq!(r5.pool_ready_ms, 0);
+    assert_eq!(
+        entries[4][0], entries[5][0],
+        "pure transactional run after mixed run reuses warm worker without recycling"
     );
 }
 
@@ -455,6 +625,30 @@ async fn real_pytest_django_session_seeded_rows_survive_heavy_transactional_file
         );
     }
 
+    // Two mixed files (each containing both an ordinary django_db test and a transactional test):
+    // on a single worker, the second mixed file runs after the first flushed the DB, so it must
+    // recycle into a fresh worker to see the session-seeded Group row.
+    for i in 0..2 {
+        write_rel(
+            &repo,
+            &format!("tests/test_mixed_{i:02}.py"),
+            &format!(
+                concat!(
+                    "import pytest\n",
+                    "from django.contrib.auth.models import Group\n\n",
+                    "@pytest.mark.django_db(transaction=True)\n",
+                    "def test_mixed_tx_flush_{i:02}():\n",
+                    "    Group.objects.create(name='mixed-tx-{i:02}')\n",
+                    "    assert Group.objects.filter(name='mixed-tx-{i:02}').exists()\n\n",
+                    "@pytest.mark.django_db\n",
+                    "def test_mixed_sees_session_seed_{i:02}():\n",
+                    "    assert Group.objects.filter(name='session-seeded-admission').exists()\n",
+                ),
+                i = i,
+            ),
+        );
+    }
+
     for workers in [1usize, 2] {
         let cfg = RunConfig {
             project_root: repo.clone(),
@@ -472,6 +666,6 @@ async fn real_pytest_django_session_seeded_rows_survive_heavy_transactional_file
             rep.results
         );
         assert_eq!(rep.verdict, ExecVerdict::Pass);
-        assert_eq!(rep.passed, 16);
+        assert_eq!(rep.passed, 20);
     }
 }

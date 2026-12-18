@@ -49,6 +49,11 @@ pub struct DiscoveredFile {
     /// `TransactionTestCase`, `APITransactionTestCase`, `LiveServerTestCase`, etc.)
     /// and must be scheduled after ordinary `django_db` units for `pytest-django` parity.
     pub has_transactional_django_db: bool,
+    /// True when this Django DB file may contain ordinary (non-transactional) `django_db` /
+    /// `TestCase` tests that depend on surviving session-seeded database rows (true for pure
+    /// ordinary Django DB files and mixed files; false only for non-Django files and files
+    /// statically proven to run every test in transactional mode).
+    pub has_ordinary_django_db: bool,
     /// Enclosing pytest `Package` directories (`<dir>/__init__.py`) whose `scope="package"`
     /// fixtures (directly, transitively, or via fail-closed dynamic/autouse conftest definitions)
     /// are active for this test file. Files sharing any package root are scheduled as a
@@ -6199,6 +6204,8 @@ struct EffectiveConftestModuleScope {
     class_names: BTreeSet<String>,
     transactional_django_names: BTreeSet<String>,
     live_server_names: BTreeSet<String>,
+    unconditional_transactional_names: BTreeSet<String>,
+    unconditional_live_server_names: BTreeSet<String>,
     known_safe_names: BTreeSet<String>,
     unresolved_imported_names: BTreeSet<String>,
     /// Fixture name -> enclosing pytest `Package` directories (`<dir>/__init__.py`) whose
@@ -24960,6 +24967,12 @@ fn resolve_effective_conftest_module_scope<'a>(
                 .collect();
         let mut unconditional_transactional_names = transactional_django_names.clone();
         let mut unconditional_live_server_names = live_server_names.clone();
+        let mut non_plugin_def_counts: HashMap<&str, usize> = HashMap::new();
+        for d in &all_defs {
+            if !d.from_session_plugin {
+                *non_plugin_def_counts.entry(d.name.as_str()).or_default() += 1;
+            }
+        }
         for d in &all_defs {
             if d.is_module_scope || d.is_package_scope || (d.is_async && async_fixtures_share_loop)
             {
@@ -25006,7 +25019,9 @@ fn resolve_effective_conftest_module_scope<'a>(
                     {
                         changed = true;
                     }
-                    if !d.has_getfixturevalue_targets {
+                    if !d.has_getfixturevalue_targets
+                        && non_plugin_def_counts.get(d.name.as_str()).copied() == Some(1)
+                    {
                         if d.params
                             .iter()
                             .any(|p| unconditional_transactional_names.contains(p))
@@ -25104,6 +25119,8 @@ fn resolve_effective_conftest_module_scope<'a>(
                 class_names,
                 transactional_django_names,
                 live_server_names,
+                unconditional_transactional_names,
+                unconditional_live_server_names,
                 known_safe_names,
                 unresolved_imported_names,
                 package_fixture_owners,
@@ -26116,26 +26133,43 @@ fn discover_test_files_inner(
             scope.applies_to_all_transactional_django
                 || (django_context && scope.applies_to_all_live_server)
         });
-        let has_transactional_django_db = is_py
-            && (conftest_applies_to_all_tx || {
-                let mut conftest_tx_names = BTreeSet::new();
-                if let Some(scope) = conftest_scope {
-                    conftest_tx_names.extend(scope.transactional_django_names.iter().cloned());
-                    if django_context {
-                        conftest_tx_names.extend(scope.live_server_names.iter().cloned());
-                    }
+        let django_tx_class = if !is_py {
+            django::TransactionalDjangoClassification::default()
+        } else if conftest_applies_to_all_tx {
+            django::TransactionalDjangoClassification {
+                has_transactional_django_db: true,
+                // If the test file defines local fixtures it might shadow the conftest autouse
+                // fixture to ordinary `db`, so stay conservative about `all_tests_transactional`.
+                all_tests_transactional: !content.contains("fixture"),
+            }
+        } else {
+            let mut conftest_tx_names = BTreeSet::new();
+            let mut conftest_uncond_tx_names = BTreeSet::new();
+            if let Some(scope) = conftest_scope {
+                conftest_tx_names.extend(scope.transactional_django_names.iter().cloned());
+                conftest_uncond_tx_names
+                    .extend(scope.unconditional_transactional_names.iter().cloned());
+                if django_context {
+                    conftest_tx_names.extend(scope.live_server_names.iter().cloned());
+                    conftest_uncond_tx_names
+                        .extend(scope.unconditional_live_server_names.iter().cloned());
                 }
-                django::has_transactional_django_db_with_context(
-                    &content,
-                    django_context,
-                    &cfg.python_functions,
-                    &effective.usefixtures,
-                    &conftest_tx_names,
-                )
-            });
+            }
+            django::classify_transactional_django_db_with_context(
+                &content,
+                django_context,
+                &cfg.python_functions,
+                &cfg.python_classes,
+                &effective.usefixtures,
+                &conftest_tx_names,
+                &conftest_uncond_tx_names,
+            )
+        };
+        let has_transactional_django_db = django_tx_class.has_transactional_django_db;
         let has_db = is_py
             && (has_django_db_indicator(&content, project_uses_django)
                 || has_transactional_django_db);
+        let has_ordinary_django_db = has_db && !django_tx_class.all_tests_transactional;
 
         let lane = if has_serial {
             ResourceLane::SerialExternal
@@ -26179,6 +26213,7 @@ fn discover_test_files_inner(
                 line_count,
                 has_module_fixture,
                 has_transactional_django_db,
+                has_ordinary_django_db,
                 package_fixture_roots,
                 speculative_custom_file: speculative_custom_files
                     .contains(&normalize_rel_path(rel_path)),

@@ -368,9 +368,43 @@ pub struct WorkUnit {
     /// True when any file in this unit uses transactional Django DB semantics
     /// (`django_db(transaction=True)`, `transactional_db`, `TransactionTestCase`, etc.).
     pub has_transactional_django_db: bool,
+    /// True when any file in this unit may run ordinary (non-transactional) Django DB tests
+    /// that rely on surviving session-seeded database rows (true for pure ordinary Django DB
+    /// units and mixed units; false for non-Django and pure transactional units).
+    pub has_ordinary_django_db: bool,
     /// Subset of `paths` discovered speculatively via directory traversal under a custom
     /// `pytest_collect_file` hook rather than targeted explicitly as files.
     pub speculative_custom_paths: Vec<String>,
+}
+
+/// Scheduling tier for Django DB execution order (`pytest-django` parity):
+/// - `0`: pure ordinary Django DB (or non-Django) units — run first on fresh workers.
+/// - `1`: mixed units containing both ordinary and transactional Django DB tests — run on
+///   fresh workers before pure transactional units so their ordinary tests see session-seeded
+///   rows without an extra recycle, while marking the worker transactional afterward.
+/// - `2`: pure transactional Django DB units — run last and safely reuse dirty workers without
+///   recycling.
+pub(super) const fn django_db_order_tier(has_transactional: bool, has_ordinary: bool) -> u8 {
+    match (has_transactional, has_ordinary) {
+        (false, _) => 0,
+        (true, true) => 1,
+        (true, false) => 2,
+    }
+}
+
+pub(super) fn file_has_ordinary_django_db(file: &DiscoveredFile) -> bool {
+    file.has_ordinary_django_db
+        || (file.lane == ResourceLane::SqliteDjango && !file.has_transactional_django_db)
+}
+
+impl WorkUnit {
+    #[must_use]
+    pub(crate) const fn django_db_order_tier(&self) -> u8 {
+        django_db_order_tier(
+            self.has_transactional_django_db,
+            self.has_ordinary_django_db,
+        )
+    }
 }
 
 /// Outcome of popping the next unit for a worker when per-worker subdirectory `conftest.py`
@@ -619,7 +653,7 @@ pub struct AffinityWorkQueue {
     worker_group_files: HashSet<String>,
     module_fixture_files: HashSet<String>,
     serial_files: HashSet<String>,
-    sqlite_django_files: HashSet<String>,
+    ordinary_django_files: HashSet<String>,
     transactional_django_files: HashSet<String>,
     allow_module_fixture_sharding: bool,
 }
@@ -837,7 +871,7 @@ impl AffinityWorkQueue {
         let mut package_fixture_files = HashMap::new();
         let mut module_fixture_files = HashSet::new();
         let mut serial_files = HashSet::new();
-        let mut sqlite_django_files = HashSet::new();
+        let mut ordinary_django_files = HashSet::new();
         let mut transactional_django_files = HashSet::new();
         for f in files {
             if !f.package_fixture_roots.is_empty() {
@@ -849,8 +883,8 @@ impl AffinityWorkQueue {
             if f.lane == ResourceLane::SerialExternal {
                 serial_files.insert(f.rel_path.clone());
             }
-            if f.lane == ResourceLane::SqliteDjango {
-                sqlite_django_files.insert(f.rel_path.clone());
+            if file_has_ordinary_django_db(f) {
+                ordinary_django_files.insert(f.rel_path.clone());
             }
             if f.has_transactional_django_db {
                 transactional_django_files.insert(f.rel_path.clone());
@@ -898,12 +932,14 @@ impl AffinityWorkQueue {
             let mut combined_exclude = Vec::new();
             let mut group_speculative = Vec::new();
             let mut group_transactional_django_db = false;
+            let mut group_ordinary_django_db = false;
             for f in &group {
                 lane = strictest_lane(lane, f.lane);
                 if f.lane != ResourceLane::SerialExternal {
                     parallel_lane = strictest_lane(parallel_lane, f.lane);
                 }
                 group_transactional_django_db |= f.has_transactional_django_db;
+                group_ordinary_django_db |= file_has_ordinary_django_db(f);
                 est_ms += estimate_file_ms(f, history);
                 paths.push(f.rel_path.clone());
                 if f.speculative_custom_file {
@@ -941,6 +977,7 @@ impl AffinityWorkQueue {
                 retry_attempt: 0,
                 priority: group_priority,
                 has_transactional_django_db: group_transactional_django_db,
+                has_ordinary_django_db: group_ordinary_django_db,
                 speculative_custom_paths: group_speculative,
             };
             if let Some(groups) = inventory_groups
@@ -1122,6 +1159,7 @@ impl AffinityWorkQueue {
                         retry_attempt: 0,
                         priority: is_priority,
                         has_transactional_django_db: f.has_transactional_django_db,
+                        has_ordinary_django_db: file_has_ordinary_django_db(f),
                         speculative_custom_paths: if f.speculative_custom_file {
                             vec![f.rel_path.clone()]
                         } else {
@@ -1151,6 +1189,7 @@ impl AffinityWorkQueue {
                     retry_attempt: 0,
                     priority: !f.has_transactional_django_db,
                     has_transactional_django_db: f.has_transactional_django_db,
+                    has_ordinary_django_db: file_has_ordinary_django_db(f),
                     speculative_custom_paths: if f.speculative_custom_file {
                         vec![f.rel_path.clone()]
                     } else {
@@ -1227,6 +1266,7 @@ impl AffinityWorkQueue {
                     retry_attempt: 0,
                     priority: is_priority,
                     has_transactional_django_db: f.has_transactional_django_db,
+                    has_ordinary_django_db: file_has_ordinary_django_db(f),
                     speculative_custom_paths: if f.speculative_custom_file {
                         vec![f.rel_path.clone()]
                     } else {
@@ -1286,10 +1326,7 @@ impl AffinityWorkQueue {
         serial_units.sort_by(|a, b| {
             b.priority
                 .cmp(&a.priority)
-                .then_with(|| {
-                    a.has_transactional_django_db
-                        .cmp(&b.has_transactional_django_db)
-                })
+                .then_with(|| a.django_db_order_tier().cmp(&b.django_db_order_tier()))
                 .then_with(|| b.estimated_ms.total_cmp(&a.estimated_ms))
                 .then_with(|| a.unit_id.cmp(&b.unit_id))
         });
@@ -1387,7 +1424,7 @@ impl AffinityWorkQueue {
             worker_group_files: worker_groups.keys().cloned().collect(),
             module_fixture_files,
             serial_files,
-            sqlite_django_files,
+            ordinary_django_files,
             transactional_django_files,
             allow_module_fixture_sharding,
         };
@@ -1465,7 +1502,11 @@ impl AffinityWorkQueue {
             lane.make_contiguous().sort_by_key(|u| {
                 (
                     !u.priority,
-                    !u.priority && u.has_transactional_django_db,
+                    if u.priority {
+                        0
+                    } else {
+                        u.django_db_order_tier()
+                    },
                     is_all_tainted(u),
                 )
             });
@@ -1835,22 +1876,26 @@ impl AffinityWorkQueue {
         !self.transactional_django_files.is_empty()
     }
 
+    pub(crate) fn has_ordinary_django_metadata(&self) -> bool {
+        !self.ordinary_django_files.is_empty()
+    }
+
     pub(crate) fn paths_have_transactional_django_db(&self, paths: &[String]) -> bool {
         paths
             .iter()
             .any(|path| self.transactional_django_files.contains(path))
     }
 
-    pub(crate) fn paths_have_ordinary_sqlite_django(&self, paths: &[String]) -> bool {
-        paths.iter().any(|path| {
-            self.sqlite_django_files.contains(path)
-                && !self.transactional_django_files.contains(path)
-        })
+    pub(crate) fn paths_have_ordinary_django_db(&self, paths: &[String]) -> bool {
+        paths
+            .iter()
+            .any(|path| self.ordinary_django_files.contains(path))
     }
 
     pub(crate) fn unit_requires_clean_django_worker(&self, unit: &WorkUnit) -> bool {
-        (unit.lane == ResourceLane::SqliteDjango && !unit.has_transactional_django_db)
-            || self.paths_have_ordinary_sqlite_django(&unit.paths)
+        unit.has_ordinary_django_db
+            || (unit.lane == ResourceLane::SqliteDjango && !unit.has_transactional_django_db)
+            || self.paths_have_ordinary_django_db(&unit.paths)
     }
 
     pub fn register_worker_slot(
@@ -2170,14 +2215,14 @@ impl AffinityWorkQueue {
                 }
                 if !warm_files.is_empty() && dq.len() > 1 {
                     let window = dq.len().min(32);
-                    let allow_transactional = dq
+                    let max_django_tier = dq
                         .iter()
                         .take(window)
                         .find(|u| is_ok(u))
-                        .is_none_or(|first| first.has_transactional_django_db);
+                        .map_or(u8::MAX, WorkUnit::django_db_order_tier);
                     if let Some(pos) = dq.iter().take(window).position(|u| {
                         is_ok(u)
-                            && (allow_transactional || !u.has_transactional_django_db)
+                            && u.django_db_order_tier() <= max_django_tier
                             && u.paths.iter().all(|p| warm_files.contains(p))
                     }) {
                         return Some(pos);
@@ -2306,9 +2351,9 @@ impl AffinityWorkQueue {
             }
             if !warm_files.is_empty() && dq.len() > 1 {
                 let window = dq.len().min(16);
-                let allow_transactional = dq.front().is_none_or(|u| u.has_transactional_django_db);
+                let max_django_tier = dq.front().map_or(u8::MAX, WorkUnit::django_db_order_tier);
                 if let Some(pos) = dq.iter().take(window).position(|u| {
-                    (allow_transactional || !u.has_transactional_django_db)
+                    u.django_db_order_tier() <= max_django_tier
                         && u.paths.iter().all(|p| warm_files.contains(p))
                 }) {
                     return dq.remove(pos);
@@ -3086,10 +3131,11 @@ fn merge_and_sort_lane(
         })
         .collect();
     units.extend(empty_units);
-    let sort_key = |u: &WorkUnit| -> (u8, bool, u8) {
+    let sort_key = |u: &WorkUnit| -> (u8, u8, u8) {
         let is_empty = empty_ids.contains(&u.unit_id);
+        let django_tier = u.django_db_order_tier();
         if u.priority && !is_empty {
-            return (0, u.has_transactional_django_db, 0);
+            return (0, django_tier, 0);
         }
         let sub_tier = match (defer_empty, is_empty) {
             (true, false) if heavy_ids.contains(&u.unit_id) => 0,
@@ -3098,7 +3144,7 @@ fn merge_and_sort_lane(
             (false, true) => 0,
             (false, false) => 1,
         };
-        (1, u.has_transactional_django_db, sub_tier)
+        (1, django_tier, sub_tier)
     };
     units.sort_by(|a, b| {
         sort_key(a)
@@ -3199,15 +3245,15 @@ fn batch_small_units(
             paths.contains(path) || history.collection_reflection.contains(path)
         })
     };
-    // Preserve path locality within each class and keep transactional Django DB
-    // files separated from ordinary Django DB files so batches never mix them.
+    // Preserve path locality within each class and keep pure ordinary, mixed,
+    // and pure transactional Django DB files separated so batches never mix tiers.
     small.sort_by(|a, b| {
-        a.has_transactional_django_db
-            .cmp(&b.has_transactional_django_db)
+        a.django_db_order_tier()
+            .cmp(&b.django_db_order_tier())
             .then_with(|| a.paths.cmp(&b.paths))
     });
     if active_hints.is_some() {
-        small.sort_by_cached_key(|u| (u.has_transactional_django_db, reflective(u)));
+        small.sort_by_cached_key(|u| (u.django_db_order_tier(), reflective(u)));
     }
 
     let n = small.len();
@@ -3244,6 +3290,7 @@ fn batch_small_units(
                  ms: &mut f64,
                  lane: ResourceLane,
                  has_transactional_django_db: bool,
+                 has_ordinary_django_db: bool,
                  out: &mut Vec<WorkUnit>,
                  nid: &mut usize| {
         if paths.is_empty() {
@@ -3261,6 +3308,7 @@ fn batch_small_units(
             retry_attempt: 0,
             priority: false,
             has_transactional_django_db,
+            has_ordinary_django_db,
             speculative_custom_paths: std::mem::take(speculative),
         });
         *nid += 1;
@@ -3277,6 +3325,7 @@ fn batch_small_units(
         let mut current_conftests: Option<BTreeSet<PathBuf>> = None;
         let mut current_reflective = false;
         let mut current_transactional = false;
+        let mut current_ordinary = false;
 
         for _ in 0..target_len {
             let Some(u) = small_iter.next() else {
@@ -3285,12 +3334,14 @@ fn batch_small_units(
             let u_conftests = unit_non_isolated_conftests(&u, file_conftest_scopes).cloned();
             let u_reflective = reflective(&u);
             let u_transactional = u.has_transactional_django_db;
+            let u_ordinary = u.has_ordinary_django_db;
             let would_exceed = !current_paths.is_empty()
                 && (current_ms + u.estimated_ms > BATCH_MAX_MS
                     || current_lane != u.lane
                     || current_conftests != u_conftests
                     || current_reflective != u_reflective
-                    || current_transactional != u_transactional);
+                    || current_transactional != u_transactional
+                    || current_ordinary != u_ordinary);
             if would_exceed {
                 flush(
                     &mut current_paths,
@@ -3298,6 +3349,7 @@ fn batch_small_units(
                     &mut current_ms,
                     current_lane,
                     current_transactional,
+                    current_ordinary,
                     &mut kept,
                     next_id,
                 );
@@ -3306,6 +3358,7 @@ fn batch_small_units(
             current_conftests = u_conftests;
             current_reflective = u_reflective;
             current_transactional = u_transactional;
+            current_ordinary = u_ordinary;
             current_paths.extend(u.paths);
             current_speculative.extend(u.speculative_custom_paths);
             current_ms += u.estimated_ms;
@@ -3316,6 +3369,7 @@ fn batch_small_units(
             &mut current_ms,
             current_lane,
             current_transactional,
+            current_ordinary,
             &mut kept,
             next_id,
         );
@@ -3334,8 +3388,8 @@ fn batch_empty_candidate_units(
         return units;
     }
     units.sort_by(|a, b| {
-        a.has_transactional_django_db
-            .cmp(&b.has_transactional_django_db)
+        a.django_db_order_tier()
+            .cmp(&b.django_db_order_tier())
             .then_with(|| a.paths.cmp(&b.paths))
     });
     let mut out = Vec::new();
@@ -3344,6 +3398,7 @@ fn batch_empty_candidate_units(
     let mut cur_ms = 0.0f64;
     let mut cur_conftests: Option<BTreeSet<PathBuf>> = None;
     let mut cur_transactional = false;
+    let mut cur_ordinary = false;
     let mut cur_priority = true;
     let lane = units[0].lane;
     for u in units {
@@ -3352,6 +3407,7 @@ fn batch_empty_candidate_units(
             && (cur_paths.len() >= EMPTY_BATCH_MAX_FILES
                 || cur_conftests != u_conftests
                 || cur_transactional != u.has_transactional_django_db
+                || cur_ordinary != u.has_ordinary_django_db
                 || cur_priority != u.priority)
         {
             out.push(WorkUnit {
@@ -3366,6 +3422,7 @@ fn batch_empty_candidate_units(
                 retry_attempt: 0,
                 priority: cur_priority,
                 has_transactional_django_db: cur_transactional,
+                has_ordinary_django_db: cur_ordinary,
                 speculative_custom_paths: std::mem::take(&mut cur_speculative),
             });
             *next_id += 1;
@@ -3373,6 +3430,7 @@ fn batch_empty_candidate_units(
         }
         cur_conftests = u_conftests;
         cur_transactional = u.has_transactional_django_db;
+        cur_ordinary = u.has_ordinary_django_db;
         cur_priority = u.priority;
         cur_paths.extend(u.paths);
         cur_speculative.extend(u.speculative_custom_paths);
@@ -3391,6 +3449,7 @@ fn batch_empty_candidate_units(
             retry_attempt: 0,
             priority: cur_priority,
             has_transactional_django_db: cur_transactional,
+            has_ordinary_django_db: cur_ordinary,
             speculative_custom_paths: cur_speculative,
         });
         *next_id += 1;
@@ -3786,6 +3845,7 @@ mod tests {
             line_count: 100,
             has_module_fixture: false,
             has_transactional_django_db: false,
+            has_ordinary_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         }
@@ -4070,6 +4130,7 @@ mod tests {
             line_count: 60,
             has_module_fixture: false,
             has_transactional_django_db: false,
+            has_ordinary_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
@@ -4175,6 +4236,7 @@ mod tests {
                 line_count: 50,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4186,6 +4248,7 @@ mod tests {
                 line_count: 800,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4197,6 +4260,7 @@ mod tests {
                 line_count: 1500,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4235,6 +4299,7 @@ mod tests {
                 line_count: 100,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             });
@@ -4248,6 +4313,7 @@ mod tests {
             line_count: 1800,
             has_module_fixture: false,
             has_transactional_django_db: false,
+            has_ordinary_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         });
@@ -4275,6 +4341,7 @@ mod tests {
                 line_count: 40,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4286,6 +4353,7 @@ mod tests {
                 line_count: 40,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4390,6 +4458,7 @@ mod tests {
                 line_count: 1000,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4401,6 +4470,7 @@ mod tests {
                 line_count: 10,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4434,6 +4504,7 @@ mod tests {
             line_count: 20,
             has_module_fixture: false,
             has_transactional_django_db: false,
+            has_ordinary_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         }];
@@ -4650,6 +4721,7 @@ mod tests {
                 line_count: 30,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             })
@@ -4796,6 +4868,7 @@ mod tests {
                 line_count: 1,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             })
@@ -4844,6 +4917,7 @@ mod tests {
             },
             has_module_fixture: false,
             has_transactional_django_db: false,
+            has_ordinary_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         });
@@ -5025,6 +5099,7 @@ def ordinary(fn):
                     line_count: 1,
                     has_module_fixture: false,
                     has_transactional_django_db: false,
+                    has_ordinary_django_db: false,
                     package_fixture_roots: Vec::new(),
                     speculative_custom_file: false,
                 }
@@ -5048,6 +5123,7 @@ def ordinary(fn):
             line_count: 10,
             has_module_fixture: false,
             has_transactional_django_db: false,
+            has_ordinary_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         });
@@ -5154,6 +5230,7 @@ def ordinary(fn):
                 line_count: 80,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             })
@@ -5296,6 +5373,7 @@ def ordinary(fn):
                 line_count: 6,
                 has_module_fixture: true,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -5307,6 +5385,7 @@ def ordinary(fn):
                 line_count: 4,
                 has_module_fixture: true,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -5343,6 +5422,7 @@ def ordinary(fn):
             line_count: 25,
             has_module_fixture: false,
             has_transactional_django_db: false,
+            has_ordinary_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
@@ -5426,6 +5506,7 @@ def ordinary(fn):
                 line_count: 2,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                has_ordinary_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             }
@@ -5464,8 +5545,8 @@ def ordinary(fn):
     }
 
     #[test]
-    fn sqlite_django_orders_ordinary_before_heavy_transactional_and_preserves_lpt_within_tiers() {
-        let mk = |path: &str, est_tests: usize, tx: bool| DiscoveredFile {
+    fn sqlite_django_orders_ordinary_then_mixed_then_heavy_transactional_and_preserves_lpt() {
+        let mk = |path: &str, est_tests: usize, tx: bool, ord: bool| DiscoveredFile {
             rel_path: path.to_owned(),
             abs_path: PathBuf::from(path),
             lane: ResourceLane::SqliteDjango,
@@ -5473,14 +5554,17 @@ def ordinary(fn):
             line_count: 50,
             has_module_fixture: false,
             has_transactional_django_db: tx,
+            has_ordinary_django_db: ord,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
         let files = vec![
-            mk("tests/test_tx_huge.py", 40, true),
-            mk("tests/test_tx_medium.py", 10, true),
-            mk("tests/test_ord_tiny.py", 1, false),
-            mk("tests/test_ord_medium.py", 5, false),
+            mk("tests/test_tx_huge.py", 40, true, false),
+            mk("tests/test_tx_medium.py", 10, true, false),
+            mk("tests/test_mixed_heavy.py", 25, true, true),
+            mk("tests/test_mixed_light.py", 4, true, true),
+            mk("tests/test_ord_tiny.py", 1, false, true),
+            mk("tests/test_ord_medium.py", 5, false, true),
         ];
         let mut history = TimingHistory::default();
         history
@@ -5491,6 +5575,12 @@ def ordinary(fn):
             .insert("tests/test_tx_medium.py".into(), 5_000.0);
         history
             .file_ms
+            .insert("tests/test_mixed_heavy.py".into(), 12_000.0);
+        history
+            .file_ms
+            .insert("tests/test_mixed_light.py".into(), 300.0);
+        history
+            .file_ms
             .insert("tests/test_ord_tiny.py".into(), 10.0);
         history
             .file_ms
@@ -5498,38 +5588,70 @@ def ordinary(fn):
 
         let (queue, _, sqlite_units) =
             AffinityWorkQueue::build(&files, &history, 4, false, None, None);
-        assert_eq!(sqlite_units, 4);
-        let order: Vec<(&str, bool)> = queue
+        assert_eq!(sqlite_units, 6);
+        let order: Vec<(&str, bool, bool, bool)> = queue
             .sqlite_django
             .iter()
-            .map(|u| (u.paths[0].as_str(), u.has_transactional_django_db))
+            .map(|u| {
+                (
+                    u.paths[0].as_str(),
+                    u.has_transactional_django_db,
+                    u.has_ordinary_django_db,
+                    queue.unit_requires_clean_django_worker(u),
+                )
+            })
             .collect();
         assert_eq!(
             order,
             vec![
-                ("tests/test_ord_medium.py", false),
-                ("tests/test_ord_tiny.py", false),
-                ("tests/test_tx_huge.py", true),
-                ("tests/test_tx_medium.py", true),
+                ("tests/test_ord_medium.py", false, true, true),
+                ("tests/test_ord_tiny.py", false, true, true),
+                ("tests/test_mixed_heavy.py", true, true, true),
+                ("tests/test_mixed_light.py", true, true, true),
+                ("tests/test_tx_huge.py", true, false, false),
+                ("tests/test_tx_medium.py", true, false, false),
             ]
         );
+        // Rerun metadata must treat mixed files as BOTH transactional and requiring a clean DB.
+        assert!(queue.paths_have_transactional_django_db(&["tests/test_mixed_heavy.py".into()]));
+        assert!(queue.paths_have_ordinary_django_db(&["tests/test_mixed_heavy.py".into()]));
+        assert!(queue.paths_have_transactional_django_db(&["tests/test_tx_huge.py".into()]));
+        assert!(!queue.paths_have_ordinary_django_db(&["tests/test_tx_huge.py".into()]));
+        assert!(!queue.paths_have_transactional_django_db(&["tests/test_ord_tiny.py".into()]));
+        assert!(queue.paths_have_ordinary_django_db(&["tests/test_ord_tiny.py".into()]));
 
-        // Warm sticky affinity must never pull a transactional unit ahead of an ordinary one.
+        // Warm sticky affinity must never pull a mixed or pure transactional unit ahead of pure
+        // ordinary, nor pull a pure transactional unit ahead of a mixed unit.
         let mut sticky_q = queue;
-        let warm = HashSet::from(["tests/test_tx_huge.py".to_owned()]);
+        let warm_tx_and_mixed = HashSet::from([
+            "tests/test_tx_huge.py".to_owned(),
+            "tests/test_mixed_heavy.py".to_owned(),
+        ]);
         let first = sticky_q
-            .pop_for_sticky(ResourceLane::SqliteDjango, &warm)
+            .pop_for_sticky(ResourceLane::SqliteDjango, &warm_tx_and_mixed)
             .expect("first unit");
-        assert!(!first.has_transactional_django_db);
         assert_eq!(first.paths, vec!["tests/test_ord_medium.py"]);
+        let second = sticky_q
+            .pop_for_sticky(ResourceLane::SqliteDjango, &warm_tx_and_mixed)
+            .expect("second unit");
+        assert_eq!(second.paths, vec!["tests/test_ord_tiny.py"]);
+        let warm_tx_only = HashSet::from(["tests/test_tx_huge.py".to_owned()]);
+        let third = sticky_q
+            .pop_for_sticky(ResourceLane::SqliteDjango, &warm_tx_only)
+            .expect("third unit");
+        assert_eq!(third.paths, vec!["tests/test_mixed_heavy.py"]);
     }
 
     #[test]
-    fn small_unit_batching_never_mixes_ordinary_and_transactional_django_files() {
+    fn small_unit_batching_never_mixes_ordinary_mixed_and_pure_transactional_django_files() {
         let mut files = Vec::new();
         let mut history = TimingHistory::default();
-        for i in 0..12 {
-            let is_tx = i % 3 == 0;
+        for i in 0..15 {
+            let (is_tx, is_ord) = match i % 3 {
+                0 => (false, true), // pure ordinary (tier 0)
+                1 => (true, true),  // mixed (tier 1)
+                _ => (true, false), // pure transactional (tier 2)
+            };
             let rel = format!("tests/test_db_{i:02}.py");
             history.file_ms.insert(rel.clone(), 20.0);
             files.push(DiscoveredFile {
@@ -5540,14 +5662,19 @@ def ordinary(fn):
                 line_count: 10,
                 has_module_fixture: false,
                 has_transactional_django_db: is_tx,
+                has_ordinary_django_db: is_ord,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             });
         }
-        let tx_paths: HashSet<&str> = files
+        let tier_by_path: HashMap<&str, u8> = files
             .iter()
-            .filter(|f| f.has_transactional_django_db)
-            .map(|f| f.rel_path.as_str())
+            .map(|f| {
+                (
+                    f.rel_path.as_str(),
+                    django_db_order_tier(f.has_transactional_django_db, f.has_ordinary_django_db),
+                )
+            })
             .collect();
 
         let (queue, _, _) = AffinityWorkQueue::build(&files, &history, 1, false, None, None);
@@ -5555,32 +5682,37 @@ def ordinary(fn):
             queue.sqlite_django.len() < files.len(),
             "expected small files to batch"
         );
-        let mut saw_transactional = false;
+        let mut max_tier_seen = 0u8;
+        let mut seen_tiers = BTreeSet::new();
         for unit in &queue.sqlite_django {
-            let all_tx = unit.paths.iter().all(|p| tx_paths.contains(p.as_str()));
-            let none_tx = unit.paths.iter().all(|p| !tx_paths.contains(p.as_str()));
+            let first_tier = tier_by_path[unit.paths[0].as_str()];
             assert!(
-                all_tx || none_tx,
-                "unit {:?} mixed ordinary and transactional Django files",
+                unit.paths
+                    .iter()
+                    .all(|p| tier_by_path[p.as_str()] == first_tier),
+                "unit {:?} mixed Django DB tiers",
                 unit.paths
             );
-            assert_eq!(unit.has_transactional_django_db, all_tx);
-            if unit.has_transactional_django_db {
-                saw_transactional = true;
-            } else {
-                assert!(
-                    !saw_transactional,
-                    "ordinary batch {:?} appeared after a transactional batch",
-                    unit.paths
-                );
-            }
+            assert_eq!(unit.django_db_order_tier(), first_tier);
+            assert_eq!(
+                queue.unit_requires_clean_django_worker(unit),
+                first_tier < 2,
+                "only pure transactional batches skip clean-worker requirement"
+            );
+            assert!(
+                first_tier >= max_tier_seen,
+                "tier {first_tier} batch {:?} appeared after tier {max_tier_seen}",
+                unit.paths
+            );
+            max_tier_seen = first_tier;
+            seen_tiers.insert(first_tier);
         }
-        assert!(saw_transactional);
+        assert_eq!(seen_tiers, BTreeSet::from([0, 1, 2]));
     }
 
     #[test]
-    fn prefer_cacheable_before_tainted_never_promotes_transactional_ahead_of_ordinary() {
-        let mk = |path: &str, tx: bool| DiscoveredFile {
+    fn prefer_cacheable_before_tainted_preserves_ordinary_mixed_and_transactional_tiers() {
+        let mk = |path: &str, tx: bool, ord: bool| DiscoveredFile {
             rel_path: path.to_owned(),
             abs_path: PathBuf::from(path),
             lane: ResourceLane::SqliteDjango,
@@ -5588,15 +5720,18 @@ def ordinary(fn):
             line_count: 20,
             has_module_fixture: false,
             has_transactional_django_db: tx,
+            has_ordinary_django_db: ord,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
         let files = vec![
-            mk("tests/test_ff_tx.py", true),
-            mk("tests/test_ord_tainted.py", false),
-            mk("tests/test_ord_clean.py", false),
-            mk("tests/test_tx_clean.py", true),
-            mk("tests/test_tx_tainted.py", true),
+            mk("tests/test_ff_tx.py", true, false),
+            mk("tests/test_ord_tainted.py", false, true),
+            mk("tests/test_ord_clean.py", false, true),
+            mk("tests/test_mixed_tainted.py", true, true),
+            mk("tests/test_mixed_clean.py", true, true),
+            mk("tests/test_tx_clean.py", true, false),
+            mk("tests/test_tx_tainted.py", true, false),
         ];
         let mut history = TimingHistory::default();
         history.file_ms.insert("tests/test_ff_tx.py".into(), 100.0);
@@ -5606,6 +5741,12 @@ def ordinary(fn):
         history
             .file_ms
             .insert("tests/test_ord_clean.py".into(), 100.0);
+        history
+            .file_ms
+            .insert("tests/test_mixed_tainted.py".into(), 800.0);
+        history
+            .file_ms
+            .insert("tests/test_mixed_clean.py".into(), 400.0);
         history
             .file_ms
             .insert("tests/test_tx_clean.py".into(), 900.0);
@@ -5624,6 +5765,7 @@ def ordinary(fn):
         );
         let tainted = BTreeSet::from([
             "tests/test_ord_tainted.py".to_owned(),
+            "tests/test_mixed_tainted.py".to_owned(),
             "tests/test_tx_tainted.py".to_owned(),
         ]);
         queue.prefer_cacheable_before_tainted(&tainted);
@@ -5638,6 +5780,8 @@ def ordinary(fn):
                 "tests/test_ff_tx.py",
                 "tests/test_ord_clean.py",
                 "tests/test_ord_tainted.py",
+                "tests/test_mixed_clean.py",
+                "tests/test_mixed_tainted.py",
                 "tests/test_tx_clean.py",
                 "tests/test_tx_tainted.py",
             ]
@@ -5645,8 +5789,8 @@ def ordinary(fn):
     }
 
     #[test]
-    fn package_group_propagates_transactional_django_flag_and_orders_after_ordinary_units() {
-        let mk = |path: &str, tx: bool, pkg: &[&str]| DiscoveredFile {
+    fn package_group_propagates_transactional_and_ordinary_django_flags() {
+        let mk = |path: &str, tx: bool, ord: bool, pkg: &[&str]| DiscoveredFile {
             rel_path: path.to_owned(),
             abs_path: PathBuf::from(path),
             lane: ResourceLane::SqliteDjango,
@@ -5654,13 +5798,15 @@ def ordinary(fn):
             line_count: 20,
             has_module_fixture: !pkg.is_empty(),
             has_transactional_django_db: tx,
+            has_ordinary_django_db: ord,
             package_fixture_roots: pkg.iter().map(|s| (*s).to_owned()).collect(),
             speculative_custom_file: false,
         };
         let files = vec![
-            mk("tests/pkg/test_pkg_ord.py", false, &["tests/pkg"]),
-            mk("tests/pkg/test_pkg_tx.py", true, &["tests/pkg"]),
-            mk("tests/test_standalone_ord.py", false, &[]),
+            mk("tests/pkg/test_pkg_ord.py", false, true, &["tests/pkg"]),
+            mk("tests/pkg/test_pkg_tx.py", true, false, &["tests/pkg"]),
+            mk("tests/test_standalone_ord.py", false, true, &[]),
+            mk("tests/test_standalone_pure_tx.py", true, false, &[]),
         ];
         let mut history = TimingHistory::default();
         history
@@ -5672,19 +5818,33 @@ def ordinary(fn):
         history
             .file_ms
             .insert("tests/test_standalone_ord.py".into(), 10.0);
+        history
+            .file_ms
+            .insert("tests/test_standalone_pure_tx.py".into(), 9000.0);
 
         let (queue, _, sqlite_units) =
             AffinityWorkQueue::build(&files, &history, 2, false, None, None);
-        assert_eq!(sqlite_units, 2);
-        assert!(!queue.sqlite_django[0].has_transactional_django_db);
+        assert_eq!(sqlite_units, 3);
+        // Pure ordinary (tier 0) -> mixed package group (tier 1) -> heavy pure transactional (tier 2).
         assert_eq!(
             queue.sqlite_django[0].paths,
             vec!["tests/test_standalone_ord.py"]
         );
+        assert!(!queue.sqlite_django[0].has_transactional_django_db);
+        assert!(queue.sqlite_django[0].has_ordinary_django_db);
+        assert!(queue.unit_requires_clean_django_worker(&queue.sqlite_django[0]));
+
         assert!(queue.sqlite_django[1].has_transactional_django_db);
+        assert!(queue.sqlite_django[1].has_ordinary_django_db);
         assert_eq!(queue.sqlite_django[1].paths.len(), 2);
-        // Mixed package unit contains both an ordinary and a transactional file, so it still
-        // requires a clean (non-flushed) Django worker before execution.
         assert!(queue.unit_requires_clean_django_worker(&queue.sqlite_django[1]));
+
+        assert_eq!(
+            queue.sqlite_django[2].paths,
+            vec!["tests/test_standalone_pure_tx.py"]
+        );
+        assert!(queue.sqlite_django[2].has_transactional_django_db);
+        assert!(!queue.sqlite_django[2].has_ordinary_django_db);
+        assert!(!queue.unit_requires_clean_django_worker(&queue.sqlite_django[2]));
     }
 }

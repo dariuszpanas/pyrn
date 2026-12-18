@@ -1,6 +1,7 @@
 //! Dynamic execution after pytest has seen the full selection on each worker.
 use super::{
-    DiscoveredFile, ResourceLane, WorkerGroups, fixture_affinity_groups, needs_fixture_affinity,
+    DiscoveredFile, ResourceLane, WorkerGroups, django_db_order_tier, file_has_ordinary_django_db,
+    fixture_affinity_groups, needs_fixture_affinity,
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -13,6 +14,7 @@ pub(crate) struct Inventory {
     pub(super) splits: Vec<usize>,
     costs: Vec<f64>,
     transactional: Vec<bool>,
+    ordinary: Vec<bool>,
     replicas: usize,
     started: usize,
     ready: Option<Ready>,
@@ -78,12 +80,14 @@ impl Inventory {
         let mut costs = vec![0.; paths.len()];
         let mut splits = vec![1; paths.len()];
         let mut transactional = vec![false; paths.len()];
+        let mut ordinary = vec![false; paths.len()];
         for f in files {
             let i = indices[&f.rel_path];
             let pinned =
                 needs_fixture_affinity(f, groups) || f.lane == ResourceLane::SerialExternal;
             (costs[i], splits[i]) = estimate(f, pinned);
             transactional[i] = f.has_transactional_django_db;
+            ordinary[i] = file_has_ordinary_django_db(f);
         }
         for (i, &root) in roots.iter().enumerate() {
             if i != root {
@@ -101,6 +105,7 @@ impl Inventory {
             roots,
             costs,
             transactional,
+            ordinary,
             splits,
             replicas: workers.min(capacity),
             started: 0,
@@ -128,6 +133,7 @@ impl Inventory {
             }
             let mut costs = vec![0.; groups.len()];
             let mut group_transactional = vec![false; groups.len()];
+            let mut group_ordinary = vec![false; groups.len()];
             for (i, &group) in groups.iter().enumerate() {
                 if groups.get(group) != Some(&group)
                     || groups[self.roots[i]] != group
@@ -138,15 +144,13 @@ impl Inventory {
                 }
                 costs[group] += self.costs[i];
                 group_transactional[group] |= self.transactional[i];
+                group_ordinary[group] |= self.ordinary[i];
             }
             let mut jobs = Vec::new();
             for (root, count) in counts.iter().copied().enumerate() {
+                let tier = django_db_order_tier(group_transactional[root], group_ordinary[root]);
                 for shard in 0..count {
-                    jobs.push((
-                        group_transactional[root],
-                        costs[root] / count as f64,
-                        (root, shard),
-                    ));
+                    jobs.push((tier, costs[root] / count as f64, (root, shard)));
                 }
             }
             jobs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
@@ -265,6 +269,7 @@ mod tests {
             splits: vec![1, 1, 1, 2, 1],
             costs: vec![1., 4., 4., 12., 1.],
             transactional: vec![false; 5],
+            ordinary: vec![false; 5],
             replicas: 2,
             started: 0,
             ready: None,
@@ -341,6 +346,7 @@ mod tests {
             splits: vec![1; groups.len()],
             costs: vec![1.; groups.len()],
             transactional: vec![false; groups.len()],
+            ordinary: vec![false; groups.len()],
             replicas: 12,
             started: 0,
             ready: None,
@@ -372,6 +378,7 @@ mod tests {
             line_count: 50,
             has_module_fixture: false,
             has_transactional_django_db: false,
+            has_ordinary_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
@@ -409,8 +416,8 @@ mod tests {
     }
 
     #[test]
-    fn inventory_orders_ordinary_django_files_before_heavy_transactional_files() {
-        let make = |name: &str, tx: bool| DiscoveredFile {
+    fn inventory_orders_ordinary_then_mixed_then_heavy_transactional_files() {
+        let make = |name: &str, tx: bool, ord: bool| DiscoveredFile {
             rel_path: name.to_owned(),
             abs_path: std::path::PathBuf::from(name),
             lane: ResourceLane::SqliteDjango,
@@ -418,32 +425,36 @@ mod tests {
             line_count: 50,
             has_module_fixture: false,
             has_transactional_django_db: tx,
+            has_ordinary_django_db: ord,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
         let files = vec![
-            make("tests/test_tx_heavy.py", true),
-            make("tests/test_ord_light.py", false),
-            make("tests/test_ord_medium.py", false),
-            make("tests/test_tx_light.py", true),
+            make("tests/test_tx_heavy.py", true, false),
+            make("tests/test_ord_light.py", false, true),
+            make("tests/test_ord_medium.py", false, true),
+            make("tests/test_tx_light.py", true, false),
+            make("tests/test_mixed_medium.py", true, true),
         ];
         let paths: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
         let groups = WorkerGroups::new();
         let mut plan = Inventory::plan(&files, &groups, &paths, 2, |f, _| {
             let cost = match f.rel_path.as_str() {
                 "tests/test_tx_heavy.py" => 20_000.0,
+                "tests/test_mixed_medium.py" => 10_000.0,
                 "tests/test_ord_light.py" => 10.0,
                 "tests/test_ord_medium.py" => 200.0,
                 _ => 50.0,
             };
             (cost, 1)
         });
-        assert!(plan.accept("d".into(), vec![0, 1, 2, 3], vec![1, 1, 1, 1]));
+        assert!(plan.accept("d".into(), vec![0, 1, 2, 3, 4], vec![1, 1, 1, 1, 1]));
         let mut pulled = Vec::new();
         while plan.unclaimed() > 0 {
             let (jobs, _) = plan.pull();
             pulled.extend(jobs.into_iter().map(|(root, _)| root));
         }
-        assert_eq!(pulled, vec![2, 1, 0, 3]);
+        // Pure ordinary LPT (2, 1) -> mixed (4) -> pure transactional LPT (0, 3).
+        assert_eq!(pulled, vec![2, 1, 4, 0, 3]);
     }
 }
