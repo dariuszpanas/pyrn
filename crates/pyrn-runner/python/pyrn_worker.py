@@ -710,7 +710,9 @@ def main() -> int:
                 )
             active_tr = _TRACE._ACTIVE_TRACER
             token = (
-                active_tr.begin_fixture_setup(fixturedef) if active_tr is not None else None
+                active_tr.begin_fixture_setup(fixturedef, request=request)
+                if active_tr is not None
+                else None
             )
             sqlite_token = (
                 sqlite_support._SQLITE_SESSION_SETUP.set(True)
@@ -741,7 +743,7 @@ def main() -> int:
                 if sqlite_token is not None:
                     sqlite_support._SQLITE_SESSION_SETUP.reset(sqlite_token)
                 if active_tr is not None and token is not None:
-                    active_tr.end_fixture_setup(fixturedef, token)
+                    active_tr.end_fixture_setup(fixturedef, token, request=request)
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_runtest_teardown(self, item: Any) -> None:
@@ -751,6 +753,28 @@ def main() -> int:
                 merge_active(item)
 
     fixture_trace_plugin = _FixtureTracePlugin()
+
+    try:
+        import _pytest.fixtures as _pytest_fixtures
+
+        _orig_get_active_fixturedef = getattr(
+            _pytest_fixtures.FixtureRequest, "_get_active_fixturedef", None
+        )
+        if callable(_orig_get_active_fixturedef) and not getattr(
+            _orig_get_active_fixturedef, "_pyrn_tracked", False
+        ):
+
+            def _tracked_get_active_fixturedef(self: Any, argname: str) -> Any:
+                fdef = _orig_get_active_fixturedef(self, argname)
+                active_tr = _TRACE._ACTIVE_TRACER
+                if active_tr is not None and active_tr._cached_fixture_caps:
+                    active_tr.record_resolved_fixture(fdef)
+                return fdef
+
+            _tracked_get_active_fixturedef._pyrn_tracked = True  # type: ignore[attr-defined]
+            _pytest_fixtures.FixtureRequest._get_active_fixturedef = _tracked_get_active_fixturedef  # type: ignore[method-assign]
+    except Exception:
+        pass
 
     class _NoCoverHook:
         @pytest.hookimpl(hookwrapper=True)

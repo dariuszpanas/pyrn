@@ -5029,7 +5029,8 @@ async fn fork_audit_filter_blocks_reuse_and_reruns_fork_and_edited_reader() {
         ..UnifiedRunOptions::default()
     };
     // All three modules import fork_guard. Its callback becomes visible
-    // during collection of the first unit, before the other units start.
+    // during collection of the first unit, stopping seed tracing immediately
+    // before the first item executes.
     let implicit = execute_unified_run_with_env(&options, Some(&env))
         .await
         .unwrap();
@@ -5039,7 +5040,7 @@ async fn fork_audit_filter_blocks_reuse_and_reruns_fork_and_edited_reader() {
         (0, 0)
     );
     assert!(implicit.report.unverified_audit_callback);
-    assert_eq!(implicit.report.traces.len(), 1);
+    assert!(implicit.report.traces.is_empty());
     assert!(!implicit.report.trace_symbols_verified);
 
     options.run.trace = true;

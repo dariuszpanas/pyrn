@@ -3915,9 +3915,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             let existing_shared = read_trace_text(&shared_trace_path)
                 .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok());
             let mut shared_markers = fallback_markers;
-            if session_veto_stopped_trace
-                && let Some(shared) = existing_shared.as_ref()
-            {
+            if session_veto_stopped_trace && let Some(shared) = existing_shared.as_ref() {
                 let mut seen_nodeids: BTreeSet<String> =
                     shared_markers.iter().map(|m| m.nodeid.clone()).collect();
                 for tr in &shared.tests {

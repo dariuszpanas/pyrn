@@ -1947,6 +1947,7 @@ class _WorkerTracer:
         self._fixture_capture_stack: list[dict[str, set[str]]] = []
         self._cached_fixture_caps: dict[Any, dict[str, set[str]]] = {}
         self._call_skipped_fixture_frames: set[int] = set()
+        self._fixture_setup_before_fdefs: dict[int, set[int]] = {}
         self._active_item: Any = None
         self.untraced_imports_occurred: bool = False
         self._dynamic_plugin_registered: bool = False
@@ -2543,7 +2544,95 @@ class _WorkerTracer:
                 if sym is not None:
                     frame["sym"].add(sym)
 
-    def begin_fixture_setup(self, fixturedef: Any) -> Any:
+    def _lookup_cached_fixture_cap(self, fdef: Any) -> dict[str, set[str]] | None:
+        fcap = self._cached_fixture_caps.get(id(fdef))
+        if fcap is None and getattr(fdef, "cached_result", None) is not None:
+            fkey = (
+                str(getattr(fdef, "argname", "")),
+                str(getattr(fdef, "baseid", "")),
+                str(getattr(fdef, "scope", "")),
+            )
+            fcap = self._cached_fixture_caps.get(fkey)
+        return fcap
+
+    def _merge_cached_fixture_into_frame(
+        self, target_frame: dict[str, set[str]], fdef: Any
+    ) -> None:
+        if getattr(fdef, "scope", "function") == "function":
+            return
+        fcap = self._lookup_cached_fixture_cap(fdef)
+        if fcap is None or fcap is target_frame:
+            return
+        for k, vals in fcap.items():
+            target_frame[k].update(vals)
+        if id(fcap) in self._call_skipped_fixture_frames:
+            self._call_skipped_fixture_frames.add(id(target_frame))
+
+    def _apply_cached_fixture_cap(
+        self, cap: _ActiveTestCapture, fcap: dict[str, set[str]]
+    ) -> bool:
+        call_skipped = id(fcap) in self._call_skipped_fixture_frames
+        cap.executed_py_files.update(fcap["py"])
+        cap.executed_symbols.update(fcap["sym"])
+        cap.taint_reasons.update(fcap["taint"])
+        cap.read_assets.update(fcap["assets"])
+        cap.listed_dirs.update(fcap["dirs"])
+        cap.env_vars_read.update(fcap["env"])
+        if self.granularity == "file":
+            self.file_py_accum.update(fcap["py"])
+            self.file_sym_accum.update(fcap["sym"])
+            self.file_taint_accum.update(fcap["taint"])
+        if call_skipped and cap is self.active:
+            self._item_was_suspended = True
+        return call_skipped
+
+    def record_resolved_fixture(self, fixturedef: Any) -> None:
+        """Propagate a resolved cached fixture into enclosing fixture frames and active capture."""
+        if not self._cached_fixture_caps:
+            return
+        if getattr(fixturedef, "scope", "function") == "function":
+            return
+        fcap = self._lookup_cached_fixture_cap(fixturedef)
+        if fcap is None:
+            return
+        fcap_skipped = id(fcap) in self._call_skipped_fixture_frames
+        if self._fixture_capture_stack:
+            for outer in self._fixture_capture_stack:
+                if outer is fcap:
+                    continue
+                for k, vals in fcap.items():
+                    outer[k].update(vals)
+                if fcap_skipped:
+                    self._call_skipped_fixture_frames.add(id(outer))
+        cap = self.active
+        if cap is not None:
+            self._apply_cached_fixture_cap(cap, fcap)
+
+    def _merge_request_fixture_deps_into_frame(
+        self,
+        frame: dict[str, set[str]],
+        fixturedef: Any,
+        req: Any,
+        *,
+        before_fdef_ids: set[int] | None = None,
+    ) -> None:
+        if req is None or not self._cached_fixture_caps:
+            return
+        active_fdefs = getattr(req, "_fixture_defs", None)
+        arg2fdefs = getattr(req, "_arg2fixturedefs", None)
+        for argname in getattr(fixturedef, "argnames", ()):
+            dep_fdef = active_fdefs.get(argname) if isinstance(active_fdefs, dict) else None
+            if dep_fdef is not None:
+                self._merge_cached_fixture_into_frame(frame, dep_fdef)
+            elif hasattr(arg2fdefs, "get"):
+                for cand in arg2fdefs.get(argname) or ():
+                    self._merge_cached_fixture_into_frame(frame, cand)
+        if before_fdef_ids is not None and isinstance(active_fdefs, dict):
+            for dep_fdef in active_fdefs.values():
+                if id(dep_fdef) not in before_fdef_ids:
+                    self._merge_cached_fixture_into_frame(frame, dep_fdef)
+
+    def begin_fixture_setup(self, fixturedef: Any, request: Any = None) -> Any:
         if getattr(fixturedef, "scope", "function") == "function":
             return None
         frame: dict[str, Any] = {
@@ -2554,13 +2643,19 @@ class _WorkerTracer:
             "dirs": set(),
             "env": set(),
         }
+        req = request if request is not None else getattr(self._active_item, "_request", None)
+        active_fdefs = getattr(req, "_fixture_defs", None) if req is not None else None
+        self._fixture_setup_before_fdefs[id(frame)] = (
+            {id(v) for v in active_fdefs.values()} if isinstance(active_fdefs, dict) else set()
+        )
+        self._merge_request_fixture_deps_into_frame(frame, fixturedef, req)
         self._recent_code = None
         if self.active is not None:
             self.active.seen_entries = {}
         self._fixture_capture_stack.append(frame)
         return frame
 
-    def end_fixture_setup(self, fixturedef: Any, token: Any) -> None:
+    def end_fixture_setup(self, fixturedef: Any, token: Any, request: Any = None) -> None:
         if token is None:
             return
         frame = token
@@ -2568,6 +2663,11 @@ class _WorkerTracer:
             self._fixture_capture_stack.pop()
         elif frame in self._fixture_capture_stack:
             self._fixture_capture_stack.remove(frame)
+        before_fdef_ids = self._fixture_setup_before_fdefs.pop(id(frame), None)
+        req = request if request is not None else getattr(self._active_item, "_request", None)
+        self._merge_request_fixture_deps_into_frame(
+            frame, fixturedef, req, before_fdef_ids=before_fdef_ids
+        )
         frame_call_skipped = id(frame) in self._call_skipped_fixture_frames
         for outer in self._fixture_capture_stack:
             for k, vals in frame.items():
@@ -2640,31 +2740,12 @@ class _WorkerTracer:
         for fdef in fdefs_to_check:
             if getattr(fdef, "scope", "function") == "function":
                 continue
-            fcap = self._cached_fixture_caps.get(id(fdef))
-            if fcap is None and getattr(fdef, "cached_result", None) is not None:
-                fkey = (
-                    str(getattr(fdef, "argname", "")),
-                    str(getattr(fdef, "baseid", "")),
-                    str(getattr(fdef, "scope", "")),
-                )
-                fcap = self._cached_fixture_caps.get(fkey)
+            fcap = self._lookup_cached_fixture_cap(fdef)
             if fcap is None or id(fcap) in seen_frames:
                 continue
             seen_frames.add(id(fcap))
-            if id(fcap) in self._call_skipped_fixture_frames:
+            if self._apply_cached_fixture_cap(cap, fcap):
                 merged_call_skipped = True
-            cap.executed_py_files.update(fcap["py"])
-            cap.executed_symbols.update(fcap["sym"])
-            cap.taint_reasons.update(fcap["taint"])
-            cap.read_assets.update(fcap["assets"])
-            cap.listed_dirs.update(fcap["dirs"])
-            cap.env_vars_read.update(fcap["env"])
-            if self.granularity == "file":
-                self.file_py_accum.update(fcap["py"])
-                self.file_sym_accum.update(fcap["sym"])
-                self.file_taint_accum.update(fcap["taint"])
-        if merged_call_skipped and cap is self.active:
-            self._item_was_suspended = True
         return merged_call_skipped
 
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:

@@ -3711,3 +3711,209 @@ def test_metadata_probe_seed_rows():
         run3.report.results
     );
 }
+
+#[tokio::test]
+async fn dependent_session_fixture_propagates_call_monitoring_skipped_to_later_consumers() {
+    let Some(python) = django_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    // Place the helper under `<repo>/.venv/site-packages` (benign external prefix) so importing
+    // it emits zero audit taint; ONLY CALL-based metadata-probe tracking catches `os.path.exists`.
+    let third_party = repo.join(".venv").join("site-packages");
+    let flag_path = tmp.path().join("dep_fixture_flag.txt");
+
+    write_rel(
+        &third_party,
+        "dep_probe_pkg.py",
+        &format!(
+            r#"import os
+
+FLAG_PATH = {flag:?}
+
+def choose_title():
+    if os.path.exists(FLAG_PATH):
+        return f"flag-present-{{os.stat(FLAG_PATH).st_size}}"
+    return "flag-absent"
+"#,
+            flag = flag_path.to_string_lossy()
+        ),
+    );
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\nmarkers =\n    no_cache: disable cache\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        r#"SECRET_KEY = "test-secret-key"
+USE_TZ = True
+INSTALLED_APPS = ["shop"]
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": ":memory:",
+    }
+}
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+"#,
+    );
+    write_rel(&repo, "shop/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/models.py",
+        r#"from django.db import models
+
+class Item(models.Model):
+    title = models.CharField(max_length=128)
+
+    class Meta:
+        app_label = "shop"
+"#,
+    );
+    write_rel(&repo, "shop/migrations/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/migrations/0001_initial.py",
+        r#"import sys
+from django.db import migrations, models
+import dep_probe_pkg
+
+def _peek_cb(slot, event):
+    prev = sys.monitoring.register_callback(slot, event, None)
+    if prev is not None:
+        sys.monitoring.register_callback(slot, event, prev)
+    return prev
+
+def _seed(apps, schema_editor):
+    slots = [i for i in range(6) if sys.monitoring.get_tool(i) == "pyrn-worker-tia"]
+    if slots:
+        call_cb = _peek_cb(slots[0], sys.monitoring.events.CALL)
+        state = f"call={call_cb is not None}"
+    else:
+        state = "tool=none"
+    title = f"{dep_probe_pkg.choose_title()}:{state}"
+    with schema_editor.connection.cursor() as cur:
+        cur.execute("INSERT INTO shop_item (title) VALUES (%s)", [title])
+
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = []
+    operations = [
+        migrations.CreateModel(
+            name="Item",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False)),
+                ("title", models.CharField(max_length=128)),
+            ],
+        ),
+        migrations.RunPython(_seed),
+    ]
+"#,
+    );
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import pytest
+from shop.models import Item
+
+@pytest.fixture(scope="session")
+def outer_session_fixture(request):
+    request.getfixturevalue("django_db_setup")
+    with request.getfixturevalue("django_db_blocker").unblock():
+        return list(Item.objects.values_list("title", flat=True))
+
+@pytest.fixture(scope="session")
+def outer_after_db_fixture(request):
+    request.getfixturevalue("django_db_setup")
+    with request.getfixturevalue("django_db_blocker").unblock():
+        return list(Item.objects.values_list("title", flat=True))
+"#,
+    );
+    write_rel(
+        &repo,
+        "tests/test_chain.py",
+        r#"import pytest
+from shop.models import Item
+
+@pytest.mark.no_cache
+@pytest.mark.django_db
+def test_01_tainted_builds_db():
+    assert list(Item.objects.values_list("title", flat=True)) == ["flag-absent:call=False"]
+
+def test_02_outer_resolves_db_dynamically(outer_session_fixture):
+    assert outer_session_fixture == ["flag-absent:call=False"]
+
+@pytest.mark.django_db
+def test_02b_outer_after_existing_db_in_request(outer_after_db_fixture):
+    assert outer_after_db_fixture == ["flag-absent:call=False"]
+
+def test_03_clean_reuses_outer_only(outer_session_fixture):
+    assert outer_session_fixture == ["flag-absent:call=False"]
+
+def test_04_clean_reuses_outer_after_db_only(outer_after_db_fixture):
+    assert outer_after_db_fixture == ["flag-absent:call=False"]
+"#,
+    );
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            cache_dir: Some(tmp.path().join("cache_dep")),
+            workers: Some(1),
+            sqlite_template: true,
+            env_overrides: [(
+                "PYTHONPATH".into(),
+                third_party.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // Run 1: test_01 builds `django_db_setup` with CALL suspended; test_02 and test_02b create
+    // session fixtures calling `request.getfixturevalue("django_db_setup")` (both before and after
+    // `django_db_setup` is already in `_fixture_defs`); test_03 and test_04 consume ONLY those
+    // outer fixtures. ALL 5 must inherit `call_monitoring_skipped == true` and seed 0 CAS entries!
+    let run1 = execute_unified_run(&opts).await.expect("run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report.results);
+    assert_eq!(run1.report.passed, 5, "{:?}", run1.report.results);
+    assert_eq!(
+        run1.cache_seeded, 0,
+        "downstream consumers of dependent cached fixtures must not certify CAS: {:?}",
+        run1.report.traces
+    );
+    for suffix in [
+        "::test_01_tainted_builds_db",
+        "::test_02_outer_resolves_db_dynamically",
+        "::test_02b_outer_after_existing_db_in_request",
+        "::test_03_clean_reuses_outer_only",
+        "::test_04_clean_reuses_outer_after_db_only",
+    ] {
+        let tr = run1
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing trace for {suffix}: {:?}", run1.report.traces));
+        assert!(
+            tr.call_monitoring_skipped,
+            "expected call_monitoring_skipped=true for {suffix}: {tr:?}"
+        );
+    }
+
+    // Run 2: external flag appears -> ALL 5 tests must re-execute and fail (zero stale CAS hits).
+    fs::write(&flag_path, "flag-on").expect("create external flag");
+    let run2 = execute_unified_run(&opts).await.expect("run 2");
+    assert_eq!(run2.report.tests_cached, 0, "{:?}", run2.report.results);
+    assert_eq!(
+        run2.report.failed, 5,
+        "changing external flag must cause all 5 tests to re-run and fail: {:?}",
+        run2.report.results
+    );
+}
