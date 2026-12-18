@@ -7273,6 +7273,30 @@ fn parse_conftest_module_fixtures_from_lines(
     let has_parsed_mod_or_pkg = defs.iter().any(|d| d.is_module_scope || d.is_package_scope);
     let has_parsed_pkg = defs.iter().any(|d| d.is_package_scope);
     let has_parsed_cls = defs.iter().any(|d| d.is_class_scope);
+    if content.contains("fixture") && content.contains('=') && content.contains('(') {
+        for assigned in django::extract_assigned_conftest_fixtures(content) {
+            if !defs
+                .iter()
+                .any(|d| d.binding_name == assigned.binding_name && d.name == assigned.name)
+            {
+                defs.push(ConftestFixtureDef {
+                    name: assigned.name,
+                    binding_name: assigned.binding_name,
+                    has_explicit_name: assigned.has_explicit_name,
+                    is_module_scope: assigned.is_module_scope,
+                    is_package_scope: assigned.is_package_scope,
+                    is_dynamic_scope: assigned.is_dynamic_scope,
+                    has_dynamic_getfixturevalue: assigned.has_dynamic_getfixturevalue,
+                    is_class_scope: assigned.is_class_scope,
+                    is_async: assigned.is_async,
+                    autouse: assigned.autouse,
+                    from_session_plugin: false,
+                    is_synthetic_django_builtin: false,
+                    params: assigned.params,
+                });
+            }
+        }
+    }
     let dynamic_module_scope = unmatched_scopes.has_module_or_dynamic
         || non_decorator_scopes.has_module_or_dynamic
         || (contains_module_or_package_fixture(content) && !has_parsed_mod_or_pkg);

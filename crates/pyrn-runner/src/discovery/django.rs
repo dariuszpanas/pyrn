@@ -29,8 +29,7 @@ fn might_have_transactional_django_db(content: &str, django_context: bool) -> bo
         || content.contains("transactional_db")
         || content.contains("TransactionTestCase")
         || content.contains("LiveServerTestCase")
-        || (django_context
-            && (content.contains("live_server") || content.contains("getfixturevalue")))
+        || (django_context && (content.contains("live_server") || content.contains("fixture")))
 }
 
 /// Metadata for a fixture imported directly into a test module (e.g. `from helpers import tx_data`,
@@ -123,10 +122,18 @@ pub(crate) fn has_transactional_django_db_with_context(
     finder.has_transactional()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FixtureDecoratorMeta {
     may_autouse: bool,
     name_override: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct PlainFunctionMeta {
+    param_deps: Vec<String>,
+    getfixturevalue_deps: Vec<String>,
+    has_dynamic_getfixturevalue: bool,
+    has_transactional_mark: bool,
 }
 
 #[derive(Default)]
@@ -173,8 +180,14 @@ struct TransactionalDjangoFinder<'a> {
     usefixtures_aliases: HashSet<String>,
     parametrize_aliases: HashSet<String>,
     fixture_aliases: HashSet<String>,
+    fixture_factory_aliases: HashMap<String, FixtureDecoratorMeta>,
+    non_callable_constants: HashSet<String>,
     transactional_base_aliases: HashSet<String>,
     bool_constants: HashMap<String, bool>,
+    module_plain_functions: HashMap<String, PlainFunctionMeta>,
+    wrapped_module_plain_functions: HashSet<String>,
+    current_class_plain_functions: HashMap<String, PlainFunctionMeta>,
+    wrapped_class_plain_functions: HashSet<String>,
 }
 
 impl<'a> TransactionalDjangoFinder<'a> {
@@ -221,8 +234,14 @@ impl<'a> TransactionalDjangoFinder<'a> {
             usefixtures_aliases,
             parametrize_aliases,
             fixture_aliases,
+            fixture_factory_aliases: HashMap::new(),
+            non_callable_constants: HashSet::new(),
             transactional_base_aliases: HashSet::new(),
             bool_constants: HashMap::new(),
+            module_plain_functions: HashMap::new(),
+            wrapped_module_plain_functions: HashSet::new(),
+            current_class_plain_functions: HashMap::new(),
+            wrapped_class_plain_functions: HashSet::new(),
         }
     }
 
@@ -400,45 +419,292 @@ impl<'a> TransactionalDjangoFinder<'a> {
         }
     }
 
+    fn is_non_callable_option_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::FString(_)
+            | Expr::List(_)
+            | Expr::Tuple(_)
+            | Expr::Dict(_)
+            | Expr::Set(_) => true,
+            Expr::Name(n) => self.non_callable_constants.contains(n.id.as_str()),
+            _ => false,
+        }
+    }
+
+    fn parse_fixture_call_meta(
+        &self,
+        call: &ExprCall,
+        positional_is_options: bool,
+    ) -> FixtureDecoratorMeta {
+        let mut meta = FixtureDecoratorMeta::default();
+        let has_kw_expansion = call.arguments.keywords.iter().any(|k| k.arg.is_none());
+        let has_arg_expansion = positional_is_options
+            && call
+                .arguments
+                .args
+                .iter()
+                .any(|a| matches!(a, Expr::Starred(_)));
+        if has_kw_expansion || has_arg_expansion {
+            meta.may_autouse = true;
+        }
+        if positional_is_options {
+            // Legacy positional `fixture(scope, params, autouse, ids, name)`.
+            if let Some(arg) = call.arguments.args.get(2)
+                && self.eval_flag_truthiness(arg) != Some(false)
+            {
+                meta.may_autouse = true;
+            }
+            if let Some(Expr::StringLiteral(s)) = call.arguments.args.get(4) {
+                meta.name_override = Some(s.value.to_str().to_owned());
+            }
+        }
+        for kw in &call.arguments.keywords {
+            match kw.arg.as_deref() {
+                Some("autouse") if self.eval_flag_truthiness(&kw.value) != Some(false) => {
+                    meta.may_autouse = true;
+                }
+                Some("name") => {
+                    if let Expr::StringLiteral(s) = &kw.value {
+                        meta.name_override = Some(s.value.to_str().to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        meta
+    }
+
+    fn parse_fixture_factory_expr(&self, expr: &Expr) -> Option<FixtureDecoratorMeta> {
+        match expr {
+            Expr::Call(call) if self.is_fixture_decorator_ref(call.func.as_ref()) => {
+                if call.arguments.find_keyword("fixture_function").is_some() {
+                    return None;
+                }
+                if call.arguments.args.len() == 1
+                    && !matches!(call.arguments.args[0], Expr::Starred(_))
+                    && !self.is_non_callable_option_expr(&call.arguments.args[0])
+                {
+                    return None;
+                }
+                Some(self.parse_fixture_call_meta(call, true))
+            }
+            Expr::Call(call)
+                if is_partial_call_ref(call.func.as_ref())
+                    && call
+                        .arguments
+                        .args
+                        .first()
+                        .is_some_and(|a| self.is_fixture_decorator_ref(a)) =>
+            {
+                Some(self.parse_fixture_call_meta(call, false))
+            }
+            Expr::Name(n) => self.fixture_factory_aliases.get(n.id.as_str()).cloned(),
+            _ => None,
+        }
+    }
+
+    fn parse_fixture_registration_call<'b>(
+        &self,
+        expr: &'b Expr,
+    ) -> Option<(FixtureDecoratorMeta, Option<&'b Expr>)> {
+        let Expr::Call(call) = expr else {
+            return None;
+        };
+        // 2-stage `pytest.fixture(...)(fn)` or configured factory alias `auto_fx(fn)`.
+        if let Some(meta) = self.parse_fixture_factory_expr(call.func.as_ref()) {
+            let has_expansion = call
+                .arguments
+                .args
+                .iter()
+                .any(|a| matches!(a, Expr::Starred(_)))
+                || call.arguments.keywords.iter().any(|k| k.arg.is_none());
+            let callable = if has_expansion {
+                None
+            } else {
+                call.arguments
+                    .find_keyword("fixture_function")
+                    .map(|k| &k.value)
+                    .or_else(|| call.arguments.args.first())
+            };
+            return Some((meta, callable));
+        }
+        // 1-stage `pytest.fixture(fn)` / `pytest.fixture(fn, autouse=True)` / `fixture(fixture_function=fn)`.
+        if self.is_fixture_decorator_ref(call.func.as_ref()) {
+            if let Some(kw) = call.arguments.find_keyword("fixture_function") {
+                return Some((self.parse_fixture_call_meta(call, false), Some(&kw.value)));
+            }
+            if call.arguments.args.len() == 1
+                && !matches!(call.arguments.args[0], Expr::Starred(_))
+                && !self.is_non_callable_option_expr(&call.arguments.args[0])
+            {
+                return Some((
+                    self.parse_fixture_call_meta(call, false),
+                    Some(&call.arguments.args[0]),
+                ));
+            }
+        }
+        None
+    }
+
+    fn register_assigned_fixture(
+        &mut self,
+        target_name: &str,
+        meta: FixtureDecoratorMeta,
+        callable_expr: Option<&Expr>,
+    ) {
+        let exposed_name = meta.name_override.unwrap_or_else(|| target_name.to_owned());
+        let mut def = LocalFixtureDef {
+            name: exposed_name.clone(),
+            module_level: !self.in_class && !self.in_conditional,
+            may_autouse: meta.may_autouse,
+            param_deps: Vec::new(),
+            getfixturevalue_deps: Vec::new(),
+            has_dynamic_getfixturevalue: false,
+            has_transactional_mark: false,
+        };
+        match callable_expr {
+            Some(Expr::Lambda(lambda)) => {
+                if let Some(params) = lambda.parameters.as_deref() {
+                    def.param_deps = collect_fixture_param_names(params);
+                }
+                let prev_fixture = self.current_fixture.replace(def);
+                let prev_fn = self.in_function;
+                self.in_function = true;
+                self.visit_expr(&lambda.body);
+                self.in_function = prev_fn;
+                def = std::mem::replace(&mut self.current_fixture, prev_fixture)
+                    .expect("restored lambda fixture");
+            }
+            Some(Expr::Name(fn_name)) => {
+                let name_str = fn_name.id.as_str();
+                if self.in_class
+                    && let Some(plain) = self.current_class_plain_functions.get(name_str)
+                {
+                    self.wrapped_class_plain_functions
+                        .insert(name_str.to_owned());
+                    def.param_deps.clone_from(&plain.param_deps);
+                    def.getfixturevalue_deps
+                        .clone_from(&plain.getfixturevalue_deps);
+                    def.has_dynamic_getfixturevalue = plain.has_dynamic_getfixturevalue;
+                    def.has_transactional_mark = plain.has_transactional_mark;
+                } else if let Some(plain) = self.module_plain_functions.get(name_str) {
+                    self.wrapped_module_plain_functions
+                        .insert(name_str.to_owned());
+                    def.param_deps.clone_from(&plain.param_deps);
+                    def.getfixturevalue_deps
+                        .clone_from(&plain.getfixturevalue_deps);
+                    def.has_dynamic_getfixturevalue = plain.has_dynamic_getfixturevalue;
+                    def.has_transactional_mark = plain.has_transactional_mark;
+                } else if let Some(existing_defs) = self.local_fixtures.get(name_str) {
+                    for existing in existing_defs {
+                        def.param_deps.extend(existing.param_deps.iter().cloned());
+                        def.getfixturevalue_deps
+                            .extend(existing.getfixturevalue_deps.iter().cloned());
+                        def.has_dynamic_getfixturevalue |= existing.has_dynamic_getfixturevalue;
+                        def.has_transactional_mark |= existing.has_transactional_mark;
+                    }
+                } else if let Some(imp_defs) = self.imported_fixtures.get(name_str) {
+                    for imp in imp_defs {
+                        def.param_deps.extend(imp.params.iter().cloned());
+                        def.has_dynamic_getfixturevalue |= imp.has_dynamic_getfixturevalue;
+                    }
+                } else {
+                    // Unresolved / imported plain callable wrapped with `pytest.fixture(...)`:
+                    // fail safe conservatively in Django context when active.
+                    def.has_dynamic_getfixturevalue = true;
+                }
+            }
+            Some(other_expr) => {
+                let prev_fixture = self.current_fixture.replace(def);
+                self.visit_expr(other_expr);
+                def = std::mem::replace(&mut self.current_fixture, prev_fixture)
+                    .expect("restored assigned fixture");
+                def.has_dynamic_getfixturevalue = true;
+            }
+            None => {
+                def.has_dynamic_getfixturevalue = true;
+            }
+        }
+        self.local_fixtures
+            .entry(exposed_name)
+            .or_default()
+            .push(def);
+        if !self.in_class {
+            self.django_db_aliases.remove(target_name);
+            self.usefixtures_aliases.remove(target_name);
+            self.parametrize_aliases.remove(target_name);
+            self.fixture_aliases.remove(target_name);
+            self.fixture_factory_aliases.remove(target_name);
+            self.non_callable_constants.remove(target_name);
+            self.bool_constants.remove(target_name);
+        }
+    }
+
+    fn try_handle_fixture_assignment(&mut self, targets: &[Expr], value: &Expr) -> bool {
+        if self.in_function {
+            return false;
+        }
+        if let Some((meta, callable)) = self.parse_fixture_registration_call(value) {
+            let mut registered = false;
+            for target in targets {
+                if let Expr::Name(n) = target {
+                    self.register_assigned_fixture(n.id.as_str(), meta.clone(), callable);
+                    registered = true;
+                }
+            }
+            if registered {
+                return true;
+            }
+        }
+        // Handle tuple/list unpacking `a, b = pytest.fixture(_a), pytest.fixture(_b)`.
+        if targets.len() == 1 {
+            let lhs_elts = match &targets[0] {
+                Expr::Tuple(t) => Some(t.elts.as_slice()),
+                Expr::List(l) => Some(l.elts.as_slice()),
+                _ => None,
+            };
+            let rhs_elts = match value {
+                Expr::Tuple(t) => Some(t.elts.as_slice()),
+                Expr::List(l) => Some(l.elts.as_slice()),
+                _ => None,
+            };
+            if let (Some(lhs), Some(rhs)) = (lhs_elts, rhs_elts)
+                && lhs.len() == rhs.len()
+                && rhs
+                    .iter()
+                    .any(|e| self.parse_fixture_registration_call(e).is_some())
+            {
+                for (l, r) in lhs.iter().zip(rhs.iter()) {
+                    if let Expr::Name(n) = l
+                        && let Some((meta, callable)) = self.parse_fixture_registration_call(r)
+                    {
+                        self.register_assigned_fixture(n.id.as_str(), meta, callable);
+                    } else {
+                        self.visit_expr(r);
+                        if let Expr::Name(n) = l {
+                            self.record_binding(n.id.as_str(), r);
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn parse_fixture_decorators(&self, decorators: &[Decorator]) -> Option<FixtureDecoratorMeta> {
         for dec in decorators {
             match &dec.expression {
                 Expr::Call(call) if self.is_fixture_decorator_ref(call.func.as_ref()) => {
-                    let mut meta = FixtureDecoratorMeta::default();
-                    let has_expansion = call
-                        .arguments
-                        .args
-                        .iter()
-                        .any(|a| matches!(a, Expr::Starred(_)))
-                        || call.arguments.keywords.iter().any(|k| k.arg.is_none());
-                    if has_expansion {
-                        meta.may_autouse = true;
-                    }
-                    // Legacy positional `fixture(scope, params, autouse, ids, name)`.
-                    if let Some(arg) = call.arguments.args.get(2)
-                        && self.eval_flag_truthiness(arg) != Some(false)
-                    {
-                        meta.may_autouse = true;
-                    }
-                    if let Some(Expr::StringLiteral(s)) = call.arguments.args.get(4) {
-                        meta.name_override = Some(s.value.to_str().to_owned());
-                    }
-                    for kw in &call.arguments.keywords {
-                        match kw.arg.as_deref() {
-                            Some("autouse")
-                                if self.eval_flag_truthiness(&kw.value) != Some(false) =>
-                            {
-                                meta.may_autouse = true;
-                            }
-                            Some("name") => {
-                                if let Expr::StringLiteral(s) = &kw.value {
-                                    meta.name_override = Some(s.value.to_str().to_owned());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    return Some(meta);
+                    return Some(self.parse_fixture_call_meta(call, true));
+                }
+                Expr::Name(name) if self.fixture_factory_aliases.contains_key(name.id.as_str()) => {
+                    return self.fixture_factory_aliases.get(name.id.as_str()).cloned();
                 }
                 other if self.is_fixture_decorator_ref(other) => {
                     return Some(FixtureDecoratorMeta::default());
@@ -581,6 +847,17 @@ impl<'a> TransactionalDjangoFinder<'a> {
         } else {
             self.fixture_aliases.remove(target_name);
         }
+        if let Some(factory_meta) = self.parse_fixture_factory_expr(value) {
+            self.fixture_factory_aliases
+                .insert(target_name.to_owned(), factory_meta);
+        } else {
+            self.fixture_factory_aliases.remove(target_name);
+        }
+        if self.is_non_callable_option_expr(value) {
+            self.non_callable_constants.insert(target_name.to_owned());
+        } else {
+            self.non_callable_constants.remove(target_name);
+        }
         if self.is_transactional_base_expr(value) {
             self.transactional_base_aliases
                 .insert(target_name.to_owned());
@@ -696,6 +973,16 @@ impl<'a> TransactionalDjangoFinder<'a> {
             roots.extend(imp.params.iter().cloned());
         }
 
+        for (name, plain) in &self.module_plain_functions {
+            if !self.wrapped_module_plain_functions.contains(name) {
+                if plain.has_transactional_mark {
+                    return true;
+                }
+                roots.extend(plain.getfixturevalue_deps.iter().cloned());
+                active_dynamic |= plain.has_dynamic_getfixturevalue;
+            }
+        }
+
         let (reached_tx, dynamic) = self.resolve_fixture_closure(roots, active_dynamic);
         if reached_tx {
             return true;
@@ -760,6 +1047,14 @@ fn is_type_checking_guard(expr: &Expr) -> bool {
     }
 }
 
+fn is_partial_call_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::Name(n) => n.id.as_str() == "partial",
+        Expr::Attribute(a) => a.attr.as_str() == "partial",
+        _ => false,
+    }
+}
+
 impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
@@ -799,6 +1094,9 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                 }
             }
             Stmt::Assign(assign) => {
+                if self.try_handle_fixture_assignment(&assign.targets, &assign.value) {
+                    return;
+                }
                 self.visit_expr(&assign.value);
                 for target in &assign.targets {
                     if let Expr::Name(n) = target {
@@ -821,6 +1119,12 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
             }
             Stmt::AnnAssign(assign) => {
                 if let Some(value) = &assign.value {
+                    if self.try_handle_fixture_assignment(
+                        std::slice::from_ref(assign.target.as_ref()),
+                        value,
+                    ) {
+                        return;
+                    }
                     self.visit_expr(value);
                     if let Expr::Name(n) = assign.target.as_ref() {
                         let name = n.id.as_str();
@@ -864,6 +1168,9 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                     &mut self.current_class_may_indirect_args,
                     class_param_info.may_indirect_args,
                 );
+                let prev_class_plain_fns = std::mem::take(&mut self.current_class_plain_functions);
+                let prev_wrapped_class_fns =
+                    std::mem::take(&mut self.wrapped_class_plain_functions);
                 self.in_class = true;
                 for body_stmt in &cls.body {
                     match body_stmt {
@@ -896,6 +1203,24 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                     }
                     self.visit_stmt(body_stmt);
                 }
+                let finished_class_fns = std::mem::replace(
+                    &mut self.current_class_plain_functions,
+                    prev_class_plain_fns,
+                );
+                let finished_wrapped_class_fns = std::mem::replace(
+                    &mut self.wrapped_class_plain_functions,
+                    prev_wrapped_class_fns,
+                );
+                for (name, plain) in finished_class_fns {
+                    if !finished_wrapped_class_fns.contains(&name) {
+                        if plain.has_transactional_mark {
+                            self.found_direct_tx = true;
+                        }
+                        self.active_roots.extend(plain.getfixturevalue_deps);
+                        self.active_has_dynamic_getfixturevalue |=
+                            plain.has_dynamic_getfixturevalue;
+                    }
+                }
                 self.in_class = prev_class;
                 self.current_class_proven_direct_args = prev_class_proven_direct;
                 self.current_class_may_indirect_args = prev_class_may_indirect;
@@ -927,6 +1252,8 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                         self.usefixtures_aliases.remove(def.name.as_str());
                         self.parametrize_aliases.remove(def.name.as_str());
                         self.fixture_aliases.remove(def.name.as_str());
+                        self.fixture_factory_aliases.remove(def.name.as_str());
+                        self.non_callable_constants.remove(def.name.as_str());
                     }
                     let prev_fn = self.in_function;
                     self.in_function = true;
@@ -978,6 +1305,41 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                     self.usefixtures_aliases.remove(def.name.as_str());
                     self.parametrize_aliases.remove(def.name.as_str());
                     self.fixture_aliases.remove(def.name.as_str());
+                    self.fixture_factory_aliases.remove(def.name.as_str());
+                    self.non_callable_constants.remove(def.name.as_str());
+                }
+                if !self.in_function && !is_test {
+                    let prev_fixture = self.current_fixture.replace(LocalFixtureDef {
+                        name: def.name.as_str().to_owned(),
+                        module_level: !self.in_class,
+                        may_autouse: false,
+                        param_deps: collect_fixture_param_names(&def.parameters),
+                        getfixturevalue_deps: Vec::new(),
+                        has_dynamic_getfixturevalue: false,
+                        has_transactional_mark: false,
+                    });
+                    let prev_fn = self.in_function;
+                    self.in_function = true;
+                    self.visit_body(&def.body);
+                    self.in_function = prev_fn;
+                    if let Some(captured) =
+                        std::mem::replace(&mut self.current_fixture, prev_fixture)
+                    {
+                        let meta = PlainFunctionMeta {
+                            param_deps: captured.param_deps,
+                            getfixturevalue_deps: captured.getfixturevalue_deps,
+                            has_dynamic_getfixturevalue: captured.has_dynamic_getfixturevalue,
+                            has_transactional_mark: captured.has_transactional_mark,
+                        };
+                        if self.in_class {
+                            self.current_class_plain_functions
+                                .insert(def.name.as_str().to_owned(), meta);
+                        } else {
+                            self.module_plain_functions
+                                .insert(def.name.as_str().to_owned(), meta);
+                        }
+                    }
+                    return;
                 }
                 let prev_fn = self.in_function;
                 self.in_function = true;
@@ -1008,6 +1370,578 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
         }
         visitor::walk_expr(self, expr);
     }
+}
+
+/// Fixture registered via non-decorator assignment in a `conftest.py`, `pytest_plugins`, or
+/// imported helper module (e.g. `tx_data = pytest.fixture(_tx_data)`,
+/// `tx_data = pytest.fixture(autouse=True)(_tx_data)`, or `tx_data = pytest.fixture(lambda ...)`).
+#[derive(Clone, Debug)]
+pub(super) struct AssignedConftestFixture {
+    pub name: String,
+    pub binding_name: String,
+    pub has_explicit_name: bool,
+    pub is_module_scope: bool,
+    pub is_package_scope: bool,
+    pub is_dynamic_scope: bool,
+    pub is_class_scope: bool,
+    pub is_async: bool,
+    pub autouse: bool,
+    pub has_dynamic_getfixturevalue: bool,
+    pub params: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct ConftestFixtureMeta {
+    is_module_scope: bool,
+    is_package_scope: bool,
+    is_dynamic_scope: bool,
+    is_class_scope: bool,
+    may_autouse: bool,
+    name_override: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct ConftestPlainFn {
+    params: Vec<String>,
+    has_dynamic_getfixturevalue: bool,
+    is_async: bool,
+}
+
+#[derive(Default)]
+struct GetFixtureValueCollector {
+    deps: Vec<String>,
+    has_dynamic: bool,
+}
+
+impl<'a> Visitor<'a> for GetFixtureValueCollector {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr
+            && let Expr::Attribute(attr) = call.func.as_ref()
+            && attr.attr.as_str() == "getfixturevalue"
+        {
+            let target = call
+                .arguments
+                .args
+                .first()
+                .or_else(|| call.arguments.find_keyword("argname").map(|k| &k.value));
+            match target {
+                Some(Expr::StringLiteral(s)) => {
+                    let name = s.value.to_str().to_owned();
+                    if !self.deps.contains(&name) {
+                        self.deps.push(name);
+                    }
+                }
+                Some(_) => {
+                    self.has_dynamic = true;
+                }
+                None => {}
+            }
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+struct AssignedConftestFixtureExtractor {
+    pytest_module_aliases: HashSet<String>,
+    fixture_aliases: HashSet<String>,
+    functools_module_aliases: HashSet<String>,
+    partial_aliases: HashSet<String>,
+    fixture_factory_aliases: HashMap<String, ConftestFixtureMeta>,
+    bool_constants: HashMap<String, bool>,
+    non_callable_constants: HashSet<String>,
+    plain_functions: HashMap<String, ConftestPlainFn>,
+    in_conditional: bool,
+    out: Vec<AssignedConftestFixture>,
+}
+
+impl AssignedConftestFixtureExtractor {
+    fn new() -> Self {
+        let mut pytest_module_aliases = HashSet::new();
+        for m in ["pytest", "pytest_asyncio", "anyio"] {
+            pytest_module_aliases.insert(m.to_owned());
+        }
+        let mut functools_module_aliases = HashSet::new();
+        functools_module_aliases.insert("functools".to_owned());
+        Self {
+            pytest_module_aliases,
+            fixture_aliases: HashSet::new(),
+            functools_module_aliases,
+            partial_aliases: HashSet::new(),
+            fixture_factory_aliases: HashMap::new(),
+            bool_constants: HashMap::new(),
+            non_callable_constants: HashSet::new(),
+            plain_functions: HashMap::new(),
+            in_conditional: false,
+            out: Vec::new(),
+        }
+    }
+
+    fn is_strict_fixture_decorator_ref(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Name(n) => self.fixture_aliases.contains(n.id.as_str()),
+            Expr::Attribute(attr) if matches!(attr.attr.as_str(), "fixture" | "yield_fixture") => {
+                match attr.value.as_ref() {
+                    Expr::Name(m) => self.pytest_module_aliases.contains(m.id.as_str()),
+                    Expr::Attribute(parent) => {
+                        parent.attr.as_str() == "fixtures"
+                            && matches!(parent.value.as_ref(), Expr::Name(n) if n.id.as_str() == "_pytest")
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_strict_partial_ref(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Name(n) => self.partial_aliases.contains(n.id.as_str()),
+            Expr::Attribute(attr) if attr.attr.as_str() == "partial" => {
+                matches!(attr.value.as_ref(), Expr::Name(m) if self.functools_module_aliases.contains(m.id.as_str()))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_non_callable_option_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::FString(_)
+            | Expr::List(_)
+            | Expr::Tuple(_)
+            | Expr::Dict(_)
+            | Expr::Set(_) => true,
+            Expr::Name(n) => self.non_callable_constants.contains(n.id.as_str()),
+            _ => false,
+        }
+    }
+
+    fn eval_flag_truthiness(&self, expr: &Expr) -> Option<bool> {
+        match expr {
+            Expr::BooleanLiteral(b) => Some(b.value),
+            Expr::NoneLiteral(_) => Some(false),
+            Expr::NumberLiteral(n) => Some(match &n.value {
+                Number::Int(i) => i.as_i64() != Some(0),
+                Number::Float(f) => *f != 0.0,
+                Number::Complex { real, imag } => *real != 0.0 || *imag != 0.0,
+            }),
+            Expr::Name(n) => self.bool_constants.get(n.id.as_str()).copied(),
+            _ => None,
+        }
+    }
+
+    fn apply_scope_expr(meta: &mut ConftestFixtureMeta, expr: &Expr) {
+        match expr {
+            Expr::StringLiteral(s) => match s.value.to_str() {
+                "module" => meta.is_module_scope = true,
+                "package" => meta.is_package_scope = true,
+                "class" => meta.is_class_scope = true,
+                "function" | "session" => {}
+                _ => {
+                    meta.is_dynamic_scope = true;
+                    meta.is_module_scope = true;
+                }
+            },
+            Expr::NoneLiteral(_) => {}
+            _ => {
+                meta.is_dynamic_scope = true;
+                meta.is_module_scope = true;
+            }
+        }
+    }
+
+    fn parse_fixture_call_meta(
+        &self,
+        call: &ExprCall,
+        positional_is_options: bool,
+    ) -> ConftestFixtureMeta {
+        let mut meta = ConftestFixtureMeta::default();
+        let has_kw_expansion = call.arguments.keywords.iter().any(|k| k.arg.is_none());
+        let has_arg_expansion = positional_is_options
+            && call
+                .arguments
+                .args
+                .iter()
+                .any(|a| matches!(a, Expr::Starred(_)));
+        if has_kw_expansion || has_arg_expansion {
+            meta.may_autouse = true;
+            meta.is_dynamic_scope = true;
+            meta.is_module_scope = true;
+        }
+        if positional_is_options {
+            if let Some(scope_arg) = call.arguments.args.first()
+                && !matches!(scope_arg, Expr::Starred(_))
+            {
+                Self::apply_scope_expr(&mut meta, scope_arg);
+            }
+            if let Some(arg) = call.arguments.args.get(2)
+                && self.eval_flag_truthiness(arg) != Some(false)
+            {
+                meta.may_autouse = true;
+            }
+            if let Some(Expr::StringLiteral(s)) = call.arguments.args.get(4) {
+                meta.name_override = Some(s.value.to_str().to_owned());
+            }
+        }
+        for kw in &call.arguments.keywords {
+            match kw.arg.as_deref() {
+                Some("scope" | "loop_scope") => Self::apply_scope_expr(&mut meta, &kw.value),
+                Some("autouse") if self.eval_flag_truthiness(&kw.value) != Some(false) => {
+                    meta.may_autouse = true;
+                }
+                Some("name") => {
+                    if let Expr::StringLiteral(s) = &kw.value {
+                        meta.name_override = Some(s.value.to_str().to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        meta
+    }
+
+    fn parse_fixture_factory_expr(&self, expr: &Expr) -> Option<ConftestFixtureMeta> {
+        match expr {
+            Expr::Call(call) if self.is_strict_fixture_decorator_ref(call.func.as_ref()) => {
+                if call.arguments.find_keyword("fixture_function").is_some() {
+                    return None;
+                }
+                if call.arguments.args.len() == 1
+                    && !matches!(call.arguments.args[0], Expr::Starred(_))
+                    && !self.is_non_callable_option_expr(&call.arguments.args[0])
+                {
+                    return None;
+                }
+                Some(self.parse_fixture_call_meta(call, true))
+            }
+            Expr::Call(call)
+                if self.is_strict_partial_ref(call.func.as_ref())
+                    && call
+                        .arguments
+                        .args
+                        .first()
+                        .is_some_and(|a| self.is_strict_fixture_decorator_ref(a)) =>
+            {
+                Some(self.parse_fixture_call_meta(call, false))
+            }
+            Expr::Name(n) => self.fixture_factory_aliases.get(n.id.as_str()).cloned(),
+            _ => None,
+        }
+    }
+
+    fn parse_fixture_registration_call<'b>(
+        &self,
+        expr: &'b Expr,
+    ) -> Option<(ConftestFixtureMeta, Option<&'b Expr>)> {
+        let Expr::Call(call) = expr else {
+            return None;
+        };
+        if let Some(meta) = self.parse_fixture_factory_expr(call.func.as_ref()) {
+            let has_expansion = call
+                .arguments
+                .args
+                .iter()
+                .any(|a| matches!(a, Expr::Starred(_)))
+                || call.arguments.keywords.iter().any(|k| k.arg.is_none());
+            let callable = if has_expansion {
+                None
+            } else {
+                call.arguments
+                    .find_keyword("fixture_function")
+                    .map(|k| &k.value)
+                    .or_else(|| call.arguments.args.first())
+            };
+            return Some((meta, callable));
+        }
+        if self.is_strict_fixture_decorator_ref(call.func.as_ref()) {
+            if let Some(kw) = call.arguments.find_keyword("fixture_function") {
+                return Some((self.parse_fixture_call_meta(call, false), Some(&kw.value)));
+            }
+            if call.arguments.args.len() == 1
+                && !matches!(call.arguments.args[0], Expr::Starred(_))
+                && !self.is_non_callable_option_expr(&call.arguments.args[0])
+            {
+                return Some((
+                    self.parse_fixture_call_meta(call, false),
+                    Some(&call.arguments.args[0]),
+                ));
+            }
+        }
+        None
+    }
+
+    fn clear_binding(&mut self, name: &str) {
+        self.pytest_module_aliases.remove(name);
+        self.fixture_aliases.remove(name);
+        self.functools_module_aliases.remove(name);
+        self.partial_aliases.remove(name);
+        self.fixture_factory_aliases.remove(name);
+        self.bool_constants.remove(name);
+        self.non_callable_constants.remove(name);
+    }
+
+    fn record_binding(&mut self, name: &str, value: &Expr) {
+        self.clear_binding(name);
+        if self.is_strict_fixture_decorator_ref(value) {
+            self.fixture_aliases.insert(name.to_owned());
+        } else if let Some(factory_meta) = self.parse_fixture_factory_expr(value) {
+            self.fixture_factory_aliases
+                .insert(name.to_owned(), factory_meta);
+        } else if self.is_strict_partial_ref(value) {
+            self.partial_aliases.insert(name.to_owned());
+        } else if self.is_non_callable_option_expr(value) {
+            self.non_callable_constants.insert(name.to_owned());
+            if !self.in_conditional
+                && let Expr::BooleanLiteral(b) = value
+            {
+                self.bool_constants.insert(name.to_owned(), b.value);
+            }
+        }
+    }
+
+    fn register_assigned_fixture(
+        &mut self,
+        target_name: &str,
+        meta: ConftestFixtureMeta,
+        callable_expr: Option<&Expr>,
+    ) {
+        let has_explicit_name = meta.name_override.is_some();
+        let exposed_name = meta.name_override.unwrap_or_else(|| target_name.to_owned());
+        let (params, has_dynamic_getfixturevalue, is_async) = match callable_expr {
+            Some(Expr::Lambda(lambda)) => {
+                let mut params = lambda
+                    .parameters
+                    .as_deref()
+                    .map(collect_fixture_param_names)
+                    .unwrap_or_default();
+                let mut collector = GetFixtureValueCollector::default();
+                collector.visit_expr(&lambda.body);
+                for dep in collector.deps {
+                    if !params.contains(&dep) {
+                        params.push(dep);
+                    }
+                }
+                (params, collector.has_dynamic, false)
+            }
+            Some(Expr::Name(fn_name)) => {
+                if let Some(plain) = self.plain_functions.get(fn_name.id.as_str()) {
+                    (
+                        plain.params.clone(),
+                        plain.has_dynamic_getfixturevalue,
+                        plain.is_async,
+                    )
+                } else {
+                    (Vec::new(), true, false)
+                }
+            }
+            _ => (Vec::new(), true, false),
+        };
+        self.clear_binding(target_name);
+        self.out.push(AssignedConftestFixture {
+            name: exposed_name,
+            binding_name: target_name.to_owned(),
+            has_explicit_name,
+            is_module_scope: meta.is_module_scope,
+            is_package_scope: meta.is_package_scope,
+            is_dynamic_scope: meta.is_dynamic_scope,
+            is_class_scope: meta.is_class_scope,
+            is_async,
+            autouse: meta.may_autouse,
+            has_dynamic_getfixturevalue,
+            params,
+        });
+    }
+
+    fn handle_assignment(&mut self, targets: &[Expr], value: &Expr) {
+        if let Some((meta, callable)) = self.parse_fixture_registration_call(value) {
+            for target in targets {
+                if let Expr::Name(n) = target {
+                    self.register_assigned_fixture(n.id.as_str(), meta.clone(), callable);
+                }
+            }
+            return;
+        }
+        if targets.len() == 1 {
+            let lhs_elts = match &targets[0] {
+                Expr::Tuple(t) => Some(t.elts.as_slice()),
+                Expr::List(l) => Some(l.elts.as_slice()),
+                _ => None,
+            };
+            let rhs_elts = match value {
+                Expr::Tuple(t) => Some(t.elts.as_slice()),
+                Expr::List(l) => Some(l.elts.as_slice()),
+                _ => None,
+            };
+            if let (Some(lhs), Some(rhs)) = (lhs_elts, rhs_elts)
+                && lhs.len() == rhs.len()
+            {
+                for (l, r) in lhs.iter().zip(rhs.iter()) {
+                    if let Expr::Name(n) = l {
+                        if let Some((meta, callable)) = self.parse_fixture_registration_call(r) {
+                            self.register_assigned_fixture(n.id.as_str(), meta, callable);
+                        } else {
+                            self.record_binding(n.id.as_str(), r);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        for target in targets {
+            if let Expr::Name(n) = target {
+                self.record_binding(n.id.as_str(), value);
+            }
+        }
+    }
+
+    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::If(if_stmt) => {
+                    if is_type_checking_guard(&if_stmt.test) {
+                        for clause in &if_stmt.elif_else_clauses {
+                            self.visit_stmts(&clause.body);
+                        }
+                        continue;
+                    }
+                    let prev = self.in_conditional;
+                    self.in_conditional = true;
+                    self.visit_stmts(&if_stmt.body);
+                    for clause in &if_stmt.elif_else_clauses {
+                        self.visit_stmts(&clause.body);
+                    }
+                    self.in_conditional = prev;
+                }
+                Stmt::For(s) => {
+                    let prev = self.in_conditional;
+                    self.in_conditional = true;
+                    self.visit_stmts(&s.body);
+                    self.visit_stmts(&s.orelse);
+                    self.in_conditional = prev;
+                }
+                Stmt::While(s) => {
+                    let prev = self.in_conditional;
+                    self.in_conditional = true;
+                    self.visit_stmts(&s.body);
+                    self.visit_stmts(&s.orelse);
+                    self.in_conditional = prev;
+                }
+                Stmt::Try(s) => {
+                    let prev = self.in_conditional;
+                    self.in_conditional = true;
+                    self.visit_stmts(&s.body);
+                    for handler in &s.handlers {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
+                        self.visit_stmts(&h.body);
+                    }
+                    self.visit_stmts(&s.orelse);
+                    self.visit_stmts(&s.finalbody);
+                    self.in_conditional = prev;
+                }
+                Stmt::With(s) => {
+                    let prev = self.in_conditional;
+                    self.in_conditional = true;
+                    self.visit_stmts(&s.body);
+                    self.in_conditional = prev;
+                }
+                Stmt::Match(s) => {
+                    let prev = self.in_conditional;
+                    self.in_conditional = true;
+                    for case in &s.cases {
+                        self.visit_stmts(&case.body);
+                    }
+                    self.in_conditional = prev;
+                }
+                Stmt::Import(imp) => {
+                    for alias in &imp.names {
+                        let orig = alias.name.as_str();
+                        let local = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str())
+                            .unwrap_or_else(|| orig.split('.').next().unwrap_or(orig));
+                        self.clear_binding(local);
+                        if matches!(
+                            orig,
+                            "pytest" | "pytest_asyncio" | "anyio" | "_pytest.fixtures"
+                        ) {
+                            self.pytest_module_aliases.insert(local.to_owned());
+                        } else if orig == "functools" {
+                            self.functools_module_aliases.insert(local.to_owned());
+                        }
+                    }
+                }
+                Stmt::ImportFrom(imp) => {
+                    let mod_name = imp.module.as_deref().unwrap_or("");
+                    for alias in &imp.names {
+                        let orig = alias.name.as_str();
+                        if orig == "*" {
+                            continue;
+                        }
+                        let local = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                        self.clear_binding(local);
+                        if imp.level == 0 {
+                            if matches!(
+                                mod_name,
+                                "pytest" | "pytest_asyncio" | "anyio" | "_pytest.fixtures"
+                            ) && matches!(orig, "fixture" | "yield_fixture")
+                            {
+                                self.fixture_aliases.insert(local.to_owned());
+                            } else if mod_name == "_pytest" && orig == "fixtures" {
+                                self.pytest_module_aliases.insert(local.to_owned());
+                            } else if mod_name == "functools" && orig == "partial" {
+                                self.partial_aliases.insert(local.to_owned());
+                            }
+                        }
+                    }
+                }
+                Stmt::FunctionDef(def) => {
+                    self.clear_binding(def.name.as_str());
+                    let mut params = collect_fixture_param_names(&def.parameters);
+                    let mut collector = GetFixtureValueCollector::default();
+                    collector.visit_body(&def.body);
+                    for dep in collector.deps {
+                        if !params.contains(&dep) {
+                            params.push(dep);
+                        }
+                    }
+                    self.plain_functions.insert(
+                        def.name.as_str().to_owned(),
+                        ConftestPlainFn {
+                            params,
+                            has_dynamic_getfixturevalue: collector.has_dynamic,
+                            is_async: def.is_async,
+                        },
+                    );
+                }
+                Stmt::ClassDef(cls) => {
+                    self.clear_binding(cls.name.as_str());
+                }
+                Stmt::Assign(assign) => {
+                    self.handle_assignment(&assign.targets, &assign.value);
+                }
+                Stmt::AnnAssign(assign) => {
+                    if let Some(value) = &assign.value {
+                        self.handle_assignment(std::slice::from_ref(assign.target.as_ref()), value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(super) fn extract_assigned_conftest_fixtures(content: &str) -> Vec<AssignedConftestFixture> {
+    let Ok(parsed) = ruff_python_parser::parse_module(content) else {
+        return Vec::new();
+    };
+    let mut extractor = AssignedConftestFixtureExtractor::new();
+    extractor.visit_stmts(&parsed.syntax().body);
+    extractor.out
 }
 
 #[cfg(test)]
@@ -2385,5 +3319,287 @@ mod tests {
             !plain.has_transactional_django_db,
             "non-Django local dynamic getfixturevalue must remain non-transactional Hermetic"
         );
+    }
+
+    #[test]
+    fn recognizes_non_decorator_fixture_assignments_in_modules_and_conftests() {
+        // Direct, 2-stage, lambda, alias, factory-alias, class-scoped, and unresolved
+        // `pytest.fixture(...)` assignments inside test modules.
+        for src in [
+            concat!(
+                "import pytest\n",
+                "def _tx_data(transactional_db):\n",
+                "    return transactional_db\n",
+                "tx_data = pytest.fixture(_tx_data)\n",
+                "@pytest.mark.django_db\n",
+                "def test_uses(tx_data):\n",
+                "    assert tx_data is not None\n",
+            ),
+            concat!(
+                "import pytest as pt\n",
+                "def _tx_data(request):\n",
+                "    return request.getfixturevalue('transactional_db')\n",
+                "tx_data = pt.fixture(_tx_data)\n",
+                "@pytest.mark.django_db\n",
+                "def test_uses(tx_data):\n",
+                "    assert tx_data is not None\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "def _tx_data(transactional_db):\n",
+                "    return transactional_db\n",
+                "tx_data = pytest.fixture(autouse=True)(_tx_data)\n",
+                "@pytest.mark.django_db\n",
+                "def test_ord():\n",
+                "    assert True\n",
+            ),
+            concat!(
+                "from pytest import fixture as fx\n",
+                "def _tx_data(transactional_db):\n",
+                "    return transactional_db\n",
+                "tx_data = fx(scope='module', name='aliased_tx')(_tx_data)\n",
+                "@pytest.mark.django_db\n",
+                "def test_uses(aliased_tx):\n",
+                "    assert aliased_tx is not None\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "auto_fx = pytest.fixture(autouse=True)\n",
+                "def _tx_data(transactional_db):\n",
+                "    return transactional_db\n",
+                "tx_data = auto_fx(_tx_data)\n",
+                "@pytest.mark.django_db\n",
+                "def test_ord():\n",
+                "    assert True\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "tx_data = pytest.fixture(lambda transactional_db: transactional_db)\n",
+                "@pytest.mark.django_db\n",
+                "def test_uses(tx_data):\n",
+                "    assert tx_data is not None\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "tx_data = pytest.fixture(autouse=True)(lambda transactional_db: transactional_db)\n",
+                "@pytest.mark.django_db\n",
+                "def test_ord():\n",
+                "    assert True\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "from external_mod import imported_fn\n",
+                "tx_data = pytest.fixture(imported_fn)\n",
+                "@pytest.mark.django_db\n",
+                "def test_uses(tx_data):\n",
+                "    assert tx_data is not None\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "class TestAssigned:\n",
+                "    def _tx_data(self, transactional_db):\n",
+                "        return transactional_db\n",
+                "    tx_data = pytest.fixture(_tx_data)\n",
+                "    @pytest.mark.django_db\n",
+                "    def test_uses(self, tx_data):\n",
+                "        assert tx_data is not None\n",
+            ),
+        ] {
+            assert!(
+                detect(src),
+                "expected transactional detection for non-decorator fixture assignment:\n{src}"
+            );
+        }
+
+        // Unused non-autouse assignment fixtures and safe decorator factories must stay ordinary.
+        for src in [
+            concat!(
+                "import pytest\n",
+                "def _tx_data(transactional_db):\n",
+                "    return transactional_db\n",
+                "tx_data = pytest.fixture(_tx_data)\n",
+                "@pytest.mark.django_db\n",
+                "def test_ordinary():\n",
+                "    assert True\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "def _tx_data(request):\n",
+                "    return request.getfixturevalue('transactional_db')\n",
+                "tx_data = pytest.fixture(_tx_data)\n",
+                "@pytest.mark.django_db\n",
+                "def test_ordinary():\n",
+                "    assert True\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "tx_data = pytest.fixture(lambda request: request.getfixturevalue('transactional_db'))\n",
+                "@pytest.mark.django_db\n",
+                "def test_ordinary():\n",
+                "    assert True\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "from external_mod import imported_fn\n",
+                "tx_data = pytest.fixture(imported_fn)\n",
+                "@pytest.mark.django_db\n",
+                "def test_ordinary():\n",
+                "    assert True\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "SCOPE = 'module'\n",
+                "auto_mod = pytest.fixture(SCOPE, autouse=True)\n",
+                "@auto_mod\n",
+                "def safe_setup():\n",
+                "    return 1\n",
+                "@pytest.mark.django_db\n",
+                "def test_ordinary():\n",
+                "    assert True\n",
+            ),
+        ] {
+            assert!(
+                !detect(src),
+                "expected ordinary classification for unused/safe fixture assignment:\n{src}"
+            );
+        }
+
+        // Non-Django unresolved fixture assignment must remain non-transactional.
+        assert!(!has_transactional_django_db(
+            concat!(
+                "import pytest\n",
+                "from external_mod import imported_fn\n",
+                "fx = pytest.fixture(imported_fn)\n",
+                "def test_plain(fx):\n",
+                "    assert fx is not None\n",
+            ),
+            false,
+            &[],
+        ));
+
+        // End-to-end discovery across `conftest.py` and directly-imported helper modules.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/cf_direct")).unwrap();
+        fs::create_dir_all(root.join("tests/cf_autouse")).unwrap();
+        fs::create_dir_all(root.join("tests/cf_imported")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/cf_direct/conftest.py"),
+            concat!(
+                "import pytest as pt\n",
+                "from pytest import fixture as fx\n",
+                "def _tx_data(transactional_db):\n",
+                "    return transactional_db\n",
+                "tx_data = pt.fixture(_tx_data)\n",
+                "aliased_holder = fx(name='aliased_tx')(_tx_data)\n",
+                "lam_tx = pt.fixture(lambda transactional_db: transactional_db)\n",
+                "ext_tx = pt.fixture(external_unresolvable_fn)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/cf_direct/test_uses_tx.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_a(tx_data):\n    assert tx_data is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/cf_direct/test_uses_aliased.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_a(aliased_tx):\n    assert aliased_tx is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/cf_direct/test_uses_lam.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_a(lam_tx):\n    assert lam_tx is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/cf_direct/test_uses_ext.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_a(ext_tx):\n    assert ext_tx is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/cf_direct/test_ordinary.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/cf_autouse/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "def _auto_tx(transactional_db):\n",
+                "    return transactional_db\n",
+                "auto_tx = pytest.fixture(autouse=True)(_auto_tx)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/cf_autouse/test_ord.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/cf_imported/helpers.py"),
+            concat!(
+                "import pytest\n",
+                "def _tx_data(transactional_db):\n",
+                "    return transactional_db\n",
+                "tx_data = pytest.fixture(_tx_data)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/cf_imported/test_uses_imp.py"),
+            "import pytest\nfrom helpers import tx_data\n@pytest.mark.django_db\ndef test_a(tx_data):\n    assert tx_data is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/cf_imported/test_unused_imp.py"),
+            "import pytest\nfrom helpers import tx_data\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
+        let by_path = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+
+        for rel in [
+            "tests/cf_direct/test_uses_tx.py",
+            "tests/cf_direct/test_uses_aliased.py",
+            "tests/cf_direct/test_uses_lam.py",
+            "tests/cf_direct/test_uses_ext.py",
+            "tests/cf_autouse/test_ord.py",
+            "tests/cf_imported/test_uses_imp.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(f.lane, ResourceLane::SqliteDjango, "{rel}");
+            assert!(
+                f.has_transactional_django_db,
+                "{rel} must recognize assigned fixture() registration as transactional"
+            );
+        }
+
+        for rel in [
+            "tests/cf_direct/test_ordinary.py",
+            "tests/cf_imported/test_unused_imp.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(f.lane, ResourceLane::SqliteDjango, "{rel}");
+            assert!(
+                !f.has_transactional_django_db,
+                "{rel} must remain ordinary when assigned fixture is unused"
+            );
+        }
     }
 }
