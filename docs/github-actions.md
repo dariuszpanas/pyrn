@@ -14,11 +14,14 @@ PyRN detects a project `.venv`. You can also set the `python` input.
 
 ## Selecting the pyrn version
 
-!!! note "Changed in 0.8.0"
+!!! note "Changed in 0.8.0 and 0.8.1"
     Starting in 0.8.0, the Action defaults to failing empty test selections (`fail-on-empty: true`).
+    Starting in 0.8.1, when `--tia` narrows files and `-m`/`-k` matches zero items inside those
+    impacted files, PyRN treats the run as zero-impact (`exit 0`) while keeping fail-closed `exit 5`
+    for non-TIA, `--tier full`, full-fallback, and empty suites.
     For a workflow pinned to `v0.7.0`, set `fail-on-empty: true` explicitly.
 
-Use `dariuszpanas/pyrn@v0.8.0` to install the 0.8.0 CLI. When you omit `version`,
+Use `dariuszpanas/pyrn@v0.8.1` to install the 0.8.1 CLI. When you omit `version`,
 the Action reads the package version from its own checkout. Even `@main` downloads
 a published binary. Set `version` explicitly to select a different release.
 
@@ -28,7 +31,7 @@ a published binary. Set `version` explicitly to select a different release.
 
 ## Following long runs
 
-The [0.8.0 Action](changelog.md#080-2026-12-17) defaults to `verbose: "1"` and
+The [0.8.1 Action](changelog.md#081-2026-12-18) defaults to `verbose: "1"` and
 `progress: auto`. GitHub Actions selects line-by-line output automatically.
 Test IDs, outcomes, durations and whole percentages appear on stderr as tests
 finish. PyRN keeps each result on one line so you can search for a full test
@@ -62,7 +65,7 @@ includes checkout, dependency installation and a pinned Action commit.
 ```yaml
 - name: Run pytest suite via pyrn
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.8.0
+  uses: dariuszpanas/pyrn@v0.8.1
   with:
     command: run
     workers: "4"
@@ -106,7 +109,7 @@ also previews the selection.
       pyrn-cas-${{ runner.os }}-py312-${{ hashFiles('uv.lock') }}-
 
 - name: Run impacted tests with CAS cache
-  uses: dariuszpanas/pyrn@v0.8.0
+  uses: dariuszpanas/pyrn@v0.8.1
   with:
     command: run
     tia: "true"
@@ -152,7 +155,7 @@ To capture runtime imports, dynamically opened repo assets (PEP 578), and `os.en
 
 - name: Run impacted tests and update dynamic trace
   id: pyrn
-  uses: dariuszpanas/pyrn@v0.8.0
+  uses: dariuszpanas/pyrn@v0.8.1
   with:
     command: run
     tia: "true"
@@ -200,7 +203,7 @@ See the copy-paste templates under [`examples/`](https://github.com/dariuszpanas
 | `ignore` | `""` | Newline-separated test paths or directories to ignore (`--ignore`) for `run` and `plan`. |
 | `ignore-glob` | `""` | Newline-separated glob patterns to ignore (`--ignore-glob`) for `run` and `plan`. |
 | `collect-only` | `"false"` | Collect matching tests inside workers without executing test bodies (`--collect-only`). |
-| `fail-on-empty` | `"true"` | Fail on unexpected empty selection. Set to `false` to allow an empty suite. |
+| `fail-on-empty` | `"true"` | Fail on unexpected empty selection (since 0.8.1, TIA-narrowed empty `-m`/`-k` runs exit `0` as zero-impact). Set to `false` to allow an empty suite. |
 | `no-tests-exit-code` | `""` | Override the empty selection exit code, including when `fail-on-empty` is false. |
 | `targets` | `""` | Space- or newline-separated test files, directories, or parametrized nodeids for `run` (preserves spaces inside `[...]` brackets and quotes). |
 | `cov-sysmon` | `"false"` | Enable built-in Python 3.12+ `COVERAGE_CORE=sysmon` capture and shard merge. |

@@ -18,6 +18,14 @@ checkout path in their keys.
 !!! note "New in 0.8.0"
     The call-based observer and `no_cache` marker ship in PyRN 0.8.0.
 
+!!! note "Improved in 0.8.1"
+    PyRN 0.8.1 disarms or skips `sys.monitoring.events.CALL` overhead during
+    Django `create_without_template()` migrations, statically tainted tests,
+    and cache-blocked `--tia --cache` runs (preserving SQLite migration
+    templates), skips redundant warm trace rebuilds and rewrites when all
+    traces are unchanged `call_monitoring_skipped` entries, and activates the
+    file-backed `skip-monitoring` boot fast path in workers.
+
 A normal `pyrn run` executes the selected tests. Enable result reuse with
 `pyrn run --cache` for repeated runs in a controlled environment. PyRN combines
 a static dependency graph with observations of Python calls, imports, file and

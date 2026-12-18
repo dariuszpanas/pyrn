@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "pyrn-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "pyrn-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "pyrn-runner"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "pyrn-win32"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "tokio",
  "windows-sys 0.61.2",

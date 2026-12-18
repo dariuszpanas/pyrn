@@ -215,8 +215,8 @@ location. PyRN stops if the coverage database would disappear after the run.
 | `--base <BASE>` | — | — | unset (`HEAD` if `--tia` without `--changed`) | Git base ref for read-only symbol diffing (e.g., `HEAD`, `main`, `origin/main`). Implies `--tia`. |
 | `--changed <CHANGED>` | — | — | empty | Explicit changed repo-relative paths (repeatable or comma-separated). Implies `--tia`, marks present paths `ChangedSymbols::All` and absent paths `ChangedSymbols::Deleted`, and still consults `--base` when supplied for base-tree policy/Django authority. |
 | `--cache` | — | — | `false` | Enable experimental, best-effort SQLite WAL content-addressed test result caching (`CasTestCache`); declines reuse when suites mutate plugins, read `os.getcwd()`/`os.environ` at startup, or require session finalization. Cache-only tracing can stop early if a session cannot save results; add `--trace` or `--trace-out` for a complete trace. Incompatible with `--backend=pytest`. |
-| `--daemon` | — | — | `false` | Route test execution through a running warm daemon for `(role, repo, python)`. Incompatible with `--backend=pytest`. |
-| `--backend <MODE>` | — | — | `[runner].backend` (`auto`) | Execution backend: `auto`, `pyrn`, or `pytest`. Under `auto`, interactive/inspection flags (`--pdb`, `--markers`, `--fixtures`, `--fixtures-per-test`, `-- --trace`) and `<= 2`-file cold runs without PyRN-only options (including `-w > 1`) delegate to native `pytest` (with deferred in-process runtime-floor validation on `auto` tiny cold runs), while multi-file, `-w > 1`, TIA, cached, or daemon runs use PyRN workers. Explicit `--backend=pytest` runs single-process native `pytest` and rejects `--daemon`, `--cache`, `--tia`/`--base`/`--changed`, `--trace`/`--trace-out`, and `--reruns` with exit code `2`. |
+| `--daemon` | — | — | `false` | Route test execution through a running warm daemon for `(role, repo, python)`, streaming live progress, `-v`/`-vv` rows, `--progress log`, `--ndjson`, and lossless `-s` stdout during the run. Incompatible with `--backend=pytest`. |
+| `--backend <MODE>` | — | — | `[runner].backend` (`auto`) | Execution backend: `auto`, `pyrn`, or `pytest`. Under `auto`, interactive/inspection flags (`--pdb`, `--markers`, `--fixtures`, `--fixtures-per-test`, `-- --trace`) and `<= 2`-file cold runs without PyRN-only options (including `-w > 1`) delegate to native `pytest` (with deferred in-process runtime-floor validation on `auto` tiny cold runs), while multi-file, `-w > 1`, TIA, cached, or daemon runs use PyRN workers. Explicit `--backend=pytest` runs native `pytest` (preserving `pytest-xdist` flags such as `-n` / `-p xdist` and configured xdist `addopts` when requested) and rejects `--daemon`, `--cache`, `--tia`/`--base`/`--changed`, `--trace`/`--trace-out`, and `--reruns` with exit code `2`. |
 | `--pytest-files <PATTERN>` | — | — | empty | Test file path, directory prefix, or segment-aware glob pattern quarantined to native `pytest` while remaining files execute on PyRN workers (repeatable; merged with `[runner].pytest_files` and rebased relative to `--repo` when invoked from a subdirectory). See [Hybrid `pytest` quarantine lane](execution-engine.md#hybrid-pytest-quarantine-lane). |
 | `--role <ROLE>` | — | — | `agent` | Cache and daemon isolation role: `agent` or `verify`. |
 | `--tier <TIER>` | — | — | `strict` | TIA/cache confidence tier: `strict` (`strict_impacted`), `transitive` (`transitive_impacted`), or `full` (`full_verified`). |
@@ -322,8 +322,9 @@ adds `-v` by default. Set `verbose: "0"` in the Action for compact updates.
 
 Progress stays off for `--json`, `--ndjson` and live worker output
 (`-s` or `--capture=no`). Use `--json-out report.json` to save a structured
-report while following the human log. Cache hits, retries and results from
-a warm daemon can appear at the end when their outcomes are known.
+report while following the human log. Starting in 0.8.1, `--daemon` runs stream
+live progress, verbose rows, `--ndjson` events, and lossless `-s` output as
+tests execute, while cache hits and retries appear once their outcomes are known.
 
 At the terminal's native width, streamed test IDs wrap naturally so you
 can copy the entire selector. In CI and redirected output, each verbose
@@ -592,7 +593,7 @@ pyrn self update [--dry-run] [--version <VERSION>] [--json]
 | --- | --- | --- | --- |
 | `status`, `update` | `--json` | `false` | Emit structured `pyrn.v1` JSON (`self.status` or `self.update`) to `stdout`. |
 | `update` | `--dry-run` | `false` | Print the planned update command without modifying the installation. |
-| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.8.0` or `v0.8.0`). |
+| `update` | `--version <VERSION>` | latest release | Target release version (e.g., `0.8.1` or `v0.8.1`). |
 
 ---
 
@@ -612,6 +613,8 @@ pyrn completion --uninstall       # remove installed completions for the detecte
 | `[SHELL]` | `bash`, `zsh`, `fish`, `powershell`, `elvish` | Target shell (required when printing to `stdout`; auto-detected when omitted with `--install` or `--uninstall`). |
 | `--install` | flag | Idempotently install user-level completions for `[SHELL]` or the detected shell (conflicts with `--uninstall`). |
 | `--uninstall` | flag | Remove user-level completions for `[SHELL]` or the detected shell (conflicts with `--install`). |
+
+Standalone installers run `pyrn completion --install` automatically unless `PYRN_NO_COMPLETIONS=1` is set; on Windows PowerShell, set `PYRN_COMPLETION_PROFILE` to target a custom profile path.
 
 ---
 

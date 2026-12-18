@@ -35,23 +35,26 @@ The standalone installer and the Python wheel ship the same executable.
   [The cache](https://dariuszpanas.github.io/pyrn/caching.html) keeps the local
   `agent` role separate from the `verify` role used by the GitHub Action.
 
-[PyRN 0.8.0](https://dariuszpanas.github.io/pyrn/changelog.html#080-2026-12-17) requires Python 3.12+ and pytest 8.4+, adds implicit `run`, the native `pytest` backend (`--backend=auto|pyrn|pytest`), the per-file hybrid quarantine lane (`--pytest-files`), `pyrn qualify` differential parity verification, the `pyrn_runner::facade` Rust API, Windows `pyrn-win32` NTFS/Job Object isolation, and `Summed test phase time` / active-worker `Worker balance` diagnostics. See the changelog for setup and limits.
+[PyRN 0.8.1](https://dariuszpanas.github.io/pyrn/changelog.html#081-2026-12-18) builds on [0.8.0](https://dariuszpanas.github.io/pyrn/changelog.html#080-2026-12-17) (Python 3.12+ and pytest 8.4+, implicit `run`, `--backend=auto|pyrn|pytest`, `--pytest-files`, `pyrn qualify`, `pyrn_runner::facade`, and `pyrn-win32`) with live `--daemon` streaming, auto-installed shell completions, `pytest-xdist` passthrough under `--backend=pytest`, 3-tier Django transactional scheduling with runtime flush isolation, zero-overhead `CALL` tracing skips on tainted and cache-blocked `--tia --cache` runs, `tryfirst` collection-hook and empty-conftest grouping fixes, and zero-impact handling for narrowed `--tia` marker/keyword filters. See the changelog for setup and limits.
 
 ## Benchmarks
 
 Measured on a 12-core / 24-thread AMD EPYC 7B13 host across five public suites
-(**32,945 cases**: Flask, Rich, Pydantic, FastAPI, django-ray; 100% normalized ID & outcome parity,
-0 worker restarts) plus a single-module small-suite startup benchmark:
+(**32,945 cases**: Flask, Rich, Pydantic, FastAPI, django-ray; pre-warmed `.pyc`; 100% normalized ID & outcome parity,
+0 worker restarts) plus targeted `--tia --cache` and clean cacheable-suite benchmarks:
 
-| Workload | PyRN 0.8.0 | Baseline | Comparison |
+| Workload | PyRN 0.8.1 | Baseline | Comparison |
 | --- | ---: | ---: | --- |
-| 5 suites, 12 workers (uncached) | **69.18 s** | `pytest-xdist`: **87.24 s** (`pytest`: 369.52 s) | **-20.7%** vs xdist (**1.26x**; **5.34x** vs serial) |
-| 5 suites, 24 workers (uncached) | **64.91 s** | `pytest-xdist`: **94.23 s** | **-31.1%** vs xdist (**1.45x**; faster on all 5 suites) |
-| Small 1-module suite (3 cases, `--backend=auto`) | **191.6 ms** (`mode=pytest`) | `python -m pytest -q`: **171.7 ms** | **+19.9 ms** (**154 ms** faster than `--backend=pyrn`) |
+| 5 suites, 12 workers (uncached) | **67.77 s** | `pytest-xdist`: **86.20 s** (`0.8.0`: 69.09 s) | **-21.4%** vs xdist (**1.27x**; faster on all 5 suites) |
+| 5 suites, 24 workers (uncached) | **63.94 s** | `pytest-xdist`: **91.44 s** (`0.8.0`: 64.52 s) | **-30.1%** vs xdist (**1.43x**; faster on all 5 suites) |
+| 5 suites, 12w / 24w (`--cache` warm) | **71.56 s / 69.04 s** | `0.8.0`: **79.59 s / 87.27 s** | **-10.1% / -20.9%** vs `0.8.0` |
+| `django-ray` 8-file / full `--tia --cache` (12w) | **6.33 s / 36.84 s** | `0.8.0`: **38.03 s / >240 s timeout** | **6.0x / >6.5x** faster (`0` failures) |
+| Clean cacheable suite (360 tests, 12w warm `--cache`) | **0.147 s** (`360/360` hits) | `pytest-xdist`: **1.695 s** (uncached: 1.315 s) | **11.50x** vs xdist (**8.92x** vs uncached, `0` workers) |
 
-Experimental `--cache` recorded `0` warm hits across these five full framework suites due to
-dynamic plugin, startup, and session-finalization safeguards. See the full per-suite tables,
-methodology, and controls in [Benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html).
+Experimental `--cache` recorded `0` warm hits across the five full framework suites due to
+dynamic plugin, startup, and session-finalization safeguards, while delivering `360/360` verified hits
+on clean cacheable suites. See the full per-suite tables, methodology, and controls in
+[Benchmarks](https://dariuszpanas.github.io/pyrn/benchmarks.html).
 
 ## Documentation
 
@@ -67,7 +70,7 @@ methodology, and controls in [Benchmarks](https://dariuszpanas.github.io/pyrn/be
 
 ### Install `pyrn`
 
-PyRN 0.8.0 requires **Python 3.12 or newer and pytest 8.4 or newer**
+PyRN 0.8.1 requires **Python 3.12 or newer and pytest 8.4 or newer**
 in the project's test environment. Use `pyrn doctor` to check the selected
 interpreter. Install `coverage` there if you plan to collect coverage.
 
@@ -159,10 +162,10 @@ include compact updates, plain logs and a final report only.
 ### GitHub Actions
 
 After checking out your project and installing its test dependencies, add this step.
-The `v0.8.0` Action installs the matching CLI automatically.
+The `v0.8.1` Action installs the matching CLI automatically.
 
 ```yaml
-- uses: dariuszpanas/pyrn@v0.8.0
+- uses: dariuszpanas/pyrn@v0.8.1
   with:
     command: run
     role: verify
@@ -212,7 +215,7 @@ See [Embedding `pyrn-core` & `pyrn-runner`](https://dariuszpanas.github.io/pyrn/
 | `1` | Deterministic test failure, timeout, crash (`failed` / `timed_out`), `pyrn qualify` parity divergence, stopped daemon status, or unhealthy `pyrn doctor` |
 | `2` | Collection error (including shared collection error in `pyrn qualify`), invalid CLI usage, configuration error, or operational/runtime error |
 | `4` | Pytest usage error (invalid `-m` / `-k` filter expression or missing explicit `file::nodeid` target) |
-| `5` | Unexpected empty collection (including shared empty collection in `pyrn qualify` or a filter matching nothing). Use `--allow-empty` or `--no-tests-exit-code 0` to allow it. A verified zero-impact plan and actual cache hits still succeed. |
+| `5` | Unexpected empty collection (including shared empty collection in `pyrn qualify` or a non-TIA filter matching nothing). Use `--allow-empty` or `--no-tests-exit-code 0` to allow it. A verified zero-impact plan (including TIA-narrowed marker/keyword selections that match zero items inside impacted files) and actual cache hits still succeed. |
 
 ## Project Status
 

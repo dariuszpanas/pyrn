@@ -7,6 +7,60 @@ All notable changes to `pyrn` are recorded here and summarized in the root
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-18
+
+### Added
+
+- Add smart shell-completion auto-detection and idempotent installation
+  (`pyrn completion --install` / `--uninstall`, with installer hooks,
+  `PYRN_NO_COMPLETIONS=1` opt-out, `PYRN_COMPLETION_PROFILE` override, and
+  PowerShell edition/BOM preservation) (#598, #599).
+- Stream live progress, `-v`/`-vv` test rows, `--progress log`, `--ndjson`
+  events, and lossless `-s` stdout during `--daemon` runs instead of buffering
+  output until run completion (#595, #603).
+- Display cold startup/setup phase progress and active tail-straggler status
+  during long runs, and bound post-`SessionClosed` worker shutdown time
+  (#596, #607).
+
+### Changed
+
+- Add 3-tier Django DB scheduling (`ordinary -> mixed -> pure-transactional`)
+  with flushed-aware worker dispatch, proactive mixed-unit recycling, runtime
+  collected-item / dynamic `getfixturevalue` / `flush` isolation inside
+  workers, and a non-Django discovery AST fast-path skip (#610, #617, #621,
+  #613, #620, #622).
+- Improve heavy-tail sharding and critical-path scheduling, and co-locate
+  overlapping explicit selectors (#597, #601).
+- Disarm or skip `sys.monitoring.events.CALL` tracing during Django
+  `create_without_template()` migrations, statically tainted tests, and
+  cache-blocked `--tia --cache` runs (preserving SQLite migration templates and
+  avoiding 10x-40x Django overhead), skip unchanged all-`call_monitoring_skipped`
+  warm trace rebuilds and rewrites, and restore the file-backed
+  `skip-monitoring` boot fast path (#605, #609, #611, #618, #608, #615, #616,
+  #619).
+- Refresh published hosted benchmark measurements for `0.8.1` across all five
+  reference suites (12w and 24w, warm `.pyc`), `django-ray --tia --cache`, and
+  a clean cacheable warm-hit showcase.
+
+### Fixed
+
+- Preserve `pytest-xdist` flags (`-n`, `-p xdist`, configured `addopts`) under
+  `--backend=pytest`, forward deselections and module collection skips,
+  propagate `no_cache` and `--lf`/`--ff` hooks, start worker coverage before
+  conftest imports, and isolate pre-setup xdist crashes (#594, #600).
+- Fix false-positive package grouping for unloaded or empty subdirectory
+  `conftest.py` files and static single-unit bypasses (#593, #602).
+- Avoid over-escalating `collection_hooks` marker restoration on
+  `@pytest.hookimpl(tryfirst=True) def pytest_collection_modifyitems` and guard
+  only on markers referenced by `pytest_collection_finish` (preventing false
+  1-worker `SerialExternal` collapses), while failing closed on `markexpr`
+  dict/kwarg updates (#604, #606).
+- Treat TIA-narrowed runs whose `-m` or `-k` filter matches zero items inside
+  impacted files as zero-impact (`exit 0`, `ok: true`, `empty_selection: false`,
+  and omitting `no_tests_collected=true` from `receipt.summary`), while keeping
+  fail-closed `exit 5` on non-TIA, `--tier full`, full-fallback, and empty
+  suites (#612, #618, #614, #619).
+
 ## [0.8.0] - 2026-12-17
 
 ### Added

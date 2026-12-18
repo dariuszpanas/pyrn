@@ -22,7 +22,7 @@ Add the pure in-memory core to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-pyrn-core = { version = "0.8.0", default-features = false }
+pyrn-core = { version = "0.8.1", default-features = false }
 ```
 
 Verify a zero-FFI build at any time with:
@@ -316,7 +316,7 @@ Add `pyrn-runner` alongside `pyrn-core` (leaving `pyrn-core` with `default-featu
 
 ```toml
 [dependencies]
-pyrn-runner = "0.8.0"
+pyrn-runner = "0.8.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

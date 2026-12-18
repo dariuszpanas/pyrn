@@ -48,6 +48,7 @@ Pin a specific release or override the destination directory:
 - Pass `--install-dir /absolute/path` / `-InstallDir C:\absolute\path` (or set `PYRN_INSTALL_DIR`;
   defaults to `~/.local/bin`).
 - Set `PYRN_NO_MODIFY_PATH=1` to manage `PATH` yourself.
+- Set `PYRN_NO_COMPLETIONS=1` to opt out of automatic shell-completion installation (or manage completions later with `pyrn completion --install` / `--uninstall`).
 - Pass `--python` / `-Python` (or set `PYRN_INSTALL_METHOD=python`) to install via `uv tool`.
 - Private mirrors may set `PYRN_RELEASE_BASE_URL` to a trusted HTTPS releases base.
 
