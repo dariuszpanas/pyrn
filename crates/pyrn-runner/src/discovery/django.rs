@@ -29,7 +29,8 @@ fn might_have_transactional_django_db(content: &str, django_context: bool) -> bo
         || content.contains("transactional_db")
         || content.contains("TransactionTestCase")
         || content.contains("LiveServerTestCase")
-        || (django_context && content.contains("live_server"))
+        || (django_context
+            && (content.contains("live_server") || content.contains("getfixturevalue")))
 }
 
 /// Metadata for a fixture imported directly into a test module (e.g. `from helpers import tx_data`,
@@ -646,12 +647,7 @@ impl<'a> TransactionalDjangoFinder<'a> {
             if !shadowed_at_module_level || module_level_delegates_to_super {
                 if let Some(imp_defs) = self.imported_fixtures.get(&fx_name) {
                     for imp in imp_defs {
-                        if imp.has_dynamic_getfixturevalue {
-                            if self.django_context {
-                                return (true, true);
-                            }
-                            dynamic = true;
-                        }
+                        dynamic |= imp.has_dynamic_getfixturevalue;
                         for dep in &imp.params {
                             if visited.insert(dep.clone()) {
                                 queue.push_back(dep.clone());
@@ -696,12 +692,7 @@ impl<'a> TransactionalDjangoFinder<'a> {
             if shadowed_locally {
                 continue;
             }
-            if imp.has_dynamic_getfixturevalue {
-                if self.django_context {
-                    return true;
-                }
-                active_dynamic = true;
-            }
+            active_dynamic |= imp.has_dynamic_getfixturevalue;
             roots.extend(imp.params.iter().cloned());
         }
 
@@ -710,11 +701,15 @@ impl<'a> TransactionalDjangoFinder<'a> {
             return true;
         }
         if dynamic {
-            if self.file_mentions_transactional_fixture_literal {
+            // In Django context, an active test or active local/imported fixture calling
+            // `request.getfixturevalue(<dynamic>)` can select `transactional_db` (or another
+            // transactional fixture) from an external value (e.g. a conftest fixture), so fail
+            // safe conservatively while keeping non-Django projects unaffected.
+            if self.django_context || self.file_mentions_transactional_fixture_literal {
                 return true;
             }
-            // Fail safe when an active test or active fixture calls `getfixturevalue(<dynamic>)`
-            // and this module defines or imports any fixture capable of reaching a transactional DB.
+            // Outside Django context, still fail safe when the module defines or imports any
+            // fixture capable of reaching a transactional DB.
             let mut all_available_names: Vec<String> =
                 self.local_fixtures.keys().cloned().collect();
             all_available_names.extend(self.imported_fixtures.keys().cloned());
@@ -2243,6 +2238,152 @@ mod tests {
         assert!(
             !nd_live.has_transactional_django_db,
             "synthetic pytest-django live_server must stay Django-context-gated in non-Django repos"
+        );
+    }
+
+    #[test]
+    fn treats_active_local_dynamic_getfixturevalue_conservatively_in_django_context() {
+        // Active local dynamic `request.getfixturevalue(name)` in Django context fails safe even
+        // when `'transactional_db'` does not appear anywhere in the test file.
+        assert!(detect(concat!(
+            "import pytest\n",
+            "@pytest.mark.django_db\n",
+            "def test_dyn(request, db_fixture_name):\n",
+            "    request.getfixturevalue(db_fixture_name)\n",
+        )));
+        assert!(detect(concat!(
+            "def test_dyn_without_marker(request, db_fixture_name):\n",
+            "    request.getfixturevalue(db_fixture_name)\n",
+        )));
+        assert!(detect(concat!(
+            "import pytest\n",
+            "@pytest.fixture\n",
+            "def local_dyn(request, db_fixture_name):\n",
+            "    return request.getfixturevalue(db_fixture_name)\n",
+            "@pytest.mark.django_db\n",
+            "def test_uses_local_dyn(local_dyn):\n",
+            "    assert local_dyn is not None\n",
+        )));
+        assert!(detect(concat!(
+            "import pytest\n",
+            "@pytest.fixture(autouse=True)\n",
+            "def auto_local_dyn(request, db_fixture_name):\n",
+            "    return request.getfixturevalue(db_fixture_name)\n",
+            "@pytest.mark.django_db\n",
+            "def test_ord():\n",
+            "    assert True\n",
+        )));
+
+        // Unused non-autouse local dynamic fixture and static literal `getfixturevalue('db')`
+        // must remain ordinary in Django context.
+        assert!(!detect(concat!(
+            "import pytest\n",
+            "@pytest.fixture\n",
+            "def unused_local_dyn(request, db_fixture_name):\n",
+            "    return request.getfixturevalue(db_fixture_name)\n",
+            "@pytest.mark.django_db\n",
+            "def test_ord():\n",
+            "    assert True\n",
+        )));
+        assert!(!detect(concat!(
+            "import pytest\n",
+            "@pytest.mark.django_db\n",
+            "def test_static_db(request):\n",
+            "    request.getfixturevalue('db')\n",
+        )));
+
+        // Non-Django context must remain unaffected.
+        assert!(!has_transactional_django_db(
+            "def test_dyn(request, backend_name):\n    request.getfixturevalue(backend_name)\n",
+            false,
+            &[],
+        ));
+
+        // End-to-end discovery check: Django project with conftest providing `db_fixture_name`
+        // vs non-Django project.
+        let dj_dir = tempfile::tempdir().expect("tempdir");
+        let dj_root = dj_dir.path();
+        fs::create_dir_all(dj_root.join("tests")).unwrap();
+        fs::write(
+            dj_root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+        fs::write(
+            dj_root.join("tests/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def db_fixture_name():\n",
+                "    return 'transactional_db'\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dj_root.join("tests/test_dyn_marked.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_a(request, db_fixture_name):\n    request.getfixturevalue(db_fixture_name)\n",
+        )
+        .unwrap();
+        fs::write(
+            dj_root.join("tests/test_dyn_unmarked.py"),
+            "def test_a(request, db_fixture_name):\n    request.getfixturevalue(db_fixture_name)\n",
+        )
+        .unwrap();
+        fs::write(
+            dj_root.join("tests/test_unused_local_dyn.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def unused_dyn(request, db_fixture_name):\n",
+                "    return request.getfixturevalue(db_fixture_name)\n",
+                "@pytest.mark.django_db\n",
+                "def test_ord():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+
+        let dj_files =
+            discover_test_files(dj_root, &[], None, &PyrnConfig::default()).expect("discover");
+        let by_path = |rel: &str| {
+            dj_files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+        for rel in ["tests/test_dyn_marked.py", "tests/test_dyn_unmarked.py"] {
+            let f = by_path(rel);
+            assert_eq!(f.lane, ResourceLane::SqliteDjango, "{rel}");
+            assert!(
+                f.has_transactional_django_db,
+                "{rel} must classify active local dynamic getfixturevalue as transactional"
+            );
+        }
+        let unused = by_path("tests/test_unused_local_dyn.py");
+        assert_eq!(unused.lane, ResourceLane::SqliteDjango);
+        assert!(
+            !unused.has_transactional_django_db,
+            "unused non-autouse local dynamic fixture must remain ordinary"
+        );
+
+        let nd_dir = tempfile::tempdir().expect("tempdir");
+        let nd_root = nd_dir.path();
+        fs::create_dir_all(nd_root.join("tests")).unwrap();
+        fs::write(
+            nd_root.join("tests/test_plain_dyn.py"),
+            "def test_plain(request, backend_name):\n    request.getfixturevalue(backend_name)\n",
+        )
+        .unwrap();
+        let nd_files =
+            discover_test_files(nd_root, &[], None, &PyrnConfig::default()).expect("discover");
+        let plain = nd_files
+            .iter()
+            .find(|f| f.rel_path == "tests/test_plain_dyn.py")
+            .expect("test_plain_dyn.py");
+        assert_eq!(plain.lane, ResourceLane::Hermetic);
+        assert!(
+            !plain.has_transactional_django_db,
+            "non-Django local dynamic getfixturevalue must remain non-transactional Hermetic"
         );
     }
 }
