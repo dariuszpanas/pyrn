@@ -40,7 +40,7 @@ pub(crate) const PLUGIN_SUMMARY_SCHEMA: &str = "pyrn.plugin-summary.v1";
 pub(crate) const PLUGIN_CACHE_SUBDIR: &str = "plugin-summary-v1";
 
 /// Bump whenever static plugin fixture analysis semantics change.
-const ANALYZER_REVISION: u32 = 2;
+const ANALYZER_REVISION: u32 = 3;
 
 /// Hard upper bound on serialized cache file size accepted from disk (16 MiB).
 const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;

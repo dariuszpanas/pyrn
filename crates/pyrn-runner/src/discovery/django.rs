@@ -50,6 +50,117 @@ fn might_have_transactional_django_db(content: &str, django_context: bool) -> bo
         || (django_context && content.contains("live_server"))
 }
 
+const ANCESTOR_COLLECTION_HOOK_NAMES: &[&str] = &[
+    "pytest_generate_tests",
+    "pytest_itemcollected",
+    "pytest_collection_modifyitems",
+    "pytest_pycollect_makeitem",
+    "pytest_pycollect_makemodule",
+    "pytest_collect_file",
+    "pytest_collection",
+    "pytest_plugin_registered",
+];
+
+/// Return `true` when a `conftest.py` or pytest plugin module defines, imports, or binds any
+/// pytest collection/parametrization/item-mutating hook (excluding `pytest_collection_finish`,
+/// which runs after collection without parametrizing items), or fails to parse cleanly.
+pub(super) fn module_has_collection_hooks(content: &str) -> bool {
+    let Ok(parsed) = ruff_python_parser::parse_module(content) else {
+        return true;
+    };
+    if !content.contains("pytest_") {
+        return false;
+    }
+    struct HookFinder {
+        found: bool,
+        in_function: bool,
+    }
+    impl HookFinder {
+        fn is_hook_name(name: &str) -> bool {
+            ANCESTOR_COLLECTION_HOOK_NAMES.contains(&name)
+        }
+        fn check_target(&mut self, target: &Expr) {
+            match target {
+                Expr::Name(n) if Self::is_hook_name(n.id.as_str()) => self.found = true,
+                Expr::Attribute(a) if Self::is_hook_name(a.attr.as_str()) => self.found = true,
+                Expr::Tuple(t) => {
+                    for elt in &t.elts {
+                        self.check_target(elt);
+                    }
+                }
+                Expr::List(l) => {
+                    for elt in &l.elts {
+                        self.check_target(elt);
+                    }
+                }
+                Expr::Starred(s) => self.check_target(&s.value),
+                _ => {}
+            }
+        }
+    }
+    impl<'a> Visitor<'a> for HookFinder {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.found {
+                return;
+            }
+            match stmt {
+                Stmt::If(if_stmt) if is_type_checking_guard(&if_stmt.test) => {
+                    for clause in &if_stmt.elif_else_clauses {
+                        self.visit_body(&clause.body);
+                    }
+                }
+                Stmt::FunctionDef(def) => {
+                    if !self.in_function && Self::is_hook_name(def.name.as_str()) {
+                        self.found = true;
+                        return;
+                    }
+                    let prev = self.in_function;
+                    self.in_function = true;
+                    self.visit_body(&def.body);
+                    self.in_function = prev;
+                }
+                Stmt::Import(imp) if !self.in_function => {
+                    for alias in &imp.names {
+                        let local = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str())
+                            .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(""));
+                        if Self::is_hook_name(local) {
+                            self.found = true;
+                            return;
+                        }
+                    }
+                }
+                Stmt::ImportFrom(imp) if !self.in_function => {
+                    for alias in &imp.names {
+                        let local = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                        if Self::is_hook_name(local) {
+                            self.found = true;
+                            return;
+                        }
+                    }
+                }
+                Stmt::Assign(assign) if !self.in_function => {
+                    for target in &assign.targets {
+                        self.check_target(target);
+                    }
+                }
+                Stmt::AnnAssign(assign) if !self.in_function && assign.value.is_some() => {
+                    self.check_target(&assign.target);
+                }
+                _ => visitor::walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut finder = HookFinder {
+        found: false,
+        in_function: false,
+    };
+    finder.visit_body(&parsed.syntax().body);
+    finder.found
+}
+
 /// Ancestor `conftest.py` transactional fixture metadata supplied to file classification.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConftestTransactionalContext<'a> {
@@ -65,6 +176,11 @@ pub(crate) struct ConftestTransactionalContext<'a> {
     /// Conftest `autouse=True` fixture names statically proven to unconditionally apply to
     /// every test unless shadowed by the test module or a test class.
     pub unconditional_autouse_names: &'a BTreeSet<String>,
+    /// True when any ancestor `conftest.py` or loaded `pytest_plugins` / `-p` plugin defines a
+    /// collection/parametrization/marker-mutating hook (or dynamic/unverified plugin
+    /// registration) that can override fixtures, prune transactional dependencies, or mutate
+    /// items/marks at collection time.
+    pub has_ancestor_collection_hooks: bool,
 }
 
 /// Statically detect whether a Python test file uses transactional Django DB semantics.
@@ -80,6 +196,7 @@ pub(crate) fn has_transactional_django_db(
         unconditional_names: &empty,
         autouse_names: &empty,
         unconditional_autouse_names: &empty,
+        has_ancestor_collection_hooks: false,
     };
     classify_transactional_django_db_with_context(
         content,
@@ -168,6 +285,9 @@ struct ParametrizeDirectInfo {
     proven_direct_args: HashSet<String>,
     /// Parameter names that may be directly parametrized (proven direct OR dynamic `indirect`).
     may_direct_args: HashSet<String>,
+    /// Parameter names that may be indirectly parametrized (explicit `indirect=True`/`[...]` or
+    /// dynamic `indirect`), which still request fixtures even when the parameter has a default.
+    may_indirect_args: HashSet<String>,
     /// True when `argnames`, `indirect`, or `*args`/`**kwargs` is dynamic.
     has_dynamic_direct: bool,
 }
@@ -178,6 +298,8 @@ impl ParametrizeDirectInfo {
             .extend(other.proven_direct_args.iter().cloned());
         self.may_direct_args
             .extend(other.may_direct_args.iter().cloned());
+        self.may_indirect_args
+            .extend(other.may_indirect_args.iter().cloned());
         self.has_dynamic_direct |= other.has_dynamic_direct;
     }
 }
@@ -209,7 +331,9 @@ struct TransactionalDjangoFinder<'a> {
     module_pytestmark_fixture_roots: Vec<String>,
     module_proven_direct_args: HashSet<String>,
     module_may_direct_args: HashSet<String>,
+    module_may_indirect_args: HashSet<String>,
     current_class_proven_direct_args: HashSet<String>,
+    current_class_may_indirect_args: HashSet<String>,
     any_direct_parametrized_args: HashSet<String>,
     has_dynamic_direct_parametrize: bool,
     has_explicit_ordinary_django_db_mark: bool,
@@ -260,12 +384,14 @@ impl<'a> TransactionalDjangoFinder<'a> {
             module_pytestmark_fixture_roots: Vec::new(),
             module_proven_direct_args: HashSet::new(),
             module_may_direct_args: HashSet::new(),
+            module_may_indirect_args: HashSet::new(),
             current_class_proven_direct_args: HashSet::new(),
+            current_class_may_indirect_args: HashSet::new(),
             any_direct_parametrized_args: HashSet::new(),
             has_dynamic_direct_parametrize: false,
             has_explicit_ordinary_django_db_mark: false,
             has_dynamic_class_fixture: false,
-            has_unprovable_collection: false,
+            has_unprovable_collection: conftest.has_ancestor_collection_hooks,
             in_class: false,
             in_function: false,
             in_conditional: false,
@@ -388,7 +514,9 @@ impl<'a> TransactionalDjangoFinder<'a> {
                 out.may_direct_args.extend(argnames);
             }
             Some(expr) => match self.eval_flag_truthiness(expr) {
-                Some(true) => {}
+                Some(true) => {
+                    out.may_indirect_args.extend(argnames);
+                }
                 Some(false) => {
                     out.proven_direct_args.extend(argnames.iter().cloned());
                     out.may_direct_args.extend(argnames);
@@ -399,7 +527,8 @@ impl<'a> TransactionalDjangoFinder<'a> {
                         Expr::Tuple(tuple) => tuple.elts.as_slice(),
                         _ => {
                             out.has_dynamic_direct = true;
-                            out.may_direct_args.extend(argnames);
+                            out.may_direct_args.extend(argnames.iter().cloned());
+                            out.may_indirect_args.extend(argnames);
                             return;
                         }
                     };
@@ -409,12 +538,15 @@ impl<'a> TransactionalDjangoFinder<'a> {
                             indirect_set.insert(s.value.to_str().trim().to_owned());
                         } else {
                             out.has_dynamic_direct = true;
-                            out.may_direct_args.extend(argnames);
+                            out.may_direct_args.extend(argnames.iter().cloned());
+                            out.may_indirect_args.extend(argnames);
                             return;
                         }
                     }
                     for name in argnames {
-                        if !indirect_set.contains(&name) {
+                        if indirect_set.contains(&name) {
+                            out.may_indirect_args.insert(name);
+                        } else {
                             out.proven_direct_args.insert(name.clone());
                             out.may_direct_args.insert(name);
                         }
@@ -1261,6 +1393,20 @@ fn collect_fixture_param_names(params: &Parameters) -> Vec<String> {
         .iter()
         .chain(params.args.iter())
         .chain(params.kwonlyargs.iter())
+        .filter(|p| p.default.is_none())
+        .map(|p| p.parameter.name.as_str())
+        .filter(|name| !matches!(*name, "self" | "cls" | "request"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn collect_defaulted_param_names(params: &Parameters) -> Vec<String> {
+    params
+        .posonlyargs
+        .iter()
+        .chain(params.args.iter())
+        .chain(params.kwonlyargs.iter())
+        .filter(|p| p.default.is_some())
         .map(|p| p.parameter.name.as_str())
         .filter(|name| !matches!(*name, "self" | "cls" | "request"))
         .map(str::to_owned)
@@ -1395,11 +1541,14 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                                 self.module_proven_direct_args.clear();
                                 self.module_may_direct_args
                                     .extend(parametrize.may_direct_args);
+                                self.module_may_indirect_args
+                                    .extend(parametrize.may_indirect_args);
                             } else {
                                 self.module_unconditional_tx_mark = tx_mark;
                                 self.module_pytestmark_fixture_roots = usefixtures;
                                 self.module_proven_direct_args = parametrize.proven_direct_args;
                                 self.module_may_direct_args = parametrize.may_direct_args;
+                                self.module_may_indirect_args = parametrize.may_indirect_args;
                             }
                         }
                         self.record_binding(name, &assign.value);
@@ -1438,11 +1587,14 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                                 self.module_proven_direct_args.clear();
                                 self.module_may_direct_args
                                     .extend(parametrize.may_direct_args);
+                                self.module_may_indirect_args
+                                    .extend(parametrize.may_indirect_args);
                             } else {
                                 self.module_unconditional_tx_mark = tx_mark;
                                 self.module_pytestmark_fixture_roots = usefixtures;
                                 self.module_proven_direct_args = parametrize.proven_direct_args;
                                 self.module_may_direct_args = parametrize.may_direct_args;
+                                self.module_may_indirect_args = parametrize.may_indirect_args;
                             }
                         }
                         self.record_binding(name, value);
@@ -1517,6 +1669,10 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                     &mut self.current_class_proven_direct_args,
                     class_param_info.proven_direct_args.clone(),
                 );
+                let prev_class_may_indirect = std::mem::replace(
+                    &mut self.current_class_may_indirect_args,
+                    class_param_info.may_indirect_args.clone(),
+                );
                 self.in_class = true;
                 for body_stmt in &cls.body {
                     match body_stmt {
@@ -1543,6 +1699,8 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                                     class_param_info.extend_from(&pm_param);
                                     self.current_class_proven_direct_args
                                         .extend(pm_param.proven_direct_args);
+                                    self.current_class_may_indirect_args
+                                        .extend(pm_param.may_indirect_args);
                                 }
                             }
                         }
@@ -1569,6 +1727,8 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                                 class_param_info.extend_from(&pm_param);
                                 self.current_class_proven_direct_args
                                     .extend(pm_param.proven_direct_args);
+                                self.current_class_may_indirect_args
+                                    .extend(pm_param.may_indirect_args);
                             }
                         }
                         Stmt::FunctionDef(m) => {
@@ -1623,6 +1783,7 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                 self.record_direct_parametrize(&class_param_info);
                 self.in_class = prev_class;
                 self.current_class_proven_direct_args = prev_class_proven_direct;
+                self.current_class_may_indirect_args = prev_class_may_indirect;
 
                 if is_top_level_class {
                     let is_test_class =
@@ -1719,6 +1880,15 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                             || (self.in_class && self.current_class_proven_direct_args.contains(p));
                         if !proven_direct {
                             self.active_roots.insert(p.clone());
+                        }
+                    }
+                    for p in collect_defaulted_param_names(&def.parameters) {
+                        let may_indirect = fn_param.has_dynamic_direct
+                            || fn_param.may_indirect_args.contains(&p)
+                            || self.module_may_indirect_args.contains(&p)
+                            || (self.in_class && self.current_class_may_indirect_args.contains(&p));
+                        if may_indirect {
+                            self.active_roots.insert(p);
                         }
                     }
                     if !self.in_class {
@@ -1824,6 +1994,7 @@ mod tests {
             unconditional_names: &empty,
             autouse_names: &empty,
             unconditional_autouse_names: &empty,
+            has_ancestor_collection_hooks: false,
         };
         classify_transactional_django_db_with_context(src, true, &[], &[], &[], &conftest)
     }
@@ -2050,6 +2221,7 @@ mod tests {
             unconditional_names: &empty,
             autouse_names: &empty,
             unconditional_autouse_names: &empty,
+            has_ancestor_collection_hooks: false,
         };
         assert_eq!(
             classify_transactional_django_db_with_context(
@@ -2073,6 +2245,7 @@ mod tests {
             unconditional_names: &empty,
             autouse_names: &cond_cf,
             unconditional_autouse_names: &empty,
+            has_ancestor_collection_hooks: false,
         };
         assert_eq!(
             classify_transactional_django_db_with_context(
@@ -2263,6 +2436,7 @@ mod tests {
             unconditional_names: &cf_seed,
             autouse_names: &empty,
             unconditional_autouse_names: &empty,
+            has_ancestor_collection_hooks: false,
         };
         assert_eq!(
             classify_transactional_django_db_with_context(
@@ -3202,5 +3376,294 @@ mod tests {
         assert_eq!(cond_auto_plug.lane, ResourceLane::SqliteDjango);
         assert!(cond_auto_plug.has_transactional_django_db);
         assert!(cond_auto_plug.has_ordinary_django_db);
+    }
+
+    #[test]
+    fn discovery_retains_ordinary_django_db_under_ancestor_and_plugin_collection_hooks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for sub in [
+            "tests/conftest_gen",
+            "tests/conftest_gen_plain_ord",
+            "tests/plug_gen",
+            "tests/plug_modify",
+            "tests/conftest_finish_only",
+            "tests/conftest_cfg_reg",
+        ] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+
+        // 1. Ancestor `conftest.py` defines `autouse=True` `seed_tx(transactional_db)` AND
+        //    `pytest_generate_tests` directly parametrizing `seed_tx` -> ordinary `django_db`
+        //    test must retain `has_ordinary_django_db = true`.
+        fs::write(
+            root.join("tests/conftest_gen/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def seed_tx(transactional_db):\n",
+                "    return transactional_db\n",
+                "def pytest_generate_tests(metafunc):\n",
+                "    if 'seed_tx' in metafunc.fixturenames:\n",
+                "        metafunc.parametrize('seed_tx', [None])\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/conftest_gen/test_pruned_autouse.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord(seed_tx):\n    assert seed_tx is None\n",
+        )
+        .unwrap();
+
+        // 2. Ancestor `pytest_generate_tests` WITHOUT transactional fixtures must NOT poison
+        //    ordinary `@pytest.mark.django_db` files into transactional.
+        fs::write(
+            root.join("tests/conftest_gen_plain_ord/conftest.py"),
+            "def pytest_generate_tests(metafunc):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/conftest_gen_plain_ord/test_ord.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+
+        // 3. `pytest_plugins` module with `pytest_generate_tests` or `pytest_collection_modifyitems`
+        //    retains `has_ordinary_django_db = true` on transactional files under it.
+        fs::write(
+            root.join("plug_gen_hook.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def seed_tx(transactional_db):\n",
+                "    return transactional_db\n",
+                "def pytest_generate_tests(metafunc):\n",
+                "    if 'seed_tx' in metafunc.fixturenames:\n",
+                "        metafunc.parametrize('seed_tx', [None])\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_gen/conftest.py"),
+            "pytest_plugins = ['plug_gen_hook']\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_gen/test_from_plug_gen.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord(seed_tx):\n    assert seed_tx is None\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("plug_modify_hook.py"),
+            "def pytest_collection_modifyitems(items):\n    for item in items:\n        item.own_markers.clear()\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_modify/conftest.py"),
+            "pytest_plugins = ['plug_modify_hook']\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_modify/test_from_plug_modify.py"),
+            "import pytest\n@pytest.mark.django_db(transaction=True)\ndef test_tx():\n    assert True\n",
+        )
+        .unwrap();
+
+        // 4. Plain `pytest_collection_finish` in ancestor `conftest.py` does NOT prevent a pure
+        //    transactional file from remaining purely transactional.
+        fs::write(
+            root.join("tests/conftest_finish_only/conftest.py"),
+            "def pytest_collection_finish(session):\n    session.config._seen = len(session.items)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/conftest_finish_only/test_pure_tx.py"),
+            "import pytest\n@pytest.mark.django_db(transaction=True)\ndef test_tx():\n    assert True\n",
+        )
+        .unwrap();
+
+        // 5. Ancestor `pytest_configure` dynamically registering a plugin retains
+        //    `has_ordinary_django_db = true`.
+        fs::write(
+            root.join("tests/conftest_cfg_reg/conftest.py"),
+            concat!(
+                "class DynPlugin:\n",
+                "    pass\n",
+                "def pytest_configure(config):\n",
+                "    config.pluginmanager.register(DynPlugin())\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/conftest_cfg_reg/test_tx.py"),
+            "import pytest\n@pytest.mark.django_db(transaction=True)\ndef test_tx():\n    assert True\n",
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
+        let by_path = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+
+        let pruned = by_path("tests/conftest_gen/test_pruned_autouse.py");
+        assert_eq!(pruned.lane, ResourceLane::SqliteDjango);
+        assert!(pruned.has_transactional_django_db);
+        assert!(
+            pruned.has_ordinary_django_db,
+            "ancestor pytest_generate_tests must retain has_ordinary_django_db"
+        );
+
+        let plain_ord = by_path("tests/conftest_gen_plain_ord/test_ord.py");
+        assert_eq!(plain_ord.lane, ResourceLane::SqliteDjango);
+        assert!(!plain_ord.has_transactional_django_db);
+        assert!(plain_ord.has_ordinary_django_db);
+
+        let plug_gen = by_path("tests/plug_gen/test_from_plug_gen.py");
+        assert_eq!(plug_gen.lane, ResourceLane::SqliteDjango);
+        assert!(plug_gen.has_transactional_django_db);
+        assert!(
+            plug_gen.has_ordinary_django_db,
+            "pytest_plugins pytest_generate_tests must retain has_ordinary_django_db"
+        );
+
+        let plug_modify = by_path("tests/plug_modify/test_from_plug_modify.py");
+        assert_eq!(plug_modify.lane, ResourceLane::SqliteDjango);
+        assert!(plug_modify.has_transactional_django_db);
+        assert!(
+            plug_modify.has_ordinary_django_db,
+            "pytest_plugins pytest_collection_modifyitems must retain has_ordinary_django_db"
+        );
+
+        let finish_only = by_path("tests/conftest_finish_only/test_pure_tx.py");
+        assert_eq!(finish_only.lane, ResourceLane::SqliteDjango);
+        assert!(finish_only.has_transactional_django_db);
+        assert!(
+            !finish_only.has_ordinary_django_db,
+            "plain pytest_collection_finish must not downgrade pure transactional files"
+        );
+
+        let cfg_reg = by_path("tests/conftest_cfg_reg/test_tx.py");
+        assert_eq!(cfg_reg.lane, ResourceLane::SqliteDjango);
+        assert!(cfg_reg.has_transactional_django_db);
+        assert!(
+            cfg_reg.has_ordinary_django_db,
+            "dynamic pytest_configure plugin registration must retain has_ordinary_django_db"
+        );
+    }
+
+    #[test]
+    fn excludes_default_valued_parameters_from_fixture_roots() {
+        // Default-valued parameters (positional-only, normal, or keyword-only) on test functions,
+        // test methods, local fixtures, and autouse local fixtures do NOT request pytest fixtures.
+        for src in [
+            "@pytest.mark.django_db\ndef test_ord(transactional_db=None): pass\n",
+            "@pytest.mark.django_db\ndef test_ord_posonly(transactional_db=None, /, *, live_server=None): pass\n",
+            concat!(
+                "class TestDefaultParam:\n",
+                "    @pytest.mark.django_db\n",
+                "    def test_ord(self, transactional_db=None): pass\n",
+            ),
+            concat!(
+                "@pytest.fixture\n",
+                "def helper(transactional_db=None):\n",
+                "    return transactional_db\n",
+                "@pytest.mark.django_db\n",
+                "def test_ord(helper): pass\n",
+            ),
+            concat!(
+                "@pytest.fixture(autouse=True)\n",
+                "def auto_helper(transactional_db=None):\n",
+                "    return transactional_db\n",
+                "@pytest.mark.django_db\n",
+                "def test_ord(): pass\n",
+            ),
+            concat!(
+                "class TestAutoDefault:\n",
+                "    @pytest.fixture(autouse=True)\n",
+                "    def auto_helper(self, transactional_db=None):\n",
+                "        return transactional_db\n",
+                "    @pytest.mark.django_db\n",
+                "    def test_ord(self): pass\n",
+            ),
+        ] {
+            assert_eq!(
+                classify(src),
+                TransactionalDjangoClassification {
+                    has_transactional_django_db: false,
+                    all_tests_transactional: false,
+                },
+                "expected ordinary (non-transactional) classification for:\n{src}"
+            );
+        }
+
+        // Mixed file with a transactional test + an ordinary test having `transactional_db=None`
+        // must stay mixed (`all_tests_transactional = false`).
+        assert_eq!(
+            classify(concat!(
+                "def test_tx(transactional_db): pass\n",
+                "@pytest.mark.django_db\n",
+                "def test_ord(transactional_db=None): pass\n",
+            )),
+            TransactionalDjangoClassification {
+                has_transactional_django_db: true,
+                all_tests_transactional: false,
+            }
+        );
+
+        // Indirect `@pytest.mark.parametrize(..., indirect=True)` on a defaulted parameter still
+        // requests the fixture at runtime and must remain detected as transactional.
+        assert!(detect(concat!(
+            "@pytest.mark.parametrize('transactional_db', [1], indirect=True)\n",
+            "def test_indirect_default(transactional_db=None): pass\n",
+        )));
+
+        // Conftest fixtures with default-valued `transactional_db=None` must also stay ordinary.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def helper(transactional_db=None):\n",
+                "    return transactional_db\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def auto_helper(transactional_db=None):\n",
+                "    return transactional_db\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_default_conftest.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord(helper):\n    assert helper is None\n",
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
+        let f = files
+            .iter()
+            .find(|f| f.rel_path == "tests/test_default_conftest.py")
+            .expect("discovered test file");
+        assert_eq!(f.lane, ResourceLane::SqliteDjango);
+        assert!(
+            !f.has_transactional_django_db,
+            "conftest fixtures with default-valued transactional_db=None must stay ordinary"
+        );
+        assert!(f.has_ordinary_django_db);
     }
 }
