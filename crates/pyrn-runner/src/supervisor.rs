@@ -344,8 +344,9 @@ pub struct LiveWorker {
     pub ran_untraced_unit: bool,
     /// True once this worker executed a transactional Django DB unit
     /// (`django_db(transaction=True)`, `transactional_db`, `TransactionTestCase`, etc.);
-    /// must recycle before executing any ordinary `SqliteDjango` unit so transactional
-    /// table flushes cannot disrupt session-seeded DB rows.
+    /// must recycle before executing any subsequent `SqliteDjango` unit so transactional
+    /// table flushes cannot disrupt session-seeded DB rows (non-Django units still reuse
+    /// the worker without recycling).
     pub ran_transactional_django: bool,
     /// True when this worker confirmed loading its boot `reflect_symbol_lines` table in `Hello`.
     pub reflect_lines_loaded: bool,
@@ -3620,7 +3621,7 @@ impl PoolExecState {
                                 q.file_conftest_scopes().clone(),
                                 q.non_isolated_conftests_for_paths(paths),
                                 q.paths_have_transactional_django_db(paths),
-                                q.paths_have_ordinary_django_db(paths),
+                                q.paths_use_django_db(paths),
                             )
                         };
                         while !remaining_nodeids.is_empty() {
@@ -3727,7 +3728,6 @@ impl PoolExecState {
                                 retry_attempt: attempt,
                                 priority: true,
                                 has_transactional_django_db: rerun_is_transactional,
-                                has_ordinary_django_db: rerun_needs_clean_django,
                                 speculative_custom_paths: inventory
                                     .as_ref()
                                     .map(|u| u.speculative_custom_paths.clone())
@@ -5884,8 +5884,6 @@ async fn run_worker_loop(
                     let half_transactional = q.paths_have_transactional_django_db(&half_paths)
                         || (unit.has_transactional_django_db
                             && !q.has_transactional_django_metadata());
-                    let half_ordinary = q.paths_have_ordinary_django_db(&half_paths)
-                        || (unit.has_ordinary_django_db && !q.has_ordinary_django_metadata());
                     q.push_front(WorkUnit {
                         unit_id: format!("bisect-{rseq:04}"),
                         lane: unit.lane,
@@ -5898,7 +5896,6 @@ async fn run_worker_loop(
                         retry_attempt: unit.retry_attempt + 1,
                         priority: true,
                         has_transactional_django_db: half_transactional,
-                        has_ordinary_django_db: half_ordinary,
                         speculative_custom_paths: half_speculative,
                     });
                 }
@@ -5941,7 +5938,6 @@ async fn run_worker_loop(
                     retry_attempt: unit.retry_attempt + 1,
                     priority: true,
                     has_transactional_django_db: unit.has_transactional_django_db,
-                    has_ordinary_django_db: unit.has_ordinary_django_db,
                     speculative_custom_paths: unit.speculative_custom_paths.clone(),
                 });
             }
@@ -6066,7 +6062,6 @@ async fn run_worker_loop(
                     q.push_front(WorkUnit {
                         retry_attempt: unit.retry_attempt + 1,
                         priority: true,
-                        has_ordinary_django_db: true,
                         ..unit.clone()
                     });
                 }
@@ -6141,24 +6136,16 @@ async fn run_worker_loop(
                             retry_attempt: attempt,
                             priority: true,
                             has_transactional_django_db: false,
-                            has_ordinary_django_db: false,
                             speculative_custom_paths: inventory
                                 .as_ref()
                                 .map(|u| u.speculative_custom_paths.clone())
                                 .unwrap_or_default(),
                         };
-                        let (
-                            is_compat,
-                            adopted_conftests,
-                            collection,
-                            rerun_is_transactional,
-                            rerun_needs_clean_django,
-                        ) = {
+                        let (is_compat, adopted_conftests, collection, rerun_is_transactional) = {
                             let q = queue.lock().await;
                             let rerun_is_transactional =
                                 q.paths_have_transactional_django_db(&rerun_unit.paths);
-                            let rerun_needs_clean_django =
-                                q.paths_have_ordinary_django_db(&rerun_unit.paths);
+                            let rerun_needs_clean_django = q.paths_use_django_db(&rerun_unit.paths);
                             let compat = worker_compatible_with_paths(
                                 &worker.loaded_subdir_conftests,
                                 worker.needs_recycle()
@@ -6173,11 +6160,9 @@ async fn run_worker_loop(
                                 adopted,
                                 q.unit_collection(&rerun_unit),
                                 rerun_is_transactional,
-                                rerun_needs_clean_django,
                             )
                         };
                         rerun_unit.has_transactional_django_db = rerun_is_transactional;
-                        rerun_unit.has_ordinary_django_db = rerun_needs_clean_django;
                         if !is_compat {
                             let Some(fresh_w) = recycle_slot_worker(
                                 worker,
@@ -7172,7 +7157,6 @@ mod tests {
             retry_attempt: 0,
             priority: false,
             has_transactional_django_db: false,
-            has_ordinary_django_db: false,
             speculative_custom_paths: Vec::new(),
         };
         assert!(pending.take_unit(&unit).is_empty());
@@ -7430,7 +7414,6 @@ mod tests {
             estimated_tests: 1,
             has_module_fixture: false,
             has_transactional_django_db: false,
-            has_ordinary_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };

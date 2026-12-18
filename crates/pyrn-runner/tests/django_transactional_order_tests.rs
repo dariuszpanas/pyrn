@@ -184,6 +184,8 @@ fn write_simulated_django_repo(root: &Path, state_dir: &Path, log_dir: Option<&P
                 "        assert not _flushed_marker().exists(), (\n",
                 "            f'legacy worker admission is closed on pid {{os.getpid()}}'\n",
                 "        )\n",
+                "    else:\n",
+                "        _record('hermetic', request.node.nodeid)\n",
                 "    yield\n",
                 "    if is_tx:\n",
                 "        # Transactional DB tests flush session-seeded rows on teardown.\n",
@@ -356,7 +358,8 @@ async fn failed_first_transactional_unit_recycles_worker_before_ordinary_django_
 }
 
 #[tokio::test]
-async fn mixed_django_file_recycles_worker_after_transactional_unit_while_pure_tx_reuses_it() {
+async fn subsequent_django_units_recycle_after_transactional_while_ordinary_then_tx_reuses_worker()
+{
     let Some(python) = find_pytest_python() else {
         return;
     };
@@ -367,11 +370,16 @@ async fn mixed_django_file_recycles_worker_after_transactional_unit_while_pure_t
     let log_dir = tmp.path().join("mixed_exec_log");
     write_simulated_django_repo(&repo, &state_dir, Some(&log_dir));
 
-    // Run 1: pure transactional file fails so `--ff` puts it ahead of the mixed file on Run 2.
+    // Run 1: transactional file fails so `--ff` puts it first on Run 2.
     write_rel(
         &repo,
-        "tests/test_pure_tx_first.py",
+        "tests/test_tx_first.py",
         "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_first():\n    assert False\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_ord_before.py",
+        "import pytest\n\n@pytest.mark.django_db\ndef test_ord_before():\n    assert True\n",
     );
     write_rel(
         &repo,
@@ -388,7 +396,7 @@ async fn mixed_django_file_recycles_worker_after_transactional_unit_while_pure_t
     );
     write_rel(
         &repo,
-        "tests/test_pure_tx_last.py",
+        "tests/test_tx_last.py",
         "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_last():\n    assert True\n",
     );
 
@@ -405,14 +413,15 @@ async fn mixed_django_file_recycles_worker_after_transactional_unit_while_pure_t
 
     let rep1 = execute_cold_run(&base_cfg).await.expect("run 1");
     assert_eq!(rep1.failed, 1);
-    assert_eq!(rep1.passed, 3);
+    assert_eq!(rep1.passed, 4);
 
-    // Fix the first pure-transactional test and run with `--ff` on 1 worker:
-    // Order: test_pure_tx_first (PID A) -> [recycle to PID B] -> test_mixed (ord then tx on PID B)
-    //        -> test_pure_tx_last (reuses PID B without recycling).
+    // Fix the first transactional test and run with `--ff` on 1 worker:
+    // Order: test_tx_first (PID A) -> [recycle to PID B] -> test_ord_before (PID B)
+    //        -> first transactional/mixed unit (reuses PID B with 0 recycles!)
+    //        -> [recycle to PID C] -> second transactional/mixed unit (PID C).
     write_rel(
         &repo,
-        "tests/test_pure_tx_first.py",
+        "tests/test_tx_first.py",
         "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_first():\n    assert True\n",
     );
     clear_exec_log(&log_dir);
@@ -426,35 +435,35 @@ async fn mixed_django_file_recycles_worker_after_transactional_unit_while_pure_t
         rep2.results
     );
     assert_eq!(rep2.verdict, ExecVerdict::Pass);
-    assert_eq!(rep2.passed, 4);
+    assert_eq!(rep2.passed, 5);
 
     let entries = read_exec_log(&log_dir);
-    assert_eq!(entries.len(), 4, "unexpected mixed exec log: {entries:?}");
+    assert_eq!(entries.len(), 5, "unexpected mixed exec log: {entries:?}");
     assert_eq!(entries[0].1, "tx");
     assert!(entries[0].2.ends_with("test_tx_first"));
     assert_eq!(entries[1].1, "ord");
-    assert!(entries[1].2.ends_with("test_mixed_ord"));
-    assert_eq!(entries[2].1, "tx");
-    assert!(entries[2].2.ends_with("test_mixed_tx"));
-    assert_eq!(entries[3].1, "tx");
-    assert!(entries[3].2.ends_with("test_tx_last"));
-
+    assert!(entries[1].2.ends_with("test_ord_before"));
     assert_ne!(
         entries[0].0, entries[1].0,
-        "mixed file after a transactional unit must recycle into a fresh worker PID"
+        "ordinary unit after --ff transactional unit must recycle into a fresh PID"
     );
+    // Remaining 3 events are test_mixed (ord + tx) and test_tx_last (tx); whichever transactional
+    // unit runs right after test_ord_before reuses PID B (zero recycle!), and the next
+    // SqliteDjango unit recycles into a fresh PID C.
     assert_eq!(
         entries[1].0, entries[2].0,
-        "ordinary and transactional tests within the same mixed file share one unit/PID"
+        "first transactional/mixed unit after ordinary unit reuses the clean worker with zero recycles"
     );
+    let pid_set: std::collections::BTreeSet<&str> = entries.iter().map(|e| e.0.as_str()).collect();
     assert_eq!(
-        entries[2].0, entries[3].0,
-        "pure transactional file after a mixed file should reuse the worker without recycling"
+        pid_set.len(),
+        3,
+        "expected 3 distinct PIDs (tx_first -> [recycle] ord+first_tx -> [recycle] second_tx): {entries:?}"
     );
 }
 
 #[tokio::test]
-async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_django_run() {
+async fn warm_daemon_recycles_transactional_worker_before_django_runs_while_hermetic_reuses_it() {
     let Some(python) = find_pytest_python() else {
         return;
     };
@@ -474,6 +483,11 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
         &repo,
         "tests/test_ord.py",
         "import pytest\n\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_hermetic.py",
+        "def test_plain():\n    assert True\n",
     );
     write_rel(
         &repo,
@@ -535,8 +549,9 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
     let run1 = execute_via_daemon(&make_run_cfg("tests/test_tx.py")).await;
     let run2 = execute_via_daemon(&make_run_cfg("tests/test_ord.py")).await;
     let run3 = execute_via_daemon(&make_run_cfg("tests/test_tx.py")).await;
-    let run4 = execute_via_daemon(&make_run_cfg("tests/test_mixed.py")).await;
-    let run5 = execute_via_daemon(&make_run_cfg("tests/test_tx.py")).await;
+    let run4 = execute_via_daemon(&make_run_cfg("tests/test_hermetic.py")).await;
+    let run5 = execute_via_daemon(&make_run_cfg("tests/test_mixed.py")).await;
+    let run6 = execute_via_daemon(&make_run_cfg("tests/test_tx.py")).await;
 
     let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server_handle).await;
@@ -550,44 +565,53 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
     assert_eq!(r3.exit_code, 0, "daemon run 3 failed: {:?}", r3.results);
     let r4 = run4.expect("daemon run 4");
     assert_eq!(r4.exit_code, 0, "daemon run 4 failed: {:?}", r4.results);
-    assert_eq!(r4.passed, 2);
+    assert_eq!(r4.passed, 1);
     let r5 = run5.expect("daemon run 5");
     assert_eq!(r5.exit_code, 0, "daemon run 5 failed: {:?}", r5.results);
+    assert_eq!(r5.passed, 2);
+    let r6 = run6.expect("daemon run 6");
+    assert_eq!(r6.exit_code, 0, "daemon run 6 failed: {:?}", r6.results);
 
     let entries = read_exec_log(&log_dir);
-    assert_eq!(entries.len(), 6, "unexpected daemon log: {entries:?}");
+    assert_eq!(entries.len(), 7, "unexpected daemon log: {entries:?}");
     assert_eq!(entries[0].1, "tx");
     assert_eq!(entries[1].1, "ord");
     assert_eq!(entries[2].1, "tx");
-    assert_eq!(entries[3].1, "ord");
-    assert_eq!(entries[4].1, "tx");
+    assert_eq!(entries[3].1, "hermetic");
+    assert_eq!(entries[4].1, "ord");
     assert_eq!(entries[5].1, "tx");
+    assert_eq!(entries[6].1, "tx");
     assert_ne!(
         entries[0].0, entries[1].0,
         "warm daemon must recycle transactional worker before serving ordinary django_db run"
     );
     assert_eq!(
         entries[1].0, entries[2].0,
-        "pure transactional run after ordinary run reuses warm worker"
+        "transactional run after ordinary run reuses warm worker with zero recycles"
+    );
+    assert_eq!(
+        entries[2].0, entries[3].0,
+        "non-Django hermetic run after transactional run reuses warm worker without recycling"
     );
     assert_ne!(
-        entries[2].0, entries[3].0,
+        entries[3].0, entries[4].0,
         "warm daemon must recycle transactional worker before serving mixed django_db run"
     );
     assert_eq!(
-        entries[3].0, entries[4].0,
+        entries[4].0, entries[5].0,
         "mixed run executes ordinary and transactional tests in one worker"
     );
-    // Daemon housekeeping must not retire the pool between runs; recycles on runs 2 and 4 must
+    assert_ne!(
+        entries[5].0, entries[6].0,
+        "warm daemon must recycle transactional worker before any subsequent SqliteDjango run"
+    );
+    // Daemon housekeeping must not retire the pool between runs; recycles on runs 2, 5, and 6
     // come strictly from supervisor `ran_transactional_django` tracking.
     assert_eq!(r2.pool_ready_ms, 0);
     assert_eq!(r3.pool_ready_ms, 0);
     assert_eq!(r4.pool_ready_ms, 0);
     assert_eq!(r5.pool_ready_ms, 0);
-    assert_eq!(
-        entries[4].0, entries[5].0,
-        "pure transactional run after mixed run reuses warm worker without recycling"
-    );
+    assert_eq!(r6.pool_ready_ms, 0);
 }
 
 #[tokio::test]

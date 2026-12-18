@@ -49,11 +49,6 @@ pub struct DiscoveredFile {
     /// `TransactionTestCase`, `APITransactionTestCase`, `LiveServerTestCase`, etc.)
     /// and must be scheduled after ordinary `django_db` units for `pytest-django` parity.
     pub has_transactional_django_db: bool,
-    /// True when this Django DB file may contain ordinary (non-transactional) `django_db` /
-    /// `TestCase` tests that depend on surviving session-seeded database rows (true for pure
-    /// ordinary Django DB files and mixed files; false only for non-Django files and files
-    /// statically proven to run every test in transactional mode).
-    pub has_ordinary_django_db: bool,
     /// Enclosing pytest `Package` directories (`<dir>/__init__.py`) whose `scope="package"`
     /// fixtures (directly, transitively, or via fail-closed dynamic/autouse conftest definitions)
     /// are active for this test file. Files sharing any package root are scheduled as a
@@ -6111,13 +6106,9 @@ pub(crate) struct ConftestFixtureDef {
     is_package_scope: bool,
     is_dynamic_scope: bool,
     has_dynamic_getfixturevalue: bool,
-    #[serde(default)]
-    has_getfixturevalue_targets: bool,
     is_class_scope: bool,
     is_async: bool,
     autouse: bool,
-    #[serde(default)]
-    autouse_is_proven: bool,
     /// True when imported via `pytest_plugins` (a global non-conftest plugin), which pytest
     /// attaches to `Session` rather than any enclosing `Package` collector node.
     from_session_plugin: bool,
@@ -6172,10 +6163,6 @@ pub(crate) struct ConftestFixtureSummary {
     /// non-allowlisted body/signature. Promotes all enclosing package fixture roots into
     /// `autouse_package_roots`.
     has_dynamic_startup_hook: bool,
-    /// True when this conftest/plugin module defines, imports, or dynamically binds pytest
-    /// collection/parametrization/item-mutating hooks (or fails to parse cleanly).
-    #[serde(default)]
-    has_collection_hooks: bool,
     has_pytest_asyncio_plugin: bool,
     has_anyio_plugin: bool,
     known_non_fixture_symbols: BTreeSet<String>,
@@ -6210,12 +6197,8 @@ struct EffectiveConftestModuleScope {
     class_names: BTreeSet<String>,
     transactional_django_names: BTreeSet<String>,
     live_server_names: BTreeSet<String>,
-    unconditional_transactional_names: BTreeSet<String>,
-    unconditional_live_server_names: BTreeSet<String>,
     autouse_transactional_django_names: BTreeSet<String>,
     autouse_live_server_names: BTreeSet<String>,
-    unconditional_autouse_transactional_names: BTreeSet<String>,
-    unconditional_autouse_live_server_names: BTreeSet<String>,
     known_safe_names: BTreeSet<String>,
     unresolved_imported_names: BTreeSet<String>,
     /// Fixture name -> enclosing pytest `Package` directories (`<dir>/__init__.py`) whose
@@ -6234,7 +6217,6 @@ struct EffectiveConftestModuleScope {
     applies_to_all_package: bool,
     applies_to_all_class: bool,
     has_unresolved_wildcard_or_plugin: bool,
-    has_ancestor_collection_hooks: bool,
     has_pytest_asyncio_plugin: bool,
     has_anyio_plugin: bool,
 }
@@ -6253,7 +6235,6 @@ struct ParsedFixtureDecoratorArgs {
     loop_scope: Option<String>,
     loop_scope_is_dynamic: bool,
     autouse: bool,
-    autouse_is_proven: bool,
     name_override: Option<String>,
     name_is_dynamic: bool,
 }
@@ -6314,7 +6295,6 @@ fn merge_fixture_decorator_args(
         loop_scope,
         loop_scope_is_dynamic,
         autouse: base.autouse || call.autouse,
-        autouse_is_proven: base.autouse_is_proven || call.autouse_is_proven,
         name_override,
         name_is_dynamic,
     }
@@ -6555,9 +6535,6 @@ fn parse_arbitrary_decorator_scope_kwarg(args_str: &str) -> Option<ParsedFixture
                 "autouse" => {
                     if val != "False" && val != "0" && val != "None" {
                         parsed.autouse = true;
-                        if val == "True" || val == "1" {
-                            parsed.autouse_is_proven = true;
-                        }
                     }
                 }
                 "name" => {
@@ -6704,9 +6681,6 @@ fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
                 "autouse" => {
                     if val != "False" && val != "0" && val != "None" {
                         parsed.autouse = true;
-                        if val == "True" || val == "1" {
-                            parsed.autouse_is_proven = true;
-                        }
                     }
                 }
                 "name" => {
@@ -7205,11 +7179,9 @@ fn parse_conftest_module_fixtures_from_lines(
                         is_package_scope,
                         is_dynamic_scope,
                         has_dynamic_getfixturevalue: false,
-                        has_getfixturevalue_targets: false,
                         is_class_scope,
                         is_async,
                         autouse: meta.autouse,
-                        autouse_is_proven: meta.autouse_is_proven && indent == 0,
                         from_session_plugin: false,
                         params,
                     });
@@ -7226,9 +7198,6 @@ fn parse_conftest_module_fixtures_from_lines(
                         let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(part);
                         if let Some((_, def_idx)) = active_fixture_def {
                             if let Some(def) = defs.get_mut(def_idx) {
-                                if !gv_names.is_empty() || gv_dynamic {
-                                    def.has_getfixturevalue_targets = true;
-                                }
                                 for name in gv_names {
                                     if !def.params.contains(&name) {
                                         def.params.push(name);
@@ -7266,9 +7235,6 @@ fn parse_conftest_module_fixtures_from_lines(
             let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(code);
             if let Some((_, def_idx)) = active_fixture_def {
                 if let Some(def) = defs.get_mut(def_idx) {
-                    if !gv_names.is_empty() || gv_dynamic {
-                        def.has_getfixturevalue_targets = true;
-                    }
                     for name in gv_names {
                         if !def.params.contains(&name) {
                             def.params.push(name);
@@ -7326,7 +7292,6 @@ fn parse_conftest_module_fixtures_from_lines(
         has_unresolved_package_fixture: false,
         has_conftest_plugin_registration: false,
         has_dynamic_startup_hook: false,
-        has_collection_hooks: false,
         has_pytest_asyncio_plugin: false,
         has_anyio_plugin: false,
         known_non_fixture_symbols: BTreeSet::new(),
@@ -8266,7 +8231,6 @@ fn collect_transitive_fixture_deps_for_def(
             // Transitive dependencies pulled only to propagate scope should not falsely activate
             // `autouse` unless they were themselves imported directly.
             dep.autouse = false;
-            dep.autouse_is_proven = false;
             dep
         })
         .collect()
@@ -16365,16 +16329,12 @@ fn scan_module_level_fixture_bindings(
     summary.generated_package_scope = (content.contains("pytest_generate_tests")
         || content.contains("register_fixture"))
         && parametrization_scopes(content).package_or_unknown;
-    if strict_conftest_mode {
-        summary.has_collection_hooks |= django::module_has_collection_hooks(content);
-    }
     let (site_module_bound_names, site_module_binding_counts) = if site_plugin_mode {
         let Some(pair) = collect_site_plugin_module_bindings(content) else {
             summary.dynamic_module_scope = true;
             summary.has_unresolved_wildcard_or_plugin = true;
             summary.has_unresolved_package_fixture = true;
             summary.has_conftest_plugin_registration = true;
-            summary.has_collection_hooks = true;
             return;
         };
         pair
@@ -18083,7 +18043,6 @@ fn scan_module_level_fixture_bindings(
                             summary.has_conftest_plugin_registration |=
                                 sub.has_conftest_plugin_registration;
                             summary.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
-                            summary.has_collection_hooks |= sub.has_collection_hooks;
                             summary
                                 .unresolved_imported_names
                                 .extend(sub.unresolved_imported_names);
@@ -18431,7 +18390,6 @@ fn scan_module_level_fixture_bindings(
                             summary.has_conftest_plugin_registration |=
                                 sub.has_conftest_plugin_registration;
                             summary.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
-                            summary.has_collection_hooks |= sub.has_collection_hooks;
                             summary.generated_package_scope |= sub.generated_package_scope;
                             summary
                                 .unresolved_imported_names
@@ -18445,7 +18403,6 @@ fn scan_module_level_fixture_bindings(
                             summary.dynamic_module_scope = true;
                             summary.has_dynamic_startup_hook = true;
                             summary.has_conftest_plugin_registration = true;
-                            summary.has_collection_hooks = true;
                         }
                     }
                 } else {
@@ -18453,7 +18410,6 @@ fn scan_module_level_fixture_bindings(
                     summary.dynamic_module_scope = true;
                     summary.has_dynamic_startup_hook = true;
                     summary.has_conftest_plugin_registration = true;
-                    summary.has_collection_hooks = true;
                 }
                 continue;
             }
@@ -19870,7 +19826,6 @@ fn parse_module_fixtures_recursive_inner(
                 has_unresolved_package_fixture: true,
                 has_conftest_plugin_registration: true,
                 has_dynamic_startup_hook: true,
-                has_collection_hooks: true,
                 mutating_helper_symbols_computed: true,
                 ..ConftestFixtureSummary::default()
             },
@@ -19957,7 +19912,6 @@ fn parse_module_fixtures_recursive_inner(
                 has_unresolved_package_fixture: true,
                 has_conftest_plugin_registration: true,
                 has_dynamic_startup_hook: true,
-                has_collection_hooks: true,
                 mutating_helper_symbols_computed: false,
                 hit_import_cycle: true,
                 ..ConftestFixtureSummary::default()
@@ -19994,10 +19948,7 @@ fn parse_module_fixtures_recursive_inner(
         else {
             active_stack.remove(&canon);
             return (
-                ConftestFixtureSummary {
-                    has_collection_hooks: true,
-                    ..ConftestFixtureSummary::default()
-                },
+                ConftestFixtureSummary::default(),
                 FixtureScanOutcome::default(),
             );
         };
@@ -20024,10 +19975,7 @@ fn parse_module_fixtures_recursive_inner(
         let Some(content) = ctx.read_source(file_path) else {
             active_stack.remove(&canon);
             return (
-                ConftestFixtureSummary {
-                    has_collection_hooks: true,
-                    ..ConftestFixtureSummary::default()
-                },
+                ConftestFixtureSummary::default(),
                 FixtureScanOutcome::default(),
             );
         };
@@ -20541,6 +20489,15 @@ fn extract_test_requested_fixtures(
     out
 }
 
+#[derive(Default)]
+struct DirectFixtureImports {
+    uses_module_fixture: bool,
+    uses_package_fixture: bool,
+    uses_class_fixture: bool,
+    local_pkg_roots: BTreeSet<String>,
+    imported_fixtures: Vec<django::ImportedFixtureInfo>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_test_file_direct_fixture_imports(
     root_canon: &Path,
@@ -20551,8 +20508,7 @@ fn resolve_test_file_direct_fixture_imports(
     conftest_scope: Option<&EffectiveConftestModuleScope>,
     asyncio_stateful_loop_scope: bool,
     shared_cache: Option<&SharedDiscoveryCache>,
-) -> (bool, bool, bool, BTreeSet<String>) {
-    // Returns `(uses_module_fixture, uses_package_fixture, uses_class_fixture, local_pkg_roots)`.
+) -> DirectFixtureImports {
     // Always inspect `from ... import ...` even when `requested` is empty so imported
     // `autouse=True` fixtures, `setup_module`/`teardown_module` imports, `pytest_plugins`,
     // and renamed `@pytest.fixture(name=...)` bindings are detected, and seed locally
@@ -20583,11 +20539,12 @@ fn resolve_test_file_direct_fixture_imports(
         && !has_dynamic_indicator
         && !(has_local_fixture && has_conftest_unresolved)
     {
-        return (false, false, false, BTreeSet::new());
+        return DirectFixtureImports::default();
     }
 
     let logical_lines = split_python_logical_lines(content);
     let mut summary = parse_conftest_module_fixtures_from_lines(content, &logical_lines, &[]);
+    let local_def_count = summary.defs.len();
     let mut active_stack = HashSet::new();
     let mut memo = LocalFixtureMemo::new();
     let mut ctx = FixtureScanCtx {
@@ -20777,7 +20734,23 @@ fn resolve_test_file_direct_fixture_imports(
         || autouse_cls
         || requested.iter().any(|r| class_names.contains(r));
 
-    (uses_mod || uses_pkg, uses_pkg, uses_cls, local_pkg_roots)
+    let imported_fixtures: Vec<django::ImportedFixtureInfo> = summary.defs[local_def_count..]
+        .iter()
+        .map(|d| django::ImportedFixtureInfo {
+            name: d.name.clone(),
+            autouse: d.autouse,
+            params: d.params.clone(),
+            has_dynamic_getfixturevalue: d.has_dynamic_getfixturevalue,
+        })
+        .collect();
+
+    DirectFixtureImports {
+        uses_module_fixture: uses_mod || uses_pkg,
+        uses_package_fixture: uses_pkg,
+        uses_class_fixture: uses_cls,
+        local_pkg_roots,
+        imported_fixtures,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -21546,11 +21519,9 @@ fn make_plugin_fixture_with_deps(
         is_package_scope,
         is_dynamic_scope: false,
         has_dynamic_getfixturevalue: false,
-        has_getfixturevalue_targets: false,
         is_class_scope,
         is_async: false,
         autouse,
-        autouse_is_proven: false,
         from_session_plugin: true,
         params: deps.iter().map(|&d| d.to_owned()).collect(),
     }
@@ -22291,7 +22262,6 @@ fn resolve_cli_plugins_fixture_summary_cached(
             combined.has_unresolved_wildcard_or_plugin |= sub.has_unresolved_wildcard_or_plugin;
             combined.has_conftest_plugin_registration |= sub.has_conftest_plugin_registration;
             combined.has_dynamic_startup_hook |= sub.has_dynamic_startup_hook;
-            combined.has_collection_hooks |= sub.has_collection_hooks;
             combined.generated_package_scope |= sub.generated_package_scope;
             combined.has_pytest_asyncio_plugin |= sub.has_pytest_asyncio_plugin;
             combined.has_anyio_plugin |= sub.has_anyio_plugin;
@@ -22310,7 +22280,6 @@ fn resolve_cli_plugins_fixture_summary_cached(
             combined.has_unresolved_wildcard_or_plugin = true;
             combined.has_conftest_plugin_registration = true;
             combined.has_dynamic_startup_hook = true;
-            combined.has_collection_hooks = true;
         }
     }
     (combined, check_inventory_scope)
@@ -24948,7 +24917,6 @@ fn resolve_effective_conftest_module_scope<'a>(
         let mut has_conftest_plugin_registration =
             root_plugin_summary.has_conftest_plugin_registration;
         let mut has_dynamic_startup_hook = root_plugin_summary.has_dynamic_startup_hook;
-        let mut has_collection_hooks = root_plugin_summary.has_collection_hooks;
         for dir in chain_dirs {
             let pkg_dir_rel = if dir.join("__init__.py").is_file() {
                 dir.strip_prefix(root_canon)
@@ -24992,7 +24960,6 @@ fn resolve_effective_conftest_module_scope<'a>(
             has_unresolved_wildcard_or_plugin |= summary.has_unresolved_wildcard_or_plugin;
             has_conftest_plugin_registration |= summary.has_conftest_plugin_registration;
             has_dynamic_startup_hook |= summary.has_dynamic_startup_hook;
-            has_collection_hooks |= summary.has_collection_hooks;
             generated_package_scope |= summary.generated_package_scope;
             unresolved_imported_names.extend(summary.unresolved_imported_names.iter().cloned());
             if let Some(ref pkg_rel) = pkg_dir_rel {
@@ -25069,8 +25036,6 @@ fn resolve_effective_conftest_module_scope<'a>(
             [django::CONTEXTUAL_TRANSACTIONAL_FIXTURE.to_owned()]
                 .into_iter()
                 .collect();
-        let mut unconditional_transactional_names = transactional_django_names.clone();
-        let mut unconditional_live_server_names = live_server_names.clone();
         // Exclude only `pytest-django`'s own synthetic/internal built-in plugin fixtures so
         // `live_server` remains Django-context-gated and `_django_db_helper` / `_django_db_marker`
         // never poison ordinary Django tests, while user `pytest_plugins` / `-p` fixtures
@@ -25089,12 +25054,6 @@ fn resolve_effective_conftest_module_scope<'a>(
                         | "django_db_serialized_rollback"
                 )
         };
-        let mut tx_def_counts: HashMap<&str, usize> = HashMap::new();
-        for d in &all_defs {
-            if !is_builtin_pytest_django_plugin_fixture(d) {
-                *tx_def_counts.entry(d.name.as_str()).or_default() += 1;
-            }
-        }
         for d in &all_defs {
             if d.is_module_scope || d.is_package_scope || (d.is_async && async_fixtures_share_loop)
             {
@@ -25140,24 +25099,6 @@ fn resolve_effective_conftest_module_scope<'a>(
                         && live_server_names.insert(d.name.clone())
                     {
                         changed = true;
-                    }
-                    if !d.has_getfixturevalue_targets
-                        && tx_def_counts.get(d.name.as_str()).copied() == Some(1)
-                    {
-                        if d.params
-                            .iter()
-                            .any(|p| unconditional_transactional_names.contains(p))
-                            && unconditional_transactional_names.insert(d.name.clone())
-                        {
-                            changed = true;
-                        }
-                        if d.params
-                            .iter()
-                            .any(|p| unconditional_live_server_names.contains(p))
-                            && unconditional_live_server_names.insert(d.name.clone())
-                        {
-                            changed = true;
-                        }
                     }
                 }
                 if d.params
@@ -25238,33 +25179,6 @@ fn resolve_effective_conftest_module_scope<'a>(
             })
             .map(|d| d.name.clone())
             .collect();
-        let unconditional_autouse_transactional_names: BTreeSet<String> = all_defs
-            .iter()
-            .filter(|d| {
-                d.autouse_is_proven
-                    && !is_builtin_pytest_django_plugin_fixture(d)
-                    && !d.has_getfixturevalue_targets
-                    && tx_def_counts.get(d.name.as_str()).copied() == Some(1)
-                    && unconditional_transactional_names.contains(&d.name)
-            })
-            .map(|d| d.name.clone())
-            .collect();
-        let unconditional_autouse_live_server_names: BTreeSet<String> = all_defs
-            .iter()
-            .filter(|d| {
-                d.autouse_is_proven
-                    && !is_builtin_pytest_django_plugin_fixture(d)
-                    && !d.has_getfixturevalue_targets
-                    && tx_def_counts.get(d.name.as_str()).copied() == Some(1)
-                    && unconditional_live_server_names.contains(&d.name)
-            })
-            .map(|d| d.name.clone())
-            .collect();
-
-        let has_ancestor_collection_hooks = has_collection_hooks
-            || has_conftest_plugin_registration
-            || has_unresolved_wildcard_or_plugin
-            || generated_package_scope;
 
         dir_effective_cache.insert(
             file_dir.to_path_buf(),
@@ -25274,12 +25188,8 @@ fn resolve_effective_conftest_module_scope<'a>(
                 class_names,
                 transactional_django_names,
                 live_server_names,
-                unconditional_transactional_names,
-                unconditional_live_server_names,
                 autouse_transactional_django_names,
                 autouse_live_server_names,
-                unconditional_autouse_transactional_names,
-                unconditional_autouse_live_server_names,
                 known_safe_names,
                 unresolved_imported_names,
                 package_fixture_owners,
@@ -25290,7 +25200,6 @@ fn resolve_effective_conftest_module_scope<'a>(
                 applies_to_all_package,
                 applies_to_all_class,
                 has_unresolved_wildcard_or_plugin,
-                has_ancestor_collection_hooks,
                 has_pytest_asyncio_plugin,
                 has_anyio_plugin,
             },
@@ -26151,7 +26060,7 @@ fn discover_test_files_inner(
             false
         });
 
-        let (direct_mod, direct_pkg, direct_cls, local_pkg_roots) = if is_py {
+        let direct_imports = if is_py {
             resolve_test_file_direct_fixture_imports(
                 &root_canon,
                 abs_path,
@@ -26163,8 +26072,12 @@ fn discover_test_files_inner(
                 shared_discovery_cache.as_ref(),
             )
         } else {
-            (false, false, false, BTreeSet::new())
+            DirectFixtureImports::default()
         };
+        let direct_mod = direct_imports.uses_module_fixture;
+        let direct_pkg = direct_imports.uses_package_fixture;
+        let direct_cls = direct_imports.uses_class_fixture;
+        let local_pkg_roots = direct_imports.local_pkg_roots;
 
         let mut file_hints = if is_py {
             detect_file_hints(&content)
@@ -26287,52 +26200,36 @@ fn discover_test_files_inner(
                         && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
                 }));
         let django_context = project_uses_django || file_mentions_django(&content);
-        let django_tx_class = if !is_py {
-            django::TransactionalDjangoClassification::default()
+        let has_transactional_django_db = if !is_py {
+            false
         } else {
             let mut conftest_tx_names = BTreeSet::new();
-            let mut conftest_uncond_tx_names = BTreeSet::new();
             let mut conftest_autouse_names = BTreeSet::new();
-            let mut conftest_uncond_autouse_names = BTreeSet::new();
             if let Some(scope) = conftest_scope {
                 conftest_tx_names.extend(scope.transactional_django_names.iter().cloned());
-                conftest_uncond_tx_names
-                    .extend(scope.unconditional_transactional_names.iter().cloned());
                 conftest_autouse_names
                     .extend(scope.autouse_transactional_django_names.iter().cloned());
-                conftest_uncond_autouse_names
-                    .extend(scope.unconditional_autouse_transactional_names.iter().cloned());
                 if django_context {
                     conftest_tx_names.extend(scope.live_server_names.iter().cloned());
-                    conftest_uncond_tx_names
-                        .extend(scope.unconditional_live_server_names.iter().cloned());
                     conftest_autouse_names.extend(scope.autouse_live_server_names.iter().cloned());
-                    conftest_uncond_autouse_names
-                        .extend(scope.unconditional_autouse_live_server_names.iter().cloned());
                 }
             }
             let conftest_ctx = django::ConftestTransactionalContext {
                 transactional_names: &conftest_tx_names,
-                unconditional_names: &conftest_uncond_tx_names,
                 autouse_names: &conftest_autouse_names,
-                unconditional_autouse_names: &conftest_uncond_autouse_names,
-                has_ancestor_collection_hooks: conftest_scope
-                    .is_some_and(|scope| scope.has_ancestor_collection_hooks),
+                imported_fixtures: &direct_imports.imported_fixtures,
             };
-            django::classify_transactional_django_db_with_context(
+            django::has_transactional_django_db_with_context(
                 &content,
                 django_context,
                 &cfg.python_functions,
-                &cfg.python_classes,
                 &effective.usefixtures,
                 &conftest_ctx,
             )
         };
-        let has_transactional_django_db = django_tx_class.has_transactional_django_db;
         let has_db = is_py
             && (has_django_db_indicator(&content, project_uses_django)
                 || has_transactional_django_db);
-        let has_ordinary_django_db = has_db && !django_tx_class.all_tests_transactional;
 
         let lane = if has_serial {
             ResourceLane::SerialExternal
@@ -26376,7 +26273,6 @@ fn discover_test_files_inner(
                 line_count,
                 has_module_fixture,
                 has_transactional_django_db,
-                has_ordinary_django_db,
                 package_fixture_roots,
                 speculative_custom_file: speculative_custom_files
                     .contains(&normalize_rel_path(rel_path)),
@@ -30755,11 +30651,9 @@ mod tests {
                 is_package_scope: true,
                 is_dynamic_scope: false,
                 has_dynamic_getfixturevalue: true,
-                has_getfixturevalue_targets: false,
                 is_class_scope: false,
                 is_async: false,
                 autouse: true,
-                autouse_is_proven: true,
                 from_session_plugin: true,
                 params: vec!["request".to_owned()],
             }],
@@ -30775,7 +30669,6 @@ mod tests {
             has_unresolved_package_fixture: true,
             has_conftest_plugin_registration: true,
             has_dynamic_startup_hook: true,
-            has_collection_hooks: true,
             has_pytest_asyncio_plugin: true,
             has_anyio_plugin: true,
             known_non_fixture_symbols: BTreeSet::from(["helper".to_owned()]),
