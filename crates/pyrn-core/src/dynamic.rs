@@ -944,6 +944,15 @@ impl DynamicTraceIndex {
             .all(|a| a.backend_verified && !a.has_unverified_backend && a.dynamic_test_count > 0)
     }
 
+    /// True when at least one indexed base test came from a verified file-level
+    /// `monitoring_backend` header.
+    #[must_use]
+    pub fn has_any_verified_backend_trace(&self) -> bool {
+        self.by_base_nodeid
+            .values()
+            .any(|a| a.backend_verified && !a.has_unverified_backend && a.dynamic_test_count > 0)
+    }
+
     /// True when `base_nid` has an exact per-test (`by_base_nodeid`) verified PEP 669 + PEP 578
     /// dynamic trace with `+symbols` capture and zero monitoring-availability gaps.
     #[must_use]

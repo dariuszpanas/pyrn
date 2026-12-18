@@ -1623,25 +1623,50 @@ pub async fn execute_unified_run_with_empty_exit_code(
     }
     // Native libraries and the interpreter can consume e.g. TZ and LC_* before
     // Python can observe a read. Git cannot attribute a change to specific tests.
+    let local_trace_present = local_trace.is_some();
+    let (
+        mut dynamic_idx,
+        local_unskipped_prior_files,
+        shared_unskipped_prior_files,
+        local_trace_stamp,
+        local_trace_valid,
+        local_had_all_indexed_nodeids,
+        local_trace_backend,
+        local_trace_python_version,
+        shared_matches_local,
+    ) = if let Some(ref loaded) = loaded_trace_in {
+        let stamp = local_trace.as_deref().and_then(parse_ambient_runtime_stamp);
+        drop(local_trace);
+        (
+            loaded.clone(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            stamp,
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+    } else {
+        let loaded = load_worktree_trace_index(local_trace, &shared_trace_path);
+        (
+            loaded.index,
+            loaded.local_unskipped_files,
+            loaded.shared_unskipped_files,
+            loaded.local_stamp,
+            loaded.local_valid,
+            loaded.local_had_all_indexed_nodeids,
+            loaded.local_backend,
+            loaded.local_python_version,
+            loaded.shared_matches_local,
+        )
+    };
     let ambient_changed = !import_roots_verified
-        || local_trace.as_deref().map_or(requires_baseline, |raw| {
-            #[derive(serde::Deserialize)]
-            struct Stamp<'a> {
-                ambient_runtime: &'a str,
-            }
-            !serde_json::from_str::<Stamp<'_>>(raw).is_ok_and(|s| s.ambient_runtime == ambient)
-        });
-    let (mut dynamic_idx, local_unskipped_prior_files, shared_unskipped_prior_files) =
-        if let Some(ref loaded) = loaded_trace_in {
-            drop(local_trace);
-            (loaded.clone(), BTreeSet::new(), BTreeSet::new())
+        || if local_trace_present {
+            local_trace_stamp.as_deref() != Some(ambient.as_str())
         } else {
-            let loaded = load_worktree_trace_index(local_trace, &shared_trace_path);
-            (
-                loaded.index,
-                loaded.local_unskipped_files,
-                loaded.shared_unskipped_files,
-            )
+            requires_baseline
         };
     let trace_load_ms = trace_in_load_ms.saturating_add(t_trace_load.elapsed().as_millis() as u64);
 
@@ -2607,21 +2632,24 @@ pub async fn execute_unified_run_with_empty_exit_code(
             exec_cfg.reflect_symbol_lines = Some(BTreeMap::new());
         }
         if exec_cfg.trace {
-            extend_trace_plan(&mut exec_cfg, &graph, use_daemon, cold_project.is_some());
-            if all_remaining_permanently_tainted && cache_only_no_explicit_trace {
+            if all_remaining_permanently_tainted && cache_only_no_explicit_trace && !opts.tia {
                 // Warm `--cache` runs with speculative hits still verify audit callbacks
-                // without arming sys.monitoring; `--tia --cache` runs emit repo-only
-                // traces marked `call_monitoring_skipped` so TIA selection stays
-                // fail-closed without per-call `CALL` overhead.
-                let directive = if opts.tia {
-                    "\0skip-call-monitoring:v1"
-                } else {
-                    "\0skip-monitoring:v1"
-                };
+                // without arming sys.monitoring or shipping line-level reflection plans.
                 exec_cfg
                     .reflect_symbol_lines
                     .get_or_insert_with(BTreeMap::new)
-                    .insert(directive.to_owned(), Vec::new());
+                    .insert("\0skip-monitoring:v1".to_owned(), Vec::new());
+            } else {
+                extend_trace_plan(&mut exec_cfg, &graph, use_daemon, cold_project.is_some());
+                if all_remaining_permanently_tainted && cache_only_no_explicit_trace {
+                    // `--tia --cache` runs emit repo-only traces marked
+                    // `call_monitoring_skipped` so TIA selection stays fail-closed
+                    // without per-call `CALL` overhead.
+                    exec_cfg
+                        .reflect_symbol_lines
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert("\0skip-call-monitoring:v1".to_owned(), Vec::new());
+                }
             }
         }
         let can_stream_live = emit_ndjson_after && cached_count == 0 && empty_cached_count == 0;
@@ -2763,9 +2791,17 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 session_veto_can_stop_trace = true;
             } else if let Some(lines) = fallback_cfg.reflect_symbol_lines.as_mut() {
                 lines.remove("\0item-inputs:v1");
-                lines.remove("\0skip-monitoring:v1");
+                let had_skip_monitoring = lines.remove("\0skip-monitoring:v1").is_some();
                 lines.remove("\0skip-call-monitoring:v1");
                 lines.remove("\0suspend-tainted-tail:v1");
+                if had_skip_monitoring && fallback_cfg.trace {
+                    extend_trace_plan(
+                        &mut fallback_cfg,
+                        &graph,
+                        use_daemon,
+                        cold_project.is_some(),
+                    );
+                }
             }
             fallback_cfg.ndjson = false;
             fallback_cfg.pure_static_collection_files = None;
@@ -3252,99 +3288,136 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 merged_list.len(),
                 local_backend,
             );
-            // Release the superseded index before serializing the snapshots and
-            // constructing replacement aggregates. Large indexes can own millions of strings.
-            release_dynamic_trace_index(std::mem::take(&mut dynamic_idx));
-            let _ = write_trace_file(
-                &persisted_trace_path,
-                &merged_list,
-                report.wall_ms as f64,
-                &persisted_py_ver,
-                local_backend,
-                TraceDestination::Worktree(stamp),
-            );
-            let mut seed_trace = DynamicTraceFile {
-                schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
-                python_version: persisted_py_ver,
-                monitoring_backend: local_backend.to_owned(),
-                total_wall_ms: report.wall_ms as f64,
-                file_shared: BTreeMap::new(),
-                tests: merged_list,
-            };
-            if shared_trace_path != persisted_trace_path
-                && (!report.traces.is_empty() || shared_needs_untraced_invalidation)
-            {
-                persisted_shared_untraced_markers = true;
-                let existing_shared = read_trace_text(&shared_trace_path)
-                    .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok());
-                let incoming_all_call_skipped = !incoming_for_persist.is_empty()
-                    && incoming_for_persist
-                        .iter()
-                        .all(|tr| tr.call_monitoring_skipped);
-                let incoming_backend =
-                    merged_traces_backend(None, incoming_for_persist.as_ref(), Some(&report));
-                let shared_merged = merge_traces_union_non_destructive(
-                    existing_shared.clone(),
-                    incoming_for_persist.as_ref(),
-                );
-                let shared_backend = if incoming_all_call_skipped
-                    && !report.unverified_audit_callback
-                    && !report.traces.iter().any(|tr| {
-                        tr.taint_reasons
-                            .iter()
-                            .any(|reason| reason == "dynamic:audit_hook_unavailable")
-                    })
-                    && shared_merged.iter().any(|tr| !tr.call_monitoring_skipped)
-                {
-                    existing_shared.as_ref().map_or("", |prev| {
-                        common_trace_backend(&prev.monitoring_backend, &prev.monitoring_backend)
-                    })
-                } else {
-                    shared_traces_backend(existing_shared.as_ref(), incoming_backend)
+            let skip_local_write = loaded_trace_in.is_none()
+                && !traces_changed_graph_inputs
+                && !local_needs_untraced_invalidation
+                && local_trace_valid
+                && local_had_all_indexed_nodeids
+                && local_trace_stamp.as_deref() == Some(stamp)
+                && local_trace_backend.as_deref() == Some(local_backend)
+                && local_trace_python_version.as_deref() == Some(persisted_py_ver.as_str())
+                && persisted_trace_path.is_file();
+            let shared_needed = shared_trace_path != persisted_trace_path
+                && (!report.traces.is_empty() || shared_needs_untraced_invalidation);
+            let skip_shared_write = skip_local_write
+                && !shared_needs_untraced_invalidation
+                && shared_matches_local
+                && shared_trace_path.is_file();
+            if skip_local_write && (!shared_needed || skip_shared_write) {
+                if shared_needed {
+                    persisted_shared_untraced_markers = true;
+                }
+            } else {
+                if !skip_local_write {
+                    // Release the superseded index before serializing the snapshots and
+                    // constructing replacement aggregates. Large indexes can own millions of strings.
+                    release_dynamic_trace_index(std::mem::take(&mut dynamic_idx));
+                    let _ = write_trace_file(
+                        &persisted_trace_path,
+                        &merged_list,
+                        report.wall_ms as f64,
+                        &persisted_py_ver,
+                        local_backend,
+                        TraceDestination::Worktree(stamp),
+                    );
+                }
+                let mut seed_trace = DynamicTraceFile {
+                    schema_version: pyrn_core::TRACE_SCHEMA_VERSION_V2,
+                    python_version: persisted_py_ver,
+                    monitoring_backend: local_backend.to_owned(),
+                    total_wall_ms: report.wall_ms as f64,
+                    file_shared: BTreeMap::new(),
+                    tests: merged_list,
                 };
-                let _ = write_trace_file(
-                    &shared_trace_path,
-                    &shared_merged,
-                    report.wall_ms as f64,
-                    &seed_trace.python_version,
-                    shared_backend,
-                    TraceDestination::Shared,
-                );
-                // Default lookup also sees cases known only to the shared cache.
-                // Use the same overlay for seeding without changing either file.
-                // Both merges return sorted, unique node IDs. Matching rosters
-                // need no overlay because local observations win every tie.
-                if loaded_trace_in.is_none()
-                    && !seed_trace
-                        .tests
-                        .iter()
-                        .map(|t| &t.nodeid)
-                        .eq(shared_merged.iter().map(|t| &t.nodeid))
-                {
-                    // The shared fallback belongs to lookup only. In particular,
-                    // its weaker backend must not dilute a local --trace-out.
-                    if opts.trace_out.is_some() {
-                        let mut exported = seed_trace.tests.clone();
-                        if opts.redact_trace_env {
-                            for record in &mut exported {
-                                record.redact_env_reads();
+                let mut shared_overlaid = false;
+                if shared_needed {
+                    persisted_shared_untraced_markers = true;
+                    if !skip_shared_write {
+                        let existing_shared = read_trace_text(&shared_trace_path)
+                            .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok());
+                        let incoming_all_call_skipped = !incoming_for_persist.is_empty()
+                            && incoming_for_persist
+                                .iter()
+                                .all(|tr| tr.call_monitoring_skipped);
+                        let incoming_backend = merged_traces_backend(
+                            None,
+                            incoming_for_persist.as_ref(),
+                            Some(&report),
+                        );
+                        let shared_merged = merge_traces_union_non_destructive(
+                            existing_shared.clone(),
+                            incoming_for_persist.as_ref(),
+                        );
+                        let shared_backend = if incoming_all_call_skipped
+                            && !report.unverified_audit_callback
+                            && !report.traces.iter().any(|tr| {
+                                tr.taint_reasons
+                                    .iter()
+                                    .any(|reason| reason == "dynamic:audit_hook_unavailable")
+                            })
+                            && shared_merged.iter().any(|tr| !tr.call_monitoring_skipped)
+                        {
+                            existing_shared.as_ref().map_or("", |prev| {
+                                common_trace_backend(
+                                    &prev.monitoring_backend,
+                                    &prev.monitoring_backend,
+                                )
+                            })
+                        } else {
+                            shared_traces_backend(existing_shared.as_ref(), incoming_backend)
+                        };
+                        let _ = write_trace_file(
+                            &shared_trace_path,
+                            &shared_merged,
+                            report.wall_ms as f64,
+                            &seed_trace.python_version,
+                            shared_backend,
+                            TraceDestination::Shared,
+                        );
+                        // Default lookup also sees cases known only to the shared cache.
+                        // Use the same overlay for seeding without changing either file.
+                        // Both merges return sorted, unique node IDs. Matching rosters
+                        // need no overlay because local observations win every tie.
+                        if loaded_trace_in.is_none()
+                            && !seed_trace
+                                .tests
+                                .iter()
+                                .map(|t| &t.nodeid)
+                                .eq(shared_merged.iter().map(|t| &t.nodeid))
+                        {
+                            // The shared fallback belongs to lookup only. In particular,
+                            // its weaker backend must not dilute a local --trace-out.
+                            if opts.trace_out.is_some() {
+                                let mut exported = seed_trace.tests.clone();
+                                if opts.redact_trace_env {
+                                    for record in &mut exported {
+                                        record.redact_env_reads();
+                                    }
+                                }
+                                local_trace_export = Some((exported, local_backend));
                             }
+                            let local_count = seed_trace.tests.len();
+                            let shared_trace = DynamicTraceFile {
+                                monitoring_backend: shared_backend.to_owned(),
+                                tests: shared_merged,
+                                ..DynamicTraceFile::default()
+                            };
+                            seed_trace = retain_worktree_trace_records(seed_trace, shared_trace)
+                                .0
+                                .expect("local merge contains the executed cases");
+                            traces_changed_graph_inputs |= seed_trace.tests.len() != local_count;
+                            shared_overlaid = true;
                         }
-                        local_trace_export = Some((exported, local_backend));
                     }
-                    let local_count = seed_trace.tests.len();
-                    let shared_trace = DynamicTraceFile {
-                        monitoring_backend: shared_backend.to_owned(),
-                        tests: shared_merged,
-                        ..DynamicTraceFile::default()
-                    };
-                    seed_trace = retain_worktree_trace_records(seed_trace, shared_trace)
-                        .expect("local merge contains the executed cases");
-                    traces_changed_graph_inputs |= seed_trace.tests.len() != local_count;
+                }
+
+                if !skip_local_write || shared_overlaid {
+                    if skip_local_write {
+                        release_dynamic_trace_index(std::mem::take(&mut dynamic_idx));
+                    }
+                    dynamic_idx = DynamicTraceIndex::from_trace_file(seed_trace);
                 }
             }
-
-            dynamic_idx = DynamicTraceIndex::from_trace_file(seed_trace);
             if !report.traces.is_empty()
                 && (traces_changed_graph_inputs
                     || !tiers_share_graph_config(run_cfg.tier, effective_tier))
@@ -4326,18 +4399,24 @@ fn collect_permanently_tainted_files(
         {
             continue;
         }
-        let Some(file_keys) = keys_by_file.get(file.as_str()) else {
-            continue;
-        };
-        if file_keys.is_empty() {
-            continue;
-        }
         let module_taints = permanent_module_taints_for_file(graph, file);
-        if file_keys
-            .iter()
-            .all(|rec| test_is_permanently_statically_tainted(graph, rec, &module_taints))
-        {
-            result.insert(file.clone());
+        match keys_by_file.get(file.as_str()) {
+            Some(file_keys) if !file_keys.is_empty() => {
+                if file_keys
+                    .iter()
+                    .all(|rec| test_is_permanently_statically_tainted(graph, rec, &module_taints))
+                {
+                    result.insert(file.clone());
+                }
+            }
+            _ => {
+                // A file with zero static `def test_*` keys (for example platform-gated
+                // or dynamically collected tests) is still permanently tainted whenever it
+                // unconditionally imports an unclearable module-level static taint.
+                if !module_taints.is_empty() {
+                    result.insert(file.clone());
+                }
+            }
         }
     }
     result
@@ -5582,17 +5661,25 @@ fn trace_graph_inputs_changed_for_traces(
     if existing.by_nodeid.len() != merged_count || existing.trace_count != merged_count {
         return true;
     }
-    if !pyrn_core::is_verified_pep669_audit_backend(backend)
-        || !existing.is_all_backend_verified()
-        || existing.is_all_symbols_backend_verified()
-            != pyrn_core::is_verified_symbol_backend(backend)
-        || existing.is_all_reflect_lines_backend_verified()
-            != pyrn_core::is_verified_reflect_lines_backend(backend)
-        || existing.is_all_getattr_ctx_backend_verified()
-            != pyrn_core::is_verified_getattr_ctx_backend(backend)
-        || existing.is_all_cwd_abspath_backend_verified()
-            != pyrn_core::is_verified_cwd_abspath_backend(backend)
-    {
+    let incoming_verified = pyrn_core::is_verified_pep669_audit_backend(backend);
+    if incoming_verified {
+        if !existing.is_all_backend_verified()
+            || existing.is_all_symbols_backend_verified()
+                != pyrn_core::is_verified_symbol_backend(backend)
+            || existing.is_all_reflect_lines_backend_verified()
+                != pyrn_core::is_verified_reflect_lines_backend(backend)
+            || existing.is_all_getattr_ctx_backend_verified()
+                != pyrn_core::is_verified_getattr_ctx_backend(backend)
+            || existing.is_all_cwd_abspath_backend_verified()
+                != pyrn_core::is_verified_cwd_abspath_backend(backend)
+        {
+            return true;
+        }
+    } else if existing.is_empty() || existing.has_any_verified_backend_trace() {
+        // Keep transitions from empty, verified, or mixed-verified indexes to an
+        // unverified backend forcing a rebuild, while allowing unchanged
+        // all-unverified snapshots (e.g. all-`call_monitoring_skipped`) to compare
+        // incoming records field-for-field.
         return true;
     }
     for tr in incoming_traces {
@@ -7139,6 +7226,56 @@ struct LoadedWorktreeTraces {
     /// Files present in the shared trace store whose prior records have no
     /// `call_monitoring_skipped` marker yet.
     shared_unskipped_files: BTreeSet<String>,
+    /// Verified `ambient_runtime` stamp parsed from the worktree trace file, if present.
+    local_stamp: Option<String>,
+    /// True when the worktree trace file existed on disk and parsed cleanly as schema v2.
+    local_valid: bool,
+    /// True when the worktree trace file already contained every indexed node ID with no
+    /// fallback records merged from the shared trace store and no duplicate local node IDs.
+    local_had_all_indexed_nodeids: bool,
+    /// File-level `monitoring_backend` header from the worktree trace file.
+    local_backend: Option<String>,
+    /// File-level `python_version` header from the worktree trace file.
+    local_python_version: Option<String>,
+    /// True when the shared trace store existed on disk with an identical `DynamicTraceFile`
+    /// payload to the worktree trace store.
+    shared_matches_local: bool,
+}
+
+fn parse_ambient_runtime_stamp(raw: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Stamp {
+        ambient_runtime: String,
+    }
+    serde_json::from_str::<Stamp>(raw)
+        .ok()
+        .map(|s| s.ambient_runtime)
+}
+
+fn split_ambient_runtime_prefix(raw: &str) -> Option<(&str, &str)> {
+    let rest = raw.strip_prefix("{\"ambient_runtime\":\"")?;
+    let quote_end = rest.find('"')?;
+    let stamp = &rest[..quote_end];
+    if stamp.contains(['\\', '\n', '\r']) {
+        return None;
+    }
+    let after = rest[quote_end + 1..].strip_prefix(',')?;
+    Some((stamp, after))
+}
+
+fn extract_ambient_runtime_stamp_validated(raw: &str) -> Option<String> {
+    if let Some((stamp, after)) = split_ambient_runtime_prefix(raw)
+        && after.starts_with("\"schema_version\":")
+    {
+        return Some(stamp.to_owned());
+    }
+    parse_ambient_runtime_stamp(raw)
+}
+
+fn local_and_shared_have_identical_payload(local: &str, shared: &str) -> bool {
+    local == shared
+        || split_ambient_runtime_prefix(local)
+            .is_some_and(|(_, suffix)| shared.strip_prefix('{') == Some(suffix))
 }
 
 fn files_with_unskipped_prior_traces(file: &DynamicTraceFile) -> BTreeSet<String> {
@@ -7193,10 +7330,24 @@ fn files_with_unskipped_prior_traces(file: &DynamicTraceFile) -> BTreeSet<String
 
 fn load_worktree_trace_index(local: Option<String>, shared_path: &Path) -> LoadedWorktreeTraces {
     let shared = read_trace_text(shared_path);
-    let parse = |raw: String| serde_json::from_str::<DynamicTraceFile>(&raw).ok();
+    let parse = |raw: &str| serde_json::from_str::<DynamicTraceFile>(raw).ok();
+    let mut local_stamp = None;
+    let mut local_valid = false;
+    let mut local_had_all_indexed_nodeids = false;
+    let mut local_backend = None;
+    let mut local_python_version = None;
+    let mut shared_matches_local = false;
     let (retained, local_unskipped_files, shared_unskipped_files) = match (local, shared) {
-        (Some(local), Some(shared)) if local == shared => {
-            let parsed = parse(local);
+        (Some(local), Some(shared)) if local_and_shared_have_identical_payload(&local, &shared) => {
+            let parsed = parse(&local);
+            if let Some(ref f) = parsed {
+                local_stamp = extract_ambient_runtime_stamp_validated(&local);
+                local_valid = f.schema_version == pyrn_core::TRACE_SCHEMA_VERSION_V2;
+                local_had_all_indexed_nodeids = local_valid;
+                local_backend = Some(f.monitoring_backend.clone());
+                local_python_version = Some(f.python_version.clone());
+                shared_matches_local = local_valid;
+            }
             let unskipped = parsed
                 .as_ref()
                 .map(files_with_unskipped_prior_traces)
@@ -7204,8 +7355,14 @@ fn load_worktree_trace_index(local: Option<String>, shared_path: &Path) -> Loade
             (parsed, unskipped.clone(), unskipped)
         }
         (local, shared) => {
-            let local_file = local.and_then(parse);
-            let shared_file = shared.and_then(parse);
+            let local_file = local.as_deref().and_then(parse);
+            let shared_file = shared.as_deref().and_then(parse);
+            if let (Some(raw), Some(f)) = (local.as_deref(), local_file.as_ref()) {
+                local_stamp = extract_ambient_runtime_stamp_validated(raw);
+                local_valid = f.schema_version == pyrn_core::TRACE_SCHEMA_VERSION_V2;
+                local_backend = Some(f.monitoring_backend.clone());
+                local_python_version = Some(f.python_version.clone());
+            }
             let local_unskipped = local_file
                 .as_ref()
                 .map(files_with_unskipped_prior_traces)
@@ -7215,8 +7372,16 @@ fn load_worktree_trace_index(local: Option<String>, shared_path: &Path) -> Loade
                 .map(files_with_unskipped_prior_traces)
                 .unwrap_or_default();
             let retained = match (local_file, shared_file) {
-                (Some(local), Some(shared)) => retain_worktree_trace_records(local, shared),
-                (local, shared) => local.or(shared),
+                (Some(local), Some(shared)) => {
+                    let (merged, local_only) = retain_worktree_trace_records(local, shared);
+                    local_had_all_indexed_nodeids = local_valid && local_only;
+                    merged
+                }
+                (Some(local), None) => {
+                    local_had_all_indexed_nodeids = local_valid;
+                    Some(local)
+                }
+                (None, shared) => shared,
             };
             (retained, local_unskipped, shared_unskipped)
         }
@@ -7228,15 +7393,22 @@ fn load_worktree_trace_index(local: Option<String>, shared_path: &Path) -> Loade
         index,
         local_unskipped_files,
         shared_unskipped_files,
+        local_stamp,
+        local_valid,
+        local_had_all_indexed_nodeids,
+        local_backend,
+        local_python_version,
+        shared_matches_local,
     }
 }
 
 fn retain_worktree_trace_records(
     local: DynamicTraceFile,
     mut shared: DynamicTraceFile,
-) -> Option<DynamicTraceFile> {
+) -> (Option<DynamicTraceFile>, bool) {
     // A checkout's own record wins when both files contain the same case.
     let mut local = local.into_expanded();
+    let orig_local_len = local.tests.len();
     let mut by_nodeid: BTreeMap<_, _> = std::mem::take(&mut local.tests)
         .into_iter()
         .map(|trace| (trace.nodeid.clone(), trace))
@@ -7244,8 +7416,9 @@ fn retain_worktree_trace_records(
     shared
         .tests
         .retain(|trace| !by_nodeid.contains_key(&trace.nodeid));
+    let local_had_all = shared.tests.is_empty() && by_nodeid.len() == orig_local_len;
     if by_nodeid.is_empty() && shared.tests.is_empty() {
-        return None;
+        return (None, local_had_all);
     }
     let local_has_full = by_nodeid.values().any(|tr| !tr.call_monitoring_skipped);
     let shared_has_full = shared.tests.iter().any(|tr| !tr.call_monitoring_skipped);
@@ -7265,7 +7438,7 @@ fn retain_worktree_trace_records(
             .map(|trace| (trace.nodeid.clone(), trace)),
     );
     local.tests = by_nodeid.into_values().collect();
-    Some(local)
+    (Some(local), local_had_all)
 }
 
 fn shared_traces_backend(
@@ -9154,7 +9327,10 @@ mod cas_config_tests {
         );
         assert!(!shared.file_shared.is_empty());
 
-        let combined = retain_worktree_trace_records(local.clone(), shared.clone()).unwrap();
+        let (combined, local_had_all) =
+            retain_worktree_trace_records(local.clone(), shared.clone());
+        let combined = combined.unwrap();
+        assert!(!local_had_all);
         assert_eq!(combined.tests.len(), 2);
         assert_eq!(combined.tests[0].read_assets, ["data/local.txt"]);
         assert_eq!(combined.tests[1].read_assets, ["data/shared.txt"]);
@@ -9162,7 +9338,9 @@ mod cas_config_tests {
 
         let mut all_replaced = shared;
         all_replaced.tests.pop();
-        let combined = retain_worktree_trace_records(local, all_replaced).unwrap();
+        let (combined, local_had_all) = retain_worktree_trace_records(local, all_replaced);
+        let combined = combined.unwrap();
+        assert!(local_had_all);
         assert_eq!(combined.tests.len(), 1);
         assert_eq!(combined.tests[0].read_assets, ["data/local.txt"]);
         assert_eq!(combined.monitoring_backend, verified);
@@ -9543,6 +9721,267 @@ mod cas_config_tests {
                 verified,
             ),
             "unchanged warm mixed run with already-invalidated tainted marker must not trigger graph rebuild"
+        );
+    }
+
+    #[test]
+    fn trace_graph_inputs_changed_handles_all_skipped_unverified_and_mixed_transitions() {
+        let verified = reflect_lines_backend(true, true);
+        let skipped_a = DynamicTestTrace {
+            nodeid: "tests/test_env.py::test_a".to_owned(),
+            file_path: "tests/test_env.py".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 1.0,
+            executed_py_files: vec!["tests/test_env.py".to_owned()],
+            taint_reasons: vec!["dynamic:environ_iter".to_owned()],
+            call_monitoring_skipped: true,
+            ..DynamicTestTrace::default()
+        };
+        let skipped_b = DynamicTestTrace {
+            nodeid: "tests/test_env.py::test_b".to_owned(),
+            file_path: "tests/test_env.py".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 2.0,
+            executed_py_files: vec!["tests/test_env.py".to_owned()],
+            taint_reasons: vec!["dynamic:environ_iter".to_owned()],
+            call_monitoring_skipped: true,
+            ..DynamicTestTrace::default()
+        };
+
+        // 1. All-`call_monitoring_skipped` unverified (`""`) snapshot with identical warm traces
+        //    (differing only in `duration_ms`) must NOT trigger a graph rebuild.
+        let existing_unverified = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            &[skipped_a.clone(), skipped_b.clone()],
+            3.0,
+            "3.12".to_owned(),
+            String::new(),
+        ));
+        assert!(!existing_unverified.is_all_backend_verified());
+        assert!(!existing_unverified.has_any_verified_backend_trace());
+
+        let mut warm_a = skipped_a.clone();
+        warm_a.duration_ms = 4.5;
+        let mut warm_b = skipped_b.clone();
+        warm_b.duration_ms = 5.5;
+        assert!(
+            !trace_graph_inputs_changed_for_traces(
+                &existing_unverified,
+                &[warm_a.clone(), warm_b.clone()],
+                2,
+                "",
+            ),
+            "unchanged all-call-skipped unverified warm run must not rebuild graph"
+        );
+
+        // 2. Field edits on an unverified trace (taint, asset, outcome, or skipped flag) MUST rebuild.
+        let mut edited_taint = warm_a.clone();
+        edited_taint
+            .taint_reasons
+            .push("dynamic:external_file_read".to_owned());
+        assert!(trace_graph_inputs_changed_for_traces(
+            &existing_unverified,
+            &[edited_taint, warm_b.clone()],
+            2,
+            "",
+        ));
+        let mut edited_outcome = warm_a.clone();
+        edited_outcome.outcome = "failed".to_owned();
+        assert!(trace_graph_inputs_changed_for_traces(
+            &existing_unverified,
+            &[edited_outcome, warm_b.clone()],
+            2,
+            "",
+        ));
+        let mut edited_flag = warm_a.clone();
+        edited_flag.call_monitoring_skipped = false;
+        assert!(trace_graph_inputs_changed_for_traces(
+            &existing_unverified,
+            &[edited_flag, warm_b.clone()],
+            2,
+            "",
+        ));
+
+        // 3. Upgrading from all-unverified -> verified MUST trigger a rebuild.
+        assert!(trace_graph_inputs_changed_for_traces(
+            &existing_unverified,
+            &[warm_a.clone(), warm_b.clone()],
+            2,
+            verified,
+        ));
+
+        // 4. Downgrading from mixed-verified (one verified base + one unverified base) to
+        //    unverified `""` MUST trigger a rebuild even though `is_all_backend_verified()` is false.
+        let mut existing_mixed = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            std::slice::from_ref(&skipped_a),
+            1.0,
+            "3.12".to_owned(),
+            verified.to_owned(),
+        ));
+        existing_mixed.merge(DynamicTraceFile::compact_v2(
+            std::slice::from_ref(&skipped_b),
+            2.0,
+            "3.12".to_owned(),
+            String::new(),
+        ));
+        assert!(!existing_mixed.is_all_backend_verified());
+        assert!(existing_mixed.has_any_verified_backend_trace());
+        assert!(
+            trace_graph_inputs_changed_for_traces(
+                &existing_mixed,
+                &[warm_a.clone(), warm_b.clone()],
+                2,
+                "",
+            ),
+            "mixed-verified -> unverified transition must trigger a graph rebuild"
+        );
+
+        // 5. Downgrading from all-verified -> unverified MUST trigger a rebuild.
+        let existing_verified = DynamicTraceIndex::from_trace_file(DynamicTraceFile::compact_v2(
+            &[skipped_a, skipped_b],
+            3.0,
+            "3.12".to_owned(),
+            verified.to_owned(),
+        ));
+        assert!(trace_graph_inputs_changed_for_traces(
+            &existing_verified,
+            &[warm_a, warm_b],
+            2,
+            "",
+        ));
+    }
+
+    #[test]
+    fn load_worktree_trace_index_fast_path_matches_stamped_local_and_shared() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let local_path = tmp.path().join("dynamic_traces.json");
+        let shared_path = tmp.path().join("dynamic_traces_shared.json");
+        let trace = DynamicTestTrace {
+            nodeid: "tests/test_a.py::test_x".to_owned(),
+            file_path: "tests/test_a.py".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 1.0,
+            taint_reasons: vec!["dynamic:environ_iter".to_owned()],
+            call_monitoring_skipped: true,
+            ..DynamicTestTrace::default()
+        };
+        let stamp = "abcdef0123456789";
+        write_trace_file(
+            &local_path,
+            std::slice::from_ref(&trace),
+            12.0,
+            "3.12.10",
+            "",
+            TraceDestination::Worktree(stamp),
+        )
+        .expect("write worktree trace");
+        write_trace_file(
+            &shared_path,
+            std::slice::from_ref(&trace),
+            12.0,
+            "3.12.10",
+            "",
+            TraceDestination::Shared,
+        )
+        .expect("write shared trace");
+
+        let local_raw = read_trace_text(&local_path);
+        let loaded = load_worktree_trace_index(local_raw, &shared_path);
+        assert!(loaded.local_valid);
+        assert!(loaded.local_had_all_indexed_nodeids);
+        assert!(loaded.shared_matches_local);
+        assert_eq!(loaded.local_stamp.as_deref(), Some(stamp));
+        assert_eq!(loaded.local_backend.as_deref(), Some(""));
+        assert_eq!(loaded.local_python_version.as_deref(), Some("3.12.10"));
+        assert_eq!(loaded.index.trace_count, 1);
+
+        // If shared carries an extra node ID from another checkout, neither fast-skip flag holds.
+        let extra = DynamicTestTrace {
+            nodeid: "tests/test_b.py::test_y".to_owned(),
+            file_path: "tests/test_b.py".to_owned(),
+            outcome: "passed".to_owned(),
+            duration_ms: 1.0,
+            call_monitoring_skipped: true,
+            ..DynamicTestTrace::default()
+        };
+        write_trace_file(
+            &shared_path,
+            &[trace, extra],
+            12.0,
+            "3.12.10",
+            "",
+            TraceDestination::Shared,
+        )
+        .expect("write expanded shared trace");
+        let loaded_diff = load_worktree_trace_index(read_trace_text(&local_path), &shared_path);
+        assert!(loaded_diff.local_valid);
+        assert!(!loaded_diff.local_had_all_indexed_nodeids);
+        assert!(!loaded_diff.shared_matches_local);
+        assert_eq!(loaded_diff.index.trace_count, 2);
+    }
+
+    #[test]
+    fn collect_permanently_tainted_files_includes_zero_static_key_file_with_module_taint() {
+        let mut tree = InMemoryTree::default();
+        tree.insert(
+            "pkg/__init__.py",
+            "import os\nROOT = os.path.abspath(os.getcwd())\n"
+                .as_bytes()
+                .to_vec(),
+        );
+        tree.insert(
+            "tests/test_regular.py",
+            "import pkg\ndef test_ok():\n    assert pkg.ROOT\n"
+                .as_bytes()
+                .to_vec(),
+        );
+        // Platform-gated tests have zero top-level static `def test_*` entries in `keys`,
+        // but unconditionally import `pkg` (`call:cwd_abspath`).
+        tree.insert(
+            "tests/test_platform_gated.py",
+            "import sys\nimport pkg\nif sys.platform == 'win32':\n    def test_win():\n        assert pkg.ROOT\n"
+                .as_bytes()
+                .to_vec(),
+        );
+        // Clean 0-static-key file with no permanent module taint must NOT be marked tainted.
+        tree.insert(
+            "tests/test_clean_gated.py",
+            "import sys\nif sys.platform == 'win32':\n    def test_win_clean():\n        assert True\n"
+                .as_bytes()
+                .to_vec(),
+        );
+
+        let graph = DependencyGraph::build(&tree, None, GraphConfig::default());
+        let env = BTreeMap::new();
+        let keys: BTreeMap<String, TestCacheKeyRecord> = graph
+            .compute_all_cache_keys(&env, ConfidenceTier::StrictImpacted)
+            .into_iter()
+            .map(|r| (r.nodeid.clone(), r))
+            .collect();
+        assert!(
+            keys.values()
+                .all(|r| r.file_path == "tests/test_regular.py"),
+            "expected only test_regular.py to have static keys, got {keys:?}"
+        );
+
+        let tainted = collect_permanently_tainted_files(
+            &graph,
+            &[
+                "tests/test_regular.py".to_owned(),
+                "tests/test_platform_gated.py".to_owned(),
+                "tests/test_clean_gated.py".to_owned(),
+            ],
+            &keys,
+            None,
+            false,
+        );
+        assert!(tainted.contains("tests/test_regular.py"), "{tainted:?}");
+        assert!(
+            tainted.contains("tests/test_platform_gated.py"),
+            "0-static-key file with permanent module taint must be marked permanently tainted: {tainted:?}"
+        );
+        assert!(
+            !tainted.contains("tests/test_clean_gated.py"),
+            "0-static-key file without permanent module taint must stay traced: {tainted:?}"
         );
     }
 }

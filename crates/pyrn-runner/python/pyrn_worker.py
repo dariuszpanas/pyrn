@@ -518,13 +518,29 @@ def main() -> int:
     import types
 
     capture_boot_trace = bool(cfg.get("capture_boot_trace", True))
+    raw_boot_rl = cfg.get("reflect_symbol_lines")
+    skip_boot_monitoring = (
+        capture_boot_trace
+        and isinstance(raw_boot_rl, dict)
+        and "\0skip-monitoring:v1" in raw_boot_rl
+    )
     raw_root = Path(os.path.abspath(cfg["project_root"]))
     if capture_boot_trace:
         _trace_support()
+        if skip_boot_monitoring:
+            _TRACE._install_audit_hook()
     else:
         os.environ.pop("PYRN_FOLLOW_PYTHON_CHILDREN", None)
-    early_assets = _TRACE._EarlyPytestAssets(project_root, raw_root) if capture_boot_trace else None
-    with (_TRACE._capture_early_pytest_assets(early_assets) if capture_boot_trace else contextlib.nullcontext()):
+    early_assets = (
+        _TRACE._EarlyPytestAssets(project_root, raw_root)
+        if capture_boot_trace and not skip_boot_monitoring
+        else None
+    )
+    with (
+        _TRACE._capture_early_pytest_assets(early_assets)
+        if early_assets is not None
+        else contextlib.nullcontext()
+    ):
         import _pytest
         import pytest
         from _pytest.config import _prepareconfig
@@ -1031,7 +1047,7 @@ def main() -> int:
     conftest_state = {
         plugin: _state._conftest_state(plugin, project_root)
         for plugin in getattr(plugin_manager, "_conftest_plugins", ())
-    } if capture_boot_trace else {}
+    } if capture_boot_trace and not skip_boot_monitoring else {}
     baseline_plugins: set[int] = {id(p) for p in plugin_manager.get_plugins()}
     saw_dynamic_plugin_register = False
     trace_for_seed_only = False
@@ -1081,7 +1097,7 @@ def main() -> int:
         if not is_repo_conftest:
             _plugin_changed()
         result = orig_pm_register(plugin, name=name)
-        if is_repo_conftest and capture_boot_trace and plugin not in conftest_state:
+        if is_repo_conftest and capture_boot_trace and not skip_boot_monitoring and plugin not in conftest_state:
             conftest_state[plugin] = _state._conftest_state(plugin, project_root)
         return result
 
@@ -1126,7 +1142,7 @@ def main() -> int:
     env_data = getattr(boot_environ, "_data", None)
     boot_env = env_data.copy() if type(env_data) is dict else None
     _TRACE._UNSAFE_ENV_WRITE = False
-    if capture_boot_trace and boot_env is not None:
+    if capture_boot_trace and not skip_boot_monitoring and boot_env is not None:
         _TRACE._BOOT_ENV = (boot_environ, boot_environb, env_data, boot_env)
 
     # Pytest restores sys.stdout/stderr between phases, but reuses the same
@@ -1169,7 +1185,12 @@ def main() -> int:
     # Omitting the field tells the daemon to recycle this worker before reuse.
     # Retained early data reads have no per-request version proof in the daemon.
     retained = tracer._retained_collection_cap if tracer is not None else None
-    if capture_boot_trace and not early_boot_requires_restart and not (retained.listed_dirs or retained.taint_reasons):
+    if (
+        capture_boot_trace
+        and not skip_boot_monitoring
+        and not early_boot_requires_restart
+        and not (retained.listed_dirs or retained.taint_reasons)
+    ):
         absent_assets = sorted(tracer._boot_absent_assets)
         if len(json.dumps(absent_assets, separators=(",", ":"), ensure_ascii=True)) <= 48 * 1024:
             hello["boot_absent_assets"] = absent_assets

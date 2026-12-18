@@ -7,8 +7,8 @@ use crate::discovery::compute_migrations_hash;
 use crate::isolation::{CacheLayout, clean_canonical_path};
 use crate::protocol::{
     BottleneckHint, BottleneckSeverity, CompactReceipt, ConfidenceTier, CrashCapsule,
-    DaemonResponse, ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent, TestOutcome,
-    TestRecord, WorkerStats,
+    DaemonResponse, ExecVerdict, ResourceLane, RunMetrics, RunReport, SlotRole, StreamEvent,
+    TestOutcome, TestRecord, WorkerStats,
 };
 use crate::resources::{ResourceBudget, detect_worker_budget};
 use crate::supervisor::emit_stream;
@@ -1339,6 +1339,7 @@ pub fn build_compact_receipt(
     let empty_suffix = if report.total_collected == 0
         && report.tests_cached == 0
         && report.collection_errors.is_empty()
+        && (report.verdict != ExecVerdict::Pass || report.exit_code != 0)
     {
         " no_tests_collected=true"
     } else {
@@ -2365,6 +2366,42 @@ mod tests {
         let custom_line = format_metrics_kv(&rep, "CUSTOM_METRIC");
         assert!(custom_line.starts_with("CUSTOM_METRIC "));
         assert!(custom_line.contains("workers_selected=16"));
+    }
+
+    #[test]
+    fn compact_receipt_omits_no_tests_collected_on_passing_zero_impact_run() {
+        let mut passing_zero = empty_report(
+            "cold",
+            SlotRole::Verify,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "zero_impact",
+            12,
+            0,
+        );
+        passing_zero.verdict = ExecVerdict::Pass;
+        passing_zero.exit_code = 0;
+        let (pass_receipt, _) = build_compact_receipt(&passing_zero, &"a".repeat(64));
+        assert!(
+            pass_receipt.summary.starts_with("pass "),
+            "got: {}",
+            pass_receipt.summary
+        );
+        assert!(
+            !pass_receipt.summary.contains("no_tests_collected=true"),
+            "passing zero-impact receipt should not append no_tests_collected=true: {}",
+            pass_receipt.summary
+        );
+
+        let mut failed_empty = passing_zero;
+        failed_empty.verdict = ExecVerdict::Failed;
+        failed_empty.exit_code = 5;
+        let (fail_receipt, _) = build_compact_receipt(&failed_empty, &"a".repeat(64));
+        assert!(
+            fail_receipt.summary.contains("no_tests_collected=true"),
+            "failing empty-selection receipt must retain no_tests_collected=true: {}",
+            fail_receipt.summary
+        );
     }
 
     #[test]

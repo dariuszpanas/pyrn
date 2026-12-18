@@ -1808,10 +1808,23 @@ fn cli_tia_disjoint_filter_empty_is_zero_impact_and_full_or_unfiltered_fails_clo
         assert_eq!(parsed["impact"]["total_test_files"], 2);
         assert_eq!(parsed["receipt"]["verdict"], "pass");
         assert_eq!(parsed["receipt"]["tests_total"], 0);
+        let summary = parsed["receipt"]["summary"]
+            .as_str()
+            .expect("receipt summary");
+        assert!(
+            summary.starts_with("pass ") && !summary.contains("no_tests_collected=true"),
+            "backend={backend}: passing disjoint TIA zero-impact summary must omit no_tests_collected=true: {summary}"
+        );
         let receipt_file: serde_json::Value =
             serde_json::from_slice(&fs::read(&receipt_path).unwrap()).expect("valid receipt file");
         assert_eq!(receipt_file["verdict"], "pass");
         assert_eq!(receipt_file["tests_total"], 0);
+        assert!(
+            receipt_file["summary"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("pass ") && !s.contains("no_tests_collected=true")),
+            "backend={backend}: receipt file summary must omit no_tests_collected=true: {receipt_file}"
+        );
     }
 
     // `--allow-empty` must also keep `empty_selection: false` on disjoint TIA runs.
@@ -2251,6 +2264,12 @@ fn cli_tia_disjoint_filter_empty_is_zero_impact_and_full_or_unfiltered_fails_clo
     assert_eq!(fallback_json["ok"], false);
     assert_eq!(fallback_json["empty_selection"], true);
     assert_eq!(fallback_json["impact"]["effective_tier"], "full_verified");
+    assert!(
+        fallback_json["receipt"]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("no_tests_collected=true")),
+        "failing empty fallback receipt must keep no_tests_collected=true: {fallback_json}"
+    );
     fs::write(repo.path().join("unmapped_runtime.cfg"), "mode=v1\n").unwrap();
 
     // 11. Impacted file with module-level skip (0 collected, 0 deselected):

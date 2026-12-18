@@ -3917,3 +3917,229 @@ def test_04_clean_reuses_outer_after_db_only(outer_after_db_fixture):
         run2.report.results
     );
 }
+
+#[tokio::test]
+async fn warm_all_call_skipped_environ_iter_cache_run_skips_trace_rewrites() {
+    let Some(python) = test_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    write_rel(&repo, "pytest.ini", "[pytest]\ntestpaths = tests\n");
+    // Simulate Pydantic's pattern: tests are statically clean (so `\0suspend-tainted-tail:v1` is
+    // active) and every test triggers `dynamic:environ_iter` mid-item suspension -> all emitted
+    // `report.traces` have `call_monitoring_skipped = true` and `monitoring_backend = ""`.
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os
+import pytest
+
+@pytest.fixture(autouse=True)
+def scan_env_keys():
+    _ = list(os.environ)
+"#,
+    );
+    write_rel(&repo, "data.txt", "v1\n");
+    write_rel(
+        &repo,
+        "tests/test_env_a.py",
+        r#"def test_one():
+    assert 1 + 1 == 2
+"#,
+    );
+    write_rel(
+        &repo,
+        "tests/test_env_b.py",
+        r#"def test_two():
+    assert 2 + 2 == 4
+"#,
+    );
+
+    let cache_dir = tmp.path().join("cache");
+    let mut opts = base_options(tmp.path(), &repo, &python);
+    opts.run.cache_dir = Some(cache_dir.clone());
+    opts.run.tier = ConfidenceTier::StrictImpacted;
+    opts.cache = true;
+
+    // Run 1 (cold): persists both worktree and shared trace files with `monitoring_backend = ""`
+    // and every record marked `call_monitoring_skipped = true`.
+    let run1 = execute_unified_run(&opts).await.expect("cold run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report.results);
+    assert_eq!(run1.report.passed, 2, "{:?}", run1.report.results);
+    assert_eq!(run1.cache_seeded, 0, "{:?}", run1.report.traces);
+    assert_eq!(run1.report.traces.len(), 2, "{:?}", run1.report.traces);
+    assert!(
+        run1.report
+            .traces
+            .iter()
+            .all(|tr| tr.call_monitoring_skipped
+                && tr.taint_reasons.iter().any(|r| r == "dynamic:environ_iter")),
+        "expected all traces to suspend on dynamic:environ_iter: {:?}",
+        run1.report.traces
+    );
+
+    let trace_files = collect_trace_json_files(&cache_dir);
+    assert!(
+        trace_files.len() >= 2,
+        "expected both worktree and shared dynamic_traces*.json, got {trace_files:?}"
+    );
+    let sentinel_mtime =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let mut snapshots = Vec::new();
+    for path in &trace_files {
+        let bytes = fs::read(path).expect("read trace bytes");
+        let parsed: pyrn_core::DynamicTraceFile =
+            serde_json::from_slice(&bytes).expect("parse persisted trace");
+        assert_eq!(parsed.monitoring_backend, "", "{}", path.display());
+        assert_eq!(parsed.tests.len(), 2, "{}", path.display());
+        assert!(
+            parsed.tests.iter().all(|tr| tr.call_monitoring_skipped),
+            "{}: {:?}",
+            path.display(),
+            parsed.tests
+        );
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open trace for sentinel mtime");
+        file.set_modified(sentinel_mtime)
+            .expect("set sentinel mtime");
+        let recorded_mtime = fs::metadata(path)
+            .expect("trace metadata")
+            .modified()
+            .expect("modified time");
+        snapshots.push((path.clone(), recorded_mtime, bytes));
+    }
+
+    // Run 2 (warm unchanged): must NOT rewrite either worktree or shared `dynamic_traces*.json`
+    // and must keep `cas_store_ms` minimal.
+    let run2 = execute_unified_run(&opts).await.expect("warm run 2");
+    assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report.results);
+    assert_eq!(run2.report.passed, 2, "{:?}", run2.report.results);
+    assert_eq!(run2.report.traces.len(), 2, "{:?}", run2.report.traces);
+    assert!(
+        run2.report
+            .traces
+            .iter()
+            .all(|tr| tr.call_monitoring_skipped),
+        "{:?}",
+        run2.report.traces
+    );
+    for (path, before_mtime, before_bytes) in &snapshots {
+        let after_mtime = fs::metadata(path)
+            .expect("trace metadata after warm")
+            .modified()
+            .expect("modified time after warm");
+        let after_bytes = fs::read(path).expect("trace bytes after warm");
+        assert_eq!(
+            &after_mtime,
+            before_mtime,
+            "warm all-call-skipped run must not rewrite {}",
+            path.display()
+        );
+        assert_eq!(
+            &after_bytes,
+            before_bytes,
+            "warm all-call-skipped run altered bytes of {}",
+            path.display()
+        );
+    }
+
+    // Run 3 (edited test adds an asset read): MUST rewrite BOTH worktree and shared trace files
+    // with the updated trace evidence.
+    write_rel(
+        &repo,
+        "tests/test_env_a.py",
+        r#"def test_one():
+    with open("data.txt", encoding="utf-8") as fh:
+        assert fh.read().strip() == "v1"
+"#,
+    );
+    let run3 = execute_unified_run(&opts).await.expect("edited run 3");
+    assert_eq!(run3.report.exit_code, 0, "{:?}", run3.report.results);
+    for (path, before_mtime, _) in &snapshots {
+        let after_mtime = fs::metadata(path)
+            .expect("trace metadata after edit")
+            .modified()
+            .expect("modified time after edit");
+        assert_ne!(
+            &after_mtime,
+            before_mtime,
+            "edited test must rewrite {}",
+            path.display()
+        );
+        let parsed = DynamicTraceIndex::load_json(path).expect("reload updated trace");
+        let tr = parsed
+            .by_nodeid
+            .get("tests/test_env_a.py::test_one")
+            .expect("test_one trace");
+        assert!(
+            tr.read_assets.iter().any(|a| a == "data.txt"),
+            "updated trace in {} must record new asset read: {tr:?}",
+            path.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn permanently_tainted_suite_with_platform_gated_zero_static_file_skips_tracing() {
+    let Some(python) = test_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    write_rel(&repo, "pytest.ini", "[pytest]\ntestpaths = tests\n");
+    write_rel(
+        &repo,
+        "pkg/__init__.py",
+        "import os\nCWD_ROOT = os.path.abspath(os.getcwd())\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_main.py",
+        "import pkg\n\ndef test_regular():\n    assert pkg.CWD_ROOT\n",
+    );
+    // Platform-gated tests produce zero static top-level `def test_*` entries in the graph,
+    // yet unconditionally import `pkg` (`call:cwd_abspath`).
+    write_rel(
+        &repo,
+        "tests/test_gated.py",
+        r#"import sys
+import pkg
+
+if sys.platform != "nonexistent_os":
+    def test_dynamic_gated():
+        assert pkg.CWD_ROOT
+"#,
+    );
+
+    let cache_dir = tmp.path().join("cache");
+    let mut opts = base_options(tmp.path(), &repo, &python);
+    opts.run.cache_dir = Some(cache_dir.clone());
+    opts.run.tier = ConfidenceTier::StrictImpacted;
+    opts.cache = true;
+
+    for label in ["cold", "warm"] {
+        let outcome = execute_unified_run(&opts).await.expect(label);
+        assert_eq!(
+            outcome.report.exit_code, 0,
+            "{label}: {:?}",
+            outcome.report.results
+        );
+        assert_eq!(
+            outcome.report.passed, 2,
+            "{label}: {:?}",
+            outcome.report.results
+        );
+        assert!(
+            outcome.report.traces.is_empty(),
+            "{label}: permanently tainted suite with gated 0-static-key file must skip tracing: {:?}",
+            outcome.report.traces
+        );
+        assert!(
+            collect_trace_json_files(&cache_dir).is_empty(),
+            "{label}: must not persist trace files when skip_seed_trace is active"
+        );
+    }
+}

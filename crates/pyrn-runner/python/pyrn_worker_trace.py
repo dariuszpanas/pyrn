@@ -1970,6 +1970,7 @@ class _WorkerTracer:
             _rn if _rn.endswith(os.sep) else _rn + os.sep,
         )
         self._installed = False
+        self._monitoring_setup_done = False
         self._full_suspend_depth: int = 0
         self._call_suspend_depth: int = 0
         self._item_suspended: bool = False
@@ -2239,7 +2240,7 @@ class _WorkerTracer:
 
     def begin_boot_capture(self) -> None:
         self.install()
-        self.collect_cap = self._boot_collect_cap
+        self.collect_cap = None if self._skip_monitoring else self._boot_collect_cap
 
     def end_boot_capture(self) -> None:
         self.collect_cap = None
@@ -2247,30 +2248,18 @@ class _WorkerTracer:
     def begin_collect(self) -> None:
         self.active = None
         self._calls.reset_pending()
-        self.collect_cap = self._unit_collect_cap = _CollectionCapture()
+        self._unit_collect_cap = _CollectionCapture()
+        self.collect_cap = None if self._skip_monitoring else self._unit_collect_cap
         self.collection_reflections = 0
         self._unit_suspended_monitoring = False
 
     def end_collect(self) -> None:
         self.collect_cap = None
 
-    def install(self) -> None:
-        global _ACTIVE_TRACER
-        _ACTIVE_TRACER = self
-        if self._installed:
-            self._paused = False
-            self._item_suspended = False
-            self._sync_monitoring_mode()
-            return
-        self._installed = True
-        self._paused = False
-        self._item_suspended = False
-        if _getframe is None:
-            self._set_backend()
-            return
+    def _setup_monitoring_hooks(self) -> None:
+        self._monitoring_setup_done = True
         # Compute path prefixes before enabling hooks that use them.
         _ = self.benign_external_prefixes, self.non_benign_venv_src_prefixes
-        _install_audit_hook()
         _install_environ_read_proxy()
         monitor = sys.monitoring
         for slot in (5, 4, 3, 2):
@@ -2281,6 +2270,26 @@ class _WorkerTracer:
             self.tool_id = slot
             self._sync_monitoring_mode()
             break
+
+    def install(self) -> None:
+        global _ACTIVE_TRACER
+        _ACTIVE_TRACER = self
+        if self._installed:
+            self._paused = False
+            self._item_suspended = False
+            if not self._skip_monitoring and not self._monitoring_setup_done:
+                self._setup_monitoring_hooks()
+            self._sync_monitoring_mode()
+            return
+        self._installed = True
+        self._paused = False
+        self._item_suspended = False
+        if _getframe is None:
+            self._set_backend()
+            return
+        _install_audit_hook()
+        if not self._skip_monitoring:
+            self._setup_monitoring_hooks()
         self._set_backend()
 
     def _set_backend(self) -> None:
@@ -2461,6 +2470,7 @@ class _WorkerTracer:
                 monitor.set_local_events(slot, _CHILD_RUN, 0)
             monitor.free_tool_id(slot)
         self._installed = False
+        self._monitoring_setup_done = False
         self._monitoring_mode = "off"
         self._repo_only_disabled_any = False
         self._full_suspend_depth = 0
