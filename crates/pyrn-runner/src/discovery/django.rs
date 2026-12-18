@@ -279,6 +279,58 @@ impl<'a> TransactionalDjangoFinder<'a> {
         }
     }
 
+    fn is_param_call_ref(expr: &Expr) -> bool {
+        match expr {
+            Expr::Attribute(attr) => attr.attr.as_str() == "param",
+            Expr::Name(name) => name.id.as_str() == "param",
+            _ => false,
+        }
+    }
+
+    fn is_non_django_pytest_mark_ref(&self, expr: &Expr) -> bool {
+        let Expr::Attribute(attr) = expr else {
+            return false;
+        };
+        if self.is_django_db_mark_ref(expr) {
+            return false;
+        }
+        matches!(
+            attr.value.as_ref(),
+            Expr::Name(n) if n.id.as_str() == "mark"
+        ) || matches!(
+            attr.value.as_ref(),
+            Expr::Attribute(parent) if parent.attr.as_str() == "mark"
+        )
+    }
+
+    fn marks_expr_may_override_django_db(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::NoneLiteral(_) => false,
+            Expr::List(list) => list
+                .elts
+                .iter()
+                .any(|elt| self.marks_expr_may_override_django_db(elt)),
+            Expr::Tuple(tuple) => tuple
+                .elts
+                .iter()
+                .any(|elt| self.marks_expr_may_override_django_db(elt)),
+            Expr::Call(call) => {
+                if self.is_django_db_mark_ref(call.func.as_ref()) {
+                    !self.classify_django_db_call(call).1
+                } else {
+                    !self.is_non_django_pytest_mark_ref(call.func.as_ref())
+                }
+            }
+            other => {
+                if self.is_django_db_mark_ref(other) {
+                    true
+                } else {
+                    !self.is_non_django_pytest_mark_ref(other)
+                }
+            }
+        }
+    }
+
     fn is_transactional_base_expr(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Name(name) => {
@@ -434,10 +486,6 @@ impl<'a> TransactionalDjangoFinder<'a> {
             }
         }
         (may_tx, proven_tx)
-    }
-
-    fn call_is_transactional_django_db(&self, call: &ExprCall) -> bool {
-        self.classify_django_db_call(call).0
     }
 
     /// Inspect a direct decorator list (not nested inside `parametrize`) for:
@@ -825,7 +873,10 @@ impl<'a> TransactionalDjangoFinder<'a> {
             TopLevelTestItem::Function {
                 direct_tx_mark,
                 unconditional_fixture_roots,
-            } => *direct_tx_mark || self.roots_provably_transactional(unconditional_fixture_roots),
+            } => {
+                (*direct_tx_mark && !self.has_explicit_ordinary_django_db_mark)
+                    || self.roots_provably_transactional(unconditional_fixture_roots)
+            }
             TopLevelTestItem::Class {
                 direct_tx_base,
                 direct_tx_mark,
@@ -836,7 +887,9 @@ impl<'a> TransactionalDjangoFinder<'a> {
                 has_conditional_members,
             } => {
                 if *direct_tx_base
-                    || (*direct_tx_mark && !*has_ordinary_method_override)
+                    || (*direct_tx_mark
+                        && !*has_ordinary_method_override
+                        && !self.has_explicit_ordinary_django_db_mark)
                     || (!*has_non_object_bases
                         && !self.has_dynamic_class_fixture
                         && self.roots_provably_transactional(unconditional_class_fixture_roots))
@@ -847,7 +900,8 @@ impl<'a> TransactionalDjangoFinder<'a> {
                     return false;
                 }
                 methods.iter().all(|(method_tx, method_roots)| {
-                    *method_tx || self.roots_provably_transactional(method_roots)
+                    (*method_tx && !self.has_explicit_ordinary_django_db_mark)
+                        || self.roots_provably_transactional(method_roots)
                 })
             }
         });
@@ -929,7 +983,16 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                 }
             }
             Stmt::Assign(assign) => {
-                self.visit_expr(&assign.value);
+                let is_plain_mark_alias = !self.in_class
+                    && !self.in_function
+                    && assign
+                        .targets
+                        .iter()
+                        .all(|t| matches!(t, Expr::Name(n) if n.id.as_str() != "pytestmark"))
+                    && self.is_django_db_mark_ref(&assign.value);
+                if !is_plain_mark_alias {
+                    self.visit_expr(&assign.value);
+                }
                 for target in &assign.targets {
                     if let Expr::Name(n) = target {
                         let name = n.id.as_str();
@@ -957,7 +1020,13 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
             }
             Stmt::AnnAssign(assign) => {
                 if let Some(value) = &assign.value {
-                    self.visit_expr(value);
+                    let is_plain_mark_alias = !self.in_class
+                        && !self.in_function
+                        && matches!(assign.target.as_ref(), Expr::Name(n) if n.id.as_str() != "pytestmark")
+                        && self.is_django_db_mark_ref(value);
+                    if !is_plain_mark_alias {
+                        self.visit_expr(value);
+                    }
                     if let Expr::Name(n) = assign.target.as_ref() {
                         let name = n.id.as_str();
                         if !self.in_class && !self.in_function && name == "pytestmark" {
@@ -1220,14 +1289,40 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
             {
                 self.has_unprovable_collection = true;
             }
-            if self.call_is_transactional_django_db(call) {
-                if let Some(fx) = &mut self.current_fixture {
-                    fx.has_transactional_mark = true;
-                } else {
-                    self.found_direct_tx = true;
+            if Self::is_param_call_ref(call.func.as_ref()) {
+                let has_kwargs_unpack = call.arguments.keywords.iter().any(|k| k.arg.is_none());
+                if has_kwargs_unpack
+                    || call
+                        .arguments
+                        .find_keyword("marks")
+                        .is_some_and(|kw| self.marks_expr_may_override_django_db(&kw.value))
+                {
+                    self.has_explicit_ordinary_django_db_mark = true;
                 }
             }
+            if self.is_django_db_mark_ref(call.func.as_ref()) {
+                let (may_tx, proven_tx) = self.classify_django_db_call(call);
+                if may_tx {
+                    if let Some(fx) = &mut self.current_fixture {
+                        fx.has_transactional_mark = true;
+                    } else {
+                        self.found_direct_tx = true;
+                    }
+                }
+                if !proven_tx {
+                    self.has_explicit_ordinary_django_db_mark = true;
+                }
+                for arg in &call.arguments.args {
+                    self.visit_expr(arg);
+                }
+                for kw in &call.arguments.keywords {
+                    self.visit_expr(&kw.value);
+                }
+                return;
+            }
             self.record_fixture_request_call(call);
+        } else if self.is_django_db_mark_ref(expr) {
+            self.has_explicit_ordinary_django_db_mark = true;
         }
         visitor::walk_expr(self, expr);
     }
@@ -1596,6 +1691,92 @@ mod tests {
             TransactionalDjangoClassification {
                 has_transactional_django_db: true,
                 all_tests_transactional: false,
+            }
+        );
+        // Parameter-level ordinary `django_db` overrides (`transaction=False`, bare `django_db`,
+        // `django_db()`, or dynamic `marks=...`) under module-, class-, or function-level
+        // transactional markers must keep `all_tests_transactional = false`.
+        for src in [
+            concat!(
+                "pytestmark = pytest.mark.django_db(transaction=True)\n",
+                "@pytest.mark.parametrize('x', [\n",
+                "    pytest.param(1),\n",
+                "    pytest.param(2, marks=pytest.mark.django_db(transaction=False)),\n",
+                "])\n",
+                "def test_p(x): pass\n",
+            ),
+            concat!(
+                "pytestmark = pytest.mark.django_db(transaction=True)\n",
+                "@pytest.mark.parametrize('x', [\n",
+                "    pytest.param(1, marks=pytest.mark.django_db),\n",
+                "])\n",
+                "def test_p(x): pass\n",
+            ),
+            concat!(
+                "pytestmark = pytest.mark.django_db(transaction=True)\n",
+                "@pytest.mark.parametrize('x', [\n",
+                "    pytest.param(1, marks=[pytest.mark.django_db()]),\n",
+                "])\n",
+                "def test_p(x): pass\n",
+            ),
+            concat!(
+                "pytestmark = pytest.mark.django_db(transaction=True)\n",
+                "@pytest.mark.parametrize('x', [\n",
+                "    pytest.param(1, marks=DYNAMIC_MARKS),\n",
+                "])\n",
+                "def test_p(x): pass\n",
+            ),
+            concat!(
+                "@pytest.mark.django_db(transaction=True)\n",
+                "@pytest.mark.parametrize('x', [\n",
+                "    pytest.param(1),\n",
+                "    pytest.param(2, marks=pytest.mark.django_db(transaction=False)),\n",
+                "])\n",
+                "def test_fn_override(x): pass\n",
+            ),
+            concat!(
+                "@pytest.mark.django_db(transaction=True)\n",
+                "class TestParamOverride:\n",
+                "    @pytest.mark.parametrize('x', [\n",
+                "        pytest.param(1, marks=pytest.mark.django_db),\n",
+                "    ])\n",
+                "    def test_p(self, x): pass\n",
+            ),
+        ] {
+            assert_eq!(
+                classify(src),
+                TransactionalDjangoClassification {
+                    has_transactional_django_db: true,
+                    all_tests_transactional: false,
+                },
+                "expected mixed classification for:\n{src}"
+            );
+        }
+        // Non-django parameter marks (e.g. `pytest.mark.slow`) and aliased transactional marks
+        // must remain pure transactional.
+        assert_eq!(
+            classify(concat!(
+                "pytestmark = pytest.mark.django_db(transaction=True)\n",
+                "@pytest.mark.parametrize('x', [\n",
+                "    pytest.param(1, marks=pytest.mark.slow),\n",
+                "    pytest.param(2, marks=[pytest.mark.xfail(reason='ok')]),\n",
+                "])\n",
+                "def test_p(x): pass\n",
+            )),
+            TransactionalDjangoClassification {
+                has_transactional_django_db: true,
+                all_tests_transactional: true,
+            }
+        );
+        assert_eq!(
+            classify(concat!(
+                "tx_db = pytest.mark.django_db\n",
+                "@tx_db(True)\n",
+                "def test_alias(): pass\n",
+            )),
+            TransactionalDjangoClassification {
+                has_transactional_django_db: true,
+                all_tests_transactional: true,
             }
         );
     }
