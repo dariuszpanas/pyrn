@@ -11,7 +11,7 @@ pub(super) const UNAMBIGUOUS_TRANSACTIONAL_FIXTURES: &[&str] =
 
 pub(super) const CONTEXTUAL_TRANSACTIONAL_FIXTURE: &str = "live_server";
 
-const TRANSACTIONAL_TESTCASE_BASES: &[&str] = &[
+pub(super) const TRANSACTIONAL_TESTCASE_BASES: &[&str] = &[
     "TransactionTestCase",
     "APITransactionTestCase",
     "LiveServerTestCase",
@@ -56,7 +56,6 @@ pub(crate) struct ConftestTransactionalContext<'a> {
 }
 
 /// Statically detect whether a Python test file uses transactional Django DB semantics.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn has_transactional_django_db(
     content: &str,
     django_context: bool,
@@ -3599,6 +3598,283 @@ mod tests {
             assert!(
                 !f.has_transactional_django_db,
                 "{rel} must remain ordinary when assigned fixture is unused"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_resolves_imported_transactional_testcase_base_classes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/cases")).unwrap();
+        fs::create_dir_all(root.join("tests/sub")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+        fs::write(root.join("tests/__init__.py"), "").unwrap();
+        fs::write(root.join("tests/sub/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("tests/base.py"),
+            concat!(
+                "import pytest\n",
+                "from django.test import TestCase, TransactionTestCase\n",
+                "TxAlias = TransactionTestCase\n",
+                "class OrdinaryCase(TestCase):\n",
+                "    pass\n",
+                "class PlainMixin:\n",
+                "    pass\n",
+                "class DatabaseCase(TransactionTestCase):\n",
+                "    pass\n",
+                "class AliasedTxCase(TxAlias):\n",
+                "    pass\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "class MarkedTxBase:\n",
+                "    pass\n",
+                "@pytest.mark.django_db\n",
+                "class MarkedOrdinaryBase:\n",
+                "    pass\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/mid.py"),
+            concat!(
+                "from tests.base import DatabaseCase, OrdinaryCase\n",
+                "class MidTxCase(DatabaseCase):\n",
+                "    pass\n",
+                "class MidOrdinaryCase(OrdinaryCase):\n",
+                "    pass\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/cases/__init__.py"),
+            "from ..base import DatabaseCase, OrdinaryCase\n",
+        )
+        .unwrap();
+
+        // 1-hop `from tests.base import DatabaseCase` (without explicit `@pytest.mark.django_db`).
+        fs::write(
+            root.join("tests/test_one_hop.py"),
+            concat!(
+                "from tests.base import DatabaseCase\n",
+                "class TestOneHop(DatabaseCase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        // 2-hop inheritance `MidTxCase -> DatabaseCase -> TransactionTestCase`.
+        fs::write(
+            root.join("tests/test_two_hop.py"),
+            concat!(
+                "from tests.mid import MidTxCase\n",
+                "class TestTwoHop(MidTxCase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        // Aliased import `from tests.base import DatabaseCase as DBBase`.
+        fs::write(
+            root.join("tests/test_aliased_import.py"),
+            concat!(
+                "from tests.base import DatabaseCase as DBBase\n",
+                "class TestAliased(DBBase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        // `import tests.base` dotted base.
+        fs::write(
+            root.join("tests/test_mod_import.py"),
+            concat!(
+                "import tests.base\n",
+                "class TestMod(tests.base.DatabaseCase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        // `import tests.base as tb` dotted base.
+        fs::write(
+            root.join("tests/test_mod_alias.py"),
+            concat!(
+                "import tests.base as tb\n",
+                "class TestModAlias(tb.DatabaseCase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        // Relative import `from .base import DatabaseCase` and `from ..base import DatabaseCase`.
+        fs::write(
+            root.join("tests/test_rel_one.py"),
+            concat!(
+                "from .base import DatabaseCase\n",
+                "class TestRelOne(DatabaseCase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/sub/test_rel_two.py"),
+            concat!(
+                "from ..base import DatabaseCase\n",
+                "class TestRelTwo(DatabaseCase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        // Re-export through `tests/cases/__init__.py`.
+        fs::write(
+            root.join("tests/test_reexport.py"),
+            concat!(
+                "from tests.cases import DatabaseCase\n",
+                "class TestReexport(DatabaseCase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        // Wildcard import + module-level alias + marked base class.
+        fs::write(
+            root.join("tests/test_wildcard.py"),
+            concat!(
+                "from tests.base import *\n",
+                "class TestWild(AliasedTxCase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_marked_base.py"),
+            concat!(
+                "from tests.base import MarkedTxBase\n",
+                "class TestMarkedBase(MarkedTxBase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+
+        // Ordinary bases MUST stay non-transactional!
+        fs::write(
+            root.join("tests/test_ordinary_one_hop.py"),
+            concat!(
+                "import pytest\n",
+                "from tests.base import OrdinaryCase, PlainMixin\n",
+                "@pytest.mark.django_db\n",
+                "class TestOrd(OrdinaryCase, PlainMixin):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_ordinary_two_hop.py"),
+            concat!(
+                "import pytest\n",
+                "from tests.mid import MidOrdinaryCase\n",
+                "@pytest.mark.django_db\n",
+                "class TestOrdTwo(MidOrdinaryCase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_ordinary_marked_base.py"),
+            concat!(
+                "import pytest\n",
+                "from tests.base import MarkedOrdinaryBase\n",
+                "@pytest.mark.django_db\n",
+                "class TestOrdMarked(MarkedOrdinaryBase):\n",
+                "    def test_a(self):\n",
+                "        pass\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_type_checking_only.py"),
+            concat!(
+                "import pytest\n",
+                "from typing import TYPE_CHECKING\n",
+                "if TYPE_CHECKING:\n",
+                "    from tests.base import DatabaseCase\n",
+                "    class Stub(DatabaseCase):\n",
+                "        pass\n",
+                "@pytest.mark.django_db\n",
+                "def test_plain():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_cyclic_ordinary.py"),
+            concat!(
+                "import pytest\n",
+                "class A(B):\n",
+                "    pass\n",
+                "class B(A):\n",
+                "    pass\n",
+                "@pytest.mark.django_db\n",
+                "def test_plain():\n",
+                "    assert True\n",
+            ),
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
+        let by_path = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+
+        for rel in [
+            "tests/test_one_hop.py",
+            "tests/test_two_hop.py",
+            "tests/test_aliased_import.py",
+            "tests/test_mod_import.py",
+            "tests/test_mod_alias.py",
+            "tests/test_rel_one.py",
+            "tests/sub/test_rel_two.py",
+            "tests/test_reexport.py",
+            "tests/test_wildcard.py",
+            "tests/test_marked_base.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(
+                f.lane,
+                ResourceLane::SqliteDjango,
+                "{rel} must route to SqliteDjango"
+            );
+            assert!(
+                f.has_transactional_django_db,
+                "{rel} must resolve inherited transactional Django base class"
+            );
+        }
+
+        for rel in [
+            "tests/test_ordinary_one_hop.py",
+            "tests/test_ordinary_two_hop.py",
+            "tests/test_ordinary_marked_base.py",
+            "tests/test_type_checking_only.py",
+            "tests/test_cyclic_ordinary.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(f.lane, ResourceLane::SqliteDjango, "{rel}");
+            assert!(
+                !f.has_transactional_django_db,
+                "{rel} must stay ordinary (non-transactional)"
             );
         }
     }
