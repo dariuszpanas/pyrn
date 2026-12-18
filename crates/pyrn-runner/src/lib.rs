@@ -196,8 +196,28 @@ pub struct UnifiedRunOutcome {
     /// True when `--cache` was enabled but CAS reads were bypassed fail-closed (e.g. TIA
     /// `FullVerified` fallback or un-fingerprintable runtime environment).
     pub cas_reads_bypassed: bool,
+    /// True when `--tia` legitimately yielded zero tests to execute (either 0 impacted files
+    /// overall, or a TIA-narrowed subset whose intersection with an active item filter or
+    /// pytest deselection was empty).
+    pub tia_zero_impact: bool,
     /// Concrete execution backend selected for this run (`BackendMode::Pyrn` or `BackendMode::Pytest`).
     pub backend: BackendMode,
+}
+
+impl UnifiedRunOutcome {
+    /// True when `--tia` legitimately yielded zero tests to execute (0 impacted files overall,
+    /// or a TIA-narrowed subset filtered empty by an active item filter or pytest deselection).
+    #[must_use]
+    pub fn is_tia_zero_impact(&self) -> bool {
+        self.tia_zero_impact || is_tia_zero_impact_run(&self.report, self.impact.as_ref(), false)
+    }
+
+    /// True when the run cleanly collected zero items unexpectedly (neither `--lf --lfnf none`
+    /// nor a legitimate zero-impact TIA run).
+    #[must_use]
+    pub fn is_unexpected_empty_selection(&self) -> bool {
+        !self.is_tia_zero_impact() && unexpected_empty_selection(&self.report, self.impact.as_ref())
+    }
 }
 
 /// Remove a SQLite CAS database, its `-wal`/`-shm` sidecars, and any sibling `dynamic_traces_*.json`
@@ -426,18 +446,67 @@ pub fn is_zero_impact(impact: Option<&ImpactResult>) -> bool {
     })
 }
 
-/// An empty collection is intentional for last-failed skips and zero-impact plans.
+/// True when TIA narrowed the suite to a proper subset of indexed test files
+/// without falling back to `FullVerified`.
+#[must_use]
+pub fn is_tia_narrowed(impact: Option<&ImpactResult>) -> bool {
+    impact.is_some_and(|i| {
+        i.effective_tier != ConfidenceTier::FullVerified
+            && i.total_test_files > 0
+            && i.impacted.len() < i.total_test_files
+    })
+}
+
+/// True when a run cleanly collected zero tests because TIA either impacted zero files
+/// or narrowed the suite to a proper subset whose intersection with an active item filter
+/// (or pytest deselection) was empty.
+#[must_use]
+pub fn is_tia_zero_impact_run(
+    report: &RunReport,
+    impact: Option<&ImpactResult>,
+    item_filter_active: bool,
+) -> bool {
+    is_zero_impact(impact)
+        || (report.total_collected == 0
+            && report.tests_cached == 0
+            && report.collection_errors.is_empty()
+            && is_tia_narrowed(impact)
+            && (item_filter_active || report.deselected > 0))
+}
+
+/// An empty collection is intentional for last-failed skips and zero-impact plans
+/// (including TIA-narrowed runs whose impacted subset was filtered empty).
 #[must_use]
 pub fn unexpected_empty_selection(report: &RunReport, impact: Option<&ImpactResult>) -> bool {
+    unexpected_empty_selection_with_filter(report, impact, false)
+}
+
+/// Like [`unexpected_empty_selection`], additionally taking whether an item-level
+/// pytest filter (`-m`, `-k`, or `--deselect` via CLI, daemon defaults, `addopts`,
+/// or `PYTEST_ADDOPTS`) was active for the run.
+#[must_use]
+pub fn unexpected_empty_selection_with_filter(
+    report: &RunReport,
+    impact: Option<&ImpactResult>,
+    item_filter_active: bool,
+) -> bool {
     report.total_collected == 0
         && report.tests_cached == 0
         && report.collection_errors.is_empty()
         && report.worker_limit_reason != "last_failed_none"
-        && !is_zero_impact(impact)
+        && !is_tia_zero_impact_run(report, impact, item_filter_active)
 }
 
-fn apply_empty_exit_code(report: &mut RunReport, impact: Option<&ImpactResult>, code: u8) {
-    if code != 0 && report.exit_code == 0 && unexpected_empty_selection(report, impact) {
+fn apply_empty_exit_code(
+    report: &mut RunReport,
+    impact: Option<&ImpactResult>,
+    item_filter_active: bool,
+    code: u8,
+) {
+    if code != 0
+        && report.exit_code == 0
+        && unexpected_empty_selection_with_filter(report, impact, item_filter_active)
+    {
         report.exit_code = i32::from(code);
         report.verdict = ExecVerdict::Failed;
     }
@@ -548,6 +617,7 @@ async fn execute_native_pytest_unified(
         cache_seeded: 0,
         resource_budget,
         cas_reads_bypassed: false,
+        tia_zero_impact: false,
         backend: BackendMode::Pytest,
     })
 }
@@ -1142,7 +1212,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 extra_pytest_args: &run_cfg.extra_pytest_args,
             },
         );
-        apply_empty_exit_code(&mut report, None, empty_exit_code);
+        apply_empty_exit_code(&mut report, None, false, empty_exit_code);
         if emit_ndjson {
             finish_ndjson_stream(&report, &project_root, streamed_live);
         }
@@ -1186,6 +1256,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
             cache_seeded: 0,
             resource_budget,
             cas_reads_bypassed: stepwise && opts.cache && !run_cfg.collect_only,
+            tia_zero_impact: false,
             backend: BackendMode::Pyrn,
         });
     }
@@ -1251,6 +1322,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
                     cache_seeded: 0,
                     resource_budget,
                     cas_reads_bypassed: false,
+                    tia_zero_impact: false,
                     backend: BackendMode::Pyrn,
                 });
             }
@@ -2897,13 +2969,22 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 .unwrap_or_else(|| eph.path().join("pytest.ini")),
         );
     }
+    let effective_option_tokens = collect_effective_pytest_option_tokens(&effective_opt_cfg);
+    let item_filter_active =
+        run_has_active_item_filter_with_tokens(&effective_opt_cfg, &effective_option_tokens);
     normalize_report_exit_code_and_errors(
         &mut report,
         &resolved_targets,
         &effective_opt_cfg,
         opts.tia,
     );
-    apply_empty_exit_code(&mut report, impact_opt.as_ref(), empty_exit_code);
+    let tia_zero_impact = is_tia_zero_impact_run(&report, impact_opt.as_ref(), item_filter_active);
+    apply_empty_exit_code(
+        &mut report,
+        impact_opt.as_ref(),
+        item_filter_active,
+        empty_exit_code,
+    );
     if emit_ndjson_after {
         finish_ndjson_stream(&report, &project_root, streamed_live_ndjson);
     }
@@ -2922,7 +3003,6 @@ pub async fn execute_unified_run_with_empty_exit_code(
     let mut cached_lower_tier_graphs_no_dyn: BTreeMap<&'static str, DependencyGraph> =
         BTreeMap::new();
     let total_run_failures = report.failed + report.errors + report.timed_out + report.crashed;
-    let effective_option_tokens = collect_effective_pytest_option_tokens(&effective_opt_cfg);
     let maxfail_aborted = run_cfg
         .maxfail
         .is_some_and(|m| m > 0 && total_run_failures >= m)
@@ -3792,6 +3872,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         cache_seeded,
         resource_budget,
         cas_reads_bypassed,
+        tia_zero_impact,
         backend: BackendMode::Pyrn,
     })
 }
@@ -6123,6 +6204,124 @@ fn collect_effective_pytest_option_tokens(run_cfg: &RunConfig) -> Vec<String> {
     all.extend(env_tokens);
     all.extend(run_cfg.extra_pytest_args.iter().cloned());
     all
+}
+
+fn parse_item_filters_from_tokens<'a>(
+    tokens: &'a [String],
+) -> (Option<&'a str>, Option<&'a str>, bool) {
+    let mut last_markexpr: Option<&'a str> = None;
+    let mut last_keyword: Option<&'a str> = None;
+    let mut has_deselect = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let s = tokens[i].as_str();
+        if s == "--" {
+            break;
+        }
+        if s == "-m" {
+            last_markexpr = tokens.get(i + 1).map(String::as_str);
+            i += 2;
+            continue;
+        }
+        if s == "-k" || s == "--keyword" {
+            last_keyword = tokens.get(i + 1).map(String::as_str);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("--keyword=") {
+            last_keyword = Some(val);
+            i += 1;
+            continue;
+        }
+        if s == "--deselect" {
+            if tokens.get(i + 1).is_some_and(|v| !v.trim().is_empty()) {
+                has_deselect = true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("--deselect=") {
+            if !val.trim().is_empty() {
+                has_deselect = true;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            s,
+            "-c" | "--config-file"
+                | "-o"
+                | "--override-ini"
+                | "-r"
+                | "-W"
+                | "--pythonwarnings"
+                | "-p"
+                | "-n"
+                | "--numprocesses"
+                | "--rootdir"
+                | "--confcutdir"
+                | "--basetemp"
+                | "--tb"
+                | "--capture"
+                | "--color"
+                | "--durations"
+                | "--doctest-glob"
+                | "--junitxml"
+                | "--junit-xml"
+                | "--ignore"
+                | "--ignore-glob"
+                | "--maxfail"
+        ) {
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('-')
+            && !s.starts_with("--")
+            && !rest.is_empty()
+        {
+            for (idx, ch) in rest.char_indices() {
+                let tail = &rest[idx + ch.len_utf8()..];
+                match ch {
+                    'm' => {
+                        if tail.is_empty() {
+                            last_markexpr = tokens.get(i + 1).map(String::as_str);
+                            i += 1;
+                        } else {
+                            last_markexpr = Some(tail.strip_prefix('=').unwrap_or(tail));
+                        }
+                        break;
+                    }
+                    'k' => {
+                        if tail.is_empty() {
+                            last_keyword = tokens.get(i + 1).map(String::as_str);
+                            i += 1;
+                        } else {
+                            last_keyword = Some(tail.strip_prefix('=').unwrap_or(tail));
+                        }
+                        break;
+                    }
+                    'c' | 'o' | 'r' | 'W' | 'p' | 'n' => {
+                        if tail.is_empty() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    (last_markexpr, last_keyword, has_deselect)
+}
+
+fn run_has_active_item_filter_with_tokens(run_cfg: &RunConfig, tokens: &[String]) -> bool {
+    let (token_markexpr, token_keyword, has_deselect) = parse_item_filters_from_tokens(tokens);
+    let effective_markexpr = run_cfg.markers.as_deref().or(token_markexpr);
+    let effective_keyword = run_cfg.keyword.as_deref().or(token_keyword);
+    effective_markexpr.is_some_and(|m| !m.trim().is_empty())
+        || effective_keyword.is_some_and(|k| !k.trim().is_empty())
+        || has_deselect
 }
 
 fn tokens_have_selection_filter(tokens: &[String]) -> bool {
@@ -8729,5 +8928,210 @@ mod cas_config_tests {
         assert_eq!(combined.tests.len(), 1);
         assert_eq!(combined.tests[0].read_assets, ["data/local.txt"]);
         assert_eq!(combined.monitoring_backend, verified);
+    }
+
+    fn sample_impact(
+        effective_tier: ConfidenceTier,
+        total_test_files: usize,
+        impacted_files: &[&str],
+    ) -> ImpactResult {
+        let impacted: Vec<pyrn_core::graph::ImpactedTestFile> = impacted_files
+            .iter()
+            .map(|f| pyrn_core::graph::ImpactedTestFile {
+                test_file: (*f).to_owned(),
+                test_count: 1,
+                reasons: vec!["static_import".to_owned()],
+                has_tainted_tests: false,
+            })
+            .collect();
+        ImpactResult {
+            requested_tier: effective_tier,
+            effective_tier,
+            full_fallback_reasons: Vec::new(),
+            changed_files: vec!["src/lane_a.py".to_owned()],
+            semantic_changed_files: vec!["src/lane_a.py".to_owned()],
+            comment_or_format_only_files: Vec::new(),
+            excluded_changed_files: Vec::new(),
+            dynamic_import_sources: Vec::new(),
+            symbol_pruned_edges: 0,
+            total_test_files,
+            impacted_test_files: impacted.len(),
+            total_test_nodes: total_test_files,
+            impacted_test_nodes: impacted.len(),
+            tainted_test_nodes: 0,
+            reduction_pct: 0.0,
+            impacted,
+            selected_nodeids_by_file: BTreeMap::new(),
+            eval_ms: 0.1,
+        }
+    }
+
+    #[test]
+    fn parse_item_filters_and_run_filter_detection_match_pytest_precedence() {
+        let toks =
+            |args: &[&str]| -> Vec<String> { args.iter().map(|s| (*s).to_owned()).collect() };
+
+        let mut cfg = RunConfig::default();
+        assert!(!run_has_active_item_filter_with_tokens(&cfg, &[]));
+        assert!(!run_has_active_item_filter_with_tokens(
+            &cfg,
+            &toks(&["-o", "markers=tooling", "-Wmodule", "-omarkers=foo", "-q"]),
+        ));
+        assert!(!run_has_active_item_filter_with_tokens(
+            &cfg,
+            &toks(&["--", "-m", "tooling", "-k", "lane_b"]),
+        ));
+
+        for active_args in [
+            &["-m", "tooling"][..],
+            &["-mtooling"][..],
+            &["-m=tooling"][..],
+            &["-qm", "tooling"][..],
+            &["-k", "lane_b"][..],
+            &["-klane_b"][..],
+            &["--keyword=lane_b"][..],
+            &["--deselect", "tests/test_a.py::test_x"][..],
+            &["--deselect=tests/test_a.py::test_x"][..],
+        ] {
+            assert!(
+                run_has_active_item_filter_with_tokens(&cfg, &toks(active_args)),
+                "expected active item filter for {active_args:?}"
+            );
+        }
+
+        // Trailing `-m ""` in tokens or explicit `markers = Some("")` clears an earlier `-m`.
+        assert!(!run_has_active_item_filter_with_tokens(
+            &cfg,
+            &toks(&["-m", "tooling", "-m", ""]),
+        ));
+        cfg.markers = Some(String::new());
+        assert!(!run_has_active_item_filter_with_tokens(
+            &cfg,
+            &toks(&["-m", "tooling"]),
+        ));
+        cfg.markers = Some("tooling".to_owned());
+        assert!(run_has_active_item_filter_with_tokens(&cfg, &[]));
+    }
+
+    #[test]
+    fn tia_narrowed_empty_filter_is_zero_impact_while_full_all_and_unfiltered_fail_closed() {
+        let make_empty_report = |deselected: usize| {
+            let mut r = empty_report(
+                "cold",
+                SlotRole::Agent,
+                ConfidenceTier::StrictImpacted,
+                1,
+                "requested",
+                10,
+                1,
+            );
+            r.deselected = deselected;
+            r
+        };
+
+        // 1. Classic 0-file TIA zero-impact.
+        let zero_imp = sample_impact(ConfidenceTier::StrictImpacted, 2, &[]);
+        let mut rep = make_empty_report(0);
+        assert!(is_tia_zero_impact_run(&rep, Some(&zero_imp), false));
+        assert!(!unexpected_empty_selection(&rep, Some(&zero_imp)));
+        apply_empty_exit_code(&mut rep, Some(&zero_imp), false, 5);
+        assert_eq!(rep.exit_code, 0);
+        assert_eq!(rep.verdict, ExecVerdict::Pass);
+
+        // 2. TIA-narrowed (1 of 2 files) + active item filter (even with deselected == 0).
+        for tier in [
+            ConfidenceTier::StrictImpacted,
+            ConfidenceTier::TransitiveImpacted,
+        ] {
+            let narrowed = sample_impact(tier, 2, &["tests/test_lane_a.py"]);
+            let mut rep_active = make_empty_report(0);
+            assert!(is_tia_narrowed(Some(&narrowed)));
+            assert!(is_tia_zero_impact_run(&rep_active, Some(&narrowed), true));
+            assert!(!unexpected_empty_selection_with_filter(
+                &rep_active,
+                Some(&narrowed),
+                true,
+            ));
+            apply_empty_exit_code(&mut rep_active, Some(&narrowed), true, 5);
+            assert_eq!(rep_active.exit_code, 0);
+
+            // Also exempted when pytest deselected items (`deselected > 0`), even without CLI `-m`/`-k`.
+            let mut rep_desel = make_empty_report(2);
+            assert!(is_tia_zero_impact_run(&rep_desel, Some(&narrowed), false));
+            assert!(!unexpected_empty_selection(&rep_desel, Some(&narrowed)));
+            apply_empty_exit_code(&mut rep_desel, Some(&narrowed), false, 5);
+            assert_eq!(rep_desel.exit_code, 0);
+
+            // Unfiltered empty impacted file (`item_filter_active == false` AND `deselected == 0`)
+            // must STILL fail closed with exit 5.
+            let mut rep_unfiltered = make_empty_report(0);
+            assert!(!is_tia_zero_impact_run(
+                &rep_unfiltered,
+                Some(&narrowed),
+                false,
+            ));
+            assert!(unexpected_empty_selection_with_filter(
+                &rep_unfiltered,
+                Some(&narrowed),
+                false,
+            ));
+            apply_empty_exit_code(&mut rep_unfiltered, Some(&narrowed), false, 5);
+            assert_eq!(rep_unfiltered.exit_code, 5);
+            assert_eq!(rep_unfiltered.verdict, ExecVerdict::Failed);
+        }
+
+        // 3. FullVerified tier must ALWAYS fail closed even when filtered/deselected.
+        let full_imp = sample_impact(ConfidenceTier::FullVerified, 2, &["tests/test_lane_a.py"]);
+        let mut rep_full = make_empty_report(2);
+        assert!(!is_tia_narrowed(Some(&full_imp)));
+        assert!(!is_tia_zero_impact_run(&rep_full, Some(&full_imp), true));
+        apply_empty_exit_code(&mut rep_full, Some(&full_imp), true, 5);
+        assert_eq!(rep_full.exit_code, 5);
+
+        // 4. All test files impacted (`impacted.len() == total_test_files`) must fail closed.
+        let all_imp = sample_impact(
+            ConfidenceTier::StrictImpacted,
+            2,
+            &["tests/test_lane_a.py", "tests/test_lane_b.py"],
+        );
+        let mut rep_all = make_empty_report(2);
+        assert!(!is_tia_narrowed(Some(&all_imp)));
+        assert!(!is_tia_zero_impact_run(&rep_all, Some(&all_imp), true));
+        apply_empty_exit_code(&mut rep_all, Some(&all_imp), true, 5);
+        assert_eq!(rep_all.exit_code, 5);
+
+        // 5. 0-test repository (`total_test_files == 0`) must fail closed.
+        let empty_suite_imp = sample_impact(ConfidenceTier::StrictImpacted, 0, &[]);
+        let mut rep_zero_suite = make_empty_report(0);
+        assert!(!is_tia_narrowed(Some(&empty_suite_imp)));
+        assert!(!is_tia_zero_impact_run(
+            &rep_zero_suite,
+            Some(&empty_suite_imp),
+            true,
+        ));
+        apply_empty_exit_code(&mut rep_zero_suite, Some(&empty_suite_imp), true, 5);
+        assert_eq!(rep_zero_suite.exit_code, 5);
+
+        // 6. Non-TIA run (`impact == None`) must fail closed.
+        let mut rep_non_tia = make_empty_report(3);
+        assert!(!is_tia_zero_impact_run(&rep_non_tia, None, true));
+        apply_empty_exit_code(&mut rep_non_tia, None, true, 5);
+        assert_eq!(rep_non_tia.exit_code, 5);
+
+        // 7. Non-empty or collection-error runs are NOT zero-impact.
+        let narrowed = sample_impact(ConfidenceTier::StrictImpacted, 2, &["tests/test_lane_a.py"]);
+        let mut rep_collected = make_empty_report(1);
+        rep_collected.total_collected = 1;
+        assert!(!is_tia_zero_impact_run(
+            &rep_collected,
+            Some(&narrowed),
+            true
+        ));
+        let mut rep_cached = make_empty_report(1);
+        rep_cached.tests_cached = 1;
+        assert!(!is_tia_zero_impact_run(&rep_cached, Some(&narrowed), true));
+        let mut rep_err = make_empty_report(0);
+        rep_err.collection_errors.push("SyntaxError".to_owned());
+        assert!(!is_tia_zero_impact_run(&rep_err, Some(&narrowed), true));
     }
 }

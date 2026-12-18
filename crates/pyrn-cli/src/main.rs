@@ -1893,9 +1893,9 @@ async fn cmd_run(mut args: RunArgs, plain: bool) -> Result<i32> {
     if !outcome.report.warnings.is_empty() || outcome.report.warnings_dropped > 0 {
         outcome.report.warnings_suppressed |= args.disable_warnings;
     }
-    let is_tia_zero_impact = pyrn_runner::is_zero_impact(outcome.impact.as_ref());
+    let is_tia_zero_impact = outcome.is_tia_zero_impact();
     let is_empty_selection = outcome.report.exit_code == i32::from(empty_exit_code)
-        && pyrn_runner::unexpected_empty_selection(&outcome.report, outcome.impact.as_ref());
+        && outcome.is_unexpected_empty_selection();
 
     let (receipt, receipt_bytes) = build_compact_receipt(&outcome.report, &outcome.env_fingerprint);
 
@@ -3155,6 +3155,7 @@ mod tests {
             cache_seeded: 0,
             resource_budget: pyrn_runner::detect_worker_budget(None, Some(1), None),
             cas_reads_bypassed: false,
+            tia_zero_impact: false,
             backend: BackendMode::Pyrn,
         };
         for redact in [false, true] {

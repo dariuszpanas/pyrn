@@ -1713,3 +1713,647 @@ fn cli_plan_surfaces_dynamic_import_modules_and_honors_tia_exclude_and_exempt_fl
         assert_eq!(parsed_excl["receipt"]["tests_total"], serde_json::json!(0));
     }
 }
+
+#[test]
+fn cli_tia_disjoint_filter_empty_is_zero_impact_and_full_or_unfiltered_fails_closed() {
+    let Some(python) = find_test_python() else {
+        return;
+    };
+    let repo = tempfile::tempdir().expect("temp repo");
+    let cache = tempfile::tempdir().expect("temp cache");
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::create_dir_all(repo.path().join("tests")).unwrap();
+    let base_pyproject = concat!(
+        "[tool.pytest.ini_options]\n",
+        "testpaths = [\"tests\"]\n",
+        "pythonpath = [\".\"]\n",
+        "markers = [\n",
+        "    \"lane_b: tooling lane tests\",\n",
+        "    \"nonexistent_lane: unused marker\",\n",
+        "]\n",
+    );
+    fs::write(repo.path().join("pyproject.toml"), base_pyproject).unwrap();
+    fs::write(repo.path().join("README.md"), "# docs\n").unwrap();
+    fs::write(repo.path().join("src/__init__.py"), "").unwrap();
+    fs::write(repo.path().join("src/shared.py"), "SHARED = 1\n").unwrap();
+    fs::write(
+        repo.path().join("src/lane_a.py"),
+        "from src.shared import SHARED\ndef val_a():\n    return SHARED + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("src/lane_b.py"),
+        "from src.shared import SHARED\ndef val_b():\n    return SHARED + 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_lane_a.py"),
+        "from src.lane_a import val_a\n\ndef test_lane_a_ok():\n    assert val_a() == 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("tests/test_lane_b.py"),
+        "import pytest\nfrom src.lane_b import val_b\n\n@pytest.mark.lane_b\ndef test_lane_b_ok():\n    assert val_b() == 3\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pyrn");
+    let repo_s = repo.path().to_str().unwrap();
+    let cache_s = cache.path().to_str().unwrap();
+
+    // 1. Disjoint `--tia --changed src/lane_a.py -m lane_b --fail-on-empty` across
+    //    `--json`, `--receipt-out`, `--ndjson`, human `--plain`, `--collect-only`,
+    //    `--allow-empty`, `--backend=auto`, and `--backend=pyrn`.
+    let receipt_path = cache.path().join("disjoint_receipt.json");
+    for backend in ["auto", "pyrn"] {
+        let out = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo_s,
+                "--python",
+                &python,
+                "--cache-dir",
+                cache_s,
+                "-w",
+                "1",
+                "--backend",
+                backend,
+                "--tia",
+                "--changed",
+                "src/lane_a.py",
+                "-m",
+                "lane_b",
+                "--fail-on-empty",
+                "--receipt-out",
+                receipt_path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("disjoint -m TIA run");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "backend={backend} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse disjoint -m json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["exit_code"], 0);
+        assert_eq!(parsed["empty_selection"], false);
+        assert_eq!(parsed["impact"]["impacted_test_files"], 1);
+        assert_eq!(parsed["impact"]["total_test_files"], 2);
+        assert_eq!(parsed["receipt"]["verdict"], "pass");
+        assert_eq!(parsed["receipt"]["tests_total"], 0);
+        let receipt_file: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).expect("valid receipt file");
+        assert_eq!(receipt_file["verdict"], "pass");
+        assert_eq!(receipt_file["tests_total"], 0);
+    }
+
+    // `--allow-empty` must also keep `empty_selection: false` on disjoint TIA runs.
+    let allow_empty = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "-m",
+            "lane_b",
+            "--allow-empty",
+            "--json",
+        ])
+        .output()
+        .expect("disjoint -m TIA --allow-empty");
+    assert_eq!(allow_empty.status.code(), Some(0), "{allow_empty:?}");
+    let allow_json: serde_json::Value = serde_json::from_slice(&allow_empty.stdout).unwrap();
+    assert_eq!(allow_json["ok"], true);
+    assert_eq!(allow_json["empty_selection"], false);
+
+    // Human output must report PASSED + clear TIA zero-impact filter message, not NO TESTS COLLECTED.
+    let human = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "-m",
+            "lane_b",
+            "--fail-on-empty",
+        ])
+        .output()
+        .expect("disjoint -m TIA human output");
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human_stdout.contains("PASSED")
+            && human_stdout
+                .contains("0 impacted tests matching filter (1 deselected; nothing to run)"),
+        "expected green TIA zero-impact filter summary, got:\n{human_stdout}"
+    );
+    assert!(
+        !human_stdout.contains("NO TESTS COLLECTED")
+            && !human_stdout.contains("no tests collected"),
+        "must not emit empty-selection warning on disjoint TIA lane:\n{human_stdout}"
+    );
+
+    // `--ndjson` must emit `run_finished` with `verdict: "pass"` and `exit_code: 0`.
+    let ndjson = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "-m",
+            "lane_b",
+            "--fail-on-empty",
+            "--ndjson",
+        ])
+        .output()
+        .expect("disjoint -m TIA ndjson");
+    assert_eq!(ndjson.status.code(), Some(0), "{ndjson:?}");
+    let ndjson_events: Vec<serde_json::Value> = String::from_utf8_lossy(&ndjson.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid ndjson line"))
+        .collect();
+    let finished = ndjson_events
+        .iter()
+        .find(|e| e["type"] == "run_finished")
+        .expect("run_finished event present");
+    assert_eq!(finished["verdict"], "pass");
+    assert_eq!(finished["exit_code"], 0);
+
+    // `--collect-only` must also exit 0 with `empty_selection: false` and clear TIA notice.
+    let co_human = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "-m",
+            "lane_b",
+            "--collect-only",
+            "--fail-on-empty",
+        ])
+        .output()
+        .expect("disjoint -m TIA --collect-only");
+    assert_eq!(co_human.status.code(), Some(0), "{co_human:?}");
+    let co_stdout = String::from_utf8_lossy(&co_human.stdout);
+    assert!(
+        co_stdout.contains("0 impacted tests matching filter (1 deselected; nothing to run)")
+            && !co_stdout.contains("no tests collected"),
+        "expected clean collect-only TIA zero-impact notice:\n{co_stdout}"
+    );
+
+    // 2. Disjoint `-k lane_b` filter -> exits 0, `ok: true`, `empty_selection: false`.
+    let k_out = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "-k",
+            "lane_b",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("disjoint -k TIA run");
+    assert_eq!(k_out.status.code(), Some(0), "{k_out:?}");
+    let k_json: serde_json::Value = serde_json::from_slice(&k_out.stdout).unwrap();
+    assert_eq!(k_json["ok"], true);
+    assert_eq!(k_json["empty_selection"], false);
+
+    // 3. Disjoint filter via `PYTEST_ADDOPTS="-m lane_b"` and `pyproject.toml` `addopts = ["-m", "lane_b"]`.
+    let env_addopts = Command::new(bin)
+        .env("PYTEST_ADDOPTS", "-m lane_b")
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("disjoint PYTEST_ADDOPTS TIA run");
+    assert_eq!(env_addopts.status.code(), Some(0), "{env_addopts:?}");
+    let env_json: serde_json::Value = serde_json::from_slice(&env_addopts.stdout).unwrap();
+    assert_eq!(env_json["ok"], true);
+    assert_eq!(env_json["empty_selection"], false);
+
+    fs::write(
+        repo.path().join("pyproject.toml"),
+        format!("{base_pyproject}addopts = [\"-m\", \"lane_b\"]\n"),
+    )
+    .unwrap();
+    let cfg_addopts = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("disjoint addopts TIA run");
+    assert_eq!(cfg_addopts.status.code(), Some(0), "{cfg_addopts:?}");
+    let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_addopts.stdout).unwrap();
+    assert_eq!(cfg_json["ok"], true);
+    assert_eq!(cfg_json["empty_selection"], false);
+    fs::write(repo.path().join("pyproject.toml"), base_pyproject).unwrap();
+
+    // 4. `--tia --cache` warm empty-collection cache hit stays exit 0 with `empty_selection: false`.
+    for pass in 1..=2 {
+        let cached_run = Command::new(bin)
+            .args([
+                "--plain",
+                "run",
+                "--repo",
+                repo_s,
+                "--python",
+                &python,
+                "--cache-dir",
+                cache_s,
+                "-w",
+                "1",
+                "--tia",
+                "--cache",
+                "--changed",
+                "src/lane_a.py",
+                "-m",
+                "lane_b",
+                "--fail-on-empty",
+                "--json",
+            ])
+            .output()
+            .expect("disjoint --tia --cache run");
+        assert_eq!(
+            cached_run.status.code(),
+            Some(0),
+            "pass={pass} stdout={} stderr={}",
+            String::from_utf8_lossy(&cached_run.stdout),
+            String::from_utf8_lossy(&cached_run.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&cached_run.stdout).unwrap();
+        assert_eq!(parsed["ok"], true, "pass={pass}");
+        assert_eq!(parsed["empty_selection"], false, "pass={pass}");
+    }
+
+    // 5. `--tia --changed README.md` (0 impacted files) stays exit 0.
+    let zero_files = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "README.md",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("0-file TIA run");
+    assert_eq!(zero_files.status.code(), Some(0), "{zero_files:?}");
+    let zero_json: serde_json::Value = serde_json::from_slice(&zero_files.stdout).unwrap();
+    assert_eq!(zero_json["ok"], true);
+    assert_eq!(zero_json["empty_selection"], false);
+
+    // 6. `--tia --changed src/lane_a.py -m nonexistent_lane --tier full --fail-on-empty` -> exits 5!
+    let full_tier = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "-m",
+            "nonexistent_lane",
+            "--tier",
+            "full",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("full-tier TIA empty run");
+    assert_eq!(full_tier.status.code(), Some(5), "{full_tier:?}");
+    let full_json: serde_json::Value = serde_json::from_slice(&full_tier.stdout).unwrap();
+    assert_eq!(full_json["ok"], false);
+    assert_eq!(full_json["exit_code"], 5);
+    assert_eq!(full_json["empty_selection"], true);
+
+    // 7. Non-TIA `-m nonexistent_lane --fail-on-empty` -> stays exit 5!
+    let non_tia = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "-m",
+            "nonexistent_lane",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("non-TIA empty run");
+    assert_eq!(non_tia.status.code(), Some(5), "{non_tia:?}");
+    let non_tia_json: serde_json::Value = serde_json::from_slice(&non_tia.stdout).unwrap();
+    assert_eq!(non_tia_json["ok"], false);
+    assert_eq!(non_tia_json["empty_selection"], true);
+
+    // 8. `--tia` where ALL test files are impacted (`src/shared.py` -> 2/2 files)
+    //    and `-m nonexistent_lane --fail-on-empty` -> stays exit 5!
+    let all_impacted = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/shared.py",
+            "-m",
+            "nonexistent_lane",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("all-files-impacted TIA empty run");
+    assert_eq!(all_impacted.status.code(), Some(5), "{all_impacted:?}");
+    let all_json: serde_json::Value = serde_json::from_slice(&all_impacted.stdout).unwrap();
+    assert_eq!(all_json["ok"], false);
+    assert_eq!(all_json["exit_code"], 5);
+    assert_eq!(all_json["empty_selection"], true);
+    assert_eq!(all_json["impact"]["impacted_test_files"], 2);
+    assert_eq!(all_json["impact"]["total_test_files"], 2);
+
+    // 9. Collection / usage error (`-m "((invalid"`) under disjoint TIA -> stays exit 4!
+    let usage_err = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "-m",
+            "((invalid",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("invalid marker expression under TIA");
+    assert_eq!(usage_err.status.code(), Some(4), "{usage_err:?}");
+
+    // 10. TIA full-fallback PR (`--base main` editing an unmapped tracked file) with empty `-m`
+    //     must escalate to `full_verified` and fail closed with exit 5!
+    let git_ok = |dir: &Path, args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed in {}", dir.display());
+    };
+    fs::write(repo.path().join("unmapped_runtime.cfg"), "mode=v1\n").unwrap();
+    git_ok(repo.path(), &["init", "-q", "-b", "main"]);
+    git_ok(repo.path(), &["config", "user.email", "ci@example.com"]);
+    git_ok(repo.path(), &["config", "user.name", "CI"]);
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-qm", "base"]);
+    fs::write(repo.path().join("unmapped_runtime.cfg"), "mode=v2\n").unwrap();
+    let fallback_empty = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--base",
+            "main",
+            "-m",
+            "nonexistent_lane",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("TIA full-fallback empty run");
+    assert_eq!(fallback_empty.status.code(), Some(5), "{fallback_empty:?}");
+    let fallback_json: serde_json::Value = serde_json::from_slice(&fallback_empty.stdout).unwrap();
+    assert_eq!(fallback_json["ok"], false);
+    assert_eq!(fallback_json["empty_selection"], true);
+    assert_eq!(fallback_json["impact"]["effective_tier"], "full_verified");
+    fs::write(repo.path().join("unmapped_runtime.cfg"), "mode=v1\n").unwrap();
+
+    // 11. Impacted file with module-level skip (0 collected, 0 deselected):
+    //     - WITHOUT `-m`/`-k` -> stays fail-closed (exit 5)!
+    //     - WITH `-m lane_b` -> treated as zero-impact filtered TIA lane (exit 0)!
+    fs::write(
+        repo.path().join("tests/test_lane_a.py"),
+        concat!(
+            "import pytest\n",
+            "from src.lane_a import val_a\n",
+            "pytest.skip('optional runtime', allow_module_level=True)\n",
+            "def test_lane_a_ok():\n",
+            "    assert val_a() == 2\n",
+        ),
+    )
+    .unwrap();
+    let unfiltered_skip = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("unfiltered module-skipped impacted file");
+    assert_eq!(
+        unfiltered_skip.status.code(),
+        Some(5),
+        "unfiltered empty impacted file must fail closed: {unfiltered_skip:?}"
+    );
+    let filtered_skip = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            repo_s,
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "src/lane_a.py",
+            "-m",
+            "lane_b",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("filtered module-skipped impacted file");
+    assert_eq!(
+        filtered_skip.status.code(),
+        Some(0),
+        "filtered TIA lane with module-skipped impacted file must exit 0: {filtered_skip:?}"
+    );
+
+    // 12. 0-test repository `--tia -m lane_b --fail-on-empty` -> stays exit 5!
+    let empty_repo = tempfile::tempdir().expect("empty repo");
+    fs::create_dir_all(empty_repo.path().join("tests")).unwrap();
+    fs::write(
+        empty_repo.path().join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .unwrap();
+    fs::write(empty_repo.path().join("app.py"), "X = 1\n").unwrap();
+    let empty_repo_run = Command::new(bin)
+        .args([
+            "--plain",
+            "run",
+            "--repo",
+            empty_repo.path().to_str().unwrap(),
+            "--python",
+            &python,
+            "--cache-dir",
+            cache_s,
+            "-w",
+            "1",
+            "--tia",
+            "--changed",
+            "app.py",
+            "-m",
+            "lane_b",
+            "--fail-on-empty",
+            "--json",
+        ])
+        .output()
+        .expect("0-test repo TIA -m run");
+    assert_eq!(empty_repo_run.status.code(), Some(5), "{empty_repo_run:?}");
+    let empty_repo_json: serde_json::Value =
+        serde_json::from_slice(&empty_repo_run.stdout).unwrap();
+    assert_eq!(empty_repo_json["ok"], false);
+    assert_eq!(empty_repo_json["empty_selection"], true);
+}

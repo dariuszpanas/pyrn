@@ -696,10 +696,18 @@ impl RichOutput {
             && report.tests_cached == 0
             && report.collection_errors.is_empty()
         {
+            let tia_note = if report.deselected > 0 {
+                format!(
+                    "0 impacted tests matching filter ({} deselected; nothing to run)",
+                    report.deselected
+                )
+            } else {
+                "0 impacted tests (nothing to run)".to_owned()
+            };
             rows.push((
                 "TIA",
                 Text::from_spans([Span::styled(
-                    "0 impacted tests (nothing to run)",
+                    tia_note,
                     Style::new().foreground(Color::Green),
                 )]),
             ));
@@ -1559,6 +1567,25 @@ impl RichOutput {
                         report.deselected, report.exit_code
                     ),
                     Style::new().foreground(Color::Yellow).bold(),
+                )]),
+            ));
+        } else if tia_zero_impact
+            && report.collected_nodeids.is_empty()
+            && report.collection_errors.is_empty()
+        {
+            let tia_note = if report.deselected > 0 {
+                format!(
+                    "0 impacted tests matching filter ({} deselected; nothing to run)",
+                    report.deselected
+                )
+            } else {
+                "0 impacted tests (nothing to run)".to_owned()
+            };
+            rows.push((
+                "TIA",
+                Text::from_spans([Span::styled(
+                    tia_note,
+                    Style::new().foreground(Color::Green),
                 )]),
             ));
         }
@@ -2480,5 +2507,40 @@ mod diagnostics_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tia_filtered_zero_impact_renders_green_notice_in_run_and_collect_only() {
+        let mut rep = pyrn_runner::empty_report(
+            "cold",
+            SlotRole::Agent,
+            pyrn_runner::ConfidenceTier::StrictImpacted,
+            1,
+            "requested",
+            15,
+            2,
+        );
+        rep.deselected = 3;
+
+        let mut run_out = RichOutput::new(false, true);
+        run_out.render_run_report(&rep, 0, 5, 10, 0, TracebackStyle::Auto, true);
+        let run_text = run_out.finish();
+        assert!(
+            run_text.contains("PASSED")
+                && run_text
+                    .contains("0 impacted tests matching filter (3 deselected; nothing to run)"),
+            "expected filtered TIA zero-impact run summary:\n{run_text}"
+        );
+        assert!(!run_text.contains("NO TESTS COLLECTED"));
+        assert!(!run_text.contains("no tests collected"));
+
+        let mut co_out = RichOutput::new(false, true);
+        co_out.render_collect_only(&rep, true, 10, 0, TracebackStyle::Auto);
+        let co_text = co_out.finish();
+        assert!(
+            co_text.contains("0 impacted tests matching filter (3 deselected; nothing to run)"),
+            "expected filtered TIA zero-impact collect-only summary:\n{co_text}"
+        );
+        assert!(!co_text.contains("no tests collected"));
     }
 }

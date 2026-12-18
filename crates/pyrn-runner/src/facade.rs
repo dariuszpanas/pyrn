@@ -856,7 +856,7 @@ fn lanes_from_hybrid_selection(mode: &str, hybrid: HybridLaneSummary) -> Executi
 }
 
 fn summarize_outcome(outcome: UnifiedRunOutcome, junitxml: Option<PathBuf>) -> ExecutionSummary {
-    let zero_impact = crate::is_zero_impact(outcome.impact.as_ref());
+    let zero_impact = outcome.is_tia_zero_impact();
     let UnifiedRunOutcome {
         report,
         env_fingerprint,
@@ -1280,6 +1280,7 @@ mod tests {
             cache_seeded: 0,
             resource_budget: detect_worker_budget(None, Some(2), None),
             cas_reads_bypassed: false,
+            tia_zero_impact: false,
             backend: BackendMode::Pyrn,
         };
         let summary = summarize_outcome(outcome, Some(PathBuf::from("junit.xml")));
@@ -1367,5 +1368,34 @@ mod tests {
         let req = ExecutionRequest::new(".");
         let err = execute_blocking(&req).unwrap_err();
         assert!(err.to_string().contains("active Tokio runtime"));
+    }
+
+    #[test]
+    fn summarize_outcome_marks_tia_narrowed_filtered_empty_as_zero_impact() {
+        let mut rep = empty_report(
+            "cold",
+            SlotRole::Agent,
+            ConfidenceTier::StrictImpacted,
+            1,
+            "requested",
+            12,
+            1,
+        );
+        rep.deselected = 2;
+        let outcome = UnifiedRunOutcome {
+            report: rep,
+            impact: None,
+            env_fingerprint: "abc123".to_owned(),
+            cache_seeded: 0,
+            resource_budget: detect_worker_budget(None, Some(1), None),
+            cas_reads_bypassed: false,
+            tia_zero_impact: true,
+            backend: BackendMode::Pyrn,
+        };
+        let summary = summarize_outcome(outcome, None);
+        assert!(summary.ok);
+        assert_eq!(summary.exit_code, 0);
+        assert_eq!(summary.deselected, 2);
+        assert!(summary.zero_impact);
     }
 }

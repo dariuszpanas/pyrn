@@ -855,7 +855,7 @@ fn finalize_single_lane_hybrid_report(
     report.trace_load_ms = trace_load_ms;
     report.wall_ms = wall_ms;
     report.hybrid_lane = Some(HybridLaneSummary::active(pyrn_files, pytest_files));
-    apply_empty_exit_code(&mut report, None, empty_exit_code);
+    apply_empty_exit_code(&mut report, None, false, empty_exit_code);
     report
 }
 
@@ -1032,6 +1032,7 @@ pub(crate) async fn try_execute_hybrid(
                 cache_seeded: 0,
                 resource_budget: final_budget,
                 cas_reads_bypassed: false,
+                tia_zero_impact: false,
                 backend: BackendMode::Pytest,
             },
         )));
@@ -1154,6 +1155,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
                     cache_seeded: 0,
                     resource_budget: resource_budget.clone(),
                     cas_reads_bypassed: false,
+                    tia_zero_impact: false,
                     backend: BackendMode::Pyrn,
                 });
             }
@@ -1199,6 +1201,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
                         cache_seeded: 0,
                         resource_budget: resource_budget.clone(),
                         cas_reads_bypassed: false,
+                        tia_zero_impact: false,
                         backend: BackendMode::Pyrn,
                     });
                 }
@@ -1391,7 +1394,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
             );
             empty.trace_load_ms = trace_in_load_ms;
             empty.hybrid_lane = Some(HybridLaneSummary::active(0, 0));
-            apply_empty_exit_code(&mut empty, None, empty_exit_code);
+            apply_empty_exit_code(&mut empty, None, false, empty_exit_code);
             empty
         }
     };
@@ -1527,6 +1530,7 @@ pub(crate) async fn execute_hybrid_run(ctx: HybridRunContext<'_>) -> Result<Unif
         cache_seeded: 0,
         resource_budget: final_budget,
         cas_reads_bypassed: false,
+        tia_zero_impact: false,
         backend: BackendMode::Pyrn,
     })
 }
