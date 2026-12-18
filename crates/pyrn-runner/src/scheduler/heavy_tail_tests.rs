@@ -9,6 +9,7 @@ fn synthetic_file(path: &str, lane: ResourceLane, estimated_tests: usize) -> Dis
         line_count: 100,
         has_module_fixture: false,
         has_transactional_django_db: false,
+        likely_mixed_django_db: false,
         package_fixture_roots: Vec::new(),
         speculative_custom_file: false,
     }
@@ -255,6 +256,7 @@ fn measured_heavy_tail_beats_empty_candidates_while_keeping_ff_and_cold_seeding(
             ResourceLane::Hermetic,
             &HashSet::new(),
             &BTreeSet::new(),
+            false,
             false,
         ) else {
             panic!("expected unit for slot {slot}");

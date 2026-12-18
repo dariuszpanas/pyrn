@@ -578,6 +578,7 @@ mod tests {
             line_count: 50,
             has_module_fixture: false,
             has_transactional_django_db: false,
+            likely_mixed_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
@@ -624,6 +625,7 @@ mod tests {
             line_count: 50,
             has_module_fixture: false,
             has_transactional_django_db: tx,
+            likely_mixed_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
@@ -664,6 +666,7 @@ mod tests {
             line_count: 20,
             has_module_fixture: false,
             has_transactional_django_db: tx,
+            likely_mixed_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
@@ -746,6 +749,7 @@ mod tests {
             line_count: 20,
             has_module_fixture: false,
             has_transactional_django_db: tx,
+            likely_mixed_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
@@ -830,6 +834,7 @@ mod tests {
             line_count: 20,
             has_module_fixture: false,
             has_transactional_django_db: tx,
+            likely_mixed_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };

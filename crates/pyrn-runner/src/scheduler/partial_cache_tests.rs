@@ -27,6 +27,7 @@ fn queue(partials: u32, failed_first: bool) -> AffinityWorkQueue {
                 line_count: 10,
                 has_module_fixture: false,
                 has_transactional_django_db: false,
+                likely_mixed_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             }
@@ -52,6 +53,7 @@ fn pop(queue: &mut AffinityWorkQueue, slot: usize) -> WorkUnit {
         ResourceLane::Hermetic,
         &HashSet::new(),
         &BTreeSet::new(),
+        false,
         false,
     ) else {
         panic!("expected work for slot {slot}");
@@ -141,16 +143,28 @@ fn collection_reflection_steal_preserves_conftest_scopes() {
         }
         // Even with another clean worker, a steal must leave this worker
         // eligible to run the partial file on its next turn.
-        q.active_worker_slots
-            .insert(1, (ResourceLane::Hermetic, BTreeSet::new(), false));
+        q.active_worker_slots.insert(
+            1,
+            WorkerSlotState {
+                lane: ResourceLane::Hermetic,
+                loaded_subdir_conftests: BTreeSet::new(),
+                tainted_dynamic_plugin: false,
+                flushed_django_db: false,
+            },
+        );
         let scopes = if loaded {
             BTreeSet::from([dir.clone()])
         } else {
             BTreeSet::new()
         };
-        let PopDecision::Run(unit) =
-            q.pop_for_worker(0, ResourceLane::Hermetic, &HashSet::new(), &scopes, false)
-        else {
+        let PopDecision::Run(unit) = q.pop_for_worker(
+            0,
+            ResourceLane::Hermetic,
+            &HashSet::new(),
+            &scopes,
+            false,
+            false,
+        ) else {
             panic!("expected compatible work");
         };
         assert_eq!(unit.paths, [if narrower { FIRST } else { FULL }]);
@@ -167,9 +181,14 @@ fn collection_reflection_preserves_partial_priority_retries_and_affinity() {
     assert_eq!(pop(&mut q, 0).paths, [FIRST]);
 
     let sticky = HashSet::from([FIRST.to_owned()]);
-    let PopDecision::Run(unit) =
-        queue(1, false).pop_for_worker(0, ResourceLane::Hermetic, &sticky, &BTreeSet::new(), false)
-    else {
+    let PopDecision::Run(unit) = queue(1, false).pop_for_worker(
+        0,
+        ResourceLane::Hermetic,
+        &sticky,
+        &BTreeSet::new(),
+        false,
+        false,
+    ) else {
         panic!("expected sticky work");
     };
     assert_eq!(unit.paths, [FIRST]);
@@ -189,6 +208,7 @@ fn collection_reflection_preserves_partial_priority_retries_and_affinity() {
         ResourceLane::Hermetic,
         &HashSet::new(),
         &BTreeSet::from([dir]),
+        false,
         false,
     ) else {
         panic!("expected compatible partial work");

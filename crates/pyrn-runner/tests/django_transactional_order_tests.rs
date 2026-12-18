@@ -410,6 +410,19 @@ async fn pure_transactional_units_reuse_worker_while_mixed_unit_recycles_reactiv
     );
     write_rel(
         &repo,
+        "tests/test_mixed_second.py",
+        concat!(
+            "import pytest\n\n",
+            "@pytest.mark.django_db\n",
+            "def test_mixed_second_ord():\n",
+            "    assert True\n\n",
+            "@pytest.mark.django_db(transaction=True)\n",
+            "def test_mixed_second_tx():\n",
+            "    assert True\n",
+        ),
+    );
+    write_rel(
+        &repo,
         "tests/test_tx_last.py",
         "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_last():\n    assert True\n",
     );
@@ -427,10 +440,12 @@ async fn pure_transactional_units_reuse_worker_while_mixed_unit_recycles_reactiv
 
     let rep1 = execute_cold_run(&base_cfg).await.expect("run 1");
     assert_eq!(rep1.failed, 1);
-    assert_eq!(rep1.passed, 6);
+    assert_eq!(rep1.passed, 8);
 
-    // Fix the first transactional test and set deterministic LPT weights so tier-1 order is:
-    // test_tx_pure_1 (4000ms) -> test_tx_pure_2 (3000ms) -> test_mixed (2000ms) -> test_tx_last (1000ms).
+    // Fix the first transactional test and set deterministic LPT weights where pure-tx files look
+    // heavier than mixed files; 3-tier ordering must still place Tier 1 (mixed) ahead of Tier 2
+    // (pure-tx): test_mixed (2500ms) -> test_mixed_second (2000ms) -> test_tx_pure_1 (4000ms)
+    // -> test_tx_pure_2 (3000ms) -> test_tx_last (1000ms).
     let timings_path =
         find_file_recursive(&cache, "timings.json").expect("timings.json persisted after run 1");
     let mut history = TimingHistory::load(&timings_path);
@@ -442,7 +457,10 @@ async fn pure_transactional_units_reuse_worker_while_mixed_unit_recycles_reactiv
         .insert("tests/test_tx_pure_2.py".into(), 3_000.0);
     history
         .file_ms
-        .insert("tests/test_mixed.py".into(), 2_000.0);
+        .insert("tests/test_mixed.py".into(), 2_500.0);
+    history
+        .file_ms
+        .insert("tests/test_mixed_second.py".into(), 2_000.0);
     history
         .file_ms
         .insert("tests/test_tx_last.py".into(), 1_000.0);
@@ -455,10 +473,9 @@ async fn pure_transactional_units_reuse_worker_while_mixed_unit_recycles_reactiv
     // Expected execution on `-w 1` with `--ff`:
     //   test_tx_first (PID A)
     //   -> [proactive recycle to PID B] test_ord_before (PID B)
-    //   -> test_tx_pure_1 (reuses PID B, flushes DB!)
-    //   -> test_tx_pure_2 (reuses PID B with ZERO recycle!)
-    //   -> [reactive unit_needs_clean_django_worker recycle to PID C] test_mixed (PID C, ord+tx)
-    //   -> test_tx_last (reuses PID C with ZERO recycle!)
+    //   -> test_mixed (Tier 1 absorbs cleanly on PID B with ZERO recycle, flushes PID B!)
+    //   -> [proactive recycle to PID C] test_mixed_second (Tier 1 on clean PID C, flushes PID C!)
+    //   -> test_tx_pure_1 -> test_tx_pure_2 -> test_tx_last (all Tier 2 reuse flushed PID C!)
     write_rel(
         &repo,
         "tests/test_tx_first.py",
@@ -475,51 +492,61 @@ async fn pure_transactional_units_reuse_worker_while_mixed_unit_recycles_reactiv
         rep2.results
     );
     assert_eq!(rep2.verdict, ExecVerdict::Pass);
-    assert_eq!(rep2.passed, 7);
+    assert_eq!(rep2.passed, 9);
     assert_eq!(
         rep2.worker_restarts, 0,
         "planned clean-Django recycles must not increment worker_restarts"
     );
 
     let entries = read_exec_log(&log_dir);
-    assert_eq!(entries.len(), 7, "unexpected mixed exec log: {entries:?}");
+    assert_eq!(entries.len(), 9, "unexpected mixed exec log: {entries:?}");
     assert!(entries[0].2.ends_with("test_tx_first"));
     assert!(entries[1].2.ends_with("test_ord_before"));
-    assert!(entries[2].2.ends_with("test_tx_pure_1"));
-    assert!(entries[3].2.ends_with("test_tx_pure_2"));
-    assert!(entries[4].2.ends_with("test_mixed_ord"));
-    assert!(entries[5].2.ends_with("test_mixed_tx"));
-    assert!(entries[6].2.ends_with("test_tx_last"));
+    assert!(entries[2].2.ends_with("test_mixed_ord"));
+    assert!(entries[3].2.ends_with("test_mixed_tx"));
+    assert!(entries[4].2.ends_with("test_mixed_second_ord"));
+    assert!(entries[5].2.ends_with("test_mixed_second_tx"));
+    assert!(entries[6].2.ends_with("test_tx_pure_1"));
+    assert!(entries[7].2.ends_with("test_tx_pure_2"));
+    assert!(entries[8].2.ends_with("test_tx_last"));
 
     assert_ne!(
         entries[0].0, entries[1].0,
-        "ordinary unit after --ff transactional unit must proactively recycle to fresh PID"
+        "ordinary unit after --ff transactional unit must proactively recycle to fresh PID B"
     );
     assert_eq!(
         entries[1].0, entries[2].0,
-        "first pure-transactional unit after ordinary unit reuses PID B"
+        "first mixed unit (Tier 1) runs ahead of pure-tx and absorbs cleanly on PID B"
     );
     assert_eq!(
         entries[2].0, entries[3].0,
-        "consecutive pure-transactional unit must reuse flushed PID B with zero recycles"
+        "first mixed unit runs ordinary and transactional items in PID B"
     );
     assert_ne!(
         entries[3].0, entries[4].0,
-        "mixed unit after flushed transactional units must reactively recycle to fresh PID C"
+        "second mixed unit after flushed PID B must proactively recycle to fresh PID C"
     );
     assert_eq!(
         entries[4].0, entries[5].0,
-        "mixed unit runs ordinary and transactional items in PID C"
+        "second mixed unit runs ordinary and transactional items in PID C"
     );
     assert_eq!(
         entries[5].0, entries[6].0,
-        "pure-transactional unit after mixed unit must reuse flushed PID C with zero recycles"
+        "first pure-transactional unit after mixed unit must reuse flushed PID C with zero recycles"
+    );
+    assert_eq!(
+        entries[6].0, entries[7].0,
+        "consecutive pure-transactional unit must reuse flushed PID C with zero recycles"
+    );
+    assert_eq!(
+        entries[7].0, entries[8].0,
+        "final pure-transactional unit must reuse flushed PID C with zero recycles"
     );
     let pid_set: std::collections::BTreeSet<&str> = entries.iter().map(|e| e.0.as_str()).collect();
     assert_eq!(
         pid_set.len(),
         3,
-        "expected exactly 3 PIDs (tx_first -> ord+pure1+pure2 -> mixed+tx_last): {entries:?}"
+        "expected exactly 3 PIDs (tx_first -> ord+mixed1 -> mixed2+pure1+pure2+tx_last): {entries:?}"
     );
 }
 
@@ -1469,17 +1496,19 @@ async fn real_pytest_django_dynamic_ordinary_db_requests_recycle_clean_worker() 
     assert_eq!(rep1.failed, 1, "run 1 report: {rep1:?}");
     assert_eq!(rep1.passed, 8, "run 1 report: {rep1:?}");
 
-    // Deterministic LPT weights so `-w 1 --ff` executes:
-    //   PID A: test_tx_flush_first (flushes!) -> test_tx_pure_benign (0 recycles!)
-    //   PID B: [reactive recycle] test_dyn_direct -> test_dyn_fixture -> test_tx_flush_tail (flushes!)
-    //          -> test_benign_param (benign request.param on flushed PID B -> 0 false recycles!)
+    // Deterministic LPT weights so `-w 1 --ff` executes under 3-tier scheduling:
+    //   PID A: test_tx_flush_first (priority, flushes!)
+    //   PID B: [proactive recycle] test_dyn_direct (Tier 1) -> test_dyn_fixture (Tier 1)
+    //          -> test_tx_flush_tail (Tier 2, 5000ms, flushes PID B!)
+    //          -> test_tx_pure_benign (Tier 2, 1000ms, benign request.param reuses flushed PID B!)
+    //          -> test_benign_param (Hermetic, benign request.param reuses flushed PID B!)
     //   PID C: [reactive recycle] test_dyn_helper (helper(request, 'db') on clean PID C!)
     let timings_path =
         find_file_recursive(&cache, "timings.json").expect("timings.json persisted after run 1");
     let mut history = TimingHistory::load(&timings_path);
     history
         .file_ms
-        .insert("tests/test_tx_pure_benign.py".into(), 5_000.0);
+        .insert("tests/test_tx_flush_tail.py".into(), 5_000.0);
     history
         .file_ms
         .insert("tests/test_dyn_direct.py".into(), 4_000.0);
@@ -1488,7 +1517,7 @@ async fn real_pytest_django_dynamic_ordinary_db_requests_recycle_clean_worker() 
         .insert("tests/test_dyn_fixture.py".into(), 3_000.0);
     history
         .file_ms
-        .insert("tests/test_tx_flush_tail.py".into(), 1_000.0);
+        .insert("tests/test_tx_pure_benign.py".into(), 1_000.0);
     history
         .file_ms
         .insert("tests/test_benign_param.py".into(), 2_000.0);
@@ -1547,10 +1576,6 @@ async fn real_pytest_django_dynamic_ordinary_db_requests_recycle_clean_worker() 
     let pid_benign_param = pid_of("test_benign_param");
     let pid_dyn_helper = pid_of("test_dyn_helper");
 
-    assert_eq!(
-        pid_first, pid_pure_benign,
-        "pure-tx test with benign request.param must reuse flushed PID A:\n{lines}"
-    );
     assert_ne!(
         pid_first, pid_dyn_direct,
         "unmarked direct request.getfixturevalue('db') must recycle to clean PID B:\n{lines}"
@@ -1564,11 +1589,15 @@ async fn real_pytest_django_dynamic_ordinary_db_requests_recycle_clean_worker() 
         "transactional tail reuses clean PID B before flushing:\n{lines}"
     );
     assert_eq!(
-        pid_tx_tail, pid_benign_param,
+        pid_tx_tail, pid_pure_benign,
+        "pure-tx test with benign request.param must reuse flushed PID B without false recycle:\n{lines}"
+    );
+    assert_eq!(
+        pid_pure_benign, pid_benign_param,
         "benign request.param / request.node non-DB test must reuse flushed PID B without false recycle:\n{lines}"
     );
     assert_ne!(
-        pid_tx_tail, pid_dyn_helper,
+        pid_benign_param, pid_dyn_helper,
         "unmarked helper(request, 'db') after flush must recycle to clean PID C:\n{lines}"
     );
     let distinct_pids: std::collections::BTreeSet<&str> = rows.iter().map(|(p, _)| *p).collect();
@@ -1633,4 +1662,257 @@ async fn real_pytest_django_dynamic_ordinary_db_requests_recycle_clean_worker() 
             );
         }
     }
+}
+
+fn write_three_tier_real_django_fixture(
+    repo: &Path,
+    pid_log: &Path,
+    ordinary_count: usize,
+    mixed_count: usize,
+    pure_tx_count: usize,
+) {
+    let pid_log_literal = format!("{:?}", pid_log.to_string_lossy());
+    write_rel(
+        repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\ntestpaths = tests\n",
+    );
+    write_rel(
+        repo,
+        "settings.py",
+        concat!(
+            "SECRET_KEY = 'test-secret'\n",
+            "USE_TZ = True\n",
+            "INSTALLED_APPS = [\n",
+            "    'django.contrib.contenttypes',\n",
+            "    'django.contrib.auth',\n",
+            "]\n",
+            "DATABASES = {\n",
+            "    'default': {\n",
+            "        'ENGINE': 'django.db.backends.sqlite3',\n",
+            "        'NAME': ':memory:',\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_rel(
+        repo,
+        "tests/conftest.py",
+        &format!(
+            concat!(
+                "import os\n",
+                "from pathlib import Path\n",
+                "import pytest\n",
+                "from django.contrib.auth.models import Group\n\n",
+                "@pytest.fixture(scope='session')\n",
+                "def django_db_setup(django_db_setup, django_db_blocker):\n",
+                "    with django_db_blocker.unblock():\n",
+                "        Group.objects.get_or_create(name='session-seeded-tier3')\n\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def _log_pid(request):\n",
+                "    with Path({pid_log_literal}).open('a', encoding='utf-8') as fh:\n",
+                "        fh.write(f'{{os.getpid()}}|{{request.node.nodeid}}\\n')\n",
+            ),
+            pid_log_literal = pid_log_literal,
+        ),
+    );
+
+    for i in 0..ordinary_count {
+        write_rel(
+            repo,
+            &format!("tests/test_ord_{i:02}.py"),
+            &format!(
+                concat!(
+                    "import pytest\n",
+                    "from django.contrib.auth.models import Group\n\n",
+                    "@pytest.mark.django_db\n",
+                    "def test_ord_sees_seed_{i:02}():\n",
+                    "    assert Group.objects.filter(name='session-seeded-tier3').exists()\n",
+                ),
+                i = i
+            ),
+        );
+    }
+    for i in 0..mixed_count {
+        write_rel(
+            repo,
+            &format!("tests/test_mixed_{i:02}.py"),
+            &format!(
+                concat!(
+                    "import pytest\n",
+                    "from django.contrib.auth.models import Group\n\n",
+                    "@pytest.mark.django_db\n",
+                    "def test_mixed_ord_{i:02}():\n",
+                    "    assert Group.objects.filter(name='session-seeded-tier3').exists()\n\n",
+                    "@pytest.mark.django_db(transaction=True)\n",
+                    "def test_mixed_tx_{i:02}():\n",
+                    "    Group.objects.create(name='mixed-{i:02}')\n",
+                    "    assert Group.objects.filter(name='mixed-{i:02}').exists()\n",
+                ),
+                i = i
+            ),
+        );
+    }
+    for i in 0..pure_tx_count {
+        write_rel(
+            repo,
+            &format!("tests/test_pure_tx_{i:02}.py"),
+            &format!(
+                concat!(
+                    "import pytest\n",
+                    "from django.contrib.auth.models import Group\n\n",
+                    "pytestmark = pytest.mark.django_db(transaction=True)\n\n",
+                    "def test_pure_tx_{i:02}(db):\n",
+                    "    Group.objects.create(name='pure-{i:02}')\n",
+                    "    assert Group.objects.filter(name='pure-{i:02}').exists()\n",
+                ),
+                i = i
+            ),
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_pytest_django_three_tier_2w_two_mixed_zero_recycles() {
+    let Some(python) = find_django_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("django_3tier_2m_repo");
+    let cache = tmp.path().join("cache");
+    let pid_log = tmp.path().join("pids_2m.log");
+    // 2 ordinary + 2 mixed + 4 pure-tx = 10 tests on 2 workers.
+    write_three_tier_real_django_fixture(&repo, &pid_log, 2, 2, 4);
+
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: true,
+        test_timeout_secs: 60,
+        ..RunConfig::default()
+    };
+
+    // Run 1 primes the SQLite template and persists timings.json.
+    let rep1 = execute_cold_run(&cfg).await.expect("run 1");
+    assert_eq!(rep1.exit_code, 0, "run 1 failed: {:?}", rep1.results);
+    assert_eq!(rep1.passed, 10);
+    assert_eq!(rep1.worker_restarts, 0);
+
+    // Skew timings so pure-tx files appear heaviest, proving 3-tier ordering + flushed-aware
+    // dispatch keep pure-tx behind mixed and avoid all recycles on 2 workers!
+    let timings_path =
+        find_file_recursive(&cache, "timings.json").expect("timings.json after run 1");
+    let mut history = TimingHistory::load(&timings_path);
+    for i in 0..4 {
+        history
+            .file_ms
+            .insert(format!("tests/test_pure_tx_{i:02}.py"), 20_000.0 - i as f64);
+    }
+    for i in 0..2 {
+        history
+            .file_ms
+            .insert(format!("tests/test_mixed_{i:02}.py"), 5_000.0 - i as f64);
+        history
+            .file_ms
+            .insert(format!("tests/test_ord_{i:02}.py"), 500.0 - i as f64);
+    }
+    fs::write(
+        &timings_path,
+        serde_json::to_string_pretty(&history).expect("serialize timings"),
+    )
+    .expect("write skewed timings");
+
+    let _ = fs::remove_file(&pid_log);
+    let rep2 = execute_cold_run(&cfg).await.expect("run 2");
+    assert_eq!(rep2.exit_code, 0, "run 2 failed: {:?}", rep2.results);
+    assert_eq!(rep2.verdict, ExecVerdict::Pass);
+    assert_eq!(rep2.passed, 10);
+    assert_eq!(rep2.worker_restarts, 0);
+    assert_eq!(
+        rep2.db_template_hits, 2,
+        "2w with 2 ordinary + 2 mixed + 4 pure-tx must achieve 0 recycles (db_template_hits == 2): {rep2:?}"
+    );
+    let lines = fs::read_to_string(&pid_log).expect("read pid log");
+    let pids: std::collections::BTreeSet<&str> = lines
+        .lines()
+        .map(|l| l.split('|').next().expect("pid"))
+        .collect();
+    assert_eq!(
+        pids.len(),
+        2,
+        "expected exactly 2 distinct worker PIDs with 0 recycles:\n{lines}"
+    );
+}
+
+#[tokio::test]
+async fn real_pytest_django_three_tier_2w_three_mixed_single_recycle() {
+    let Some(python) = find_django_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("django_3tier_3m_repo");
+    let cache = tmp.path().join("cache");
+    let pid_log = tmp.path().join("pids_3m.log");
+    // 1 ordinary + 3 mixed + 4 pure-tx = 11 tests on 2 workers -> theoretical minimum 1 recycle!
+    write_three_tier_real_django_fixture(&repo, &pid_log, 1, 3, 4);
+
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python,
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: true,
+        test_timeout_secs: 60,
+        ..RunConfig::default()
+    };
+
+    let rep1 = execute_cold_run(&cfg).await.expect("run 1");
+    assert_eq!(rep1.exit_code, 0, "run 1 failed: {:?}", rep1.results);
+    assert_eq!(rep1.passed, 11);
+    assert_eq!(rep1.worker_restarts, 0);
+
+    let timings_path =
+        find_file_recursive(&cache, "timings.json").expect("timings.json after run 1");
+    let mut history = TimingHistory::load(&timings_path);
+    for i in 0..4 {
+        history
+            .file_ms
+            .insert(format!("tests/test_pure_tx_{i:02}.py"), 20_000.0 - i as f64);
+    }
+    for i in 0..3 {
+        history
+            .file_ms
+            .insert(format!("tests/test_mixed_{i:02}.py"), 5_000.0 - i as f64);
+    }
+    history.file_ms.insert("tests/test_ord_00.py".into(), 500.0);
+    fs::write(
+        &timings_path,
+        serde_json::to_string_pretty(&history).expect("serialize timings"),
+    )
+    .expect("write skewed timings");
+
+    let _ = fs::remove_file(&pid_log);
+    let rep2 = execute_cold_run(&cfg).await.expect("run 2");
+    assert_eq!(rep2.exit_code, 0, "run 2 failed: {:?}", rep2.results);
+    assert_eq!(rep2.verdict, ExecVerdict::Pass);
+    assert_eq!(rep2.passed, 11);
+    assert_eq!(rep2.worker_restarts, 0);
+    assert_eq!(
+        rep2.db_template_hits, 3,
+        "2w with 1 ordinary + 3 mixed + 4 pure-tx must incur only 1 recycle (db_template_hits == 3): {rep2:?}"
+    );
+    let lines = fs::read_to_string(&pid_log).expect("read pid log");
+    let pids: std::collections::BTreeSet<&str> = lines
+        .lines()
+        .map(|l| l.split('|').next().expect("pid"))
+        .collect();
+    assert_eq!(
+        pids.len(),
+        3,
+        "expected exactly 3 distinct worker PIDs (1 recycle for 3rd mixed file):\n{lines}"
+    );
 }

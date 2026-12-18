@@ -168,6 +168,7 @@ fn make_discovered(root: &Path, rel: &str) -> DiscoveredFile {
         estimated_tests: 1,
         has_module_fixture: false,
         has_transactional_django_db: false,
+        likely_mixed_django_db: false,
         package_fixture_roots: Vec::new(),
         speculative_custom_file: false,
     }

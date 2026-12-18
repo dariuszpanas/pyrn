@@ -3624,6 +3624,7 @@ impl PoolExecState {
                             conftest_scopes_snap,
                             adopted,
                             rerun_is_transactional,
+                            rerun_is_mixed,
                             rerun_needs_clean_django,
                         ) = {
                             let q = self.shared_queue.lock().await;
@@ -3631,11 +3632,12 @@ impl PoolExecState {
                                 q.file_conftest_scopes().clone(),
                                 q.non_isolated_conftests_for_paths(paths),
                                 q.paths_have_transactional_django_db(paths),
+                                q.paths_likely_mixed_django_db(paths),
                                 q.paths_use_django_db(paths),
                             )
                         };
                         let mut force_clean_django_rerun =
-                            !rerun_is_transactional && rerun_needs_clean_django;
+                            (!rerun_is_transactional || rerun_is_mixed) && rerun_needs_clean_django;
                         while !remaining_nodeids.is_empty() {
                             let chosen_idx = worker_pool.iter().rposition(|cand| {
                                 worker_compatible_with_paths(
@@ -3740,6 +3742,7 @@ impl PoolExecState {
                                 retry_attempt: attempt,
                                 priority: true,
                                 has_transactional_django_db: rerun_is_transactional,
+                                likely_mixed_django_db: rerun_is_mixed,
                                 speculative_custom_paths: inventory
                                     .as_ref()
                                     .map(|u| u.speculative_custom_paths.clone())
@@ -4279,7 +4282,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
 
     let mut queue = queue;
     for (slot_idx, &lane) in lanes.iter().enumerate() {
-        queue.register_worker_slot(slot_idx, lane, BTreeSet::new(), false);
+        queue.register_worker_slot(slot_idx, lane, BTreeSet::new(), false, false);
     }
     let mut state = PoolExecState::new(
         queue,
@@ -4754,6 +4757,7 @@ pub(crate) async fn execute_on_pool_with_daemon_stream(
             w.lane,
             w.loaded_subdir_conftests.clone(),
             w.needs_recycle(),
+            w.ran_transactional_django,
         );
     }
     let state = PoolExecState::new(
@@ -5046,7 +5050,7 @@ async fn run_worker_loop(
         unit: WorkUnit,
         shard_positions: Vec<usize>,
         collection: UnitCollection,
-        checks: BTreeMap<String, String>,
+        checks: Option<BTreeMap<String, String>>,
     }
     let mut pending_clean_retry: Option<PendingCleanDjangoRetry> = None;
 
@@ -5062,17 +5066,24 @@ async fn run_worker_loop(
             reused_checks,
             is_clean_django_retry,
         ) = if let Some(retry) = pending_clean_retry.take() {
-            let adopted = queue
-                .lock()
-                .await
-                .non_isolated_conftests_for_paths(&retry.unit.paths);
-            worker.loaded_subdir_conftests.extend(adopted);
+            {
+                let mut q = queue.lock().await;
+                let adopted = q.non_isolated_conftests_for_paths(&retry.unit.paths);
+                worker.loaded_subdir_conftests.extend(adopted);
+                q.register_worker_slot(
+                    worker.slot_index,
+                    worker.lane,
+                    worker.loaded_subdir_conftests.clone(),
+                    false,
+                    retry.unit.has_transactional_django_db,
+                );
+            }
             (
                 retry.unit,
                 retry.shard_positions,
                 retry.collection,
                 false,
-                Some(retry.checks),
+                retry.checks,
                 true,
             )
         } else {
@@ -5136,6 +5147,7 @@ async fn run_worker_loop(
                     &worker.warm_files,
                     &worker.loaded_subdir_conftests,
                     worker.needs_recycle(),
+                    worker.ran_transactional_django,
                 );
                 if is_initial_boot && matches!(decision, PopDecision::Run(_)) {
                     q.record_cold_dispatch(
@@ -5187,6 +5199,7 @@ async fn run_worker_loop(
                         trace,
                         &progress,
                         stdout_sink.clone(),
+                        false,
                     )
                     .await
                     else {
@@ -5230,12 +5243,25 @@ async fn run_worker_loop(
             && !inventory_session
             && unit_requires_proactive_clean_django
             && worker.ran_transactional_django;
+        let needs_trace_recycle = trace && !unit_all_tainted && worker.ran_untraced_unit;
         // Never execute a traced cacheable unit on a worker that previously ran
         // untraced code (which could have populated memoized dependency caches),
         // and proactively recycle a flushed worker before a statically known
-        // ordinary Django DB unit (saving even the collection round-trip).
-        if (trace && !unit_all_tainted && worker.ran_untraced_unit) || needs_django_recycle {
-            queue.lock().await.push_front(unit);
+        // ordinary (`Tier 0`) or likely-mixed (`Tier 1`) Django DB unit (eliminating
+        // wasted double-collection while preventing sibling thundering-herd recycles).
+        if needs_trace_recycle || needs_django_recycle {
+            let hold_for_clean_django = needs_django_recycle && !needs_trace_recycle;
+            let post_recycle_flushed = if hold_for_clean_django {
+                unit.has_transactional_django_db
+            } else {
+                false
+            };
+            let held_unit = if hold_for_clean_django {
+                Some(unit)
+            } else {
+                queue.lock().await.push_front(unit);
+                None
+            };
             let Some(fresh_w) = recycle_slot_worker(
                 worker,
                 &spawn_spec,
@@ -5253,9 +5279,13 @@ async fn run_worker_loop(
                 trace,
                 &progress,
                 stdout_sink.clone(),
+                post_recycle_flushed,
             )
             .await
             else {
+                if let Some(u) = held_unit {
+                    queue.lock().await.push_front(u);
+                }
                 return (None, stats);
             };
             worker = fresh_w;
@@ -5263,8 +5293,17 @@ async fn run_worker_loop(
             pending_changed_paths.clear();
             sent_reflect_lines =
                 boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
+            if let Some(u) = held_unit {
+                pending_clean_retry = Some(PendingCleanDjangoRetry {
+                    unit: u,
+                    shard_positions,
+                    collection,
+                    checks: None,
+                });
+            }
             continue;
         }
+        let prev_flushed_django = worker.ran_transactional_django;
         let unit_trace = trace && !unit_all_tainted;
         if trace && !unit_trace {
             worker.ran_untraced_unit = true;
@@ -5367,6 +5406,7 @@ async fn run_worker_loop(
                 worker.slot_index,
                 worker.lane,
                 BTreeSet::new(),
+                false,
                 false,
             );
             continue;
@@ -5571,6 +5611,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 true,
+                                worker.ran_transactional_django,
                             );
                         }
                         if !empty_files.is_empty() {
@@ -5607,6 +5648,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 true,
+                                worker.ran_transactional_django,
                             );
                         }
                         let added = {
@@ -5790,6 +5832,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 true,
+                                worker.ran_transactional_django,
                             );
                         }
                         for p in &unit.paths {
@@ -5807,6 +5850,14 @@ async fn run_worker_loop(
                         stats.db_template_hits += hit_delta;
                         if !inventory_session {
                             progress.on_unit_finished();
+                        }
+                        let predicted_flushed =
+                            prev_flushed_django || unit.has_transactional_django_db;
+                        if worker.ran_transactional_django != predicted_flushed {
+                            queue.lock().await.set_worker_slot_flushed_django_db(
+                                worker.slot_index,
+                                worker.ran_transactional_django,
+                            );
                         }
                         unit_done_ok = true;
                         unit_finished = true;
@@ -5925,6 +5976,7 @@ async fn run_worker_loop(
                 trace,
                 &progress,
                 stdout_sink.clone(),
+                unit.has_transactional_django_db,
             )
             .await
             else {
@@ -5945,7 +5997,7 @@ async fn run_worker_loop(
                 unit,
                 shard_positions,
                 collection,
-                checks,
+                checks: Some(checks),
             });
             continue;
         }
@@ -6044,6 +6096,8 @@ async fn run_worker_loop(
                     let half_transactional = q.paths_have_transactional_django_db(&half_paths)
                         || (unit.has_transactional_django_db
                             && !q.has_transactional_django_metadata());
+                    let half_likely_mixed = q.paths_likely_mixed_django_db(&half_paths)
+                        || (unit.likely_mixed_django_db && !q.has_transactional_django_metadata());
                     q.push_front(WorkUnit {
                         unit_id: format!("bisect-{rseq:04}"),
                         lane: unit.lane,
@@ -6056,6 +6110,7 @@ async fn run_worker_loop(
                         retry_attempt: unit.retry_attempt + 1,
                         priority: true,
                         has_transactional_django_db: half_transactional,
+                        likely_mixed_django_db: half_transactional && half_likely_mixed,
                         speculative_custom_paths: half_speculative,
                     });
                 }
@@ -6098,6 +6153,7 @@ async fn run_worker_loop(
                     retry_attempt: unit.retry_attempt + 1,
                     priority: true,
                     has_transactional_django_db: unit.has_transactional_django_db,
+                    likely_mixed_django_db: unit.likely_mixed_django_db,
                     speculative_custom_paths: unit.speculative_custom_paths.clone(),
                 });
             }
@@ -6200,6 +6256,7 @@ async fn run_worker_loop(
                 worker.lane,
                 BTreeSet::new(),
                 false,
+                false,
             );
         } else if inventory_session && unit_done_ok {
             // If this inventory session flushed Django DB state and additional ordinary/mixed
@@ -6247,6 +6304,7 @@ async fn run_worker_loop(
                     trace,
                     &progress,
                     stdout_sink.clone(),
+                    false,
                 )
                 .await
                 else {
@@ -6297,18 +6355,27 @@ async fn run_worker_loop(
                             retry_attempt: attempt,
                             priority: true,
                             has_transactional_django_db: false,
+                            likely_mixed_django_db: false,
                             speculative_custom_paths: inventory
                                 .as_ref()
                                 .map(|u| u.speculative_custom_paths.clone())
                                 .unwrap_or_default(),
                         };
-                        let (is_compat, adopted_conftests, collection, rerun_is_transactional) = {
+                        let (
+                            is_compat,
+                            adopted_conftests,
+                            collection,
+                            rerun_is_transactional,
+                            rerun_is_mixed,
+                        ) = {
                             let q = queue.lock().await;
                             let rerun_is_transactional =
                                 q.paths_have_transactional_django_db(&rerun_unit.paths);
+                            let rerun_is_mixed = q.paths_likely_mixed_django_db(&rerun_unit.paths);
                             let rerun_needs_clean_django = q.paths_use_django_db(&rerun_unit.paths);
                             let proactive_clean = force_clean_django_rerun
-                                || (!rerun_is_transactional && rerun_needs_clean_django);
+                                || ((!rerun_is_transactional || rerun_is_mixed)
+                                    && rerun_needs_clean_django);
                             let compat = worker_compatible_with_paths(
                                 &worker.loaded_subdir_conftests,
                                 worker.needs_recycle()
@@ -6322,9 +6389,11 @@ async fn run_worker_loop(
                                 adopted,
                                 q.unit_collection(&rerun_unit),
                                 rerun_is_transactional,
+                                rerun_is_mixed,
                             )
                         };
                         rerun_unit.has_transactional_django_db = rerun_is_transactional;
+                        rerun_unit.likely_mixed_django_db = rerun_is_mixed;
                         if !is_compat {
                             let Some(fresh_w) = recycle_slot_worker(
                                 worker,
@@ -6343,6 +6412,7 @@ async fn run_worker_loop(
                                 trace,
                                 &progress,
                                 stdout_sink.clone(),
+                                rerun_is_transactional,
                             )
                             .await
                             else {
@@ -6363,6 +6433,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 worker.needs_recycle(),
+                                worker.ran_transactional_django || rerun_is_transactional,
                             );
                         }
                         let rerun_cov_file =
@@ -6410,6 +6481,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 worker.loaded_subdir_conftests.clone(),
                                 true,
+                                worker.ran_transactional_django,
                             );
                         }
                         if let Some(needs_results) = rerun.session_finalization {
@@ -6508,6 +6580,7 @@ async fn run_worker_loop(
                                 worker.lane,
                                 BTreeSet::new(),
                                 false,
+                                false,
                             );
                             attempt_remaining.retain(|nid| !handled.contains(nid));
                         } else {
@@ -6590,9 +6663,20 @@ async fn recycle_slot_worker(
     trace: bool,
     progress: &LiveProgress,
     stdout_sink: Option<SharedStdoutSink>,
+    post_recycle_flushed: bool,
 ) -> Option<LiveWorker> {
     let slot = worker.slot_index;
     let lane = worker.lane;
+    // Advertise the target post-recycle clean/flushed state before shutting down and booting
+    // the replacement so sibling flushed workers do not thundering-herd recycle for the same
+    // remaining ordinary/mixed work.
+    queue.lock().await.register_worker_slot(
+        slot,
+        lane,
+        BTreeSet::new(),
+        false,
+        post_recycle_flushed,
+    );
     let wid = worker.worker_id.clone();
     let wid_tag = if worker.generation == 0 {
         wid.clone()
@@ -6664,10 +6748,13 @@ async fn recycle_slot_worker(
     .await
     {
         Ok(new_w) => {
-            queue
-                .lock()
-                .await
-                .register_worker_slot(slot, lane, BTreeSet::new(), false);
+            queue.lock().await.register_worker_slot(
+                slot,
+                lane,
+                BTreeSet::new(),
+                false,
+                post_recycle_flushed,
+            );
             Some(new_w)
         }
         Err(err) => {
@@ -7337,6 +7424,7 @@ mod tests {
             retry_attempt: 0,
             priority: false,
             has_transactional_django_db: false,
+            likely_mixed_django_db: false,
             speculative_custom_paths: Vec::new(),
         };
         assert!(pending.take_unit(&unit).is_empty());
@@ -7594,6 +7682,7 @@ mod tests {
             estimated_tests: 1,
             has_module_fixture: false,
             has_transactional_django_db: false,
+            likely_mixed_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };

@@ -49,6 +49,12 @@ pub struct DiscoveredFile {
     /// `TransactionTestCase`, `APITransactionTestCase`, `LiveServerTestCase`, etc.)
     /// and must be scheduled after ordinary `django_db` units for `pytest-django` parity.
     pub has_transactional_django_db: bool,
+    /// Scheduling hint (computed strictly when `has_transactional_django_db` is `true`): `true`
+    /// when this transactional file also statically appears to contain ordinary Django DB tests
+    /// or unresolved dynamic `request.getfixturevalue(...)` calls (Tier 1 `Mixed` ahead of
+    /// Tier 2 `PureTransactional`). Runtime `_items_need_unflushed_django_db` remains the sole
+    /// correctness boundary.
+    pub likely_mixed_django_db: bool,
     /// Enclosing pytest `Package` directories (`<dir>/__init__.py`) whose `scope="package"`
     /// fixtures (directly, transitively, or via fail-closed dynamic/autouse conftest definitions)
     /// are active for this test file. Files sharing any package root are scheduled as a
@@ -21624,8 +21630,12 @@ struct InheritedDjangoWalkState<'a> {
 }
 
 impl InheritedDjangoWalkState<'_> {
+    fn is_saturated(&self) -> bool {
+        self.facts.has_direct_tx && self.facts.has_ordinary_testcase && self.facts.has_ordinary_db
+    }
+
     fn collect_base_expr(&mut self, current_file: &Path, base_expr: &str, depth: usize) {
-        if self.facts.has_direct_tx || depth >= 12 {
+        if self.is_saturated() || depth >= 12 {
             return;
         }
         let expr = base_expr.trim();
@@ -21751,7 +21761,7 @@ impl InheritedDjangoWalkState<'_> {
         if !mod_info.wildcard_imports.is_empty() {
             let wildcards = mod_info.wildcard_imports.clone();
             for (dots, from_mod) in wildcards {
-                if self.facts.has_direct_tx {
+                if self.is_saturated() {
                     return;
                 }
                 if dots == 0 && is_stdlib_stateless_base(&from_mod, expr) {
@@ -21786,7 +21796,7 @@ impl InheritedDjangoWalkState<'_> {
     }
 
     fn collect_named_class_in_file(&mut self, target_file: &Path, class_name: &str, depth: usize) {
-        if self.facts.has_direct_tx || depth >= 12 {
+        if self.is_saturated() || depth >= 12 {
             return;
         }
         let canon_target = canonicalize_with_cache(target_file, self.shared_cache);
@@ -21817,7 +21827,7 @@ impl InheritedDjangoWalkState<'_> {
         cls: &ParsedClassDef,
         depth: usize,
     ) {
-        if self.facts.has_direct_tx || depth >= 12 {
+        if self.is_saturated() || depth >= 12 {
             return;
         }
         let key = (file_canon.to_path_buf(), cls.name.clone());
@@ -21837,13 +21847,13 @@ impl InheritedDjangoWalkState<'_> {
             );
             if let Some(summary) = summaries.get(&cls.name) {
                 self.facts.merge(summary);
-                if self.facts.has_direct_tx {
+                if self.is_saturated() {
                     return;
                 }
             }
         }
         for base in &cls.bases {
-            if self.facts.has_direct_tx {
+            if self.is_saturated() {
                 return;
             }
             self.collect_base_expr(file_canon, base, depth + 1);
@@ -21888,7 +21898,10 @@ fn collect_inherited_class_django_facts(
             continue;
         }
         state.collect_parsed_class(abs_path, &canon_file, cls, 0);
-        if state.facts.has_direct_tx {
+        if state.facts.has_direct_tx
+            && state.facts.has_ordinary_testcase
+            && state.facts.has_ordinary_db
+        {
             break;
         }
     }
@@ -26688,8 +26701,8 @@ fn discover_test_files_inner(
                             || ancestor_conftest_uses_serial_pytestmark(&root_canon, parent_dir, m))
                         && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
                 }));
-        let has_transactional_django_db = if !run_django_scan {
-            false
+        let django_classification = if !run_django_scan {
+            django::DjangoDbClassification::default()
         } else {
             let mut conftest_tx_names = BTreeSet::new();
             let mut conftest_autouse_names = BTreeSet::new();
@@ -26723,7 +26736,7 @@ fn discover_test_files_inner(
                 inherited_classes: (!inherited_class_facts.is_empty())
                     .then_some(&inherited_class_facts),
             };
-            django::has_transactional_django_db_with_context(
+            django::classify_django_db_with_context(
                 &content,
                 django_context,
                 &cfg.python_functions,
@@ -26731,6 +26744,8 @@ fn discover_test_files_inner(
                 &conftest_ctx,
             )
         };
+        let has_transactional_django_db = django_classification.has_transactional;
+        let likely_mixed_django_db = django_classification.likely_mixed;
         let has_db = has_file_db_indicator || has_transactional_django_db;
 
         let lane = if has_serial {
@@ -26775,6 +26790,7 @@ fn discover_test_files_inner(
                 line_count,
                 has_module_fixture,
                 has_transactional_django_db,
+                likely_mixed_django_db,
                 package_fixture_roots,
                 speculative_custom_file: speculative_custom_files
                     .contains(&normalize_rel_path(rel_path)),
