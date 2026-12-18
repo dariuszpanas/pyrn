@@ -6111,11 +6111,13 @@ pub(crate) struct ConftestFixtureDef {
     is_package_scope: bool,
     is_dynamic_scope: bool,
     has_dynamic_getfixturevalue: bool,
-    #[serde(skip)]
+    #[serde(default)]
     has_getfixturevalue_targets: bool,
     is_class_scope: bool,
     is_async: bool,
     autouse: bool,
+    #[serde(default)]
+    autouse_is_proven: bool,
     /// True when imported via `pytest_plugins` (a global non-conftest plugin), which pytest
     /// attaches to `Session` rather than any enclosing `Package` collector node.
     from_session_plugin: bool,
@@ -6206,6 +6208,10 @@ struct EffectiveConftestModuleScope {
     live_server_names: BTreeSet<String>,
     unconditional_transactional_names: BTreeSet<String>,
     unconditional_live_server_names: BTreeSet<String>,
+    autouse_transactional_django_names: BTreeSet<String>,
+    autouse_live_server_names: BTreeSet<String>,
+    unconditional_autouse_transactional_names: BTreeSet<String>,
+    unconditional_autouse_live_server_names: BTreeSet<String>,
     known_safe_names: BTreeSet<String>,
     unresolved_imported_names: BTreeSet<String>,
     /// Fixture name -> enclosing pytest `Package` directories (`<dir>/__init__.py`) whose
@@ -6223,8 +6229,6 @@ struct EffectiveConftestModuleScope {
     applies_to_all_module: bool,
     applies_to_all_package: bool,
     applies_to_all_class: bool,
-    applies_to_all_transactional_django: bool,
-    applies_to_all_live_server: bool,
     has_unresolved_wildcard_or_plugin: bool,
     has_pytest_asyncio_plugin: bool,
     has_anyio_plugin: bool,
@@ -6244,6 +6248,7 @@ struct ParsedFixtureDecoratorArgs {
     loop_scope: Option<String>,
     loop_scope_is_dynamic: bool,
     autouse: bool,
+    autouse_is_proven: bool,
     name_override: Option<String>,
     name_is_dynamic: bool,
 }
@@ -6304,6 +6309,7 @@ fn merge_fixture_decorator_args(
         loop_scope,
         loop_scope_is_dynamic,
         autouse: base.autouse || call.autouse,
+        autouse_is_proven: base.autouse_is_proven || call.autouse_is_proven,
         name_override,
         name_is_dynamic,
     }
@@ -6544,6 +6550,9 @@ fn parse_arbitrary_decorator_scope_kwarg(args_str: &str) -> Option<ParsedFixture
                 "autouse" => {
                     if val != "False" && val != "0" && val != "None" {
                         parsed.autouse = true;
+                        if val == "True" || val == "1" {
+                            parsed.autouse_is_proven = true;
+                        }
                     }
                 }
                 "name" => {
@@ -6690,6 +6699,9 @@ fn parse_fixture_decorator_args(args_str: &str) -> ParsedFixtureDecoratorArgs {
                 "autouse" => {
                     if val != "False" && val != "0" && val != "None" {
                         parsed.autouse = true;
+                        if val == "True" || val == "1" {
+                            parsed.autouse_is_proven = true;
+                        }
                     }
                 }
                 "name" => {
@@ -7129,6 +7141,7 @@ fn parse_conftest_module_fixtures_from_lines(
                         is_class_scope,
                         is_async,
                         autouse: meta.autouse,
+                        autouse_is_proven: meta.autouse_is_proven && indent == 0,
                         from_session_plugin: false,
                         params,
                     });
@@ -8184,6 +8197,7 @@ fn collect_transitive_fixture_deps_for_def(
             // Transitive dependencies pulled only to propagate scope should not falsely activate
             // `autouse` unless they were themselves imported directly.
             dep.autouse = false;
+            dep.autouse_is_proven = false;
             dep
         })
         .collect()
@@ -21451,6 +21465,7 @@ fn make_plugin_fixture_with_deps(
         is_class_scope,
         is_async: false,
         autouse,
+        autouse_is_proven: false,
         from_session_plugin: true,
         params: deps.iter().map(|&d| d.to_owned()).collect(),
     }
@@ -25098,18 +25113,40 @@ fn resolve_effective_conftest_module_scope<'a>(
             || all_defs
                 .iter()
                 .any(|d| d.autouse && class_names.contains(&d.name));
-        let applies_to_all_transactional_django = all_defs.iter().any(|d| {
-            d.autouse
-                && !d.from_session_plugin
-                && !d.has_getfixturevalue_targets
-                && unconditional_transactional_names.contains(&d.name)
-        });
-        let applies_to_all_live_server = all_defs.iter().any(|d| {
-            d.autouse
-                && !d.from_session_plugin
-                && !d.has_getfixturevalue_targets
-                && unconditional_live_server_names.contains(&d.name)
-        });
+        let autouse_transactional_django_names: BTreeSet<String> = all_defs
+            .iter()
+            .filter(|d| {
+                d.autouse && !d.from_session_plugin && transactional_django_names.contains(&d.name)
+            })
+            .map(|d| d.name.clone())
+            .collect();
+        let autouse_live_server_names: BTreeSet<String> = all_defs
+            .iter()
+            .filter(|d| d.autouse && !d.from_session_plugin && live_server_names.contains(&d.name))
+            .map(|d| d.name.clone())
+            .collect();
+        let unconditional_autouse_transactional_names: BTreeSet<String> = all_defs
+            .iter()
+            .filter(|d| {
+                d.autouse_is_proven
+                    && !d.from_session_plugin
+                    && !d.has_getfixturevalue_targets
+                    && non_plugin_def_counts.get(d.name.as_str()).copied() == Some(1)
+                    && unconditional_transactional_names.contains(&d.name)
+            })
+            .map(|d| d.name.clone())
+            .collect();
+        let unconditional_autouse_live_server_names: BTreeSet<String> = all_defs
+            .iter()
+            .filter(|d| {
+                d.autouse_is_proven
+                    && !d.from_session_plugin
+                    && !d.has_getfixturevalue_targets
+                    && non_plugin_def_counts.get(d.name.as_str()).copied() == Some(1)
+                    && unconditional_live_server_names.contains(&d.name)
+            })
+            .map(|d| d.name.clone())
+            .collect();
 
         dir_effective_cache.insert(
             file_dir.to_path_buf(),
@@ -25121,6 +25158,10 @@ fn resolve_effective_conftest_module_scope<'a>(
                 live_server_names,
                 unconditional_transactional_names,
                 unconditional_live_server_names,
+                autouse_transactional_django_names,
+                autouse_live_server_names,
+                unconditional_autouse_transactional_names,
+                unconditional_autouse_live_server_names,
                 known_safe_names,
                 unresolved_imported_names,
                 package_fixture_owners,
@@ -25130,8 +25171,6 @@ fn resolve_effective_conftest_module_scope<'a>(
                 applies_to_all_module,
                 applies_to_all_package,
                 applies_to_all_class,
-                applies_to_all_transactional_django,
-                applies_to_all_live_server,
                 has_unresolved_wildcard_or_plugin,
                 has_pytest_asyncio_plugin,
                 has_anyio_plugin,
@@ -26129,40 +26168,43 @@ fn discover_test_files_inner(
                         && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
                 }));
         let django_context = project_uses_django || file_mentions_django(&content);
-        let conftest_applies_to_all_tx = conftest_scope.is_some_and(|scope| {
-            scope.applies_to_all_transactional_django
-                || (django_context && scope.applies_to_all_live_server)
-        });
         let django_tx_class = if !is_py {
             django::TransactionalDjangoClassification::default()
-        } else if conftest_applies_to_all_tx {
-            django::TransactionalDjangoClassification {
-                has_transactional_django_db: true,
-                // If the test file defines local fixtures it might shadow the conftest autouse
-                // fixture to ordinary `db`, so stay conservative about `all_tests_transactional`.
-                all_tests_transactional: !content.contains("fixture"),
-            }
         } else {
             let mut conftest_tx_names = BTreeSet::new();
             let mut conftest_uncond_tx_names = BTreeSet::new();
+            let mut conftest_autouse_names = BTreeSet::new();
+            let mut conftest_uncond_autouse_names = BTreeSet::new();
             if let Some(scope) = conftest_scope {
                 conftest_tx_names.extend(scope.transactional_django_names.iter().cloned());
                 conftest_uncond_tx_names
                     .extend(scope.unconditional_transactional_names.iter().cloned());
+                conftest_autouse_names
+                    .extend(scope.autouse_transactional_django_names.iter().cloned());
+                conftest_uncond_autouse_names
+                    .extend(scope.unconditional_autouse_transactional_names.iter().cloned());
                 if django_context {
                     conftest_tx_names.extend(scope.live_server_names.iter().cloned());
                     conftest_uncond_tx_names
                         .extend(scope.unconditional_live_server_names.iter().cloned());
+                    conftest_autouse_names.extend(scope.autouse_live_server_names.iter().cloned());
+                    conftest_uncond_autouse_names
+                        .extend(scope.unconditional_autouse_live_server_names.iter().cloned());
                 }
             }
+            let conftest_ctx = django::ConftestTransactionalContext {
+                transactional_names: &conftest_tx_names,
+                unconditional_names: &conftest_uncond_tx_names,
+                autouse_names: &conftest_autouse_names,
+                unconditional_autouse_names: &conftest_uncond_autouse_names,
+            };
             django::classify_transactional_django_db_with_context(
                 &content,
                 django_context,
                 &cfg.python_functions,
                 &cfg.python_classes,
                 &effective.usefixtures,
-                &conftest_tx_names,
-                &conftest_uncond_tx_names,
+                &conftest_ctx,
             )
         };
         let has_transactional_django_db = django_tx_class.has_transactional_django_db;
@@ -30596,6 +30638,7 @@ mod tests {
                 is_class_scope: false,
                 is_async: false,
                 autouse: true,
+                autouse_is_proven: true,
                 from_session_plugin: true,
                 params: vec!["request".to_owned()],
             }],
