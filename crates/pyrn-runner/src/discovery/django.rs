@@ -42,8 +42,43 @@ pub(crate) struct ImportedFixtureInfo {
     pub has_dynamic_getfixturevalue: bool,
 }
 
-/// Ancestor `conftest.py`, `pytest_plugins`/`-p`, and directly-imported fixture metadata supplied
-/// to transactional Django DB detection.
+/// Transactional Django DB facts aggregated from resolved imported base classes of test classes
+/// in a module (class-level marks, inherited `TransactionTestCase` bases, inherited test methods'
+/// marks/fixture requests/dynamic `getfixturevalue`, and inherited class-level fixtures).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InheritedClassDjangoSummary {
+    pub has_direct_tx: bool,
+    pub active_roots: Vec<String>,
+    pub has_dynamic_getfixturevalue: bool,
+    pub mentions_transactional_literal: bool,
+    pub class_fixtures: Vec<ImportedFixtureInfo>,
+}
+
+impl InheritedClassDjangoSummary {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.has_direct_tx |= other.has_direct_tx;
+        for root in &other.active_roots {
+            if !self.active_roots.contains(root) {
+                self.active_roots.push(root.clone());
+            }
+        }
+        self.has_dynamic_getfixturevalue |= other.has_dynamic_getfixturevalue;
+        self.mentions_transactional_literal |= other.mentions_transactional_literal;
+        self.class_fixtures
+            .extend(other.class_fixtures.iter().cloned());
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.has_direct_tx
+            && self.active_roots.is_empty()
+            && !self.has_dynamic_getfixturevalue
+            && !self.mentions_transactional_literal
+            && self.class_fixtures.is_empty()
+    }
+}
+
+/// Ancestor `conftest.py`, `pytest_plugins`/`-p`, directly-imported fixture, and inherited base
+/// class metadata supplied to transactional Django DB detection.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConftestTransactionalContext<'a> {
     /// All conftest / plugin fixture names that may reach a transactional fixture (directly,
@@ -53,9 +88,12 @@ pub(crate) struct ConftestTransactionalContext<'a> {
     pub autouse_names: &'a BTreeSet<String>,
     /// Fixtures imported directly into this test module (with transitive helper dependencies).
     pub imported_fixtures: &'a [ImportedFixtureInfo],
+    /// Aggregated facts from resolved repo-local base classes inherited by classes in this module.
+    pub inherited_classes: Option<&'a InheritedClassDjangoSummary>,
 }
 
 /// Statically detect whether a Python test file uses transactional Django DB semantics.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn has_transactional_django_db(
     content: &str,
     django_context: bool,
@@ -66,6 +104,7 @@ pub(crate) fn has_transactional_django_db(
         transactional_names: &empty,
         autouse_names: &empty,
         imported_fixtures: &[],
+        inherited_classes: None,
     };
     has_transactional_django_db_with_context(
         content,
@@ -96,9 +135,21 @@ pub(crate) fn has_transactional_django_db_with_context(
     ini_usefixtures: &[String],
     conftest: &ConftestTransactionalContext<'_>,
 ) -> bool {
+    if conftest
+        .inherited_classes
+        .is_some_and(|ic| ic.has_direct_tx)
+    {
+        return true;
+    }
+    let inherited_might_trigger = conftest.inherited_classes.is_some_and(|ic| {
+        !ic.active_roots.is_empty()
+            || ic.has_dynamic_getfixturevalue
+            || ic.class_fixtures.iter().any(|f| f.autouse)
+    });
     let might_trigger = might_have_transactional_django_db(content, django_context)
         || !conftest.autouse_names.is_empty()
         || !conftest.imported_fixtures.is_empty()
+        || inherited_might_trigger
         || ini_usefixtures.iter().any(|name| {
             is_transactional_fixture_name(name, django_context)
                 || conftest.transactional_names.contains(name)
@@ -111,11 +162,25 @@ pub(crate) fn has_transactional_django_db_with_context(
     }
     let Ok(parsed) = ruff_python_parser::parse_module(content) else {
         return !conftest.autouse_names.is_empty()
-            || conftest.imported_fixtures.iter().any(|f| f.autouse);
+            || conftest.imported_fixtures.iter().any(|f| f.autouse)
+            || conftest.inherited_classes.is_some_and(|ic| {
+                ic.has_direct_tx
+                    || (django_context && ic.has_dynamic_getfixturevalue)
+                    || ic.class_fixtures.iter().any(|f| f.autouse)
+                    || ic.active_roots.iter().any(|r| {
+                        is_transactional_fixture_name(r, django_context)
+                            || conftest.transactional_names.contains(r)
+                    })
+            });
     };
     let mut finder = TransactionalDjangoFinder::new(django_context, python_functions, conftest);
     for fx in ini_usefixtures {
         finder.active_roots.insert(fx.clone());
+    }
+    if let Some(ic) = conftest.inherited_classes {
+        finder.active_roots.extend(ic.active_roots.iter().cloned());
+        finder.active_has_dynamic_getfixturevalue |= ic.has_dynamic_getfixturevalue;
+        finder.file_mentions_transactional_fixture_literal |= ic.mentions_transactional_literal;
     }
     finder.visit_body(&parsed.syntax().body);
     finder.has_transactional()
@@ -210,6 +275,14 @@ impl<'a> TransactionalDjangoFinder<'a> {
                 .entry(imp.name.clone())
                 .or_default()
                 .push(imp);
+        }
+        if let Some(ic) = conftest.inherited_classes {
+            for imp in &ic.class_fixtures {
+                imported_fixtures
+                    .entry(imp.name.clone())
+                    .or_default()
+                    .push(imp);
+            }
         }
         Self {
             django_context,
@@ -957,7 +1030,17 @@ impl<'a> TransactionalDjangoFinder<'a> {
                 roots.extend(def.getfixturevalue_deps.iter().cloned());
             }
         }
-        for imp in self.conftest.imported_fixtures {
+        let inherited_class_fixtures = self
+            .conftest
+            .inherited_classes
+            .map(|ic| ic.class_fixtures.as_slice())
+            .unwrap_or(&[]);
+        for imp in self
+            .conftest
+            .imported_fixtures
+            .iter()
+            .chain(inherited_class_fixtures.iter())
+        {
             if !imp.autouse {
                 continue;
             }
@@ -1943,6 +2026,254 @@ pub(super) fn extract_assigned_conftest_fixtures(content: &str) -> Vec<AssignedC
     extractor.out
 }
 
+/// Extract per-class transactional Django summaries (class-level marks, direct transactional
+/// bases, inherited test methods' marks/fixture requests/dynamic `getfixturevalue`, and
+/// class-level fixtures) from a Python module so subclasses importing a class from this module
+/// inherit its exact pytest transactional semantics.
+pub(crate) fn extract_module_class_django_summaries(
+    content: &str,
+    python_functions: &[String],
+) -> HashMap<String, InheritedClassDjangoSummary> {
+    if !content.contains("class ") {
+        return HashMap::new();
+    }
+    let Ok(parsed) = ruff_python_parser::parse_module(content) else {
+        return HashMap::new();
+    };
+    let empty_set = BTreeSet::new();
+    let empty_ctx = ConftestTransactionalContext {
+        transactional_names: &empty_set,
+        autouse_names: &empty_set,
+        imported_fixtures: &[],
+        inherited_classes: None,
+    };
+
+    // First pass: capture module-level imports, decorator/base aliases, bool/non-callable
+    // constants, and plain helper functions (excluding module-level `pytestmark` and `test_*`
+    // functions, which are not inherited by subclasses importing a class from this module).
+    let mut seed = TransactionalDjangoFinder::new(false, python_functions, &empty_ctx);
+    fn seed_module_stmts(stmts: &[Stmt], seed: &mut TransactionalDjangoFinder<'_>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::If(if_stmt) => {
+                    if is_type_checking_guard(&if_stmt.test) {
+                        for clause in &if_stmt.elif_else_clauses {
+                            seed_module_stmts(&clause.body, seed);
+                        }
+                        continue;
+                    }
+                    let prev = seed.in_conditional;
+                    seed.in_conditional = true;
+                    seed_module_stmts(&if_stmt.body, seed);
+                    for clause in &if_stmt.elif_else_clauses {
+                        seed_module_stmts(&clause.body, seed);
+                    }
+                    seed.in_conditional = prev;
+                }
+                Stmt::For(s) => {
+                    let prev = seed.in_conditional;
+                    seed.in_conditional = true;
+                    seed_module_stmts(&s.body, seed);
+                    seed_module_stmts(&s.orelse, seed);
+                    seed.in_conditional = prev;
+                }
+                Stmt::While(s) => {
+                    let prev = seed.in_conditional;
+                    seed.in_conditional = true;
+                    seed_module_stmts(&s.body, seed);
+                    seed_module_stmts(&s.orelse, seed);
+                    seed.in_conditional = prev;
+                }
+                Stmt::Try(s) => {
+                    let prev = seed.in_conditional;
+                    seed.in_conditional = true;
+                    seed_module_stmts(&s.body, seed);
+                    for handler in &s.handlers {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
+                        seed_module_stmts(&h.body, seed);
+                    }
+                    seed_module_stmts(&s.orelse, seed);
+                    seed_module_stmts(&s.finalbody, seed);
+                    seed.in_conditional = prev;
+                }
+                Stmt::With(s) => {
+                    let prev = seed.in_conditional;
+                    seed.in_conditional = true;
+                    seed_module_stmts(&s.body, seed);
+                    seed.in_conditional = prev;
+                }
+                Stmt::Match(s) => {
+                    let prev = seed.in_conditional;
+                    seed.in_conditional = true;
+                    for case in &s.cases {
+                        seed_module_stmts(&case.body, seed);
+                    }
+                    seed.in_conditional = prev;
+                }
+                Stmt::ImportFrom(_) => seed.visit_stmt(stmt),
+                Stmt::Assign(assign) => {
+                    for target in &assign.targets {
+                        if let Expr::Name(n) = target
+                            && n.id.as_str() != "pytestmark"
+                        {
+                            seed.record_binding(n.id.as_str(), &assign.value);
+                        }
+                    }
+                }
+                Stmt::AnnAssign(assign) => {
+                    if let Some(value) = &assign.value
+                        && let Expr::Name(n) = assign.target.as_ref()
+                        && n.id.as_str() != "pytestmark"
+                    {
+                        seed.record_binding(n.id.as_str(), value);
+                    }
+                }
+                Stmt::FunctionDef(def) => {
+                    let prev_fixture = seed.current_fixture.replace(LocalFixtureDef {
+                        name: def.name.as_str().to_owned(),
+                        module_level: true,
+                        may_autouse: false,
+                        param_deps: collect_fixture_param_names(&def.parameters),
+                        getfixturevalue_deps: Vec::new(),
+                        has_dynamic_getfixturevalue: false,
+                        has_transactional_mark: false,
+                    });
+                    let prev_fn = seed.in_function;
+                    seed.in_function = true;
+                    seed.visit_body(&def.body);
+                    seed.in_function = prev_fn;
+                    if let Some(captured) =
+                        std::mem::replace(&mut seed.current_fixture, prev_fixture)
+                    {
+                        seed.module_plain_functions.insert(
+                            def.name.as_str().to_owned(),
+                            PlainFunctionMeta {
+                                param_deps: captured.param_deps,
+                                getfixturevalue_deps: captured.getfixturevalue_deps,
+                                has_dynamic_getfixturevalue: captured.has_dynamic_getfixturevalue,
+                                has_transactional_mark: captured.has_transactional_mark,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    seed_module_stmts(&parsed.syntax().body, &mut seed);
+
+    // Second pass: inspect each top-level class independently so transactional methods or
+    // fixtures on one class in a shared base module never bleed into sibling ordinary classes.
+    let mut out: HashMap<String, InheritedClassDjangoSummary> = HashMap::new();
+    fn collect_classes(
+        stmts: &[Stmt],
+        seed: &TransactionalDjangoFinder<'_>,
+        python_functions: &[String],
+        empty_ctx: &ConftestTransactionalContext<'_>,
+        out: &mut HashMap<String, InheritedClassDjangoSummary>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::If(if_stmt) => {
+                    if is_type_checking_guard(&if_stmt.test) {
+                        for clause in &if_stmt.elif_else_clauses {
+                            collect_classes(&clause.body, seed, python_functions, empty_ctx, out);
+                        }
+                        continue;
+                    }
+                    collect_classes(&if_stmt.body, seed, python_functions, empty_ctx, out);
+                    for clause in &if_stmt.elif_else_clauses {
+                        collect_classes(&clause.body, seed, python_functions, empty_ctx, out);
+                    }
+                }
+                Stmt::For(s) => {
+                    collect_classes(&s.body, seed, python_functions, empty_ctx, out);
+                    collect_classes(&s.orelse, seed, python_functions, empty_ctx, out);
+                }
+                Stmt::While(s) => {
+                    collect_classes(&s.body, seed, python_functions, empty_ctx, out);
+                    collect_classes(&s.orelse, seed, python_functions, empty_ctx, out);
+                }
+                Stmt::Try(s) => {
+                    collect_classes(&s.body, seed, python_functions, empty_ctx, out);
+                    for handler in &s.handlers {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
+                        collect_classes(&h.body, seed, python_functions, empty_ctx, out);
+                    }
+                    collect_classes(&s.orelse, seed, python_functions, empty_ctx, out);
+                    collect_classes(&s.finalbody, seed, python_functions, empty_ctx, out);
+                }
+                Stmt::With(s) => {
+                    collect_classes(&s.body, seed, python_functions, empty_ctx, out);
+                }
+                Stmt::Match(s) => {
+                    for case in &s.cases {
+                        collect_classes(&case.body, seed, python_functions, empty_ctx, out);
+                    }
+                }
+                Stmt::ClassDef(cls) => {
+                    let mut finder =
+                        TransactionalDjangoFinder::new(false, python_functions, empty_ctx);
+                    finder.django_db_aliases = seed.django_db_aliases.clone();
+                    finder.usefixtures_aliases = seed.usefixtures_aliases.clone();
+                    finder.parametrize_aliases = seed.parametrize_aliases.clone();
+                    finder.fixture_aliases = seed.fixture_aliases.clone();
+                    finder.fixture_factory_aliases = seed.fixture_factory_aliases.clone();
+                    finder.non_callable_constants = seed.non_callable_constants.clone();
+                    finder.transactional_base_aliases = seed.transactional_base_aliases.clone();
+                    finder.bool_constants = seed.bool_constants.clone();
+                    finder.module_plain_functions = seed.module_plain_functions.clone();
+                    finder.visit_stmt(stmt);
+
+                    let mut class_fixtures = Vec::new();
+                    for defs in finder.local_fixtures.into_values() {
+                        for def in defs {
+                            let mut params = def.param_deps;
+                            for dep in def.getfixturevalue_deps {
+                                if !params.contains(&dep) {
+                                    params.push(dep);
+                                }
+                            }
+                            if def.has_transactional_mark
+                                && !params.iter().any(|p| p == "transactional_db")
+                            {
+                                params.push("transactional_db".to_owned());
+                            }
+                            class_fixtures.push(ImportedFixtureInfo {
+                                name: def.name,
+                                autouse: def.may_autouse,
+                                params,
+                                has_dynamic_getfixturevalue: def.has_dynamic_getfixturevalue,
+                            });
+                        }
+                    }
+
+                    let summary = InheritedClassDjangoSummary {
+                        has_direct_tx: finder.found_direct_tx,
+                        active_roots: finder.active_roots.into_iter().collect(),
+                        has_dynamic_getfixturevalue: finder.active_has_dynamic_getfixturevalue,
+                        mentions_transactional_literal: finder
+                            .file_mentions_transactional_fixture_literal,
+                        class_fixtures,
+                    };
+                    out.entry(cls.name.as_str().to_owned())
+                        .or_default()
+                        .merge(&summary);
+                }
+                _ => {}
+            }
+        }
+    }
+    collect_classes(
+        &parsed.syntax().body,
+        &seed,
+        python_functions,
+        &empty_ctx,
+        &mut out,
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2034,6 +2365,7 @@ mod tests {
             transactional_names: &cf_seed,
             autouse_names: &empty,
             imported_fixtures: &[],
+            inherited_classes: None,
         };
         assert!(!has_transactional_django_db_with_context(
             concat!(
@@ -3877,5 +4209,201 @@ mod tests {
                 "{rel} must stay ordinary (non-transactional)"
             );
         }
+    }
+
+    #[test]
+    fn discovery_inspects_inherited_test_methods_and_class_fixtures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+        fs::write(root.join("tests/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def tx_data(transactional_db):\n",
+                "    return transactional_db\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/base.py"),
+            concat!(
+                "import pytest\n",
+                "class TxParamBase:\n",
+                "    def test_inherited(self, transactional_db):\n",
+                "        assert transactional_db is not None\n",
+                "class SubTxParamBase(TxParamBase):\n",
+                "    pass\n",
+                "class TxMarkMethodBase:\n",
+                "    @pytest.mark.django_db(transaction=True)\n",
+                "    def test_inherited(self):\n",
+                "        assert True\n",
+                "class ConftestTxMethodBase:\n",
+                "    def test_inherited(self, tx_data):\n",
+                "        assert tx_data is not None\n",
+                "class ClassFixtureTxBase:\n",
+                "    @pytest.fixture\n",
+                "    def local_tx(self, transactional_db):\n",
+                "        return transactional_db\n",
+                "    def test_inherited(self, local_tx):\n",
+                "        assert local_tx is not None\n",
+                "class AutouseClassFixtureTxBase:\n",
+                "    @pytest.fixture(autouse=True)\n",
+                "    def _auto_tx(self, transactional_db):\n",
+                "        return transactional_db\n",
+                "    def test_plain(self):\n",
+                "        assert True\n",
+                "class DynamicGvBase:\n",
+                "    def test_inherited(self, request, db_name):\n",
+                "        request.getfixturevalue(db_name)\n",
+                "class OrdinaryMethodBase:\n",
+                "    @pytest.mark.django_db\n",
+                "    def test_ord(self, db):\n",
+                "        assert db is not None\n",
+                "class UnusedTxFixtureBase:\n",
+                "    @pytest.fixture\n",
+                "    def unused_tx(self, transactional_db):\n",
+                "        return transactional_db\n",
+                "    @pytest.mark.django_db\n",
+                "    def test_ord(self, db):\n",
+                "        assert db is not None\n",
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/test_inh_tx_param.py"),
+            "from tests.base import TxParamBase\nclass TestChild(TxParamBase):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_inh_sub_tx_param.py"),
+            "from tests.base import SubTxParamBase\nclass TestChild(SubTxParamBase):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_inh_tx_mark_method.py"),
+            "from tests.base import TxMarkMethodBase\nclass TestChild(TxMarkMethodBase):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_inh_conftest_tx.py"),
+            "from tests.base import ConftestTxMethodBase\nclass TestChild(ConftestTxMethodBase):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_inh_class_fixture.py"),
+            "from tests.base import ClassFixtureTxBase\nclass TestChild(ClassFixtureTxBase):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_inh_autouse_class_fixture.py"),
+            "from tests.base import AutouseClassFixtureTxBase\nclass TestChild(AutouseClassFixtureTxBase):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_inh_dynamic_gv.py"),
+            "from tests.base import DynamicGvBase\nclass TestChild(DynamicGvBase):\n    pass\n",
+        )
+        .unwrap();
+
+        // Ordinary bases and locally shadowed conftest fixtures must remain ordinary.
+        fs::write(
+            root.join("tests/test_inh_ordinary_method.py"),
+            "import pytest\nfrom tests.base import OrdinaryMethodBase\n@pytest.mark.django_db\nclass TestChild(OrdinaryMethodBase):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_inh_unused_tx_fixture.py"),
+            "import pytest\nfrom tests.base import UnusedTxFixtureBase\n@pytest.mark.django_db\nclass TestChild(UnusedTxFixtureBase):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_inh_shadowed_conftest_tx.py"),
+            concat!(
+                "import pytest\n",
+                "from tests.base import ConftestTxMethodBase\n",
+                "@pytest.fixture\n",
+                "def tx_data():\n",
+                "    return 'safe'\n",
+                "@pytest.mark.django_db\n",
+                "class TestChild(ConftestTxMethodBase):\n",
+                "    pass\n",
+            ),
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
+        let by_path = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+
+        for rel in [
+            "tests/test_inh_tx_param.py",
+            "tests/test_inh_sub_tx_param.py",
+            "tests/test_inh_tx_mark_method.py",
+            "tests/test_inh_conftest_tx.py",
+            "tests/test_inh_class_fixture.py",
+            "tests/test_inh_autouse_class_fixture.py",
+            "tests/test_inh_dynamic_gv.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(
+                f.lane,
+                ResourceLane::SqliteDjango,
+                "{rel} must route to SqliteDjango"
+            );
+            assert!(
+                f.has_transactional_django_db,
+                "{rel} must classify inherited transactional test method/fixture as transactional"
+            );
+        }
+
+        for rel in [
+            "tests/test_inh_ordinary_method.py",
+            "tests/test_inh_unused_tx_fixture.py",
+            "tests/test_inh_shadowed_conftest_tx.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(f.lane, ResourceLane::SqliteDjango, "{rel}");
+            assert!(
+                !f.has_transactional_django_db,
+                "{rel} must remain ordinary (non-transactional)"
+            );
+        }
+
+        // Non-Django repo inheriting a dynamic `getfixturevalue` method must stay Hermetic.
+        let nd_dir = tempfile::tempdir().expect("tempdir");
+        let nd_root = nd_dir.path();
+        fs::create_dir_all(nd_root.join("tests")).unwrap();
+        fs::write(nd_root.join("tests/__init__.py"), "").unwrap();
+        fs::write(
+            nd_root.join("tests/base.py"),
+            "class DynamicBase:\n    def test_dyn(self, request, name):\n        request.getfixturevalue(name)\n",
+        )
+        .unwrap();
+        fs::write(
+            nd_root.join("tests/test_nd_child.py"),
+            "from tests.base import DynamicBase\nclass TestChild(DynamicBase):\n    pass\n",
+        )
+        .unwrap();
+        let nd_files =
+            discover_test_files(nd_root, &[], None, &PyrnConfig::default()).expect("discover");
+        let nd_child = nd_files
+            .iter()
+            .find(|f| f.rel_path == "tests/test_nd_child.py")
+            .expect("test_nd_child.py");
+        assert_eq!(nd_child.lane, ResourceLane::Hermetic);
+        assert!(!nd_child.has_transactional_django_db);
     }
 }

@@ -7704,6 +7704,8 @@ struct SharedDiscoveryCache {
     fixture_depth_cache: RwLock<HashMap<(FixtureCacheKey, usize), CachedFixtureEntry>>,
     parsed_module_cache: RwLock<HashMap<PathBuf, Arc<CachedParsedModule>>>,
     class_module_cache: RwLock<HashMap<PathBuf, Arc<ParsedModuleClasses>>>,
+    django_class_cache:
+        RwLock<HashMap<PathBuf, Arc<HashMap<String, django::InheritedClassDjangoSummary>>>>,
 }
 
 fn build_base_module_search_roots(root_canon: &Path, pythonpath: &[String]) -> Vec<PathBuf> {
@@ -7738,6 +7740,7 @@ impl SharedDiscoveryCache {
             fixture_depth_cache: RwLock::new(HashMap::new()),
             parsed_module_cache: RwLock::new(HashMap::new()),
             class_module_cache: RwLock::new(HashMap::new()),
+            django_class_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -7909,6 +7912,28 @@ impl SharedDiscoveryCache {
                 .unwrap_or_default(),
         );
         if let Ok(mut guard) = self.class_module_cache.write() {
+            guard.insert(canon_target.to_path_buf(), Arc::clone(&parsed));
+        }
+        parsed
+    }
+
+    fn get_or_parse_django_class_summaries(
+        &self,
+        target_file: &Path,
+        canon_target: &Path,
+        python_functions: &[String],
+    ) -> Arc<HashMap<String, django::InheritedClassDjangoSummary>> {
+        if let Ok(guard) = self.django_class_cache.read()
+            && let Some(hit) = guard.get(canon_target)
+        {
+            return Arc::clone(hit);
+        }
+        let parsed = Arc::new(
+            read_text_lossy(target_file)
+                .map(|c| django::extract_module_class_django_summaries(&c, python_functions))
+                .unwrap_or_default(),
+        );
+        if let Ok(mut guard) = self.django_class_cache.write() {
             guard.insert(canon_target.to_path_buf(), Arc::clone(&parsed));
         }
         parsed
@@ -20794,8 +20819,6 @@ struct ParsedClassDef {
     has_own_stateful_hook: bool,
     has_usefixtures: bool,
     has_test_method: bool,
-    has_transactional_django_mark: bool,
-    has_live_server_usefixtures: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -20929,19 +20952,8 @@ fn inspect_class_body_simple_stmt(stmt: &str, active_cls: &mut ParsedClassDef) {
             "setup_class" | "teardown_class" | "setUpClass" | "tearDownClass"
         ) {
             active_cls.has_own_stateful_hook = true;
-        } else if lhs == "pytestmark" {
-            if rhs.contains("usefixtures") {
-                active_cls.has_usefixtures = true;
-            }
-            if rhs.contains("django_db") || rhs.contains("usefixtures") {
-                if django::has_transactional_django_db(stmt, false, &[]) {
-                    active_cls.has_transactional_django_mark = true;
-                } else if rhs.contains("live_server")
-                    && django::has_transactional_django_db(stmt, true, &[])
-                {
-                    active_cls.has_live_server_usefixtures = true;
-                }
-            }
+        } else if lhs == "pytestmark" && rhs.contains("usefixtures") {
+            active_cls.has_usefixtures = true;
         }
     }
 }
@@ -21065,20 +21077,6 @@ fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedMod
             let has_usefixtures = pending_class_decorators
                 .iter()
                 .any(|(di, dec)| *di == indent && dec.contains("usefixtures"));
-            let mut has_transactional_django_mark = false;
-            let mut has_live_server_usefixtures = false;
-            for (di, dec) in &pending_class_decorators {
-                if *di == indent && (dec.contains("django_db") || dec.contains("usefixtures")) {
-                    let stub = format!("{dec}\nclass _C: pass\n");
-                    if django::has_transactional_django_db(&stub, false, &[]) {
-                        has_transactional_django_mark = true;
-                    } else if dec.contains("live_server")
-                        && django::has_transactional_django_db(&stub, true, &[])
-                    {
-                        has_live_server_usefixtures = true;
-                    }
-                }
-            }
             pending_class_decorators.clear();
             let mut new_cls = ParsedClassDef {
                 name: cls_name,
@@ -21086,8 +21084,6 @@ fn parse_module_classes(content: &str, python_functions: &[String]) -> ParsedMod
                 has_own_stateful_hook: false,
                 has_usefixtures,
                 has_test_method: false,
-                has_transactional_django_mark,
-                has_live_server_usefixtures,
             };
             let has_inline_suite = if let Some(inline_suite) = extract_header_inline_suite(code) {
                 for part in split_top_level_semicolons(inline_suite) {
@@ -21553,370 +21549,315 @@ fn is_transactional_django_base_name(name: &str) -> bool {
     django::TRANSACTIONAL_TESTCASE_BASES.contains(&name)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_base_class_transactional_django_recursive(
-    root_canon: &Path,
-    current_file: &Path,
-    base_expr: &str,
-    django_context: bool,
-    source_roots: &[String],
-    module_cache: &mut HashMap<PathBuf, Arc<ParsedModuleClasses>>,
+type LocalDjangoClassSummaryCache =
+    HashMap<PathBuf, Arc<HashMap<String, django::InheritedClassDjangoSummary>>>;
+
+fn load_django_class_summaries(
+    target_file: &Path,
+    canon_target: &Path,
+    python_functions: &[String],
+    summary_cache: &mut LocalDjangoClassSummaryCache,
     shared_cache: Option<&SharedDiscoveryCache>,
-    active_classes: &mut HashSet<(PathBuf, String)>,
-    depth: usize,
-) -> bool {
-    if depth >= 12 {
-        return false;
+) -> Arc<HashMap<String, django::InheritedClassDjangoSummary>> {
+    if let Some(local) = summary_cache.get(canon_target) {
+        return Arc::clone(local);
     }
-    let expr = base_expr.trim();
-    if expr.is_empty() || expr == "object" || expr.starts_with("__metaclass__:") {
-        return false;
-    }
+    let parsed = if let Some(shared) = shared_cache {
+        shared.get_or_parse_django_class_summaries(target_file, canon_target, python_functions)
+    } else {
+        Arc::new(
+            read_text_lossy(target_file)
+                .map(|c| django::extract_module_class_django_summaries(&c, python_functions))
+                .unwrap_or_default(),
+        )
+    };
+    summary_cache.insert(canon_target.to_path_buf(), Arc::clone(&parsed));
+    parsed
+}
 
-    let canon_file = canonicalize_with_cache(current_file, shared_cache);
-    let mod_info =
-        load_parsed_module_classes(current_file, &canon_file, module_cache, shared_cache);
+struct InheritedDjangoWalkState<'a> {
+    root_canon: &'a Path,
+    origin_file_canon: &'a Path,
+    source_roots: &'a [String],
+    python_functions: &'a [String],
+    module_cache: HashMap<PathBuf, Arc<ParsedModuleClasses>>,
+    summary_cache: LocalDjangoClassSummaryCache,
+    shared_cache: Option<&'a SharedDiscoveryCache>,
+    visited_classes: HashSet<(PathBuf, String)>,
+    active_aliases: HashSet<(PathBuf, String)>,
+    facts: django::InheritedClassDjangoSummary,
+}
 
-    // Case 1: Dotted base expression (`tests.base.DatabaseCase`, `tb.DatabaseCase`,
-    // `django.test.TransactionTestCase`, etc.).
-    if let Some((prefix, cls_attr)) = expr.rsplit_once('.') {
-        if is_transactional_django_base_name(cls_attr) {
-            return true;
+impl InheritedDjangoWalkState<'_> {
+    fn collect_base_expr(&mut self, current_file: &Path, base_expr: &str, depth: usize) {
+        if self.facts.has_direct_tx || depth >= 12 {
+            return;
         }
-        if let Some(resolved_mod) = mod_info.module_imports.get(prefix) {
-            if is_stdlib_stateless_base(resolved_mod, cls_attr) {
-                return false;
-            }
-            if let Some(target) = resolve_module_file_with_cache(
-                root_canon,
-                current_file,
-                0,
-                resolved_mod,
-                source_roots,
-                shared_cache,
-                None,
-            ) {
-                return resolve_named_class_transactional_in_file(
-                    root_canon,
-                    &target,
-                    cls_attr,
-                    django_context,
-                    source_roots,
-                    module_cache,
-                    shared_cache,
-                    active_classes,
-                    depth + 1,
-                );
-            }
-            return false;
+        let expr = base_expr.trim();
+        if expr.is_empty() || expr == "object" || expr.starts_with("__metaclass__:") {
+            return;
         }
-        if let Some((dots, from_mod, orig_sym)) = mod_info.from_imports.get(prefix) {
-            let full_mod = if from_mod.is_empty() {
-                orig_sym.clone()
-            } else {
-                format!("{from_mod}.{orig_sym}")
-            };
-            if *dots == 0 && is_stdlib_stateless_base(&full_mod, cls_attr) {
-                return false;
-            }
-            if let Some(target) = resolve_module_file_with_cache(
-                root_canon,
-                current_file,
-                *dots,
-                &full_mod,
-                source_roots,
-                shared_cache,
-                None,
-            ) {
-                return resolve_named_class_transactional_in_file(
-                    root_canon,
-                    &target,
-                    cls_attr,
-                    django_context,
-                    source_roots,
-                    module_cache,
-                    shared_cache,
-                    active_classes,
-                    depth + 1,
-                );
-            }
-            return false;
-        }
-        if let Some(top) = prefix.split('.').next()
-            && let Some(mapped_top) = mod_info.module_imports.get(top)
-        {
-            let tail = &prefix[top.len()..];
-            let full_mod = format!("{mapped_top}{tail}");
-            if is_stdlib_stateless_base(&full_mod, cls_attr) {
-                return false;
-            }
-            if let Some(target) = resolve_module_file_with_cache(
-                root_canon,
-                current_file,
-                0,
-                &full_mod,
-                source_roots,
-                shared_cache,
-                None,
-            ) {
-                return resolve_named_class_transactional_in_file(
-                    root_canon,
-                    &target,
-                    cls_attr,
-                    django_context,
-                    source_roots,
-                    module_cache,
-                    shared_cache,
-                    active_classes,
-                    depth + 1,
-                );
-            }
-        }
-        return false;
-    }
 
-    // Case 2: Bare identifier base class (`DatabaseCase`, `TransactionTestCase`, etc.).
-    if is_transactional_django_base_name(expr) {
-        return true;
-    }
-    if let Some(local_cls) = mod_info.classes.get(expr) {
-        return check_parsed_class_transactional_django(
-            root_canon,
-            &canon_file,
-            local_cls,
-            django_context,
-            source_roots,
-            module_cache,
-            shared_cache,
-            active_classes,
-            depth + 1,
-        );
-    }
-    if let Some(target_expr) = mod_info.class_aliases.get(expr) {
-        let key = (canon_file.clone(), format!("alias:{expr}"));
-        if active_classes.insert(key.clone()) {
-            let res = resolve_base_class_transactional_django_recursive(
-                root_canon,
-                &canon_file,
-                target_expr,
-                django_context,
-                source_roots,
-                module_cache,
-                shared_cache,
-                active_classes,
-                depth + 1,
-            );
-            active_classes.remove(&key);
-            if res {
-                return true;
-            }
-        }
-    }
-    if let Some((dots, from_mod, orig_sym)) = mod_info.from_imports.get(expr) {
-        if is_transactional_django_base_name(orig_sym) {
-            return true;
-        }
-        if *dots == 0 && is_stdlib_stateless_base(from_mod, orig_sym) {
-            return false;
-        }
-        if let Some(target) = resolve_module_file_with_cache(
-            root_canon,
+        let canon_file = canonicalize_with_cache(current_file, self.shared_cache);
+        let mod_info = load_parsed_module_classes(
             current_file,
-            *dots,
-            from_mod,
-            source_roots,
-            shared_cache,
-            None,
-        ) {
-            return resolve_named_class_transactional_in_file(
-                root_canon,
-                &target,
-                orig_sym,
-                django_context,
-                source_roots,
-                module_cache,
-                shared_cache,
-                active_classes,
-                depth + 1,
-            );
+            &canon_file,
+            &mut self.module_cache,
+            self.shared_cache,
+        );
+
+        // Case 1: Dotted base expression (`tests.base.DatabaseCase`, `tb.DatabaseCase`,
+        // `django.test.TransactionTestCase`, etc.).
+        if let Some((prefix, cls_attr)) = expr.rsplit_once('.') {
+            if is_transactional_django_base_name(cls_attr) {
+                self.facts.has_direct_tx = true;
+                return;
+            }
+            if let Some(resolved_mod) = mod_info.module_imports.get(prefix) {
+                if is_stdlib_stateless_base(resolved_mod, cls_attr) {
+                    return;
+                }
+                if let Some(target) = resolve_module_file_with_cache(
+                    self.root_canon,
+                    current_file,
+                    0,
+                    resolved_mod,
+                    self.source_roots,
+                    self.shared_cache,
+                    None,
+                ) {
+                    self.collect_named_class_in_file(&target, cls_attr, depth + 1);
+                }
+                return;
+            }
+            if let Some((dots, from_mod, orig_sym)) = mod_info.from_imports.get(prefix) {
+                let full_mod = if from_mod.is_empty() {
+                    orig_sym.clone()
+                } else {
+                    format!("{from_mod}.{orig_sym}")
+                };
+                if *dots == 0 && is_stdlib_stateless_base(&full_mod, cls_attr) {
+                    return;
+                }
+                if let Some(target) = resolve_module_file_with_cache(
+                    self.root_canon,
+                    current_file,
+                    *dots,
+                    &full_mod,
+                    self.source_roots,
+                    self.shared_cache,
+                    None,
+                ) {
+                    self.collect_named_class_in_file(&target, cls_attr, depth + 1);
+                }
+                return;
+            }
+            if let Some(top) = prefix.split('.').next()
+                && let Some(mapped_top) = mod_info.module_imports.get(top)
+            {
+                let tail = &prefix[top.len()..];
+                let full_mod = format!("{mapped_top}{tail}");
+                if is_stdlib_stateless_base(&full_mod, cls_attr) {
+                    return;
+                }
+                if let Some(target) = resolve_module_file_with_cache(
+                    self.root_canon,
+                    current_file,
+                    0,
+                    &full_mod,
+                    self.source_roots,
+                    self.shared_cache,
+                    None,
+                ) {
+                    self.collect_named_class_in_file(&target, cls_attr, depth + 1);
+                }
+            }
+            return;
         }
-        return false;
-    }
-    if !mod_info.wildcard_imports.is_empty() {
-        for (dots, from_mod) in &mod_info.wildcard_imports {
-            if *dots == 0 && is_stdlib_stateless_base(from_mod, expr) {
-                continue;
+
+        // Case 2: Bare identifier base class (`DatabaseCase`, `TransactionTestCase`, etc.).
+        if is_transactional_django_base_name(expr) {
+            self.facts.has_direct_tx = true;
+            return;
+        }
+        if let Some(local_cls) = mod_info.classes.get(expr).cloned() {
+            self.collect_parsed_class(current_file, &canon_file, &local_cls, depth + 1);
+            return;
+        }
+        if let Some(target_expr) = mod_info.class_aliases.get(expr).cloned() {
+            let key = (canon_file.clone(), expr.to_owned());
+            if self.active_aliases.insert(key.clone()) {
+                self.collect_base_expr(&canon_file, &target_expr, depth + 1);
+                self.active_aliases.remove(&key);
+            }
+            return;
+        }
+        if let Some((dots, from_mod, orig_sym)) = mod_info.from_imports.get(expr).cloned() {
+            if is_transactional_django_base_name(&orig_sym) {
+                self.facts.has_direct_tx = true;
+                return;
+            }
+            if dots == 0 && is_stdlib_stateless_base(&from_mod, &orig_sym) {
+                return;
             }
             if let Some(target) = resolve_module_file_with_cache(
-                root_canon,
+                self.root_canon,
                 current_file,
-                *dots,
-                from_mod,
-                source_roots,
-                shared_cache,
+                dots,
+                &from_mod,
+                self.source_roots,
+                self.shared_cache,
                 None,
             ) {
-                let canon_target = canonicalize_with_cache(&target, shared_cache);
-                let target_info =
-                    load_parsed_module_classes(&target, &canon_target, module_cache, shared_cache);
-                if (target_info.classes.contains_key(expr)
-                    || target_info.class_aliases.contains_key(expr)
-                    || target_info.from_imports.contains_key(expr)
-                    || !target_info.wildcard_imports.is_empty())
-                    && resolve_named_class_transactional_in_file(
-                        root_canon,
+                self.collect_named_class_in_file(&target, &orig_sym, depth + 1);
+            }
+            return;
+        }
+        if !mod_info.wildcard_imports.is_empty() {
+            let wildcards = mod_info.wildcard_imports.clone();
+            for (dots, from_mod) in wildcards {
+                if self.facts.has_direct_tx {
+                    return;
+                }
+                if dots == 0 && is_stdlib_stateless_base(&from_mod, expr) {
+                    continue;
+                }
+                if let Some(target) = resolve_module_file_with_cache(
+                    self.root_canon,
+                    current_file,
+                    dots,
+                    &from_mod,
+                    self.source_roots,
+                    self.shared_cache,
+                    None,
+                ) {
+                    let canon_target = canonicalize_with_cache(&target, self.shared_cache);
+                    let target_info = load_parsed_module_classes(
                         &target,
-                        expr,
-                        django_context,
-                        source_roots,
-                        module_cache,
-                        shared_cache,
-                        active_classes,
-                        depth + 1,
-                    )
-                {
-                    return true;
+                        &canon_target,
+                        &mut self.module_cache,
+                        self.shared_cache,
+                    );
+                    if target_info.classes.contains_key(expr)
+                        || target_info.class_aliases.contains_key(expr)
+                        || target_info.from_imports.contains_key(expr)
+                        || !target_info.wildcard_imports.is_empty()
+                    {
+                        self.collect_named_class_in_file(&target, expr, depth + 1);
+                    }
                 }
             }
         }
     }
-    false
-}
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_named_class_transactional_in_file(
-    root_canon: &Path,
-    target_file: &Path,
-    class_name: &str,
-    django_context: bool,
-    source_roots: &[String],
-    module_cache: &mut HashMap<PathBuf, Arc<ParsedModuleClasses>>,
-    shared_cache: Option<&SharedDiscoveryCache>,
-    active_classes: &mut HashSet<(PathBuf, String)>,
-    depth: usize,
-) -> bool {
-    if depth >= 12 {
-        return false;
-    }
-    let canon_target = canonicalize_with_cache(target_file, shared_cache);
-    let target_info =
-        load_parsed_module_classes(target_file, &canon_target, module_cache, shared_cache);
-
-    if let Some(cls) = target_info.classes.get(class_name) {
-        return check_parsed_class_transactional_django(
-            root_canon,
+    fn collect_named_class_in_file(&mut self, target_file: &Path, class_name: &str, depth: usize) {
+        if self.facts.has_direct_tx || depth >= 12 {
+            return;
+        }
+        let canon_target = canonicalize_with_cache(target_file, self.shared_cache);
+        let target_info = load_parsed_module_classes(
+            target_file,
             &canon_target,
-            cls,
-            django_context,
-            source_roots,
-            module_cache,
-            shared_cache,
-            active_classes,
-            depth,
+            &mut self.module_cache,
+            self.shared_cache,
         );
-    }
 
-    if target_info.class_aliases.contains_key(class_name)
-        || target_info.from_imports.contains_key(class_name)
-        || !target_info.wildcard_imports.is_empty()
-    {
-        return resolve_base_class_transactional_django_recursive(
-            root_canon,
-            &canon_target,
-            class_name,
-            django_context,
-            source_roots,
-            module_cache,
-            shared_cache,
-            active_classes,
-            depth + 1,
-        );
-    }
+        if let Some(cls) = target_info.classes.get(class_name).cloned() {
+            self.collect_parsed_class(target_file, &canon_target, &cls, depth);
+            return;
+        }
 
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_parsed_class_transactional_django(
-    root_canon: &Path,
-    file_canon: &Path,
-    cls: &ParsedClassDef,
-    django_context: bool,
-    source_roots: &[String],
-    module_cache: &mut HashMap<PathBuf, Arc<ParsedModuleClasses>>,
-    shared_cache: Option<&SharedDiscoveryCache>,
-    active_classes: &mut HashSet<(PathBuf, String)>,
-    depth: usize,
-) -> bool {
-    if cls.has_transactional_django_mark || (django_context && cls.has_live_server_usefixtures) {
-        return true;
-    }
-    let key = (file_canon.to_path_buf(), cls.name.clone());
-    if !active_classes.insert(key.clone()) {
-        return false;
-    }
-    let mut is_tx = false;
-    for base in &cls.bases {
-        if resolve_base_class_transactional_django_recursive(
-            root_canon,
-            file_canon,
-            base,
-            django_context,
-            source_roots,
-            module_cache,
-            shared_cache,
-            active_classes,
-            depth + 1,
-        ) {
-            is_tx = true;
-            break;
+        if target_info.class_aliases.contains_key(class_name)
+            || target_info.from_imports.contains_key(class_name)
+            || !target_info.wildcard_imports.is_empty()
+        {
+            self.collect_base_expr(&canon_target, class_name, depth + 1);
         }
     }
-    active_classes.remove(&key);
-    is_tx
+
+    fn collect_parsed_class(
+        &mut self,
+        target_file: &Path,
+        file_canon: &Path,
+        cls: &ParsedClassDef,
+        depth: usize,
+    ) {
+        if self.facts.has_direct_tx || depth >= 12 {
+            return;
+        }
+        let key = (file_canon.to_path_buf(), cls.name.clone());
+        if !self.visited_classes.insert(key) {
+            return;
+        }
+        // Only merge Ruff-AST class summaries for ancestors defined in OTHER modules; classes
+        // defined in the test file itself are already inspected directly by
+        // `TransactionalDjangoFinder`.
+        if file_canon != self.origin_file_canon {
+            let summaries = load_django_class_summaries(
+                target_file,
+                file_canon,
+                self.python_functions,
+                &mut self.summary_cache,
+                self.shared_cache,
+            );
+            if let Some(summary) = summaries.get(&cls.name) {
+                self.facts.merge(summary);
+                if self.facts.has_direct_tx {
+                    return;
+                }
+            }
+        }
+        for base in &cls.bases {
+            if self.facts.has_direct_tx {
+                return;
+            }
+            self.collect_base_expr(file_canon, base, depth + 1);
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn file_has_inherited_transactional_django_class(
+fn collect_inherited_class_django_facts(
     root_canon: &Path,
     abs_path: &Path,
     content: &str,
-    django_context: bool,
     source_roots: &[String],
     python_functions: &[String],
     shared_cache: Option<&SharedDiscoveryCache>,
-) -> bool {
+) -> django::InheritedClassDjangoSummary {
     if !content.contains("class ") {
-        return false;
+        return django::InheritedClassDjangoSummary::default();
     }
     let parsed = Arc::new(parse_module_classes(content, python_functions));
     if !parsed.classes.values().any(|c| !c.bases.is_empty()) {
-        return false;
+        return django::InheritedClassDjangoSummary::default();
     }
     let canon_file = canonicalize_with_cache(abs_path, shared_cache);
     let mut module_cache = HashMap::new();
     module_cache.insert(canon_file.clone(), Arc::clone(&parsed));
-    let mut active_classes = HashSet::new();
+
+    let mut state = InheritedDjangoWalkState {
+        root_canon,
+        origin_file_canon: &canon_file,
+        source_roots,
+        python_functions,
+        module_cache,
+        summary_cache: HashMap::new(),
+        shared_cache,
+        visited_classes: HashSet::new(),
+        active_aliases: HashSet::new(),
+        facts: django::InheritedClassDjangoSummary::default(),
+    };
 
     for cls in parsed.classes.values() {
         if cls.bases.is_empty() {
             continue;
         }
-        if check_parsed_class_transactional_django(
-            root_canon,
-            &canon_file,
-            cls,
-            django_context,
-            source_roots,
-            &mut module_cache,
-            shared_cache,
-            &mut active_classes,
-            0,
-        ) {
-            return true;
+        state.collect_parsed_class(abs_path, &canon_file, cls, 0);
+        if state.facts.has_direct_tx {
+            break;
         }
     }
-    false
+    state.facts
 }
 
 fn is_site_packages_plugin_path(path: &Path) -> bool {
@@ -26672,10 +26613,20 @@ fn discover_test_files_inner(
                         .extend(scope.autouse_dynamic_getfixturevalue_names.iter().cloned());
                 }
             }
+            let inherited_class_facts = collect_inherited_class_django_facts(
+                &root_canon,
+                abs_path,
+                &content,
+                &search_pythonpath,
+                &cfg.python_functions,
+                shared_discovery_cache.as_ref(),
+            );
             let conftest_ctx = django::ConftestTransactionalContext {
                 transactional_names: &conftest_tx_names,
                 autouse_names: &conftest_autouse_names,
                 imported_fixtures: &direct_imports.imported_fixtures,
+                inherited_classes: (!inherited_class_facts.is_empty())
+                    .then_some(&inherited_class_facts),
             };
             django::has_transactional_django_db_with_context(
                 &content,
@@ -26683,14 +26634,6 @@ fn discover_test_files_inner(
                 &cfg.python_functions,
                 &effective.usefixtures,
                 &conftest_ctx,
-            ) || file_has_inherited_transactional_django_class(
-                &root_canon,
-                abs_path,
-                &content,
-                django_context,
-                &search_pythonpath,
-                &cfg.python_functions,
-                shared_discovery_cache.as_ref(),
             )
         };
         let has_db = has_file_db_indicator || has_transactional_django_db;
