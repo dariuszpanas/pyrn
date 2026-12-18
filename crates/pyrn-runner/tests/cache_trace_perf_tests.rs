@@ -4143,3 +4143,108 @@ if sys.platform != "nonexistent_os":
         );
     }
 }
+
+#[tokio::test]
+async fn warm_skip_monitoring_file_plan_activates_boot_fast_path_and_preserves_audit_veto() {
+    let Some(python) = test_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\ntestpaths = tests\nmarkers =\n    no_cache: disable cache\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_clean.py",
+        "def test_cached_clean():\n    assert 2 + 2 == 4\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_tainted.py",
+        r#"import os
+import sys
+import pytest
+
+@pytest.mark.no_cache
+def test_verify_skip_boot_monitoring():
+    if os.environ.get("PYRN_ASSERT_SKIP_BOOT_MONITORING") != "1":
+        return
+    main_mod = sys.modules["__main__"]
+    trace_mod = getattr(main_mod, "_TRACE", None)
+    assert trace_mod is not None, "expected _TRACE on worker __main__"
+    assert trace_mod._AUDIT_HOOK_INSTALLED is True, "audit hook must stay installed before pytest import"
+    assert trace_mod._BOOT_ENV is None, "skip_boot_monitoring must activate from reflect_symbol_lines_file"
+    assert trace_mod._ENVIRON_HOOK_INSTALLED is False, "environ proxy must stay deferred under skip-monitoring"
+    tracer = trace_mod._ACTIVE_TRACER
+    assert tracer is not None and tracer._skip_monitoring is True
+    assert tracer.tool_id is None
+    assert not any(sys.monitoring.get_tool(i) == "pyrn-worker-tia" for i in range(6))
+"#,
+    );
+
+    let cache_dir = tmp.path().join("cache");
+    let mut opts = base_options(tmp.path(), &repo, &python);
+    opts.run.cache_dir = Some(cache_dir.clone());
+    opts.run.tier = ConfidenceTier::StrictImpacted;
+    opts.cache = true;
+
+    // Run 1: seed `test_clean.py` into CAS.
+    let run1 = execute_unified_run(&opts).await.expect("seed run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report.results);
+    assert_eq!(run1.cache_seeded, 1, "{:?}", run1.report.results);
+
+    // Run 2: `test_clean.py` hits CAS (`cached_count == 1`), while the only remaining file
+    // `test_tainted.py` is permanently tainted -> supervisor ships `\0skip-monitoring:v1` via
+    // `reflect_symbol_lines_file`. Verify the worker loads it BEFORE computing
+    // `skip_boot_monitoring` and keeps `_AUDIT_HOOK_INSTALLED == True`.
+    let mut warm_opts = opts.clone();
+    warm_opts
+        .run
+        .env_overrides
+        .insert("PYRN_ASSERT_SKIP_BOOT_MONITORING".into(), "1".into());
+    let run2 = execute_unified_run(&warm_opts).await.expect("warm run 2");
+    assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report.results);
+    assert_eq!(run2.report.tests_cached, 1, "{:?}", run2.report.results);
+    assert_eq!(run2.report.passed, 1, "{:?}", run2.report.results);
+    assert!(run2.report.traces.is_empty(), "{:?}", run2.report.traces);
+
+    // Run 3: add an unverified `sys.addaudithook` callback inside `conftest.py` (loaded during
+    // pytest boot) while `test_clean.py` would otherwise speculatively hit CAS -> audit hook
+    // installed before `import pytest` MUST still catch it and veto the speculative CAS hit.
+    write_rel(
+        &repo,
+        "conftest.py",
+        r#"import os
+import sys
+
+if os.environ.get("PYRN_INSTALL_UNVERIFIED_HOOK") == "1":
+    sys.addaudithook(lambda _event, _args: None)
+"#,
+    );
+    // Re-seed once without the hook so `conftest.py` is part of `test_clean.py`'s CAS key.
+    let reseed = execute_unified_run(&opts).await.expect("reseed run");
+    assert_eq!(reseed.report.exit_code, 0, "{:?}", reseed.report.results);
+    assert_eq!(reseed.cache_seeded, 1, "{:?}", reseed.report.results);
+
+    let mut veto_opts = opts.clone();
+    veto_opts
+        .run
+        .env_overrides
+        .insert("PYRN_INSTALL_UNVERIFIED_HOOK".into(), "1".into());
+    let run3 = execute_unified_run(&veto_opts).await.expect("veto run 3");
+    assert_eq!(run3.report.exit_code, 0, "{:?}", run3.report.results);
+    assert!(
+        run3.report.unverified_audit_callback,
+        "audit hook under skip_boot_monitoring must detect boot-time sys.addaudithook: {:?}",
+        run3.report
+    );
+    assert_eq!(
+        run3.report.tests_cached, 0,
+        "boot-time unverified audit hook must invalidate speculative CAS hit: {:?}",
+        run3.report.results
+    );
+    assert_eq!(run3.report.passed, 2, "{:?}", run3.report.results);
+}

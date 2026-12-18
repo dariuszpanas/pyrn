@@ -518,11 +518,33 @@ def main() -> int:
     import types
 
     capture_boot_trace = bool(cfg.get("capture_boot_trace", True))
-    raw_boot_rl = cfg.get("reflect_symbol_lines")
+    boot_reflect_lines = cfg.get("reflect_symbol_lines")
+    boot_reflect_lines_loaded = isinstance(boot_reflect_lines, dict)
+    if boot_reflect_lines is None:
+        rl_file = cfg.get("reflect_symbol_lines_file")
+        if isinstance(rl_file, str) and rl_file:
+            try:
+                with open(rl_file, "r", encoding="utf-8") as _rl_fh:
+                    _loaded_rl = json.load(_rl_fh)
+                if isinstance(_loaded_rl, dict):
+                    boot_reflect_lines = _loaded_rl
+                    boot_reflect_lines_loaded = True
+                else:
+                    print(
+                        "pyrn_worker: ignoring non-dict reflect_symbol_lines_file",
+                        file=sys.stderr,
+                    )
+            except Exception as _rl_exc:
+                boot_reflect_lines = None
+                boot_reflect_lines_loaded = False
+                print(
+                    f"pyrn_worker: failed to read reflect_symbol_lines_file: {type(_rl_exc).__name__}",
+                    file=sys.stderr,
+                )
     skip_boot_monitoring = (
         capture_boot_trace
-        and isinstance(raw_boot_rl, dict)
-        and "\0skip-monitoring:v1" in raw_boot_rl
+        and boot_reflect_lines_loaded
+        and "\0skip-monitoring:v1" in boot_reflect_lines
     )
     raw_root = Path(os.path.abspath(cfg["project_root"]))
     if capture_boot_trace:
@@ -644,29 +666,6 @@ def main() -> int:
     extra_benign: list[str] = []
     if sqlite_template_path:
         extra_benign.append(os.path.dirname(os.path.abspath(sqlite_template_path)))
-    boot_reflect_lines = cfg.get("reflect_symbol_lines")
-    boot_reflect_lines_loaded = isinstance(boot_reflect_lines, dict)
-    if boot_reflect_lines is None:
-        rl_file = cfg.get("reflect_symbol_lines_file")
-        if isinstance(rl_file, str) and rl_file:
-            try:
-                with open(rl_file, "r", encoding="utf-8") as _rl_fh:
-                    _loaded_rl = json.load(_rl_fh)
-                if isinstance(_loaded_rl, dict):
-                    boot_reflect_lines = _loaded_rl
-                    boot_reflect_lines_loaded = True
-                else:
-                    print(
-                        "pyrn_worker: ignoring non-dict reflect_symbol_lines_file",
-                        file=sys.stderr,
-                    )
-            except Exception as _rl_exc:
-                boot_reflect_lines = None
-                boot_reflect_lines_loaded = False
-                print(
-                    f"pyrn_worker: failed to read reflect_symbol_lines_file: {type(_rl_exc).__name__}",
-                    file=sys.stderr,
-                )
     def make_tracer():
         return _trace_support()._WorkerTracer(
             root=project_root,
